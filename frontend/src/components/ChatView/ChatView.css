@@ -1021,6 +1021,19 @@
   /* The third choice is a button like the other two, so it spans the card. */
   .chat__recovery-action--auto { margin-top: 6px; }
 }
+/* A queued retry (automatic park): a full-width card like a marker, the
+   three choices on one row 16px apart (they wrap on a phone), details last. */
+.chat__text--queued { width: 100%; align-self: stretch; box-sizing: border-box; }
+.chat__text--queued .chat__recovery-actionbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.chat__text--queued .chat__recovery-actions--pair { display: contents; }
+.chat__text--queued .chat__recovery-actionbar .chat__recovery-action--auto { font-weight: 500; }
+.chat__text--queued .chat__recovery-actionbar { margin-top: 0; }
+.chat__text--queued .chat__recovery-details { margin-top: 0; }
 .chat__recovery-action--outline {
   border-color: var(--border);
   background: transparent;

@@ -196,8 +196,25 @@ test('the rendered limit card explains automatic and early recovery states', () 
     autoResume: true,
   }))
   assert.match(automatic, /Queued to retry/)
-  assert.match(automatic, /check again/)
-  assert.doesNotMatch(automatic, /Added credits/)
+  assert.match(automatic, /Your work is saved\. Möbius continues on its own once the limit resets\./)
+  assert.doesNotMatch(automatic, /Added credits|check again|Next retry check/)
+  // Legacy resets_at is the check time, so the reset is unknown: one note says so.
+  assert.match(automatic, /Provider reset time unknown\./)
+  // Technical details come last, after the actions, outside the status body.
+  const queuedHtml = renderToStaticMarkup(createElement(ErrorCard, {
+    block: { ...block, message: 'raw', pause: { kind: 'limit', check_at: '2035-03-06T08:45:00Z', resets_at: '2035-03-06T08:45:00Z' } },
+    autoResume: true,
+    recoveryCredit: { label: 'Paid extra usage is available' },
+  }))
+  assert.match(queuedHtml, /chat__text--queued/)
+  assert.doesNotMatch(queuedHtml, /Provider reports|reset time unknown/)
+  assert.match(queuedHtml, /Paid extra usage is available\./)
+  assert.ok(queuedHtml.lastIndexOf('Technical details') > queuedHtml.lastIndexOf('chat__error-status'))
+  const differs = renderToStaticMarkup(createElement(ErrorCard, {
+    block: { type: 'error', pause: { kind: 'limit', check_at: '2035-03-06T08:45:00Z', resets_at: '2035-05-20T11:05:00Z' } },
+    autoResume: true,
+  }))
+  assert.match(differs, /Provider reports the limit resets/)
 
   const manual = renderToStaticMarkup(createElement(ErrorCard, {
     block,
