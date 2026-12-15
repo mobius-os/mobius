@@ -609,7 +609,8 @@ def test_a_host_replacement_is_published_under_the_lock_a_check_holds(
     published_under_lock.append(pu.read_prepared_update()["operation"])
 
   pu.bind_update_operation(
-    release, operation, repo=platform, require_followed_release=True, publish=publish,
+    release, operation, repo=platform, require_followed_release=True,
+    image_digest=DIGEST, publish=publish,
   )
 
   assert published_under_lock == [operation]
@@ -628,7 +629,8 @@ def test_a_release_a_check_withdrew_is_never_published_to_the_host(
   with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
     pu.bind_update_operation(
       release, {"controller": "host", "id": "a" * 32}, repo=platform,
-      require_followed_release=True, publish=lambda: requested.append("request"),
+      require_followed_release=True, image_digest=DIGEST,
+      publish=lambda: requested.append("request"),
     )
 
   assert requested == []
@@ -646,8 +648,44 @@ def test_a_release_whose_image_was_replaced_is_never_published_to_the_host(
   with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
     pu.bind_update_operation(
       release, {"controller": "host", "id": "a" * 32}, repo=platform,
-      require_followed_release=True, publish=lambda: pytest.fail("published"),
+      require_followed_release=True, image_digest=DIGEST,
+      publish=lambda: pytest.fail("published"),
     )
+
+
+def test_a_preparation_made_again_is_never_admitted_with_the_digest_read_before_it(
+  clone_env, published,
+):
+  """Finish reads its digest, waits for the host, and meanwhile the owner cancels
+  and the same commit is prepared again after a check recorded another image.
+  The request must carry the image the current preparation and the followed
+  release name, never the one read earlier."""
+  origin, platform = clone_env
+  release, _record = _prepared_stable_image_update(origin, platform, published)
+  read_earlier = DIGEST
+  pu.cancel_unfinished_update(platform)
+  rebuilt = "sha256:" + "3" * 64
+  published["release"] = FinishedRelease("v1.0.0", release, rebuilt)
+  pu.check_for_updates(platform)
+  prepared_again = pu.prepare_reviewed_update(
+    **_reviewed_plan(pu.platform_update_preview(platform)), repo=platform,
+  )
+  assert prepared_again["image_digest"] == rebuilt
+  operation = {"controller": "host", "id": "a" * 32}
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.bind_update_operation(
+      release, operation, repo=platform, require_followed_release=True,
+      image_digest=read_earlier, publish=lambda: pytest.fail("published"),
+    )
+  assert pu.read_prepared_update()["operation"] is None
+
+  requested = []
+  pu.bind_update_operation(  # the digest it was prepared and is followed with
+    release, operation, repo=platform, require_followed_release=True,
+    image_digest=rebuilt, publish=lambda: requested.append(rebuilt),
+  )
+  assert requested == [rebuilt]
 
 
 def test_a_request_that_cannot_be_published_leaves_the_update_unbound(
@@ -662,7 +700,7 @@ def test_a_request_that_cannot_be_published_leaves_the_update_unbound(
   with pytest.raises(OSError):
     pu.bind_update_operation(
       release, {"controller": "host", "id": "a" * 32}, repo=platform,
-      require_followed_release=True, publish=refused,
+      require_followed_release=True, image_digest=DIGEST, publish=refused,
     )
 
   assert pu.read_prepared_update() == record

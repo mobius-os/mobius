@@ -1396,21 +1396,29 @@ async def test_a_self_hosted_rebuild_installs_the_image_its_release_proved(
 async def test_admission_that_no_longer_follows_the_release_writes_no_request(
   tmp_path, monkeypatch,
 ):
-  _control, inbox = _install_control(tmp_path, monkeypatch)
+  control, inbox = _install_control(tmp_path, monkeypatch)
+  status = json.loads((control / "status.json").read_text())
+  (control / "status.json").write_text(json.dumps({**status, "request_versions": [1, 2, 3]}))
   monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
   admitted = {}
 
-  def withdrawn(target, operation, *, publish=None, require_followed_release=False, **_kw):
-    admitted["followed"] = require_followed_release
+  def withdrawn(
+    target, operation, *, publish=None, require_followed_release=False,
+    image_digest=None, **_kw,
+  ):
+    admitted.update(followed=require_followed_release, digest=image_digest)
     raise dc.platform_update.PlatformUpdateError("update_plan_stale")
 
   monkeypatch.setattr(dc.platform_update, "bind_update_operation", withdrawn)
 
   with pytest.raises(dc.DeploymentControlError) as refused:
-    await dc._request_self_hosted_rebuild(expected_sha="c" * 40, final_check=lambda: None)
+    await dc._request_self_hosted_rebuild(
+      expected_sha="c" * 40, final_check=lambda: None, image_digest="sha256:" + "d" * 64,
+    )
 
   assert refused.value.code == "update_plan_stale"
-  assert admitted == {"followed": True}  # the host path always asks for it
+  # The host path always asks, and names the exact digest its request carries.
+  assert admitted == {"followed": True, "digest": "sha256:" + "d" * 64}
   assert not (inbox / "request.json").exists()
 
 

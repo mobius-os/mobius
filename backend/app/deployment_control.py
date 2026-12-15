@@ -816,13 +816,15 @@ def _bound_operation() -> dict | None:
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
   *, require_followed_release: bool = False,
+  image_digest: str | None = None,
   publish: Callable[[], None] | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
         expected_sha, operation, replacing=replacing,
-        require_followed_release=require_followed_release, publish=publish,
+        require_followed_release=require_followed_release,
+        image_digest=image_digest, publish=publish,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -1063,6 +1065,7 @@ async def _request_self_hosted_rebuild(
   # replacement's success may retire the prepared update.
   await _bind_operation(
     expected_sha, operation, replacing, require_followed_release=True,
+    image_digest=image_digest,
     publish=lambda: _write_request(expected_sha, nonce, image_digest),
   )
   return _normalize_status({

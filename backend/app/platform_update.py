@@ -4498,6 +4498,7 @@ def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
   *, replacing: dict | None = None,
   require_followed_release: bool = False,
+  image_digest: str | None = None,
   publish: Callable[[], None] | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
@@ -4511,11 +4512,13 @@ def bind_update_operation(
 
   This is the admission of a host replacement, one step under the reconcile
   lock that a Check also holds. ``require_followed_release`` admits only a
-  record that is still the release this instance follows, as the image the
-  record was prepared for: a Check that withdrew or replaced the release
-  before this lock was taken refuses it, and none can run until ``publish``
-  (the request to the host) has been made. If ``publish`` fails, the record is
-  left as it was.
+  record that is still the release this instance follows, and only as the one
+  image that ``publish`` will send: ``image_digest`` (None on Main) must be the
+  digest the record was prepared for and the digest the followed release proves
+  now. A Check that withdrew or replaced the release before this lock was
+  taken, or a preparation made again since the caller read its digest, refuses
+  it, and no Check can run until ``publish`` (the request to the host) has been
+  made. If ``publish`` fails, the record is left as it was.
   """
   bound = _valid_operation(operation)
   if bound is None:
@@ -4533,7 +4536,7 @@ def bind_update_operation(
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
       if (
-        channel is None or proven != record["image_digest"]
+        channel is None or not proven == record["image_digest"] == image_digest
         or (channel == platform_channel.STABLE and proven is None)
       ):
         raise PlatformUpdateError("update_plan_stale")
