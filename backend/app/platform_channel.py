@@ -45,18 +45,23 @@ RELEASE_FILE_URL = (
   f"https://github.com/{PLATFORM_RELEASE_REPO}/releases/latest/download/release.json"
 )
 _LOOKUP_TIMEOUT = 20
-# The release file is three short fields; anything larger is not one.
+# The release file is a few short fields; anything larger is not one.
 _RELEASE_FILE_LIMIT = 16 * 1024
 # The version is fetched as a tag name, so only a plain version tag is accepted.
 _VERSION = re.compile(r"v[0-9]+(?:\.[0-9A-Za-z-]+)*")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
+# The release file names the image the release proved as ``<image>@<digest>``.
+# Only the digest is kept: it is what the helper pulls and checks.
+_IMAGE = re.compile(rf"ghcr\.io/{re.escape(PLATFORM_RELEASE_REPO)}@(sha256:[0-9a-f]{{64}})")
 
 
 class FinishedRelease(NamedTuple):
-  """What a published release file names: its version tag and that tag's commit."""
+  """What a published release file names: its version tag, that tag's commit,
+  and the digest of the image that passed its launcher proof."""
 
   version: str
   commit: str
+  image_digest: str
 
 
 class ReleaseLookupError(Exception):
@@ -121,12 +126,15 @@ def _parse_release_file(raw: bytes) -> FinishedRelease | None:
     return None
   if not isinstance(record, dict):
     return None
-  version, commit = record.get("version"), record.get("commit")
+  version, commit, image = record.get("version"), record.get("commit"), record.get("image")
   if not (isinstance(version, str) and _VERSION.fullmatch(version)):
     return None
   if not (isinstance(commit, str) and _COMMIT.fullmatch(commit)):
     return None
-  return FinishedRelease(version, commit)
+  named = _IMAGE.fullmatch(image) if isinstance(image, str) else None
+  if not named:
+    return None
+  return FinishedRelease(version, commit, named.group(1))
 
 
 def latest_finished_release() -> FinishedRelease | None:

@@ -479,7 +479,7 @@ def test_the_workflow_publishes_only_versions_that_followers_can_read(tag, follo
   if followable:
     release.require_version_tag(tag)
     record = json.dumps(release.release_record(tag, SHA, DIGEST)).encode()
-    assert platform_channel._parse_release_file(record) == platform_channel.FinishedRelease(tag, SHA)
+    assert platform_channel._parse_release_file(record) == platform_channel.FinishedRelease(tag, SHA, DIGEST)
   else:
     with pytest.raises(release.Refused):
       release.require_version_tag(tag)

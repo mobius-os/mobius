@@ -200,6 +200,9 @@ _STABLE_FETCH_REFSPEC = f"+{_STABLE_BRANCH_HEAD}:{_STABLE_BRANCH_REF}"
 # version with the one ref it keeps under the prefix.
 _STABLE_RELEASE_REF = "refs/mobius/stable-release"
 _STABLE_VERSION_PREFIX = "refs/mobius/stable-version/"
+# The digest of the image that release proved, as the one ref under the prefix
+# whose name is the digest's hex, pointing at the release commit.
+_STABLE_IMAGE_PREFIX = "refs/mobius/stable-image/"
 # The side a parked conflict merges in may be a synthetic commit (a resolver's
 # earlier answer or a clean committed candidate). Keep the one parked side
 # reachable while it waits; the next park overwrites it.
@@ -843,6 +846,7 @@ def _plan_evidence(repo: Path) -> str:
   followed = _followed_release(repo)
   material = "\0".join((
     evidence, "release-channel", str(channel), str(followed.sha), str(followed.waiting),
+    str(followed.image_digest),
   ))
   return hashlib.sha256(material.encode()).hexdigest()
 
@@ -866,6 +870,11 @@ def _validate_update_plan(
   if not re.fullmatch(r"[0-9a-f]{40,64}", target_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+    raise PlatformUpdateError("update_plan_invalid")
+  # The plan for a Stable release names the image that release proved. A plan
+  # without it, or with another, is refused whatever id it carries.
+  proven = release_image_digest(target_sha, repo)
+  if proven and image_digest != proven:
     raise PlatformUpdateError("update_plan_invalid")
   evidence = _plan_evidence(repo)
   if plan_id != _update_plan_id(
@@ -1780,6 +1789,10 @@ class FollowedRelease(NamedTuple):
   # ``sha`` is then the installed release, so nothing is available and
   # nothing fails.
   waiting: str | None = None
+  # On Stable, the digest of the image the release proved; Review, the plan and
+  # the replacement request carry it, so the install is that image and not
+  # whatever its commit tag names later. None on Main and while waiting.
+  image_digest: str | None = None
 
 
 def _followed_release(repo: Path) -> FollowedRelease:
@@ -1799,12 +1812,28 @@ def _followed_release(repo: Path) -> FollowedRelease:
   if channel is None:
     return FollowedRelease(installed, "channel_record_unreadable")
   release = _rev(repo, _STABLE_RELEASE_REF) or None
-  waiting = _stable_wait_reason(repo, release, installed)
-  return FollowedRelease(installed if waiting else release, waiting)
+  digest = _stable_release_image_digest(repo)
+  waiting = _stable_wait_reason(repo, release, installed, digest)
+  if waiting:
+    return FollowedRelease(installed, waiting)
+  return FollowedRelease(release, None, digest)
+
+
+def release_image_digest(target_sha: str, repo: Path = PLATFORM_REPO) -> str | None:
+  """The proven image digest the followed Stable release carries, when
+  ``target_sha`` is that release; None on Main and for any other target.
+
+  The one answer Review, Apply and the replacement request share, so a plan
+  that names the followed release must name its image too.
+  """
+  if followed_channel() != platform_channel.STABLE:
+    return None
+  followed = _followed_release(repo)
+  return followed.image_digest if followed.sha == target_sha else None
 
 
 def _stable_wait_reason(
-  repo: Path, release: str | None, installed: str | None,
+  repo: Path, release: str | None, installed: str | None, image_digest: str | None,
 ) -> str | None:
   """Why the newest finished Stable release is not offered; None when it is.
 
@@ -1813,6 +1842,10 @@ def _stable_wait_reason(
   """
   if not release:
     return "no_finished_release"
+  # A release is installed as the image it proved; one whose image is not
+  # recorded has nothing safe to install.
+  if not image_digest:
+    return "release_image_unknown"
   if not _on_first_parent_chain(repo, release, _rev(repo, _STABLE_BRANCH_REF)):
     return "release_not_on_stable"
   # A release that lacks installed official code would pair this source with
@@ -1858,6 +1891,20 @@ def _stable_release_version(repo: Path) -> str | None:
     _STABLE_VERSION_PREFIX, repo=repo, check=False,
   ).stdout.split()
   return names[0].removeprefix(_STABLE_VERSION_PREFIX) if len(names) == 1 else None
+
+
+def _stable_release_image_digest(repo: Path) -> str | None:
+  """The image digest recorded for the release ``_STABLE_RELEASE_REF`` points at."""
+  release = _rev(repo, _STABLE_RELEASE_REF)
+  if not release:
+    return None
+  names = _git(
+    "for-each-ref", "--points-at", release, "--format=%(refname)",
+    _STABLE_IMAGE_PREFIX, repo=repo, check=False,
+  ).stdout.split()
+  if len(names) != 1:
+    return None
+  return "sha256:" + names[0].removeprefix(_STABLE_IMAGE_PREFIX)
 
 
 def _newest_stable_release(repo: Path) -> platform_channel.FinishedRelease | None:
@@ -1922,29 +1969,36 @@ def _record_stable_release(
   ``stable`` and carries what is installed is judged on every read
   (``_stable_wait_reason``), so status needs no network.
 
-  ``_STABLE_RELEASE_REF`` alone is the decision, and its change is the first
-  and only step that can fail the check: a release that cannot be recorded or
-  withdrawn must not look decided, so the error surfaces and the version names
-  are left as they were, still describing the release the ref names. The
-  version names that follow only label it; leftovers are cleared by the next
-  check.
+  ``_STABLE_RELEASE_REF`` alone is the decision. Its change is the step that
+  fails the check when it cannot be made: a release that cannot be recorded or
+  withdrawn must not look decided, so the error surfaces and the version and
+  image names are left as they were, still describing the release the ref
+  names. The image name for a new release is added first, beside the old one
+  (a name counts only while it points at the release commit), and the names
+  that no longer belong are cleared after; leftovers go at the next check.
   """
   named = f"{_STABLE_VERSION_PREFIX}{release.version}" if release else None
   if named and _rev(repo, named) != release.commit:
     log.warning("platform: release %s moved while it was fetched", release.version)
     named = None
+  image = (
+    f"{_STABLE_IMAGE_PREFIX}{release.image_digest.removeprefix('sha256:')}"
+    if named else None
+  )
   try:
     if named:
+      _git("update-ref", image, release.commit, repo=repo)
       _git("update-ref", _STABLE_RELEASE_REF, release.commit, repo=repo)
     elif _rev(repo, _STABLE_RELEASE_REF):
       _git("update-ref", "-d", _STABLE_RELEASE_REF, repo=repo)
   except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
     raise PlatformUpdateError("release_record_failed") from exc
   names = _git(
-    "for-each-ref", "--format=%(refname)", _STABLE_VERSION_PREFIX, repo=repo,
+    "for-each-ref", "--format=%(refname)",
+    _STABLE_VERSION_PREFIX, _STABLE_IMAGE_PREFIX, repo=repo,
   ).stdout.split()
   for other in names:
-    if other != named:
+    if other not in (named, image):
       _git("update-ref", "-d", other, repo=repo, check=False)
 
 
@@ -7001,11 +7055,12 @@ def _platform_update_preview_unlocked(
     if _rev(repo, target_sha) != target_sha:
       raise PlatformUpdateError("image_release_source_unavailable")
   local = local_sha
-  target = (
-    _rev(repo, target_sha) if target_sha else _followed_release(repo).sha
-  ) or None
+  followed = None if target_sha else _followed_release(repo)
+  target = (_rev(repo, target_sha) if target_sha else followed.sha) or None
   if not target:
     raise PlatformUpdateError("platform_target_unavailable")
+  if followed and image_digest is None:
+    image_digest = followed.image_digest
   available = not _is_ancestor(repo, target, local)
   if not available:
     preview = empty_platform_update_preview(

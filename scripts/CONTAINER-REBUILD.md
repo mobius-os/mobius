@@ -591,10 +591,19 @@ version 2 (`request_versions`); `deployment/self-hosted-helper.required`
 revision 1 asks older installations to reinstall it. Installing the launcher
 once makes later worker changes arrive with updates (see above).
 
+A release on the Stable channel is installed as the image it proved. Its
+request is version 3: version 2 plus `image_digest`, the digest recorded in the
+release's `release.json`. The app sends it only to a helper that advertises
+version 3, and the worker then pulls `ghcr.io/mobius-os/mobius@<digest>` and
+tags it as the commit's image, because the commit's `sha-<sha>` tag can be
+rebuilt after the release's proof.
+
 The worker:
 
-1. checks Docker free space and pulls `ghcr.io/mobius-os/mobius:sha-<sha>`;
-2. verifies the image source, revision, and amd64 architecture;
+1. checks Docker free space and pulls `ghcr.io/mobius-os/mobius:sha-<sha>`
+   (or, for a version 3 request, the image of the request's digest);
+2. verifies the image source, revision, and amd64 architecture (and, for a
+   version 3 request, that the image carries the requested digest);
 3. returns `no_change` without disturbing chats if that exact image is already
    live and its protected runtime comes directly from the image;
 4. opens a root-owned one-boot cutover challenge, then asks the running worker

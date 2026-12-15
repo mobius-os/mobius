@@ -34,6 +34,10 @@ from .test_platform_update import (
 )
 
 
+# The image digest the launcher proof recorded for a release.
+DIGEST = "sha256:" + "1" * 64
+
+
 @pytest.fixture
 def published(tmp_path, monkeypatch):
   """Isolated records, and the release GitHub publishes: ``published["release"]``.
@@ -111,7 +115,7 @@ def test_no_channel_record_follows_main_exactly_as_before(clone_env, published):
 def test_choosing_main_again_offers_the_newest_main_commit(clone_env, published):
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
-  published["release"] = FinishedRelease("v1.0.0", _release_on_stable(origin, "v1.0.0"))
+  published["release"] = FinishedRelease("v1.0.0", _release_on_stable(origin, "v1.0.0"), DIGEST)
   newest = _advance_origin(origin, edits={"release.txt": "newest main\n"})
   _follow_stable()
   assert pu.check_for_updates(platform)["checked_target_sha"] == published["release"].commit
@@ -129,7 +133,7 @@ def test_stable_offers_the_finished_release_not_the_newest_main_commit(
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _advance_origin(origin, edits={"release.txt": "not released yet\n"})
   _follow_stable()
 
@@ -149,7 +153,7 @@ def test_stable_offers_the_finished_release_not_the_newest_main_commit(
 
   _advance_origin(origin, edits={"release.txt": "the next release\n"})
   following = _release_on_stable(origin, "v1.1.0")
-  published["release"] = FinishedRelease("v1.1.0", following)
+  published["release"] = FinishedRelease("v1.1.0", following, DIGEST)
 
   followed = pu.check_for_updates(platform)
 
@@ -185,7 +189,7 @@ def test_a_draft_or_unpublished_release_is_ignored(clone_env, published):
   finished = _release_on_stable(origin, "v1.0.0")
   _advance_origin(origin, edits={"release.txt": "still a draft\n"})
   draft = _release_on_stable(origin, "v1.1.0")  # on stable and tagged, not published
-  published["release"] = FinishedRelease("v1.0.0", finished)
+  published["release"] = FinishedRelease("v1.0.0", finished, DIGEST)
   _follow_stable()
 
   status = pu.check_for_updates(platform)
@@ -210,7 +214,7 @@ def test_a_release_off_stables_first_parent_chain_is_refused(clone_env, publishe
   work = origin.parent / "origin-work"
   _git(work, "tag", "v1.0.0", shipped)
   _git(work, "push", "-q", "origin", "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", shipped)
+  published["release"] = FinishedRelease("v1.0.0", shipped, DIGEST)
   _follow_stable()
 
   status = pu.check_for_updates(platform)
@@ -227,7 +231,7 @@ def test_a_release_file_naming_another_commit_than_its_tag_is_ignored(
   origin, platform = clone_env
   shipped = _advance_origin(origin, edits={"release.txt": "shipped\n"})
   _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", shipped)
+  published["release"] = FinishedRelease("v1.0.0", shipped, DIGEST)
   _follow_stable()
 
   status = pu.check_for_updates(platform)
@@ -252,7 +256,7 @@ def test_an_origin_that_lacks_the_release_waits_instead_of_failing_every_check(
   else:
     commit = shipped
     _git(origin, "update-ref", "refs/tags/v1.0.0", shipped)
-  published["release"] = FinishedRelease("v1.0.0", commit)
+  published["release"] = FinishedRelease("v1.0.0", commit, DIGEST)
   _follow_stable()
 
   status = pu.check_for_updates(platform)
@@ -264,7 +268,7 @@ def test_an_origin_that_lacks_the_release_waits_instead_of_failing_every_check(
   # Once origin carries the release, the next check follows it.
   _git(origin, "update-ref", "-d", "refs/tags/v1.0.0", check=False)
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
 
   assert pu.check_for_updates(platform)["checked_target_sha"] == release
 
@@ -273,7 +277,7 @@ def test_an_annotated_release_tag_is_followed_by_its_commit(clone_env, published
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0", annotated=True)
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _follow_stable()
 
   status = pu.check_for_updates(platform)
@@ -288,7 +292,7 @@ def test_installed_code_the_stable_release_lacks_waits_instead_of_downgrading(
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   older = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", older)
+  published["release"] = FinishedRelease("v1.0.0", older, DIGEST)
   ahead = _advance_origin(origin, edits={"release.txt": "ahead of stable\n"})
   assert pu.reconcile_clone(platform).status == "updated"  # installed from main
   _follow_stable()
@@ -306,7 +310,7 @@ def test_installed_code_the_stable_release_lacks_waits_instead_of_downgrading(
   assert pu.applied_release_sha(platform) == ahead
 
   carrying = _release_on_stable(origin, "v1.1.0")  # merges the installed commit
-  published["release"] = FinishedRelease("v1.1.0", carrying)
+  published["release"] = FinishedRelease("v1.1.0", carrying, DIGEST)
 
   offered = pu.check_for_updates(platform)
 
@@ -340,7 +344,7 @@ def test_an_origin_that_cannot_be_asked_fails_the_check_and_keeps_the_followed_r
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _follow_stable()
   assert pu.check_for_updates(platform)["checked_target_sha"] == release
   refs = _refs(platform)
@@ -359,7 +363,7 @@ def test_a_withdrawal_that_cannot_be_recorded_fails_the_check_and_changes_nothin
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _follow_stable()
   assert pu.check_for_updates(platform)["release_channel"] == _channel("stable", "v1.0.0")
   refs = _refs(platform)
@@ -386,13 +390,13 @@ def test_a_stable_fetch_that_cannot_complete_moves_no_ref(clone_env, published):
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   first = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", first)
+  published["release"] = FinishedRelease("v1.0.0", first, DIGEST)
   _follow_stable()
   pu.check_for_updates(platform)
   refs = _refs(platform)
   _advance_origin(origin, edits={"release.txt": "the next release\n"})
   following = _release_on_stable(origin, "v1.1.0")
-  published["release"] = FinishedRelease("v1.1.0", following)
+  published["release"] = FinishedRelease("v1.1.0", following, DIGEST)
   # The new version's destination is locked; origin/main and origin/stable
   # would otherwise advance before that ref fails.
   (platform / ".git" / "refs" / "mobius" / "stable-version" / "v1.1.0.lock").write_text("")
@@ -485,18 +489,81 @@ def test_an_old_rollback_is_repair_only_when_the_followed_release_carries_it(
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   older = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", older)
+  published["release"] = FinishedRelease("v1.0.0", older, DIGEST)
   failed = _rolled_back_on_main(origin, platform)
   _follow_stable()
 
   assert pu.check_for_updates(platform)["state"] == "available"  # v1.0.0 lacks it
 
-  published["release"] = FinishedRelease("v1.1.0", _release_on_stable(origin, "v1.1.0"))
+  published["release"] = FinishedRelease("v1.1.0", _release_on_stable(origin, "v1.1.0"), DIGEST)
   carried = pu.check_for_updates(platform)
 
   assert carried["state"] == "rolled_back"
   assert carried["available"] is True
   assert carried["rollback_target_sha"] == failed
+
+
+def test_stable_carries_the_digest_its_release_proved_into_status_and_the_plan(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  _follow_stable()
+
+  pu.check_for_updates(platform)
+  preview = pu.platform_update_preview(platform)
+
+  assert pu.release_image_digest(release, platform) == DIGEST
+  assert preview["image_digest"] == DIGEST
+  assert preview["plan_id"] == pu._update_plan_id(
+    preview["current_sha"], release, DIGEST, evidence=pu._plan_evidence(platform),
+  )
+  # The plan is for that image: without it, or with another, nothing applies.
+  for wrong in (None, "sha256:" + "2" * 64):
+    with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+      pu.reviewed_container_rebuild_plan(
+        plan_id=pu._update_plan_id(
+          preview["current_sha"], release, wrong, evidence=pu._plan_evidence(platform),
+        ),
+        current_sha=preview["current_sha"], target_sha=release, image_digest=wrong,
+      )
+  # Main has no proven image.
+  pu.set_release_channel(platform_channel.MAIN, platform)
+  assert pu.release_image_digest(release, platform) is None
+  assert pu.platform_update_preview(platform)["image_digest"] is None
+
+
+def test_a_release_whose_image_is_not_recorded_is_not_offered(clone_env, published):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  _follow_stable()
+  pu.check_for_updates(platform)
+  _git(platform, "update-ref", "-d", pu._STABLE_IMAGE_PREFIX + DIGEST.removeprefix("sha256:"))
+
+  status = pu.platform_status(platform)
+
+  assert status["release_channel"]["waiting"] == "release_image_unknown"
+  assert status["available"] is False
+
+
+def test_a_new_digest_for_the_followed_release_replaces_the_old_one(clone_env, published):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  _follow_stable()
+  rebuilt = "sha256:" + "3" * 64
+  for digest in (DIGEST, rebuilt):
+    published["release"] = FinishedRelease("v1.0.0", release, digest)
+    pu.check_for_updates(platform)
+
+    assert pu.release_image_digest(release, platform) == digest
+    assert _git(
+      platform, "for-each-ref", "--format=%(refname)", pu._STABLE_IMAGE_PREFIX,
+    ).stdout.split() == [pu._STABLE_IMAGE_PREFIX + digest.removeprefix("sha256:")]
 
 
 def test_a_waiting_check_leaves_the_installed_release_marker_where_it_was(
@@ -571,7 +638,7 @@ async def test_a_plan_reviewed_on_one_channel_cannot_be_applied_on_the_other(
 ):
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
-  published["release"] = FinishedRelease("v1.0.0", _release_on_stable(origin, "v1.0.0"))
+  published["release"] = FinishedRelease("v1.0.0", _release_on_stable(origin, "v1.0.0"), DIGEST)
   _advance_origin(origin, edits={"release.txt": "not released yet\n"})
   platform_channel.write_channel(reviewed_on)
   pu.check_for_updates(platform)
@@ -596,7 +663,7 @@ async def test_a_followed_release_that_moves_after_review_makes_the_plan_stale(
   finished = _release_on_stable(origin, "v1.0.0")
   _advance_origin(origin, edits={"release.txt": "the next release\n"})
   following = _release_on_stable(origin, "v1.1.0")  # still a draft
-  published["release"] = FinishedRelease("v1.0.0", finished)
+  published["release"] = FinishedRelease("v1.0.0", finished, DIGEST)
   _follow_stable()
   pu.check_for_updates(platform)
   reviewed = pu.platform_update_preview(platform)
@@ -604,7 +671,7 @@ async def test_a_followed_release_that_moves_after_review_makes_the_plan_stale(
   stable = pu._rev(platform, pu._STABLE_BRANCH_REF)
 
   published["release"] = (
-    None if moved == "withdrawn" else FinishedRelease("v1.1.0", following)
+    None if moved == "withdrawn" else FinishedRelease("v1.1.0", following, DIGEST)
   )
   pu.check_for_updates(platform)  # a scheduled check between Review and Apply
 
@@ -629,7 +696,7 @@ async def test_a_reviewed_stable_update_reaches_no_network(
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _follow_stable()
   pu.check_for_updates(platform)
   plan = _reviewed_plan(pu.platform_update_preview(platform))
@@ -705,7 +772,7 @@ def _shallow_install_following_stable(tmp_path: Path, origin: Path, published) -
   _write_frontend_build(platform)
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
   release = _release_on_stable(origin, "v1.0.0")
-  published["release"] = FinishedRelease("v1.0.0", release)
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
   _follow_stable()
   assert pu._is_shallow(platform)
   assert app_git._shallow_boundary_commits(platform) == [installed]
@@ -959,7 +1026,7 @@ def _github_answers(monkeypatch, status: int, body: bytes = b"") -> None:
 def test_the_published_release_file_names_the_finished_release(monkeypatch):
   _github_answers(monkeypatch, 200, json.dumps(_RELEASE_FILE).encode())
 
-  assert platform_channel.latest_finished_release() == FinishedRelease("v1.2.3", "a" * 40)
+  assert platform_channel.latest_finished_release() == FinishedRelease("v1.2.3", "a" * 40, DIGEST)
 
 
 def test_no_published_release_is_no_finished_release(monkeypatch):
@@ -976,6 +1043,10 @@ def test_no_published_release_is_no_finished_release(monkeypatch):
   json.dumps({**_RELEASE_FILE, "version": "main"}).encode(),
   json.dumps({**_RELEASE_FILE, "commit": "main"}).encode(),
   json.dumps({"version": "v1.2.3"}).encode(),
+  json.dumps({k: v for k, v in _RELEASE_FILE.items() if k != "image"}).encode(),
+  json.dumps({**_RELEASE_FILE, "image": "ghcr.io/mobius-os/mobius:sha-" + "a" * 40}).encode(),
+  json.dumps({**_RELEASE_FILE, "image": "ghcr.io/elsewhere/mobius@" + DIGEST}).encode(),
+  json.dumps({**_RELEASE_FILE, "image": "ghcr.io/mobius-os/mobius@sha256:abc"}).encode(),
 ])
 def test_a_published_release_without_a_readable_release_file_is_not_finished(
   monkeypatch, record,
