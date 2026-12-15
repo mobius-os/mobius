@@ -4840,8 +4840,12 @@ export default function ChatView({
   // still in an unanswered entry.
   const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
     // A turn the answers start lands at the real tail, as a composer send does.
-    const latestFailure = await installLatestBeforeSend()
-    if (latestFailure) throw new Error(latestFailure)
+    // Awaited only from a detached window: an attached Submit folds in the
+    // press's own frame.
+    if (hasUnloadedNewerRef.current) {
+      const latestFailure = await installLatestBeforeSend()
+      if (latestFailure) throw new Error(latestFailure)
+    }
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
     endEntryHoldForSubmit()
@@ -4895,7 +4899,7 @@ export default function ChatView({
     onOwnerActivityRef.current?.()
     return data
   }, [chatId, applyOwnerProjection, commitMessages, readOwnerRequests, readAnswersRecorded, attachStartedTurn, bridgeHook, setServerRunningState, resumeFollowAfterEntryAnswer, endEntryHoldForSubmit,
-    installLatestBeforeSend])
+    hasUnloadedNewerRef, installLatestBeforeSend])
 
   // What the owner typed or attached for a request closed under them (by
   // another tab or participant, or the agent) joins the message box, after
