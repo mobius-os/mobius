@@ -353,6 +353,152 @@ def test_an_origin_that_cannot_be_asked_fails_the_check_and_keeps_the_followed_r
   assert pu.platform_status(platform)["checked_target_sha"] == release
 
 
+def test_a_withdrawal_that_cannot_be_recorded_fails_the_check_and_changes_nothing(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release)
+  _follow_stable()
+  assert pu.check_for_updates(platform)["release_channel"] == _channel("stable", "v1.0.0")
+  refs = _refs(platform)
+  published["release"] = None  # withdrawn
+  lock = platform / ".git" / "refs" / "mobius" / "stable-release.lock"
+  lock.write_text("")  # what a concurrent writer of that ref leaves while it works
+
+  with pytest.raises(pu.PlatformUpdateError, match="release_record_failed"):
+    pu.check_for_updates(platform)
+
+  # One decision: the release and its version are both still the old ones, so
+  # status and a plan validated now agree with each other.
+  assert _refs(platform) == refs
+  assert pu.platform_status(platform)["release_channel"] == _channel("stable", "v1.0.0")
+
+  lock.unlink()
+  withdrawn = pu.check_for_updates(platform)
+
+  assert withdrawn["release_channel"] == _channel("stable", waiting="no_finished_release")
+  assert withdrawn["available"] is False
+
+
+def test_a_stable_fetch_that_cannot_complete_moves_no_ref(clone_env, published):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  first = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", first)
+  _follow_stable()
+  pu.check_for_updates(platform)
+  refs = _refs(platform)
+  _advance_origin(origin, edits={"release.txt": "the next release\n"})
+  following = _release_on_stable(origin, "v1.1.0")
+  published["release"] = FinishedRelease("v1.1.0", following)
+  # The new version's destination is locked; origin/main and origin/stable
+  # would otherwise advance before that ref fails.
+  (platform / ".git" / "refs" / "mobius" / "stable-version" / "v1.1.0.lock").write_text("")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_fetch_failed"):
+    pu.check_for_updates(platform)
+
+  assert _refs(platform) == refs
+
+
+@pytest.fixture
+def host_helper(tmp_path, monkeypatch):
+  """A host replacement helper's control folder, idle, as install-rebuild-helper
+  leaves it. ``deployment_control`` reads it under the data directory."""
+  from app import deployment_control
+
+  control = tmp_path / "mobius-rebuild"
+  (control / "inbox").mkdir(parents=True)
+  monkeypatch.setattr(deployment_control, "_control_dir", lambda: control)
+
+  def status(state: str) -> None:
+    (control / "status.json").write_text(json.dumps({"state": state}))
+
+  status("idle")
+  return SimpleNamespace(inbox=control / "inbox", status=status, control=control)
+
+
+def test_a_channel_switch_is_allowed_while_the_host_helper_is_idle(
+  clone_env, published, host_helper,
+):
+  _origin, platform = clone_env
+
+  pu.set_release_channel(platform_channel.STABLE, platform)
+
+  assert platform_channel.read_channel() == platform_channel.STABLE
+
+
+@pytest.mark.parametrize("held", ["queued_request", "running", "needs_recovery", "unreadable"])
+def test_a_channel_switch_is_refused_while_a_container_replacement_is_open(
+  clone_env, published, host_helper, held,
+):
+  """The container-only bridge writes a Main request and no update record,
+  so only the host helper's inbox and status show it."""
+  _origin, platform = clone_env
+  if held == "queued_request":
+    (host_helper.inbox / "request.json").write_text(
+      json.dumps({"version": 1, "expected_sha": "a" * 40}),
+    )
+  elif held == "unreadable":
+    (host_helper.control / "status.json").write_text("{")
+  else:
+    host_helper.status("replacing" if held == "running" else "needs_recovery")
+
+  with pytest.raises(pu.PlatformUpdateError, match="channel_switch_replacement_in_progress"):
+    pu.set_release_channel(platform_channel.STABLE, platform)
+
+  assert not platform_channel.STATE_PATH.exists()
+
+
+def _rolled_back_on_main(origin, platform):
+  """Main's Apply rolled back: the flag names a main commit that never landed."""
+  failed = _advance_origin(origin, edits={"release.txt": "a release that failed\n"})
+  pu._write_rolled_back_flag(failed, "import probe failed")
+  return failed
+
+
+def test_an_old_rollback_is_not_repair_for_a_channel_with_no_finished_release(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  _rolled_back_on_main(origin, platform)
+  published["release"] = None
+  assert pu.check_for_updates(platform)["state"] == "rolled_back"  # Main: as before
+
+  pu.platform_channel.write_channel(platform_channel.STABLE)
+  status = pu.check_for_updates(platform)
+  preview = pu.platform_update_preview(platform)
+
+  assert status["release_channel"] == _channel("stable", waiting="no_finished_release")
+  assert status["state"] == "up_to_date"
+  assert status["available"] is preview["available"] is False
+  # The history stays for the owner and for a return to Main.
+  assert status["rollback_target_sha"] is None
+  assert pu.ROLLED_BACK_FLAG.exists()
+
+
+def test_an_old_rollback_is_repair_only_when_the_followed_release_carries_it(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  older = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", older)
+  failed = _rolled_back_on_main(origin, platform)
+  _follow_stable()
+
+  assert pu.check_for_updates(platform)["state"] == "available"  # v1.0.0 lacks it
+
+  published["release"] = FinishedRelease("v1.1.0", _release_on_stable(origin, "v1.1.0"))
+  carried = pu.check_for_updates(platform)
+
+  assert carried["state"] == "rolled_back"
+  assert carried["available"] is True
+  assert carried["rollback_target_sha"] == failed
+
+
 def test_a_waiting_check_leaves_the_installed_release_marker_where_it_was(
   clone_env, published,
 ):

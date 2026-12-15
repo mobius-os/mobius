@@ -104,6 +104,13 @@ _PLAN_ERROR_MESSAGES = {
   "channel_switch_update_in_progress": (
     "An update is in progress. Finish or cancel it before changing the release channel."
   ),
+  "channel_switch_replacement_in_progress": (
+    "A container replacement is queued or running. Wait for it to end before "
+    "changing the release channel."
+  ),
+  "release_record_failed": (
+    "The release this check found could not be recorded. Try the check again."
+  ),
   "channel_switch_busy": (
     "Möbius is busy with an update task. Wait a moment, then choose the channel again."
   ),

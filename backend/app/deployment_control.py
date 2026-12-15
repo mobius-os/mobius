@@ -537,6 +537,26 @@ def _read_host_status() -> dict[str, Any]:
   return value
 
 
+def host_replacement_open() -> bool:
+  """Whether the host helper holds a container replacement that has not ended.
+
+  A request in the inbox, a running operation and one that needs recovery all
+  count, whoever wrote the request: Settings, or the container-only bridge
+  ``scripts/request-container-upgrade.py``, which records no update of its own.
+  An install without the helper holds none; status that exists but cannot be
+  read is unknown, and unknown counts as open.
+  """
+  if not _configured():
+    return False
+  if (_inbox_dir() / "request.json").exists():
+    return True
+  try:
+    state = str(_read_host_status().get("state") or "idle")
+  except DeploymentControlError:
+    return True
+  return state in (_ACTIVE_STATES | _UNRESOLVED_STATES)
+
+
 def _required_helper_protocol(
   target_sha: str | None = None, repo: Path | None = None,
 ) -> int | None:

@@ -1198,10 +1198,13 @@ def boot_guard_clean_served_tree(repo: Path = PLATFORM_REPO) -> str:
 def _fetch(repo: Path = PLATFORM_REPO, *refspecs: str) -> bool:
   """Bounded ``git fetch`` from origin; False (offline, unreachable, or hung) is
   non-fatal — the caller keeps serving the current clone. Explicit refspecs
-  refresh exactly those refs even on a clone with stale local fetch settings."""
+  refresh exactly those refs even on a clone with stale local fetch settings.
+  The refs move together or not at all: a failed update of one (a locked ref)
+  must not leave ``origin/main`` and the Stable refs from different moments,
+  for status and review to read as one official history."""
   try:
     proc = _git(
-      "fetch", "--no-tags", "origin", *refspecs,
+      "fetch", "--atomic", "--no-tags", "origin", *refspecs,
       repo=repo, check=False, timeout=_FETCH_TIMEOUT,
     )
     return proc.returncode == 0
@@ -1918,15 +1921,25 @@ def _record_stable_release(
   forgotten like one that was never published. Whether the commit is on
   ``stable`` and carries what is installed is judged on every read
   (``_stable_wait_reason``), so status needs no network.
+
+  ``_STABLE_RELEASE_REF`` alone is the decision, and its change is the first
+  and only step that can fail the check: a release that cannot be recorded or
+  withdrawn must not look decided, so the error surfaces and the version names
+  are left as they were, still describing the release the ref names. The
+  version names that follow only label it; leftovers are cleared by the next
+  check.
   """
   named = f"{_STABLE_VERSION_PREFIX}{release.version}" if release else None
   if named and _rev(repo, named) != release.commit:
     log.warning("platform: release %s moved while it was fetched", release.version)
     named = None
-  if named:
-    _git("update-ref", _STABLE_RELEASE_REF, release.commit, repo=repo)
-  else:
-    _git("update-ref", "-d", _STABLE_RELEASE_REF, repo=repo, check=False)
+  try:
+    if named:
+      _git("update-ref", _STABLE_RELEASE_REF, release.commit, repo=repo)
+    elif _rev(repo, _STABLE_RELEASE_REF):
+      _git("update-ref", "-d", _STABLE_RELEASE_REF, repo=repo)
+  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+    raise PlatformUpdateError("release_record_failed") from exc
   names = _git(
     "for-each-ref", "--format=%(refname)", _STABLE_VERSION_PREFIX, repo=repo,
   ).stdout.split()
@@ -6106,8 +6119,9 @@ def set_release_channel(channel: str, repo: Path = PLATFORM_REPO) -> None:
   Nothing is fetched, installed or removed: the running code stays, and the
   next check compares it with the new channel's release (forward only, see
   ``_followed_release``). Refused while an update is in progress, which was
-  reviewed against the other channel's release, and while the updater is at
-  work (a check, a review or an Apply holds its lock). A plan that was only
+  reviewed against the other channel's release, while the host helper holds a
+  container replacement (queued, running or needing recovery), and while the
+  updater is at work (a check, a review or an Apply holds its lock). A plan that was only
   reviewed becomes stale instead (``_plan_evidence``).
   """
   # A hosted instance takes its release from the account service, which
@@ -6123,6 +6137,13 @@ def set_release_channel(channel: str, repo: Path = PLATFORM_REPO) -> None:
       raise PlatformUpdateError("channel_switch_busy") from exc
     if _update_in_progress(repo):
       raise PlatformUpdateError("channel_switch_update_in_progress")
+    # A container-only replacement (``scripts/request-container-upgrade.py``)
+    # moves the container to a release of main and records no update here, so
+    # the host helper's own request and status are the only evidence of it.
+    from app import deployment_control  # it imports this module
+
+    if deployment_control.host_replacement_open():
+      raise PlatformUpdateError("channel_switch_replacement_in_progress")
     platform_channel.write_channel(channel)
 
 
@@ -6513,6 +6534,19 @@ def platform_status(
     return _read_platform_status(repo, target_sha=target_sha)
 
 
+def _release_can_install(repo: Path, followed: FollowedRelease, target: str | None) -> bool:
+  """Whether the followed release can still install a rolled-back ``target``.
+
+  A waiting channel offers nothing. An unrecorded target is judged by the
+  channel alone; a recorded one must be carried by the followed release.
+  """
+  if followed.waiting or not followed.sha:
+    return False
+  if not target or not _rev(repo, target):
+    return True
+  return _is_ancestor(repo, target, followed.sha)
+
+
 def _read_platform_status(
   repo: Path, *, target_sha: str | None,
 ) -> PlatformStatus:
@@ -6527,6 +6561,8 @@ def _read_platform_status(
   conflict = CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)
   rolled_back = ROLLED_BACK_FLAG.exists()
   rollback = _read_rolled_back_flag() if rolled_back else None
+  # A managed deployment names its exact release; no channel is consulted.
+  followed = None if target_sha else _followed_release(repo)
   # A rollback flag is stale once its recorded target is already contained in
   # local main: the failed release (or an equivalent) has since landed, so there
   # is nothing left to repair. Mirror _reconcile_pass and stop projecting "needs
@@ -6534,6 +6570,13 @@ def _read_platform_status(
   # clears. This projection is read-only; check_for_updates removes the file
   # under the reconcile lock.
   if rollback and rollback.get("target") and _is_ancestor(repo, rollback["target"], local):
+    rolled_back = False
+    rollback = None
+  # Nor is a rollback repairable when the release this instance follows now
+  # cannot install its target: after a switch to a channel with no finished
+  # release, or whose release does not carry the failed one, "needs repair"
+  # would offer what Review cannot deliver. The flag stays as history.
+  if rollback and followed and not _release_can_install(repo, followed, rollback.get("target")):
     rolled_back = False
     rollback = None
   activation = _platform_activation_impact(repo, read_host=True)
@@ -6545,8 +6588,6 @@ def _read_platform_status(
   image_build_applied = serves_image_release(
     repo, served_sha, image_sha, activation=activation,
   )
-  # A managed deployment names its exact release; no channel is consulted.
-  followed = None if target_sha else _followed_release(repo)
   target = followed.sha if followed else _rev(repo, target_sha)
   if not target and not target_sha:
     raise PlatformUpdateError("platform_target_unavailable")
