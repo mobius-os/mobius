@@ -107,6 +107,52 @@ installed providers. The provider identity is the stable local app row ID
 change labels, efforts, context limits, and models, but the accepted declaration
 changes only after the normal reviewed update/Apply boundary.
 
+### Models an app adds at runtime
+
+A declaration with `"runtime_models": true` (vault-key providers only) lets
+the app add and remove models of that same provider while installed, without
+an update: a fine-tune that just finished, or a model the owner types into the
+app. Only the model rows change. The name, `base_url`, `protocol`,
+`secret_name` and `default_model` stay what the owner accepted, the relay token
+is unchanged, and opting in asks no new permission (an update could already
+change the model list). Owner-built apps take the flag with their next Apply.
+
+```
+GET   /api/auth/providers/app-<id>/runtime-models
+PUT   /api/auth/providers/app-<id>/runtime-models   {"models": [row, ...]}
+PATCH /api/auth/providers/app-<id>/runtime-models   {"upsert": [row, ...], "remove": [id, ...]}
+→ 200 {"provider": "app-<id>", "models": [row, ...], "limit": 64}
+```
+
+`PUT` makes the added set exactly `models` (`[]` clears it). `PATCH` removes
+the `remove` ids, then adds each `upsert` row or replaces the added row with
+its id in place; removing an id the app did not add is a no-op, so declared
+models leave only with an update. The response lists the added rows only; the
+model list (`GET /api/models`) shows declared models first, then added ones.
+
+- **Rows** follow the manifest's `models` rules exactly (fields, wire-id
+  pattern, label, protocol's effort scale, context and compaction limits;
+  `manifest_contract.validate_model_rows`). An id may not repeat a declared
+  model's (422) or one another provider declares or added (409). At most 64
+  added rows (422).
+- **Callers**: the app's own token (frame, service `APP_TOKEN`, or job) and the
+  owner's signed-in session. Another app, an agent or helper, an app's
+  confined agent, and a shared-browser guest get 403. An app without the flag
+  gets 409; an absent or unaccepted provider 404.
+- **Storage**: `apps.runtime_models`, platform-owned and written only by
+  `app/app_runtime_models.py` under SQLite's write lock, so concurrent writers
+  apply one after the other. It is not an app change: the bundle version does
+  not move and open frames do not reload. Uninstall keeps the rows with the
+  app (a recover brings them back); a hard purge deletes them.
+- **Registry**: a write refreshes the registry and tells open pickers
+  (`model_providers_changed`); other readers see it within the usual second.
+  Each load re-checks the stored rows, so an update that drops the flag stops
+  serving them and one that changes the protocol skips rows its effort scale
+  no longer allows. Added rows claim ids only after every app's declared
+  models have, so a colliding row is skipped alone and never evicts another
+  provider. A removed model behaves like one an update dropped: chats that
+  chose it keep the choice and ask for a current model before their next turn.
+
 The Möbius subscription models are not an app declaration. The built-in
 `mobius` provider reads `GET /v1/models` through the local identity broker;
 model changes do not require a client release. The provider identity and
@@ -173,9 +219,9 @@ removes a provider from pickers and blocks new turns without deleting chats.
   never turns Möbius on as a background-task provider; the owner chooses that.
   The preference lives in shared agent settings, so it survives any app
   install or uninstall.
-- App models are currently manifest-declared, not discovered live. An app can
-  publish an update when its upstream model list changes. A later version can
-  add an app-owned model-discovery service without changing picker consumers.
+- App models are manifest-declared, plus any rows an opted-in app adds at
+  runtime (above). The platform does not query the provider's own model list;
+  an app that wants that calls it itself and publishes the result.
 - One provider per app, one protocol per provider, and one vault key.
   OAuth, provider-specific headers, multiple endpoints per app, and further
   protocols (such as Chat Completions, which Codex no longer speaks) need

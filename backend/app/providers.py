@@ -1581,9 +1581,22 @@ class AppModelProvider(BaseProvider):
   translates Responses to Google's Gemini API for `gemini`.
   """
 
-  def __init__(self, app_id: int, declaration: dict[str, Any], consent_scope: str = ""):
+  def __init__(
+    self, app_id: int, declaration: dict[str, Any], consent_scope: str = "",
+    runtime_models: Iterable[dict[str, Any]] = (),
+  ):
     self.app_id = app_id
-    self.declaration = declaration
+    # What the owner accepted; consent and relay credentials bind to it.
+    self.accepted_declaration = declaration
+    # Rows the app added at runtime (app_runtime_models), already checked by
+    # the registry. They extend only the catalogue: name, endpoint, protocol,
+    # key and default model stay the accepted declaration's.
+    self.runtime_models = list(runtime_models)
+    # The catalogue every model reader uses: declared models, then added ones.
+    self.declaration = (
+      {**declaration, "models": [*declaration["models"], *self.runtime_models]}
+      if self.runtime_models else declaration
+    )
     # Bound to the acceptance observed by the registry. A stale provider must
     # never mint a credential for a later acceptance of the same declaration.
     self.consent_scope = consent_scope
@@ -1594,7 +1607,7 @@ class AppModelProvider(BaseProvider):
     self.runtime_kind = "claude_sdk" if self.protocol == "anthropic_messages" else "codex_sdk"
     self.cli_cmd = "claude" if self.protocol == "anthropic_messages" else "codex"
     self.switch_efforts = frozenset(
-      effort for model in declaration["models"]
+      effort for model in self.declaration["models"]
       for effort in model.get("effort_levels", [])
     ) or frozenset({"low", "medium", "high"})
 
@@ -1617,7 +1630,7 @@ class AppModelProvider(BaseProvider):
       return RelayKeyRead(None, f"{self.name} is turned off in its app.")
     # The installation whose accepted declaration this provider serves: a
     # grant given to another installation that had the same id never counts.
-    install = _usable_app_model_install(self.app_id, self.declaration, self.consent_scope)
+    install = _usable_app_model_install(self.app_id, self.accepted_declaration, self.consent_scope)
     if install is None:
       return RelayKeyRead(None, f"{self.name} is unavailable until its app's model access is accepted.")
     from app import key_vault
@@ -1919,7 +1932,7 @@ def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dic
   from app import app_consent, models
   query = db.query(models.App).options(load_only(
     models.App.id, models.App.install_id, models.App.capability_contract, models.App.manifest_url,
-    models.App.accepted_consent, models.App.project_templates_json,
+    models.App.accepted_consent, models.App.project_templates_json, models.App.runtime_models,
   )).filter(models.App.deleted_at.is_(None))
   if app_id is not None:
     query = query.filter(models.App.id == app_id)
@@ -1932,12 +1945,17 @@ def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dic
   ]
 
 
-def _usable_app_model_declarations(db, app_id: int | None = None) -> list[tuple[Any, dict, str]]:
-  """``(app_id, declaration, relay scope)`` for each app whose consent is active."""
-  return [(app.id, declaration, scope) for app, declaration, scope in _usable_app_model_rows(db, app_id)]
+def _usable_app_model_declarations(db, app_id: int | None = None) -> list[tuple[Any, dict, str, list]]:
+  """``(app_id, declaration, relay scope, runtime rows)`` for each app whose
+  consent is active; the runtime rows are those its declaration still serves."""
+  from app.app_runtime_models import servable_rows
+  return [
+    (app.id, declaration, scope, servable_rows(declaration, app.runtime_models))
+    for app, declaration, scope in _usable_app_model_rows(db, app_id)
+  ]
 
 
-def _read_app_model_declarations() -> list[tuple[Any, dict, str]] | None:
+def _read_app_model_declarations() -> list[tuple[Any, dict, str, list]] | None:
   """Accepted app model declarations as plain data; safe in a worker."""
   try:
     from app.database import SessionLocal
@@ -1980,7 +1998,7 @@ def _usable_app_model_install(
 
 
 def _apply_app_model_declarations(
-  declarations: list[tuple[Any, dict, str]] | None,
+  declarations: list[tuple[Any, dict, str, list]] | None,
 ) -> None:
   """Apply one completed load; a failed read keeps the current registry."""
   global _app_provider_sync_at
@@ -1988,12 +2006,13 @@ def _apply_app_model_declarations(
   if declarations is None:
     return
   next_ids: set[str] = set()
+  accepted: list[tuple[Any, dict, str, list]] = []
   # Built-in, Möbius and earlier apps' declared ids collide, exactly as for the
   # Möbius catalogue. Claude/Codex discovery does not: an id both list is
   # shared by (provider, model), so registration never depends on discovery
   # timing and an app update cannot evict a live provider and orphan its chats.
   claimed_models = _declared_model_ids(("claude", "codex", "mobius", "gemini"))
-  for app_id, declaration, consent_scope in declarations:
+  for app_id, declaration, consent_scope, runtime_rows in declarations:
     # Installed Möbius · You copies still declare the broker transport; the
     # platform's own catalogue is the Möbius provider, so the declaration is
     # inert rather than a second app-NNN provider (see manifest_contract).
@@ -2007,12 +2026,25 @@ def _apply_app_model_declarations(
     if len(model_ids) != len(models) or any(mid in claimed_models for mid in model_ids):
       _model_registry_log.warning("app model provider %s has colliding model ids", provider_id)
       continue
-    next_ids.add(provider_id)
     claimed_models.update(model_ids)
+    accepted.append((app_id, declaration, consent_scope, runtime_rows))
+  # Runtime rows claim ids only after every reviewed declaration has: one
+  # app's added model never evicts another app's declared one, and a
+  # colliding row is skipped alone rather than taking its provider down.
+  for app_id, declaration, consent_scope, runtime_rows in accepted:
+    provider_id = f"app-{app_id}"
+    added = []
+    for row in runtime_rows:
+      if row["id"] in claimed_models:
+        _model_registry_log.warning("app model provider %s: added model id %s collides", provider_id, row["id"])
+        continue
+      claimed_models.add(row["id"])
+      added.append(row)
+    next_ids.add(provider_id)
     current = PROVIDERS.get(provider_id)
-    if (not isinstance(current, AppModelProvider) or current.declaration != declaration
-        or current.consent_scope != consent_scope):
-      PROVIDERS[provider_id] = AppModelProvider(app_id, declaration, consent_scope)
+    if (not isinstance(current, AppModelProvider) or current.accepted_declaration != declaration
+        or current.runtime_models != added or current.consent_scope != consent_scope):
+      PROVIDERS[provider_id] = AppModelProvider(app_id, declaration, consent_scope, added)
       _model_registry_cache.pop(provider_id, None)
     DEFAULT_MODELS[provider_id] = declaration["default_model"]
     DEFAULT_BACKGROUND_MODELS[provider_id] = declaration["default_model"]

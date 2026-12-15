@@ -8313,6 +8313,20 @@ def _close_legacy_owner_cards(eng) -> dict[str, int]:
   return counts
 
 
+def _add_app_runtime_models(eng) -> None:
+  """Model rows an app adds to its accepted model provider while installed
+  (app_runtime_models.py). Existing apps start with none. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "apps" not in set(inspector.get_table_names()):
+    return
+  if "runtime_models" in {c["name"] for c in inspector.get_columns("apps")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8469,6 +8483,7 @@ _SCHEMA_MIGRATIONS = (
   ("0132_owner_input_muted_revision", _add_owner_input_muted_revision),
   ("0133_owner_block_site", _backfill_owner_block_site),
   ("0134_close_legacy_owner_cards", _close_legacy_owner_cards),
+  ("0135_app_runtime_models", _add_app_runtime_models),
 )
 
 
