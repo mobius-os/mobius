@@ -1394,7 +1394,7 @@ def test_commit_separates_staging_from_launcher_publication():
 
 def test_new_worker_revision_exceeds_every_published_revision():
     # Unreleased review heads used revisions 12 and 13, #1806 released 14 and
-    # #2541 released 15. The checkout must be strictly newer, or a host holding
+    # #1837 released 15. The checkout must be strictly newer, or a host holding
     # that high-water mark (for example a pending revision-15 candidate) would
     # refuse it. Raise `published` when a release ships a higher revision.
     published = 15
