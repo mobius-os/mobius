@@ -274,48 +274,50 @@
 .settings-provider-page > .alert,
 .settings-provider-page > [role="alert"] { margin-top: 12px; }
 
-/* Quiet, read-only effort preview inside the model button. The actual shared
-   effort stepper remains in the sheet opened by this whole button. */
+/* Read-only effort preview inside the model button: a smaller copy of the
+   shared EffortStepper (EffortStepper.css) so it reads as the same control
+   the pickers show. Keep its colours and states in step with that file. The
+   real stepper remains in the sheet opened by this whole button. */
 .settings-bg-row__effort-visual {
   position: relative;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
+  gap: 6px;
   min-width: 68px;
-  padding: 7px 3px;
+  padding: 7px 4px;
 }
 
 .settings-bg-row__effort-visual::before {
   content: '';
   position: absolute;
-  left: 6px;
-  right: 6px;
+  left: 8px;
+  right: 8px;
   top: 50%;
-  height: 1px;
-  background: var(--border);
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--accent);
   transform: translateY(-50%);
 }
 
 .settings-bg-row__effort-dot {
   position: relative;
   z-index: 1;
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  border: 1px solid var(--border);
+  border: 1px solid var(--accent);
   background: var(--surface);
 }
 
 .settings-bg-row__effort-dot--filled {
-  border-color: var(--text);
-  background: var(--text);
+  background: var(--accent);
 }
 
 .settings-bg-row__effort-dot--on {
-  transform: scale(1.35);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 16%, transparent);
+  transform: scale(1.3);
+  box-shadow: 0 0 0 2px var(--accent-dim);
 }
 
 @media (prefers-reduced-motion: reduce) {

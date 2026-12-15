@@ -6,8 +6,11 @@ import { X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { copyByteLabel, projectCopyRequest } from '../../lib/projectCopies.js'
 import './ProjectCopy.css'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 export default function ProjectCopyImport({ url, onImported, onClose }) {
+  // Window-scoped by design (PaneHost.jsx): a shared-copy link opens it before any project pane exists.
+  const windowHost = useOverlayHost('window').host
   const containerRef = useRef(null)
   const [busy, setBusy] = useState(false)
   const [saveStarted, setSaveStarted] = useState(false)
@@ -47,5 +50,5 @@ export default function ProjectCopyImport({ url, onImported, onClose }) {
         <div className="project-copy__actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="project-copy__primary" type="submit" disabled={busy || !(name ?? preview.data.name).trim()}>{busy ? 'Saving your copy…' : 'Save my copy'}</button></div>
       </form>}
     </section>
-  </div>, document.body)
+  </div>, windowHost)
 }

@@ -428,23 +428,92 @@ def test_reply_cut_by_a_mid_turn_message_branches_as_text_not_a_fork(client, aut
   assert _branch_origin(client, auth, db, source_id, "run-a1:assistant:1")["fork"] is None
 
 
-def test_branch_refuses_every_row_of_the_run_still_writing(client, auth, db):
+def test_branch_accepts_sealed_segment_but_refuses_the_run_segment_still_writing(client, auth, db):
   steered = [
     {"role": "user", "content": "Plan a trip", "cid": "u1", "ts": 1},
     {"id": "run-a1", "role": "assistant", "content": "Rome or Paris?", "ts": 2},
     {"role": "user", "content": "Rome", "cid": "u2", "ts": 3},
     {"id": "run-a2", "role": "assistant", "content": "Looking", "ts": 4},
-    {"role": "user", "content": "Cheap please", "cid": "u3", "ts": 5},
+    {"role": "user", "content": "Cheap please", "cid": "u3", "ts": 5, "steered": True},
     {"id": "run-a2:assistant:1", "role": "assistant", "content": "Still looking", "ts": 6},
   ]
   source_id = _chat(client, auth, db, steered, active_assistant_message_id="run-a2")
 
-  for through_id in ("run-a2", "run-a2:assistant:1"):
-    response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": through_id}, headers=auth)
-    assert response.status_code == 409
-    assert "still being written" in response.json()["detail"]
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2"}, headers=auth)
+  assert response.status_code == 200, response.text
+  branch = db.get(models.Chat, response.json()["id"])
+  assert [row.get("content") for row in transcript_rows.read_all(db, branch)] == [
+    "Plan a trip", "Rome or Paris?", "Rome", "Looking",
+  ]
+  assert branch.branch_origin["fork"] is None
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2:assistant:1"}, headers=auth)
+  assert response.status_code == 409
+  assert "still being written" in response.json()["detail"]
   assert client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a1"},
                      headers=auth).status_code == 200
+
+
+def test_branch_waits_for_durable_steer_append_even_after_seal_snapshot(client, auth, db):
+  # Finalize writes A1 before AppendSteeredUserMessage writes Q2. A1 is not
+  # branchable during that gap, nor when it is simply the live trailing row.
+  rows = [
+    {"role": "user", "content": "Plan a trip", "cid": "u1", "ts": 1},
+    {"id": "run-a2", "role": "assistant", "content": "Looking", "ts": 2},
+  ]
+  source_id = _chat(client, auth, db, rows, active_assistant_message_id="run-a2")
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2"}, headers=auth)
+  assert response.status_code == 409
+  assert db.query(models.Chat).count() == 1
+
+
+def test_branch_accepts_earlier_sealed_continuation_without_later_rows(client, auth, db):
+  rows = [
+    {"role": "user", "content": "Plan a trip", "cid": "u1", "ts": 1},
+    {"id": "run-a2", "role": "assistant", "content": "First", "ts": 2},
+    {"role": "user", "content": "Cheaper", "cid": "u2", "ts": 3, "steered": True},
+    {"id": "run-a2:assistant:1", "role": "assistant", "content": "Second", "ts": 4},
+    {"role": "user", "content": "Faster", "cid": "u3", "ts": 5, "steered": True},
+    {"id": "run-a2:assistant:2", "role": "assistant", "content": "Still writing", "ts": 6},
+  ]
+  source_id = _chat(client, auth, db, rows, active_assistant_message_id="run-a2")
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2:assistant:1"}, headers=auth)
+  assert response.status_code == 200, response.text
+  branch = db.get(models.Chat, response.json()["id"])
+  assert [row.get("content") for row in transcript_rows.read_all(db, branch)] == [
+    "Plan a trip", "First", "Cheaper", "Second",
+  ]
+  assert branch.branch_origin["fork"] is None
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2:assistant:2"}, headers=auth)
+  assert response.status_code == 409
+
+
+@pytest.mark.parametrize("boundary", [
+  {"role": "user", "content": "hidden helper", "hidden": True, "steered": True},
+  {"role": "user", "content": "side answer", "kind": "side_question", "steered": True},
+  {"role": "user", "content": "continuation", "kind": "wait_result", "steered": True},
+  {"role": "user", "content": "ordinary next turn"},
+])
+def test_branch_does_not_treat_a_hidden_side_or_unsteered_row_as_seal(client, auth, db, boundary):
+  rows = [
+    {"role": "user", "content": "Question", "cid": "u1", "ts": 1},
+    {"id": "run-a2", "role": "assistant", "content": "Looking", "ts": 2},
+    {**boundary, "cid": "u2", "ts": 3},
+    {"id": "run-a2:assistant:1", "role": "assistant", "content": "Still writing", "ts": 4},
+  ]
+  source_id = _chat(client, auth, db, rows, active_assistant_message_id="run-a2")
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2"}, headers=auth)
+  assert response.status_code == 409
+
+
+def test_branch_rejects_unknown_active_run_suffix_even_after_a_steer(client, auth, db):
+  rows = [
+    {"role": "user", "content": "Question", "cid": "u1", "ts": 1},
+    {"id": "run-a2:unknown", "role": "assistant", "content": "Looking", "ts": 2},
+    {"role": "user", "content": "Change", "cid": "u2", "ts": 3, "steered": True},
+  ]
+  source_id = _chat(client, auth, db, rows, active_assistant_message_id="run-a2")
+  response = client.post(f"/api/chats/{source_id}/branch", json={"through_id": "run-a2:unknown"}, headers=auth)
+  assert response.status_code == 409
 
 
 def test_branch_names_a_reply_only_by_its_stored_id(client, auth, db):
@@ -635,6 +704,8 @@ def test_codex_branch_turn_runs_on_the_source_thread_forked_through_the_reply(mo
   [(thread_id, params)] = fork_calls
   assert thread_id == "source-thread"
   assert params["lastTurnId"] == "turn-7"
+  # Only the fork's id is used, so its copied history is not returned.
+  assert params["excludeTurns"] is True
   assert params["cwd"] == "/tmp"
   # The owner thread's own options, in their wire forms.
   assert params["approvalPolicy"] == "on-request"

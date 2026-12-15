@@ -11634,6 +11634,29 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   assert not marker.exists()
 
 
+def test_status_filing_skips_a_busy_reconcile_then_files_on_a_later_read(
+  clone_env, db, chat,
+):
+  """Status files the resolver only under the reconcile lock, which every
+  binding writer holds, and never waits for it: while another reconcile
+  holds it, the binding stays and the next status read files the chat."""
+  _origin, platform = clone_env
+  target = pu.recorded_upstream_sha(platform)
+  marker = pu._completed_resolver_path(platform)
+  marker.write_text(json.dumps({"target": target, "chat_id": chat.id}))
+  pu._write_activation_marker(target, [], upstream_sha=target)
+
+  with pu._reconcile_flock():
+    busy = pu.platform_status(platform)
+  db.refresh(chat)
+  assert not busy["activation"]["required_actions"]
+  assert chat.archived_at is None and marker.exists()
+
+  pu.platform_status(platform)
+  db.refresh(chat)
+  assert chat.archived_at is not None and not marker.exists()
+
+
 _BLOB = bytes(range(256)) * 40
 
 

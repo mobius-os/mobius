@@ -14,9 +14,11 @@ test('a card is open only while it is the chat’s open question and unanswered'
   assert.equal(questionCardOpen({ type: 'text', question_id: 'q1' }, 'q1'), false)
 })
 
-test('a restart card stays open while it awaits the owner and closes once acted on', () => {
-  assert.equal(questionCardOpen({ ...card, platform_action: restart('awaiting_owner') }, null), true,
-    'a durable Restart offer stays actionable until pressed')
+test('a legacy restart card is never open; its status says how it ended', () => {
+  for (const status of ['awaiting_owner', undefined]) {
+    assert.equal(questionCardOpen({ ...card, platform_action: restart(status) }, null), false, status)
+    assert.equal(questionCardOpen({ ...card, platform_action: restart(status) }, 'q1'), false, status)
+  }
   for (const status of ['restart_requested', 'activated', 'responded', 'expired', 'failed']) {
     assert.equal(questionActionCompleted(restart(status)), true, status)
     assert.equal(questionCardOpen({ ...card, platform_action: restart(status) }, 'q1'), false, status)

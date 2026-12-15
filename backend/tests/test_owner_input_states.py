@@ -27,7 +27,8 @@ CASES = [
   for kind, cells in {
     'question': [
       ('unshown', 'answer', 409), ('offered', 'answer', 'answered'),
-      ('reworded', 'answer_old', 409), ('hidden', 'answer', 409),
+      ('reworded', 'answer_old', 409), ('reworded', 'answer', 'answered'),
+      ('hidden', 'answer', 409),
       ('answered', 'answer', 409), ('withdrawn', 'answer', 409),
       ('offered', 'update', 'open'), ('offered', 'blocks', 'open'),
       ('offered', 'withdraw', 'withdrawn'), ('offered', 'resolve', 'answered'),
@@ -137,7 +138,8 @@ def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
     assert before.shown_revision is None
   if state == 'reworded':
     assert before.shown_revision == old_revision != before.revision
-    assert f.shown(chat.id)[0]['revision'] == old_revision
+    # A reword of a shown request is offered at once at its new revision.
+    assert f.shown(chat.id)[0]['revision'] == before.revision
   if state == 'hidden':
     assert f.shown(chat.id) == []
   if state in ('answered', 'withdrawn'):
@@ -199,7 +201,9 @@ def test_state_transition_table(client, auth, chat, db, run_auth, tmp_path,
                                *(chat_row.pending_messages or [])]
                    if m.get('cid') == f'secure-input:{row.id}']
         assert len(records) == 1
-        assert records[0]['owner_block_run_id'] == f.asking_run_id(chat)
+        # Recorded at the block site frozen at the claim (no run of this chat
+        # had finished then), whatever ends later.
+        assert records[0].get('owner_block_run_id') == receipt.settlement_json.get('block_run_id') is None
         assert 'api_key' not in json.dumps(records[0])
 
 
@@ -211,9 +215,9 @@ def test_stale_batch_refuses_whole_and_still_waits(client, auth, chat, db, run_a
   before = f.request_row('first')
   assert f.edit(client, chat.id, run_auth, op='update', key='first',
                 prompt='First, revised?').status_code == 200
-  assert f.shown(chat.id)[0]['revision'] == before.revision
+  assert f.shown(chat.id)[0]['revision'] == before.revision + 1
   with SessionLocal() as s:
-    assert chat.id in requests.waiting_chat_ids(s, [chat.id])
+    assert chat.id in requests.needs_owner_chat_ids(s, [chat.id])
   refused = f.answer(client, auth, chat.id,
                      f.item('second', text='valid'),
                      f.item('first', revision=before.revision, text='stale'))
