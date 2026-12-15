@@ -1007,6 +1007,15 @@ export const api = {
         apiFetch('/auth/shell-install-pass/revoke', { method: 'POST', signal, timeoutMs })
       ),
     },
+    // One-use sign-in the desktop app carries into a locally hosted
+    // workspace's fresh window. The native window can't copy a cookie into the
+    // webview the way iOS can, so the opaque pass travels in the body.
+    desktopSignIn: {
+      redeem: (pass) => apiFetch('/auth/desktop-sign-in/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ pass }),
+      }),
+    },
     setup: {
       status: () => apiFetch('/auth/setup/status'),
       create: (payload) => apiFetch('/auth/setup', {
