@@ -10,7 +10,7 @@ import {
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
 import ImageLightbox from './ImageLightbox.jsx'
-import ChatPanePortal from '../ChatPanePortal.jsx'
+import PanePortal from '../../ui/PanePortal.jsx'
 import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFileDownload.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
@@ -314,7 +314,6 @@ export function ExpandableImage({
   mediaDimensions,
 }) {
   const [open, setOpen] = useState(false)
-  const buttonRef = useRef(null)
   const [resolvedSrc, setResolvedSrc] = useState(null)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
@@ -418,7 +417,6 @@ export function ExpandableImage({
   return (
     <>
       <button
-        ref={buttonRef}
         type="button"
         className="md-image-frame"
         style={imageVars || undefined}
@@ -450,9 +448,9 @@ export function ExpandableImage({
           />
         )}
       </button>
-      {!onOpen && open && viewerSrc && <ChatPanePortal anchorRef={buttonRef}>
+      {!onOpen && open && viewerSrc && <PanePortal>
         <ImageLightbox src={viewerSrc} alt={alt} onClose={historyDismiss.close} />
-      </ChatPanePortal>}
+      </PanePortal>}
     </>
   )
 }

@@ -4,9 +4,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 import {
-  isDurableRestartOffer,
   isRestartCardAction,
-  restartCardSelectedOptions,
   restartCardStatusDetail,
   restartCardStatusLabel,
 } from '../restartCard.js'
@@ -31,48 +29,6 @@ const questions = [{
 }]
 
 
-test('restart cards submit only the server-issued id for the displayed choice', () => {
-  assert.equal(isRestartCardAction(action), true)
-  assert.deepEqual(restartCardSelectedOptions(action, questions, {
-    'Restart to load these changes?': 'Restart now',
-  }), { restart: ['restart-id'] })
-  assert.deepEqual(restartCardSelectedOptions(action, questions, {
-    'Restart to load these changes?': 'Not now',
-  }), { restart: ['cancel-id'] })
-})
-
-
-test('restart cards separate written feedback from forged action ids', () => {
-  assert.deepEqual(restartCardSelectedOptions(action, questions, {
-    'Restart to load these changes?': 'Please check the tests first',
-  }), {})
-  assert.equal(restartCardSelectedOptions(action, [{
-    ...questions[0],
-    options: [{ id: 'foreign-id', label: 'Restart now' }],
-  }], {
-    'Restart to load these changes?': 'Restart now',
-  }), null)
-  assert.equal(restartCardSelectedOptions({
-    ...action, version: 2, restart_option_id: '', cancel_option_id: 'cancel-id',
-  }, questions, {
-    'Restart to load these changes?': 'Not now',
-  }), null)
-  assert.equal(isRestartCardAction({ ...action, version: 2 }), true)
-  assert.equal(isRestartCardAction({ ...action, version: 3 }), false)
-})
-
-
-test('version 2 restart offers remain actionable after their chat wait retires', () => {
-  assert.equal(isDurableRestartOffer({
-    ...action, version: 2, status: 'awaiting_owner',
-  }), true)
-  assert.equal(isDurableRestartOffer({
-    ...action, version: 2, status: 'restart_requested',
-  }), false)
-  assert.equal(isDurableRestartOffer(action), false)
-})
-
-
 test('restart status labels distinguish observed and uncertain outcomes', () => {
   assert.equal(restartCardStatusLabel({ ...action, status: 'activated' }), 'Möbius restarted')
   assert.match(
@@ -92,43 +48,6 @@ test('restart status labels distinguish observed and uncertain outcomes', () => 
     restartCardStatusDetail({ ...action, version: 2, status: 'expired' }),
     /Nothing was restarted/,
   )
-})
-
-
-test('pending Restart card offers one exact action and a written response', () => {
-  const current = {
-    ...action,
-    version: 2,
-    cancel_option_id: undefined,
-  }
-  const html = renderToStaticMarkup(createElement(QuestionCard, {
-    chatId: 'chat', questionId: 'question', platformAction: current,
-    questions: [{
-      id: 'restart', question: 'Restart to load these changes?', options: [
-        { id: 'restart-id', label: 'Restart now', description: 'Load changes.' },
-      ],
-    }],
-    disabled: false,
-  }))
-
-  assert.match(html, />Restart now</)
-  assert.match(html, /Or tell me what you’d like to do instead…/)
-  assert.match(html, />Continue</)
-  assert.doesNotMatch(html, /Not now/)
-})
-
-
-test('a pending legacy Restart card retains both original choices', () => {
-  const html = renderToStaticMarkup(createElement(QuestionCard, {
-    chatId: 'chat', questionId: 'legacy-question', platformAction: action,
-    questions,
-    disabled: false,
-  }))
-
-  assert.match(html, />Restart now</)
-  assert.match(html, />Not now</)
-  assert.match(html, />Submit</)
-  assert.doesNotMatch(html, /textarea/)
 })
 
 
@@ -205,7 +124,28 @@ test('closed Restart card explains the outcome without dead controls', () => {
 })
 
 
-test('observed restart explains the pending continuation without granting or revoking the offered action', () => {
+test('restart cards are recognised by type and version only', () => {
+  assert.equal(isRestartCardAction(action), true)
+  assert.equal(isRestartCardAction({ ...action, version: 2 }), true)
+  assert.equal(isRestartCardAction({ ...action, version: 3 }), false)
+})
+
+
+test('a saved open Restart card renders read-only: no choice, reply or Submit', () => {
+  for (const current of [action, { ...action, version: 2, cancel_option_id: undefined }]) {
+    const html = renderToStaticMarkup(createElement(QuestionCard, {
+      chatId: 'chat', questionId: 'open-legacy', platformAction: current,
+      questions, disabled: true,
+    }))
+    assert.match(html, /Restart to load these changes\?/)
+    assert.doesNotMatch(html, /textarea/)
+    assert.doesNotMatch(html, />Submit<|>Continue</)
+    assert.doesNotMatch(html, /reply below/)
+  }
+})
+
+
+test('observed restart explains the pending continuation and offers nothing', () => {
   const current = {
     ...action, version: 2, cancel_option_id: undefined,
     observation: { observed_at: '2025-01-01T12:00:00Z', continuation: 'pending' },
@@ -213,17 +153,13 @@ test('observed restart explains the pending continuation without granting or rev
   const html = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'chat', questionId: 'observed-question', platformAction: current,
     questions: [{ ...questions[0], options: [{ id: 'restart-id', label: 'Restart now' }] }],
-    disabled: false,
+    disabled: true,
   }))
   assert.match(html, /Möbius restarted/)
   assert.match(html, /The chat is waiting to continue/)
-  assert.match(html, /Restart now will restart Möbius again/)
-  assert.match(html, /Restart again, or reply below/)
-  assert.match(html, />Restart now</)
-  assert.match(html, /textarea/)
-  assert.match(html, />Continue</)
-  assert.doesNotMatch(html, /qcard--answered/)
-  assert.equal(isDurableRestartOffer(current), true)
+  assert.doesNotMatch(html, /Restart now will restart Möbius again/)
+  assert.doesNotMatch(html, /textarea/)
+  assert.doesNotMatch(html, />Continue</)
 })
 
 
