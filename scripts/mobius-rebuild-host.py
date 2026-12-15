@@ -42,6 +42,8 @@ OPERATION_RE = re.compile(r"^[0-9a-f]{32}$")
 CONTAINER_RE = re.compile(r"^[0-9a-f]{12,64}$")
 IMAGE = "ghcr.io/mobius-os/mobius"
 IMAGE_SOURCE = "https://github.com/mobius-os/mobius"
+# Official releases are published for this platform only.
+IMAGE_PLATFORM = "linux/amd64"
 ROLLBACK_TAG = f"{IMAGE}:mobius-rebuild-last-good"
 # Helper-owned local tag pointed at the verified image ID right before Compose
 # starts it, so a concurrent pull of the release tag cannot change what runs.
@@ -1804,7 +1806,10 @@ def run() -> int:
             write_status(config_value, operation_id=operation, state="preparing",
                          expected_sha=expected, code=None,
                          message="Downloading and checking the official image.")
-            docker_command(["docker", "pull", image_ref], timeout=3600)
+            # Name the platform: an arm64 host that emulates amd64 (Rosetta on a
+            # desktop-hosted workspace) would otherwise ask for its own.
+            docker_command(["docker", "pull", "--platform", IMAGE_PLATFORM, image_ref],
+                           timeout=3600)
             record_pulled_image(image_ref)
             pulled_recorded = True
             # Bind everything that follows to the exact image this pull

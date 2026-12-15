@@ -799,14 +799,14 @@ def test_run_timeout_never_guesses_the_replacement_outcome(
     monkeypatch.setattr(host, "app_container", lambda _c: ("c" * 64, "sha256:old"))
     monkeypatch.setattr(host, "require_pull_space", lambda _image: None)
     def pull_timeout(args, **kwargs):
-      deadlines.append((args[1:3], kwargs["timeout"]))
+      deadlines.append((args[1:], kwargs["timeout"]))
       raise subprocess.TimeoutExpired(args, kwargs["timeout"])
     monkeypatch.setattr(host, "docker_command", pull_timeout)
     assert host.run() == 1
     assert host.read_json(host.STATUS)["state"] == "failed"
     assert host.read_json(host.STATUS)["code"] == "observation_timed_out"
     assert not host.TRANSACTION.exists()
-    assert deadlines == [(["pull", f"{host.IMAGE}:sha-{expected}"], 3600)]
+    assert deadlines == [(["pull", "--platform", "linux/amd64", f"{host.IMAGE}:sha-{expected}"], 3600)]
     return
 
   c = admitted_incident

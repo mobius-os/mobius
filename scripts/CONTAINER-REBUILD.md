@@ -88,6 +88,17 @@ image is healthy.
 
 ## Install
 
+A workspace the Möbius desktop app hosts on the owner's computer is the one
+exception to running the installer by hand. Its private Linux machine (Lima on
+macOS, an arm64 Docker host running the amd64 image under Rosetta) starts the
+tracked `deploy/desktop/compose.yml` from a root-owned checkout the desktop app
+keeps there, and the desktop app runs the installer below inside that machine.
+The installer accepts that host because the running app proves it runs amd64
+images, and the worker pulls each release with `--platform linux/amd64`. After
+the helper is installed the desktop app stops starting the container itself: a
+replaced container belongs to the helper, and raw Compose from the desktop
+unit would only collide with its fixed name.
+
 This controller is the general self-hosted update path; **Connect is not a
 prerequisite and is not part of the replacement protocol**. Connect, SSH, a
 hosting control panel, or an operator's local terminal may be used once to run
