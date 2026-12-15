@@ -54,7 +54,12 @@ test('artifact source opens in Code, keeps each file in its own tab, and saves i
     await page.getByRole('tab', { name: /^Artifacts/ }).click()
     await page.getByRole('button', { name: 'Edit source of Second' }).click()
     await expect(page.getByRole('textbox', { name: 'Edit other.md', exact: true })).toHaveText('# Other')
+    // A file left with nothing unsaved comes back read, not in the editor.
     await page.getByRole('tab', { name: /^index\.html/ }).click()
+    await expect(editor).toHaveCount(0)
+    await page.getByRole('button', { name: 'Code', exact: true }).click()
+    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Draft</h1>')
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
     await expect(editor).toHaveText('<h1>Draft</h1>')
 
     // Done leaves the editor and shows the saved file.

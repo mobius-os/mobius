@@ -8,15 +8,15 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import { after, describe, test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   assignShards, collectRawCoverage, coverageThresholds, filterRawCoverage, listSuiteFiles,
-  parseShard, readSuiteScript, readWeights, shardCommand, shardRawCoverageName, simulatedSeconds,
-  weightLookup,
+  parseShard, readSuiteScript, readWeights, sha256, shardCommand, shardRawCoverageName, simulatedSeconds,
+  testsWithoutRawCoverage, weightLookup,
 } from '../../../scripts/test-lib-shard.mjs'
 import {
-  lcovSourcePaths, missingFromReplay, REPLAY_TEST, replayCommand, verifyManifests,
+  lcovSourcePaths, missingFromReplay, rawCoverageProblems, REPLAY_TEST, replayCommand, verifyManifests,
 } from '../../../scripts/merge-lib-coverage.mjs'
 
 const FRONTEND = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -141,6 +141,12 @@ describe('raw coverage', () => {
     assert.equal(shardRawCoverageName(1, 'other.json'), null)
   })
 
+  test('a shard names each test file whose own process left no raw coverage', () => {
+    const url = file => `${pathToFileURL(path.join('/app', file)).href}?t=1`
+    const urls = new Set([url('src/a.test.js'), url('src/a.js')])
+    assert.deepEqual(testsWithoutRawCoverage(['src/a.test.js', 'src/b.test.js'], urls, '/app'), ['src/b.test.js'])
+  })
+
   test('node combines replayed shard coverage and applies thresholds to it', () => {
     const dir = path.join(scratch, 'replay')
     mkdirSync(dir, { recursive: true })
@@ -148,13 +154,18 @@ describe('raw coverage', () => {
     writeFileSync(path.join(dir, 'one.mjs'), "import { used } from './mod.mjs'\nused()\n")
     writeFileSync(path.join(dir, 'two.mjs'), "import { other } from './mod.mjs'\nother()\n")
     // Two "shards", each calling one of mod.mjs's two functions.
+    const manifests = []
     for (const [shard, entry] of [[1, 'one.mjs'], [2, 'two.mjs']]) {
       const raw = path.join(dir, `raw-${shard}`)
       const run = spawnSync(process.execPath, [entry], { cwd: dir, env: env({ NODE_V8_COVERAGE: raw }) })
       assert.equal(run.status, 0, String(run.stderr))
-      assert.ok(collectRawCoverage(raw, path.join(dir, 'shards', `lib-${shard}-v8`), shard) > 0)
+      const { inventory, urls } = collectRawCoverage(raw, path.join(dir, 'shards', `lib-${shard}-v8`), shard)
+      assert.ok(inventory.length > 0)
+      assert.deepEqual(testsWithoutRawCoverage([entry], urls, dir), [])
       assert.ok(readdirSync(path.join(dir, 'shards', `lib-${shard}-v8`)).every(name => name.startsWith(`coverage-${shard}`)))
+      manifests.push({ shard, raw: inventory })
     }
+    assert.deepEqual(rawCoverageProblems(path.join(dir, 'shards'), manifests), [])
     const replay = (...flags) => spawnSync(process.execPath, [
       '--test', '--experimental-test-coverage', ...flags,
       '--test-reporter=lcov', '--test-reporter-destination=stdout', path.join(FRONTEND, REPLAY_TEST),
@@ -169,10 +180,15 @@ describe('raw coverage', () => {
     assert.equal(hit, found)
     assert.deepEqual(missingFromReplay(['SF:mod.mjs\nend_of_record\n'], combined.stdout), [])
 
+    // Losing shard 2's record leaves mod.mjs, which both shards measured, in
+    // the combined report with less of it covered; only the recorded
+    // inventory tells that input is partial.
     rmSync(path.join(dir, 'shards', 'lib-2-v8'), { recursive: true })
     const partial = replay('--test-coverage-functions=100')
     assert.equal(partial.status, 1)
     assert.match(partial.stdout, /SF:mod\.mjs\n[\s\S]*FNH:1\n/)
+    assert.deepEqual(missingFromReplay(['SF:mod.mjs\nend_of_record\n'], partial.stdout), [])
+    assert.match(rawCoverageProblems(path.join(dir, 'shards'), manifests).join('\n'), /shard 2 is missing 1 of its 1 raw coverage files/)
   })
 })
 
@@ -197,6 +213,32 @@ describe('combining gate', () => {
     assert.match(verifyManifests([manifest(1, 2, ['a']), manifest(2, 3, ['b'])], ['a', 'b']).join('\n'), /disagree/)
     assert.match(verifyManifests([manifest(1, 1, [])], []).join('\n'), /ran no files/)
     assert.deepEqual(verifyManifests([], ['a']), ['no shard manifests found'])
+  })
+
+  test('refuses raw coverage lost, added or altered after its shard recorded it', () => {
+    const dir = path.join(scratch, 'inventory')
+    const record = (shard, name, text) => {
+      mkdirSync(path.join(dir, `lib-${shard}-v8`), { recursive: true })
+      writeFileSync(path.join(dir, `lib-${shard}-v8`, name), text)
+      return { name, sha256: sha256(text) }
+    }
+    const manifests = [
+      { shard: 1, raw: [record(1, 'coverage-1-1-0.json', '{"a":1}'), record(1, 'coverage-1-2-0.json', '{"b":1}')] },
+      { shard: 2, raw: [record(2, 'coverage-2-1-0.json', '{"c":1}')] },
+    ]
+    assert.deepEqual(rawCoverageProblems(dir, manifests), [])
+
+    rmSync(path.join(dir, 'lib-1-v8', 'coverage-1-2-0.json'))
+    writeFileSync(path.join(dir, 'lib-2-v8', 'coverage-2-1-0.json'), '{"c":2}')
+    writeFileSync(path.join(dir, 'lib-2-v8', 'coverage-2-9-0.json'), '{}')
+    mkdirSync(path.join(dir, 'lib-3-v8'))
+    assert.deepEqual(rawCoverageProblems(dir, [...manifests, { shard: 4, raw: [] }]), [
+      'lib-3-v8 belongs to no shard manifest',
+      'shard 1 is missing 1 of its 2 raw coverage files: coverage-1-2-0.json',
+      'shard 2 has 1 raw coverage files it did not record: coverage-2-9-0.json',
+      'shard 2 has 1 raw coverage files that changed since it recorded them: coverage-2-1-0.json',
+      'shard 4 recorded no raw coverage',
+    ])
   })
 
   test('lists the source files a combined report lacks', () => {

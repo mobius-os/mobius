@@ -9,10 +9,17 @@
 // 1. the manifests are shards 1..N of one N-way split, each present once,
 //    and together ran every file of the suite's own `$(find ...)` listing
 //    exactly once and nothing else;
-// 2. node's test runner, given all shards' raw V8 coverage, finds the
+// 2. every shard's raw coverage directory holds exactly the files its
+//    manifest recorded when the shard finished, byte for byte, and no other
+//    shard's directory is present;
+// 3. node's test runner, given all shards' raw V8 coverage, finds the
 //    package.json test:lib:coverage thresholds met; and
-// 3. that combined report names every source file any shard measured, which
-//    proves node really read the replayed coverage.
+// 4. that combined report names every source file any shard measured, a
+//    sanity check that node really read the replayed coverage.
+//
+// Check 4 cannot stand in for check 2: a cache-busted module is measured
+// once per test process, so losing one process's record leaves every path
+// in the report and only shifts the percentages, in either direction.
 //
 // Why replay rather than add up the shards' lcov reports: a file imported
 // with a cache-busting query (`themeService.js?t=<random>`) is a separate
@@ -30,10 +37,11 @@ import { pathToFileURL } from 'node:url'
 
 import {
   compareText, coverageThresholds, FRONTEND_DIR, listSuiteFiles, readSuiteScript,
-  SUITE_SCRIPT, withFiles, withReporters,
+  sha256, SUITE_SCRIPT, withFiles, withReporters,
 } from './test-lib-shard.mjs'
 
 const MANIFEST = /^lib-(\d+)\.json$/
+const RAW_DIR = /^lib-(\d+)-v8$/
 const LOADER = /\s--(?:experimental-)?loader[= ]\S+/g
 export const REPLAY_TEST = path.join('scripts', 'replay-lib-coverage.test.mjs')
 export const REPLAY_ENV = 'MOBIUS_REPLAY_COVERAGE_DIR'
@@ -67,6 +75,33 @@ export function verifyManifests(manifests, expected) {
   if (extra.length) problems.push(`${extra.length} files ran that the listing does not name: ${sample(extra)}`)
   if (repeated.length) {
     problems.push(`${repeated.length} files ran in more than one shard: ${sample(repeated.map(([file, shards]) => `${file} (${shards.join(', ')})`))}`)
+  }
+  return problems
+}
+
+// Raw coverage lost, added or altered since each shard recorded it.
+export function rawCoverageProblems(directory, manifests) {
+  const problems = []
+  const shards = new Set(manifests.map(manifest => manifest.shard))
+  for (const name of readdirSync(directory).sort(compareText)) {
+    const match = RAW_DIR.exec(name)
+    if (match && !shards.has(Number(match[1]))) problems.push(`${name} belongs to no shard manifest`)
+  }
+  for (const { shard, raw } of manifests) {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      problems.push(`shard ${shard} recorded no raw coverage`)
+      continue
+    }
+    const dir = path.join(directory, `lib-${shard}-v8`)
+    const present = existsSync(dir) ? readdirSync(dir).sort(compareText) : []
+    const recorded = new Map(raw.map(entry => [entry.name, entry.sha256]))
+    const missing = [...recorded.keys()].filter(name => !present.includes(name))
+    const unexpected = present.filter(name => !recorded.has(name))
+    const altered = present.filter(name => recorded.has(name) && sha256(readFileSync(path.join(dir, name))) !== recorded.get(name))
+    const sample = list => list.slice(0, 5).join(', ') + (list.length > 5 ? `, and ${list.length - 5} more` : '')
+    if (missing.length) problems.push(`shard ${shard} is missing ${missing.length} of its ${recorded.size} raw coverage files: ${sample(missing)}`)
+    if (unexpected.length) problems.push(`shard ${shard} has ${unexpected.length} raw coverage files it did not record: ${sample(unexpected)}`)
+    if (altered.length) problems.push(`shard ${shard} has ${altered.length} raw coverage files that changed since it recorded them: ${sample(altered)}`)
   }
   return problems
 }
@@ -114,18 +149,19 @@ function main(argv) {
   const manifests = readManifests(directory)
   const problems = verifyManifests(manifests, listSuiteFiles(script))
   for (const manifest of manifests) {
-    for (const suffix of ['.lcov', '-v8']) {
-      if (!existsSync(path.join(directory, `lib-${manifest.shard}${suffix}`))) {
-        problems.push(`shard ${manifest.shard} left no lib-${manifest.shard}${suffix}`)
-      }
+    if (!existsSync(path.join(directory, `lib-${manifest.shard}.lcov`))) {
+      problems.push(`shard ${manifest.shard} left no lib-${manifest.shard}.lcov`)
     }
   }
+  problems.push(...rawCoverageProblems(directory, manifests))
   if (problems.length) {
     for (const problem of problems) console.error(`Error: ${problem}`)
     return 1
   }
   const fileCount = manifests.reduce((sum, manifest) => sum + manifest.files.length, 0)
+  const rawCount = manifests.reduce((sum, manifest) => sum + manifest.raw.length, 0)
   console.log(`${SUITE_SCRIPT}: ${manifests.length} shards ran all ${fileCount} listed test files exactly once`)
+  console.log(`all ${rawCount} raw coverage files arrived as the shards recorded them`)
   console.log(`replaying their coverage; thresholds: lines ${thresholds.lines}%, branches ${thresholds.branches}%, functions ${thresholds.functions}%`)
 
   const lcov = path.join(directory, 'combined.lcov')

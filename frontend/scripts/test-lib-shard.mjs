@@ -10,13 +10,16 @@
 // coverage thresholds are left out, because a shard sees only part of the
 // suite. It writes, under <out>:
 //
-//   lib-<n>.json   {suite, shard, total, files}: what this shard ran
+//   lib-<n>.json   {suite, shard, total, files, raw}: what this shard ran,
+//                  and every raw coverage file it kept with its sha256
 //   lib-<n>.lcov   node's own coverage summary of this shard
 //   lib-<n>-v8/    the raw V8 coverage node collected, minus the scripts its
 //                  coverage report always skips (node: and node_modules)
 //
-// scripts/merge-lib-coverage.mjs then proves the shards ran every listed file
-// exactly once and replays the raw coverage through node's own test runner,
+// A shard fails if a test file it ran left no raw coverage. Then
+// scripts/merge-lib-coverage.mjs proves the shards ran every listed file
+// exactly once, that their raw coverage arrived exactly as each shard recorded
+// it, and replays that coverage through node's own test runner,
 // which combines it and applies the package.json thresholds exactly as one
 // unsharded run would. Local `npm run test` and `npm run test:coverage` stay
 // unsharded.
@@ -28,6 +31,7 @@
 // whole suite this way and rewrites the table from its per-file wall times.
 
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs'
@@ -219,17 +223,34 @@ export function shardRawCoverageName(shard, name) {
   return `coverage-${shard}${match[1].padStart(7, '0')}-${match[2]}-${match[3]}.json`
 }
 
+export function sha256(data) {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+// Copies node's raw coverage into `to` and returns its inventory, every kept
+// file by name and sha256, plus the script URLs the files measured.
 export function collectRawCoverage(from, to, shard) {
   mkdirSync(to, { recursive: true })
-  let count = 0
+  const inventory = []
+  const urls = new Set()
   for (const name of readdirSync(from).sort(compareText)) {
     const target = shardRawCoverageName(shard, name)
     if (!target) continue
-    const raw = JSON.parse(readFileSync(path.join(from, name), 'utf8'))
-    writeFileSync(path.join(to, target), JSON.stringify(filterRawCoverage(raw)))
-    count++
+    const raw = filterRawCoverage(JSON.parse(readFileSync(path.join(from, name), 'utf8')))
+    const text = JSON.stringify(raw)
+    writeFileSync(path.join(to, target), text)
+    inventory.push({ name: target, sha256: sha256(text) })
+    for (const script of raw.result) urls.add(script.url)
   }
-  return count
+  return { inventory, urls }
+}
+
+// node --test runs each test file in a process of its own, and that process
+// measures the test file itself. A test file no kept record measured lost its
+// process's coverage, so the combined figures would leave that worker out.
+export function testsWithoutRawCoverage(files, urls, frontendDir = FRONTEND_DIR) {
+  const measured = new Set([...urls].map(url => fileURLToPath(url)))
+  return files.filter(file => !measured.has(path.join(frontendDir, file)))
 }
 
 export function readWeights(weightsPath = WEIGHTS_PATH) {
@@ -272,11 +293,8 @@ function main(argv) {
   const out = path.relative(FRONTEND_DIR, path.resolve(FRONTEND_DIR, options.out)) || '.'
   const paths = shardPaths(out, index)
   mkdirSync(path.resolve(FRONTEND_DIR, out), { recursive: true })
+  rmSync(path.resolve(FRONTEND_DIR, paths.manifest), { force: true })
   rmSync(path.resolve(FRONTEND_DIR, paths.v8), { recursive: true, force: true })
-  writeFileSync(
-    path.resolve(FRONTEND_DIR, paths.manifest),
-    `${JSON.stringify({ suite: SUITE_SCRIPT, shard: index, total, files }, null, 2)}\n`,
-  )
   const scratch = mkdtempSync(path.join(os.tmpdir(), 'mobius-test-lib-shard-'))
   try {
     const durations = options.writeWeights ? path.join(scratch, 'durations.json') : undefined
@@ -293,9 +311,14 @@ function main(argv) {
       console.error(`test:lib shard ${index}/${total} was killed by ${result.signal}`)
       return 1
     }
-    const collected = collectRawCoverage(rawDir, path.resolve(FRONTEND_DIR, paths.v8), index)
-    if (result.status === 0 && collected === 0) {
-      console.error(`test:lib shard ${index}/${total} collected no raw coverage`)
+    const { inventory, urls } = collectRawCoverage(rawDir, path.resolve(FRONTEND_DIR, paths.v8), index)
+    writeFileSync(
+      path.resolve(FRONTEND_DIR, paths.manifest),
+      `${JSON.stringify({ suite: SUITE_SCRIPT, shard: index, total, files, raw: inventory }, null, 2)}\n`,
+    )
+    const unmeasured = testsWithoutRawCoverage(files, urls)
+    if (result.status === 0 && unmeasured.length) {
+      console.error(`test:lib shard ${index}/${total}: ${unmeasured.length} test files left no raw coverage: ${unmeasured.slice(0, 10).join(', ')}`)
       return 1
     }
     if (durations && result.status === 0) {

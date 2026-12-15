@@ -372,7 +372,8 @@ jobs:
     # lives under frontend/src/**/__tests__/; the work runs in the jobs below
     # and this one fails unless every one of them passed (a skipped or
     # cancelled dependency must not read as success). It then proves the lib
-    # shards ran every listed test file exactly once and applies the
+    # shards ran every listed test file exactly once, that each shard's raw
+    # coverage arrived exactly as the shard recorded it, and applies the
     # test:lib:coverage thresholds to their combined coverage: node's own test
     # runner replays every shard's raw V8 coverage and compares the result
     # with package.json's thresholds, exactly as one unsharded run would.
@@ -467,7 +468,10 @@ jobs:
         with:
           name: frontend-lib-coverage-${{ matrix.shard }}
           path: frontend/coverage-shards
-          retention-days: 1
+          # "Re-run failed jobs" reruns frontend-unit without the shards that
+          # passed, so it reads their coverage again. GitHub allows that
+          # re-run for 30 days; these few megabytes stay as long.
+          retention-days: 30
           if-no-files-found: error
 
   frontend-checks:
