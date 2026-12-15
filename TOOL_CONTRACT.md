@@ -29,17 +29,23 @@ this file's revisions.
 
   | Code | Meaning |
   |---|---|
-  | `invalid_args` | Unknown or missing arguments (`unknown`, `missing`, `expected`, `did_you_mean`), or a value the tool cannot use. Nothing ran. |
+  | `invalid_args` | Unknown or missing arguments (`unknown`, `missing`, `expected`, `did_you_mean`), a value of the wrong type or outside its enum (`invalid`), or a value the tool cannot use. Nothing ran. |
   | `not_available_in_role` | The tool exists but this run (helper, owner, app agent) is not offered it. |
   | `unknown_tool` | No such tool, including a retired name. Nothing ran. |
   | `bad_request`, `forbidden`, `not_found`, `conflict`, `gone`, `too_large`, `refused`, `rate_limited`, `upstream_error` | The platform's HTTP refusal, by status, when it gave no typed code. `status` is included. |
   | backend typed codes | e.g. `compile_failed`, `quote_changed`, passed through as-is. |
-  | `outcome_unknown` | No answer arrived; the action may or may not have happened. Check state before retrying. |
+  | `outcome_unknown` | No readable answer arrived (a timeout, a lost connection, a reply cut short or not decodable); the action may or may not have happened. Check state before retrying, or follow the message's exact-retry guidance. |
   | `stale` | A paged result changed between pages; read it again from the start. |
   | `invalid_cursor` | `read_more` got a cursor no page issued. |
   | `app_tools_unavailable` | The installed-app tool catalogue could not be read. |
   | `failed` | Any other failure. |
 
+- Before a tool runs, its arguments are checked against its published
+  schema: names, required arguments, declared types and enum values,
+  including inside nested objects and list items. A wrong argument never
+  reaches the tool. Null for an optional argument is left to the tool, which
+  mostly reads it as absent. Lengths, patterns and numeric ranges are
+  checked by the tool or the platform, whose refusal names the exact rule.
 - A result too long for one tool result ends with
   `next page: read_more(cursor="...")`. The cursor is the read itself, so
   `read_more` re-reads the source and refuses a page of a changed result
@@ -60,4 +66,4 @@ this file's revisions.
 
 | Revision | Change |
 |---|---|
-| 1 | Initial contract: definitions moved out of the control server; uniform error results with stable codes and a schema check before every call; `read_more(cursor)` replaces the `offset`/`version` paging arguments of `update_goal`, `read_goal`, `read_work_claim` and `read_agent_message`, offered to owner and helper runs. Retired names recorded: `request_question`, `request_approval`, `request_restart`, `request_secret` (→ `owner_input`), `checkpoint_chat` (→ chat-note block). |
+| 1 | Initial contract: definitions moved out of the control server; uniform error results with stable codes and a schema check (names, presence, types, enum values) before every call; `read_more(cursor)` replaces the `offset`/`version` paging arguments of `update_goal`, `read_goal`, `read_work_claim` and `read_agent_message`, offered to owner and helper runs. Retired names recorded: `request_question`, `request_approval`, `request_restart`, `request_secret` (→ `owner_input`), `checkpoint_chat` (→ chat-note block). |

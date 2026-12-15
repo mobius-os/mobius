@@ -2046,9 +2046,11 @@ def test_read_work_claim_pages_one_claim_text(monkeypatch):
   paths.clear()
   control._call_tool({"name": "read_work_claim", "arguments": digested})
   assert paths[0].endswith("&field=outcome&digest=abc123def456")
+  paths.clear()
   for bad in ({**arguments, "field": 3}, {**arguments, "digest": ""}):
     refused = control._call_tool({"name": "read_work_claim", "arguments": bad})
-    assert refused["isError"] and "non-empty strings" in refused["content"][0]["text"]
+    assert json.loads(refused["content"][0]["text"])["error"]["code"] == "invalid_args"
+  assert paths == []
   assert platform_tools.READ_CLAIM_TOOL_NAME in platform_tools.WORK_OWNERSHIP_TOOL_NAMES
 
 

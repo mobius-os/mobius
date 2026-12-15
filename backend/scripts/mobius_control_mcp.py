@@ -233,7 +233,7 @@ class ToolRefusal(RuntimeError):
 
 
 class TransportFailure(ToolRefusal):
-  """The request got no HTTP answer: it may or may not have taken effect."""
+  """The request got no readable answer: it may or may not have taken effect."""
 
   def __init__(self, message: str):
     super().__init__("outcome_unknown", message)
@@ -288,7 +288,8 @@ def _helper_refusal(exc: SystemExit) -> ToolRefusal:
     return _http_refusal(cause.code, body)
   if isinstance(cause, HTTPError):
     return ToolRefusal(_status_code(cause.code), message, status=cause.code)
-  if isinstance(cause, (URLError, TimeoutError)):
+  # No complete reply, or one that could not be read: the request may have run.
+  if isinstance(cause, (OSError, http.client.HTTPException, ValueError)):
     return ToolRefusal("outcome_unknown", message)
   return ToolRefusal("failed", message)
 
@@ -303,7 +304,7 @@ def _agent_api_call(
   """Call one run-bound local endpoint that answers with a JSON object."""
   result = _agent_api_json(method, path, payload, timeout=timeout)
   if not isinstance(result, dict):
-    raise RuntimeError("coordination request returned an invalid object")
+    raise TransportFailure("coordination request returned an unreadable reply (not an object)")
   return result
 
 
@@ -347,8 +348,9 @@ def _agent_api_json(
     raise TransportFailure(f"coordination request failed: {reason}") from exc
   try:
     return json.loads(raw) if raw else {}
-  except json.JSONDecodeError as exc:
-    raise RuntimeError("coordination request returned malformed data") from exc
+  except ValueError as exc:
+    # The backend answered, so the request may have run; only its reply is lost.
+    raise TransportFailure("coordination request returned an unreadable reply") from exc
 
 
 def _response(message_id: Any, result: Any) -> dict[str, Any]:
@@ -1749,14 +1751,73 @@ def _unavailable_refusal(name: Any) -> ToolRefusal:
   return ToolRefusal("unknown_tool", "Tool is unavailable for this agent run.")
 
 
+_JSON_TYPES: dict[str, Callable[[Any], bool]] = {
+  "string": lambda value: isinstance(value, str),
+  "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+  "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
+  "boolean": lambda value: isinstance(value, bool),
+  "object": lambda value: isinstance(value, dict),
+  "array": lambda value: isinstance(value, list),
+  "null": lambda value: value is None,
+}
+
+
+def _json_type(value: Any) -> str:
+  return next(kind for kind, matches in _JSON_TYPES.items() if matches(value))
+
+
+def _value_problems(schema: dict[str, Any], value: Any, where: str) -> list[str]:
+  """Where a value breaks the type, enum or object shape its schema declares.
+
+  Lengths, patterns and ranges stay with each tool and the backend, whose
+  refusals name the exact rule.
+  """
+  kinds = schema.get("type")
+  kinds = [kinds] if isinstance(kinds, str) else kinds or []
+  if kinds and not any(_JSON_TYPES[kind](value) for kind in kinds):
+    return [f"{where} must be {' or '.join(kinds)}, not {_json_type(value)}"]
+  if "enum" in schema and value not in schema["enum"]:
+    return [f"{where} must be one of {', '.join(json.dumps(item) for item in schema['enum'])}"]
+  if isinstance(value, list) and isinstance(schema.get("items"), dict):
+    return [problem for index, item in enumerate(value)
+            for problem in _value_problems(schema["items"], item, f"{where}[{index}]")]
+  if isinstance(value, dict):
+    return _object_problems(schema, value, where)
+  return []
+
+
+def _object_problems(schema: dict[str, Any], value: dict[str, Any], where: str) -> list[str]:
+  known = schema.get("properties", {})
+  required = schema.get("required", ())
+  extra = schema.get("additionalProperties", True)
+  problems = []
+  prefix = f"{where}." if where else ""
+  for key, item in value.items():
+    if key in known:
+      # Null for an optional argument is left to the tool: most read it as absent.
+      if item is not None or key in required:
+        problems += _value_problems(known[key], item, f"{prefix}{key}")
+    elif extra is False:
+      problems.append(f"{prefix}{key} is not accepted")
+    elif isinstance(extra, dict):
+      problems += _value_problems(extra, item, f"{prefix}{key}")
+  problems += [f"{prefix}{key} is missing" for key in required if key not in value]
+  return problems
+
+
 def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
   """Every tool's arguments are checked against its contract schema first,
-  so a misnamed or missing argument always reads the same way."""
+  so a misnamed, missing or wrongly typed argument always reads the same way
+  and never reaches the tool."""
   schema = _TOOL_DEFINITIONS[name]["inputSchema"]
   known = schema.get("properties", {})
   unknown = sorted(key for key in arguments if key not in known)
   missing = [key for key in schema.get("required", ()) if key not in arguments]
   if not unknown and not missing:
+    invalid = _object_problems(schema, arguments, "")
+    if invalid:
+      raise ToolRefusal("invalid_args", f"{name}: {'; '.join(invalid)}.",
+                        invalid=invalid, expected=list(known))
     return
   suggestions = {}
   for key in unknown:
@@ -1775,8 +1836,9 @@ def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
 def _error_result(exc: Exception) -> dict[str, Any]:
   if isinstance(exc, ToolRefusal):
     refusal = exc
-  elif isinstance(exc, ValueError):
-    # Handlers reject argument values they cannot use with ValueError.
+  elif type(exc) is ValueError:
+    # Handlers reject argument values they cannot use with a plain ValueError.
+    # A subclass (a JSON or text decoding error) is not an input rejection.
     refusal = ToolRefusal("invalid_args", str(exc) or "Invalid arguments.")
   else:
     refusal = ToolRefusal("failed", str(exc) or "Tool call failed.")

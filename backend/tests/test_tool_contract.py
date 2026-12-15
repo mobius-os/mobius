@@ -217,3 +217,93 @@ def test_a_platform_refusal_of_an_app_tool_call_uses_the_error_shape(monkeypatch
     control.ToolRefusal("conflict", "App is updating.", status=409)))
   assert _error(control._call_app_tool("gmail_read", {}, None)) == {
     "code": "conflict", "message": "App is updating.", "status": 409}
+
+
+def test_wrong_type_arguments_never_reach_the_tool(monkeypatch):
+  control = _owner_control(monkeypatch)
+  ran = []
+  for name in ("list_apps", "update_goal", "owner_input"):
+    monkeypatch.setitem(control._TOOL_HANDLERS, name, lambda arguments: ran.append(arguments) or {})
+  refused = {
+    ("list_apps", "id must be integer, not string"): {"id": "7"},
+    ("list_apps", "with_source_dir must be boolean, not string"): {"with_source_dir": "false"},
+    ("update_goal", 'tasks[0].status must be one of "pending"'): {
+      "tasks": [{"id": "a", "status": "done"}]},
+    ("update_goal", "tasks[0].progress.total is missing"): {
+      "tasks": [{"id": "a", "progress": {"current": 1}}]},
+    ("update_goal", "tasks[0].owner is not accepted"): {"tasks": [{"id": "a", "owner": "me"}]},
+    ("owner_input", "op must be one of"): {"op": "ask"},
+  }
+  for (name, problem), arguments in refused.items():
+    error = _error(control._call_tool({"name": name, "arguments": arguments}))
+    assert error["code"] == "invalid_args", arguments
+    assert any(found.startswith(problem) for found in error["invalid"]), error
+  assert ran == []
+  # A matching value, an int for a string-or-integer union, and null for an
+  # optional argument (which the tools read as absent) all reach the tool.
+  for name, arguments in (("list_apps", {"id": 7, "with_source_dir": False}),
+                          ("list_apps", {"slug": None}),
+                          ("update_goal", {"tasks": [{"id": "a", "progress": {"current": 1, "total": 2}}]})):
+    assert control._call_tool({"name": name, "arguments": arguments})["isError"] is False
+  assert len(ran) == 3
+
+
+class _Reply:
+  def __init__(self, body: bytes):
+    self.body = body
+
+  def __enter__(self):
+    return self
+
+  def __exit__(self, *_exc):
+    return False
+
+  def read(self, *_args):
+    return self.body
+
+
+def test_an_unreadable_reply_to_a_write_is_outcome_unknown_not_invalid_args(monkeypatch):
+  control = _owner_control(monkeypatch)
+  monkeypatch.setenv("API_BASE_URL", "http://backend.test")
+  monkeypatch.setenv("AGENT_TOKEN", "t")
+  cut_short = lambda *_args, **_kwargs: _Reply(b'{"id": "wait-1", "status": ')
+  # The backend answered, so the write may have run: never "nothing ran".
+  monkeypatch.setattr(control._WAITS, "urlopen", cut_short)
+  error = _error(control._call_tool({"name": "declare_wait",
+                                     "arguments": {"description": "Ready", "delay_secs": 60}}))
+  assert error["code"] == "outcome_unknown"
+  assert "identical declare_wait in the same turn returns the wait" in error["message"]
+  monkeypatch.setattr(control, "urlopen", cut_short)
+  error = _error(control._call_tool({"name": "send_agent_message", "arguments": {
+    "recipients": ["peer"], "body": "Hi", "send_id": "s1"}}))
+  assert error["code"] == "outcome_unknown" and "send_id=s1" in error["message"]
+  monkeypatch.setattr(control, "urlopen", lambda *_args, **_kwargs: _Reply(b"[]"))
+  error = _error(control._call_tool({"name": "claim_agent_work",
+                                     "arguments": {"work_key": "pr:1", "summary": "Merge it"}}))
+  assert error["code"] == "outcome_unknown"
+
+
+def test_a_lost_goal_promotion_reply_is_outcome_unknown(monkeypatch):
+  control = _owner_control(monkeypatch)
+  monkeypatch.setenv("API_BASE_URL", "http://backend.test")
+  monkeypatch.setenv("AGENT_TOKEN", "t")
+
+  class SlowReply(_Reply):
+    def read(self, *_args):
+      raise TimeoutError("timed out")
+
+  for reply in (SlowReply(b""), _Reply(b"{not json")):
+    monkeypatch.setattr(control._GOALS, "urlopen", lambda *_args, reply=reply, **_kwargs: reply)
+    error = _error(control._call_tool({"name": "promote_goal", "arguments": {"objective": "Ship"}}))
+    assert error["code"] == "outcome_unknown", error
+    assert "returns the Goal it promoted" in error["message"]
+
+
+def test_only_a_tools_own_value_rejection_reads_as_invalid_args(monkeypatch):
+  control = _owner_control(monkeypatch)
+
+  def decode_fails(_arguments):
+    raise json.JSONDecodeError("Expecting value", "", 0)
+
+  monkeypatch.setitem(control._TOOL_HANDLERS, "list_agents", decode_fails)
+  assert _error(control._call_tool({"name": "list_agents", "arguments": {}}))["code"] == "failed"
