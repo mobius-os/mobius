@@ -177,7 +177,6 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
 }
 
 export function PrivateChatImageLink({ target, token }) {
-  const linkRef = useRef(null)
   const mounted = useRef(false)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [error, setError] = useState(false)
@@ -205,14 +204,14 @@ export function PrivateChatImageLink({ target, token }) {
   }
 
   return <>
-    <a ref={linkRef} href={target.path} target="_blank" rel="noopener noreferrer"
+    <a href={target.path} target="_blank" rel="noopener noreferrer"
       title={token.title || undefined} aria-haspopup="dialog" onClick={open}>
       <InlineContent tokens={token.tokens} />
     </a>
     {error && <span role="alert"> Image unavailable. Try again.</span>}
-    {viewerSrc && <ChatPanePortal anchorRef={linkRef}>
+    {viewerSrc && <PanePortal>
       <ImageLightbox src={viewerSrc} alt={token.text || 'Image'} onClose={historyDismiss.close} />
-    </ChatPanePortal>}
+    </PanePortal>}
   </>
 }
 
