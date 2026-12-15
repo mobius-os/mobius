@@ -40,6 +40,10 @@ IMAGE_WORKFLOW = "main-image.yml"
 PROOF_POLLS = 120
 PROOF_POLL_SECONDS = 30
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# The tags an instance can follow. backend/app/platform_channel.py reads the
+# release file with this same rule (test_stable_release pins them together),
+# so a tag the workflow accepts is a tag Stable followers can read.
+VERSION = re.compile(r"v[0-9]+(?:\.[0-9A-Za-z-]+)*")
 # One line of the draft's notes, hidden where the notes are rendered.
 INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
 # The author GitHub gives a release that a workflow's own token creates.
@@ -266,7 +270,16 @@ def require_built_commit(repo: str, tag: str, sha: str) -> None:
     )
 
 
+def require_version_tag(tag: str) -> None:
+    if not VERSION.fullmatch(tag):
+        raise Refused(
+            f"{tag} is not a version Stable instances can follow: "
+            "use v, a number, then dot-separated letters, digits or hyphens, such as v1.2.3."
+        )
+
+
 def gate(repo: str, tag: str, sha: str) -> str:
+    require_version_tag(tag)
     require_on_stable(tag, sha)
     require_tag_names(tag, sha)
     listed = releases(repo)

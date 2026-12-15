@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from app import platform_channel
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "stable-release.py"
 SPEC = importlib.util.spec_from_file_location("stable_release", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
@@ -458,3 +460,35 @@ def test_a_proof_of_another_commit_is_refused(monkeypatch):
   monkeypatch.setattr(release, "download_proof", lambda repo, run_id: {"commit": OTHER, "digest": DIGEST})
   with pytest.raises(release.Refused, match=f"is for {OTHER}"):
     release.proven_digest("o/r", 7, SHA)
+
+
+@pytest.mark.parametrize("tag, followable", [
+  ("v1.0.0", True),
+  ("v2", True),
+  ("v1.2.3-rc1", True),
+  ("v1.2.3_hotfix", False),  # a valid Git and container tag that followers cannot read
+  ("v1.2.3+build", False),
+  ("v", False),
+  ("vNext", False),
+  ("1.2.3", False),
+])
+def test_the_workflow_publishes_only_versions_that_followers_can_read(tag, followable):
+  # Producer to consumer: the release file the workflow writes for a tag the
+  # gate lets through must be one the instance reader accepts, and a tag the
+  # reader rejects must never get that far.
+  if followable:
+    release.require_version_tag(tag)
+    record = json.dumps(release.release_record(tag, SHA, DIGEST)).encode()
+    assert platform_channel._parse_release_file(record) == platform_channel.FinishedRelease(tag, SHA)
+  else:
+    with pytest.raises(release.Refused):
+      release.require_version_tag(tag)
+    record = json.dumps(release.release_record(tag, SHA, DIGEST)).encode()
+    assert platform_channel._parse_release_file(record) is None
+
+
+def test_the_gate_refuses_a_tag_followers_cannot_read_before_asking_github(monkeypatch):
+  monkeypatch.setattr(release, "require_on_stable", lambda *args: pytest.fail("looked past the tag name"))
+
+  with pytest.raises(release.Refused, match="not a version Stable instances can follow"):
+    release.gate("o/r", "v1.2.3_hotfix", SHA)
