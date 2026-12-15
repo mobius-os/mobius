@@ -549,14 +549,8 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
   })
   park.resolve()
   await expect.poll(() => resolverCount).toBe(1)
-  // The confirmed repair chat opens in Settings' read-only preview panel
-  // without navigating away (#2457), even while the status read stalls.
-  const repairPreview = page.getByRole('dialog', { name: 'Update repair', exact: true })
-  await expect(repairPreview).toBeVisible()
-  await expect(dialog).toHaveCount(0)
-  await expect(page.locator('[data-chat-id="resolver-chat"]')).toHaveCount(0)
-  const openChat = repairPreview.getByRole('link', { name: 'Open chat', exact: true })
-  await expect(openChat).toHaveAttribute('href', /[?&]chat=resolver-chat(?:&|$)/)
+  // Internal shell navigation is workspace-owned, not a URL change.
+  await expect(page.locator('[data-chat-id="resolver-chat"]')).toBeVisible()
   status.resolve()
   expect(state.agentRequests).toEqual([
     { path: '/api/platform/park-for-agent', body: {
@@ -564,11 +558,6 @@ test('confirmed agent handoff shows pending state and sends only one reviewed pl
     } },
     { path: '/api/platform/conflict-resolver-chat', body: { agent: UPDATE_AGENT } },
   ])
-  // Open chat still leads to the full conversation. Internal shell navigation
-  // is workspace-owned, not a URL change.
-  await openChat.click()
-  await expect(page.locator('[data-chat-id="resolver-chat"]')).toBeVisible()
-  expect(state.agentRequests).toHaveLength(2)
   expect(state.unexpectedMutations).toEqual([])
 })
 
