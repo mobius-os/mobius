@@ -1,0 +1,63 @@
+# Agent tool contract
+
+Möbius's platform tools (Goals, owner requests, helpers, peers, waits, claims,
+workspace and app controls) are one versioned contract. Models learn these
+names and shapes, and agents written against older wording keep using them,
+so a change is a contract change: cheap to make, but it must be deliberate and
+recorded.
+
+## Where it lives
+
+| File | Owns |
+|---|---|
+| `backend/app/tool_contract.py` | Every platform tool's name and wire definition, retired names (data for rewriting historical calls), revision history. Standard library only. |
+| `backend/app/platform_tools.py` | Which tools each role is offered (owner, helper, confined app agent). |
+| `backend/scripts/mobius_control_mcp.py` | How each tool runs. It renders `tools/list` from the contract. |
+| `backend/app/tool_contract.json` | Generated snapshot: tools, per-role lists, retired names, digest. |
+| `backend/tests/test_tool_contract.py` | Fails on a stale snapshot or an unversioned change. |
+
+Installed apps' tools are declared in each app's manifest and are not part of
+this file's revisions.
+
+## Results, errors and pages
+
+- A successful call returns the tool's own result (JSON or text).
+- A failed call returns `isError: true` with one shape:
+  `{"error": {"code": "...", "message": "...", "status": 409, ...facts}}`.
+  The `code` is the contract a model acts on, and the `message` may change.
+  Shared codes:
+
+  | Code | Meaning |
+  |---|---|
+  | `invalid_args` | Unknown or missing arguments (`unknown`, `missing`, `expected`, `did_you_mean`), or a value the tool cannot use. Nothing ran. |
+  | `not_available_in_role` | The tool exists but this run (helper, owner, app agent) is not offered it. |
+  | `unknown_tool` | No such tool, including a retired name. Nothing ran. |
+  | `bad_request`, `forbidden`, `not_found`, `conflict`, `gone`, `too_large`, `refused`, `rate_limited`, `upstream_error` | The platform's HTTP refusal, by status, when it gave no typed code. `status` is included. |
+  | backend typed codes | e.g. `compile_failed`, `quote_changed`, passed through as-is. |
+  | `outcome_unknown` | No answer arrived; the action may or may not have happened. Check state before retrying. |
+  | `stale` | A paged result changed between pages; read it again from the start. |
+  | `invalid_cursor` | `read_more` got a cursor no page issued. |
+  | `app_tools_unavailable` | The installed-app tool catalogue could not be read. |
+  | `failed` | Any other failure. |
+
+- A result too long for one tool result ends with
+  `next page: read_more(cursor="...")`. The cursor is the read itself, so
+  `read_more` re-reads the source and refuses a page of a changed result
+  (`stale`). It only ever reads: a cursor cannot carry a change.
+
+## Changing a tool
+
+1. Edit the definition in `tool_contract.py` (or a role list in `platform_tools.py`).
+2. Increment `CONTRACT_REVISION`, then run
+   `python3 backend/scripts/render_tool_contract.py` and append the printed
+   digest to `REVISION_DIGESTS`.
+3. Run `python3 backend/scripts/render_tool_contract.py --write`.
+4. When a name is renamed or removed, add it to `RETIRED_TOOLS` with its
+   replacement.
+5. Add a changelog line below.
+
+## Changelog
+
+| Revision | Change |
+|---|---|
+| 1 | Initial contract: definitions moved out of the control server; uniform error results with stable codes and a schema check before every call; `read_more(cursor)` replaces the `offset`/`version` paging arguments of `update_goal`, `read_goal`, `read_work_claim` and `read_agent_message`, offered to owner and helper runs. Retired names recorded: `request_question`, `request_approval`, `request_restart`, `request_secret` (→ `owner_input`), `checkpoint_chat` (→ chat-note block). |

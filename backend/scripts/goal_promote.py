@@ -65,9 +65,10 @@ def promote_goal(
       detail = json.loads(raw).get("detail", raw)
     except json.JSONDecodeError:
       detail = raw
-    raise SystemExit(
-      f"goal promotion failed ({exc.code}): {detail}"
-    ) from exc
+    failure = SystemExit(f"goal promotion failed ({exc.code}): {detail}")
+    # The control server reads the refusal's typed code and facts from these.
+    failure.http_status, failure.http_body = exc.code, raw
+    raise failure from exc
   except URLError as exc:
     raise SystemExit(f"goal promotion failed: {exc.reason}") from exc
 

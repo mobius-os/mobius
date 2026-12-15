@@ -52,8 +52,11 @@ def _call(
     with urlopen(request, timeout=30) as response:
       return json.loads(response.read() or b"{}")
   except HTTPError as exc:
-    detail = exc.read().decode("utf-8", errors="replace")[:500]
-    raise SystemExit(f"request failed ({exc.code}): {detail}")
+    raw = exc.read(65536).decode("utf-8", errors="replace")
+    failure = SystemExit(f"request failed ({exc.code}): {raw[:500]}")
+    # The control server reads the refusal's typed code and facts from these.
+    failure.http_status, failure.http_body = exc.code, raw
+    raise failure from exc
   except (TimeoutError, URLError) as exc:
     reason = getattr(exc, "reason", exc)
     if isinstance(reason, TimeoutError):

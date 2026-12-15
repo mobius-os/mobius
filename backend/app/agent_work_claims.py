@@ -81,6 +81,10 @@ def claim_text(value: str | None, work_key: str | None, field: str) -> str | Non
   return excerpt(value, limit, read_full)
 
 
+class ClaimTextGone(LookupError):
+  """The exact text an excerpt's digest named was replaced since it was shown."""
+
+
 def read_claim_text(
   db: Session, *, owner_id: int, chat_id: str, work_key: str, field: str,
   digest: str | None = None,
@@ -116,7 +120,7 @@ def read_claim_text(
       if (isinstance(text, str) and outcome.get("work_key") == key
           and claim_text_digest(text) == digest):
         return text
-  raise LookupError(
+  raise ClaimTextGone(
     f"The {field} that excerpt named is no longer stored: the claim was "
     "updated, transferred or re-acquired since. The excerpt is what remains."
   )
