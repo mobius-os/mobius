@@ -58,6 +58,18 @@ contract instead of rebuilding or replacing it. Keep the same scope declared
 in `mobius.json`, then verify the returned `chat_log_access`. This is an owner
 permission action, not a substitute for applying the source revision.
 
+With `summary` or higher, the app token reads `GET /api/chat-logs` (a
+redacted, paged list) and `GET /api/chat-logs/<chat-id>` (one chat's
+redacted messages). Each chat also carries its live state as the owner's
+chat list shows it: `running`, `waiting` (durable automatic work such as a
+Wait or a helper) and `open_requests`, a list of `{id, kind, revision}` for
+what the chat currently asks its owner (`muted: true` when the owner muted
+it; an older barring card appears as `{id, kind: "question_card", revision:
+null}`). These are identities only: no prompt, option, context, answer or
+secret label is returned. To refresh known chats cheaply, pass up to 100
+`ids` (`?ids=<a>&ids=<b>`) for one unpaged answer; a named chat missing from
+it was deleted or is not readable.
+
 Other privileged grants (`github_access`, `manage_apps`, and the rest listed in
 `building-apps-quickstart.md`) have no such route: only a reviewed Store
 install can hold them, and a local app's manifest value is ignored.

@@ -1297,6 +1297,66 @@ def _always_listed_chat_ids(db: Session, attention: _DrawerAttention) -> set[str
   return {row[0] for row in marked} | attention.chat_ids()
 
 
+def _drawer_handoffs(
+  db: Session,
+  chats: list,
+  attention: _DrawerAttention,
+  owner_kinds: dict[str, OwnerInputKind | None],
+) -> dict[str, dict]:
+  """Each drawer row's handoff, from facts already read for these rows.
+
+  Only a chat the attention facts name costs a read of its own (its waits or
+  park); the Goals behind the rest are read once for all of them.
+  """
+  goal_chats = [chat.id for chat in chats if chat.id in attention.goal_chat_ids]
+  dependency_goals = presented_dependency_goals(db, goal_chats)
+  deferred_goals = presented_deferred_goals(db, goal_chats)
+  handoffs = {}
+  for chat in chats:
+    waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
+      if chat.id in attention.wait_chat_ids else []
+    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
+      else {"kind": "none", "reason": None}
+    handoffs[chat.id] = project_handoff(
+      owner_input=bool(owner_kinds[chat.id]),
+      running=attention.running(chat.id),
+      waits=waits,
+      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
+      park=park,
+      goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
+    )
+  return handoffs
+
+
+def live_chat_states(db: Session, chats: list) -> dict[str, dict]:
+  """``running`` and ``waiting`` for these chats exactly as their drawer rows
+  show them, read for all of them at once. ``chats`` carry ``id`` and
+  ``pending_question_id``. Waiting is durable automatic work (a Wait, a
+  helper, a parked run), not waiting on the owner."""
+  if not chats:
+    return {}
+  chat_ids = [chat.id for chat in chats]
+  shows_requests = needs_owner_chat_ids(db, chat_ids)
+  secure_input_chats = secure_inputs.pending_chat_ids()
+  attention = _DrawerAttention.read(
+    db, chat_ids, request_chat_ids=shows_requests, secure_input_chats=secure_input_chats,
+  )
+  owner_kinds = {
+    chat.id: _owner_waiting_kind(
+      chat, shows_requests, secure_input_chats, running=attention.running(chat.id),
+    )
+    for chat in chats
+  }
+  handoffs = _drawer_handoffs(db, chats, attention, owner_kinds)
+  return {
+    chat.id: {
+      "running": attention.running(chat.id),
+      "waiting": handoffs[chat.id]["kind"] == "automatic",
+    }
+    for chat in chats
+  }
+
+
 @router.get("")
 def list_chats(
   include_app_chats: bool = False,
@@ -1455,27 +1515,11 @@ def list_chats(
       "shell_chat_list_first_response",
       chat_count=len(chats),
     )
-  dependency_goals = presented_dependency_goals(
-    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
-  )
-  deferred_goals = presented_deferred_goals(
-    db, (chat.id for chat in chats if chat.id in attention.goal_chat_ids),
-  )
+  handoffs = _drawer_handoffs(db, chats, attention, owner_kinds)
   result = []
   for chat in chats:
     owner_kind = owner_kinds[chat.id]
-    waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
-      if chat.id in attention.wait_chat_ids else []
-    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
-      else {"kind": "none", "reason": None}
-    handoff = project_handoff(
-      owner_input=bool(owner_kind),
-      running=attention.running(chat.id),
-      waits=waits,
-      helper_count=1 if chat.id in attention.helper_chat_ids else 0,
-      park=park,
-      goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
-    )
+    handoff = handoffs[chat.id]
     unseen_failure = attention.unseen_failures.get(chat.id)
     if (
       first_drawer_read and chat.id not in page_ids and chat.pinned_at is None

@@ -606,3 +606,137 @@ def test_chat_logs_list_takes_one_snapshot_before_its_first_read(
     i for i, s in enumerate(statements) if s.startswith("SELECT") and "FROM chats" in s
   ]
   assert chat_reads and begin < chat_reads[0], statements
+
+
+# ---------------------------------------------------------------- live state
+
+def _request(db, chat_id, key, spec, *, shown=True, muted=False):
+  import uuid
+
+  row = models.OwnerInputRequest(
+    id=str(uuid.uuid4()), chat_id=chat_id, key=key, spec_json=spec,
+    shown_spec_json=spec if shown else None, blocks_json={}, status="open",
+    revision=1, shown_revision=1 if shown else None, muted_revision=1 if muted else None,
+  )
+  db.add(row)
+  db.commit()
+  return row.id
+
+
+_APPROVAL = {
+  "kind": "approval", "prompt": "Merge the private roadmap?",
+  "context": "Roadmap context sentence", "work_key": "merge:roadmap",
+  "fields": [{"options": [{"id": "0", "label": "Merge roadmap now"}]}],
+}
+_SECRET = {
+  "kind": "secret",
+  "secure_input": {
+    "title": "Paste the payments key", "description": "Payments key description",
+    "fields": [{"name": "token", "label": "Payments token label"}],
+  },
+}
+
+
+def _reader_auth(client, owner_token, db):
+  app = _make_app(db, "live reader", chat_log_access="summary")
+  return {"Authorization": f"Bearer {_app_token(client, owner_token, app.id)}"}
+
+
+def test_chat_logs_carry_live_state_and_request_identities_only(
+  client, owner_token, db,
+):
+  _seed_chat(db, chat_id="asks")
+  _seed_chat(db, chat_id="card")
+  _seed_chat(db, chat_id="quiet")
+  approval = _request(db, "asks", "merge", _APPROVAL)
+  secret = _request(db, "asks", "key", _SECRET, muted=True)
+  _request(db, "asks", "draft", {"kind": "question", "prompt": "Not shown yet"}, shown=False)
+  db.get(models.Chat, "card").pending_question_id = "q-legacy"
+  db.commit()
+  auth = _reader_auth(client, owner_token, db)
+
+  r = client.get("/api/chat-logs", headers=auth)
+  assert r.status_code == 200, r.text
+  items = {item["id"]: item for item in r.json()["items"]}
+  assert items["asks"]["open_requests"] == [
+    {"id": approval, "kind": "approval", "revision": 1},
+    {"id": secret, "kind": "secret", "revision": 1, "muted": True},
+  ]
+  assert items["card"]["open_requests"] == [
+    {"id": "q-legacy", "kind": "question_card", "revision": None},
+  ]
+  assert items["quiet"]["open_requests"] == []
+  for item in items.values():
+    assert item["running"] is False and item["waiting"] is False
+
+  detail = client.get("/api/chat-logs/asks", headers=auth)
+  assert detail.status_code == 200, detail.text
+  assert detail.json()["open_requests"] == items["asks"]["open_requests"]
+  assert detail.json()["running"] is False and detail.json()["waiting"] is False
+
+  # Identities only: no wording, option, context, binding or secret label.
+  for leaked in ("private roadmap", "Roadmap context", "Merge roadmap now",
+                 "merge:roadmap", "payments key", "Payments key description",
+                 "Payments token label", "Not shown yet"):
+    assert leaked not in r.text and leaked not in detail.text, leaked
+
+
+def test_chat_logs_report_running_and_waiting_as_the_drawer_does(
+  client, owner_token, db, monkeypatch,
+):
+  from app.routes import chats as chats_route
+
+  for chat_id in ("busy", "armed", "idle"):
+    _seed_chat(db, chat_id=chat_id)
+  real_running = chats_route.is_chat_running
+  monkeypatch.setattr(
+    chats_route, "is_chat_running", lambda cid: cid == "busy" or real_running(cid),
+  )
+  monkeypatch.setattr(
+    chats_route, "background_helper_chat_ids", lambda _db, _ids=None: {"armed"},
+  )
+  auth = _reader_auth(client, owner_token, db)
+
+  items = {item["id"]: item for item in client.get("/api/chat-logs", headers=auth).json()["items"]}
+  drawer = {
+    row["id"]: row for row in client.get(
+      "/api/chats?ids=busy&ids=armed&ids=idle",
+      headers={"Authorization": f"Bearer {owner_token}"},
+    ).json()
+  }
+  for chat_id in ("busy", "armed", "idle"):
+    assert (items[chat_id]["running"], items[chat_id]["waiting"]) == (
+      drawer[chat_id]["running"], drawer[chat_id]["waiting"],
+    ), chat_id
+  assert (items["busy"]["running"], items["armed"]["waiting"]) == (True, True)
+  assert (items["idle"]["running"], items["idle"]["waiting"]) == (False, False)
+
+
+def test_chat_logs_ids_narrow_the_list_to_those_chats(client, owner_token, db):
+  for chat_id in ("one", "two", "three"):
+    _seed_chat(db, chat_id=chat_id)
+  _request(db, "two", "merge", _APPROVAL)
+  auth = _reader_auth(client, owner_token, db)
+
+  r = client.get("/api/chat-logs?ids=one&ids=two&ids=gone&ids=one&limit=1", headers=auth)
+  assert r.status_code == 200, r.text
+  body = r.json()
+  # Every named chat in one unpaged answer; an unknown id is simply absent.
+  assert sorted(item["id"] for item in body["items"]) == ["one", "two"]
+  assert body["next_cursor"] is None and body["next_before"] is None
+  two = next(item for item in body["items"] if item["id"] == "two")
+  assert [req["kind"] for req in two["open_requests"]] == ["approval"]
+
+  too_many = "&".join(f"ids=c{n}" for n in range(101))
+  assert client.get(f"/api/chat-logs?{too_many}", headers=auth).status_code == 422
+  assert client.get("/api/chat-logs?ids=one&cursor=1", headers=auth).status_code == 422
+
+
+def test_chat_logs_live_state_keeps_the_permission_gate(client, owner_token, db):
+  _seed_chat(db)
+  _request(db, "logchat", "merge", _APPROVAL)
+  app = _make_app(db, "no grant")
+  auth = {"Authorization": f"Bearer {_app_token(client, owner_token, app.id)}"}
+
+  assert client.get("/api/chat-logs?ids=logchat", headers=auth).status_code == 403
+  assert client.get("/api/chat-logs/logchat", headers=auth).status_code == 403
