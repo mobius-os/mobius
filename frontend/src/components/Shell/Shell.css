@@ -150,7 +150,7 @@
 /* M4: the desktop details toggle sits beside the review dock, never over it.
    When the "Conversation details" dock is open in a pane that shows the
    details bar, the toggle moves left of the dock (with an 8px gap) and the
-   dock rises over the 32px bar band so its own header leads at the pane top
+   dock rises over the 36px bar band so its own header leads at the pane top
    and no empty strip shows above it. All rules are scoped to the open review
    dock, so the closed state, the bottom sheet, and the helper preview dock are
    untouched. */
