@@ -577,6 +577,97 @@ def test_finishing_a_release_by_its_commit_names_the_same_image_as_review(
   assert record["image_digest"] == DIGEST
 
 
+def _prepared_stable_image_update(origin, platform, published):
+  """A Stable release that needs a new image, reviewed and prepared."""
+  _advance_origin(origin, edits={
+    "backend/requirements.lock": "new-package==1\n",
+    "backend/app/uses_new_package.py": "import new_package\n",
+  })
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  _follow_stable()
+  pu.check_for_updates(platform)
+  record = pu.prepare_reviewed_update(
+    **_reviewed_plan(pu.platform_update_preview(platform)), repo=platform,
+  )
+  assert record["requires_image"] and record["image_digest"] == DIGEST
+  return release, record
+
+
+def test_a_host_replacement_is_published_under_the_lock_a_check_holds(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  release, _record = _prepared_stable_image_update(origin, platform, published)
+  operation = {"controller": "host", "id": "a" * 32}
+  published_under_lock = []
+
+  def publish():
+    with pytest.raises(pu.PlatformUpdateError, match="platform_update_in_progress"):
+      with pu._reconcile_flock(blocking=False):  # a check could not run here
+        pass
+    published_under_lock.append(pu.read_prepared_update()["operation"])
+
+  pu.bind_update_operation(
+    release, operation, repo=platform, require_followed_release=True, publish=publish,
+  )
+
+  assert published_under_lock == [operation]
+  assert pu.read_prepared_update()["operation"] == operation
+
+
+def test_a_release_a_check_withdrew_is_never_published_to_the_host(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  release, _record = _prepared_stable_image_update(origin, platform, published)
+  published["release"] = None  # withdrawn
+  assert pu.check_for_updates(platform)["release_channel"]["waiting"] == "no_finished_release"
+  requested = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.bind_update_operation(
+      release, {"controller": "host", "id": "a" * 32}, repo=platform,
+      require_followed_release=True, publish=lambda: requested.append("request"),
+    )
+
+  assert requested == []
+  assert pu.read_prepared_update()["operation"] is None
+
+
+def test_a_release_whose_image_was_replaced_is_never_published_to_the_host(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  release, _record = _prepared_stable_image_update(origin, platform, published)
+  published["release"] = FinishedRelease("v1.0.0", release, "sha256:" + "3" * 64)
+  pu.check_for_updates(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_stale"):
+    pu.bind_update_operation(
+      release, {"controller": "host", "id": "a" * 32}, repo=platform,
+      require_followed_release=True, publish=lambda: pytest.fail("published"),
+    )
+
+
+def test_a_request_that_cannot_be_published_leaves_the_update_unbound(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  release, record = _prepared_stable_image_update(origin, platform, published)
+
+  def refused():
+    raise OSError("the inbox is gone")
+
+  with pytest.raises(OSError):
+    pu.bind_update_operation(
+      release, {"controller": "host", "id": "a" * 32}, repo=platform,
+      require_followed_release=True, publish=refused,
+    )
+
+  assert pu.read_prepared_update() == record
+
+
 def test_a_release_whose_image_is_not_recorded_is_not_offered(clone_env, published):
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})

@@ -815,11 +815,14 @@ def _bound_operation() -> dict | None:
 
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
+  *, require_followed_release: bool = False,
+  publish: Callable[[], None] | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
         expected_sha, operation, replacing=replacing,
+        require_followed_release=require_followed_release, publish=publish,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -1053,16 +1056,15 @@ async def _request_self_hosted_rebuild(
   await asyncio.to_thread(final_check)
   nonce = secrets.token_hex(16)
   operation = {"controller": "host", "id": nonce}
-  # Bind before the helper can see the request: only this replacement's
-  # success may retire the prepared update.
-  await _bind_operation(expected_sha, operation, replacing)
-  try:
-    await asyncio.to_thread(_write_request, expected_sha, nonce, image_digest)
-  except BaseException:
-    await asyncio.to_thread(
-      platform_update.unbind_update_operation, expected_sha, operation,
-    )
-    raise
+  # Admit the replacement in one step under the updater's lock: bind it to the
+  # prepared update, confirm the update is still the release this instance
+  # follows, and only then publish the request, so a check cannot withdraw the
+  # release in between. Bound before the helper can see the request: only this
+  # replacement's success may retire the prepared update.
+  await _bind_operation(
+    expected_sha, operation, replacing, require_followed_release=True,
+    publish=lambda: _write_request(expected_sha, nonce, image_digest),
+  )
   return _normalize_status({
     "state": "queued",
     "expected_sha": expected_sha,

@@ -40,10 +40,17 @@ def bound_operations(monkeypatch):
   """Replacement requests bind their exact operation to the prepared update;
   record those bindings instead of requiring a prepared checkout."""
   calls = []
-  monkeypatch.setattr(
-    dc.platform_update, "bind_update_operation",
-    lambda target, operation, **_kw: calls.append(("bind", target, operation)),
-  )
+
+  def bind(target, operation, *, publish=None, **_kw):
+    calls.append(("bind", target, operation))
+    if publish is not None:
+      try:
+        publish()  # the real binding publishes the request under the same lock
+      except BaseException:
+        calls.append(("unbind", target, operation))  # ...and releases itself
+        raise
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", bind)
   monkeypatch.setattr(
     dc.platform_update, "unbind_update_operation",
     lambda target, operation, **_kw: calls.append(("unbind", target, operation)),
@@ -1383,6 +1390,28 @@ async def test_a_self_hosted_rebuild_installs_the_image_its_release_proved(
       await request
     assert refused.value.code == "update_plan_invalid"
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_admission_that_no_longer_follows_the_release_writes_no_request(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  admitted = {}
+
+  def withdrawn(target, operation, *, publish=None, require_followed_release=False, **_kw):
+    admitted["followed"] = require_followed_release
+    raise dc.platform_update.PlatformUpdateError("update_plan_stale")
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", withdrawn)
+
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc._request_self_hosted_rebuild(expected_sha="c" * 40, final_check=lambda: None)
+
+  assert refused.value.code == "update_plan_stale"
+  assert admitted == {"followed": True}  # the host path always asks for it
+  assert not (inbox / "request.json").exists()
 
 
 @pytest.mark.asyncio

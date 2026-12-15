@@ -4497,6 +4497,8 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
   *, replacing: dict | None = None,
+  require_followed_release: bool = False,
+  publish: Callable[[], None] | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
@@ -4506,6 +4508,14 @@ def bind_update_operation(
   operation, or bound to ``replacing``, a binding the caller observed after
   the controller proved no replacement was running. A concurrent Finish that
   bound first therefore wins, and the other is refused before it publishes.
+
+  This is the admission of a host replacement, one step under the reconcile
+  lock that a Check also holds. ``require_followed_release`` admits only a
+  record that is still the release this instance follows, as the image the
+  record was prepared for: a Check that withdrew or replaced the release
+  before this lock was taken refuses it, and none can run until ``publish``
+  (the request to the host) has been made. If ``publish`` fails, the record is
+  left as it was.
   """
   bound = _valid_operation(operation)
   if bound is None:
@@ -4519,7 +4529,21 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
+    if require_followed_release:
+      channel = followed_channel()
+      proven = release_image_digest(target_sha, repo)
+      if (
+        channel is None or proven != record["image_digest"]
+        or (channel == platform_channel.STABLE and proven is None)
+      ):
+        raise PlatformUpdateError("update_plan_stale")
     _write_prepared_update(PreparedUpdate(**{**record, "operation": bound}))
+    if publish is not None:
+      try:
+        publish()
+      except BaseException:
+        _write_prepared_update(record)
+        raise
 
 
 def late_edits_pending() -> bool:
