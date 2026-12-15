@@ -330,7 +330,10 @@ jobs:
           name: backend-coverage-${{ matrix.shard }}
           path: backend/.coverage.shard-${{ matrix.shard }}
           include-hidden-files: true
-          retention-days: 1
+          # "Re-run failed jobs" reruns backend without the shards that
+          # passed, so it reads their coverage again. GitHub allows that
+          # re-run for 30 days; these small data files stay as long.
+          retention-days: 30
           if-no-files-found: error
 
   backend:
