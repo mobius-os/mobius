@@ -18,6 +18,7 @@ import NotificationsView from '../NotificationsView/NotificationsView.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 // The search dialog is not needed to paint the shell, so it loads on first
 // open. Its LazySurface renders in the body, as the dialog does, so the
@@ -35,6 +36,8 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   },
   eventActionsRef,
 ) {
+  // Search and its loading or failure notice span the whole workspace (PaneHost.jsx).
+  const windowHost = useOverlayHost('window').host
   const queryClient = useQueryClient()
   const searchButtonRef = useRef(null)
   const [searchOpen, setSearchOpen] = useState(false)
@@ -171,7 +174,7 @@ const NotificationCenter = forwardRef(function NotificationCenter(
               onOpenTarget={openTarget}
             />
           </LazySurface>,
-          document.body,
+          windowHost,
         )
       )}
       {shortcutsOpen && (

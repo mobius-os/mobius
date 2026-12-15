@@ -2,7 +2,7 @@
 
 The platform owns only per-chat summaries under
 ``<data_dir>/shared/memory/chats/<id>/index.md``. A new session receives the
-Chat summary of the most recently active chats, never their Full digest,
+Chat summary of the most recently active chats, never their Journal,
 facts, or knowledge-graph files. Optional installed apps may use the sibling
 directory for richer data, but they activate and retrieve that data
 through their own system-prompt contribution and reader.
@@ -30,8 +30,8 @@ RECENT_CHAT_NOTES = 10
 # single shared instruction one source of truth.
 RECENT_CHAT_RETRIEVAL_INSTRUCTION = (
   "Each recent-chat entry gives a Name, Location, and Summary, "
-  "not its Full digest. When more detail would materially help, read "
-  "/data/shared/memory/<Location> for that chat's Full digest "
+  "not its Journal. When more detail would materially help, read "
+  "/data/shared/memory/<Location> for that chat's Journal "
   "(stored under ## Digest; ## Summary holds the Chat summary). "
   "The platform alone publishes those files; do not edit them."
 )
@@ -99,12 +99,11 @@ def load_chat_summary_metadata(
   """Read the short, owner-visible layers of a published chat note.
 
   ``description`` is the one-line gist that normally becomes the chat name;
-  ``summary`` is the short cross-chat continuity paragraph. The cumulative
-  ``## Digest`` is owned by :func:`compaction.load_full_digest` because it is
-  also continuation-critical provider handoff state.
+  ``summary`` is the short cross-chat continuity paragraph. The journal
+  (``## Digest``) is read by :func:`compaction.load_full_digest`.
 
   Missing and legacy notes are normal: older notes predate the short layer and
-  return ``None`` for it rather than duplicating their full Digest.
+  return ``None`` for it rather than duplicating their journal.
   """
   path = memory_dir(data_dir) / "chats" / chat_id / "index.md"
   text = _read(path)

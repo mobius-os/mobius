@@ -1,11 +1,11 @@
 """Canonical readers for platform-owned per-chat continuity notes.
 
-A note holds the short, replaceable ``## Summary`` and the append-only full
-``## Digest``. The digest is Markdown and may legitimately contain its own
+A note holds the short, replaceable ``## Summary`` and the append-only journal,
+stored under ``## Digest``. The journal is Markdown and may legitimately contain its own
 level-two headings (notably when a provider-free fallback preserved assistant
 prose), so the platform sections, not arbitrary Markdown headings, define its
 boundary. Keep that rule in one place so context inspection and provider
-handoff cannot disagree about what the digest is.
+handoff cannot disagree about what the journal is.
 """
 
 from __future__ import annotations
@@ -69,5 +69,5 @@ def extract_chat_summary(text: str) -> str | None:
 
 
 def extract_full_digest(text: str) -> str | None:
-  """Read the full digest through the next platform-owned peer section."""
+  """Read the journal (``## Digest``) through the next platform-owned peer section."""
   return extract_section(text, "Digest", terminators=_DIGEST_TERMINATORS)

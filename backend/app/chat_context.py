@@ -664,9 +664,9 @@ def _build_resumed_context(
   or a session Möbius retired), `claude --resume` would die "No conversation
   found" and the whole turn would hard-fail. Möbius owns the durable state,
   so instead of resuming we start a fresh session and hand the agent the same
-  direct handover a provider switch uses: the chat's saved summary and
-  digest, then the messages after it. A chat with no note gets its most
-  recent messages. Returns None when there is nothing usable to reseed from.
+  direct handover a provider switch uses: the chat's newest messages word for
+  word, with its saved summary and journal. Returns None when there is nothing
+  usable to reseed from.
 
   ``keep_task`` always keeps the opening request as well: a delegated
   helper's task exists only there, and a helper reseeded without it would

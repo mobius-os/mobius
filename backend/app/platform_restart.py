@@ -1,4 +1,4 @@
-"""Typed, platform-owned Restart cards and post-restart continuation.
+"""Platform restart requirements and post-restart continuation.
 
 Pressing **Restart now** drains active work and restarts once after the current
 editable backend passes the same import verdict the next boot will run. This is
@@ -24,7 +24,6 @@ from typing import Literal
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import transcript_rows
 from app import models
 from app.timeutil import now_naive_utc
 from app.prompt_blocks import json_block_data
@@ -400,25 +399,6 @@ def activation_barrier_wait_id(db: Session, chat_id: str) -> str | None:
     models.ChatWait.result_disposition.is_(None),
   ).first()
   return row[0] if row is not None else None
-
-
-def restart_action_block(chat, question_id: str | None) -> dict | None:
-  """Return only an exact typed Restart card; never fall back to latest."""
-  if not question_id:
-    return None
-  for message in reversed(transcript_rows.history(chat)):
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-      continue
-    for block in message.get("blocks") or []:
-      action = block.get("platform_action") if isinstance(block, dict) else None
-      if (
-        block.get("type") == "question"
-        and block.get("question_id") == question_id
-        and isinstance(action, dict)
-        and action.get("type") == "restart"
-      ):
-        return block
-  return None
 
 
 def _persisted_served_tree(row) -> dict | None:

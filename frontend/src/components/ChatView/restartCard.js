@@ -1,38 +1,8 @@
-/** UI-only validation for the platform-owned restart card wire shape. */
-import { questionOptionSubmission } from './questionSubmission.js'
+/* A legacy Restart card: a transcript card earlier releases saved to ask for a
+   restart. Restarts are owner requests now; migration 0134 closed every open
+   card, so these only read back how each one ended and are never answerable. */
 export function isRestartCardAction(action) {
   return action?.type === 'restart' && [1, 2].includes(action?.version)
-}
-
-
-export function isDurableRestartOffer(action) {
-  return isRestartCardAction(action)
-    && action.version === 2
-    && action.status === 'awaiting_owner'
-}
-
-
-/**
- * Resolve the card's displayed labels back to the server-issued option ids.
- * Free text and unknown ids fail closed; the backend remains authoritative.
- */
-export function restartCardSelectedOptions(action, questions, answers) {
-  if (!isRestartCardAction(action)) return undefined
-  if (typeof action.restart_option_id !== 'string' || !action.restart_option_id) {
-    return null
-  }
-  const allowed = new Set([
-    action.restart_option_id,
-    ...(action.version === 1 ? [action.cancel_option_id] : []),
-  ].filter(value => typeof value === 'string' && value))
-  const { selected_options: selected } = questionOptionSubmission(questions || [], answers)
-  const ids = Object.values(selected)
-  // Writing a response is deliberately not restart authority. It carries no
-  // saved option id, so the backend can continue the conversation while the
-  // exact Restart now identity remains the only path to the side effect.
-  if (ids.length === 0) return selected
-  return ids.length === 1 && ids[0].length === 1 && allowed.has(ids[0][0])
-    ? selected : null
 }
 
 
@@ -55,15 +25,11 @@ export function restartCardStatusLabel(action) {
 export function restartCardStatusDetail(action) {
   if (!isRestartCardAction(action)) return ''
   if (action.observation?.observed_at) {
-    const continuation = ({
+    return ({
       pending: 'The chat is waiting to continue. The agent still needs to check which changes loaded.',
       delivered: 'The chat resumed to check which changes loaded.',
       cancelled: 'This card is no longer waiting to resume the chat. Detecting a restart does not confirm which changes loaded.',
     })[action.observation.continuation] || 'The agent still needs to check which changes loaded.'
-    if (action.status !== 'awaiting_owner') return continuation
-    return action.version === 2
-      ? `${continuation} Restart now will restart Möbius again; you can also reply below.`
-      : `${continuation} Restart now will restart Möbius again.`
   }
   return ({
     restart_requested: 'Möbius is draining active work and will restart once.',
