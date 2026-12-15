@@ -26,11 +26,10 @@ DELEGATION_STARTUP_RECOVERY_INTERVAL_SECS = 60.0
 DELEGATION_WAKE_RECOVERY_INTERVAL_SECS = 60.0
 AUTOPILOT_LEASE_RECOVERY_INTERVAL_SECS = 60.0
 REPAIR_CHECKOUT_GC_INTERVAL_SECS = 60 * 60
-# Capacity monitor: sample /data headroom every tick; recompute the (more
-# expensive) per-domain attribution walk only every Nth tick unless pressure is
-# present, so the monitor never amplifies the disk pressure it watches.
+# Capacity monitor: sample /data headroom every tick. The per-folder attribution
+# walk is not on a timer: the tick measures it only while free space is at the
+# notice tier or worse (capacity_attribution), so a healthy disk is never walked.
 CAPACITY_MONITOR_INTERVAL_SECS = 300.0
-CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS = 6
 PROVIDER_SESSION_RETENTION_INTERVAL_SECS = 6 * 60 * 60
 # A Codex-only sweep skipped by an active Codex, or stopped by its store budget,
 # retries this soon; it blocks nothing but Codex launches, and only briefly.
@@ -121,9 +120,9 @@ class RuntimeSupervisors:
         )
       except Exception:
         self.log.debug("boot file cache advice failed", exc_info=True)
-      from app.database import reclaim_startup_database_file_cache
+      from app.database import reclaim_database_file_cache
       try:
-        result = await asyncio.to_thread(reclaim_startup_database_file_cache)
+        result = await asyncio.to_thread(reclaim_database_file_cache)
       except Exception:
         self.log.debug("startup database file cache advice failed", exc_info=True)
         return
@@ -353,6 +352,7 @@ class RuntimeSupervisors:
     )
 
     async def wedged_marker_loop():
+      from app.sleep_meter import observe_sleep_state
       while True:
         await asyncio.sleep(60)
         try:
@@ -365,6 +365,9 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("wedged-marker sweep failed: %s", exc, exc_info=True)
+        # The sleep meter rides this existing minute tick instead of owning a
+        # timer, and never raises into it.
+        await observe_sleep_state()
 
     async def sweep_reset_parks_once():
       try:
@@ -390,7 +393,7 @@ class RuntimeSupervisors:
 
     async def reset_park_loop():
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       last_sweep = startup_sweep
       try:
         while True:
@@ -433,7 +436,7 @@ class RuntimeSupervisors:
       # makes a declared wait restart-immune.
       from app.chat_waits import sweep_due_waits
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       try:
         while True:
           force_kind = None
@@ -618,34 +621,30 @@ class RuntimeSupervisors:
         run_capacity_tick,
       )
       from app.config import get_settings
-      from app.file_cache import reclaim_accumulated_cache
+      from app.idle_cache_sweep import IdleCacheSweeper
 
       data_dir = get_settings().data_dir
 
+      sweeper = IdleCacheSweeper(data_dir)
+
       async def release_accumulated_cache() -> None:
         # Railway meters page cache as memory, and turn-end cleanup waits for
-        # the turn to end; release what long turns keep hot in the meantime.
+        # the turn to end; release what long turns keep hot in the meantime,
+        # and more while the instance is idle. The pass logs itself.
+        from app.runner_registry import registry
+
+        # The registry belongs to this loop: snapshot it before leaving.
+        live_chat_ids = registry.all_alive_chat_ids()
         try:
-          advice = await asyncio.to_thread(reclaim_accumulated_cache, data_dir)
+          await asyncio.to_thread(sweeper.run, live_chat_ids)
         except Exception:
           self.log.debug("periodic file cache advice failed", exc_info=True)
-          return
-        if not advice or not advice["observed_drop_bytes"]:
-          # Silence is the signal that nothing reclaimable accumulated; a pass
-          # that keeps achieving nothing should not read as if it worked.
-          return
-        self.log.info(
-          "periodic file cache advice: container file cache %d -> %d bytes",
-          advice["file_cache_before_bytes"], advice["file_cache_after_bytes"],
-        )
 
       tick = 0
       while True:
         try:
-          include_domains = tick % CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS == 0
           result = await asyncio.to_thread(
-            run_capacity_tick, data_dir,
-            notify=None, include_domains=include_domains,
+            run_capacity_tick, data_dir, notify=None,
           )
           if result["alerted"] and result["notification_id"]:
             notification_id = result["notification_id"]

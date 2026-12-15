@@ -57,12 +57,28 @@ def branch_rows(source: models.Chat, messages: list, through_id: str) -> list:
     raise BranchPointError("That reply is no longer in this chat.")
   if row.get("role") != "assistant":
     raise BranchPointError("Only a reply can start a branch.")
-  # A run's rows are its token and, after a mid-turn owner message, its
-  # `<token>:assistant:<n>` continuations (chat_event_sink); none is final yet.
+  # A run's rows are its token and, after a mid-turn message, its
+  # `<token>:assistant:<n>` continuations (chat_event_sink). A section of the
+  # running run is final once the steered message that sealed it is saved
+  # directly after it: the steer cut finalizes the section before saving that
+  # row (split_for_steer). Until then the run may still be writing it.
   active = source.active_assistant_message_id
   if active is not None and (through_id == str(active) or through_id.startswith(f"{active}:")):
-    raise BranchPointError("That reply is still being written.")
+    segment = through_id.removeprefix(f"{active}:assistant:")
+    known = through_id == str(active) or (segment != through_id and segment.isdecimal())
+    following = messages[index + 1] if index + 1 < len(messages) else None
+    if not (known and _visible_steer(following)):
+      raise BranchPointError("That reply is still being written.")
   return [_inert_copy(row) for row in messages[: index + 1]]
+
+
+def _visible_steer(row) -> bool:
+  """Whether ``row`` is a visible message steered into the running turn, the
+  boundary the reply footer also shows as closing the section before it."""
+  return (
+    isinstance(row, dict) and row.get("role") == "user" and row.get("steered") is True
+    and not row.get("hidden") and row.get("kind") is None
+  )
 
 
 def _inert_copy(row):

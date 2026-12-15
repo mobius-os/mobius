@@ -1,0 +1,460 @@
+"""The decisions of one Stable release (scripts/stable-release.py)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "stable-release.py"
+SPEC = importlib.util.spec_from_file_location("stable_release", SCRIPT)
+release = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(release)
+
+SHA = "a" * 40
+OTHER = "b" * 40
+DIGEST = "sha256:" + "1" * 64
+RECORD = {"version": "v1.0.0", "commit": SHA, "image": f"{release.IMAGE}@{DIGEST}"}
+# The author GitHub gives a release that a workflow's own token creates.
+ACTIONS_BOT = {"login": "github-actions[bot]", "type": "Bot"}
+
+
+def _draft(body: str = "", **fields) -> dict:
+  """A draft of v1.0.0 that the workflow's token created, unless told otherwise."""
+  return {"tag_name": "v1.0.0", "draft": True, "body": body, "assets": [], "author": ACTIONS_BOT, **fields}
+
+
+def _git(repo: Path, *args: str) -> str:
+  done = subprocess.run(
+    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+    check=True, capture_output=True, text=True,
+  )
+  return done.stdout.strip()
+
+
+def _clone_of_stable(tmp_path, monkeypatch, merges: int):
+  """A clone whose origin has stable = that many release merges of main."""
+  origin = tmp_path / "origin"
+  origin.mkdir()
+  _git(origin, "init", "-q", "-b", "main")
+  _git(origin, "commit", "-q", "--allow-empty", "-m", "base")
+  _git(origin, "branch", "stable")
+  merge_commits = []
+  for number in range(merges):
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "commit", "-q", "--allow-empty", "-m", f"change {number} on main")
+    main_commit = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "stable")
+    _git(origin, "merge", "-q", "--no-ff", "-m", f"release {number}", "main")
+    merge_commits.append(_git(origin, "rev-parse", "HEAD"))
+  clone = tmp_path / "clone"
+  subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+  monkeypatch.chdir(clone)
+  return origin, merge_commits, main_commit
+
+
+@pytest.fixture
+def stable_clone(tmp_path, monkeypatch):
+  """A clone whose origin has stable = one release merge of a main commit."""
+  origin, (merge_commit,), main_commit = _clone_of_stable(tmp_path, monkeypatch, 1)
+  return origin, merge_commit, main_commit
+
+
+@pytest.fixture
+def three_merges(tmp_path, monkeypatch):
+  """Stable's three merge commits, oldest first, in a clone of their origin."""
+  origin, merge_commits, _ = _clone_of_stable(tmp_path, monkeypatch, 3)
+  return origin, merge_commits
+
+
+def test_a_tag_is_released_only_from_a_commit_merged_into_stable(stable_clone):
+  _, merge_commit, main_commit = stable_clone
+  release.require_on_stable("v1.0.0", merge_commit)
+  # The merged main commit is in stable's history but was never its tip.
+  with pytest.raises(release.Refused, match="not on stable"):
+    release.require_on_stable("v1.0.0", main_commit)
+
+
+def test_a_tag_moved_during_the_release_is_refused(stable_clone):
+  origin, merge_commit, main_commit = stable_clone
+  _git(origin, "tag", "-a", "v1.0.0", "-m", "release", merge_commit)
+  release.require_tag_names("v1.0.0", merge_commit)
+  _git(origin, "tag", "-f", "-a", "v1.0.0", "-m", "moved", main_commit)
+  with pytest.raises(release.Refused, match="not the checked commit"):
+    release.require_tag_names("v1.0.0", merge_commit)
+  with pytest.raises(release.Refused, match="names nothing"):
+    release.require_tag_names("v9.9.9", merge_commit)
+
+
+@pytest.mark.parametrize("found, record, state", [
+  (None, None, "new"),
+  ({"draft": True}, {"commit": SHA}, "resume"),
+  ({"draft": False}, {"commit": SHA}, "done"),
+])
+def test_a_rerun_continues_the_release_it_recorded(found, record, state):
+  assert release.own_state(found, record, "v1.0.0", SHA) == state
+
+
+@pytest.mark.parametrize("found, record, reason", [
+  # A draft made by hand must not pass for this workflow's published release.
+  ({"draft": True}, None, "draft release named v1.0.0 exists"),
+  ({"draft": False}, None, "release named v1.0.0 exists"),
+  ({"draft": True}, {"commit": OTHER}, "records commit"),
+])
+def test_a_release_this_workflow_did_not_record_is_a_conflict(found, record, reason):
+  with pytest.raises(release.Refused, match=reason):
+    release.own_state(found, record, "v1.0.0", SHA)
+
+
+def test_only_recorded_releases_hold_stable_forward():
+  older, unrelated = "c" * 40, "d" * 40
+  others = {"v0.9.0": older, "v1.1.0": unrelated, "v1.0.1": SHA}
+  ancestor = lambda commit, sha: commit == older
+  # A tag with no release never appears here, so a failed attempt blocks
+  # nothing; a draft does, because its image tags may already have moved.
+  assert release.blocking_releases(others, SHA, ancestor) == ["v1.0.1", "v1.1.0"]
+  assert release.blocking_releases({"v0.9.0": older}, SHA, ancestor) == []
+
+
+@pytest.mark.parametrize("conclusions, state", [
+  ([], "pending"),
+  (["running"], "pending"),
+  (["failure", "running"], "pending"),
+  (["skipped", "success"], "success"),
+  (["failure", "cancelled"], "failed"),
+])
+def test_image_publication_standing(conclusions, state):
+  assert release.proof_state(conclusions) == state
+
+
+def test_a_tag_that_arrives_before_its_image_run_waits(monkeypatch):
+  seen = iter([[], [{"id": 1, "conclusion": None}], [{"id": 7, "conclusion": "success"}]])
+  monkeypatch.setattr(release, "image_runs", lambda repo, sha: next(seen))
+  monkeypatch.setattr(release, "proven_digest", lambda repo, run_id, sha: f"{DIGEST}:{run_id}")
+  waits = []
+  assert release.wait_for_proof("o/r", SHA, sleep=waits.append) == f"{DIGEST}:7"
+  assert len(waits) == 2
+
+
+def test_a_failed_image_publication_ends_the_wait(monkeypatch):
+  monkeypatch.setattr(release, "image_runs", lambda repo, sha: [{"id": 1, "conclusion": "failure"}])
+  with pytest.raises(release.Refused, match="failed"):
+    release.wait_for_proof("o/r", SHA, sleep=lambda seconds: None)
+
+
+def test_the_tag_is_checked_again_before_the_image_tags_move(monkeypatch):
+  # record is the last step before the image tags move: a tag corrected during
+  # the proof wait must stop the run there, before any draft or image change.
+  calls = []
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: OTHER)
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  for state in ("new", "resume"):
+    with pytest.raises(release.Refused, match="not the checked commit"):
+      release.record("o/r", "v1.0.0", SHA, DIGEST, state)
+  assert calls == []
+
+
+def test_a_resumed_release_keeps_the_image_it_recorded(monkeypatch):
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
+  recorded = {"version": "v1.0.0", "commit": SHA, "image": f"{release.IMAGE}@{DIGEST}"}
+  monkeypatch.setattr(release, "releases", lambda repo: [_draft(release.intent_note(recorded))])
+  monkeypatch.setattr(release, "read_record", lambda found: recorded)
+  release.record("o/r", "v1.0.0", SHA, DIGEST, "resume")
+  with pytest.raises(release.Refused, match="another image"):
+    release.record("o/r", "v1.0.0", SHA, "sha256:" + "2" * 64, "resume")
+
+
+def test_a_resumed_release_takes_its_image_from_the_draft_not_from_a_new_build(monkeypatch):
+  # The proof step is skipped on resume, so no digest arrives: a rebuild of the
+  # same commit or an expired proof artifact must not change or stop a release
+  # whose image tags may already have moved.
+  def no_build_is_chosen(*args):
+    raise AssertionError("a resumed release consulted the image publications")
+  monkeypatch.setattr(release, "image_runs", no_build_is_chosen)
+  monkeypatch.setattr(release, "download_proof", no_build_is_chosen)
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
+  monkeypatch.setattr(release, "releases", lambda repo: [_draft(release.intent_note(RECORD))])
+  monkeypatch.setattr(release, "read_record", lambda found: RECORD)
+  assert release.record("o/r", "v1.0.0", SHA, "", "resume") == DIGEST
+
+
+def test_a_new_release_states_its_intent_in_the_request_that_creates_the_draft(monkeypatch):
+  calls = []
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  assert release.record("o/r", "v1.0.0", SHA, DIGEST, "new") == DIGEST
+  (create,) = calls
+  assert create[:4] == ("gh", "release", "create", "v1.0.0")
+  assert {"--draft", "--verify-tag", "--generate-notes"} <= set(create)
+  # gh puts these notes before the generated ones, in the creating request.
+  notes = create[create.index("--notes") + 1]
+  assert release.read_intent({"body": f"{notes}\n## What's Changed\n"}) == RECORD
+
+
+def test_a_new_release_without_a_proven_digest_writes_nothing(monkeypatch):
+  calls = []
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  for digest in ("", "sha256:short", f"{DIGEST} --tag evil"):
+    with pytest.raises(release.Refused, match="does not name one image"):
+      release.record("o/r", "v1.0.0", SHA, digest, "new")
+  assert calls == []
+
+
+def test_the_actions_bots_draft_whose_release_file_upload_was_interrupted_is_resumed():
+  # gh creates the draft, then uploads release.json; a failed upload leaves the
+  # draft without assets. No image tag has moved, so the rerun must continue.
+  interrupted = _draft(f"{release.intent_note(RECORD)}\n## What's Changed\n", author=ACTIONS_BOT)
+  assert release.recorded(interrupted) == RECORD
+  assert release.own_state(interrupted, release.recorded(interrupted), "v1.0.0", SHA) == "resume"
+
+
+@pytest.mark.parametrize("author, creator", [
+  ({"login": "octocat", "type": "User"}, "octocat"),
+  ({"login": "some-app[bot]", "type": "Bot"}, r"some-app\[bot\]"),
+  ({"login": "github-actions[bot]", "type": "User"}, r"github-actions\[bot\]"),
+  (None, "an unknown author"),
+])
+def test_a_draft_with_this_workflows_notes_from_anyone_else_is_never_resumed_or_promoted(
+  three_merges, monkeypatch, author, creator,
+):
+  # A resume promotes the draft's image without a new proof. Anyone who can
+  # create a release can copy the notes and attach a release.json, so only the
+  # author GitHub records for the workflow's own token makes a draft resumable.
+  _, (_, _, tip) = three_merges
+  wanted = {**RECORD, "commit": tip}
+  attached = {"name": "release.json", "state": "uploaded", "url": "assets/1"}
+  forged = _draft(release.intent_note(wanted), author=author, assets=[attached])
+  git, writes = release.run, []
+  monkeypatch.setattr(release, "run", lambda *args, **kwargs: (
+    git(*args, **kwargs) if args[0] == "git" else writes.append(args)
+  ))
+  monkeypatch.setattr(release, "releases", lambda repo: [forged])
+  monkeypatch.setattr(release, "read_record", lambda found: wanted)
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: tip)
+  refusal = f"this workflow did not create; {creator} created it"
+  assert release.recorded(forged) is None
+  with pytest.raises(release.Refused, match=refusal):
+    release.gate("o/r", "v1.0.0", tip)
+  # Even when a run reaches the record step with that draft in place.
+  for digest in ("", DIGEST):
+    with pytest.raises(release.Refused, match=refusal):
+      release.record("o/r", "v1.0.0", tip, digest, "resume")
+  # The same draft from the workflow's own token is resumed.
+  forged["author"] = ACTIONS_BOT
+  assert release.gate("o/r", "v1.0.0", tip) == "resume"
+  assert release.record("o/r", "v1.0.0", tip, "", "resume") == DIGEST
+  assert writes == []
+
+
+@pytest.mark.parametrize("body", [
+  "", "Notes written by hand.", "<!-- mobius-stable-release {not json} -->",
+])
+def test_a_draft_without_this_workflows_intent_stays_a_conflict(body):
+  # Even with a release.json attached by hand: the intent is what the creating
+  # request wrote, and a draft made elsewhere has none.
+  attached = {"name": "release.json", "state": "uploaded", "url": "assets/1"}
+  foreign = _draft(body, assets=[attached])
+  assert release.recorded(foreign) is None
+  with pytest.raises(release.Refused, match="this workflow did not create"):
+    release.own_state(foreign, release.recorded(foreign), "v1.0.0", SHA)
+
+
+def _resumed_draft(monkeypatch, draft: dict) -> list:
+  """Run a resume against one draft; gh's upload attaches the file it is given."""
+  uploads = []
+
+  def gh(*args, **kwargs):
+    assert args[:4] == ("gh", "release", "upload", "v1.0.0") and "--clobber" in args
+    draft["attached"] = json.loads(Path(args[4]).read_text(encoding="utf-8"))
+    uploads.append(args)
+
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
+  monkeypatch.setattr(release, "releases", lambda repo: [draft])
+  monkeypatch.setattr(release, "read_record", lambda found: found.get("attached"))
+  monkeypatch.setattr(release, "run", gh)
+  return uploads
+
+
+def test_a_resumed_release_finishes_its_release_file_before_promotion(monkeypatch):
+  draft = _draft(release.intent_note(RECORD))
+  uploads = _resumed_draft(monkeypatch, draft)
+  assert release.record("o/r", "v1.0.0", SHA, "", "resume") == DIGEST
+  assert draft["attached"] == RECORD
+  # A later rerun finds the file and only verifies it.
+  assert release.record("o/r", "v1.0.0", SHA, "", "resume") == DIGEST
+  assert len(uploads) == 1
+
+
+def test_a_release_file_that_differs_from_the_drafts_intent_is_refused(monkeypatch):
+  draft = _draft(release.intent_note(RECORD), attached={**RECORD, "image": f"{release.IMAGE}@sha256:{'2' * 64}"})
+  uploads = _resumed_draft(monkeypatch, draft)
+  with pytest.raises(release.Refused, match="not the release its notes name"):
+    release.record("o/r", "v1.0.0", SHA, "", "resume")
+  assert uploads == []
+
+
+@pytest.mark.parametrize("intent, refusal", [
+  ({**RECORD, "version": "v9.9.9"}, "does not name one image"),
+  ({**RECORD, "commit": OTHER}, f"records commit {OTHER}"),
+  ({**RECORD, "image": f"ghcr.io/elsewhere/mobius@{DIGEST}"}, "does not name one image"),
+  ({**RECORD, "image": f"{release.IMAGE}:stable"}, "does not name one image"),
+  ({**RECORD, "extra": "field"}, "does not name one image"),
+])
+def test_a_draft_that_names_another_release_is_never_promoted(monkeypatch, intent, refusal):
+  uploads = _resumed_draft(monkeypatch, _draft(release.intent_note(intent)))
+  with pytest.raises(release.Refused, match=refusal):
+    release.record("o/r", "v1.0.0", SHA, "", "resume")
+  assert uploads == []
+
+
+def test_an_unfinished_release_file_upload_is_not_a_record():
+  unfinished = {"name": "release.json", "state": "starter", "url": "assets/1"}
+  finished = {**unfinished, "state": "uploaded"}
+  assert release.record_asset({"assets": [unfinished]}) is None
+  assert release.record_asset({"assets": [{**finished, "name": "notes.txt"}]}) is None
+  assert release.record_asset({"assets": [unfinished, finished]}) == finished
+
+
+def _only_built(*built: str):
+  return lambda repo, sha: [{"id": 1, "conclusion": "success"}] if sha in built else []
+
+
+def test_a_commit_that_landed_inside_a_batch_is_refused_before_the_proof_wait(three_merges, monkeypatch):
+  # The merge queue added all three merges in one update of stable, so only
+  # the last one started an image publication.
+  _, (first, middle, tip) = three_merges
+  monkeypatch.setattr(release, "image_runs", _only_built(tip))
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: first)
+  monkeypatch.setattr(release, "releases", lambda repo: [])
+  with pytest.raises(release.Refused, match=f"gets an image: {tip}"):
+    release.gate("o/r", "v1.0.0", first)
+  with pytest.raises(release.Refused, match="Tag the commit that was built"):
+    release.require_built_commit("o/r", "v1.0.0", middle)
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: tip)
+  assert release.gate("o/r", "v1.0.0", tip) == "new"
+
+
+def test_a_commit_of_an_earlier_update_with_its_own_image_stays_releasable(three_merges, monkeypatch):
+  _, (first, middle, tip) = three_merges
+  monkeypatch.setattr(release, "image_runs", _only_built(first, tip))
+  release.require_built_commit("o/r", "v1.0.0", first)
+  with pytest.raises(release.Refused, match=f"gets an image: {tip}"):
+    release.require_built_commit("o/r", "v1.0.0", middle)
+
+
+def test_the_newest_stable_commit_may_still_wait_for_its_image_run(three_merges, monkeypatch):
+  # The tag can arrive before GitHub lists the run its merge started.
+  _, (_, _, tip) = three_merges
+  monkeypatch.setattr(release, "image_runs", _only_built())
+  release.require_built_commit("o/r", "v1.0.0", tip)
+
+
+def test_a_started_release_is_not_asked_for_an_image_run_again(three_merges, monkeypatch):
+  _, (first, _, _) = three_merges
+  monkeypatch.setattr(release, "image_runs", _only_built())
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: first)
+  draft = _draft(release.intent_note({**RECORD, "commit": first}))
+  monkeypatch.setattr(release, "releases", lambda repo: [draft])
+  assert release.gate("o/r", "v1.0.0", first) == "resume"
+
+
+def test_only_image_publications_for_stable_prove_a_release(monkeypatch):
+  paths = []
+  monkeypatch.setattr(release, "gh_api", lambda path, *args: paths.append(path) or '{"workflow_runs": []}')
+  assert release.image_runs("o/r", SHA) == []
+  assert paths == [f"repos/o/r/actions/workflows/main-image.yml/runs?head_sha={SHA}&branch=stable"]
+
+
+def _published(tag: str, record: dict) -> dict:
+  asset = {"name": "release.json", "state": "uploaded", "url": f"assets/{tag}"}
+  return {"tag_name": tag, "draft": False, "assets": [asset], "attached": record}
+
+
+def _tagged(origin: Path, tags: dict[str, str]) -> None:
+  for tag, commit in tags.items():
+    _git(origin, "tag", tag, commit)
+  _git(Path.cwd(), "fetch", "-q", "--tags", "origin")
+
+
+def _record_of(tag: str, commit: str, digit: str) -> dict:
+  return {"version": tag, "commit": commit, "image": f"{release.IMAGE}@sha256:{digit * 64}"}
+
+
+def test_the_upgrade_seed_is_the_last_published_release_not_the_last_merge(three_merges, monkeypatch):
+  # v1.0.0 is published at the first merge. The second merge has an image but
+  # no release, so no owner on Stable runs it: the third upgrades from v1.0.0.
+  origin, (first, middle, tip) = three_merges
+  _tagged(origin, {"v1.0.0": first, "v1.1.0": middle})
+  v1 = _record_of("v1.0.0", first, "1")
+  listed = [
+    _published("v1.0.0", v1),
+    {"tag_name": "v1.1.0", "draft": True, "assets": [], "body": ""},
+  ]
+  monkeypatch.setattr(release, "releases", lambda repo: listed)
+  monkeypatch.setattr(release, "read_record", lambda found: found.get("attached"))
+  assert release.predecessor("o/r", tip) == v1
+  assert release.seed_outputs("o/r", tip) == {
+    "seed": json.dumps(v1), "commit": first, "digest": "sha256:" + "1" * 64,
+  }
+  # Once v1.1.0 is published, it is what owners run.
+  v2 = _record_of("v1.1.0", middle, "2")
+  listed[1] = _published("v1.1.0", v2)
+  assert release.predecessor("o/r", tip) == v2
+  # A release is never its own predecessor, and a newer one is not either.
+  assert release.predecessor("o/r", middle) == v1
+  assert release.predecessor("o/r", first) is None
+
+
+def test_before_the_first_stable_release_the_seed_is_the_named_baseline(three_merges, monkeypatch):
+  # A release without release.json is not a Stable release of this workflow.
+  origin, (first, _, tip) = three_merges
+  _tagged(origin, {"v0.1.0": first})
+  monkeypatch.setattr(release, "releases", lambda repo: [{"tag_name": "v0.1.0", "draft": False, "assets": []}])
+  assert release.predecessor("o/r", tip) is None
+  assert release.seed_outputs("o/r", tip) == {"seed": "null", "commit": "", "digest": ""}
+
+
+def test_a_published_release_that_cannot_be_placed_is_never_skipped_as_seed(three_merges, monkeypatch):
+  origin, (first, _, tip) = three_merges
+  monkeypatch.setattr(release, "read_record", lambda found: found.get("attached"))
+  # Its tag was not fetched: an older release must not be chosen instead.
+  listed = [_published("v1.0.0", _record_of("v1.0.0", first, "1"))]
+  monkeypatch.setattr(release, "releases", lambda repo: listed)
+  with pytest.raises(release.Refused, match="no fetched tag: v1.0.0"):
+    release.predecessor("o/r", tip)
+  # Its release.json names another commit than its tag.
+  _tagged(origin, {"v1.0.0": first})
+  listed[0] = _published("v1.0.0", _record_of("v1.0.0", tip, "1"))
+  with pytest.raises(release.Refused, match="does not name one image"):
+    release.predecessor("o/r", tip)
+
+
+@pytest.mark.parametrize("seed, current, refusal", [
+  (None, None, None),
+  (_record_of("v1.0.0", OTHER, "3"), _record_of("v1.0.0", OTHER, "3"), None),
+  # v1.1.0 was published after this image was built and proven.
+  (_record_of("v1.0.0", OTHER, "3"), _record_of("v1.1.0", OTHER, "4"),
+   "upgrade-tested from v1.0.0, but owners now run v1.1.0"),
+  (None, _record_of("v1.0.0", OTHER, "3"),
+   "upgrade-tested from no Stable release, but owners now run v1.0.0"),
+])
+def test_the_proven_upgrade_must_start_from_the_release_owners_run_at_promotion(
+  monkeypatch, seed, current, refusal,
+):
+  monkeypatch.setattr(release, "download_proof", lambda repo, run_id: {"commit": SHA, "digest": DIGEST, "seed": seed})
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: current)
+  if refusal is None:
+    assert release.proven_digest("o/r", 7, SHA) == DIGEST
+    return
+  with pytest.raises(release.Refused, match=refusal):
+    release.proven_digest("o/r", 7, SHA)
+
+
+def test_a_proof_of_another_commit_is_refused(monkeypatch):
+  monkeypatch.setattr(release, "download_proof", lambda repo, run_id: {"commit": OTHER, "digest": DIGEST})
+  with pytest.raises(release.Refused, match=f"is for {OTHER}"):
+    release.proven_digest("o/r", 7, SHA)

@@ -68,6 +68,11 @@ Use `message_agent` for a finished helper's follow-up, `stop_agent` to cancel,
 and `list_agents` to inspect an existing result. For a decision-changing note
 to a still-working helper, use the peer coordination tools instead.
 
+The owner can also message a core helper directly from the helper's own chat.
+The helper receives it framed as the owner's own words, which do not approve
+any action that needs the owner's confirmation, and your next turn gets a short
+note quoting it. Expect the helper's result to change accordingly.
+
 A helper's `ask_parent` question is addressed to its parent agent, and the
 owner sees it only as internal activity. When it is genuinely the owner's
 decision, record an owner request yourself with `owner_input` (helpers

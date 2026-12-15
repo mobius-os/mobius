@@ -68,22 +68,16 @@ test('Pay waits out the rest of its quiet pause, and stays armed once armed', ()
   assert.equal(restartArming(armed, 5000), armed)
 })
 
-test('a credits payment shows the creator price and the app ceiling when higher', () => {
-  const shown = paymentAmount({
-    price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
-  })
-  assert.deepEqual(shown, { figure: '£0.40', ceiling: '£0.50' })
+test('a credits payment shows the quoted price, not the app ceiling', () => {
   assert.equal(paymentAmount({
-    price_micro: 500_000, price: '0.50', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
-  }).ceiling, null)
+    price_micro: 400_000, price: '0.40', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
+  }), '£0.40')
 })
 
 test('a free action shows its zero price, not the ceiling', () => {
-  const shown = paymentAmount({
+  assert.equal(paymentAmount({
     price_micro: 0, price: '0.00', max_price_micro: 500_000, max_price: '0.50', currency: 'gbp',
-  })
-  assert.equal(shown.figure, '£0.00')
-  assert.equal(shown.ceiling, '£0.50')
+  }), '£0.00')
 })
 
 test('a refused payment tells the owner the server reason', () => {

@@ -1,8 +1,10 @@
 // Only a row promoted from this tab's terminal stream may own a handoff.
 // Saved history with run_ended_ts is never evidence of a pending handoff.
-export function beginFinishedReplyHandoff(chatId, replyId, messages, runId = null) {
+// A handoff lives in one chat's view, which is mounted per chat (keyed by
+// its id), so it never meets another chat's rows.
+export function beginFinishedReplyHandoff(replyId, messages, runId = null) {
   const message = (messages || []).findLast(row => row?.role === 'assistant' && row?.id === replyId && row?.run_ended_ts)
-  return message ? { chatId, replyId, runId, endedAt: Number(message.run_ended_ts), message } : null
+  return message ? { replyId, runId, endedAt: Number(message.run_ended_ts), message } : null
 }
 
 /** Reconcile one promoted reply, never the whole transcript. The backend
@@ -10,8 +12,8 @@ export function beginFinishedReplyHandoff(chatId, replyId, messages, runId = nul
  * run's end onto the row from the same read snapshot. Thus a same-id row with
  * an end marker at least as new as ours is canonical even if its wording was
  * corrected. A missing/nonterminal row is not a persistence acknowledgement. */
-export function reconcileFinishedReplyHandoff(handoff, { chatId, serverMessages, mergedMessages, serverRunId = null }) {
-  if (!handoff || handoff.chatId !== chatId) return { handoff: null, messages: mergedMessages }
+export function reconcileFinishedReplyHandoff(handoff, { serverMessages, mergedMessages, serverRunId = null }) {
+  if (!handoff) return { handoff: null, messages: mergedMessages }
   const server = (serverMessages || []).find(row => row?.role === 'assistant' && row?.id === handoff.replyId)
   const acknowledged = Number(server?.run_ended_ts) >= handoff.endedAt
   if (acknowledged) return { handoff: null, messages: mergedMessages }

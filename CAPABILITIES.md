@@ -85,7 +85,9 @@ retire a key that may still work), and 503 `credits_unavailable` when
 mobius.you cannot supply a usable key. A refused key (`key_refused` or
 `invalid_api_key` in the summary's `error`) is replaced by the same call,
 which Settings offers as **Reconnect credits**.
-Shared-browser guests and delegated helpers cannot pair.
+Pairing and the other wallet writes (buying, funding, publishing a price,
+payouts) take the owner's own input or an accepted `credits_manage` grant:
+never a shared-browser guest, an agent, or an app token an agent minted.
 The paired service keeps the owner's credits, never this Möbius's database.
 `credits_manage` works only for installed Store apps with accepted owner
 consent. Owner-built local apps never get it, even if their `mobius.json`
@@ -103,9 +105,11 @@ adds one asks again): never the browser frame, a public invocation, or a
 service a shared-browser guest or delegated helper invoked, and never a seller the grant does not
 list (`seller_not_allowed`). Each charge names the paying app (its package id,
 or its slug when no package id is recorded) as `buyer_app`. The service reads the
-published price; the app cannot choose it, only refuse to pay more than `max_price_micro`, the
-price it showed the owner. Retrying the same idempotency key charges once;
-the key is scoped to the paying app before it reaches the service, so two apps
+published price; the app cannot choose it, only decline a quote greater than
+its `max_price_micro`. Pay authorizes at most the quoted price and only on the
+credits connection that supplied it. A higher price needs fresh approval.
+Retrying the same idempotency key charges once; the key is scoped to the paying
+app before it reaches the service, so two apps
 that pick the same key never replay each other's charge. An upstream 5xx,
 transport failure or unreadable receipt on `/charges` answers 503
 `charge_outcome_unknown`: the charge may have been made. Retry with the same

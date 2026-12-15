@@ -30,7 +30,7 @@
  * ║      Sessions are not portable between providers (Claude session ║
  * ║      id ≠ Codex thread id), so switching after assistant turns   ║
  * ║      asks for confirmation, then the server hands the chat over  ║
- * ║      from its saved digest and recent messages, with no model    ║
+ * ║      from its recent messages and saved journal, with no model   ║
  * ║      call. The handover, provider, settings, and cleared session ║
  * ║      commit atomically.                                          ║
  * ║      Same-provider model swaps need no handoff.                   ║
@@ -763,7 +763,7 @@ export default function ChatSettingsPanel({
               {isPendingRow && (
                 <div className="csp__confirm" role="group" aria-label="Confirm provider switch">
                   <p className="csp__confirm-copy">
-                    {info.label} continues from this chat&apos;s saved digest and recent messages.
+                    {info.label} continues from this chat&apos;s recent messages and saved journal.
                   </p>
                   <div className="csp__confirm-actions">
                     <button

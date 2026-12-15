@@ -1055,6 +1055,21 @@ def _resolve_commit(
   return oid if proc.returncode == 0 and _HEX_OID.fullmatch(oid) else None
 
 
+# The platform's official history is every commit of main, and of the stable
+# release branch once it is fetched: a stable release is a merge commit on
+# ``stable`` (the previous release, then the main commit it ships), so main's
+# history never contains it. ``scripts/request-container-upgrade.py`` keeps a
+# copy, which ``test_request_container_upgrade`` pins.
+_MAIN_HISTORY_REF = "refs/remotes/origin/main"
+OFFICIAL_HISTORY_REFS = (_MAIN_HISTORY_REF, "refs/remotes/origin/stable")
+
+
+def official_history(source_dir: str | Path) -> list[str]:
+  """Commit ids of the fetched official branch tips, main first."""
+  repo = Path(source_dir)
+  return [tip for ref in OFFICIAL_HISTORY_REFS if (tip := _resolve_commit(repo, ref))]
+
+
 def _tree_oid(
   repo: Path, ref: str, *, read_only: bool = False,
 ) -> str | None:
@@ -4123,10 +4138,10 @@ def _expand_legacy_squash(
 
 def overlay_units(
   source_dir: str | Path, local: str, upstream: str,
-  *, official: str = "refs/remotes/origin/main",
 ) -> list[OverlayUnit]:
   """Partition the local commits ``upstream`` lacks into units.
 
+  Official commits beyond ``upstream`` (``official_history``) are not local.
   ``paths`` partition the delta by last touch; ``touched`` lists every path a
   unit contributed to. A unit whose paths later units all took over is still
   returned for its ``touched`` paths. The transient ``working-tree`` unit is
@@ -4143,7 +4158,7 @@ def overlay_units(
   newer commit never drops an owner's choice); else the newest recorded.
   """
   repo = Path(source_dir)
-  exclude = [upstream, *([official] if _resolve_commit(repo, official) else [])]
+  exclude = [upstream, *official_history(repo)]
   claims = [
     claim for commit in _overlay_commits(repo, local, exclude)
     for claim in _commit_claims(repo, commit, commit.paths, exclude)
@@ -4280,15 +4295,37 @@ def overlay_evidence_fingerprint(source_dir: str | Path) -> str:
 
   Disposition notes, merged-contribution witnesses and superseded drafts move
   without moving any branch, so the reviewed update plan and the status cache
-  key on this too. Empty when none exist.
+  key on this too. So does the fetched tip of an official branch, which
+  decides the commits ``overlay_units`` does not count as local. Main's tip
+  is not listed: a reviewed plan names its exact release and stays valid
+  when a later check advances main. Empty when none exist.
+
+  A shallow clone shows such a branch's history only down to its shallow
+  boundary, so while one is listed the boundary is evidence too: deepening
+  moves no ref, yet reveals official commits behind the same tip.
   """
+  repo = Path(source_dir)
+  beyond_main = tuple(ref for ref in OFFICIAL_HISTORY_REFS if ref != _MAIN_HISTORY_REF)
   proc = _run(
-    Path(source_dir), "for-each-ref", "--format=%(refname) %(objectname)",
+    repo, "for-each-ref", "--format=%(refname) %(objectname)",
     OVERLAY_NOTES_REF, MERGED_CONTRIBUTION_PREFIX, _SUPERSEDED_DRAFT_PREFIX,
-    check=False,
+    *beyond_main, check=False,
   )
   listing = proc.stdout.strip()
+  if any(line.split(" ")[0] in beyond_main for line in listing.splitlines()):
+    boundary = _shallow_boundary_commits(repo)
+    if boundary:
+      listing += "\nshallow " + " ".join(boundary)
   return hashlib.sha256(listing.encode("utf-8")).hexdigest() if listing else ""
+
+
+def _shallow_boundary_commits(repo: Path) -> list[str]:
+  """The commits a shallow clone's history stops at, sorted; none when complete."""
+  shallow = Path(_run(repo, "rev-parse", "--git-path", "shallow").stdout.strip())
+  try:
+    return sorted((repo / shallow).read_text(encoding="utf-8").split())
+  except FileNotFoundError:
+    return []
 
 
 def mark_overlay_disposition(

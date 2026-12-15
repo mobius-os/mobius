@@ -76,6 +76,12 @@ RECONCILE_LOCK = DATA / ".platform-reconcile.lock"
 # already carries (#1311), so after the upgrade it accepts Settings' update.
 SERVED_CODE_FLOOR = "531c08dc98f10dbd4ca0a11b6430c97b0a5e3056"
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+# A copy of ``app_git.OFFICIAL_HISTORY_REFS`` (this script cannot import it):
+# a stable release is a merge commit that main's history never contains. It
+# tells an official release's package declaration from a local one
+# (``check_served_packages_survive``); it does not make a stable release a
+# target (``check_target``).
+OFFICIAL_HISTORY_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/stable")
 
 
 class Refused(Exception):
@@ -102,6 +108,11 @@ def resolve_blob(commit: str, path: str) -> str:
 
 def descends(ancestor: str, descendant: str) -> bool:
     return git("merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+
+def official_history() -> list[str]:
+    """Commit ids of the fetched official branch tips, main first."""
+    return [tip for ref in OFFICIAL_HISTORY_REFS if (tip := resolve(ref))]
 
 
 def running_image() -> str:
@@ -300,6 +311,9 @@ def check_target(target: str) -> str:
     image = running_image()
     if target == image:
         raise Refused("this container already runs that release")
+    # A target is a release of the branch Settings installs afterwards, which
+    # is origin/main (``platform_update._latest_known_release``): a stable
+    # release's image may lack the packages of the update Settings then offers.
     official = resolve("refs/remotes/origin/main")
     if not official:
         raise Refused("fetch origin main first; no official history is available")
@@ -338,7 +352,7 @@ def check_target(target: str) -> str:
 
 
 def check_served_packages_survive(
-    target: str, official: str, *, allow_package_loss: bool = False,
+    target: str, official: list[str], *, allow_package_loss: bool = False,
 ) -> None:
     """Refuse a target image that would not install what the source declares,
     naming each package, unless the owner accepts the loss.
@@ -382,7 +396,10 @@ def check_served_packages_survive(
             continue
         lost = package_loss(served, installed, environment)
         detail = f" ({'; '.join(lost)})" if lost else ""
-        releases = declaring_commits(official, path, served)
+        releases = [
+            commit for tip in official
+            for commit in declaring_commits(tip, path, served)
+        ]
         if releases:
             raise Refused(
                 f"the installed source declares newer Python packages than the "
@@ -391,7 +408,7 @@ def check_served_packages_survive(
             )
         if not lost or allow_package_loss:
             continue
-        local = git("log", "-1", "--format=%h", "HEAD", "--not", official, "--", path)
+        local = git("log", "-1", "--format=%h", "HEAD", "--not", *official, "--", path)
         commit = local.stdout.strip()
         fix = (
             f"revert local commit {commit} or wait for its release"
@@ -504,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX)
             image = check_target(target)
             check_served_packages_survive(
-                target, resolve("refs/remotes/origin/main"),
+                target, official_history(),
                 allow_package_loss=args.allow_package_loss,
             )
             check_no_pending_update()

@@ -28,6 +28,7 @@ import {
   avatarProblem,
   deploymentCanOpen,
   deploymentCanRecover,
+  deploymentEnvironment,
   deploymentIsBuilding,
   deploymentNeedsTracking,
   deploymentPresentation,
@@ -46,6 +47,7 @@ import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
 import { closeAuthWindow, navigateAuthWindow } from '../../utils/authWindow.js'
 import LauncherSideSection from './LauncherSideSection.jsx'
+import useLauncherSide from './useLauncherSide.js'
 import Spinner from '../ui/Spinner.jsx'
 import './SettingsPage.css'
 import './MobiusAccountPage.css'
@@ -686,9 +688,11 @@ function formatDeployedAt(iso) {
   return `Deployed ${then.toLocaleDateString()}`
 }
 
-/* Live metrics for one ready deployment, refreshed every 15 s while the page is
-   visible. Only the newest request schedules the next one. */
-function DeploymentMetrics({ instanceId, active }) {
+/* Live metrics for one deployment, refreshed every 15 s while the page is
+   visible. Only the newest request schedules the next one. `source` is the
+   metrics path: a managed deployment's Railway proxy, or the local container
+   endpoint for the current self-hosted Möbius. */
+function DeploymentMetrics({ source, active }) {
   const [metrics, setMetrics] = useState(null)
   const [failed, setFailed] = useState(false)
   useEffect(() => {
@@ -702,7 +706,7 @@ function DeploymentMetrics({ instanceId, active }) {
       const request = new AbortController()
       controller = request
       try {
-        const body = await mobiusAccessRequest(`/identity/railway/deployments/${encodeURIComponent(instanceId)}/metrics?cost=1`, { signal: request.signal })
+        const body = await mobiusAccessRequest(source, { signal: request.signal })
         if (!cancelled && !request.signal.aborted) { setMetrics(parseDeploymentMetrics(body)); setFailed(false) }
       } catch {
         if (!cancelled && !request.signal.aborted) setFailed(true)
@@ -723,7 +727,7 @@ function DeploymentMetrics({ instanceId, active }) {
       controller?.abort()
       document.removeEventListener('visibilitychange', resume)
     }
-  }, [instanceId, active])
+  }, [source, active])
 
   if (failed && !metrics) return <p className="settings-item-panel__text">Live metrics are unavailable right now.</p>
   const runtime = metrics?.runtime || {}
@@ -796,7 +800,18 @@ function RenameForm({ name, onSave, onClose }) {
   )
 }
 
-function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRename }) {
+const ENVIRONMENT_LABEL = { production: 'Production', staging: 'Staging' }
+
+/* Which mobius.you the launcher created a deployment on; only a developer's Möbius with a staging setup gets one. */
+function EnvironmentTag({ side }) {
+  return (
+    <span className={`settings-badge settings-badge--plain mobius-account__env mobius-account__env--${side}`} title={`Created on ${side === 'staging' ? 'staging.mobius.you' : 'mobius.you'}`}>
+      {ENVIRONMENT_LABEL[side]}
+    </span>
+  )
+}
+
+function DeploymentCard({ card, dashboard, selfHosted, active, canManage, environment, onRename }) {
   const [renaming, setRenaming] = useState(false)
   const instance = card.railway
   const name = instance?.name || card.name
@@ -805,14 +820,18 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
   const canOpen = deploymentCanOpen(instance || card)
   const failed = ['error', 'delete_failed'].includes(String(instance?.status || '').toLowerCase())
   const ready = String(instance?.status || '').toLowerCase() === 'ready'
-  const meta = [card.region, card.current && selfHosted && !instance ? 'Self-hosted' : ''].filter(Boolean).join(' · ')
+  // The current self-hosted Möbius has no Railway instance; its meters read the
+  // local container while it is online.
+  const localCurrent = card.current && selfHosted && !instance
+  const localActive = localCurrent && state.tone === 'success'
+  const meta = [card.region, localCurrent ? 'Self-hosted' : ''].filter(Boolean).join(' · ')
   const openable = card.url && !card.current && canOpen
   const hasActions = instance && (openable || instance.railway_url || deploymentCanRecover(instance) || (instance.actions.retry && failed) || instance.actions.delete || (ready && canManage))
-  const hasPanel = (state.detail && state.detail !== state.label) || hasActions || ready || failed || renaming
+  const hasPanel = (state.detail && state.detail !== state.label) || hasActions || ready || localActive || failed || renaming
 
   return (
     <div className="mobius-account__deployment">
-      <div className="settings-item">
+      <div className={`settings-item${environment ? ' mobius-account__row--tagged' : ''}`}>
         <span className="settings-item__icon mobius-account__deploy-mark"><img src="/moebius.png" alt="" /></span>
         <span className="settings-item__body">
           <span className="settings-item__title">{name}</span>
@@ -824,6 +843,7 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
           </span>
         </span>
         <span className="settings-item__trail">
+          {environment && <EnvironmentTag side={environment} />}
           <span className={`settings-badge ${TONE_BADGE[state.tone] || ''}`}>
             {state.tone === 'progress' && <Spinner size={11} />}
             {state.label}
@@ -840,7 +860,8 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, onRena
           {state.detail && state.detail !== state.label && (
             <p className={`settings-item-panel__text${state.tone === 'danger' ? ' mobius-account__danger-text' : ''}`}>{state.detail}</p>
           )}
-          {ready && <DeploymentMetrics instanceId={instance.id} active={active} />}
+          {ready && <DeploymentMetrics source={`/identity/railway/deployments/${encodeURIComponent(instance.id)}/metrics?cost=1`} active={active} />}
+          {localActive && <DeploymentMetrics source="/identity/local/metrics" active={active} />}
           {ready && (
             <div className="mobius-account__resources">
               <span><strong>Resources</strong> {resourceSummary(instance.resources)}</span>
@@ -1028,7 +1049,7 @@ function RailwayRows({ railway, connect, onReconnectAccount }) {
   )
 }
 
-function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconnectAccount }) {
+function DeploymentsSection({ identity, signedIn, active, railwayQuery, launcherSide, onReconnectAccount }) {
   const queryClient = useQueryClient()
   const usable = signedIn && !identity.account_unavailable
   const railway = usable ? railwayQuery.data : null
@@ -1061,6 +1082,7 @@ function DeploymentsSection({ identity, signedIn, active, railwayQuery, onReconn
             selfHosted={identity.account_mode !== 'managed'}
             active={active}
             canManage={canManage}
+            environment={deploymentEnvironment(card, launcherSide)}
             onRename={rename}
           />
         ))}
@@ -1198,6 +1220,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
   // 'disconnect' | 'reconnect' while the Account confirm is open; 'signin-again' after a reconnect unlink.
   const [intent, setIntent] = useState(null)
   const wasActiveRef = useRef(active)
+  const launcherSide = useLauncherSide(Boolean(identity))
 
   useEffect(() => {
     if (active && !wasActiveRef.current) mobiusAccountQueries.invalidate(queryClient)
@@ -1270,6 +1293,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
         signedIn={accountSignedIn}
         active={active}
         railwayQuery={railwayQuery}
+        launcherSide={launcherSide}
         onReconnectAccount={mode === 'linked' ? () => setIntent('reconnect') : null}
       />
       {accountSignedIn && (
@@ -1281,7 +1305,7 @@ export default function MobiusAccountPage({ active = true, creditsSummary = null
           dashboard={dashboard}
         />
       )}
-      <LauncherSideSection />
+      <LauncherSideSection status={launcherSide} />
     </div>
   )
 }

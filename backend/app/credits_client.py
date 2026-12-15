@@ -85,6 +85,7 @@ def as_http(error: CreditsUnavailable) -> HTTPException:
 # again (see ``_charge_outcome_unknown``). Every other charge refusal is
 # definite: nothing was charged.
 CHARGE_OUTCOME_UNKNOWN = "charge_outcome_unknown"
+CHARGE_PAIRING_CHANGED = "pairing_changed"
 
 # A charge answer from the service carries the owner's running balance
 # (``balance``/``balance_micro``), and a refusal can carry the owner's own
@@ -496,7 +497,16 @@ def fund_models(amount_micro: int, idempotency_key: str) -> dict:
 
 
 def prices(seller: str, app: str | None = None) -> dict:
+  return _prices(seller, app, _paired())
+
+
+def prices_for_confirmation(seller: str, app: str) -> tuple[dict, str]:
+  """Return the prices and the pairing that supplied them, from one snapshot."""
   credentials = _paired()
+  return _prices(seller, app, credentials), credentials["pairing"]
+
+
+def _prices(seller: str, app: str | None, credentials: dict) -> dict:
   path = f"prices/{_path_piece(seller, _HANDLE)}"
   if app is not None:
     path += f"?app_slug={_path_piece(app, _SLUG)}"
@@ -519,15 +529,23 @@ def publish_price(app: str, action: str, price_micro: int,
 
 
 def charge(seller: str, app: str, action: str, idempotency_key: str,
-           max_price_micro: int, *, payer: str, buyer_app: str) -> dict:
+           max_price_micro: int, *, payer: str, buyer_app: str, pairing: str) -> dict:
   """Pay for one call to ``seller``'s priced action from this owner's credits.
 
-  ``max_price_micro`` is the price the caller showed; a higher current price
+  ``max_price_micro`` is the price the owner confirmed; a higher current price
   refuses with ``price_changed`` instead of charging more. ``payer`` is the
   paying app's stable identity, which scopes its idempotency key. ``buyer_app``
   names that app in the owner's history, so it can say which one spent.
+  ``pairing`` is the pairing that quoted that price: under any other pairing
+  nothing is charged (``pairing_changed``). The credentials checked are the
+  ones the charge is sent with.
   """
-  return _call("POST", "charges", _paired(), {
+  credentials = _paired()
+  if credentials["pairing"] != pairing:
+    raise CreditsUnavailable(
+      "The credits connection changed since this price was shown.",
+      status=409, code=CHARGE_PAIRING_CHANGED)
+  return _call("POST", "charges", credentials, {
     "seller": seller, "app": app, "action": action,
     "idempotency_key": app_scoped_key(payer, idempotency_key),
     "max_price_micro": int(max_price_micro), "buyer_app": buyer_app})

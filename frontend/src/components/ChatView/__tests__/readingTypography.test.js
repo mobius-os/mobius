@@ -59,7 +59,8 @@ async function open({ width, theme = 'light' }) {
     <div class="chat" id="shell">${conversation}</div>
     <div class="chat-embed"><div class="chat" id="embed">${conversation}</div></div>
     <nav class="drawer"><div class="drawer__row"><button class="drawer__item"><span class="drawer__item-text">Inbox</span></button></div>
-      <div class="drawer__row drawer__row--active"><button class="drawer__item drawer__item--active"><span class="drawer__item-text">Inbox</span></button></div></nav>
+      <div class="drawer__row drawer__row--active"><button class="drawer__item drawer__item--active"><span class="drawer__item-text">Inbox</span></button></div>
+      <button class="drawer__item drawer__item--settings drawer__item--active"><span class="drawer__item-text">Settings</span></button></nav>
   </body></html>`)
 }
 
@@ -137,17 +138,21 @@ test('drawer selection adds ink without moving glyphs or rows', { skip }, async 
     }
   }))
   await open({ width: 1440 })
-  const [plain, active] = await drawer()
+  const [plain, active, settings] = await drawer()
   assert.equal(active.weight, '400')
-  assert.equal(active.stroke, '0.38px')
+  assert.equal(active.stroke, '0.6px')
   assert.equal(plain.stroke, '0px')
+  // A primary action keeps its one weight as the current view.
+  assert.equal(settings.stroke, '0px')
   assert.equal(active.textWidth, plain.textWidth)
   assert.equal(active.rowHeight, plain.rowHeight)
 
-  // Phone selection changes ink and fill, not weight, so the title keeps its width.
+  // Phone selection reads as bold the same way, so the title keeps its width.
   await open({ width: 390 })
-  const [phonePlain, phoneActive] = await drawer()
+  const [phonePlain, phoneActive, phoneSettings] = await drawer()
   assert.equal(phoneActive.weight, '400')
-  assert.equal(phoneActive.stroke, '0px')
+  assert.equal(phoneActive.stroke, '0.6px')
+  assert.equal(phonePlain.stroke, '0px')
+  assert.equal(phoneSettings.stroke, '0px')
   assert.equal(phoneActive.textWidth, phonePlain.textWidth)
 })

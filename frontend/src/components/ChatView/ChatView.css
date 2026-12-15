@@ -118,7 +118,12 @@
   height: 100%;
   background: var(--bg); /* CONTRACT: opaque app-wide fill — must hide content beneath */
   position: relative;
+  /* Clipped, never scrolled: the scroller below is 32px wider to keep its
+     scrollbar out of view, and a hidden overflow still scrolls by script
+     (anything scrolled into view centred), which slid the whole chat 32px
+     left with nothing to bring it back. `hidden` is the fallback. */
   overflow: hidden;
+  overflow: clip;
 }
 
 /* An external Explorer/Finder drag claims the whole conversation, rather than
@@ -185,8 +190,6 @@
   position: relative;  /* makes this the offsetParent for children */
 }
 
-/* The visual tug must not make the outer chat scrollable, even by focus. */
-.chat:has(> .chat__scroll[data-short-chat-pull]) { overflow: clip; }
 
 /* ── Message list ──────────────────────────────────── */
 

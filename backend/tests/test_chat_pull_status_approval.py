@@ -276,9 +276,16 @@ def test_platform_status_approval_uses_normal_show_anchor(status_harness):
   db.refresh(chat)
   assert [entry.id for entry in shown] == [approval_id]
   assert row.shown_revision == row.revision == 1
-  assert row.shown_spec_json == {**row.spec_json, "_asking_run_id": run.id}
-  assert chat.owner_block_run_id == run.id
+  assert requests.owner_requests(db, chat)[0]["asking_run_id"] == run.id
+  # Showing never moves the block site; the run's end does.
+  assert chat.owner_block_run_id is None
   assert chat.owner_requests_version > 0
+  version = chat.owner_requests_version
+  run.status = "completed"
+  db.commit()
+  db.refresh(chat)
+  assert chat.owner_block_run_id == run.id
+  assert chat.owner_requests_version == version + 1
 
 
 def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(client, chat, db, monkeypatch):

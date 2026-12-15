@@ -897,7 +897,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   assert "cache-to:" not in e2e
 
   assert "push:\n" in image_triggers
-  assert "    branches: [main]\n" in image_triggers
+  assert "    branches: [main, stable]\n" in image_triggers
   assert "workflow_dispatch:\n" in image_triggers
   assert "packages: write" in image_workflow
   assert "push: true" in image_workflow
@@ -911,7 +911,7 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
     in image_workflow
   )
   assert '--tag "$MAIN_IMAGE" "$SHA_IMAGE"' in image_workflow
-  assert image_workflow.count("--format '{{json .Manifest}}'") == 2
+  assert image_workflow.count("--format '{{json .Manifest}}'") == 3
   assert "--format '{{json .Image.Config.Labels}}'" in image_workflow
   assert '."org.opencontainers.image.revision"' in image_workflow
   assert '."org.opencontainers.image.source"' in image_workflow
@@ -929,6 +929,87 @@ def test_manual_and_pull_request_runs_cover_suites_and_main_image():
   ):
     _assert_pinned_action(image_workflow, action)
   assert "DOCKER_BUILD_RECORD_UPLOAD: 'false'" in image_workflow
+
+
+def test_stable_release_offers_only_a_proven_commit_of_stable():
+  workflows = ROOT / ".github" / "workflows"
+  release = (workflows / "stable-release.yml").read_text(encoding="utf-8")
+  image_workflow = (workflows / "main-image.yml").read_text(encoding="utf-8")
+  triggers = release.split("\npermissions:\n", 1)[0]
+
+  assert "    tags: ['v*']\n" in triggers
+  assert "workflow_dispatch" not in triggers
+  assert "branches:" not in triggers
+  # The release moves tags of an image the protected branch already
+  # published. A second publisher would be a second root-code authority.
+  assert "docker/build-push-action" not in release
+  # Every waiting tag keeps its place: the default queue drops all but one.
+  assert "group: mobius-stable-release" in release
+  assert "cancel-in-progress: false" in release
+  assert "queue: max" in release
+  # The draft is recorded before any image tag moves, and published last.
+  steps = [
+    release.index(f"stable-release.py {step}")
+    for step in ("gate", "proof", "record", "publish")
+  ]
+  move = release.index(
+    '--tag "$VERSION_IMAGE" --tag "$STABLE_IMAGE" "ghcr.io/mobius-os/mobius@$DIGEST"'
+  )
+  assert steps == sorted(steps)
+  assert steps[2] < move < steps[3]
+  # Only a new release chooses a build. Every release, resumed or new, moves
+  # the image tags to the digest its draft names.
+  proof = release.split("      - id: proof\n", 1)[1].split("      - id: record\n", 1)[0]
+  assert "if: steps.gate.outputs.state == 'new'" in proof
+  assert release.count("steps.proof.outputs.digest") == 1
+  moving = release.split("      - name: Move the stable and version image tags", 1)[1]
+  assert "DIGEST: ${{ steps.record.outputs.digest }}" in moving.split("        run:", 1)[0]
+  for action in (
+    "actions/checkout", "docker/setup-buildx-action", "docker/login-action",
+  ):
+    _assert_pinned_action(release, action)
+
+  # Creating stable from a commit of main must not rebuild that commit's
+  # image, and a merge into stable must not move the main tag.
+  assert "github.event.created != true" in image_workflow
+  promote = image_workflow.split("\n  promote-main:\n", 1)[1]
+  assert "github.ref == 'refs/heads/main'" in promote.split("\n    needs:", 1)[0]
+  # A stable commit is published only when the merge queue tested it as merged.
+  publish = image_workflow.split("\n  publish:\n", 1)[1].split("\n  host-helper-adoption:\n", 1)[0]
+  assert "if: github.ref == 'refs/heads/stable'" in publish
+  assert "runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" in publish
+  assert publish.index("event=merge_group") < publish.index("docker/build-push-action")
+  # The proof names the digest that passed, after the launcher proof.
+  prove = image_workflow.split("\n  prove:\n", 1)[1].split("\n  promote-main:\n", 1)[0]
+  assert "needs: [publish, host-helper-adoption]" in prove
+  assert "name: image-proof" in prove
+  _assert_pinned_action(prove, "actions/upload-artifact")
+  # On stable the launcher proof starts from the published release owners run
+  # and binds both images by digest; the proof records what it verified.
+  launcher = image_workflow.split("\n  host-helper-adoption:\n", 1)[1].split("\n  prove:\n", 1)[0]
+  seed = launcher.split("      - id: seed\n", 1)[1].split("      - id: launcher\n", 1)[0]
+  assert "if: github.ref == 'refs/heads/stable'" in seed
+  assert "run: python3 scripts/stable-release.py seed" in seed
+  assert 'previous="$SEED_COMMIT"' in launcher
+  bound = (
+    'sudo env MOBIUS_PREVIOUS_DIGEST="$SEED_DIGEST" MOBIUS_TARGET_DIGEST="$EXPECTED_DIGEST" \\\n'
+    '            scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"\n'
+    '          echo "digest=$EXPECTED_DIGEST" >> "$GITHUB_OUTPUT"\n'
+  )
+  assert launcher.rstrip("\n").endswith(bound.rstrip("\n"))
+  # main keeps its launcher proof and its promotion exactly as they were.
+  unbound = (
+    '          if [ "$GITHUB_REF" != refs/heads/stable ]; then\n'
+    '            sudo scripts/test-host-helper.sh "$previous" "$GITHUB_SHA"\n'
+    '            exit 0\n'
+    '          fi\n'
+  )
+  assert unbound in launcher and launcher.index(unbound) < launcher.index(bound)
+  assert "digest: ${{ steps.launcher.outputs.digest }}" in launcher
+  assert "seed: ${{ steps.seed.outputs.seed }}" in launcher
+  assert '[ "$GITHUB_REF" = refs/heads/stable ] && [ "$LAUNCHER_DIGEST" != "$EXPECTED_DIGEST" ]' in prove
+  assert "'{commit: $commit, digest: $digest, seed: $seed}' > image-proof.json" in prove
+  assert "LAUNCHER_DIGEST" not in promote and "SEED" not in promote
 
 
 def test_hosted_concurrency_is_scoped_to_the_pull_request():

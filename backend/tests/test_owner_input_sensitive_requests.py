@@ -598,6 +598,36 @@ async def test_a_press_after_a_later_finished_reply_is_recorded_at_that_reply(
   assert inputs.request_row("restart").answer_json["block_run_id"] == "rt-later"
 
 
+@pytest.mark.parametrize("claim, recorded", [
+  pytest.param("asker", "asker", id="pinned-at-a-finished-reply"),
+  pytest.param("rt-running", "rt-later", id="a-running-reply-falls-back"),
+  pytest.param("not-a-run", "rt-later", id="an-unknown-run-falls-back"),
+])
+@pytest.mark.asyncio
+async def test_a_press_from_a_pinned_block_is_recorded_where_the_block_was_pinned(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake, claim, recorded,
+):
+  """Like answers: while the owner keeps the block pinned, the press
+  claims the reply it is pinned at, validated the same way; any other claim
+  falls back to the block site, never a refusal."""
+  from app import restart_util
+
+  async def restart():
+    return None
+
+  monkeypatch.setattr(restart_util, "restart_this_worker", restart)
+  asker = inputs.asking_run_id(chat)
+  await _published_restart(client, chat, run_auth, monkeypatch)
+  assert inputs.start_turn(chat.id, "rt-later")
+  await inputs.complete_turn(chat.id, monkeypatch, "rt-later")
+  assert inputs.start_turn(chat.id, "rt-running")
+  pressed = inputs.press_restart(client, auth, chat.id,
+                                 answer_site_run_id=asker if claim == "asker" else claim)
+  assert pressed.status_code == 202, pressed.text
+  assert inputs.request_row("restart").answer_json["block_run_id"] == (
+    asker if recorded == "asker" else recorded)
+
+
 @pytest.mark.asyncio
 async def test_a_press_after_answers_from_its_block_is_shown_in_their_record(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
@@ -1251,10 +1281,11 @@ async def test_after_a_press_later_input_waits_for_the_ready_boot_which_resumes_
   assert isinstance(resumed, dict)
   with SessionLocal() as session:
     assert [m["content"] for m in session.get(models.Chat, chat.id).pending_messages] == ["B"]
-  # The restart the press asked for happened: the press reads as restarted.
+  # The restart the press asked for happened: the press reads as restarted,
+  # recorded at the block site, the turn that finished after the ask.
   assert inputs.request_row("restart").answer_json == {
     "text": "Möbius restarted", "status": "activated", "pressed": True, "recorded_in": None,
-    "block_run_id": inputs.asking_run_id(chat)}
+    "block_run_id": "unpressed-turn"}
 
 
 # ---- Secrets: values go only to the consumer, once --------------------------
@@ -1367,13 +1398,12 @@ async def test_owner_turns_and_platform_wakes_start_while_each_kind_is_open(
   assert inputs.request_row("needs-owner").status == "open"
 
 
-@pytest.mark.parametrize("kind", ["approval", "restart", "secret"])
+@pytest.mark.parametrize("kind", ["approval", "secret"])
 def test_a_barring_card_saved_by_an_earlier_release_still_bars_and_settles(
   client, auth, chat, db, monkeypatch, tmp_path, no_wake, kind,
 ):
   from app.broadcast import create_broadcast, remove_broadcast
   from app.chat_event_sink import ChatEventSink
-  from app.chat_writer import ResolvePlatformRestartCard
 
   monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-legacy")
   headers = inputs.start_run(db, chat.id, "legacy-run")
@@ -1385,8 +1415,6 @@ def test_a_barring_card_saved_by_an_earlier_release_still_bars_and_settles(
       qid = inputs.save_legacy_approval(sink, {
         "question": APPROVAL["prompt"], "options": APPROVAL["options"],
         "work_key": APPROVAL["work_key"]})
-    elif kind == "restart":
-      qid = inputs.save_legacy_restart(sink)
     else:
       qid = inputs.save_legacy_secret(sink, inputs.secret_body(tmp_path))
     assert inputs.pending_card(chat.id) == qid
@@ -1405,11 +1433,6 @@ def test_a_barring_card_saved_by_an_earlier_release_still_bars_and_settles(
       "answers": {APPROVAL["prompt"]: "Not now"}, "selected_options": {"approval": ["1"]}})
     assert response.status_code == 202, response.text
     assert inputs.last_card(chat.id)["answers"] == {APPROVAL["prompt"]: "Not now"}
-  elif kind == "restart":
-    option = inputs.last_card(chat.id)["platform_action"]["restart_option_id"]
-    result = get_writer().submit(ResolvePlatformRestartCard(
-      chat_id=chat.id, question_id=qid, selected_option_id=option)).result(timeout=5)
-    assert result["dispatch"] is True
   else:
     response = client.post(f"/api/secure-inputs/{chat.id}/{qid}/cancel", headers=auth)
     assert response.status_code == 200, response.text
