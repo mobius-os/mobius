@@ -155,11 +155,12 @@ def _stored_rows(value: Any) -> list[dict]:
 
 def _require_admitted_app_caller(app: models.App, caller: Principal) -> None:
   """An app credential writes only for the installation and acceptance it was
-  admitted under, re-read on the locked row: a reset (new token nonce) or a
-  new acceptance between admission and the write refuses it."""
+  admitted under, re-read on the locked row: a reinstall, a reset (new token
+  nonce) or a new acceptance between admission and the write refuses it."""
   if caller.app_id is None:
     return
   if ((caller.app_instance_id is not None and caller.app_instance_id != app.token_nonce)
+      or (caller.app_install_id is not None and caller.app_install_id != app.install_id)
       or not app_consent.session_valid(app, caller.app_consent)):
     raise RuntimeModelsRefused(401, "App token no longer valid.")
 

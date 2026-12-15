@@ -354,17 +354,23 @@ def test_a_saved_row_another_provider_later_claimed_does_not_block_other_edits(
   assert readded.status_code == 409, readded.text
 
 
-def test_an_app_token_admitted_before_a_reset_cannot_write(client, db, lab, monkeypatch):
+@pytest.mark.parametrize("change", [
+  {"token_nonce": "reset"}, {"install_id": "reinstalled"},
+  {"accepted_consent": {"id": "a-later-acceptance"}},
+])
+def test_an_app_token_admitted_before_a_reset_or_new_acceptance_cannot_write(
+  client, db, lab, monkeypatch, change,
+):
   app = lab()
   headers = _app_headers(db, app)
   real_locked_app = app_consent.locked_app
 
-  def reset_between_admission_and_write(session, app_id):
-    session.execute(update(models.App).where(models.App.id == app_id).values(token_nonce="reset"))
+  def change_between_admission_and_write(session, app_id):
+    session.execute(update(models.App).where(models.App.id == app_id).values(**change))
     session.commit()
     return real_locked_app(session, app_id)
 
-  monkeypatch.setattr(app_consent, "locked_app", reset_between_admission_and_write)
+  monkeypatch.setattr(app_consent, "locked_app", change_between_admission_and_write)
   refused = client.put(URL.format(app.id), headers=headers, json={"models": [_row("ft-1")]})
   assert refused.status_code == 401, refused.text
   db.refresh(app)
