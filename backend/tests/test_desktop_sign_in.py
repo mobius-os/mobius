@@ -9,8 +9,12 @@ shares a table with.
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from sqlalchemy import event, text
+
 from app import auth as auth_lib, models
 from app import desktop_sign_in
+from app.routes.shell_install_pass import _spend_grant
 from app.shell_install_pass import hash_secret
 
 
@@ -67,6 +71,42 @@ def test_desktop_pass_is_refused_after_the_owner_signs_out(client, auth, db):
   owner.token_epoch += 1
   db.commit()
   assert _redeem(client, secret).status_code == 401
+
+
+@pytest.mark.parametrize("sign_out", ["before_spend", "after_spend"])
+def test_a_redeem_racing_sign_out_never_yields_a_live_session(
+  client, auth, db, sign_out,
+):
+  # The epoch check passes, then a sign-out rotates the epoch before or right
+  # after the one-use spend. Either way the owner signed out, so the redeem
+  # must not hand back a session that still works.
+  secret = desktop_sign_in.mint()
+  rotated = []
+
+  @event.listens_for(db, "do_orm_execute")
+  def _sign_out_around_spend(state):
+    if not state.is_update or rotated:
+      return None
+    rotated.append(True)
+    if sign_out == "before_spend":
+      db.execute(text("UPDATE owner SET token_epoch = token_epoch + 1"))
+      return None
+    result = state.invoke_statement()
+    db.execute(text("UPDATE owner SET token_epoch = token_epoch + 1"))
+    return result
+
+  token = _spend_grant(db, secret)
+  event.remove(db, "do_orm_execute", _sign_out_around_spend)
+  assert rotated
+
+  if sign_out == "before_spend":
+    assert token is None
+    return
+  # The grant was spent before the sign-out landed; the session it minted
+  # carries the pre-sign-out epoch, so the sign-out revokes it like any other.
+  assert token is not None
+  check = client.get("/api/chats", headers={"Authorization": f"Bearer {token}"})
+  assert check.status_code == 401
 
 
 def test_desktop_mint_cli_prints_only_the_pass(client, auth, capsys):

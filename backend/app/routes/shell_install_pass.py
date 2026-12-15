@@ -8,6 +8,7 @@ session.
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import exists
 from sqlalchemy.orm import Session
 
 from app import auth, models, schemas
@@ -121,6 +122,11 @@ def _spend_grant(db: Session, secret: str) -> str | None:
   The conditional UPDATE from NULL ``consumed_at`` is the one-use boundary:
   two workers may both read the row, but only one transitions it. A grant
   minted under a since-rotated owner epoch (the owner signed out) is refused.
+
+  A sign-out can land between the epoch check and the spend, so the spend
+  rechecks the epoch in the same conditional UPDATE, and the session is
+  stamped with the grant's validated epoch rather than one re-read after
+  commit (which would be the rotated, still-valid epoch).
   """
   now = now_naive_utc()
   grant = db.query(ShellInstallPassGrant).filter(
@@ -132,11 +138,16 @@ def _spend_grant(db: Session, secret: str) -> str | None:
   owner = db.query(models.Owner).filter(models.Owner.id == grant.owner_id).first()
   if owner is None or owner.token_epoch != grant.owner_epoch:
     return None
+  username, epoch = owner.username, grant.owner_epoch
 
   consumed = db.query(ShellInstallPassGrant).filter(
     ShellInstallPassGrant.id == grant.id,
     ShellInstallPassGrant.consumed_at.is_(None),
     ShellInstallPassGrant.expires_at > now,
+    exists().where(
+      models.Owner.id == grant.owner_id,
+      models.Owner.token_epoch == epoch,
+    ),
   ).update(
     {ShellInstallPassGrant.consumed_at: now},
     synchronize_session=False,
@@ -147,8 +158,8 @@ def _spend_grant(db: Session, secret: str) -> str | None:
   db.commit()
 
   return auth.create_access_token(
-    {"sub": owner.username},
-    token_epoch=owner.token_epoch,
+    {"sub": username},
+    token_epoch=epoch,
     expires_delta=SESSION_TTL,
   )
 
