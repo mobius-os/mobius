@@ -910,6 +910,7 @@ def _git(
   repo: Path = PLATFORM_REPO,
   check: bool = True,
   timeout: int = _GIT_TIMEOUT,
+  stdin: str | None = None,
 ) -> subprocess.CompletedProcess:
   """Run ``git -C repo <args>`` in text mode under the scrubbed, ceiling-pinned
   env. ``check=False`` lets callers read a non-zero return (a merge-base miss, a
@@ -917,7 +918,7 @@ def _git(
   return subprocess.run(
     ["git", "-C", str(repo), *args],
     capture_output=True, text=True, timeout=timeout, check=check,
-    env=_scrubbed_git_env(repo),
+    env=_scrubbed_git_env(repo), input=stdin,
   )
 
 
@@ -1969,13 +1970,11 @@ def _record_stable_release(
   ``stable`` and carries what is installed is judged on every read
   (``_stable_wait_reason``), so status needs no network.
 
-  ``_STABLE_RELEASE_REF`` alone is the decision. Its change is the step that
-  fails the check when it cannot be made: a release that cannot be recorded or
-  withdrawn must not look decided, so the error surfaces and the version and
-  image names are left as they were, still describing the release the ref
-  names. The image name for a new release is added first, beside the old one
-  (a name counts only while it points at the release commit), and the names
-  that no longer belong are cleared after; leftovers go at the next check.
+  The release, its image digest and its version name are one decision, made in
+  one Git ref transaction: every ref changes or none does. A ref that cannot be
+  locked (the release ref, or a leftover name) fails the check
+  (``release_record_failed``) with the earlier release, digest and version
+  exactly as they were, still usable together.
   """
   named = f"{_STABLE_VERSION_PREFIX}{release.version}" if release else None
   if named and _rev(repo, named) != release.commit:
@@ -1985,21 +1984,28 @@ def _record_stable_release(
     f"{_STABLE_IMAGE_PREFIX}{release.image_digest.removeprefix('sha256:')}"
     if named else None
   )
-  try:
-    if named:
-      _git("update-ref", image, release.commit, repo=repo)
-      _git("update-ref", _STABLE_RELEASE_REF, release.commit, repo=repo)
-    elif _rev(repo, _STABLE_RELEASE_REF):
-      _git("update-ref", "-d", _STABLE_RELEASE_REF, repo=repo)
-  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-    raise PlatformUpdateError("release_record_failed") from exc
-  names = _git(
+  commands = []
+  if named:
+    commands += [
+      f"update {_STABLE_RELEASE_REF} {release.commit}", f"update {image} {release.commit}",
+    ]
+  elif _rev(repo, _STABLE_RELEASE_REF):
+    commands.append(f"delete {_STABLE_RELEASE_REF}")
+  held = _git(
     "for-each-ref", "--format=%(refname)",
     _STABLE_VERSION_PREFIX, _STABLE_IMAGE_PREFIX, repo=repo,
   ).stdout.split()
-  for other in names:
-    if other not in (named, image):
-      _git("update-ref", "-d", other, repo=repo, check=False)
+  commands += [f"delete {ref}" for ref in held if ref not in (named, image)]
+  if not commands:
+    return
+  try:
+    _git(
+      "update-ref", "--stdin",
+      stdin="start\n" + "".join(f"{line}\n" for line in commands) + "prepare\ncommit\n",
+      repo=repo,
+    )
+  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+    raise PlatformUpdateError("release_record_failed") from exc
 
 
 def _update_source_tip(repo: Path) -> str:
@@ -7055,12 +7061,15 @@ def _platform_update_preview_unlocked(
     if _rev(repo, target_sha) != target_sha:
       raise PlatformUpdateError("image_release_source_unavailable")
   local = local_sha
-  followed = None if target_sha else _followed_release(repo)
-  target = (_rev(repo, target_sha) if target_sha else followed.sha) or None
+  target = (
+    _rev(repo, target_sha) if target_sha else _followed_release(repo).sha
+  ) or None
   if not target:
     raise PlatformUpdateError("platform_target_unavailable")
-  if followed and image_digest is None:
-    image_digest = followed.image_digest
+  if image_digest is None:
+    # A Stable release is reviewed, finished and retried as the image it
+    # proved, whoever names the target (Review, Finish, the scheduled run).
+    image_digest = release_image_digest(target, repo)
   available = not _is_ancestor(repo, target, local)
   if not available:
     preview = empty_platform_update_preview(

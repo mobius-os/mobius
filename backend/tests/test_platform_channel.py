@@ -386,6 +386,29 @@ def test_a_withdrawal_that_cannot_be_recorded_fails_the_check_and_changes_nothin
   assert withdrawn["available"] is False
 
 
+def test_a_digest_refresh_that_cannot_be_recorded_keeps_the_earlier_usable_record(
+  clone_env, published,
+):
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  _follow_stable()
+  pu.check_for_updates(platform)
+  refs = _refs(platform)
+  # The same commit published again as another image, while its ref is locked.
+  published["release"] = FinishedRelease("v1.0.0", release, "sha256:" + "3" * 64)
+  lock = platform / ".git" / "refs" / "mobius" / "stable-release.lock"
+  lock.write_text("")
+
+  with pytest.raises(pu.PlatformUpdateError, match="release_record_failed"):
+    pu.check_for_updates(platform)
+
+  assert _refs(platform) == refs  # one decision: nothing half-written
+  assert pu.release_image_digest(release, platform) == DIGEST
+  assert pu.platform_status(platform)["release_channel"]["waiting"] is None
+
+
 def test_a_stable_fetch_that_cannot_complete_moves_no_ref(clone_env, published):
   origin, platform = clone_env
   _advance_origin(origin, edits={"release.txt": "shipped\n"})
@@ -533,6 +556,25 @@ def test_stable_carries_the_digest_its_release_proved_into_status_and_the_plan(
   pu.set_release_channel(platform_channel.MAIN, platform)
   assert pu.release_image_digest(release, platform) is None
   assert pu.platform_update_preview(platform)["image_digest"] is None
+
+
+def test_finishing_a_release_by_its_commit_names_the_same_image_as_review(
+  clone_env, published,
+):
+  """The scheduled run and Finish rebuild their preview from the prepared
+  release's commit alone; they must still get the image Review offered."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"release.txt": "shipped\n"})
+  release = _release_on_stable(origin, "v1.0.0")
+  published["release"] = FinishedRelease("v1.0.0", release, DIGEST)
+  _follow_stable()
+  pu.check_for_updates(platform)
+
+  by_commit = pu.platform_update_preview(platform, target_sha=release)
+
+  assert by_commit["image_digest"] == pu.platform_update_preview(platform)["image_digest"] == DIGEST
+  record = pu.prepare_reviewed_update(**_reviewed_plan(by_commit), repo=platform)
+  assert record["image_digest"] == DIGEST
 
 
 def test_a_release_whose_image_is_not_recorded_is_not_offered(clone_env, published):

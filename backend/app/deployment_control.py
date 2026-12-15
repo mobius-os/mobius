@@ -1137,16 +1137,27 @@ async def _request_reviewed_rebuild_transaction(
       "This update review is no longer valid. Refresh it and try again.",
       status_code=409,
     )
-  if deployment != "railway" and image_digest != await asyncio.to_thread(
-    platform_update.release_image_digest, target_sha,
-  ):
-    # Stable installs the image its release proved, whichever way the update
-    # was prepared; Main has none, and a digest it was not offered is refused.
-    raise DeploymentControlError(
-      "update_plan_invalid",
-      "This update review is no longer valid. Refresh it and try again.",
-      status_code=409,
-    )
+  prepared = platform_update.read_prepared_update()
+  resolver_prepared = bool(
+    prepared and prepared["state"] == "prepared"
+    and prepared["target"] == target_sha
+  )
+  if deployment != "railway":
+    # An update a resolver already prepared is the digest it was prepared for,
+    # whatever the caller echoes. Either way the digest must be the one the
+    # followed release proves now: Stable installs the image its release proved
+    # and never a bare tag, and a release that was withdrawn, replaced or left
+    # behind by a channel switch stops here. Main has none to name.
+    if resolver_prepared:
+      image_digest = prepared["image_digest"]
+    if image_digest != await asyncio.to_thread(
+      platform_update.release_image_digest, target_sha,
+    ):
+      raise DeploymentControlError(
+        "update_plan_invalid",
+        "This update review is no longer valid. Refresh it and try again.",
+        status_code=409,
+      )
   def validate_reviewed_release() -> None:
     try:
       reviewed = platform_update.reviewed_container_rebuild_plan(
@@ -1209,12 +1220,8 @@ async def _request_reviewed_rebuild_transaction(
         status_code=409,
       )
 
-  prepared = platform_update.read_prepared_update()
   final_check: Callable[[], None]
-  if (
-    prepared and prepared["state"] == "prepared"
-    and prepared["target"] == target_sha
-  ):
+  if resolver_prepared:
     # A resolver already prepared and checked this exact release.
     started.set()
     final_check = lambda: None  # noqa: E731
@@ -1225,6 +1232,8 @@ async def _request_reviewed_rebuild_transaction(
       # Refuse before preparing: an outdated helper must not leave a
       # prepared update parked with nothing able to finish it.
       await asyncio.to_thread(_ensure_host_helper_meets_release, target_sha)
+      if image_digest:
+        await asyncio.to_thread(_ensure_host_helper_pins_images)
     started.set()
     # Prepare from a snapshot of the live source; the live checkout keeps
     # serving it until the cutover swaps the checked update in.

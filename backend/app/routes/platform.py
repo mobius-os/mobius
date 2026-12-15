@@ -255,10 +255,7 @@ async def get_platform_update_preview(
       if prepared is not None:
         return prepared
       target_sha = await asyncio.to_thread(deployment_control.applied_release_sha)
-      # A Stable release finishes as the image it proved, as Review offered it.
-      image_digest = await asyncio.to_thread(
-        platform_update.release_image_digest, target_sha,
-      )
+      image_digest = None
       if platform_activation.deployment_kind() == "railway":
         image_digest = await deployment_control.applied_release_digest(target_sha)
       preview = await asyncio.to_thread(

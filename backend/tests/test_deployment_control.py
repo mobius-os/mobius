@@ -1369,6 +1369,7 @@ async def test_a_self_hosted_rebuild_installs_the_image_its_release_proved(
   monkeypatch.setattr(dc.platform_update, "prepare_platform_update", prepared)
   monkeypatch.setattr(dc, "_request_self_hosted_rebuild", queue)
   monkeypatch.setattr(dc, "_ensure_host_helper_meets_release", lambda *_a: None)
+  monkeypatch.setattr(dc, "_ensure_host_helper_pins_images", lambda: None)
 
   request = dc.request_reviewed_rebuild(
     db=SimpleNamespace(), plan_id="a" * 64, current_sha="1" * 40,
@@ -1377,6 +1378,76 @@ async def test_a_self_hosted_rebuild_installs_the_image_its_release_proved(
   if accepted:
     assert (await request)["state"] == "queued"
     assert sent == [posted]
+  else:
+    with pytest.raises(dc.DeploymentControlError) as refused:
+      await request
+    assert refused.value.code == "update_plan_invalid"
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_helper_that_cannot_read_a_pinned_request_is_refused_before_preparing(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)  # accepts versions 1 and 2
+  digest = "sha256:" + "d" * 64
+  _install_reviewed_image_plan(monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "release_image_digest", lambda sha, *a: digest)
+
+  async def ready_status():
+    return {"supported": True, "state": "idle"}
+
+  async def prepare(**_plan):
+    pytest.fail("a prepared update would block a channel switch with nothing able to finish it")
+
+  monkeypatch.setattr(dc, "read_rebuild_status", ready_status)
+  monkeypatch.setattr(dc, "_ensure_host_helper_meets_release", lambda *_a: None)
+  monkeypatch.setattr(dc.platform_update, "prepare_platform_update", prepare)
+
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc.request_reviewed_rebuild(
+      db=SimpleNamespace(), plan_id="a" * 64, current_sha="1" * 40,
+      target_sha="b" * 40, image_digest=digest,
+    )
+
+  assert refused.value.code == "controller_upgrade_required"
+  assert not (inbox / "request.json").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proven, echoed, accepted", [
+  ("sha256:" + "d" * 64, None, True),                   # a scheduler that echoes no digest
+  ("sha256:" + "d" * 64, "sha256:" + "e" * 64, True),   # an echo never overrides the record
+  (None, "sha256:" + "d" * 64, False),                  # the release was withdrawn
+  ("sha256:" + "e" * 64, "sha256:" + "d" * 64, False),  # the release's image was replaced
+])
+async def test_an_already_prepared_release_finishes_as_the_image_it_was_prepared_for(
+  monkeypatch, proven, echoed, accepted,
+):
+  target, prepared_for = "b" * 40, "sha256:" + "d" * 64
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  monkeypatch.setattr(dc.platform_update, "release_image_digest", lambda sha, *a: proven)
+  monkeypatch.setattr(
+    dc.platform_update, "read_prepared_update",
+    lambda: {**_prepared_record(target), "image_digest": prepared_for},
+  )
+  monkeypatch.setattr(dc.platform_update, "frozen_image_sha", lambda: "0" * 40)
+  sent = []
+
+  async def queue(*, expected_sha, final_check, image_digest=None):
+    sent.append(image_digest)
+    return {"state": "queued", "expected_sha": expected_sha, "supported": True}
+
+  monkeypatch.setattr(dc, "_request_self_hosted_rebuild", queue)
+  request = dc.request_reviewed_rebuild(
+    db=SimpleNamespace(), plan_id="a" * 64, current_sha="1" * 40,
+    target_sha=target, image_digest=echoed,
+  )
+
+  if accepted:
+    assert (await request)["state"] == "queued"
+    assert sent == [prepared_for]  # never an unpinned request
   else:
     with pytest.raises(dc.DeploymentControlError) as refused:
       await request
