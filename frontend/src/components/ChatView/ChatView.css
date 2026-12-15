@@ -2530,10 +2530,19 @@
    toggle, so it should not read as interactive. */
 .chat__marker-header--static { cursor: default; }
 
-.chat__marker-header:focus-visible {
+/* The keyboard ring is drawn on the card, not the header: the card clips its
+   content, so a ring on the header was cut at the rounded corners. A press
+   with the mouse (data-pointer, set by MarkerCard) keeps it off until Tab. */
+/* !important and the doubled class: the theme draws one !important ring on
+   every :focus-visible, which would otherwise stay on the clipped header. */
+.chat__marker > .chat__marker-header.chat__marker-header:focus-visible { outline: none !important; }
+.chat__marker:has(> .chat__marker-header:focus-visible:not([data-pointer])) {
   outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
+/* Room for the chevron and icon: the theme's lane padding left 5px (nested)
+   and 0 on the right, so the chevron touched the edge. */
+.chat__marker > .chat__marker-header { padding-inline: 10px !important; }
 
 /* The context line sits beside the title when both fit on one line and wraps
    under it when they do not, so a short event stays one row tall. */
