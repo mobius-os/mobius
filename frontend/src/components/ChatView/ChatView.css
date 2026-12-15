@@ -1032,7 +1032,7 @@
 }
 .chat__text--queued .chat__recovery-actions--pair { display: contents; }
 .chat__text--queued .chat__recovery-actionbar .chat__recovery-action--auto { font-weight: 500; }
-.chat__text--queued .chat__recovery-actionbar { margin-top: 0; }
+.chat__text--queued .chat__recovery-actionbar { margin-top: 10px; padding: 2px; }
 .chat__text--queued .chat__recovery-details { margin-top: 0; }
 .chat__recovery-action--outline {
   border-color: var(--border);
