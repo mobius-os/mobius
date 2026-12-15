@@ -467,6 +467,26 @@ def test_without_required_checks_on_stable_nothing_proves_a_tested_merge(monkeyp
     release.require_queue_tested("o/r", SHA)
 
 
+@pytest.mark.parametrize("integration_id", [None, 15368])
+def test_a_required_check_from_github_actions_or_any_source_is_met_by_the_queue_job(monkeypatch, integration_id):
+  checks = [{"context": name, "integration_id": integration_id} for name in ("backend", "frontend-unit", "privacy", "upgrade-path")]
+  rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": checks}}]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  release.require_queue_tested("o/r", SHA)
+
+
+def test_a_required_check_another_app_must_report_is_not_met_by_a_job_of_the_same_name(monkeypatch):
+  # The rule names the app as part of the requirement; a GitHub Actions job
+  # called "privacy" is not the check another app was asked to report.
+  rules = [dict(STABLE_RULES[1], parameters={"required_status_checks": [
+    dict(check, integration_id=99999) if check["context"] == "privacy" else check
+    for check in STABLE_RULES[1]["parameters"]["required_status_checks"]
+  ]})]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  with pytest.raises(release.Refused, match="requires privacy from an app other than GitHub Actions"):
+    release.require_queue_tested("o/r", SHA)
+
+
 def test_the_required_checks_are_the_ones_stables_rules_name(monkeypatch):
   rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}]
   _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)

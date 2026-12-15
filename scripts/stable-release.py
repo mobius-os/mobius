@@ -41,6 +41,8 @@ IMAGE_WORKFLOW = "main-image.yml"
 TEST_WORKFLOW = "test.yml"
 # The merge queue tests each group on a branch named after its target branch.
 STABLE_QUEUE_PREFIX = "gh-readonly-queue/stable/"
+# The app id GitHub gives GitHub Actions; a required check can name the app that reports it.
+GITHUB_ACTIONS_APP_ID = 15368
 PROOF_POLLS = 120
 PROOF_POLL_SECONDS = 30
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -244,14 +246,27 @@ def required_checks(repo: str) -> set[str]:
     """The checks that the active rules of stable require before a merge.
 
     The merge queue reads the same rules when it decides to merge, so a check
-    added to or removed from them is followed here without an edit.
+    added to or removed from them is followed here without an edit. A rule can
+    also name the app that must report the check. This step proves only checks
+    that GitHub Actions reports from the Tests workflow, so a rule that expects
+    another app is refused rather than met by a job of the same name.
     """
     pages = json.loads(gh_api(f"repos/{repo}/rules/branches/stable", "--paginate", "--slurp"))
-    return {
-        check["context"]
+    checks = [
+        check
         for page in pages for rule in page if rule["type"] == "required_status_checks"
         for check in rule["parameters"]["required_status_checks"]
-    }
+    ]
+    foreign = sorted(
+        check["context"] for check in checks
+        if check.get("integration_id") not in (None, GITHUB_ACTIONS_APP_ID)
+    )
+    if foreign:
+        raise Refused(
+            f"Nothing was published: stable requires {', '.join(foreign)} from an app other "
+            "than GitHub Actions, which this step cannot verify."
+        )
+    return {check["context"] for check in checks}
 
 
 def queue_test_runs(repo: str, sha: str) -> list[dict]:
