@@ -5665,8 +5665,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // heavy game cannot starve the drawer and its sound stops first.
                 covered={modalDrawerOpen || drawerOpening}
                 edgeSwipeBack={hostEdgeSwipeBack()}
-                // An app's key request waits over the app while the owner looks at it.
-                keyRequests={!isSharedBrowserAccess}
+                // The owner's own shell: an app's key request waits over the app
+                // while the owner looks at it, and an app may show another
+                // chat's request for the owner to answer there.
+                ownerShell={!isSharedBrowserAccess}
                 version={versionForApp(id)}
                 storageGeneration={app?.storage_generation}
                 appName={app?.name}

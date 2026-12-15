@@ -845,6 +845,31 @@ test('an agent’s "(Recommended)" shows as a tag beside the label; the answer s
   } finally { view.panel.unmount() }
 })
 
+test('an app’s suggestion only tags its option on its request; nothing is picked or sent until the owner taps', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily' }],
+  }
+  const view = mount([pick, publish])
+  try {
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Copy first (Recommended)', by: 'Planner' } })
+    const tagOf = label => byClass(option(view.tree(), label), 'qcard__opt-tag')[0]?.props.children
+    assert.equal(tagOf('Copy first'), 'Recommended · Suggested by Planner')
+    assert.equal(tagOf('Rewrite lazily'), undefined)
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Rewrite lazily', by: 'Planner' } })
+    assert.equal(tagOf('Rewrite lazily'), 'Suggested by Planner')
+    // Another request's option with the same label is not tagged.
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Publish', by: 'Planner' } })
+    assert.equal(tagOf('Publish'), undefined)
+    assert.equal(option(view.tree(), 'Rewrite lazily').props['aria-checked'], false)
+    assert.equal(submit(view.tree()).props.disabled, true)
+    click(option(view.tree(), 'Rewrite lazily'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['1'] }])
+  } finally { view.panel.unmount() }
+})
+
 test('the owner’s own reply is the last row of an entry, numbered after the options', () => {
   const view = mount([regions, publish, tone])
   try {

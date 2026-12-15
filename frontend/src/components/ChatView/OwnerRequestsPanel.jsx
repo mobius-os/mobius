@@ -134,12 +134,17 @@ function newCid() {
  * revisions shown and throws on failure: they stop (or start again) needing
  * the owner, and nothing about them changes here. Each request says whether
  * it is muted (`request.muted`); a new or reworded one is not.
+ *
+ * `suggestion` (`{ requestId, label, by }`), from an app the owner answers
+ * through (ownerRequestAnswer.js), tags that request's option with that
+ * label as suggested by `by`. It only marks the row: nothing is picked.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
+  suggestion = null,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -506,6 +511,7 @@ export default function OwnerRequestsPanel({
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
+                  suggested: suggestion?.requestId === entry.id ? suggestion : null,
                 })}
           </div>
         ))}
@@ -566,7 +572,7 @@ const RESTARTED_NOTES = {
 
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
-  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null,
 }) {
   const { request, state, answer, files } = entry
   const editable = isEditable(state)
@@ -601,11 +607,15 @@ function answerEntry({
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
           {options.map((option, index) => {
             const shown = shownOptionLabel(option.label)
+            const tags = [
+              shown.recommended && 'Recommended',
+              suggested && [option.label, shown.label].includes(suggested.label) && `Suggested by ${suggested.by || 'the app'}`,
+            ].filter(Boolean)
             return optionRow({
               rowKey: option.id,
               rowClass: 'owner-requests__opt',
               label: shown.label,
-              tag: shown.recommended ? 'Recommended' : '',
+              tag: tags.join(' · '),
               number: index + 1,
               description: option.description,
               descriptionId: `${textId}-opt${option.id}`,

@@ -348,6 +348,27 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {},
     "hard_limits": {},
   },
+  # Lets the app ask the owner's own shell to show one open question or
+  # approval of another chat on that chat's own card, in a sheet over the
+  # app. Only the owner's tap there answers it, through the chat's ordinary
+  # answer route and the owner's session; the app learns only how the sheet
+  # ended. Restarts and secrets are refused. See CAPABILITIES.md "Answering a
+  # chat's request from an app".
+  "chat.owner-requests.answer": {
+    "version": 1,
+    "kind": "invoke",
+    "title": "Show your chats' questions to answer here",
+    "description": (
+      "When you tap in this app, show a question or approval one of your "
+      "chats is waiting on, as that chat shows it, so you can answer it "
+      "without leaving the app. Only your own tap answers; the app may "
+      "mark an option it suggests, and learns only whether you answered."
+    ),
+    "risk": "messages",
+    "lifecycle": "active_frame",
+    "default_limits": {},
+    "hard_limits": {},
+  },
   "device.storage": {
     "version": 1,
     "kind": "invoke",
