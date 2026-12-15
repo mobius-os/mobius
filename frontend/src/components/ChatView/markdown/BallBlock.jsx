@@ -95,6 +95,9 @@ function createScene(canvas) {
       })
       resources.forEach(resource => resource.dispose())
       renderer.dispose()
+      // A canvas that left the page frees its context slot now, not when it
+      // is collected. One still in the page may host the scene again.
+      if (!canvas.isConnected) renderer.forceContextLoss()
     },
   }
 }

@@ -1,9 +1,8 @@
 /* Share direct manipulation and redraw scheduling across trusted chat scenes. */
 
 import { useEffect, useRef, useState } from 'react'
-import { bindOrbitTouch } from './orbitTouch.js'
+import { mountOrbitScene } from './orbitScene.js'
 
-const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 const keys = {
   ArrowLeft: { yaw: .22 },
   ArrowRight: { yaw: -.22 },
@@ -14,58 +13,64 @@ const keys = {
   '-': { zoom: 1 / 1.12 },
 }
 
+// Browsers keep only about 16 WebGL contexts per page and silently drop the
+// oldest, so a scene holds one only within a screen of the transcript's view.
+function useNearTranscriptView(ref) {
+  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined')
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return undefined
+    const node = ref.current
+    // A window margin cannot reach past the transcript's overflow clip.
+    const observer = new IntersectionObserver(entries => setNear(entries.at(-1).isIntersecting), {
+      root: node.closest('.chat__scroll'),
+      rootMargin: '100% 0px',
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [ref])
+  return near
+}
+
+/**
+ * createScene(canvas) returns { draw(width, height, view), dispose() } or null.
+ * A scene that leaves the transcript's view or is drawn again gets a fresh
+ * canvas, so disposing a WebGL scene can release the old canvas's context.
+ */
 export default function OrbitCanvas({ createScene, initialView, label, description, className = '' }) {
+  const figureRef = useRef(null)
   const canvasRef = useRef(null)
+  const view = useRef(initialView)
   const changeView = useRef(null)
   const pointers = useRef(new Map())
+  const near = useNearTranscriptView(figureRef)
+  const [attempt, setAttempt] = useState(0)
   const [unavailable, setUnavailable] = useState(false)
+  const [lostCanvas, setLostCanvas] = useState(null)
+  const canvasKey = `${near}:${attempt}`
 
   useEffect(() => {
-    const canvas = canvasRef.current
-    let scene
-    try { scene = createScene(canvas) } catch {
+    if (!near || unavailable) return undefined
+    const mounted = mountOrbitScene(canvasRef.current, {
+      createScene,
+      view,
+      onContextChange: drawing => setLostCanvas(drawing ? null : canvasKey),
+    })
+    if (!mounted) {
       setUnavailable(true)
-      return
+      return undefined
     }
-    if (!scene) {
-      setUnavailable(true)
-      return
-    }
-    let view = initialView
-    let frame = null
-    const draw = () => {
-      frame = null
-      const { clientWidth: width, clientHeight: height } = canvas
-      if (width && height) scene.draw(width, height, view)
-    }
-    const redraw = () => {
-      if (frame === null) frame = requestAnimationFrame(draw)
-    }
-    changeView.current = ({ yaw = 0, pitch = 0, zoom = 1 }) => {
-      view = {
-        yaw: view.yaw + yaw,
-        pitch: clamp(view.pitch + pitch, .28, 1.35),
-        zoom: clamp(view.zoom * zoom, .65, 1.6),
-      }
-      redraw()
-    }
-    const resizes = new ResizeObserver(redraw)
-    const unbindTouch = bindOrbitTouch(canvas, changeView.current)
-    resizes.observe(canvas)
-    redraw()
+    changeView.current = mounted.changeView
     return () => {
-      resizes.disconnect()
-      unbindTouch()
-      if (frame !== null) cancelAnimationFrame(frame)
       changeView.current = null
-      scene.dispose?.()
+      mounted.dispose()
     }
-  }, [createScene, initialView])
+  }, [createScene, near, unavailable, canvasKey])
 
   return (
-    <figure className={`md-orbit ${className}`}>
-      {unavailable ? <p role="status">This browser couldn’t draw {label.toLowerCase()}.</p> : (
+    <figure ref={figureRef} className={`md-orbit ${className}`}>
+      {unavailable ? <p className="md-orbit__notice" role="status">This browser couldn’t draw the {label}.</p> : (
         <canvas
+          key={canvasKey}
           ref={canvasRef}
           tabIndex={0}
           aria-label={`${label}. Drag to rotate. Swipe with two fingers to tilt. Pinch to zoom. Keyboard: arrow keys and plus or minus.`}
@@ -98,6 +103,12 @@ export default function OrbitCanvas({ createScene, initialView, label, descripti
           }}
           onLostPointerCapture={event => pointers.current.delete(event.pointerId)}
         >{description}</canvas>
+      )}
+      {lostCanvas === canvasKey && (
+        <p className="md-orbit__notice md-orbit__notice--over" role="status">
+          The browser paused the {label}.
+          <button type="button" onClick={() => setAttempt(value => value + 1)}>Draw again</button>
+        </p>
       )}
     </figure>
   )

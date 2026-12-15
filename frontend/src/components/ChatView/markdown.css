@@ -375,7 +375,11 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   font-variant-numeric: tabular-nums;
 }
 
-/* Galleries and native scenes need the reading width even without prose. */
+/* Assistant rows use align-items:flex-start so ordinary prose stays only as
+   wide as its contents. An image-only reply has no intrinsic text width,
+   though, and a percentage-sized rail or scene would otherwise collapse to
+   0px (or to the width of a short lead-in sentence). Stretch only gallery-
+   and scene-bearing reply blocks so they can use the transcript's width. */
 .chat__text--assistant:has(.md-image-gallery, .md-orbit) {
   align-self: stretch;
   width: 100%;
@@ -644,6 +648,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 }
 
 .md-orbit {
+  position: relative;
   min-width: 0;
   margin: 0.125rem 0.5rem;
   overflow: hidden;
@@ -662,7 +667,29 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 }
 .md-orbit canvas:active { cursor: grabbing; }
 .md-orbit canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.md-orbit p { padding: 0.75rem; color: var(--muted); }
+/* Scene backdrops can be fixed colours, so a notice brings its own surface. */
+.md-orbit__notice {
+  margin: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+}
+.md-orbit__notice--over {
+  position: absolute;
+  inset: auto 0 0;
+}
+.md-orbit__notice button {
+  margin-left: 0.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
 .md-orbit--tree {
   background: radial-gradient(ellipse at 50% 42%, #182925, #080e13 76%);
 }

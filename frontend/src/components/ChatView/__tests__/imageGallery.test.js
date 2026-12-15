@@ -109,7 +109,7 @@ test('the rail scrolls freely with native touch and mouse or pen grabbing', () =
 test('an image-only assistant reply stretches the gallery instead of collapsing', () => {
   assert.match(
     markdownCss,
-    /\.chat__text--assistant:has\(\.md-image-gallery\)\s*\{[^}]*align-self:\s*stretch;[^}]*width:\s*100%;[^}]*\}/s,
+    /\.chat__text--assistant:has\([^)]*\.md-image-gallery\b[^)]*\)\s*\{[^}]*align-self:\s*stretch;[^}]*width:\s*100%;[^}]*\}/s,
   )
 })
 

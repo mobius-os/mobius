@@ -11,11 +11,25 @@ import { terrainFromToken } from './terrainBlock.js'
 import { nativeSceneFromToken } from './nativeScene.js'
 import '../markdown.css'
 
-const TerrainBlock = lazy(() => import('./TerrainBlock.jsx'))
+// A scene whose code cannot download (offline, or a deploy replaced this
+// build) becomes a notice in its reply instead of failing the transcript.
+// Chromium keeps a failed module download for the life of the page, so only a
+// reload can fetch it again.
+function nativeScene(load, name, className = '') {
+  const Block = lazy(() => load().catch(() => ({
+    default: () => (
+      <figure className={`md-orbit ${className}`}>
+        <p className="md-orbit__notice" role="status">Couldn’t load the {name}. Reload the page to try again.</p>
+      </figure>
+    ),
+  })))
+  return { Block, name, className }
+}
 
+const terrainScene = nativeScene(() => import('./TerrainBlock.jsx'), 'terrain')
 const scenes = {
-  'christmas-tree': { Block: lazy(() => import('./ChristmasTreeBlock.jsx')), className: 'md-orbit--tree', label: 'Drawing Christmas tree' },
-  ball: { Block: lazy(() => import('./BallBlock.jsx')), className: 'md-orbit--ball', label: 'Drawing ball' },
+  'christmas-tree': nativeScene(() => import('./ChristmasTreeBlock.jsx'), 'Christmas tree', 'md-orbit--tree'),
+  ball: nativeScene(() => import('./BallBlock.jsx'), 'ball', 'md-orbit--ball'),
 }
 
 /**
@@ -86,17 +100,12 @@ export function StandardMarkdown({
         }
         const nativeScenes = allowAppBlocks && !writtenByOwner && !isStreaming
         const terrain = nativeScenes ? terrainFromToken(token) : null
-        if (terrain) return (
-          <Suspense key={i} fallback={<div className="md-orbit md-orbit--loading" role="status" aria-label="Drawing terrain" />}>
-            <TerrainBlock relief={terrain.relief} />
-          </Suspense>
-        )
-        const sceneName = nativeScenes ? nativeSceneFromToken(token) : null
-        if (sceneName) {
-          const { Block, className, label } = scenes[sceneName]
+        const scene = terrain ? terrainScene : nativeScenes && scenes[nativeSceneFromToken(token)]
+        if (scene) {
+          const { Block, name, className } = scene
           return (
-            <Suspense key={i} fallback={<div className={`md-orbit ${className} md-orbit--loading`} role="status" aria-label={label} />}>
-              <Block />
+            <Suspense key={i} fallback={<div className={`md-orbit ${className} md-orbit--loading`} role="status" aria-label={`Drawing ${name}`} />}>
+              <Block {...terrain} />
             </Suspense>
           )
         }
