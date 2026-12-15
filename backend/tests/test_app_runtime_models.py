@@ -1,10 +1,13 @@
 """An opted-in app adds and removes models of its accepted provider at runtime."""
 
+import asyncio
+import threading
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import update
 
-from app import auth as token_auth, models, providers
+from app import app_consent, auth as token_auth, models, providers
 from app.app_capabilities import contract_from_manifest
 from app.config import get_settings
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
@@ -194,6 +197,7 @@ def test_only_the_declaring_app_or_the_owner_session_may_change_its_models(
   refused = {
     "another app": _app_headers(db, other),
     "the owner's agent": _owner_bearer(db, agent_chat=chat.id),
+    "an app token the owner's agent minted": _app_headers(db, app, via_agent_chat=chat.id),
     "a helper acting as the app": _app_headers(db, app, delegation_id="helper-1", delegation_chat=chat.id),
   }
   for who, headers in refused.items():
@@ -255,3 +259,169 @@ def test_rows_a_protocol_change_invalidates_are_skipped_not_fatal(db, lab):
   db.commit()
   providers.sync_app_model_providers("", force=True)
   assert providers.known_model_ids(provider_id) == ["ft-base", "ft-plain"]
+
+
+def test_a_null_optional_field_is_stored_as_left_out_and_the_registry_still_loads(
+  client, auth, db, lab,
+):
+  app = lab()
+  provider_id = f"app-{app.id}"
+  saved = client.put(URL.format(app.id), headers=auth, json={"models": [
+    _row("ft-null", effort_levels=None, context_window=None, input_modalities=None),
+  ]})
+  assert saved.status_code == 200, saved.text
+  assert saved.json()["models"] == [_row("ft-null")]
+  db.refresh(app)
+  assert app.runtime_models == [_row("ft-null")]
+  providers.sync_app_model_providers("", force=True)
+  adapter = providers.PROVIDERS[provider_id]
+  assert providers.known_model_ids(provider_id) == ["ft-base", "ft-null"]
+  # No declared levels: the provider's own scale applies, not a null list.
+  assert adapter.resolve_selection("ft-null", "high") == ("ft-null", "high")
+
+
+def test_a_declared_null_effort_list_is_left_out_but_claudes_empty_list_is_kept():
+  declaration = _manifest(protocol="anthropic_messages")["model_provider"]
+  declaration["models"] = [
+    _row("m-null", effort_levels=None), _row("m-none", effort_levels=[]),
+  ]
+  declaration["default_model"] = "m-null"
+  adapter = providers.AppModelProvider(424242, declaration)
+  assert adapter.declaration["models"] == [_row("m-null"), _row("m-none", effort_levels=[])]
+  # The accepted declaration the relay and consent bind to stays verbatim.
+  assert adapter.accepted_declaration is declaration
+  assert adapter.resolve_selection("m-none", "high") == ("m-none", None)
+
+
+def _mobius_catalogue(model_id):
+  return {"contract_version": 1, "default_model": model_id, "data": [{
+    "id": model_id, "name": "Flow", "owned_by": "mobius", "context_window": 1000,
+    "effort_levels": ["low"], "input_modalities": ["text"], "default_effort": "low",
+  }]}
+
+
+def test_a_runtime_row_yields_to_the_moebius_catalogue_instead_of_rejecting_it(
+  db, lab, monkeypatch,
+):
+  app = lab(stored=[_row("flow-shared"), _row("ft-own")])
+  provider_id = f"app-{app.id}"
+  assert providers.provider_of_model("flow-shared") == provider_id
+  mobius = providers.PROVIDERS["mobius"]
+  for name in ("declaration", "switch_efforts"):
+    monkeypatch.setattr(mobius, name, getattr(mobius, name))
+  monkeypatch.setitem(providers.DEFAULT_MODELS, "mobius", providers.DEFAULT_MODELS["mobius"])
+  monkeypatch.setitem(
+    providers.DEFAULT_BACKGROUND_MODELS, "mobius", providers.DEFAULT_BACKGROUND_MODELS["mobius"],
+  )
+
+  # The added row is not a declaration: the broker's snapshot is accepted...
+  declaration = providers.MobiusProvider._validate_catalogue(_mobius_catalogue("flow-shared"))
+  mobius._publish_catalogue(declaration)
+  # ...and the next registry read, not a timer, reprojects the app's rows.
+  providers.sync_app_model_providers("")
+  assert providers.known_model_ids(provider_id) == ["ft-base", "ft-own"]
+  assert providers.provider_of_model("flow-shared") == "mobius"
+
+
+def test_two_apps_cannot_add_one_id_while_the_registry_is_stale(client, auth, db, lab):
+  first = lab()
+  second = lab(_manifest(slug="second-lab", default="second-base"))
+  # The first app's write is committed but the registry has not reloaded it.
+  first.runtime_models = [_row("ft-shared")]
+  db.commit()
+  assert providers.provider_of_model("ft-shared") is None
+  refused = client.put(URL.format(second.id), headers=auth, json={"models": [_row("ft-shared")]})
+  assert refused.status_code == 409, refused.text
+  db.refresh(second)
+  assert second.runtime_models is None
+
+
+def test_a_saved_row_another_provider_later_claimed_does_not_block_other_edits(
+  client, auth, db, lab,
+):
+  first = lab(stored=[_row("later-base"), _row("ft-own")])
+  lab(_manifest(slug="later-lab", default="later-base"))
+  assert providers.known_model_ids(f"app-{first.id}") == ["ft-base", "ft-own"]
+  changed = client.patch(URL.format(first.id), headers=auth, json={"upsert": [_row("ft-new")]})
+  assert changed.status_code == 200, changed.text
+  # GET and the response report what is stored; the registry serves the rest.
+  assert [row["id"] for row in changed.json()["models"]] == ["later-base", "ft-own", "ft-new"]
+  assert client.get(URL.format(first.id), headers=auth).json() == changed.json()
+  assert providers.known_model_ids(f"app-{first.id}") == ["ft-base", "ft-own", "ft-new"]
+  # Re-adding it after removal is a new claim, and refused.
+  client.patch(URL.format(first.id), headers=auth, json={"remove": ["later-base"]})
+  readded = client.patch(URL.format(first.id), headers=auth, json={"upsert": [_row("later-base")]})
+  assert readded.status_code == 409, readded.text
+
+
+def test_an_app_token_admitted_before_a_reset_cannot_write(client, db, lab, monkeypatch):
+  app = lab()
+  headers = _app_headers(db, app)
+  real_locked_app = app_consent.locked_app
+
+  def reset_between_admission_and_write(session, app_id):
+    session.execute(update(models.App).where(models.App.id == app_id).values(token_nonce="reset"))
+    session.commit()
+    return real_locked_app(session, app_id)
+
+  monkeypatch.setattr(app_consent, "locked_app", reset_between_admission_and_write)
+  refused = client.put(URL.format(app.id), headers=headers, json={"models": [_row("ft-1")]})
+  assert refused.status_code == 401, refused.text
+  db.refresh(app)
+  assert app.runtime_models is None
+
+
+def test_patch_keeps_a_stored_row_the_current_protocol_does_not_serve(client, auth, db, lab):
+  app = lab(stored=[_row("ft-ultra", effort_levels=["ultra"]), _row("ft-plain")])
+  provider_id = f"app-{app.id}"
+  responses = app.capability_contract
+  app.capability_contract = contract_from_manifest(_manifest(protocol="anthropic_messages"))
+  db.commit()
+  changed = client.patch(URL.format(app.id), headers=auth, json={"upsert": [_row("ft-new")]})
+  assert changed.status_code == 200, changed.text
+  assert [row["id"] for row in changed.json()["models"]] == ["ft-ultra", "ft-plain", "ft-new"]
+  assert providers.known_model_ids(provider_id) == ["ft-base", "ft-plain", "ft-new"]
+  # Switching back serves the row the other protocol hid.
+  app.capability_contract = responses
+  db.commit()
+  providers.sync_app_model_providers("", force=True)
+  assert providers.known_model_ids(provider_id) == ["ft-base", "ft-ultra", "ft-plain", "ft-new"]
+  # A changed row is checked against the current declaration.
+  app.capability_contract = contract_from_manifest(_manifest(protocol="anthropic_messages"))
+  db.commit()
+  refused = client.patch(URL.format(app.id), headers=auth, json={
+    "upsert": [_row("ft-ultra", "Renamed", effort_levels=["ultra"])],
+  })
+  assert refused.status_code == 422, refused.text
+
+
+def test_an_older_registry_read_never_replaces_the_refresh_after_a_write(
+  client, auth, lab, monkeypatch,
+):
+  app = lab(stored=[_row("ft-gone")])
+  provider_id = f"app-{app.id}"
+  real_read = providers._read_app_model_declarations
+  captured, release = threading.Event(), threading.Event()
+  held = []
+
+  def read(*args):
+    if held:
+      return real_read(*args)
+    held.append(real_read(*args))
+    captured.set()
+    release.wait(10)
+    return held[0]
+
+  monkeypatch.setattr(providers, "_read_app_model_declarations", read)
+  older = threading.Thread(
+    target=asyncio.run, args=(providers.refresh_app_model_providers("", force=True),),
+  )
+  older.start()
+  assert captured.wait(10)
+  removed = client.patch(URL.format(app.id), headers=auth, json={"remove": ["ft-gone"]})
+  assert removed.status_code == 200, removed.text
+  assert providers.known_model_ids(provider_id) == ["ft-base"]
+  release.set()
+  older.join(10)
+  assert providers.known_model_ids(provider_id) == ["ft-base"]
+  assert providers._app_providers_fresh()

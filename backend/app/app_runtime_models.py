@@ -22,14 +22,19 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app import app_consent, models
 from app.config import get_settings
-from app.manifest_contract import ManifestContractError, validate_model_rows
+from app.manifest_contract import (
+  ManifestContractError, canonical_model_row, validate_model_rows,
+)
+
+if TYPE_CHECKING:
+  from app.deps import Principal
 
 log = logging.getLogger(__name__)
 
@@ -78,46 +83,58 @@ def servable_rows(declaration: dict, stored: Any) -> list[dict]:
 
 
 def read_runtime_models(db: Session, app_id: int) -> list[dict]:
-  """The app's served added rows; refuses an app with no opted-in provider."""
+  """The app's stored added rows; refuses an app with no opted-in provider.
+
+  The rows as the app wrote them, including any its provider does not serve
+  now: one the current declaration no longer allows (``servable_rows``) or
+  whose id another provider has since claimed (the registry skips it).
+  """
   app = db.get(models.App, app_id)
-  return servable_rows(_opted_in_declaration(app), app.runtime_models)
+  _opted_in_declaration(app)
+  return _stored_rows(app.runtime_models)
 
 
 def change_runtime_models(
-  db: Session, app_id: int, change: Callable[[list[dict]], list[Any]],
+  db: Session, app_id: int, change: Callable[[list[dict]], list[Any]], caller: Principal,
 ) -> list[dict]:
-  """Replace the app's added rows with ``change(current rows)``, atomically.
+  """Replace the app's stored added rows with ``change(stored rows)``, atomically.
 
   The read, check and write share SQLite's write lock
   (``app_consent.locked_app``), so two writers (the app's service and its
-  frame, say) apply one after the other instead of losing one's change.
-  Refuses (``RuntimeModelsRefused``) without writing when the result breaks a
-  row rule, exceeds the bound, or reuses an id another provider declares.
-  The registry is refreshed before returning, so the next model list has it.
+  frame, or two apps) apply one after the other instead of losing one's
+  change or both claiming one id. ``change`` edits what is stored, not what
+  is served: a stored row carried over unchanged stays even while the
+  declaration does not serve it. Each new or changed row must pass the row
+  rules, and an id the app did not hold before must not be one another
+  provider owns now. Otherwise this refuses (``RuntimeModelsRefused``)
+  without writing. The registry is refreshed before returning, so the next
+  model list has the change.
   """
   from app import providers
 
   app = app_consent.locked_app(db, app_id)
   try:
     declaration = _opted_in_declaration(app)
-    rows = change(servable_rows(declaration, app.runtime_models))
+    _require_admitted_app_caller(app, caller)
+    stored = _stored_rows(app.runtime_models)
+    rows = change(list(stored))
     if not isinstance(rows, list) or len(rows) > RUNTIME_MODELS_MAX:
       raise RuntimeModelsRefused(422, f"An app can add at most {RUNTIME_MODELS_MAX} models.")
+    kept_ids = [row["id"] for row in rows if row in stored]
+    fresh = [row for row in rows if row not in stored]
+    if len(set(kept_ids)) != len(kept_ids):
+      raise RuntimeModelsRefused(422, "Added models ids must be unique, bounded wire IDs.")
     try:
-      ids = validate_model_rows(
-        rows, protocol=declaration.get("protocol", "responses"), subject="Added models",
-        reserved=frozenset(row["id"] for row in declaration["models"]),
+      fresh_ids = validate_model_rows(
+        fresh, protocol=declaration.get("protocol", "responses"), subject="Added models",
+        reserved=frozenset(row["id"] for row in declaration["models"]) | frozenset(kept_ids),
       )
     except ManifestContractError as exc:
       raise RuntimeModelsRefused(422, str(exc)) from exc
-    # The registry's collision rule, checked before storing so the app hears
-    # it now; the registry also skips any row that collides later.
-    providers.sync_app_model_providers(get_settings().data_dir)
-    own = f"app-{app_id}"
-    taken = providers._declared_model_ids(pid for pid in providers.PROVIDERS if pid != own)
-    if clash := sorted(ids & taken):
+    claimed = fresh_ids - {row["id"] for row in stored}
+    if clash := sorted(claimed & _ids_owned_elsewhere(db, app_id)):
       raise RuntimeModelsRefused(409, f"Another model provider already offers {', '.join(clash)}.")
-    rows = [dict(row) for row in rows]
+    rows = [row if row in stored else canonical_model_row(row) for row in rows]
     # Not an app change: keep ``updated_at``, which versions the app's bundle
     # and would otherwise reload its open frames.
     db.execute(
@@ -130,6 +147,37 @@ def change_runtime_models(
     raise
   providers.sync_app_model_providers(get_settings().data_dir, force=True)
   return rows
+
+
+def _stored_rows(value: Any) -> list[dict]:
+  return value if isinstance(value, list) else []
+
+
+def _require_admitted_app_caller(app: models.App, caller: Principal) -> None:
+  """An app credential writes only for the installation and acceptance it was
+  admitted under, re-read on the locked row: a reset (new token nonce) or a
+  new acceptance between admission and the write refuses it."""
+  if caller.app_id is None:
+    return
+  if ((caller.app_instance_id is not None and caller.app_instance_id != app.token_nonce)
+      or not app_consent.session_valid(app, caller.app_consent)):
+    raise RuntimeModelsRefused(401, "App token no longer valid.")
+
+
+def _ids_owned_elsewhere(db: Session, app_id: int) -> set[str]:
+  """Model ids another provider owns now, read inside the write's transaction.
+
+  Built-in and Möbius ids come from the registry. Every other app's declared
+  and stored added ids are read from its row here, not from the throttled
+  registry, so of two apps adding one id the second is refused.
+  """
+  from app import providers
+
+  owned = providers._declared_model_ids(("claude", "codex", "mobius", "gemini"))
+  for other_id, declaration, _scope, added in providers._usable_app_model_declarations(db):
+    if other_id != app_id:
+      owned.update(row["id"] for row in (*declaration["models"], *added))
+  return owned
 
 
 def _opted_in_declaration(app: models.App | None) -> dict:

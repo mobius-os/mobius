@@ -124,34 +124,44 @@ PATCH /api/auth/providers/app-<id>/runtime-models   {"upsert": [row, ...], "remo
 → 200 {"provider": "app-<id>", "models": [row, ...], "limit": 64}
 ```
 
-`PUT` makes the added set exactly `models` (`[]` clears it). `PATCH` removes
-the `remove` ids, then adds each `upsert` row or replaces the added row with
-its id in place; removing an id the app did not add is a no-op, so declared
-models leave only with an update. The response lists the added rows only; the
-model list (`GET /api/models`) shows declared models first, then added ones.
+`PUT` makes the stored added set exactly `models` (`[]` clears it). `PATCH`
+removes the `remove` ids from the stored set, then adds each `upsert` row or
+replaces the stored row with its id in place; removing an id the app did not
+add is a no-op, so declared models leave only with an update. `GET` and every
+response list the stored added rows, as the app wrote them, including any
+not served now (below); the model list (`GET /api/models`) shows the served
+ones, declared models first, then added ones.
 
 - **Rows** follow the manifest's `models` rules exactly (fields, wire-id
   pattern, label, protocol's effort scale, context and compaction limits;
-  `manifest_contract.validate_model_rows`). An id may not repeat a declared
-  model's (422) or one another provider declares or added (409). At most 64
-  added rows (422).
+  `manifest_contract.validate_model_rows`); an optional field sent as `null`
+  is stored as left out. A new or changed row may not repeat a declared
+  model's id (422), and an id the app did not already store may not be one
+  another provider declares or added (409, read inside the write). A stored
+  row carried over unchanged is kept as it is. At most 64 added rows (422).
 - **Callers**: the app's own token (frame, service `APP_TOKEN`, or job) and the
-  owner's signed-in session. Another app, an agent or helper, an app's
-  confined agent, and a shared-browser guest get 403. An app without the flag
-  gets 409; an absent or unaccepted provider 404.
+  owner's signed-in session. Another app, an agent or helper (also through an
+  app token it minted), an app's confined agent, and a shared-browser guest
+  get 403. An app token is re-checked against the app's installation and
+  acceptance inside the write, so one admitted before a reset or a new
+  acceptance gets 401. An app without the flag gets 409; an absent or
+  unaccepted provider 404.
 - **Storage**: `apps.runtime_models`, platform-owned and written only by
   `app/app_runtime_models.py` under SQLite's write lock, so concurrent writers
   apply one after the other. It is not an app change: the bundle version does
   not move and open frames do not reload. Uninstall keeps the rows with the
   app (a recover brings them back); a hard purge deletes them.
 - **Registry**: a write refreshes the registry and tells open pickers
-  (`model_providers_changed`); other readers see it within the usual second.
+  (`model_providers_changed`); other readers see it within the usual second,
+  and a slower read that started before the write never replaces it.
   Each load re-checks the stored rows, so an update that drops the flag stops
   serving them and one that changes the protocol skips rows its effort scale
-  no longer allows. Added rows claim ids only after every app's declared
-  models have, so a colliding row is skipped alone and never evicts another
-  provider. A removed model behaves like one an update dropped: chats that
-  chose it keep the choice and ask for a current model before their next turn.
+  no longer allows (they stay stored and are served again if it changes
+  back). Added rows claim ids only after every declaration, the Möbius
+  catalogue included, so a row whose id another provider later claims is
+  skipped alone and never evicts that provider. A removed model behaves like
+  one an update dropped: chats that chose it keep the choice and ask for a
+  current model before their next turn.
 
 The Möbius subscription models are not an app declaration. The built-in
 `mobius` provider reads `GET /v1/models` through the local identity broker;

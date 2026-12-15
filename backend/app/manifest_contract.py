@@ -738,6 +738,17 @@ def validate_model_rows(
   return ids
 
 
+def canonical_model_row(entry: Mapping) -> dict:
+  """A valid model row with each optional field given as ``null`` left out.
+
+  The row rules accept ``null`` for an optional field, but every reader takes
+  its default only for a missing key (``row.get("effort_levels", ...)``), so
+  a stored or served ``null`` would reach them as a value. Claude's explicit
+  empty ``effort_levels`` (no effort) is a value and stays.
+  """
+  return {key: value for key, value in entry.items() if value is not None}
+
+
 def validate_manifest_contract(manifest) -> None:
   """Validate every manifest shape/path rule enforced before installation."""
   if not isinstance(manifest, Mapping):

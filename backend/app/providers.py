@@ -27,6 +27,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
+from app.manifest_contract import canonical_model_row
 from app.storage_io import atomic_write
 
 
@@ -397,9 +399,13 @@ def known_model_ids(
   restart a discovered id is unknown here until the model list is fetched
   again; meanwhile the provider saved on the chat, and the provider the
   picker sends with every pick, carry the pair. ``include_discovered=False``
-  gives only the built-in and declared ids, which do not depend on timing.
+  gives only the built-in and declared ids, which do not depend on timing:
+  for an app provider, its accepted declaration without the models the app
+  added at runtime, which yield to every declaration.
   """
   provider = PROVIDERS.get(provider_id)
+  if isinstance(provider, AppModelProvider) and not include_discovered:
+    return [model["id"] for model in provider.accepted_declaration["models"]]
   if isinstance(provider, (MobiusProvider, AppModelProvider)):
     return ([model["id"] for model in provider.declaration["models"]]
             + list(provider.declaration.get("replacements", {})))
@@ -1279,15 +1285,21 @@ class MobiusProvider(BaseProvider):
     ids = [m["id"] for m in declaration["models"]] + list(declaration["replacements"])
     # Built-in and app-declared ids only: Claude or Codex later discovering
     # one of these ids shares it by (provider, model); it is not a collision
-    # that should discard the whole catalogue. The current Möbius declaration
-    # is what this replaces, so it grants no ownership here.
+    # that should discard the whole catalogue. Nor is a model an app added at
+    # runtime: that row yields once publishing reprojects the app providers.
+    # The current Möbius declaration is what this replaces, so it grants no
+    # ownership here.
     claimed = _declared_model_ids(pid for pid in PROVIDERS if pid != "mobius")
     if any(mid in claimed for mid in ids):
       raise ValueError("Möbius catalogue collides with another provider")
     return declaration
 
   def _publish_catalogue(self, declaration: dict[str, Any]) -> None:
+    global _app_provider_sync_at
     self.declaration = declaration
+    # The next registry read reprojects the app providers against these ids,
+    # so a model an app added at runtime with one of them stops being served.
+    _app_provider_sync_at = 0.0
     self.switch_efforts = frozenset(
       effort for model in declaration["models"] for effort in model["effort_levels"]
     )
@@ -1592,11 +1604,11 @@ class AppModelProvider(BaseProvider):
     # the registry. They extend only the catalogue: name, endpoint, protocol,
     # key and default model stay the accepted declaration's.
     self.runtime_models = list(runtime_models)
-    # The catalogue every model reader uses: declared models, then added ones.
-    self.declaration = (
-      {**declaration, "models": [*declaration["models"], *self.runtime_models]}
-      if self.runtime_models else declaration
-    )
+    # The catalogue every model reader uses: declared models, then added ones,
+    # each with an optional field given as null left out.
+    self.declaration = {**declaration, "models": [
+      canonical_model_row(row) for row in (*declaration["models"], *self.runtime_models)
+    ]}
     # Bound to the acceptance observed by the registry. A stale provider must
     # never mint a credential for a later acceptance of the same declaration.
     self.consent_scope = consent_scope
@@ -1891,6 +1903,13 @@ _app_provider_ids: set[str] = set()
 # one lock, so a concurrent refresh waits for the load already in flight.
 _app_provider_sync_at = 0.0
 _app_provider_refresh_lock = asyncio.Lock()
+# Loads are numbered as their read starts. The synchronous refresh after a
+# write (app_runtime_models) and the async off-loop refresh can finish out of
+# order; a load numbered below the last applied one read older rows, so it is
+# discarded rather than applied over newer ones or counted as fresh.
+_app_provider_load_numbers = itertools.count(1)
+_app_provider_applied_load = 0
+_app_provider_apply_lock = threading.Lock()
 
 
 def _app_providers_fresh() -> bool:
@@ -1905,7 +1924,8 @@ def sync_app_model_providers(data_dir: str, *, force: bool = False) -> None:
   still making install, update and uninstall visible without a server restart.
   """
   if force or not _app_providers_fresh():
-    _apply_app_model_declarations(_read_app_model_declarations())
+    load = next(_app_provider_load_numbers)
+    _apply_app_model_load(load, _read_app_model_declarations())
 
 
 async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> None:
@@ -1917,8 +1937,20 @@ async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> 
   """
   async with _app_provider_refresh_lock:
     if force or not _app_providers_fresh():
+      load = next(_app_provider_load_numbers)
       declarations = await asyncio.to_thread(_read_app_model_declarations)  # unsettled: read-only (app declarations)
-      _apply_app_model_declarations(declarations)
+      _apply_app_model_load(load, declarations)
+
+
+def _apply_app_model_load(load: int, declarations: list[tuple[Any, dict, str, list]] | None) -> None:
+  """Apply load number ``load`` unless a later-started one already applied."""
+  global _app_provider_applied_load
+  with _app_provider_apply_lock:
+    if load < _app_provider_applied_load:
+      return
+    if declarations is not None:
+      _app_provider_applied_load = load
+    _apply_app_model_declarations(declarations)
 
 
 def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dict, str]]:

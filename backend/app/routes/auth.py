@@ -744,8 +744,9 @@ def _runtime_models_app(provider_id: str, principal: Principal) -> int:
   """The app whose added models this caller may read and change.
 
   Only that app's own credentials (frame, service or job) and the owner's own
-  session: never another app, an agent or helper (which can reach an app's
-  models only by acting as the app), an app's confined agent, or a guest.
+  session: never another app, an app's confined agent, a guest, or an agent
+  or helper, including through an app token it minted (``via_agent_chat``)
+  or one carrying its delegation.
   """
   from app.deps import is_owner_input_principal, refuse_app_agent
   app_id = provider_id.removeprefix("app-")
@@ -753,7 +754,7 @@ def _runtime_models_app(provider_id: str, principal: Principal) -> int:
     raise HTTPException(404, "This app model connection is not installed.")
   refuse_app_agent(principal, "change an app's models")
   require_installation_owner_control(principal)
-  own_app = principal.app_id == int(app_id)
+  own_app = principal.app_id == int(app_id) and principal.via_agent_chat is None
   owner = principal.scope == "owner" and is_owner_input_principal(principal)
   if not (own_app or owner):
     raise HTTPException(403, "Only the declaring app or the owner can change its models.")
@@ -771,7 +772,8 @@ def list_runtime_models(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
 ):
-  """The models the app added to its provider (declared ones not included)."""
+  """The models the app added to its provider, as stored (declared ones not
+  included); see ``app_runtime_models.read_runtime_models``."""
   from app.app_runtime_models import RuntimeModelsRefused, read_runtime_models
   app_id = _runtime_models_app(provider_id, principal)
   try:
@@ -784,7 +786,7 @@ def _change_runtime_models(provider_id: str, principal: Principal, db: Session, 
   from app.app_runtime_models import RuntimeModelsRefused, change_runtime_models
   app_id = _runtime_models_app(provider_id, principal)
   try:
-    rows = change_runtime_models(db, app_id, change)
+    rows = change_runtime_models(db, app_id, change, principal)
   except RuntimeModelsRefused as refused:
     raise HTTPException(refused.status, refused.message) from refused
   # Without a provider id: the connection's sign-in and allowance are unchanged.
