@@ -37,6 +37,9 @@ from app.tool_output_storage import CompressedToolOutputText
 
 CONTINUATION_RUN_STATUSES = ("parked", "resume_pending")
 NONTERMINAL_RUN_STATUSES = ("running", *CONTINUATION_RUN_STATUSES)
+# A run in one of these is over. "parked_notified" is neither: a resolved
+# park the owner may still resume.
+TERMINAL_RUN_STATUSES = frozenset(("completed", "failed", "stopped", "interrupted"))
 # Parks that wait for this installation's own memory, storage or process
 # headroom.
 RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes"})
@@ -241,7 +244,8 @@ class Chat(Base):
   has_messages = Column(
     Boolean, nullable=False, default=False, server_default=false()
   )
-  # One durable location for the chat's aggregate owner-request block.
+  # The owner-request block's site: the latest finished reply root, moved at
+  # every terminal end of a run (owner_input_requests.block_site).
   owner_block_run_id = Column(String(64), nullable=True)
   # Monotone owner-request projection identity for closure confirmation.
   owner_requests_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
@@ -2066,12 +2070,17 @@ class OwnerInputRequest(Base):
   # "by", the agent or the platform.
   outcome_json = Column(JSON, nullable=True)
   # The revision a turn end last showed the owner (NULL: never shown). An
-  # open request is on the owner's block from then on; a push goes out only
-  # for a revision not yet shown.
+  # open request is on the owner's block, at its current revision, from its
+  # first show on (a reword of a shown request is shown at once); a push goes
+  # out only at a turn end, for a revision it had not yet shown.
   shown_revision = Column(Integer, nullable=True)
-  # The last owner-visible spec. Edits made by a still-running turn do not
-  # replace the panel's wording until stage_shown commits at turn end.
+  # Unused since rewords are shown at once (it held the wording shown while a
+  # reword waited for the turn end); kept until a table rebuild drops it.
   shown_spec_json = Column(JSON, nullable=True)
+  # The revision the owner muted ("Not now"). Muted exactly while it equals
+  # ``revision``, so a reworded request needs the owner again with no
+  # clearing write. Only the owner's attention reads it.
+  muted_revision = Column(Integer, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 

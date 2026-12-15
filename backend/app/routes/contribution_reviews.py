@@ -1336,7 +1336,7 @@ def _listed_chat_handoffs(db, chat_ids):
   from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import waiting_chat_ids
+  from app.owner_input_requests import owner_waiting_chat_ids
 
   parked = db.query(models.ChatRun.chat_id).filter(
     models.ChatRun.chat_id.in_(chat_ids),
@@ -1347,7 +1347,7 @@ def _listed_chat_handoffs(db, chat_ids):
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids), include_muted=True)
+    | {r.chat_id for r in parked} | owner_waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids
@@ -1369,7 +1369,7 @@ def _chat_handoff(db, chat) -> dict:
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import shows_owner_requests
+  from app.owner_input_requests import owner_waiting as shown_requests_wait
   from app.questions import owner_waiting
   if chat is None:
     return {"kind": "none", "reason": None}
@@ -1377,7 +1377,7 @@ def _chat_handoff(db, chat) -> dict:
   running = is_chat_running(chat.id)
   live = project_handoff(
     owner_input=owner_waiting(
-      chat.pending_question_id, shows_owner_requests(db, chat.id), running=running,
+      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
@@ -2282,7 +2282,14 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
         + "; ".join(gaps) + ".")
     cwd = Path(get_settings().data_dir) / "platform"
     await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    await asyncio.to_thread(reviews.assert_current_base, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+    # A receipt is evidence about the exact (head, base) its reviewer was given,
+    # so a target branch that moved meanwhile does not refuse it: refusing left
+    # no base this reviewer could ever name, because only the owning review may
+    # adopt the new one. It cannot authorize a merge of the new base: the
+    # all-clear and merge paths still prove the live tip equals the receipt's
+    # base, and an observed advance requires a fresh reviewer (given this
+    # verdict as context) before any merge.
+    moved_to = await asyncio.to_thread(reviews.moved_base_tip, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     # Serialize the final admission with Stop, not the remote preflight. A
     # reviewer can finish after a successful parent turn, but not after Stop.
     async with chat_queue.get_transition_lock(row.chat_id):
@@ -2309,10 +2316,14 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
         "scope": body.scope, "tests": body.tests, "tests_passed": body.tests_passed,
         "review_chat_id": principal.chat_id, "review_run_id": principal.run_id,
         "delegation_id": child.id}
+      moved = {} if moved_to is None else {"base_moved": (
+        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
+        "needs a fresh independent review against it.")}
       if existing:
         if any(existing[k] != receipt[k] for k in receipt if k != "id"):
           raise HTTPException(409, "This independent review execution already recorded different evidence.")
-        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row)}
+        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row), **moved}
       if any(r.get("delegation_id") == child.id and r.get("head_sha") == body.head_sha
              and r.get("base_sha") == body.reviewed_base_sha for r in receipts):
         raise HTTPException(409, "This reviewer delegation already reported on this head and base. "
@@ -2322,7 +2333,7 @@ async def independent_review(app_id: int | None, run_id: str, body: IndependentR
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
-      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row)}
+      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
 class RepairCheckout(PullIdentity):

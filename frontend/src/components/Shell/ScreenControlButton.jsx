@@ -7,8 +7,11 @@ import {
   stopActiveScreenControl,
   subscribeScreenControlState,
 } from '../../lib/screenControlHost.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 export default function ScreenControlButton() {
+  // Window-scoped by design (PaneHost.jsx): agent screen control is a session-wide safety stop.
+  const windowHost = useOverlayHost('window').host
   const state = useSyncExternalStore(
     subscribeScreenControlState,
     getScreenControlState,
@@ -30,6 +33,6 @@ export default function ScreenControlButton() {
       <span className="screen-control-button__live" aria-hidden="true" />
       {active && <span className="screen-control-button__stop">Stop</span>}
     </button>,
-    document.body,
+    windowHost,
   )
 }

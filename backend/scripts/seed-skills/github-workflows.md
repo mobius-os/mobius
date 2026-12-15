@@ -77,7 +77,8 @@ test output from one review batch have filled it.
   nothing has pushed, never the whole branch (that carries the project's
   full history, tens of MB):
   `git -C "$W/pr-<n>" bundle create <durable folder>/<name>.bundle <branch> ^pr-<n> ^origin/<base>`,
-  in a folder under `/data` outside `$TMPDIR`, and name it in the chat note.
+  in a folder under `/data` outside `$TMPDIR`, and name it in the Goal task
+  result or the chat summary.
   Restoring it needs those base commits, which a fetch of the PR head and
   its base branch provides.
 - **Delete the copy** (`rm -rf "$W"`, checkouts and history together) as

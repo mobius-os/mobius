@@ -1554,8 +1554,12 @@ useEffect(() => {
   same-app cron-attributed daily chat resolved from a `meta.json`), pass an explicit
   `chatId` and no `persist` — the helper just mounts it read-through.
   `GET /api/app-chats` lists this app's chats; each entry's `running` says a
-  turn is live and `awaiting_owner` says a question card is waiting, so a list
-  can show status without reading transcripts.
+  turn is live and `awaiting_owner` says the chat waits on its owner (a question
+  is open for them, including one the owner set aside with "Not now"), so a
+  list can show status without reading transcripts and a job can keep a chat
+  alive while it is asked. `needs_owner` says the owner is being asked right
+  now: false once they set the question aside. Show a "needs you" badge from
+  `needs_owner`; decide a chat's lifecycle from `awaiting_owner`.
 - Keep the chat as the interaction surface; it gives the user a persistent
   transcript, normal agent tooling, and follow-up questions in one place.
 

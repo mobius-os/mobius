@@ -60,6 +60,7 @@ import {
 } from '../../lib/projectChangeCadence.js'
 import ProjectPdfPreview from './ProjectPdfPreview.jsx'
 import ImageLightbox from '../ChatView/markdown/ImageLightbox.jsx'
+import PanePortal from '../ui/PanePortal.jsx'
 import ProjectPreviewFrame from './ProjectPreviewFrame.jsx'
 import { highlightCode } from '../ChatView/markdown/highlight.js'
 import { saveBlobAs } from '../../lib/saveFile.js'
@@ -1535,10 +1536,9 @@ export default function ProjectFinder({
         </div>
       </div>
 
-      {lightboxOpen && objectUrl && createPortal(
-        <ImageLightbox src={objectUrl} alt={selectedName} onClose={() => setLightboxOpen(false)} />,
-        document.body,
-      )}
+      {lightboxOpen && objectUrl && <PanePortal>
+        <ImageLightbox src={objectUrl} alt={selectedName} onClose={() => setLightboxOpen(false)} />
+      </PanePortal>}
     </section>
   )
 }

@@ -1,0 +1,241 @@
+{
+  "turn_end_nothing_open": [
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "goal",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 1
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "done",
+      "run_ended_ts": true,
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 1
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_run_finished",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 1
+      }
+    }
+  ],
+  "turn_end_shows_new": [
+    {
+      "channel": "system",
+      "type": "chat_owner_input_changed",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 2
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "owner_requests",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 2
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "owner_requests_changed",
+      "requests": 2,
+      "block_run_id": "earlier run",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 2
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_owner_input_changed",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "owner_requests",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "owner_requests_changed",
+      "requests": 2,
+      "block_run_id": "this run",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "goal",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "done",
+      "run_ended_ts": true,
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_run_finished",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 3
+      }
+    }
+  ],
+  "answer_commit": [
+    {
+      "channel": "system",
+      "type": "chat_owner_input_changed",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 4
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "owner_requests",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 4
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_run_started",
+      "at": {
+        "reply_saved": false,
+        "reply_ended": false,
+        "block_site": "earlier run",
+        "version": 4
+      }
+    },
+    {
+      "channel": "http",
+      "type": "answers_response",
+      "requests": 1
+    }
+  ],
+  "turn_end_keeps_open": [
+    {
+      "channel": "system",
+      "type": "chat_owner_input_changed",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "owner_requests",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "owner_requests_changed",
+      "requests": 1,
+      "block_run_id": "this run",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_wait_changed",
+      "source": "goal",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    },
+    {
+      "channel": "chat",
+      "type": "done",
+      "run_ended_ts": true,
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    },
+    {
+      "channel": "system",
+      "type": "chat_run_finished",
+      "at": {
+        "reply_saved": true,
+        "reply_ended": true,
+        "block_site": "this run",
+        "version": 6
+      }
+    }
+  ]
+}

@@ -959,6 +959,9 @@ class OwnerRequestAnswers(BaseModel):
 class RestartRequestPress(BaseModel):
   model_config = ConfigDict(extra="forbid")
   revision: int
+  # The reply the block is pinned at, sent only while pinned; validated like
+  # an answer's (`validated_answer_site`).
+  answer_site_run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class OwnerRequestShown(BaseModel):
