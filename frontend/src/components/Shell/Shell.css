@@ -147,6 +147,30 @@
   outline-offset: -2px;
 }
 
+/* M4: the desktop details toggle sits beside the review dock, never over it.
+   When the "Conversation details" dock is open in a pane that shows the
+   details bar, the toggle moves left of the dock (with an 8px gap) and the
+   dock rises over the 32px bar band so its own header leads at the pane top
+   and no empty strip shows above it. All rules are scoped to the open review
+   dock, so the closed state, the bottom sheet, and the helper preview dock are
+   untouched. */
+.shell__chat-view:has(> .chat > .integrated-chat-layer--dock[data-panel-purpose="review"]) {
+  --integrated-chat-dock-width: clamp(320px, 34%, 480px);
+}
+.shell__pane-details-bar:has(+ .chat > .integrated-chat-layer--dock[data-panel-purpose="review"]) {
+  padding-right: calc(var(--integrated-chat-dock-width) + 8px);
+}
+.shell__pane-details-bar + .chat:has(> .integrated-chat-layer--dock[data-panel-purpose="review"]) {
+  overflow: visible;
+  min-height: 0;
+}
+.shell__pane-details-bar + .chat > .integrated-chat-layer--dock[data-panel-purpose="review"] {
+  /* -36px matches the details bar's own 36px flex-basis, so the dock's top edge
+     lands exactly at the pane top at every desktop density (both values scale
+     together). */
+  top: -36px;
+}
+
 .screen-control-button {
   position: fixed;
   top: max(12px, env(safe-area-inset-top));
