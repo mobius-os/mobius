@@ -28,6 +28,7 @@ CREATOR = f"seller:{AUTHORITY}.{ANA}"
 GRANT = f"{CREATOR}/prompts"
 CHARGE = {"listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run",
           "idempotency_key": "run-00000001", "max_price_micro": 500_000}
+NO_LISTING = {k: v for k, v in CHARGE.items() if k != "listing_id"}
 
 
 @pytest.fixture(autouse=True)
@@ -196,11 +197,66 @@ def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
 
   monkeypatch.setattr(get_settings(), "credits_listing_binding", True)
   stable_app = _payer(db, "stable", grants=("*/prompts",))
-  no_listing = {k: v for k, v in CHARGE.items() if k != "listing_id"}
-  refused = client.post("/api/identity/credits/charges", json=no_listing,
+  key = credits_client.app_scoped_key(f"app:{stable_app.id}", CHARGE["idempotency_key"])
+  paired.answers[f"v2/charges/by-key/{key}"] = (404, {"detail": {"code": "charge_not_found"}})
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, stable_app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
-  assert not paired.calls
+  # Only the read-only lookup: nothing was put to the owner or charged.
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in paired.calls] == [
+    ("GET", f"v2/charges/by-key/{key}")]
+  assert client.get(f"/api/apps/{stable_app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+# --- A handle-named charge booked before the cutover ----------------------------
+
+
+def _booked_key(app):
+  return credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+
+
+def test_a_handle_retry_after_the_cutover_reads_back_its_booked_charge(client, auth, db, bound):
+  # The charge was booked by handle before listing-bound Pay was turned on and
+  # its answer was lost; the app retries the same request with the same key.
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (200, {
+    "charge_id": CHARGE_ID, "listing_id": LISTING, "seller": "ana", "app": "prompts",
+    "action": "run", "amount_micro": 400_000, "amount": "0.40", "balance_micro": 9})
+  bound.calls.clear()
+  recovered = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                          headers=_as(db, app, "private"))
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40",
+                              "replayed": True}
+  # Read back only: no question for the owner, and no charge of either kind sent.
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [
+    ("GET", f"v2/charges/by-key/{_booked_key(app)}")]
+
+
+@pytest.mark.parametrize("booked", [{"seller": "cy"}, {"app": "notes"}, {"action": "edit"}])
+def test_a_handle_retry_naming_another_call_than_its_booking_is_refused(
+  client, auth, db, bound, booked,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (200, {
+    "charge_id": CHARGE_ID, "seller": "ana", "app": "prompts", "action": "run",
+    "amount_micro": 400_000, **booked})
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "idempotency_conflict"
+
+
+def test_a_handle_retry_against_a_service_without_the_lookup_is_listing_required(
+  client, auth, db, bound,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (404, {"detail": "Not Found"})
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 
 def test_an_older_service_without_v2_never_falls_back_to_the_handle(client, auth, db, bound):
@@ -306,19 +362,19 @@ def _store_app(db, slug, grants):
   return row
 
 
-def test_consent_names_creators_by_trusted_label_and_a_rename_asks_again(client, auth, db, bound):
+def test_consent_names_creators_by_wallet_alias_and_an_alias_change_asks_again(client, auth, db, bound):
   app = _store_app(db, "payer", [GRANT, "*/notes", "bo/tools"])
   view = client.get(f"/api/apps/{app.id}/consent", headers=auth)
   assert view.status_code == 200, view.text
   [row] = [r for r in view.json()["rows"] if r["id"] == "spend_credits"]
-  assert "@ana on www.mobius.you (prompts)" in row["text"]
+  assert "the credits wallet @ana on www.mobius.you (prompts)" in row["text"]
   assert "any creator's notes" in row["text"]
   assert "bo/tools (legacy handle; not eligible for listing-bound Pay)" in row["text"]
   assert CREATOR not in row["text"]
   # The digest binds the names shown, not only the grant.
   assert view.json()["digest"] != app_consent.request_digest(app_consent.current_rows(app))
 
-  # Ana renames before the owner answers: the answer no longer matches.
+  # The wallet alias changes before the owner answers: the answer no longer matches.
   _creator(bound, handle="ana-renamed")
   stale = client.post(f"/api/apps/{app.id}/consent", json={"digest": view.json()["digest"]},
                       headers=auth)
@@ -326,12 +382,12 @@ def test_consent_names_creators_by_trusted_label_and_a_rename_asks_again(client,
 
   fresh = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
   [row] = [r for r in fresh["rows"] if r["id"] == "spend_credits"]
-  assert "@ana-renamed on www.mobius.you" in row["text"]
+  assert "the credits wallet @ana-renamed on www.mobius.you" in row["text"]
   accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": fresh["digest"]},
                          headers=auth)
   assert accepted.status_code == 200, accepted.text
 
-  # The accepted grant names the id, so a later rename asks nothing.
+  # The accepted grant names the id, so a later alias change asks nothing.
   _creator(bound, handle="ana-again")
   assert client.get(f"/api/apps/{app.id}/consent", headers=auth).json()["status"] == "accepted"
 
@@ -354,31 +410,92 @@ def test_accepting_needs_labels_for_exactly_the_creators_asked(db, bound):
 ])
 def test_a_creator_from_another_service_is_never_named(client, auth, db, bound, target):
   app = _store_app(db, "payer", [target])
-  refused = client.get(f"/api/apps/{app.id}/consent", headers=auth)
-  assert refused.status_code == 409
-  assert refused.json()["detail"]["code"] == "seller_authority_changed"
+  view = _blocked_review(client, auth, app, "seller_authority_changed")
+  assert target not in view["text"]
   assert not _calls(bound, f"v2/creators/{ANA}")
+  refused = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=auth)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "seller_authority_changed"
+  assert app_consent.status(db.get(models.App, app.id)) == "required"
 
 
-@pytest.mark.parametrize("answer", [(404, {"detail": "Not Found"}),
-                                    (200, {"seller_ref": CY, "seller": "cy"}),
-                                    (200, {"seller_ref": ANA, "seller": "Not A Handle"})])
-def test_a_creator_whose_name_cannot_be_verified_is_never_shown(client, auth, db, bound, answer):
+def _blocked_review(client, auth, app, code):
+  """The review is still shown, naming why it cannot be allowed."""
+  view = client.get(f"/api/apps/{app.id}/consent", headers=auth)
+  assert view.status_code == 200, view.text
+  body = view.json()
+  assert body["status"] == "required" and body["blocked"]["code"] == code
+  assert body["blocked"]["message"]
+  [row] = [r for r in body["rows"] if r["id"] == "spend_credits"]
+  assert "a creator not yet verified (prompts)" in row["text"]
+  return {"digest": body["digest"], "text": row["text"]}
+
+
+@pytest.mark.parametrize(("answer", "code"), [
+  ((404, {"detail": "Not Found"}), "not_found"),
+  ((200, {"seller_ref": CY, "seller": "cy"}), "seller_unverified"),
+  ((200, {"seller_ref": ANA, "seller": "Not A Handle"}), "seller_unverified"),
+])
+def test_a_creator_whose_wallet_cannot_be_verified_is_never_shown(
+  client, auth, db, bound, answer, code,
+):
   app = _store_app(db, "payer", [GRANT])
   bound.answers[f"v2/creators/{ANA}"] = answer
-  refused = client.get(f"/api/apps/{app.id}/consent", headers=auth)
-  assert refused.status_code == 502
-  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": "x"}, headers=auth)
+  view = _blocked_review(client, auth, app, code)
+  assert "Not A Handle" not in view["text"] and "@cy" not in view["text"]
+  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]},
+                         headers=auth)
   assert accepted.status_code == 502
   assert app_consent.status(db.get(models.App, app.id)) == "required"
 
 
 def test_a_creator_grant_cannot_be_reviewed_without_listing_bound_pay(client, auth, db, paired):
   app = _store_app(db, "payer", [GRANT])
-  refused = client.get(f"/api/apps/{app.id}/consent", headers=auth)
-  assert refused.status_code == 409
-  assert refused.json()["detail"]["code"] == "stable_listing_unavailable"
+  _blocked_review(client, auth, app, "stable_listing_unavailable")
   assert not paired.calls[1:]  # only the pairing's own check
+
+
+def test_an_unpaired_wallet_keeps_the_review_open_until_credits_are_connected(
+  client, auth, db, bound,
+):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client._credentials_path().unlink()
+  view = _blocked_review(client, auth, app, "not_paired")
+  refused = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=auth)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "not_paired"
+
+  # Connected again, the review names the creator and can be allowed.
+  credits_client.pair(SERVICE_URL, "mbc_example_key")
+  fresh = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
+  assert "blocked" not in fresh
+  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": fresh["digest"]},
+                         headers=auth)
+  assert accepted.status_code == 200, accepted.text
+
+
+# --- The credits service's namespace ---------------------------------------------
+
+
+@pytest.mark.parametrize("spelling", [
+  "https://WWW.Mobius.You/credits", "https://www.mobius.you:443/credits",
+  "HTTPS://www.mobius.you/credits/",
+])
+def test_an_equivalent_service_address_keeps_the_creator_namespace(db, bound, spelling):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client.pair(spelling, "mbc_example_key")
+  labels = credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+  assert list(labels) == [GRANT]
+
+
+@pytest.mark.parametrize("other", [
+  "https://www.mobius.you:8443/credits", "https://www.mobius.you/other-credits",
+  "https://credits.example/credits",
+])
+def test_a_different_service_address_is_another_namespace(db, bound, other):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client.pair(other, "mbc_example_key")
+  with pytest.raises(credits_client.CreditsUnavailable) as refused:
+    credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+  assert refused.value.code == "seller_authority_changed"
 
 
 # --- Seller receipts -------------------------------------------------------------

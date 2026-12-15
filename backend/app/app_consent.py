@@ -685,18 +685,26 @@ def _review_digest(rows: list[dict[str, Any]], labels: dict | None) -> str:
   if not labels:
     return scope
   # The stable grant survives later renames, but this answer attests to the
-  # creator names and credits service shown on this review.
+  # credits wallets and service shown on this review.
   message = json.dumps([scope, sorted(labels.items())], separators=(",", ":"))
   return hashlib.sha256(message.encode()).hexdigest()
 
 
 def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
-  """A ``spend_credits`` row naming each creator by its trusted label."""
+  """A ``spend_credits`` row naming each creator by its trusted wallet label.
+
+  A ``seller:`` creator missing from ``labels`` could not be checked at the
+  credits service, so it is named as unverified, never by anything the app
+  sent.
+  """
   names = []
   for target in row["scope"]:
+    priced_app = target.partition("/")[2]
     if target in labels:
-      handle, host, _pairing = labels[target]
-      names.append(f"@{handle} on {host} ({target.partition('/')[2]})")
+      alias, host, _pairing = labels[target]
+      names.append(f"the credits wallet @{alias} on {host} ({priced_app})")
+    elif target.startswith("seller:"):
+      names.append(f"a creator not yet verified ({priced_app})")
     elif target.startswith("*/"):
       names.append(_payee(target))
     else:
@@ -704,12 +712,15 @@ def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
   return {**row, "text": "Its service can request Pay for: " + ", ".join(names) + "."}
 
 
-def build_request(db: Session, app: models.App, *,
-                  creator_labels: dict | None = None) -> dict[str, Any]:
+def build_request(db: Session, app: models.App, *, creator_labels: dict | None = None,
+                  creator_issue: dict | None = None) -> dict[str, Any]:
   """What the popup shows: only the rows not yet accepted, with context.
 
   ``creator_labels`` (``credits_client.creator_review_labels``) names each
-  ``seller:`` creator as the paired credits service knows them now.
+  ``seller:`` creator by the credits wallet the paired service knows now.
+  ``creator_issue`` (``{code, message}``) says why they could not be read:
+  the review still shows, as ``blocked``, and cannot be accepted until the
+  creators can be checked again.
   """
   held = _holders(db, app)
   rows = [
@@ -717,8 +728,8 @@ def build_request(db: Session, app: models.App, *,
     else {**row, "note": _note(row, held)}
     for row in needed_rows(app)
   ]
-  if creator_labels:
-    rows = [_creator_names(row, creator_labels) if row["id"] == "spend_credits" else row
+  if creator_review_targets(app):
+    rows = [_creator_names(row, creator_labels or {}) if row["id"] == "spend_credits" else row
             for row in rows]
   return {
     "app_id": app.id,
@@ -728,6 +739,7 @@ def build_request(db: Session, app: models.App, *,
     "is_update": accepted_rows(app) is not None,
     "rows": rows,
     "baseline": BASELINE,
+    **({"blocked": creator_issue} if creator_issue else {}),
   }
 
 
@@ -742,8 +754,8 @@ def accept(app: models.App, digest: str, *, via: str = "owner",
   new record no longer holds the row it came from.
 
   A review naming ``seller:`` creators needs ``creator_labels`` for exactly
-  those creators, read again now: a creator renamed since the review was shown
-  changes the digest, so the owner reviews the new name."""
+  those creators, read again now: a wallet alias or service changed since the
+  review was shown changes the digest, so the owner reviews the new label."""
   rows = current_rows(app)
   if set(creator_labels or {}) != set(creator_review_targets(app)):
     return False

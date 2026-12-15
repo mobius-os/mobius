@@ -572,15 +572,32 @@ class StableListing:
   """One listing as read for Pay, under the pairing it was read with."""
   listing_id: str
   creator: str  # ``seller:<authority>.<seller_ref>``, what a grant names
-  seller: str  # the creator's handle when read, shown to the owner only
+  seller: str  # the seller's credits wallet alias when read, shown to the owner only
   pairing: str
   currency: str
 
 
+_DEFAULT_PORTS = {"https": 443, "http": 80}
+
+
+def _service_identity(operator_url: str) -> str:
+  """The service address as one spelling: lowercase scheme and host, no
+  default port. The path and any other port still name a different service."""
+  parts = urlsplit(operator_url)
+  scheme, host = parts.scheme.lower(), parts.hostname or ""
+  if ":" in host:
+    host = f"[{host}]"
+  port = parts.port
+  netloc = host if port in (None, _DEFAULT_PORTS.get(scheme)) else f"{host}:{port}"
+  return f"{scheme}://{netloc}{parts.path.rstrip('/')}"
+
+
 def _authority(credentials: dict) -> str:
   # Seller ids belong to one credits service, not to whichever service is
-  # connected later. A new key for the same service keeps the same authority.
-  return hashlib.sha256(credentials["operator_url"].encode()).hexdigest()[:32]
+  # connected later. A new key for the same service, or the same address
+  # spelled another way, keeps the same authority.
+  identity = _service_identity(credentials["operator_url"])
+  return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
 def listing_for_pay(listing_id: str, app: str, action: str) -> tuple[dict, StableListing]:
@@ -602,10 +619,13 @@ def listing_for_pay(listing_id: str, app: str, action: str) -> tuple[dict, Stabl
 
 
 def creator_review_labels(targets: list[str]) -> dict[str, tuple[str, str, str]]:
-  """Each ``seller:`` target's current handle, host and pairing, for review.
+  """Each ``seller:`` target's credits wallet alias, host and pairing, for review.
 
   The labels come from the paired service under one pairing, never from the
   app, and a creator from any other service is refused rather than named.
+  The alias is the wallet's own name, which the service locks once it sells;
+  it is not the creator's mobius.you directory handle, which can be renamed
+  and reused without changing it.
   """
   if not targets:
     return {}
@@ -627,11 +647,40 @@ def creator_review_labels(targets: list[str]) -> dict[str, tuple[str, str, str]]
       handle = row.get("seller")
       if row.get("seller_ref") != seller_ref or not isinstance(handle, str) \
           or not _HANDLE.fullmatch(handle):
-        raise CreditsUnavailable("The creator's current name couldn't be verified.",
+        raise CreditsUnavailable("The creator's credits wallet couldn't be verified.",
                                  code="seller_unverified")
       resolved[seller_ref] = handle
     labels[target] = (resolved[seller_ref], host, credentials["pairing"])
   return labels
+
+
+def booked_handle_charge(seller: str, app: str, action: str, idempotency_key: str, *,
+                         payer: str) -> dict:
+  """The handle-named charge this app already booked under this key, read back.
+
+  With listing-bound Pay a handle never starts a payment, but a charge booked
+  before the cutover whose answer was lost must still reach the app that
+  retries it. ``GET v2/charges/by-key/{key}`` reads that booking in any checkout
+  phase and moves nothing. Nothing booked, or an older service without the
+  route, refuses with ``listing_required``; another call under the same key is
+  ``idempotency_conflict``, as the service answers a replay.
+  """
+  credentials = _paired()
+  key = app_scoped_key(payer, idempotency_key)
+  try:
+    booked = _call("GET", f"v2/charges/by-key/{key}", credentials)
+  except CreditsUnavailable as error:
+    # ``not_found`` is an older service without the route.
+    if error.code not in ("charge_not_found", "not_found"):
+      raise
+    raise CreditsUnavailable("Choose a specific creator listing before Pay.",
+                             status=409, code="listing_required") from error
+  if not isinstance(booked.get("charge_id"), str):
+    raise CreditsUnavailable("The credits service sent something unreadable.")
+  if (booked.get("seller"), booked.get("app"), booked.get("action")) != (seller, app, action):
+    raise CreditsUnavailable("That key was used for a different call.", status=409,
+                             code="idempotency_conflict")
+  return {**booked, "replayed": True}
 
 
 def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,

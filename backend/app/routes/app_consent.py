@@ -71,11 +71,16 @@ def read_consent(
   state = app_consent.status(app)
   if state != "required":
     return {"status": state, "app_id": app.id}
+  targets = app_consent.creator_review_targets(app)
   try:
-    labels = credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+    labels, issue = credits_client.creator_review_labels(targets), None
   except credits_client.CreditsUnavailable as error:
-    raise credits_client.as_http(error) from error
-  return {"status": state, **app_consent.build_request(db, app, creator_labels=labels)}
+    # Still a review, never an error: an app with no answer would otherwise be
+    # opened as if nothing were pending. Allow stays unavailable until the
+    # creators can be checked.
+    labels, issue = {}, {"code": error.code, "message": error.message}
+  return {"status": state,
+          **app_consent.build_request(db, app, creator_labels=labels, creator_issue=issue)}
 
 
 @router.post("/{app_id}/consent", dependencies=[Depends(reject_cross_site)])

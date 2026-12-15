@@ -197,19 +197,28 @@ def charge_credits_for_call(
   It pays only the ``"<seller>/<app>"`` (or ``"*/<app>"``) entries the owner
   allowed. With listing-bound Pay the charge names a ``listing_id`` and pays
   only a ``"seller:<id>/<app>"`` (or ``"*/<app>"``) entry; the handle it sends
-  is never who is paid.
+  is never who is paid. A handle-named retry then only reads back a charge
+  booked under its key before the cutover, and pays nothing.
   """
   if body.method != "credits":
     raise HTTPException(422, {
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
+  # The permanent package id outlives reinstalls and slug changes; an
+  # owner-built app has none, so its row id stands in.
+  payer = f"package:{app.package_id}" if app.package_id else f"app:{app.id}"
+  # A payer may read its own charge; only an app that also manages the owner's
+  # credits may read the owner's balance the service returns alongside it.
+  manages = app_manages_credits(app)
   stable = credits_client.listing_binding_enabled()
   if stable and body.listing_id is None:
-    raise HTTPException(409, {
-      "code": "listing_required",
-      "message": "Choose a specific creator listing before Pay.",
-    })
+    try:
+      booked = credits_client.booked_handle_charge(
+        body.seller, body.app, body.action, body.idempotency_key, payer=payer)
+    except credits_client.CreditsUnavailable as error:
+      raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
+    return booked if manages else credits_client.payer_charge_view(booked)
   if not stable and body.listing_id is not None:
     raise HTTPException(409, {
       "code": "stable_listing_unavailable",
@@ -223,9 +232,6 @@ def charge_credits_for_call(
         "permission does not list it."
       ),
     })
-  # The permanent package id outlives reinstalls and slug changes; an
-  # owner-built app has none, so its row id stands in.
-  payer = f"package:{app.package_id}" if app.package_id else f"app:{app.id}"
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
     app_id=app.id, app_name=app.name,
@@ -239,9 +245,6 @@ def charge_credits_for_call(
                  not stable_creator_can_be_paid(app, payment.binding.creator, payment.priced_app)):
     # The grant is checked again at charge time: it may have changed since Pay.
     raise _creator_not_allowed()
-  # A payer may read its own charge; only an app that also manages the owner's
-  # credits may read the owner's balance the service returns alongside it.
-  manages = app_manages_credits(app)
   try:
     if payment.binding:
       charged = credits_client.charge_bound(

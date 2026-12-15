@@ -10,6 +10,8 @@ const vite = await createSsrRenderServer()
 const { AppCreditsPaymentDialog } =
   await vite.ssrLoadModule('/src/components/AppCanvas/AppCreditsDialogs.jsx')
 const { CreditsLink } = await vite.ssrLoadModule('/src/components/SettingsView/MobiusAccountPage.jsx')
+const { default: AppConsentPanel } =
+  await vite.ssrLoadModule('/src/components/AppCanvas/AppConsentPanel.jsx')
 after(() => vite.close())
 
 const PAYMENT = {
@@ -49,6 +51,40 @@ test('Pay is off when the payment sheet first appears', () => {
   // The headline reads like the wallet: the figure, then "in credits".
   assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">in credits</)
   assert.doesNotMatch(html, />credits</)
+})
+
+test('a listing-bound payment names the credits wallet, not a creator handle', () => {
+  const html = render(createElement(AppCreditsPaymentDialog, {
+    appId: 1, appName: 'Market', payment: { ...PAYMENT, listing_id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' },
+    busy: false, error: '', onCancel: noop, onPay: noop, onClose: noop,
+  }))
+  assert.match(html, /Credits wallet @ana · in Market/)
+  assert.doesNotMatch(html, /By @ana/)
+})
+
+const CONSENT = {
+  app_id: 7, app_name: 'Market', app_description: '', digest: 'd', is_update: false,
+  baseline: 'You can change this later.',
+  rows: [{ id: 'spend_credits', title: 'Spend your credits on paid features',
+    text: 'Its service can request Pay for: a creator not yet verified (prompts).' }],
+}
+
+test('a permission review whose creators cannot be checked shows why and cannot be allowed', () => {
+  const html = render(createElement(AppConsentPanel, {
+    appId: 7, appName: 'Market',
+    request: { ...CONSENT, blocked: { code: 'not_paired',
+      message: 'This Möbius is not connected to a credits service yet.' } },
+  }))
+  assert.match(html, /role="alert">This Möbius is not connected to a credits service yet\. Allow access is unavailable/)
+  button(html, 'Try again')
+  button(html, 'Not now')
+  assert.doesNotMatch(html, /Allow access<\/button>/)
+})
+
+test('a permission review that can be checked offers Allow access', () => {
+  const html = render(createElement(AppConsentPanel, { appId: 7, appName: 'Market', request: CONSENT }))
+  button(html, 'Allow access')
+  assert.doesNotMatch(html, /Try again|role="alert"/)
 })
 
 test('the account page Credits row reads its figure like the wallet', () => {
