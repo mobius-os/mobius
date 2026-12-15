@@ -369,6 +369,131 @@ def test_only_image_publications_for_stable_prove_a_release(monkeypatch):
   assert paths == [f"repos/o/r/actions/workflows/main-image.yml/runs?head_sha={SHA}&branch=stable"]
 
 
+STABLE_RULES = [
+  {"type": "pull_request", "parameters": {}},
+  {"type": "required_status_checks", "parameters": {"required_status_checks": [
+    {"context": name, "integration_id": 15368}
+    for name in ("backend", "frontend-unit", "privacy", "upgrade-path")
+  ]}},
+]
+REQUIRED_PASSED = [
+  {"name": name, "conclusion": "success"}
+  for name in ("backend", "frontend-unit", "privacy", "upgrade-path")
+]
+
+
+def _queue_api(monkeypatch, runs: list[dict], jobs: dict[int, list[dict]], rules=STABLE_RULES) -> list[str]:
+  """Answer the rules, runs and jobs requests of the tested step; return the paths asked."""
+  paths = []
+
+  def gh_api(path, *args):
+    paths.append(path)
+    if path == "repos/o/r/rules/branches/stable":
+      return json.dumps([rules])
+    if path.startswith("repos/o/r/actions/workflows/test.yml/runs?"):
+      return json.dumps({"workflow_runs": runs})
+    run_id = int(path.split("/runs/", 1)[1].split("/", 1)[0])
+    return json.dumps([{"jobs": jobs[run_id]}])
+
+  monkeypatch.setattr(release, "gh_api", gh_api)
+  return paths
+
+
+def _queue_run(
+  run_id: int, sha: str = SHA, event: str = "merge_group",
+  branch: str = "gh-readonly-queue/stable/pr-1-" + "0" * 40, **fields,
+) -> dict:
+  return {
+    "id": run_id, "event": event, "head_sha": sha, "head_branch": branch,
+    "status": "completed", "conclusion": "success", **fields,
+  }
+
+
+@pytest.mark.parametrize("e2e", [None, "failure"])
+def test_a_merge_whose_required_checks_passed_is_published_while_e2e_runs_or_after_it_failed(monkeypatch, e2e):
+  # The queue merges once the required checks pass; its browser shards keep
+  # running and may fail without holding the merge back.
+  unfinished = _queue_run(7, status="in_progress" if e2e is None else "completed", conclusion=e2e)
+  shards = [{"name": f"e2e ({shard})", "conclusion": e2e} for shard in (1, 2, 3)]
+  paths = _queue_api(monkeypatch, [unfinished], {7: REQUIRED_PASSED + shards})
+  release.require_queue_tested("o/r", SHA)
+  assert f"repos/o/r/actions/workflows/test.yml/runs?head_sha={SHA}&event=merge_group" in paths
+
+
+@pytest.mark.parametrize("required, refusal", [
+  ([job for job in REQUIRED_PASSED if job["name"] != "upgrade-path"], "passed upgrade-path"),
+  ([*REQUIRED_PASSED[:3], {"name": "upgrade-path", "conclusion": "failure"}], "passed upgrade-path"),
+  ([{**job, "conclusion": "skipped"} for job in REQUIRED_PASSED], "passed backend, frontend-unit, privacy, upgrade-path"),
+])
+def test_a_commit_with_a_required_check_missing_or_failed_is_not_published(monkeypatch, required, refusal):
+  _queue_api(monkeypatch, [_queue_run(7)], {7: required})
+  with pytest.raises(release.Refused, match=f"Nothing was published: no merge queue test run of {SHA} {refusal}"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_a_commit_the_merge_queue_never_tested_is_not_published(monkeypatch):
+  _queue_api(monkeypatch, [], {})
+  with pytest.raises(release.Refused, match="Stable must merge through its merge queue"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_pull_request_runs_and_runs_of_other_commits_do_not_count(monkeypatch):
+  # A green pull request tested its head on an older base, not the merge
+  # commit stable received; a queue run of another commit tested another tree.
+  runs = [_queue_run(1, event="pull_request"), _queue_run(2, sha=OTHER)]
+  _queue_api(monkeypatch, runs, {1: REQUIRED_PASSED, 2: REQUIRED_PASSED})
+  with pytest.raises(release.Refused, match="passed backend, frontend-unit, privacy, upgrade-path"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_a_commit_only_mains_merge_queue_tested_does_not_count(monkeypatch):
+  # Main's queue tested the commit as merged into main; stable's tip is a merge
+  # commit its own queue made, so only that queue's run proves it.
+  runs = [_queue_run(1, branch="gh-readonly-queue/main/pr-1-" + "0" * 40)]
+  _queue_api(monkeypatch, runs, {1: REQUIRED_PASSED})
+  with pytest.raises(release.Refused, match="passed backend, frontend-unit, privacy, upgrade-path"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_required_checks_may_pass_across_queue_runs_of_the_same_commit(monkeypatch):
+  _queue_api(monkeypatch, [_queue_run(1), _queue_run(2)], {1: REQUIRED_PASSED[:2], 2: REQUIRED_PASSED[2:]})
+  release.require_queue_tested("o/r", SHA)
+
+
+def test_without_required_checks_on_stable_nothing_proves_a_tested_merge(monkeypatch):
+  # Rules that require no check would let any merge through; publish nothing.
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=STABLE_RULES[:1])
+  with pytest.raises(release.Refused, match="stable requires no checks"):
+    release.require_queue_tested("o/r", SHA)
+
+
+@pytest.mark.parametrize("integration_id", [None, 15368])
+def test_a_required_check_from_github_actions_or_any_source_is_met_by_the_queue_job(monkeypatch, integration_id):
+  checks = [{"context": name, "integration_id": integration_id} for name in ("backend", "frontend-unit", "privacy", "upgrade-path")]
+  rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": checks}}]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  release.require_queue_tested("o/r", SHA)
+
+
+def test_a_required_check_another_app_must_report_is_not_met_by_a_job_of_the_same_name(monkeypatch):
+  # The rule names the app as part of the requirement; a GitHub Actions job
+  # called "privacy" is not the check another app was asked to report.
+  rules = [dict(STABLE_RULES[1], parameters={"required_status_checks": [
+    dict(check, integration_id=99999) if check["context"] == "privacy" else check
+    for check in STABLE_RULES[1]["parameters"]["required_status_checks"]
+  ]})]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  with pytest.raises(release.Refused, match="requires privacy from an app other than GitHub Actions"):
+    release.require_queue_tested("o/r", SHA)
+
+
+def test_the_required_checks_are_the_ones_stables_rules_name(monkeypatch):
+  rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}]
+  _queue_api(monkeypatch, [_queue_run(7)], {7: REQUIRED_PASSED}, rules=rules)
+  with pytest.raises(release.Refused, match="passed lint"):
+    release.require_queue_tested("o/r", SHA)
+
+
 def _published(tag: str, record: dict) -> dict:
   asset = {"name": "release.json", "state": "uploaded", "url": f"assets/{tag}"}
   return {"tag_name": tag, "draft": False, "assets": [asset], "attached": record}
