@@ -198,7 +198,8 @@ def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
   monkeypatch.setattr(get_settings(), "credits_listing_binding", True)
   stable_app = _payer(db, "stable", grants=("*/prompts",))
   key = credits_client.app_scoped_key(f"app:{stable_app.id}", CHARGE["idempotency_key"])
-  paired.answers[f"v2/charges/by-key/{key}"] = (404, {"detail": {"code": "charge_not_found"}})
+  paired.answers[f"v2/charges/by-key/{key}"] = (404, {"detail": {
+    "code": "charge_not_found", "message": "no charge is booked under that key"}})
   refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, stable_app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
@@ -219,9 +220,11 @@ def test_a_handle_retry_after_the_cutover_reads_back_its_booked_charge(client, a
   # The charge was booked by handle before listing-bound Pay was turned on and
   # its answer was lost; the app retries the same request with the same key.
   app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  # The service's answer: the replayed charge, and the call it paid for.
   bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (200, {
-    "charge_id": CHARGE_ID, "listing_id": LISTING, "seller": "ana", "app": "prompts",
-    "action": "run", "amount_micro": 400_000, "amount": "0.40", "balance_micro": 9})
+    "charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40", "seller_micro": 360_000,
+    "platform_micro": 40_000, "balance_micro": 9, "balance": "0.000009", "replayed": True,
+    "listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run"})
   bound.calls.clear()
   recovered = client.post("/api/identity/credits/charges", json=NO_LISTING,
                           headers=_as(db, app, "private"))
