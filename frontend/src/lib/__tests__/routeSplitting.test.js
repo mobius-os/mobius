@@ -364,7 +364,7 @@ test('a failure notice leaves if the shell mounts after all', () => {
 test('the installed shell session exchange before first render counts as loading', async () => {
   assert.match(
     MAIN_ENTRY,
-    /await window\.__mobiusBootSessionExchange\(redeemInstalledShellSession\(\)\)/,
+    /await window\.__mobiusBootSessionExchange\(\s*Promise\.all\(\[\s*redeemInstalledShellSession\(\),\s*redeemDesktopSignIn\(\),?\s*\]\),?\s*\)/,
     'main.jsx must report its pre-render network wait to the boot check',
   )
   const page = bootPage()
