@@ -13,6 +13,7 @@ Re-record after changing a turn end, an answer or the owner projection:
     scripts/wt-pytest.sh backend/tests/test_owner_turn_trace.py
 then run the owner mounted suites (ownerBlock*.test.js) against it.
 """
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -98,6 +99,12 @@ async def _complete(chat_id, run_id, monkeypatch, text="The notes are ready."):
   try:
     await chat_mod._complete_turn(bc=broadcast, sink=sink, db=SessionLocal(), chat_id=chat_id,
                                   run_gen=None, provider_id="codex", cost_usd=0, close_browser=False)
+    # The turn-end notifications (run-finished, wait and owner-input changes)
+    # are published by in-turn side tasks, so wait for them before the caller
+    # snapshots the recorded order. Otherwise a busy event loop — most reliably
+    # a parallel CI shard — lets the snapshot run first and drops them, exactly
+    # as the shared complete_turn helper's `side_tasks` option guards against.
+    await asyncio.gather(*list(sink._side_tasks))
   finally:
     remove_broadcast(chat_id)
 
