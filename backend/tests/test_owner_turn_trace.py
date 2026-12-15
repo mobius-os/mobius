@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from app import chat as chat_mod, models
-from app.broadcast import ChatBroadcast, SystemBroadcast
+from app.broadcast import ChatBroadcast, get_system_broadcast
 from app.database import SessionLocal
 from app.run_end_times import run_ended_ts
 from app.transcript_rows import history
@@ -72,18 +72,25 @@ def recorder(monkeypatch):
                                 else "earlier run")
     steps.append(step)
 
-  chat_publish, system_publish = ChatBroadcast.publish, SystemBroadcast.publish
+  chat_publish = ChatBroadcast.publish
+  # Record on the singleton every system event goes through, not on the
+  # class: an earlier test in the same worker that monkeypatched the
+  # singleton's own `publish` leaves a bound method on the instance when it
+  # is undone, and that instance attribute hides any class-level patch, so
+  # the whole system channel would silently go unrecorded.
+  system = get_system_broadcast()
+  system_publish = system.publish
 
   def on_chat(self, event):
     record("chat", event)
     return chat_publish(self, event)
 
-  def on_system(self, event):
+  def on_system(event):
     record("system", event)
-    return system_publish(self, event)
+    return system_publish(event)
 
   monkeypatch.setattr(ChatBroadcast, "publish", on_chat)
-  monkeypatch.setattr(SystemBroadcast, "publish", on_system)
+  monkeypatch.setattr(system, "publish", on_system)
   return steps, context
 
 
