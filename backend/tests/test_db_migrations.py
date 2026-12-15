@@ -1964,6 +1964,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0132_owner_input_muted_revision",
     "0133_owner_block_site",
     "0134_close_legacy_owner_cards",
+    "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_runtime_models",
   ]
   assert second == first

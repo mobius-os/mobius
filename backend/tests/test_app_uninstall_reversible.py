@@ -220,6 +220,38 @@ def test_recover_endpoint_restores_app(client, auth, db, bypass_url_validation):
   assert app_id in [a["id"] for a in client.get("/api/apps/", headers=auth).json()]
 
 
+def test_deleting_an_app_ends_its_schedule_activation_and_recovery_does_not_revive_it(
+  client, auth, db, bypass_url_validation,
+):
+  """The deleted interval is over: recovery registers a new one, never the old."""
+  from datetime import UTC, datetime
+
+  from app import app_cron, cron_activation
+
+  app_id = _install(client, auth)["id"]
+  state = app_cron.schedule_state_dir(app_id)
+  state.mkdir(parents=True, exist_ok=True)
+  (state / "init-cron.sh").write_text("declaration kept by the tombstone")
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+    datetime(2026, 1, 1, tzinfo=UTC),
+  )
+
+  assert client.delete(f"/api/apps/{app_id}", headers=auth).status_code == 204
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+  receipt = db.query(models.Notification).filter_by(title="App deleted").one()
+  assert client.post(
+    f"/api/apps/{app_id}/recover", headers=auth,
+    json={"notification_id": receipt.id},
+  ).status_code == 200
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+
 def test_recover_refreshes_tombstoned_old_runtime_bundle(
   client, auth, db, bypass_url_validation,
 ):
