@@ -17,8 +17,9 @@ never make a draft from anyone else promotable.
 Because the draft exists before the image tags move, a later tag is always
 checked against an interrupted release.
 
-`seed` serves .github/workflows/main-image.yml: it names the published release
-that a new image on stable must be upgrade-tested from.
+Two steps serve .github/workflows/main-image.yml: `tested` refuses a stable
+commit that the merge queue did not test as merged, and `seed` names the
+published release that a new image on stable must be upgrade-tested from.
 """
 
 from __future__ import annotations
@@ -37,9 +38,18 @@ IMAGE = "ghcr.io/mobius-os/mobius"
 RECORD_NAME = "release.json"
 PROOF_ARTIFACT = "image-proof"
 IMAGE_WORKFLOW = "main-image.yml"
+TEST_WORKFLOW = "test.yml"
+# The merge queue tests each group on a branch named after its target branch.
+STABLE_QUEUE_PREFIX = "gh-readonly-queue/stable/"
+# The app id GitHub gives GitHub Actions; a required check can name the app that reports it.
+GITHUB_ACTIONS_APP_ID = 15368
 PROOF_POLLS = 120
 PROOF_POLL_SECONDS = 30
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# The tags an instance can follow. backend/app/platform_channel.py reads the
+# release file with this same rule (test_stable_release pins them together),
+# so a tag the workflow accepts is a tag Stable followers can read.
+VERSION = re.compile(r"v[0-9]+(?:\.[0-9A-Za-z-]+)*")
 # One line of the draft's notes, hidden where the notes are rendered.
 INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
 # The author GitHub gives a release that a workflow's own token creates.
@@ -236,6 +246,80 @@ def seed_outputs(repo: str, sha: str) -> dict[str, str]:
     return {"seed": json.dumps(seed), "commit": seed["commit"], "digest": seed["image"].rpartition("@")[2]}
 
 
+def required_checks(repo: str) -> set[str]:
+    """The checks that the active rules of stable require before a merge.
+
+    The merge queue reads the same rules when it decides to merge, so a check
+    added to or removed from them is followed here without an edit. A rule can
+    also name the app that must report the check. This step proves only checks
+    that GitHub Actions reports from the Tests workflow, so a rule that expects
+    another app is refused rather than met by a job of the same name.
+    """
+    pages = json.loads(gh_api(f"repos/{repo}/rules/branches/stable", "--paginate", "--slurp"))
+    checks = [
+        check
+        for page in pages for rule in page if rule["type"] == "required_status_checks"
+        for check in rule["parameters"]["required_status_checks"]
+    ]
+    foreign = sorted(
+        check["context"] for check in checks
+        if check.get("integration_id") not in (None, GITHUB_ACTIONS_APP_ID)
+    )
+    if foreign:
+        raise Refused(
+            f"Nothing was published: stable requires {', '.join(foreign)} from an app other "
+            "than GitHub Actions, which this step cannot verify."
+        )
+    return {check["context"] for check in checks}
+
+
+def queue_test_runs(repo: str, sha: str) -> list[dict]:
+    """The merge queue's runs of the Tests workflow for exactly this commit.
+
+    A pull request run tests its head on the base it saw, not the commit the
+    queue added to stable, and main's queue tests a commit merged into main.
+    Only a run of stable's own queue for this commit counts.
+    """
+    path = f"repos/{repo}/actions/workflows/{TEST_WORKFLOW}/runs?head_sha={sha}&event=merge_group"
+    runs = json.loads(gh_api(path))["workflow_runs"]
+    return [
+        run_ for run_ in runs
+        if run_["event"] == "merge_group" and run_["head_sha"] == sha
+        and str(run_.get("head_branch") or "").startswith(STABLE_QUEUE_PREFIX)
+    ]
+
+
+def passed_jobs(repo: str, run_id: int) -> set[str]:
+    """The names of a run's jobs whose latest attempt succeeded.
+
+    A job reports its check under its own name, the name the rules require.
+    """
+    path = f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+    pages = json.loads(gh_api(path, "--paginate", "--slurp"))
+    return {job["name"] for page in pages for job in page["jobs"] if job["conclusion"] == "success"}
+
+
+def require_queue_tested(repo: str, sha: str) -> None:
+    """Refuse to publish a stable commit that the merge queue did not test as merged.
+
+    The queue merges as soon as the required checks pass. The rest of its run,
+    the browser suite, may still be running then, and may fail without holding
+    the merge back, so the run's own conclusion proves nothing either way.
+    """
+    required = required_checks(repo)
+    if not required:
+        raise Refused(
+            f"Nothing was published: stable requires no checks, so nothing shows the merge queue tested {sha}."
+        )
+    passed = set().union(*(passed_jobs(repo, run_["id"]) for run_ in queue_test_runs(repo, sha)))
+    missing = sorted(required - passed)
+    if missing:
+        raise Refused(
+            f"Nothing was published: no merge queue test run of {sha} passed {', '.join(missing)}. "
+            "Stable must merge through its merge queue."
+        )
+
+
 def image_runs(repo: str, sha: str) -> list[dict]:
     """The image publications of a commit that ran for stable.
 
@@ -266,7 +350,16 @@ def require_built_commit(repo: str, tag: str, sha: str) -> None:
     )
 
 
+def require_version_tag(tag: str) -> None:
+    if not VERSION.fullmatch(tag):
+        raise Refused(
+            f"{tag} is not a version Stable instances can follow: "
+            "use v, a number, then dot-separated letters, digits or hyphens, such as v1.2.3."
+        )
+
+
 def gate(repo: str, tag: str, sha: str) -> str:
+    require_version_tag(tag)
     require_on_stable(tag, sha)
     require_tag_names(tag, sha)
     listed = releases(repo)
@@ -403,13 +496,16 @@ def run_step(args: argparse.Namespace, repo: str, ref: str, sha: str) -> dict[st
         return {"digest": record(repo, ref, sha, args.digest, args.state)}
     if args.step == "seed":
         return seed_outputs(repo, sha)
+    if args.step == "tested":
+        require_queue_tested(repo, sha)
+        return {}
     publish(repo, ref, sha)
     return {}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=("gate", "proof", "record", "publish", "seed"))
+    parser.add_argument("step", choices=("gate", "proof", "record", "publish", "seed", "tested"))
     parser.add_argument("--digest", default="")
     parser.add_argument("--state", default="")
     args = parser.parse_args()

@@ -9910,7 +9910,11 @@ def _unfetched_stable_release_keeping_a_merged_copy(platform: Path, origin: Path
 
 
 def _reviewed_plan(preview: dict) -> dict:
-  return {key: preview[key] for key in ("plan_id", "current_sha", "target_sha")}
+  """What the owner posts back: the plan, plus the image a Stable review named."""
+  keys = ("plan_id", "current_sha", "target_sha", *(
+    ("image_digest",) if preview.get("image_digest") else ()
+  ))
+  return {key: preview[key] for key in keys}
 
 
 def test_a_stable_branch_fetched_after_review_makes_the_reviewed_plan_stale(clone_env):
