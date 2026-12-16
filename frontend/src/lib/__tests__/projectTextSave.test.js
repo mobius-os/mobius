@@ -88,6 +88,17 @@ test('the version the typing started from is handed over when the server lacks i
   assert.equal(server.files['a.txt'], 'one!\n')
 })
 
+test('a hand-over refused for room says why, not that a version was missing', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const message = 'This Möbius is low on disk space, so it is not taking new content from collaborators.'
+  server.source.keepVersion = async () => json({ detail: { code: 'storage_low', message } }, 413)
+  const typedFrom = { revision: revisionOf('zero\n'), text: 'zero\n' }
+  await assert.rejects(
+    saveTypedText(server.source, { path: 'a.txt', text: 'one!\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom }),
+    error => error.code === 'storage_low' && error.message === message,
+  )
+})
+
 test('a renamed file is reported with where it went', async () => {
   const server = fakeServer('a.txt', 'one\n')
   server.source.writeFile = async () => json({ detail: { code: 'file_revision_conflict', current_path: 'b.txt' } }, 409)

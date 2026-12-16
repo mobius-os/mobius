@@ -74,6 +74,15 @@ _BUILD_TIMEOUT_SECS = 180
 # member's edits can queue in one project.
 MEMBER_RESULTS_MAX = 20
 
+# A shared project's build (``confined``) is held to the room members' writes
+# are (``project_mutations.refuse_member_growth``): it does not start, and is
+# stopped, while the data volume is below its constrained free-space line, and
+# its output is not kept if it took the volume there. A member may have
+# written what it builds, so its output must not fill the owner's disk.
+_ROOM_CHECK_SECS = 2.0
+# Logged as "Build failed: ..." to the owner and members alike.
+LOW_DISK_BUILD = "this Möbius is low on disk space. Once some space is free, build again."
+
 # The on-disk build.log is capped so a pathologically chatty build cannot fill
 # the volume. The log-read endpoint tails a smaller window on top of this.
 _LOG_MAX_BYTES = 256 * 1024
@@ -594,6 +603,34 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
       log_file.flush()
 
 
+class _OutOfRoom(Exception):
+  """The data volume fell below its constrained line during a shared build."""
+
+
+def _disk_has_room() -> bool:
+  from app.config import get_settings
+  from app.resource_pressure import disk_has_room_for
+  return disk_has_room_for(get_settings().data_dir, 0)
+
+
+async def _watched(work: Any, *, watch_disk: bool) -> Any:
+  """Await ``work``; with ``watch_disk``, raise ``_OutOfRoom`` (and cancel
+  it) once the data volume falls below its constrained line."""
+  task = asyncio.ensure_future(work)
+  try:
+    while watch_disk:
+      done, _pending = await asyncio.wait({task}, timeout=_ROOM_CHECK_SECS)
+      if done:
+        break
+      if not await asyncio.to_thread(_disk_has_room):
+        raise _OutOfRoom
+    return await task
+  finally:
+    if not task.done():
+      task.cancel()
+      await asyncio.gather(task, return_exceptions=True)
+
+
 async def _run_provider_script(
   *, script: Path, app_source: Path, project_id: str, root: Path, source: str,
   output_dir: Path, artifact_id: str, log_path: Path, confined: bool = False,
@@ -644,7 +681,9 @@ async def _run_provider_script(
       ["bash", str(script)], read_only=read_only, read_write=read_write,
     )
   try:
-    await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
+    await _run_confined(
+      cmd, script=script, root=root, env=env, log_path=log_path, watch_disk=confined,
+    )
   finally:
     shutil.rmtree(build_tmp, ignore_errors=True)
 
@@ -696,6 +735,7 @@ def _room_command(
 
 async def _run_confined(
   cmd: list[str], *, script: Path, root: Path, env: dict[str, str], log_path: Path,
+  watch_disk: bool = False,
 ) -> None:
   with open(log_path, "wb") as log_file:
     log_file.write(f"$ {script.name}\n".encode())
@@ -711,14 +751,20 @@ async def _run_confined(
     )
     try:
       await asyncio.wait_for(
-        _drain_to_log(proc.stdout, log_file), timeout=_BUILD_TIMEOUT_SECS,
+        _watched(_drain_to_log(proc.stdout, log_file), watch_disk=watch_disk),
+        timeout=_BUILD_TIMEOUT_SECS,
       )
-      await asyncio.wait_for(proc.wait(), timeout=_BUILD_TIMEOUT_SECS)
+      await asyncio.wait_for(
+        _watched(proc.wait(), watch_disk=watch_disk), timeout=_BUILD_TIMEOUT_SECS,
+      )
     except asyncio.TimeoutError:
       await _stop(proc)
       raise RuntimeError(
         f"project builder timed out after {_BUILD_TIMEOUT_SECS}s",
       )
+    except _OutOfRoom:
+      await _stop(proc)
+      raise RuntimeError(LOW_DISK_BUILD) from None
     except asyncio.CancelledError:
       await _stop(proc)
       raise
@@ -998,6 +1044,8 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       ):
         _write_log(log_path, f"Source file is missing: {source or '(none)'}\n")
       else:
+        if confined and not await asyncio.to_thread(_disk_has_room):
+          raise RuntimeError(LOW_DISK_BUILD)
         build_dir = _new_build_dir()
         staged = build_dir / "output"
         staged.mkdir()
@@ -1044,6 +1092,9 @@ async def run_build(project_id: str, artifact_id: str) -> None:
         entry = output_entry(artifact_type, source)
         if entry is None or not (moved / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
+        # Its output is already on the volume: kept only while there is room.
+        if confined and not await asyncio.to_thread(_disk_has_room):
+          raise RuntimeError(LOW_DISK_BUILD)
         _publish_build_output(moved, artifact_fd)
         status = "ok"
     except asyncio.CancelledError:

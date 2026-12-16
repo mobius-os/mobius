@@ -10,6 +10,7 @@ network in CI.
 import asyncio
 import mimetypes
 import os
+import time
 import unicodedata
 from pathlib import Path
 
@@ -1231,3 +1232,81 @@ def test_build_output_leaves_out_what_the_gitignore_holds_back(client, auth, db)
   assert (out / ".gitignore").is_file()
   assert not (out / "hidden").exists()
   assert not (out / "keys.secret").exists()
+
+
+def _website_build(client, auth, project, monkeypatch, room):
+  """Register and run an in-process ``website`` build, ``room`` answering
+  whether the data volume has room each time it is asked."""
+  ran = []
+
+  async def builder(*, root, source, output_dir, log_path):
+    ran.append(source)
+    (output_dir / source).write_text((root / source).read_text())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", builder)
+  monkeypatch.setattr(project_builders, "_disk_has_room", room)
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Website", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  asyncio.run(project_builders.run_build(project["id"], "website"))
+  return ran
+
+
+def test_a_shared_projects_build_does_not_start_without_room(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: False)
+
+  assert ran == []
+  assert _artifact(client, auth, project["id"], "website")["status"] == "error"
+  log = client.get(f"/api/projects/{project['id']}/artifacts/website/log", headers=auth).json()["log"]
+  assert project_builders.LOW_DISK_BUILD in log
+
+
+def test_a_shared_projects_build_output_is_not_kept_once_the_disk_runs_low(
+  client, auth, monkeypatch,
+):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  _share(client, auth, project["id"])
+  answers = iter([True, False])
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: next(answers))
+
+  assert ran == ["index.html"]
+  assert _artifact(client, auth, project["id"], "website")["status"] == "error"
+  assert client.get(
+    f"/api/projects/{project['id']}/artifacts/website/output/index.html", headers=auth,
+  ).status_code == 404
+  staging = Path(os.environ["DATA_DIR"]) / "run" / "project-builds"
+  assert not any(staging.iterdir())
+
+
+def test_the_owners_own_projects_build_is_not_held_to_the_disk_line(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+
+  ran = _website_build(client, auth, project, monkeypatch, lambda: False)
+
+  assert ran == ["index.html"]
+  assert _artifact(client, auth, project["id"], "website")["status"] == "ok"
+
+
+def test_a_shared_build_is_stopped_when_the_disk_runs_low(monkeypatch, tmp_path):
+  """A build writing without end is stopped once the volume falls below its
+  line, not left to fill it until its timeout."""
+  monkeypatch.setattr(project_builders, "_ROOM_CHECK_SECS", 0.05)
+  monkeypatch.setattr(project_builders, "_disk_has_room", lambda: False)
+  begun = time.monotonic()
+
+  with pytest.raises(RuntimeError, match="low on disk space"):
+    asyncio.run(project_builders._run_confined(
+      ["bash", "-c", "sleep 30"], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log", watch_disk=True,
+    ))
+
+  assert time.monotonic() - begun < 10

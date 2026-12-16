@@ -81,6 +81,8 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       if (cause?.code === 'opened_revision_unavailable' && !handedOver && opened && source.keepVersion) {
         handedOver = true
         const kept = await source.keepVersion(opened.revision, opened.text)
+        // Refused for room (413) or by a full disk (507): that is what to say.
+        if (kept.status === 413 || kept.status === 507) await jsonOrThrow(kept, 'File save failed:')
         if (!kept.ok) throw cause
         continue
       }
