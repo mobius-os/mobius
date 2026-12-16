@@ -182,3 +182,20 @@ def test_retired_provider_template_preserves_existing_build_and_import_contract(
   asyncio.run(project_builders.run_build(project['id'], 'game'))
   artifact = client.get(f"/api/projects/{project['id']}/artifacts", headers=auth).json()['artifacts'][0]
   assert artifact['status'] == 'ok'
+
+
+def test_example_starts_complete_and_its_docs_name_the_real_picker():
+  """A template's previews must have the source its files create, and the docs point at today's UI."""
+  root = Path(__file__).resolve().parents[2]
+  example = root / 'examples/project-apps/game-studio'
+  manifest = json.loads((example / 'mobius.json').read_text())
+  for template in manifest['project_templates']:
+    for preview in template['previews']:
+      assert preview['source'] in template['files'], f"{preview['id']} would open a file the new project does not have"
+    for source in template['files'].values():
+      assert (example / source).is_file()
+  readme = (example / 'README.md').read_text()
+  assert manifest['project_templates'][0]['name'] in readme
+  assert 'New project' in readme
+  for stale in ('quick start', 'Project apps**', '→ Project apps'):
+    assert stale not in readme

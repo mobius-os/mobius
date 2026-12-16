@@ -2,7 +2,7 @@
 
 A **Project app** is an ordinary installable Möbius app that contributes one or
 more `project_templates`. It is not a second app runtime or a separate project
-database. Installation registers its templates in **Projects → +**. The shell owns files, chats, builds and Creations; the app supplies the
+database. Installation registers its templates in the **New project** dialog (the **+** on the Projects page). The shell owns files, chats, builds and Creations; the app supplies the
 domain-specific starting point, guidance and build tools.
 
 See [Game Studio](examples/project-apps/game-studio/) for a complete small

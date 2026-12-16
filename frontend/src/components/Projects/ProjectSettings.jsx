@@ -1,8 +1,8 @@
 /* A project's settings: a window over the project with its sections listed
    down the side, one shown at a time. General holds the name and the danger
-   zone, People the sharing and Version control GitHub (both owner only), and
-   Activity who is working where. A member of someone else's project sees
-   Activity alone. */
+   zone, Knowledge its instructions, memory and skills, and People the sharing
+   and Version control GitHub (both owner only). A member of someone else's
+   project sees Knowledge and People. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
@@ -123,7 +123,7 @@ function GeneralSection({ project, onRename, onDelete }) {
 // The window's card; the default export shows it over the page.
 export function ProjectSettingsCard({
   project,
-  // The section to show: general, instructions, people, version-control or activity.
+  // The section to show: general, knowledge, people or version-control.
   section = 'general',
   onSection,
   onClose,
@@ -133,7 +133,7 @@ export function ProjectSettingsCard({
   canShare = true,
   // Version control: a contribution chat opens beside it.
   onOpenChat = null,
-  // A member's view of someone else's project (ProjectWorkspace): Activity only.
+  // A member's view of someone else's project (ProjectWorkspace): Knowledge and People.
   membership = null,
   cardRef = null,
   // Knowledge reports each editor with unsaved text: (key, name) or (key, null).

@@ -40,7 +40,7 @@ const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
 // sidebar (New chat, Files, its results, its starter prompts, then its chats;
-// Settings, with Share and Activity, sits beside its name), beside its own
+// Settings in its bottom row), beside its own
 // strip of tabs. Its chats, its results, its files and the Results page all
 // open as those tabs, so the project covers the Möbius tab strips while it is
 // in front (Shell.jsx).
@@ -98,8 +98,8 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  // The settings window's open section (general, people, version-control,
-  // activity), or null.
+  // The settings window's open section (general, knowledge, people,
+  // version-control), or null.
   const [settingsSection, setSettingsSection] = useState(null)
   // The project finder (Ctrl+P): file names and text inside files.
   const [quickOpen, setQuickOpen] = useState(false)
