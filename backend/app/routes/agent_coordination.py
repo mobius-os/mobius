@@ -290,6 +290,7 @@ async def send_current_message(
   interrupt = body.delivery == DELIVERY_INTERRUPT
   reachable, reasons = await asyncio.to_thread(
     classify_undelivered, recipients, interrupt=interrupt,
+    sender_chat_id=principal.chat_id,
   )
   if interrupt and recipients:
     background_tasks.add_task(

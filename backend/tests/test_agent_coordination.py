@@ -3312,3 +3312,59 @@ def test_a_project_agents_roster_hides_other_peoples_unshared_chats(client, auth
       assert secret not in text
     assert "Shared goal" in text
   assert {peer["id"]: peer["name"] for peer in roster["peers"]}["owner-private"] == "an agent of the owner"
+
+
+def test_a_note_never_names_a_chat_hidden_from_its_reader(client, auth, db):
+  """A hidden chat is addressable by id, so sending to it, reading the
+  note back, receiving one from it, or learning why it will not read soon
+  never reveals its title or a helper's name: only whose agent it is."""
+  from app.agent_coordination import (
+    classify_undelivered, peer_message_for_chat, send_agent_message,
+    visible_peer_messages, scope_for_chat,
+  )
+  project, members = _private_chats_project(client, auth, db)
+  alice, bob = members["Alice"].chat_id, members["Bob"].chat_id
+  owner_id = db.query(models.Owner).first().id
+  # A finished grandchild helper of Bob's private chat.
+  for parent, child, key in ((bob, "bob-helper", "bob-SECRET-helper"),
+                             ("bob-helper", "bob-grandhelper", "bob-SECRET-grandhelper")):
+    db.add(create_chat(id=child, title=f"{key} title", messages=[], project_id=project))
+    db.flush()
+    db.add(models.Delegation(
+      id=f"{child}-delegation", app_id=1, parent_chat_id=parent,
+      parent_root_run_id=f"run-{bob}", task_key=key, child_chat_id=child,
+      provider="claude", model="claude-opus-4-8", effort="high", scope="write",
+      cwd="/data", prompt_sha256=f"{child}-sha",
+    ))
+    db.add(make_goal_run(db, id=f"run-{child}", root_run_id=f"run-{child}", chat_id=child,
+                         status="completed", provider="claude"))
+  db.commit()
+
+  sent = send_agent_message(
+    owner_id=owner_id, sender_chat_id=alice, sender_run_id=f"run-{alice}",
+    recipients=["owner-private", bob, "bob-grandhelper", "owner-shared"],
+    broadcast=False, kind="note", body="probe",
+  )
+  names = {row["recipient_chat_id"]: row["recipient_name"] for row in sent}
+  assert names == {
+    "owner-private": "an agent of the owner", bob: "an agent of member Bob",
+    "bob-grandhelper": "an agent of member Bob", "owner-shared": "Owner shared plan",
+  }
+  read_back = peer_message_for_chat(db, alice, sent[0]["id"])
+  assert read_back["recipient_name"] == "an agent of the owner"
+  _, reasons = classify_undelivered(["bob-grandhelper"], sender_chat_id=alice)
+  assert "SECRET" not in reasons["bob-grandhelper"]
+  assert reasons["bob-grandhelper"].startswith("finished helper")
+
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id="owner-private", sender_run_id="run-owner-private",
+    recipients=[alice], broadcast=False, kind="note", body="hello Alice",
+  )
+  inbox = visible_peer_messages(
+    db, scope_for_chat(db, alice, f"run-{alice}"), chat_id=alice, inbox_only=True,
+  )
+  assert [row["sender_name"] for row in inbox] == ["an agent of the owner"]
+  # The owner's own chat keeps its name to her, and Alice's to Alice.
+  own = peer_message_for_chat(db, "owner-private", inbox[0]["id"])
+  assert own["sender_name"] == "OWNER-PRIVATE title"
+  assert own["recipient_name"] == "an agent of member Alice"

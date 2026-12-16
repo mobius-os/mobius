@@ -348,12 +348,13 @@ _LIVE_RUN_STATUSES = frozenset({
 })
 
 
-def finished_helper_reach(parent_chat_id: str, name: str) -> str:
-  """How to reach a finished helper: only its parent can start its turn."""
+def finished_helper_reach(parent_chat_id: str, name: str | None) -> str:
+  """How to reach a finished helper: only its parent can start its turn.
+  ``name`` is None for a helper whose name the sender may not read."""
+  follow_up = "" if name is None else f" with message_agent(helper={name!r})"
   return (
     f"finished helper: it reads notes only when its parent {parent_chat_id} "
-    f"follows up with message_agent(helper={name!r}); send your note to that "
-    "parent instead"
+    f"follows up{follow_up}; send your note to that parent instead"
   )
 
 
@@ -397,25 +398,45 @@ def person_of(db: Session, chat_id: str) -> str:
   return "owner"
 
 
+def _delegations_above(
+  db: Session, chat_ids,
+) -> dict[str, models.Delegation]:
+  """Each chat's Delegation chain up to its top-level chat."""
+  found: dict[str, models.Delegation] = {}
+  frontier = set(chat_ids)
+  while frontier:
+    parents = set()
+    for batch in _batches(frontier):
+      for row in db.query(models.Delegation).filter(
+        models.Delegation.child_chat_id.in_(batch),
+      ).all():
+        found.setdefault(str(row.child_chat_id), row)
+        parents.add(str(row.parent_chat_id))
+    frontier = parents - found.keys()
+  return found
+
+
+def _root(chat_id: str, delegation_by_chat: dict[str, models.Delegation]) -> str:
+  """The top-level chat a helper (or the chat itself) belongs to."""
+  seen = set()
+  while chat_id in delegation_by_chat and chat_id not in seen:
+    seen.add(chat_id)
+    chat_id = str(delegation_by_chat[chat_id].parent_chat_id)
+  return chat_id
+
+
 def _hidden_from(
   db: Session,
   viewer: str,
   chat_ids: list[str],
   delegation_by_chat: dict[str, models.Delegation],
 ) -> set[str]:
-  """The project chats (and their helpers) that do not exist to ``viewer``
+  """The chats (and their helpers) that do not exist to ``viewer``
   (``person_of``): another person's chat nobody shared
   (``project_guest_chats``)."""
   from app import project_guest_chats
 
-  def root(chat_id: str) -> str:
-    seen = set()
-    while chat_id in delegation_by_chat and chat_id not in seen:
-      seen.add(chat_id)
-      chat_id = str(delegation_by_chat[chat_id].parent_chat_id)
-    return chat_id
-
-  roots = {chat_id: root(chat_id) for chat_id in chat_ids}
+  roots = {chat_id: _root(chat_id, delegation_by_chat) for chat_id in chat_ids}
   if not roots:
     return set()
   guests = {
@@ -431,6 +452,26 @@ def _hidden_from(
     if top not in shared and viewer != (
       f"member:{guests[top].member_id}" if top in guests else "owner"
     )
+  }
+
+
+def private_names(db: Session, reader_chat_id: str, chat_ids) -> dict[str, str]:
+  """Of ``chat_ids``, each chat that does not exist to the person whose agent
+  ``reader_chat_id`` is (``_hidden_from``), mapped to the only name that
+  person may read: "an agent of" its author. A note's sender or recipient
+  is named through this, so sending a note never reveals a hidden title."""
+  ids = [
+    str(chat_id) for chat_id in dict.fromkeys(chat_ids)
+    if chat_id and str(chat_id) != reader_chat_id
+  ]
+  if not ids:
+    return {}
+  above = _delegations_above(db, ids)
+  hidden = _hidden_from(db, person_of(db, reader_chat_id), ids, above)
+  people = _people_of(db, list(hidden), above) if hidden else {}
+  return {
+    chat_id: f"an agent of {people.get(chat_id, 'the owner')}"
+    for chat_id in hidden
   }
 
 
@@ -472,7 +513,7 @@ def scope_participants(
     ).all()
   }
   runs = _latest_runs(db, chat_ids)
-  people = _people_of(db, chat_ids) if scope.kind == "project" else {}
+  people = _people_of(db, chat_ids, delegation_by_chat) if scope.kind == "project" else {}
   hidden = (
     _hidden_from(db, viewer, chat_ids, delegation_by_chat)
     if scope.kind == "project" and viewer is not None else set()
@@ -536,21 +577,21 @@ def scope_participants(
   )[:None if limit is None else max(1, min(int(limit), MAX_PEERS))]
 
 
-def _people_of(db: Session, chat_ids: list[str]) -> dict[str, str]:
-  """Each project member's chat (or helper of one) mapped to the member's
-  name; the owner's chats are left out."""
+def _people_of(
+  db: Session,
+  chat_ids: list[str],
+  delegation_by_chat: dict[str, models.Delegation],
+) -> dict[str, str]:
+  """Each project member's chat (or helper of one, at any depth) mapped to
+  the member's name; the owner's chats are left out."""
+  roots = {chat_id: _root(chat_id, delegation_by_chat) for chat_id in chat_ids}
   rows = db.query(models.ProjectGuestChat.chat_id, models.ProjectMember.display_name).join(
     models.ProjectMember, models.ProjectMember.id == models.ProjectGuestChat.member_id,
-  ).filter(models.ProjectGuestChat.chat_id.in_(chat_ids)).all()
+  ).filter(models.ProjectGuestChat.chat_id.in_(set(roots.values()))).all()
   people = {str(chat_id): f"member {name}" for chat_id, name in rows}
-  # A member's helpers are theirs too.
-  for row in db.query(models.Delegation.child_chat_id, models.Delegation.parent_chat_id).filter(
-    models.Delegation.child_chat_id.in_(chat_ids),
-  ).all():
-    parent = people.get(str(row.parent_chat_id))
-    if parent:
-      people[str(row.child_chat_id)] = parent
-  return people
+  return {
+    chat_id: people[top] for chat_id, top in roots.items() if top in people
+  }
 
 
 def _agent_chat_ids(
@@ -1048,9 +1089,14 @@ def _names_for(db: Session, chat_ids: list[str]) -> dict[str, str]:
 
 
 def serialize_messages(
-  db: Session, rows: list[Any],
+  db: Session, rows: list[Any], *, reader_chat_id: str | None = None,
 ) -> list[dict[str, Any]]:
+  """Notes with their ends' names. ``reader_chat_id`` is the chat the notes
+  are shown to (its agent, or its embed): another person's unshared chat is
+  named to it only as theirs (``private_names``)."""
   names = _message_names(db, rows)
+  if reader_chat_id is not None:
+    names.update(private_names(db, reader_chat_id, names))
   return [serialize_message(row, names) for row in rows]
 
 
@@ -1107,7 +1153,7 @@ def peer_message_for_chat(
   )).first()
   if row is None:
     return None
-  return serialize_messages(db, [row])[0]
+  return serialize_messages(db, [row], reader_chat_id=chat_id)[0]
 
 
 def _utf8_page(page: bytes, *, at_end: bool) -> tuple[str, int]:
@@ -1148,7 +1194,9 @@ def peer_message_page_for_agent(
   body, used = _utf8_page(page, at_end=offset + len(page) >= row.total_bytes)
   end = offset + used
   values = {key: getattr(row, key) for key in row._fields if key not in ("page", "total_bytes")}
-  message = model_message(serialize_messages(db, [SimpleNamespace(**values, body=body)])[0])
+  message = model_message(serialize_messages(
+    db, [SimpleNamespace(**values, body=body)], reader_chat_id=chat_id,
+  )[0])
   return {**message, "offset": offset, "total_bytes": row.total_bytes,
           "next_offset": end if end < row.total_bytes else None}
 
@@ -1213,7 +1261,7 @@ def visible_peer_messages(
     _oldest_message_rows(query, limit=limit)
     if oldest_first else _recent_message_rows(query, limit=limit)
   )
-  return serialize_messages(db, rows)
+  return serialize_messages(db, rows, reader_chat_id=chat_id)
 
 
 def _peer_carrier_cursor(
@@ -1954,7 +2002,9 @@ def _persist_send(
     body=clean_body,
   )
   if retry is not None:
-    return _retried(serialize_messages(db, retry))
+    return _retried(serialize_messages(
+      db, retry, reader_chat_id=sender_chat_id,
+    ))
 
   resolved_send_id = requested_send_id or str(uuid.uuid4())
   targets: list[str | None] = [None] if broadcast else recipients
@@ -2011,7 +2061,9 @@ def _persist_send(
       body=clean_body,
     )
     if retry is not None:
-      return _retried(serialize_messages(db, retry))
+      return _retried(serialize_messages(
+        db, retry, reader_chat_id=sender_chat_id,
+      ))
     raise
   except Exception:
     db.rollback()
@@ -2022,7 +2074,7 @@ def _persist_send(
     recipients=recipients,
     broadcast=broadcast,
   )
-  return serialize_messages(db, sent)
+  return serialize_messages(db, sent, reader_chat_id=sender_chat_id)
 
 
 def send_scope_message(
@@ -2633,10 +2685,12 @@ def _has_undelivered_interrupt(
   return query.first() is not None
 
 
-def unreachable_for_interrupt(db: Session, chat_ids: list[str]) -> dict[str, str]:
+def unreachable_for_interrupt(
+  db: Session, chat_ids: list[str], *, nameless: frozenset[str] = frozenset(),
+) -> dict[str, str]:
   """Recorded reasons nothing will read a note soon, for an interrupt: a chat
   whose latest run failed can still be woken under its paused Goal."""
-  reasons = unreachable_reasons(db, chat_ids)
+  reasons = unreachable_reasons(db, chat_ids, nameless=nameless)
   for chat_id in list(reasons):
     if reasons[chat_id] != "the chat is deleted" and paused_goal_run(db, chat_id) is not None:
       del reasons[chat_id]
@@ -2669,7 +2723,9 @@ async def _wake_idle_recipient(
       # again (a retried send) never wakes the same note twice.
       if not _has_undelivered_interrupt(db, chat_id, chat=chat):
         return False
-      sender = db.query(models.Chat.title).filter(
+      sender = private_names(db, chat_id, [sender_chat_id]).get(
+        sender_chat_id,
+      ) or db.query(models.Chat.title).filter(
         models.Chat.id == sender_chat_id,
       ).scalar() or sender_chat_id
       provider = chat.provider or "claude"
@@ -2691,19 +2747,23 @@ async def _wake_idle_recipient(
 
 
 def unreachable_reasons(
-  db: Session, chat_ids: list[str] | set[str],
+  db: Session, chat_ids: list[str] | set[str], *,
+  nameless: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
   """Name recipients that recorded facts say will not read mail soon.
 
   Only durable state counts, never elapsed time: a deleted chat, a latest
   physical run that failed, one stopped before its provider turn began, or a
   helper whose turn is over (only its parent's message_agent starts another;
-  the reason names that parent). A running, parked, resuming, or idle
-  top-level chat is queued for its next turn.
+  the reason names that parent, and the helper's name unless it is in
+  ``nameless``). A running, parked, resuming, or idle top-level chat is
+  queued for its next turn.
   """
   if len(chat_ids) > _ID_BATCH:
     return {key: reason for batch in _batches(chat_ids)
-            for key, reason in unreachable_reasons(db, batch).items()}
+            for key, reason in unreachable_reasons(
+              db, batch, nameless=nameless,
+            ).items()}
   if not chat_ids:
     return {}
   ids = list(dict.fromkeys(chat_ids))
@@ -2735,17 +2795,23 @@ def unreachable_reasons(
       continue
     if run.status in _LIVE_RUN_STATUSES:
       continue
-    reach = finished_helper_reach(str(row.parent_chat_id), str(row.task_key))
+    reach = finished_helper_reach(
+      str(row.parent_chat_id),
+      None if chat_id in nameless else str(row.task_key),
+    )
     reasons[chat_id] = f"{reasons[chat_id]}; {reach}" if chat_id in reasons else reach
   return reasons
 
 
 def classify_undelivered(
   chat_ids: list[str], *, interrupt: bool = False,
+  sender_chat_id: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
   """Split undelivered recipients into queued and (reasoned) unreachable.
 
   For an interrupt, a recipient its wake can still reach is not unreachable.
+  A reason never names a helper hidden from ``sender_chat_id``
+  (``private_names``).
   """
   if not chat_ids:
     return [], {}
@@ -2753,7 +2819,12 @@ def classify_undelivered(
 
   try:
     with SessionLocal() as db:
-      reasons = (unreachable_for_interrupt if interrupt else unreachable_reasons)(db, chat_ids)
+      nameless = frozenset(
+        private_names(db, sender_chat_id, chat_ids) if sender_chat_id else ()
+      )
+      reasons = (unreachable_for_interrupt if interrupt else unreachable_reasons)(
+        db, chat_ids, nameless=nameless,
+      )
   except Exception:
     # Reporting must never fail a committed send; queued is the safe claim.
     log.warning("peer reachability check failed", exc_info=True)
@@ -2808,7 +2879,9 @@ async def deliver_peer_recipients(
       woken.append(chat_id)
       continue
     undelivered.append(chat_id)
-  queued, reasons = classify_undelivered(undelivered)
+  queued, reasons = classify_undelivered(
+    undelivered, sender_chat_id=sender_chat_id,
+  )
   return PeerDeliveryResult(
     steered=steered, woken=woken, queued=queued,
     unreachable=[chat_id for chat_id in undelivered if chat_id in reasons],
