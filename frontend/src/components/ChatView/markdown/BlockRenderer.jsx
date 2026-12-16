@@ -95,6 +95,7 @@ export function StandardMarkdown({
             onInternalNav={onInternalNav}
             mediaDimensions={mediaDimensions}
             allowAppBlocks={allowAppBlocks}
+            allowVisuals={token.type === 'code' && allowAppBlocks && !writtenByOwner && !isStreaming}
           />
         )
       })}
