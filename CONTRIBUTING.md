@@ -154,7 +154,10 @@ version, commit and image from the request that creates it, so a rerun adds a
 `release.json` whose upload was interrupted and promotes that same image. It
 does not choose a build again. Only a draft that the workflow's own token
 created (author `github-actions[bot]`) is continued; a draft from anyone else
-is a conflict, whatever its notes say.
+is a conflict, whatever its notes say. After the version, commit and image, the
+notes list the changes since the last published Stable release, cut to fit
+GitHub's limit with a link to the full comparison; the first release names only
+its commit.
 
 The launcher proof of an image on `stable` first installs the last published
 Stable release, the commit and image in its `release.json`, because that is

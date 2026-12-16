@@ -54,6 +54,9 @@ VERSION = re.compile(r"v[0-9]+(?:\.[0-9A-Za-z-]+)*")
 INTENT = re.compile(r"<!-- mobius-stable-release (\{.*?\}) -->")
 # The author GitHub gives a release that a workflow's own token creates.
 WORKFLOW_AUTHOR = ("github-actions[bot]", "Bot")
+# GitHub refuses a release body over 125000 characters. The notes are measured
+# in UTF-8 bytes, never fewer than the characters, and kept well under it.
+NOTES_LIMIT = 100_000
 
 
 class Refused(Exception):
@@ -451,6 +454,54 @@ def resume_draft(repo: str, tag: str, sha: str) -> str:
     return digest
 
 
+def generated_notes(repo: str, tag: str, sha: str, previous: str) -> str:
+    """GitHub's list of the changes from the release `previous` to this tag."""
+    answer = gh_api(
+        f"repos/{repo}/releases/generate-notes", "--method", "POST", "-f", f"tag_name={tag}",
+        "-f", f"target_commitish={sha}", "-f", f"previous_tag_name={previous}",
+    )
+    return json.loads(answer)["body"]
+
+
+def notes_size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def capped_notes(intent: str, changes: str, more: str) -> str:
+    """The intent whole, then as many whole lines of the changes as fit the limit.
+
+    When lines are left out, the line `more` ends the notes.
+    """
+    notes = f"{intent}\n\n{changes}"
+    if notes_size(notes) <= NOTES_LIMIT:
+        return notes
+    room = NOTES_LIMIT - notes_size(f"{intent}\n\n\n\n{more}")
+    kept = []
+    for line in changes.splitlines(keepends=True):
+        room -= notes_size(line)
+        if room < 0:
+            break
+        kept.append(line)
+    return f"{intent}\n\n{''.join(kept).rstrip()}\n\n{more}"
+
+
+def release_notes(repo: str, tag: str, sha: str, wanted: dict) -> str:
+    """The draft's notes: the intent, then the changes since the last published release.
+
+    GitHub's default range starts at the release it picks as previous; with
+    none it lists the whole history, which passed the limit once. So the range
+    starts at the published Stable release that the upgrade proof starts from,
+    and the first release names its commit instead of listing all history.
+    """
+    intent = intent_note(wanted)
+    previous = predecessor(repo, sha)
+    if previous is None:
+        return f"{intent}\n\nThe first Stable release of Möbius, built from https://github.com/{repo}/commit/{sha}."
+    compare = f"https://github.com/{repo}/compare/{previous['version']}...{tag}"
+    changes = generated_notes(repo, tag, sha, previous["version"])
+    return capped_notes(intent, changes, f"The list is cut to fit GitHub's limit. All changes: {compare}")
+
+
 def record(repo: str, tag: str, sha: str, digest: str, state: str) -> str:
     """Write the draft and its release.json, or finish a resumed one.
 
@@ -469,9 +520,11 @@ def record(repo: str, tag: str, sha: str, digest: str, state: str) -> str:
     with tempfile.TemporaryDirectory() as folder:
         # The notes carry the intent in the request that creates the draft; the
         # file is uploaded by a second request that can fail on its own.
+        notes = Path(folder) / "notes.md"
+        notes.write_text(release_notes(repo, tag, sha, wanted), encoding="utf-8")
         run(
             "gh", "release", "create", tag, write_record(folder, wanted), "--repo", repo, "--draft",
-            "--verify-tag", "--notes", intent_note(wanted), "--generate-notes", "--title", f"Möbius {tag}",
+            "--verify-tag", "--notes-file", str(notes), "--title", f"Möbius {tag}",
         )
     return digest
 
