@@ -37,6 +37,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from contextlib import ExitStack
@@ -67,9 +68,12 @@ _IDLE_REFUSAL = "No Möbius turn is running in this process."
 
 
 def _env_number(name: str, default: float) -> float:
+  """A non-negative setting; unreadable or infinite values mean the default."""
   try:
     value = float(os.environ.get(name, "").strip() or default)
   except ValueError:
+    return default
+  if not math.isfinite(value):
     return default
   return max(0.0, value)
 

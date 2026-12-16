@@ -171,6 +171,21 @@ async def test_a_model_change_switches_the_kept_process_in_place(warm, tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_a_kept_process_that_cannot_switch_model_runs_the_turn_in_a_new_one(warm, tmp_path):
+  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
+  [kept] = warm.clients
+
+  async def failing_set_model(model):
+    raise RuntimeError("model switch refused")
+
+  kept.set_model = failing_set_model
+  result = await _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"})
+
+  assert result["error"] is None and kept.disconnected
+  assert kept.queries == ["message 1"] and warm.clients[1].queries == ["message 2"]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_cancelled_while_switching_a_kept_process_model_closes_it(warm, tmp_path):
   await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
   [client] = warm.clients
@@ -216,6 +231,106 @@ async def test_a_turn_cancelled_while_its_process_is_being_parked_closes_it(warm
   [client] = warm.clients
   assert client.disconnected
   assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+async def _stop_while_paused(client, resume: asyncio.Event) -> bool:
+  """Press the real Stop while a turn is paused; whether its process was closed
+  by the time Stop returned."""
+  async def stop() -> bool:
+    await chat_mod.stop_chat_for("chat-a")
+    return client.disconnected
+
+  stopping = asyncio.create_task(stop())
+  # Let Stop reach the turn (or return without finding it) before it resumes.
+  for _ in range(200):
+    handle = registry.get_handle("chat-a", RunnerKind.CLAUDE_SDK)
+    if stopping.done() or (handle is not None and handle.interrupt_requested):
+      break
+    await asyncio.sleep(0.01)
+  resume.set()
+  return await stopping
+
+
+@pytest.mark.asyncio
+async def test_stop_while_a_kept_process_switches_model_closes_it_before_returning(warm, tmp_path):
+  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
+  [client] = warm.clients
+  switching, resume = asyncio.Event(), asyncio.Event()
+
+  async def paused_set_model(model):
+    switching.set()
+    await resume.wait()
+
+  client.set_model = paused_set_model
+  turn = asyncio.create_task(
+    _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"}),
+  )
+  await switching.wait()
+
+  assert await _stop_while_paused(client, resume)
+  result = await turn
+  assert result.get("prompt_sent") is False and client.queries == ["message 1"]
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_a_finished_turn_checks_room_to_park_closes_it_before_returning(
+  warm, tmp_path, monkeypatch,
+):
+  checking, resume = asyncio.Event(), asyncio.Event()
+
+  async def paused_resource_check():
+    checking.set()
+    await resume.wait()
+    return True
+
+  monkeypatch.setattr(claude_warm, "resources_allow_parking", paused_resource_check)
+  turn = asyncio.create_task(_turn(tmp_path, session_id=None))
+  await checking.wait()
+  [client] = warm.clients
+
+  assert await _stop_while_paused(client, resume)
+  await turn
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_a_session_reset_closes_the_kept_process_before_the_new_one_starts(
+  warm, tmp_path, monkeypatch,
+):
+  await _turn(tmp_path, session_id=None)
+  [old] = warm.clients
+  old_closed_at_connect: list[bool] = []
+  real_connect = _WarmClient.connect
+
+  async def connect(self):
+    old_closed_at_connect.append(old.disconnected)
+    await real_connect(self)
+
+  monkeypatch.setattr(_WarmClient, "connect", connect)
+  # Compaction cleared the session: the next turn starts a fresh one with
+  # one-time startup context, so its own process will not be kept either.
+  await _turn(tmp_path, turn=2, session_id=None, session_start_context="<startup/>")
+
+  assert old_closed_at_connect == [True]
+  assert old.queries == ["message 1"] and warm.clients[1].queries == ["message 2"]
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.parametrize("value", ["inf", "1e309", "-inf", "nan"])
+@pytest.mark.asyncio
+async def test_a_non_finite_warm_setting_falls_back_to_its_default(warm, tmp_path, monkeypatch, value):
+  monkeypatch.setenv(claude_warm.WARM_PROCESSES_ENV, value)
+  monkeypatch.setenv(claude_warm.WARM_IDLE_SECONDS_ENV, value)
+  assert claude_warm.capacity() == claude_warm.DEFAULT_WARM_PROCESSES
+  assert claude_warm.idle_seconds() == claude_warm.DEFAULT_IDLE_SECONDS
+
+  result = await _turn(tmp_path, session_id=None, session_start_context="<startup/>")
+  assert result["error"] is None
+
+  # Zero still turns reuse off.
+  monkeypatch.setenv(claude_warm.WARM_PROCESSES_ENV, "0")
+  assert not claude_warm.enabled()
 
 
 @pytest.mark.asyncio

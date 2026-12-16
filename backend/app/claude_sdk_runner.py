@@ -2282,25 +2282,13 @@ async def run_claude_sdk_turn(
         warm_process, warm_outcome = claude_warm.POOL.take(
           chat_id, config=config, session_id=session_id,
         )
-      if warm_process is not None and warm_process.model != _model:
-        try:
-          await warm_process.client.set_model(_model)
-          warm_process.model = _model
-        except asyncio.CancelledError:
-          # Taken from the pool but not yet registered as this turn's client:
-          # nothing else can find it to close it.
-          claude_warm.POOL.discard(warm_process, "cancelled")
-          raise
-        except Exception:
-          log.warning("Kept Claude process could not switch model chat_id=%s",
-                      chat_id, exc_info=True)
-          claude_warm.POOL.discard(warm_process, "model switch failed")
-          warm_process, warm_outcome = None, "model switch failed"
-      if warm_process is None:
-        # A kept process that did not qualify may still be writing the
-        # session this turn resumes.
-        await await_claude_release(chat_id=chat_id)
     reused = warm_process is not None
+    if not reused:
+      # This turn starts a new process, so one kept for the chat is obsolete,
+      # also when this turn's own process will not be kept (a fresh session's
+      # first turn). It may still be writing the session this turn resumes.
+      claude_warm.POOL.evict(chat_id, "not reused")
+      await await_claude_release(chat_id=chat_id)
 
     # A dict-valued SDK mcp_servers option is serialized directly into the CLI
     # argv. Keep credentials out of /proc/cmdline by handing Claude an anonymous
@@ -2430,6 +2418,11 @@ async def run_claude_sdk_turn(
           }):
             if not reused:
               await asyncio.wait_for(client.connect(), timeout=30.0)
+            elif warm_process.model != _model:
+              # Only once registered, so a Stop or restart drain during the
+              # switch finds this turn and waits for its process to close.
+              await client.set_model(_model)
+              warm_process.model = _model
           active_client.mark_connected()
           with tracing.span("claude.control_mcp_ready", {
             "mobius.claude.process": "reused" if reused else "fresh",
@@ -2747,41 +2740,44 @@ async def run_claude_sdk_turn(
         "generated-file capture",
         level=logging.DEBUG,
       )
-      current_handle = registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK)
-      if current_handle is active_client:
-        registry.unregister(chat_id, RunnerKind.CLAUDE_SDK)
-      ended_on_its_own = not (
-        unwinding or queue_cancel_failed or active_client.interrupt_requested
-      )
-      kept = False
+      def ended_on_its_own() -> bool:
+        return not (
+          unwinding or queue_cancel_failed or active_client.interrupt_requested
+        )
+
+      room_to_park = False
       if (
-        ended_on_its_own and warm_process is not None and clean_result
+        ended_on_its_own() and warm_process is not None and clean_result
         # A withdrawn queue, a compaction or a task still running can each
         # make the CLI act again after this turn: such a process is not kept.
         and not queue_withdrawn and not session_compacted
         and native_work is not None and not native_work.left_tasks_running
         and current_session_id
       ):
-        room_to_park = False
-
         async def check_room_to_park() -> None:
           nonlocal room_to_park
           room_to_park = await claude_warm.resources_allow_parking()
 
-        # The process is already unregistered and not yet parked, so a
-        # cancellation here must not skip the release below.
+        # Still registered, so a Stop or restart drain during the check finds
+        # this turn and waits for its process to close; a cancellation here
+        # must not skip the release below.
         await teardown.step(
           check_room_to_park(), "Claude parking resource check",
           level=logging.WARNING,
         )
-        if room_to_park and teardown.cancel is None:
-          try:
-            kept = _keep_warm_process(
-              warm_process, active_client, session_id=current_session_id,
-            )
-          except Exception:
-            log.warning("Keeping the Claude process failed chat_id=%s", chat_id,
-                        exc_info=True)
+      current_handle = registry.get_handle(chat_id, RunnerKind.CLAUDE_SDK)
+      if current_handle is active_client:
+        registry.unregister(chat_id, RunnerKind.CLAUDE_SDK)
+      kept = False
+      # A Stop that claimed the turn during the check keeps nothing.
+      if room_to_park and ended_on_its_own() and teardown.cancel is None:
+        try:
+          kept = _keep_warm_process(
+            warm_process, active_client, session_id=current_session_id,
+          )
+        except Exception:
+          log.warning("Keeping the Claude process failed chat_id=%s", chat_id,
+                      exc_info=True)
       if kept:
         # The process stays for the chat's next turn; only this turn's own
         # commands end. The next turn waits for that like for a release.
@@ -2793,7 +2789,7 @@ async def run_claude_sdk_turn(
         )
         active_client.mark_finished()
         teardown.finish()
-      elif ended_on_its_own:
+      elif ended_on_its_own():
         if warm_process is not None:
           claude_warm.POOL.forget(warm_process)
         # The turn ended on its own: its reply is complete, so chat.py can
