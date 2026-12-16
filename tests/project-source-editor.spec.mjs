@@ -1,10 +1,10 @@
-/** The artifact shortcut edits source in the file's tab without discarding another file's draft. */
+/** The artifact shortcut opens a file's source in its own tab, where typing saves itself. */
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
-test('artifact source opens in Code, preserves drafts, and supports Save and Cancel', async ({ page, request }) => {
+test('artifact source opens in Code, saves itself, and each file tab keeps its view', async ({ page, request }) => {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const token = await page.evaluate(() => localStorage.getItem('token'))
   expect(token).toBeTruthy()
@@ -15,6 +15,7 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
   expect(created.ok()).toBeTruthy()
   const project = await created.json()
   const url = `${BASE}/api/projects/${project.id}`
+  const savedContent = async path => (await (await request.get(`${url}/file?path=${path}`, { headers })).json()).content
   try {
     for (const [path, content] of [['index.html', '<h1>Original</h1>'], ['other.md', '# Other']]) {
       const seeded = await request.put(`${url}/file?path=${path}`, { headers, data: { content, expected_revision: null } })
@@ -31,38 +32,34 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
     })
     await page.route(`**/api/projects/${project.id}/artifacts/*/build`, route => route.fulfill({ json: {} }))
     await page.goto(`${BASE}/shell/?project=${project.id}`)
-    // Past three results the sidebar folds them into See all: the Results page.
-    await page.getByRole('button', { name: 'See all', exact: true }).click()
+    // The sidebar's Artifacts heading opens the Artifacts page with every result.
+    await page.getByRole('button', { name: 'Artifacts, 4. Open all artifacts', exact: true }).click()
     await page.getByRole('button', { name: 'Edit source of First' }).click()
-    const editor = page.getByRole('textbox', { name: 'Edit index.html' })
-    await expect(editor).toHaveValue('<h1>Original</h1>')
-    await expect(page.getByRole('button', { name: 'Code', exact: true })).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByText('Editing · no changes', { exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
-    await editor.fill('<h1>Draft</h1>')
-    await expect(page.getByText('Editing · unsaved changes', { exact: true })).toBeVisible()
+    // The code editor (CodeMirror, once loaded; a plain textarea stands in until then).
+    const editor = page.locator('.cm-content[aria-label="Edit index.html"]')
+    await expect(editor).toContainText('<h1>Original</h1>')
+    const code = page.getByRole('button', { name: 'Code', exact: true })
+    await expect(code).toHaveAttribute('aria-pressed', 'true')
 
-    // Another file opens in a tab of its own; the draft waits in its tab.
-    await page.getByRole('tab', { name: /^Results/ }).click()
+    // Typing saves itself shortly after it pauses; Done leaves the editor.
+    await editor.click()
+    await page.keyboard.press('ControlOrMeta+A')
+    await page.keyboard.insertText('<h1>Saved</h1>')
+    await expect.poll(() => savedContent('index.html'), { timeout: 15000 }).toBe('<h1>Saved</h1>')
+    await expect(page.locator('.project-source-editor__state')).toHaveText('Saved')
+    await page.getByRole('button', { name: 'Done', exact: true }).click()
+    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
+
+    // Another file opens in a tab of its own. Returning to the first tab shows
+    // it in Code, as it was left, rather than its default Preview.
+    await page.getByRole('tab', { name: /^Artifacts/ }).click()
     await page.getByRole('button', { name: 'Edit source of Second' }).click()
-    await expect(page.getByRole('textbox', { name: 'Edit other.md' })).toHaveValue('# Other')
-    await page.getByRole('tab', { name: /^index\.html •/ }).click()
-    await expect(editor).toHaveValue('<h1>Draft</h1>')
-    page.once('dialog', dialog => dialog.dismiss())
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(editor).toHaveValue('<h1>Draft</h1>')
-    page.once('dialog', dialog => dialog.accept())
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Original</h1>')
-
-    await page.getByRole('tab', { name: /^Results/ }).click()
-    await page.getByRole('button', { name: 'Edit source of First' }).click()
-    await editor.fill('<h1>Saved</h1>')
-    await page.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    const saved = await request.get(`${url}/file?path=index.html`, { headers })
-    expect((await saved.json()).content).toBe('<h1>Saved</h1>')
+    await expect(page.locator('.cm-content[aria-label="Edit other.md"]')).toContainText('# Other')
+    await page.getByRole('tab', { name: /^index\.html/ }).click()
+    await expect(page.locator('.project-finder__pane-title')).toContainText('index.html')
+    await expect(code).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Saved</h1>')
+    expect(await savedContent('other.md')).toBe('# Other')
   } finally {
     const removed = await request.delete(url, { headers })
     expect(removed.status()).toBe(204)

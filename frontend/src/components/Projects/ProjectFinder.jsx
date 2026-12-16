@@ -364,7 +364,9 @@ export default function ProjectFinder({
   const [fileError, setFileError] = useState('')
   const [fileLoading, setFileLoading] = useState(false)
   const [editing, setEditing] = useState(false)
-  const [viewSelection, setViewSelection] = useState(null)
+  // The view (Preview, Code or Changes) chosen for each file. The open file
+  // tabs share this Finder, so each tab keeps its own choice.
+  const [fileViews, setFileViews] = useState({})
   const [highlighted, setHighlighted] = useState(null)
   const [lightboxOpen, setLightboxOpen] = useState(false)
   // File actions (create, move, delete, upload) hold the tree; saving typing
@@ -484,7 +486,7 @@ export default function ProjectFinder({
     const requestedPath = typeof requestedFile === 'string' ? requestedFile : requestedFile?.path
     if (!requestedPath) return
     pendingEditRef.current = requestedPath
-    setViewSelection({ sourceId: source.id, path: requestedPath, mode: 'code' })
+    chooseView(requestedPath, 'code')
     onRequestedFileHandled?.()
     if (selected === requestedPath && loadedFileRef.current === requestedPath) {
       if (!readOnly && fileKind === 'text' && !windowed) setEditing(true)
@@ -557,12 +559,13 @@ export default function ProjectFinder({
     staleTime: 5_000,
   })
   const previewable = (fileKind === 'text' && (markdownLike || htmlLike || csvLike)) || ['image', 'pdf', 'binary'].includes(fileKind)
-  const fileView = viewSelection?.sourceId === source.id && viewSelection.path === selected ? viewSelection.mode : selectedGitChange?.status === 'deleted' ? 'changes' : previewable ? 'preview' : 'code'
+  const fileView = fileViews[`${source.id}\0${selected}`] || (selectedGitChange?.status === 'deleted' ? 'changes' : previewable ? 'preview' : 'code')
   // The view switch shows only when there is something to switch between.
   const viewCount = Number(previewable) + Number(fileKind === 'text') + Number(!!gitStatus?.available)
-  function selectView(mode) { setViewSelection({ sourceId: source.id, path: selected, mode }) }
+  function chooseView(path, mode) { setFileViews(current => ({ ...current, [`${source.id}\0${path}`]: mode })) }
+  function selectView(mode) { chooseView(selected, mode) }
   function openChange(filePath) {
-    setViewSelection({ sourceId: source.id, path: filePath, mode: 'changes' })
+    chooseView(filePath, 'changes')
     openFileAt(filePath)
   }
   const selectedChangeRef = useRef(null)
