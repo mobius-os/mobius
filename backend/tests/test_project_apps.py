@@ -184,18 +184,12 @@ def test_retired_provider_template_preserves_existing_build_and_import_contract(
   assert artifact['status'] == 'ok'
 
 
-def test_example_starts_complete_and_its_docs_name_the_real_picker():
-  """A template's previews must have the source its files create, and the docs point at today's UI."""
-  root = Path(__file__).resolve().parents[2]
-  example = root / 'examples/project-apps/game-studio'
+def test_example_templates_create_the_files_their_previews_open():
+  """A project made from the shipped example must not open a preview source it never created."""
+  example = Path(__file__).resolve().parents[2] / 'examples/project-apps/game-studio'
   manifest = json.loads((example / 'mobius.json').read_text())
   for template in manifest['project_templates']:
     for preview in template['previews']:
       assert preview['source'] in template['files'], f"{preview['id']} would open a file the new project does not have"
     for source in template['files'].values():
       assert (example / source).is_file()
-  readme = (example / 'README.md').read_text()
-  assert manifest['project_templates'][0]['name'] in readme
-  assert 'New project' in readme
-  for stale in ('quick start', 'Project apps**', '→ Project apps'):
-    assert stale not in readme

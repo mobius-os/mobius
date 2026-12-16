@@ -2,7 +2,7 @@
 
 A complete local example of an installable provider, not a built-in game type.
 Once installed, it adds `Canvas game` to the types in the **New project** dialog
-(the **+** on the Projects page), copies an editable scene into each new project,
+(the **New project** button on the Projects page), copies an editable scene into each new project,
 and builds that scene into its own playable canvas Creation. No shell-specific
 game code is needed.
 
