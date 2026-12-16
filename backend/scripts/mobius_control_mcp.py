@@ -1653,7 +1653,7 @@ def _decode_cursor(cursor: Any) -> dict[str, Any]:
   )
   if valid:
     try:
-      _check_arguments(name, state["args"])
+      state["args"] = _check_arguments(name, state["args"])
     except ToolRefusal:
       valid = False
   if not valid:
@@ -1751,9 +1751,15 @@ def _unavailable_refusal(name: Any) -> ToolRefusal:
   return ToolRefusal("unknown_tool", "Tool is unavailable for this agent run.")
 
 
+def _json_integer(value: Any) -> bool:
+  # JSON Schema types an integer by value, so 7.0 is the integer 7.
+  return (isinstance(value, int) and not isinstance(value, bool)) or (
+    isinstance(value, float) and value.is_integer())
+
+
 _JSON_TYPES: dict[str, Callable[[Any], bool]] = {
   "string": lambda value: isinstance(value, str),
-  "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+  "integer": _json_integer,
   "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
   "boolean": lambda value: isinstance(value, bool),
   "object": lambda value: isinstance(value, dict),
@@ -1766,14 +1772,18 @@ def _json_type(value: Any) -> str:
   return next(kind for kind, matches in _JSON_TYPES.items() if matches(value))
 
 
+def _schema_kinds(schema: dict[str, Any]) -> list[str]:
+  kinds = schema.get("type")
+  return [kinds] if isinstance(kinds, str) else kinds or []
+
+
 def _value_problems(schema: dict[str, Any], value: Any, where: str) -> list[str]:
   """Where a value breaks the type, enum or object shape its schema declares.
 
   Lengths, patterns and ranges stay with each tool and the backend, whose
   refusals name the exact rule.
   """
-  kinds = schema.get("type")
-  kinds = [kinds] if isinstance(kinds, str) else kinds or []
+  kinds = _schema_kinds(schema)
   if kinds and not any(_JSON_TYPES[kind](value) for kind in kinds):
     return [f"{where} must be {' or '.join(kinds)}, not {_json_type(value)}"]
   if "enum" in schema and value not in schema["enum"]:
@@ -1805,10 +1815,25 @@ def _object_problems(schema: dict[str, Any], value: dict[str, Any], where: str) 
   return problems
 
 
-def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
+def _integers_as_ints(schema: dict[str, Any], value: Any) -> Any:
+  """The checked value with each integral number its schema types as an
+  integer made a Python int, the type every tool reads an integer as."""
+  if isinstance(value, float) and value.is_integer() and "integer" in _schema_kinds(schema):
+    return int(value)
+  if isinstance(value, list) and isinstance(schema.get("items"), dict):
+    return [_integers_as_ints(schema["items"], item) for item in value]
+  if isinstance(value, dict):
+    known = schema.get("properties", {})
+    extra = schema.get("additionalProperties")
+    return {key: _integers_as_ints(known.get(key, extra if isinstance(extra, dict) else {}), item)
+            for key, item in value.items()}
+  return value
+
+
+def _check_arguments(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
   """Every tool's arguments are checked against its contract schema first,
   so a misnamed, missing or wrongly typed argument always reads the same way
-  and never reaches the tool."""
+  and never reaches the tool. Returns the arguments the tool receives."""
   schema = _TOOL_DEFINITIONS[name]["inputSchema"]
   known = schema.get("properties", {})
   unknown = sorted(key for key in arguments if key not in known)
@@ -1818,7 +1843,7 @@ def _check_arguments(name: str, arguments: dict[str, Any]) -> None:
     if invalid:
       raise ToolRefusal("invalid_args", f"{name}: {'; '.join(invalid)}.",
                         invalid=invalid, expected=list(known))
-    return
+    return _integers_as_ints(schema, arguments)
   suggestions = {}
   for key in unknown:
     close = difflib.get_close_matches(str(key), list(known), n=1, cutoff=0.6)
@@ -1852,7 +1877,7 @@ def _call_tool_as_caller(name: Any, arguments: dict[str, Any]) -> dict[str, Any]
     handler = _TOOL_HANDLERS.get(name) if isinstance(name, str) else None
     if handler is None:
       raise ToolRefusal("unknown_tool", "Unknown tool.")
-    _check_arguments(name, arguments)
+    arguments = _check_arguments(name, arguments)
     if name in _PAGED_READ_TOOLS:
       return _tool_result(_paged_read(name, handler, arguments))
     return _tool_result(handler(arguments))

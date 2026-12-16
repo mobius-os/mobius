@@ -248,6 +248,34 @@ def test_wrong_type_arguments_never_reach_the_tool(monkeypatch):
   assert len(ran) == 3
 
 
+def test_an_integer_is_judged_by_value_as_json_schema_does(monkeypatch):
+  control = _owner_control(monkeypatch)
+  monkeypatch.setattr(control, "_agent_api_json", lambda *_args, **_kwargs: [
+    {"id": 3, "name": "Notes", "slug": "notes"}, {"id": 7, "name": "Tasks", "slug": "tasks"}])
+  listed = [control._call_tool({"name": "list_apps", "arguments": {"id": value}})
+            for value in (7, 7.0)]
+  assert listed[0] == listed[1] and listed[0]["isError"] is False
+  assert json.loads(listed[0]["content"][0]["text"]) == [{"id": 7, "name": "Tasks", "slug": "tasks"}]
+
+  # Nested integers reach the tool as the Python int it reads them as.
+  ran = []
+  monkeypatch.setitem(control._TOOL_HANDLERS, "update_goal", lambda arguments: ran.append(arguments) or {})
+  progress = {"current": 1.0, "total": 2}
+  assert control._call_tool({"name": "update_goal", "arguments": {
+    "tasks": [{"id": "a", "progress": progress}]}})["isError"] is False
+  assert ran[0]["tasks"][0]["progress"] == {"current": 1, "total": 2}
+  assert type(ran[0]["tasks"][0]["progress"]["current"]) is int
+
+  # A boolean or a fractional number is still not an integer.
+  for value, kind in ((True, "boolean"), (7.5, "number")):
+    error = _error(control._call_tool({"name": "list_apps", "arguments": {"id": value}}))
+    assert error["invalid"] == [f"id must be integer, not {kind}"]
+  error = _error(control._call_tool({"name": "update_goal", "arguments": {
+    "tasks": [{"id": "a", "progress": {"current": 0.5, "total": 2}}]}}))
+  assert error["invalid"] == ["tasks[0].progress.current must be integer, not number"]
+  assert len(ran) == 1
+
+
 class _Reply:
   def __init__(self, body: bytes):
     self.body = body

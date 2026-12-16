@@ -43,7 +43,9 @@ this file's revisions.
 - Before a tool runs, its arguments are checked against its published
   schema: names, required arguments, declared types and enum values,
   including inside nested objects and list items. A wrong argument never
-  reaches the tool. Null for an optional argument is left to the tool, which
+  reaches the tool. Types follow JSON Schema, so an integer is judged by
+  value: `7.0` is the integer 7 and reaches the tool as 7, while `true` and
+  `7.5` are not integers. Null for an optional argument is left to the tool, which
   mostly reads it as absent. Lengths, patterns and numeric ranges are
   checked by the tool or the platform, whose refusal names the exact rule.
 - A result too long for one tool result ends with
