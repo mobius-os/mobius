@@ -16,8 +16,9 @@ A member's write adds what it grows a file by, and a shrink takes it off, so
 a member's edit of the owner's file counts only what they added. No file
 counts for more than its size now: whoever removes or shrinks a file, by any
 route, gives that room back. A move takes the count along. The write path
-(``project_mutations.apply_changes``) and the move route (``routes.projects``)
-keep the count, under the project's source lock.
+(``project_mutations.apply_changes``), "bring mine back"
+(``edit_clashes.bring_back``) and the move route (``routes.projects``) keep
+the count, under the project's source lock.
 
 Not counted: build output, which every build replaces and members' results
 bound (``project_builders.MEMBER_RESULTS_MAX``), and versions kept outside the
@@ -121,20 +122,27 @@ def count_changeset(project_id: str, root: Path, actor_key: str, writes: Sequenc
   """Count one changeset just before it lands, under the project's source
   lock. A member's is refused (``StorageRefused``) when it would leave less
   than the reserve free or take what members added to the project past
-  ``MEMBER_PROJECT_MAX_BYTES``; one that adds nothing (a removal, a same-size
-  edit) always passes, so members can make room. Should the changeset then
-  fail to land, still no file counts for more than it holds."""
+  ``MEMBER_PROJECT_MAX_BYTES``. A removal always passes, so members can make
+  room, and past the limit so does an edit that adds nothing. Should the
+  changeset then fail to land, still no file counts for more than it holds."""
   by_member = actor_key.startswith("member:")
   refuse_without_room(actor_key, sum(len(write.content) for write in writes if not write.deletes))
   stored = _stored(project_id)
   before = _as_files_stand(root, stored)
   after = dict(before)
+  # Sizes as the changeset leaves them, write by write: a later write to a
+  # path this changeset already removed, moved or wrote replaces that, not
+  # what the disk holds now.
+  sizes: dict[str, int] = {}
   for write in writes:
-    replaced = _size(root, write.moves_from or write.path)
-    had = min(after.pop(write.moves_from or write.path, 0), replaced)
+    source = write.moves_from or write.path
+    replaced = sizes[source] if source in sizes else _size(root, source)
+    had = min(after.pop(source, 0), replaced)
+    sizes[source] = 0
+    after.pop(write.path, None)
     if write.deletes:
       continue
-    size = len(write.content)
+    size = sizes[write.path] = len(write.content)
     # Only a member's growth adds; anyone's shrink can take members' bytes off.
     now = max(0, min(had + (size - replaced if by_member else 0), size))
     if now:

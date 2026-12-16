@@ -538,3 +538,49 @@ def test_a_full_disk_answers_with_a_clear_error_and_puts_the_file_back(client, a
     assert refused.json()["detail"]["code"] == "disk_full"
     assert "out of disk space" in refused.json()["detail"]["message"]
   assert (root / "notes.txt").read_text() == "one\n"
+
+
+def test_a_changeset_cannot_wipe_what_members_added_by_rewriting_a_file_within_it(client, auth, db, monkeypatch):
+  import base64
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  # Removed (or shrunk) and written again in one changeset: the file holds
+  # as much as before, and so does the count.
+  for txn, first in (("txn-rewrite-1", None), ("txn-rewrite-2", base64.b64encode(b"y").decode())):
+    current = (root / "a.txt").read_text()
+    landed = client.post(f"/api/projects/{project_id}/changeset", headers=mo, json={"txn_id": txn, "changes": [
+      {"path": "a.txt", "content": first, "base_revision": _rev(current)},
+      {"path": "a.txt", "content": base64.b64encode(txn.encode() * 20).decode(), "base_revision": _rev(current)},
+    ]})
+    assert landed.status_code == 200, landed.text
+    assert _counted(project_id) == {"a.txt": (root / "a.txt").stat().st_size}
+
+
+def test_a_members_edit_brought_back_after_a_clash_is_counted(client, auth, db, monkeypatch):
+  from app import edit_clashes
+  base = "one\ntwo\nthree\n"
+  project_id, mo, root = _shared_file(client, auth, db, base)
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 150)
+  mine = "one\n" + "m" * 100 + "\nthree\n"
+  _save(client, mo, project_id, "notes.txt", mine, _rev(base))
+  # The owner's agent writes the same line from the older version: its edit
+  # lands as the newer one of a clash, and the member's bytes go with it.
+  _apply(db, project_id, pm.Change(path="notes.txt", content=b"one\nTWO\nthree\n", base_revision=_rev(base)),
+         actor="agent:helper", name="Agent")
+  assert sum(_counted(project_id).values()) <= len("one\nTWO\nthree\n")
+  _save(client, mo, project_id, "b.txt", "y" * 100, None)
+  [clash] = db.query(models.ProjectEditClash).filter_by(project_id=project_id).all()
+  clash.state = edit_clashes.REPLACED
+  db.commit()
+  # Bringing the member's edit back adds its 100 bytes again: past the limit.
+  refused = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert refused.status_code == 413, refused.text
+  assert refused.json()["detail"]["code"] == "project_storage_limit"
+  assert (root / "notes.txt").read_text() == "one\nTWO\nthree\n"
+  assert client.delete(f"/api/projects/{project_id}/file?path=b.txt", headers=mo).status_code == 200
+  restored = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert restored.status_code == 200, restored.text
+  assert (root / "notes.txt").read_text() == mine
+  assert sum(_counted(project_id).values()) >= 100
