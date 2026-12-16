@@ -7,9 +7,12 @@
  *
  * A heading is also a toggle: a collapsed group keeps its heading and leaves
  * its rows out of the list entirely, so no space is reserved for them. Which
- * groups are collapsed is remembered on this device. */
+ * groups are collapsed is remembered on this device.
+ *
+ * Both choices also work in a shared browser, where they are kept with that
+ * guest's grant and never touch the owner's. */
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { ownerStore } from '../../lib/workspaceStorage.js'
+import { localStore } from '../../lib/workspaceStorage.js'
 
 export const GROUP_RECENTS_STORAGE_KEY = 'mobius:drawer:group-recents-by-date:v1'
 export const COLLAPSED_RECENTS_GROUPS_STORAGE_KEY = 'mobius:drawer:recents-collapsed-groups:v1'
@@ -22,7 +25,7 @@ export const RECENTS_DATE_GROUPS = [
   { id: 'earlier', label: 'Earlier' },
 ]
 
-export function readGroupRecentsByDate(storage = ownerStore()) {
+export function readGroupRecentsByDate(storage = localStore()) {
   try {
     return storage?.getItem(GROUP_RECENTS_STORAGE_KEY) !== 'off'
   } catch (_) {
@@ -30,7 +33,7 @@ export function readGroupRecentsByDate(storage = ownerStore()) {
   }
 }
 
-export function setGroupRecentsByDate(on, storage = ownerStore()) {
+export function setGroupRecentsByDate(on, storage = localStore()) {
   try {
     storage?.setItem(GROUP_RECENTS_STORAGE_KEY, on ? 'on' : 'off')
   } catch (_) { /* a private-mode write failure keeps the current choice */ }
@@ -64,11 +67,11 @@ function parseCollapsed(raw) {
 }
 
 /** The ids of the date groups this device has collapsed (none by default). */
-export function readCollapsedRecentsGroups(storage = ownerStore()) {
+export function readCollapsedRecentsGroups(storage = localStore()) {
   return parseCollapsed(readCollapsedRaw(storage))
 }
 
-export function setRecentsGroupCollapsed(group, collapsed, storage = ownerStore()) {
+export function setRecentsGroupCollapsed(group, collapsed, storage = localStore()) {
   const next = readCollapsedRecentsGroups(storage)
   if (next.has(group) === !!collapsed) return
   if (collapsed) next.add(group)
@@ -82,7 +85,7 @@ export function setRecentsGroupCollapsed(group, collapsed, storage = ownerStore(
 export function useCollapsedRecentsGroups() {
   // The stored string is the snapshot: it is stable between changes, unlike a
   // freshly built Set.
-  const raw = useSyncExternalStore(subscribe, () => readCollapsedRaw(ownerStore()), () => '')
+  const raw = useSyncExternalStore(subscribe, () => readCollapsedRaw(localStore()), () => '')
   return useMemo(() => parseCollapsed(raw), [raw])
 }
 
