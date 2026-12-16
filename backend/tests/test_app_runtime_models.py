@@ -431,3 +431,156 @@ def test_an_older_registry_read_never_replaces_the_refresh_after_a_write(
   older.join(10)
   assert providers.known_model_ids(provider_id) == ["ft-base"]
   assert providers._app_providers_fresh()
+
+
+@pytest.mark.parametrize("source", ["app", "codex"])
+def test_saved_chat_cannot_follow_a_reused_id(client, auth, db, chat, lab, source):
+  original = "codex"
+  if source == "app":
+    app = lab(stored=[_row("ft-moved")])
+    original = f"app-{app.id}"
+  chat.provider = original
+  chat.agent_settings_json = {"model": "ft-moved"}
+  db.commit()
+  if source == "app":
+    removed = client.patch(URL.format(app.id), headers=auth, json={"remove": ["ft-moved"]})
+    assert removed.status_code == 200
+  other = lab(_manifest(slug="other", default="other-base"), stored=[_row("ft-moved")])
+  assert providers.provider_of_model("ft-moved") == f"app-{other.id}"
+
+  detail = client.get(f"/api/chats/{chat.id}", headers=auth).json()
+  assert detail["provider"] == original
+  assert detail["effective_agent_settings"]["model"] is None
+  sent = client.post(f"/api/chats/{chat.id}/messages", headers=auth, json={"content": "stay here"})
+  assert sent.status_code == 409, sent.text
+  assert sent.json()["detail"]["code"] == "model_selection_required"
+  db.refresh(chat)
+  assert (chat.provider, chat.agent_settings_json) == (original, {"model": "ft-moved"})
+  assert not db.query(models.ChatRun).filter_by(chat_id=chat.id).count()
+
+
+def test_a_missing_app_cannot_supply_a_saved_model(client, auth, db, chat, lab):
+  app = lab(stored=[_row("ft-gone")])
+  chat.provider = f"app-{app.id}"
+  chat.agent_settings_json = {"model": "ft-gone"}
+  app.deleted_at = datetime.now(UTC)
+  db.commit()
+  providers.sync_app_model_providers("", force=True)
+  detail = client.get(f"/api/chats/{chat.id}", headers=auth).json()
+  assert detail["provider"] == chat.provider
+  assert detail["effective_agent_settings"]["model"] is None
+
+
+@pytest.mark.parametrize("hidden_by", ["protocol", "opt-out", "uninstall"])
+def test_hidden_runtime_id_is_reserved_until_removed(client, auth, db, lab, hidden_by):
+  first = lab(stored=[_row("ft-held", effort_levels=["ultra"])])
+  original = first.capability_contract
+  if hidden_by == "protocol":
+    first.capability_contract = contract_from_manifest(_manifest(protocol="anthropic_messages"))
+  elif hidden_by == "opt-out":
+    first.capability_contract = contract_from_manifest(_manifest(runtime_models=False))
+  else:
+    first.deleted_at = datetime.now(UTC)
+  db.commit()
+  second = lab(_manifest(slug="other", default="other-base"))
+  assert providers.provider_of_model("ft-held") is None
+  body = {"models": [_row("ft-held")]}
+  url = URL.format(second.id)
+  assert client.put(url, headers=auth, json=body).status_code == 409
+  first.capability_contract = original
+  first.deleted_at = None
+  db.commit()
+  providers.sync_app_model_providers("", force=True)
+  assert providers.provider_of_model("ft-held") == f"app-{first.id}"
+  removed = client.patch(URL.format(first.id), headers=auth, json={"remove": ["ft-held"]})
+  assert removed.status_code == 200
+  assert client.put(url, headers=auth, json=body).status_code == 200
+  assert providers.provider_of_model("ft-held") == f"app-{second.id}"
+
+
+def test_inert_broker_does_not_reserve_ids_but_live_catalogue_does(client, auth, lab):
+  manifest = _manifest(slug="identity", default="legacy-only", runtime_models=None)
+  manifest["permissions"] = {"identity_manage": True}
+  manifest["model_provider"].pop("secret_name")
+  manifest["model_provider"].update({
+    "transport": "identity_broker", "base_url": "http://127.0.0.1:8765/v1",
+  })
+  lab(manifest)
+  url = URL.format(lab().id)
+  live = providers.DEFAULT_MODELS["mobius"]
+  assert client.put(url, headers=auth, json={"models": [_row(live)]}).status_code == 409
+  assert client.put(url, headers=auth, json={"models": [_row("legacy-only")]}).status_code == 200
+
+
+@pytest.fixture
+def offline_picker(monkeypatch):
+  async def empty(_data_dir):
+    return []
+
+  for pid in ("claude", "codex", "mobius"):
+    monkeypatch.setattr(providers.PROVIDERS[pid], "fetch_models", empty)
+  providers.invalidate_model_cache()
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_picker_recovers_from_failed_post_commit_load(
+  client, auth, lab, monkeypatch, offline_picker, failures,
+):
+  app = lab(stored=[_row("ft-gone")])
+  real_read = providers._read_app_model_declarations
+
+  def read():
+    nonlocal failures
+    if failures:
+      failures -= 1
+      return None
+    return real_read()
+
+  monkeypatch.setattr(providers, "_read_app_model_declarations", read)
+  removed = client.patch(URL.format(app.id), headers=auth, json={"remove": ["ft-gone"]})
+  assert removed.status_code == 200 and removed.json()["models"] == []
+  if failures:
+    # A failed picker load must trigger the shell's ordinary read retry.
+    assert client.get("/api/models", headers=auth).status_code == 503
+  listed = client.get("/api/models", headers=auth)
+  assert listed.status_code == 200
+  assert [row["id"] for row in listed.json()["providers"][f"app-{app.id}"]] == ["ft-base"]
+
+
+def test_refresh_returns_new_broker_owner_without_shadowed_app_row(
+  client, auth, lab, monkeypatch, offline_picker,
+):
+  app = lab(stored=[_row("flow-shared")])
+  mobius = providers.PROVIDERS["mobius"]
+
+  async def discover(_data_dir):
+    mobius._publish_catalogue(mobius._validate_catalogue(_mobius_catalogue("flow-shared")))
+    return mobius.declaration["models"]
+
+  monkeypatch.setattr(mobius, "fetch_models", discover)
+  listing = client.get("/api/models?refresh=true", headers=auth).json()["providers"]
+  assert [row["id"] for row in listing["mobius"]] == ["flow-shared"]
+  assert [row["id"] for row in listing[f"app-{app.id}"]] == ["ft-base"]
+
+
+@pytest.mark.asyncio
+async def test_in_flight_picker_read_cannot_cache_a_removed_model(
+  client, auth, lab, monkeypatch, offline_picker,
+):
+  app = lab(stored=[_row("ft-gone")])
+  provider_id = f"app-{app.id}"
+  real_entries = providers._live_model_entries
+  writes = []
+
+  def remove_after_read(pid, rows):
+    entries = real_entries(pid, rows)
+    if pid == provider_id and not writes:
+      writes.append(client.patch(URL.format(app.id), headers=auth, json={"remove": ["ft-gone"]}))
+    return entries
+
+  monkeypatch.setattr(providers, "_live_model_entries", remove_after_read)
+  data_dir = get_settings().data_dir
+  await providers.list_models(data_dir)
+  assert writes[0].status_code == 200
+  listed = await providers.list_models(data_dir)
+  assert [row["id"] for row in listed[provider_id]] == ["ft-base"]

@@ -132,8 +132,8 @@ def change_runtime_models(
     except ManifestContractError as exc:
       raise RuntimeModelsRefused(422, str(exc)) from exc
     claimed = fresh_ids - {row["id"] for row in stored}
-    if clash := sorted(claimed & _ids_owned_elsewhere(db, app_id)):
-      raise RuntimeModelsRefused(409, f"Another model provider already offers {', '.join(clash)}.")
+    if claimed and (clash := sorted(claimed & _ids_owned_elsewhere(db, app_id))):
+      raise RuntimeModelsRefused(409, f"Another model provider already holds {', '.join(clash)}.")
     rows = [row if row in stored else canonical_model_row(row) for row in rows]
     # Not an app change: keep ``updated_at``, which versions the app's bundle
     # and would otherwise reload its open frames.
@@ -175,9 +175,20 @@ def _ids_owned_elsewhere(db: Session, app_id: int) -> set[str]:
   from app import providers
 
   owned = providers._declared_model_ids(("claude", "codex", "mobius", "gemini"))
-  for other_id, declaration, _scope, added in providers._usable_app_model_declarations(db):
-    if other_id != app_id:
-      owned.update(row["id"] for row in (*declaration["models"], *added))
+  for app, declaration, _scope in providers._usable_app_model_rows(db):
+    if app.id != app_id:
+      owned.update(row["id"] for row in declaration["models"])
+  # Unlike declarations, added ids remain reserved while hidden, even
+  # during a reversible uninstall. Restoring an app must not evict a model
+  # another app successfully registered in the meantime.
+  retained = db.query(models.App.runtime_models).filter(
+    models.App.id != app_id, models.App.runtime_models.is_not(None),
+  )
+  for (stored,) in retained:
+    owned.update(
+      row["id"] for row in _stored_rows(stored)
+      if isinstance(row, dict) and isinstance(row.get("id"), str)
+    )
   return owned
 
 

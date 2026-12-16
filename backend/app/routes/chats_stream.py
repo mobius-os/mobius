@@ -67,7 +67,7 @@ from app.providers import (
   _load_agent_settings,
   effective_agent_settings,
   owner_default_provider,
-  provider_of_model,
+  saved_chat_provider,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -496,7 +496,7 @@ def _next_execution_provider(db: Session, chat: models.Chat) -> str:
   chat_settings = coerce_agent_settings(chat.agent_settings_json) or {}
   model = chat_settings.get("model")
   if isinstance(model, str) and model.strip():
-    return provider_of_model(model, preferred=provider) or provider
+    return saved_chat_provider(model, provider)
   # StartTurn alone re-reads the owner's latest provider for a pristine owner
   # chat. Queued, draining, app-owned, and already-started chats keep their
   # durable provider, so the model check must evaluate against that same value.

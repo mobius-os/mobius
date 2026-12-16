@@ -550,17 +550,13 @@ async def list_model_registry(
   the model-picker preference projection is also read-only for apps.
   """
   data_dir = get_app_settings().data_dir
-  registry = await providers.list_models(data_dir, force_refresh=refresh)
-  defaults = {pid: model for pid, model in providers.DEFAULT_BACKGROUND_MODELS.items()
-              if pid in registry and model and pid != "mobius"}
-  replacements = {}
-  if "mobius" in registry:
-    snapshot = providers.PROVIDERS["mobius"].registry_snapshot()
-    registry["mobius"] = snapshot["models"]
-    if snapshot["default"]:
-      defaults["mobius"] = snapshot["default"]
-    replacements["mobius"] = snapshot["replacements"]
-  return ModelRegistryResponse(providers=registry, defaults=defaults, replacements=replacements)
+  registry = await providers.model_registry_snapshot(data_dir, force_refresh=refresh)
+  if not registry.app_models_current:
+    # Let the picker's bounded read retry run instead of caching stale rows.
+    raise HTTPException(503, "The model list could not be refreshed. Please retry.")
+  return ModelRegistryResponse(
+    providers=registry.models, defaults=registry.defaults, replacements=registry.replacements,
+  )
 
 
 owner_router = APIRouter(prefix="/api/owner", tags=["owner"])

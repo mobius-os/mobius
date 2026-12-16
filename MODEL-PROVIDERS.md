@@ -137,8 +137,11 @@ ones, declared models first, then added ones.
   `manifest_contract.validate_model_rows`); an optional field sent as `null`
   is stored as left out. A new or changed row may not repeat a declared
   model's id (422), and an id the app did not already store may not be one
-  another provider declares or added (409, read inside the write). A stored
-  row carried over unchanged is kept as it is. At most 64 added rows (422).
+  another provider declares or added (409, read inside the write). The live
+  Möbius catalogue counts, not an inert broker manifest. A stored row
+  continues to reserve its id against new runtime claims while hidden, even
+  during a reversible uninstall. Removing the row or purging the app releases
+  the claim. At most 64 added rows (422).
 - **Callers**: the app's own token (frame, service `APP_TOKEN`, or job) and the
   owner's signed-in session. Another app, an agent or helper (also through an
   app token it minted), an app's confined agent, and a shared-browser guest
@@ -154,6 +157,9 @@ ones, declared models first, then added ones.
 - **Registry**: a write refreshes the registry and tells open pickers
   (`model_providers_changed`); other readers see it within the usual second,
   and a slower read that started before the write never replaces it.
+  If a read fails after a commit, the write still succeeds. The next picker
+  request reloads the rows; another failure returns a retryable 503 rather
+  than reporting an outdated list as current.
   Each load re-checks the stored rows, so an update that drops the flag stops
   serving them and one that changes the protocol skips rows its effort scale
   no longer allows (they stay stored and are served again if it changes
@@ -161,7 +167,8 @@ ones, declared models first, then added ones.
   catalogue included, so a row whose id another provider later claims is
   skipped alone and never evicts that provider. A removed model behaves like
   one an update dropped: chats that chose it keep the choice and ask for a
-  current model before their next turn.
+  current model before their next turn, even if a different provider now
+  offers the same id.
 
 The Möbius subscription models are not an app declaration. The built-in
 `mobius` provider reads `GET /v1/models` through the local identity broker;

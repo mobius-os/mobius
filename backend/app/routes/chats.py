@@ -1016,9 +1016,7 @@ def _chat_detail_response(
   _has_assistant_turns = any(m.get("role") == "assistant" for m in coordinates)
   _chat_model = (settings_obj or {}).get("model")
   if isinstance(_chat_model, str) and _chat_model.strip():
-    provider = providers.provider_of_model(
-      _chat_model, preferred=chat.provider or "claude",
-    ) or chat.provider or "claude"
+    provider = providers.saved_chat_provider(_chat_model, chat.provider or "claude")
   elif _has_assistant_turns:
     provider = chat.provider or "claude"
   else:

@@ -576,10 +576,14 @@ def effective_agent_settings(
       if v is None:
         continue
       merged[k] = v
-  if prov in PROVIDERS:
-    merged["model"], merged["effort"] = PROVIDERS[prov].resolve_selection(
+  adapter = PROVIDERS.get(prov)
+  if adapter is not None:
+    merged["model"], merged["effort"] = adapter.resolve_selection(
       merged["model"], merged["effort"],
     )
+  elif prov.startswith("app-"):
+    # Unlike a cold native catalogue, a missing app cannot accept any id.
+    merged["model"], merged["effort"] = None, None
   return merged
 
 
@@ -1296,15 +1300,16 @@ class MobiusProvider(BaseProvider):
 
   def _publish_catalogue(self, declaration: dict[str, Any]) -> None:
     global _app_provider_sync_at
-    self.declaration = declaration
-    # The next registry read reprojects the app providers against these ids,
-    # so a model an app added at runtime with one of them stops being served.
-    _app_provider_sync_at = 0.0
-    self.switch_efforts = frozenset(
-      effort for model in declaration["models"] for effort in model["effort_levels"]
-    )
-    DEFAULT_MODELS["mobius"] = declaration["default_model"]
-    DEFAULT_BACKGROUND_MODELS["mobius"] = declaration["default_model"]
+    with _app_provider_apply_lock:
+      self.declaration = declaration
+      # The next registry read reprojects the app providers against these ids,
+      # so a model an app added at runtime with one of them stops being served.
+      _app_provider_sync_at = 0.0
+      self.switch_efforts = frozenset(
+        effort for model in declaration["models"] for effort in model["effort_levels"]
+      )
+      DEFAULT_MODELS["mobius"] = declaration["default_model"]
+      DEFAULT_BACKGROUND_MODELS["mobius"] = declaration["default_model"]
 
   def _clear_catalogue(self) -> None:
     _model_registry_cache.pop("mobius", None)
@@ -1905,15 +1910,15 @@ _app_provider_sync_at = 0.0
 _app_provider_refresh_lock = asyncio.Lock()
 # Loads are numbered as their read starts. The synchronous refresh after a
 # write (app_runtime_models) and the async off-loop refresh can finish out of
-# order; a load numbered below the last applied one read older rows, so it is
-# discarded rather than applied over newer ones or counted as fresh.
+# order. Even a failed post-write read fences older loads: none of them
+# can vouch for the committed rows.
 _app_provider_load_numbers = itertools.count(1)
 _app_provider_applied_load = 0
 _app_provider_apply_lock = threading.Lock()
 
 
 def _app_providers_fresh() -> bool:
-  return time.monotonic() - _app_provider_sync_at < 1.0
+  return _app_provider_sync_at != 0.0 and time.monotonic() - _app_provider_sync_at < 1.0
 
 
 def sync_app_model_providers(data_dir: str, *, force: bool = False) -> None:
@@ -1948,8 +1953,7 @@ def _apply_app_model_load(load: int, declarations: list[tuple[Any, dict, str, li
   with _app_provider_apply_lock:
     if load < _app_provider_applied_load:
       return
-    if declarations is not None:
-      _app_provider_applied_load = load
+    _app_provider_applied_load = load
     _apply_app_model_declarations(declarations)
 
 
@@ -1973,6 +1977,8 @@ def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dic
     for app in query.all()
     if isinstance(app.capability_contract, dict)
     and isinstance(app.capability_contract.get("model_provider"), dict)
+    # Legacy Möbius · You manifests neither serve nor reserve broker ids.
+    and app.capability_contract["model_provider"].get("transport") != "identity_broker"
     and not app_consent.dormant(app)
   ]
 
@@ -2034,8 +2040,8 @@ def _apply_app_model_declarations(
 ) -> None:
   """Apply one completed load; a failed read keeps the current registry."""
   global _app_provider_sync_at
-  _app_provider_sync_at = time.monotonic()
   if declarations is None:
+    _app_provider_sync_at = 0.0
     return
   next_ids: set[str] = set()
   accepted: list[tuple[Any, dict, str, list]] = []
@@ -2045,11 +2051,6 @@ def _apply_app_model_declarations(
   # timing and an app update cannot evict a live provider and orphan its chats.
   claimed_models = _declared_model_ids(("claude", "codex", "mobius", "gemini"))
   for app_id, declaration, consent_scope, runtime_rows in declarations:
-    # Installed Möbius · You copies still declare the broker transport; the
-    # platform's own catalogue is the Möbius provider, so the declaration is
-    # inert rather than a second app-NNN provider (see manifest_contract).
-    if declaration.get("transport") == "identity_broker":
-      continue
     provider_id = f"app-{app_id}"
     models = declaration.get("models", [])
     if not isinstance(models, list) or not models:
@@ -2077,18 +2078,15 @@ def _apply_app_model_declarations(
     if (not isinstance(current, AppModelProvider) or current.accepted_declaration != declaration
         or current.runtime_models != added or current.consent_scope != consent_scope):
       PROVIDERS[provider_id] = AppModelProvider(app_id, declaration, consent_scope, added)
-      _model_registry_cache.pop(provider_id, None)
     DEFAULT_MODELS[provider_id] = declaration["default_model"]
     DEFAULT_BACKGROUND_MODELS[provider_id] = declaration["default_model"]
-    _model_registry_locks.setdefault(provider_id, asyncio.Lock())
   for provider_id in _app_provider_ids - next_ids:
     PROVIDERS.pop(provider_id, None)
     DEFAULT_MODELS.pop(provider_id, None)
     DEFAULT_BACKGROUND_MODELS.pop(provider_id, None)
-    _model_registry_cache.pop(provider_id, None)
-    _model_registry_locks.pop(provider_id, None)
   _app_provider_ids.clear()
   _app_provider_ids.update(next_ids)
+  _app_provider_sync_at = time.monotonic()
 
 
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
@@ -2199,6 +2197,19 @@ def provider_of_model(
     if model in known_model_ids(provider_id):
       return provider_id
   return None
+
+
+def saved_chat_provider(model: str, provider: str) -> str:
+  """An app selection names an endpoint, not just a model id.
+
+  Keep the saved provider even after removal. effective_agent_settings then
+  rejects the unavailable pair rather than sending to a new owner of the id.
+  Native models still repair a stale provider on older chats.
+  """
+  resolved = provider_of_model(model, preferred=provider) or provider
+  if provider.startswith("app-") or resolved.startswith("app-"):
+    return provider
+  return resolved
 
 
 def owner_default_provider(
@@ -3158,33 +3169,16 @@ async def _fetch_model_entries(
     return provider_id, entries
 
 
-async def list_models(
-  data_dir: str,
-  force_refresh: bool = False,
+async def _discover_models(
+  data_dir: str, force_refresh: bool,
 ) -> dict[str, list[dict[str, Any]]]:
-  """Returns `{provider_id: [{id, label, provider, available}, ...]}`.
-
-  Cache TTL is 5 minutes per provider; an expired catalog is served
-  at once while one background refresh replaces it, so only a provider
-  with no cached catalog blocks its caller. On upstream failure for a
-  given provider we keep its last live catalog, or serve KNOWN_MODELS
-  for THAT provider (the live data from the other provider still flows). `force_refresh=True`
-  bypasses the cache — used by the manage-models modal's refresh
-  button so the user can pull a just-released model on demand.
-
-  Never raises — a failure on both providers still returns the full
-  KNOWN_MODELS fallback for both.
-  """
-
-  await refresh_app_model_providers(data_dir, force=force_refresh)
-
+  """Discover upstream catalogues, retaining each provider's offline fallback."""
   # Serve cached reads (fresh or stale, unless forced) without taking a
-  # lock. Only providers with no catalog go through _fetch_model_entries
-  # on this request.
+  # lock. Only cold and explicitly refreshed providers wait for discovery.
   result: dict[str, list[dict[str, Any]]] = {}
   cold: list[str] = []
-  for provider_id in PROVIDERS:
-    if not provider_selectable(data_dir, provider_id):
+  for provider_id, provider in list(PROVIDERS.items()):
+    if isinstance(provider, AppModelProvider) or not provider_selectable(data_dir, provider_id):
       continue
     hit = None if force_refresh else _served_model_entries(data_dir, provider_id)
     if hit is not None:
@@ -3204,6 +3198,57 @@ async def list_models(
       result[pid] = entries
 
   return result
+
+
+@dataclass(frozen=True)
+class ModelRegistrySnapshot:
+  models: dict[str, list[dict[str, Any]]]
+  defaults: dict[str, str]
+  replacements: dict[str, dict[str, str]]
+  app_models_current: bool
+
+
+async def model_registry_snapshot(
+  data_dir: str, force_refresh: bool = False,
+) -> ModelRegistrySnapshot:
+  """Capture picker rows and selection metadata from one registry version."""
+  # Broker validation needs current app declarations, but discovery itself
+  # can take ownership of an added id. Reproject before taking the snapshot.
+  await refresh_app_model_providers(data_dir, force=force_refresh)
+  previous = PROVIDERS["mobius"].declaration
+  models = await _discover_models(data_dir, force_refresh)
+  if PROVIDERS["mobius"].declaration is not previous:
+    await refresh_app_model_providers(data_dir)
+
+  with _app_provider_apply_lock:
+    current = _app_provider_sync_at != 0.0
+    apps = [(pid, provider) for pid, provider in PROVIDERS.items()
+            if isinstance(provider, AppModelProvider)]
+    defaults = DEFAULT_BACKGROUND_MODELS.copy()
+    broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
+
+  replacements = {}
+  if broker is not None:
+    models["mobius"] = broker["models"]
+    defaults["mobius"] = broker["default"]
+    replacements["mobius"] = broker["replacements"]
+  # App rows are already in memory. A second cache could publish a stale
+  # entry after a concurrent removal and outlive the adapter that supplied it.
+  for pid, provider in apps:
+    if provider_selectable(data_dir, pid):
+      models[pid] = _live_model_entries(pid, provider.declaration["models"])
+  return ModelRegistrySnapshot(
+    models, {pid: mid for pid, mid in defaults.items() if pid in models and mid},
+    replacements, current,
+  )
+
+
+async def list_models(
+  data_dir: str,
+  force_refresh: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+  """Best-effort provider rows, keeping the last catalogue on a read failure."""
+  return (await model_registry_snapshot(data_dir, force_refresh)).models
 
 
 async def model_supports_effort(
