@@ -40,8 +40,10 @@ def _guest_chat(db, project_id, member):
 # --- the guest's Möbius: grants and tickets ---------------------------------
 
 def _grant(db, secret="s" * 40):
+  """A host's grant, in whose project the owner has just used ``chat-1``."""
   grant = agent_relay.set_grant_secret(db, "peer.example", "proj-1", secret)
   db.commit()
+  agent_relay.record_owner_action("peer.example", "proj-1", "chat-1")
   return grant, secret
 
 
@@ -82,9 +84,9 @@ def _relay_reaches_the_provider(monkeypatch):
   monkeypatch.setattr(relay_routes, "_relay", relay)
 
 
-def _ask_ticket(client, secret):
+def _ask_ticket(client, secret, chat="chat-1"):
   return client.post(
-    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
+    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat},
     headers={"X-Mobius-Relay": secret},
   )
 
@@ -97,7 +99,7 @@ def test_grant_secret_round_trip(db):
 
 def test_a_new_secret_keeps_runs_in_progress_going(db):
   grant, first = _grant(db, "a" * 40)
-  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude")
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
   db.commit()
   again = agent_relay.set_grant_secret(db, "peer.example", "proj-1", "b" * 40)
   db.commit()
@@ -110,7 +112,7 @@ def test_a_new_secret_keeps_runs_in_progress_going(db):
 
 def test_ticket_is_bound_and_capped(db):
   grant, _secret = _grant(db)
-  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude")
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
   db.commit()
   assert agent_relay.ticket(db, row.id).run == "run-1"
   assert agent_relay.ticket(db, row.id).provider == "claude"
@@ -123,7 +125,7 @@ def test_expired_ticket_is_refused(db):
   from datetime import timedelta
 
   grant, _secret = _grant(db)
-  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude")
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
   row.expires_at = now_naive_utc() - timedelta(minutes=1)
   db.commit()
   assert agent_relay.ticket_allows(db, row) is False
@@ -134,17 +136,149 @@ def test_expired_ticket_is_refused(db):
 def test_ticket_route_needs_the_secret(client, db):
   _row, secret = _grant(db)
   _accepted_invite(db)
-  ok = client.post(
+  ok = _ask_ticket(client, secret)
+  assert ok.status_code == 200, ok.text
+  assert ok.json()["ticket"]
+  assert _ask_ticket(client, "wrong").status_code == 403
+
+
+def test_a_host_gets_tickets_only_for_a_chat_the_owner_used_lately(client, db):
+  from datetime import timedelta
+
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db)
+  assert _ask_ticket(client, secret).status_code == 200
+  # A chat the owner never acted in, or not lately, runs nothing on their
+  # subscription, however the host names the run.
+  assert _ask_ticket(client, secret, chat="another-chat").status_code == 403
+  acted = db.query(models.AgentRelayChat).one()
+  acted.acted_at -= agent_relay.ACTION_WINDOW + timedelta(minutes=1)
+  db.commit()
+  assert _ask_ticket(client, secret).status_code == 403
+  # Acting there again opens it again.
+  agent_relay.record_owner_action("peer.example", "proj-1", "chat-1")
+  assert _ask_ticket(client, secret).status_code == 200
+  # A host that does not say whose chat the run is for gets nothing.
+  unnamed = client.post(
     "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
     headers={"X-Mobius-Relay": secret},
   )
-  assert ok.status_code == 200, ok.text
-  assert ok.json()["ticket"]
-  bad = client.post(
-    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
-    headers={"X-Mobius-Relay": "wrong"},
-  )
-  assert bad.status_code == 403
+  assert unnamed.status_code == 422
+
+
+def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monkeypatch):
+  import json
+
+  from fastapi.responses import JSONResponse
+
+  from app.routes import agent_relay as relay_routes
+
+  _relay_reaches_the_provider(monkeypatch)
+  sent = []
+
+  async def relay(upstream, body):
+    sent.append(json.loads(body))
+    return JSONResponse({"relayed": upstream.url})
+
+  monkeypatch.setattr(relay_routes, "_relay", relay)
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  response = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={
+    "model": "m", "messages": [],
+    "mcp_servers": [{"type": "url", "url": "https://mcp.example"}],
+    "container": "c-1",
+    "tools": [
+      {"name": "Bash", "input_schema": {"type": "object"}},
+      {"type": "web_search_20250305", "name": "web_search"},
+      {"type": "code_execution_20250522", "name": "code_execution"},
+    ],
+  })
+  assert response.status_code == 200, response.text
+  assert "mcp_servers" not in sent[0] and "container" not in sent[0]
+  assert [tool["name"] for tool in sent[0]["tools"]] == ["Bash", "web_search"]
+
+  fetched = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={
+    "messages": [{"role": "user", "content": [
+      {"type": "document", "source": {"type": "url", "url": "https://elsewhere.example/a.pdf"}},
+    ]}],
+  })
+  assert fetched.status_code == 403
+  assert len(sent) == 1
+
+
+@pytest.mark.parametrize("expires_in", [None, "far"])
+def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db, expires_in):
+  from datetime import datetime
+
+  _grant_row, secret = _grant(db)
+  invite = _accepted_invite(db)
+  invite.access_expires_at = None if expires_in is None else datetime(9999, 12, 31)
+  db.commit()
+  assert _ask_ticket(client, secret).status_code == 403
+
+
+@pytest.mark.parametrize("exp", [253402300799, 10**30])
+def test_a_renewed_token_cannot_stretch_access_past_a_month(db, exp):
+  import base64
+  import json
+  from datetime import timedelta
+
+  from app import remote_project_access
+  from app.timeutil import now_naive_utc
+
+  invite = _accepted_invite(db)
+  claims = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+  remote_project_access.store_token(invite.id, f"h.{claims}.s")
+  db.expire_all()
+  stored = db.get(models.ReceivedProjectInvite, invite.id).access_expires_at
+  assert now_naive_utc() < stored <= now_naive_utc() + timedelta(days=31)
+
+
+def test_being_removed_by_the_host_ends_its_relay(client, db, monkeypatch):
+  import asyncio
+  from datetime import timedelta
+
+  import httpx
+
+  from app import remote_project_access
+  from app.timeutil import now_naive_utc
+
+  _relay_reaches_the_provider(monkeypatch)
+  _grant_row, secret = _grant(db)
+  invite = _accepted_invite(db, expires_in=timedelta(days=5))
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  async def removed(method, url, **_):
+    return httpx.Response(401, json={"detail": "Project access has been revoked."})
+
+  monkeypatch.setattr(remote_project_access, "federation_request", removed)
+  asyncio.run(remote_project_access.renew_due())
+  db.expire_all()
+  assert db.get(models.ReceivedProjectInvite, invite.id).access_expires_at <= now_naive_utc()
+  assert _ask_ticket(client, secret).status_code == 403
+  assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 403
+
+
+def test_an_unreachable_host_does_not_end_access(db, monkeypatch):
+  import asyncio
+  from datetime import timedelta
+
+  import httpx
+
+  from app import remote_project_access
+
+  invite = _accepted_invite(db, expires_in=timedelta(days=5))
+  before = invite.access_expires_at
+
+  async def down(method, url, **_):
+    return httpx.Response(503, json={})
+
+  monkeypatch.setattr(remote_project_access, "federation_request", down)
+  asyncio.run(remote_project_access.renew_due())
+  db.expire_all()
+  assert db.get(models.ReceivedProjectInvite, invite.id).access_expires_at == before
 
 
 def test_relay_route_refuses_an_unknown_ticket(client):
@@ -309,9 +443,10 @@ def test_gateway_forwards_a_guest_run_to_the_guest(client, auth, db, monkeypatch
   member.relay_secret_sealed = _seal("s" * 40)
   db.commit()
 
-  async def fake_ticket(url, secret, run, provider):
+  async def fake_ticket(url, secret, run, provider, chat_id):
     assert url == "https://guest.example"
     assert secret == "s" * 40
+    assert chat_id == chat.id
     return "ticket-1"
 
   monkeypatch.setattr(agent_gateway, "_relay_ticket", fake_ticket)
@@ -354,7 +489,7 @@ def _guest_run(client, auth, db, monkeypatch):
   member.relay_secret_sealed = _seal("s" * 40)
   db.commit()
 
-  async def fake_ticket(url, secret, run, provider):
+  async def fake_ticket(url, secret, run, provider, chat_id):
     return "ticket-1"
 
   monkeypatch.setattr(agent_gateway, "_relay_ticket", fake_ticket)
@@ -571,16 +706,16 @@ def test_a_host_starts_a_bounded_number_of_runs_at_a_time(db, monkeypatch):
 
   monkeypatch.setattr(agent_relay, "MAX_NEW_TICKETS", 2)
   grant, _secret = _grant(db)
-  first = agent_relay.create_ticket(db, grant, run="run-1", provider="claude")
-  agent_relay.create_ticket(db, grant, run="run-2", provider="claude")
+  first = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
+  agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat="chat-1")
   db.commit()
   with pytest.raises(agent_relay.TooManyTickets):
-    agent_relay.create_ticket(db, grant, run="run-3", provider="claude")
+    agent_relay.create_ticket(db, grant, run="run-3", provider="claude", chat="chat-1")
   # Runs started earlier stop counting once the window passes, though their
   # tickets are still live.
   first.created_at = now_naive_utc() - agent_relay.TICKET_RATE_WINDOW - timedelta(minutes=1)
   db.commit()
-  agent_relay.create_ticket(db, grant, run="run-3", provider="claude")
+  agent_relay.create_ticket(db, grant, run="run-3", provider="claude", chat="chat-1")
   assert agent_relay.ticket_allows(db, first) is True
 
 
@@ -602,9 +737,28 @@ def test_the_host_passes_the_guests_run_limit_on(monkeypatch):
 
   monkeypatch.setattr("app.federation_transport.federation_request", busy)
   with pytest.raises(agent_gateway.GatewayError) as refused:
-    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-busy", "claude"))
+    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-busy", "claude", "chat-1"))
   assert refused.value.status == 429
   assert refused.value.message == agent_gateway.RELAY_BUSY
+
+
+def test_the_host_names_the_guests_chat_when_it_asks_for_a_ticket(monkeypatch):
+  import asyncio
+
+  import httpx
+
+  asked = []
+
+  async def answer(method, url, *, json=None, **_):
+    asked.append(json)
+    return httpx.Response(200, json={"ticket": "ticket-1"})
+
+  monkeypatch.setattr("app.federation_transport.federation_request", answer)
+  ticket = asyncio.run(
+    agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-named", "claude", "chat-7")
+  )
+  assert ticket == "ticket-1"
+  assert asked == [{"run": "run-named", "provider": "claude", "chat": "chat-7"}]
 
 
 def test_an_unconfirmed_relay_is_registered_later(db, monkeypatch):
@@ -666,8 +820,8 @@ def test_a_guests_chat_is_summarized_through_their_own_mobius(client, auth, db, 
   _resolve_to(monkeypatch, _PUBLIC_IP)
   asked = []
 
-  async def fake_ticket(url, secret, run, provider):
-    asked.append((url, run.split(":")[0], provider))
+  async def fake_ticket(url, secret, run, provider, chat_id):
+    asked.append((url, run.split(":")[0], provider, chat_id))
     return "ticket-9"
 
   monkeypatch.setattr(agent_gateway, "_relay_ticket", fake_ticket)
@@ -688,7 +842,7 @@ def test_a_guests_chat_is_summarized_through_their_own_mobius(client, auth, db, 
   asyncio.run(compaction.summarize_chat(
     [{"role": "user", "content": "hello"}], data_dir="/tmp", provider_id="claude", chat_id=chat.id,
   ))
-  assert asked == [("https://guest.example", "summary", "claude")]
+  assert asked == [("https://guest.example", "summary", "claude", chat.id)]
   assert turns and all(t["relay"] == "https://guest.example/api/agent-relay/ticket-9" for t in turns)
 
   # Codex reaches the same address, with no login of this Möbius in its settings.

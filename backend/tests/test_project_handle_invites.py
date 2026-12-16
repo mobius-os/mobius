@@ -397,6 +397,22 @@ def test_a_malformed_redeem_answer_leaves_the_invitation_pending(client, auth, d
   assert db.get(models.ReceivedProjectInvite, invite_id).status == "pending"
 
 
+@pytest.mark.parametrize("expires_at", ["9999-12-31T00:00:00Z", None])
+def test_a_host_cannot_make_access_last_longer_than_a_month_here(client, auth, db, peers, expires_at):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  peers["me"] = "bob"
+  peers["redeem_answer"] = {
+    "access_token": "t" * 40, "project": {"id": "proj-1"}, "expires_at": expires_at,
+  }
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+  row = db.get(models.ReceivedProjectInvite, invite_id)
+  db.refresh(row)
+  assert row.status == "accepted"
+  assert row.access_expires_at <= now_naive_utc() + timedelta(days=31)
+
+
 def test_the_inbox_is_rate_limited(client, peers):
   url = f"https://{HOST}/project-invite#short"
   codes = [deliver(client, url).status_code for _ in range(31)]

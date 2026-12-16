@@ -206,6 +206,12 @@ def _refuse_provider_fetches(body: dict) -> None:
 
 def prepare_body(key: AgentKey, raw: bytes) -> tuple[bytes, list[str]]:
   """The request body with undeclared provider-run tools removed."""
+  return filter_body(raw, web=provider_web(key.tools))
+
+
+def filter_body(raw: bytes, *, web: bool) -> tuple[bytes, list[str]]:
+  """The request body with every provider-run tool removed but web search
+  when ``web``, and refused when it asks the provider to fetch content."""
   try:
     body = json.loads(raw or b"{}")
   except ValueError as exc:
@@ -213,7 +219,6 @@ def prepare_body(key: AgentKey, raw: bytes) -> tuple[bytes, list[str]]:
   if not isinstance(body, dict):
     raise GatewayError(400, "The request body must be a JSON object.")
   _refuse_provider_fetches(body)
-  web = provider_web(key.tools)
   removed = [field for field in _SERVER_FIELDS if body.pop(field, None) is not None]
   if "tools" in body:
     if not isinstance(body["tools"], list):
@@ -332,9 +337,10 @@ RELAY_BUSY = (
 )
 
 
-async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str | None:
-  """This run's ticket on the guest's Möbius, asked for once per run. Passes
-  the guest's limit on how fast runs start through as a 429 of its own."""
+async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: str) -> str | None:
+  """This run's ticket on the guest's Möbius, asked for once per run of the
+  guest's ``chat``. Passes the guest's limit on how fast runs start through
+  as a 429 of its own."""
   cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
@@ -345,7 +351,7 @@ async def _relay_ticket(url: str, secret: str, run: str, provider: str) -> str |
   try:
     response = await federation_request(
       "POST", f"{url}/api/agent-relay/ticket",
-      json={"run": run, "provider": provider},
+      json={"run": run, "provider": provider, "chat": chat},
       headers={"X-Mobius-Relay": secret}, timeout_seconds=15.0,
     )
   except (FederationTransportError, ValueError, httpx.HTTPError, HTTPException):
@@ -376,7 +382,7 @@ async def _guest_relay(
   if member is None:
     return None
   url, secret = member
-  ticket = await _relay_ticket(url, secret, key.run or key.chat, key.provider)
+  ticket = await _relay_ticket(url, secret, key.run or key.chat, key.provider, key.chat)
   if ticket is None:
     raise GatewayError(
       503, "The guest's Möbius could not start this run's relay."
@@ -414,7 +420,7 @@ async def summary_relay(chat_id: str, provider: str) -> str | None:
     await asyncio.to_thread(validate_url_safe, url)
   except HTTPException as exc:
     raise GatewayError(502, RELAY_UNREACHABLE) from exc
-  ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider)
+  ticket = await _relay_ticket(url, secret, f"summary:{uuid.uuid4()}", provider, chat_id)
   if ticket is None:
     raise GatewayError(503, "The guest's Möbius could not start this summary's relay.")
   return f"{url}/api/agent-relay/{ticket}"

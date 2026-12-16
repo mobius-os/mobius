@@ -173,6 +173,31 @@ def test_the_session_still_reaches_only_its_own_chat(client, auth, db, peers, jo
   assert client.get(f"{root}/chats/{other['id']}", headers=headers).status_code == 403
 
 
+def test_only_a_chat_the_owner_acts_in_can_run_on_their_subscription(client, auth, db, peers, joined):
+  from app import agent_relay
+
+  grant = agent_relay.set_grant_secret(db, HOST, joined["project"], "r" * 40)
+  db.commit()
+  chat_id, root, _session, headers = _open_chat(client, auth, joined)
+
+  def ticket(chat):
+    return client.post(
+      "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat},
+      headers={"X-Mobius-Relay": "r" * 40},
+    ).status_code
+
+  # Opening and reading a chat is not acting in it.
+  client.get(f"{root}/chats/{chat_id}", headers=headers)
+  assert ticket(chat_id) == 403
+  client.post(f"{root}/chats/{chat_id}/messages", headers=headers, json={"content": "hi"})
+  db.expire_all()
+  assert [row.chat_id for row in db.query(models.AgentRelayChat).filter_by(grant_id=grant.id)] == [chat_id]
+  assert ticket(chat_id) == 200
+  other = client.post(f"/api/remote-projects/{joined['invite']}/guest-chats", headers=auth).json()["id"]
+  assert other != chat_id
+  assert ticket(other) == 403
+
+
 def test_a_reply_is_passed_on_as_it_arrives(client, auth, peers, joined):
   root = _root(client, auth, joined["invite"])
   peers["chunks"] = [b"event: delta\ndata: {\"text\": \"Hel\"}\n\n", b"event: delta\ndata: {\"text\": \"lo\"}\n\n"]

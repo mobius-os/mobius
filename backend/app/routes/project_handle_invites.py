@@ -53,7 +53,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models, settled
+from app import agent_relay, auth, models, remote_project_access, settled
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.deps import (
@@ -734,7 +734,7 @@ async def accept_received_invite(
   row.responded_at = now
   row.remote_project_id = access.project.id
   row.access_token_sealed = _seal(access.access_token)
-  row.access_expires_at = _naive_utc(access.expires_at)
+  row.access_expires_at = remote_project_access.access_until(_naive_utc(access.expires_at), now)
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   db.commit()

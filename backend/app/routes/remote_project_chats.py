@@ -30,7 +30,10 @@ the screen around it. And the model picker's three reads (the model list,
 which providers are signed in, and the owner's picker preferences) are
 answered here, never forwarded: the member's runs are paid for by this
 Möbius's own subscription (``agent_relay``), so these are the models they can
-use.
+use. For the same reason, every action the frame posts to one of the owner's
+chats (a message, an answer, a condense) is noted before it is passed on
+(``agent_relay.record_owner_action``): the host may start runs on this
+Möbius's subscription only in a chat its owner acted in lately.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app import models
+from app import agent_relay, models, settled
 from app.config import get_settings
 from app.database import get_db
 from app.deps import get_current_owner, reject_cross_site
@@ -127,6 +130,14 @@ async def _own_answer(suffix: str, request: Request, db: Session) -> dict | None
   return None
 
 
+def _acted_in(method: str, suffix: str) -> str | None:
+  """The chat an owner's action in the frame is about, or None."""
+  segments = suffix.split("/")
+  if method == "POST" and len(segments) > 3 and segments[1] == "chats" and len(segments[2]) <= 64:
+    return segments[2]
+  return None
+
+
 def _own_theme(body: bytes) -> bytes:
   try:
     session = json.loads(body)
@@ -152,6 +163,10 @@ async def forward_chat_call(invite_id: str, key: str, path: str, request: Reques
   body = await request.body()
   if len(body) > MAX_REQUEST_BYTES:
     raise HTTPException(413, "That is too large to send.")
+  chat_id = _acted_in(request.method, suffix)
+  if chat_id:
+    # Before the host hears of it: the run it starts asks for its ticket at once.
+    await settled.run_settled(agent_relay.record_owner_action, remote.host, remote.project_id, chat_id)
   headers = {name: request.headers[name] for name in _REQUEST_HEADERS if name in request.headers}
   # Pass the body on exactly as it arrives; this Möbius compresses for the
   # browser itself.

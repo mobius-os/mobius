@@ -1771,6 +1771,21 @@ class AgentRelayTicket(Base):
   expires_at = Column(DateTime, nullable=False)
 
 
+class AgentRelayChat(Base):
+  """When this Möbius last passed its owner's own action on to one of their
+  chats in a host's project: the host may start runs in that chat on the
+  owner's subscription only soon after (``agent_relay.create_ticket``)."""
+
+  __tablename__ = "agent_relay_chats"
+
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  chat_id = Column(String(64), primary_key=True)
+  acted_at = Column(DateTime, nullable=False)
+
+
 class ProjectInvite(Base):
   """A one-use invitation; only its secret digest is stored."""
 
