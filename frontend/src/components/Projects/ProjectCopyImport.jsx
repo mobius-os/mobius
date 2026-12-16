@@ -45,7 +45,7 @@ export default function ProjectCopyImport({ url, onImported, onClose }) {
         <details><summary>{preview.data.files.length} files · {copyByteLabel(preview.data.total_bytes)}</summary><div className="project-copy__files">{preview.data.files.map(file => <div key={file.path}><span>{file.path}</span><small>{copyByteLabel(file.size)}</small></div>)}</div></details>
         {preview.data.copy_warning && <p className="project-copy__warning">{preview.data.copy_warning}</p>}
         <p>You’ll get a new project, separate from the original. Changes won’t be shared in either direction. No GitHub account needed.</p>
-        <p className="project-copy__boundary">Only save projects from someone you trust. Saving copies the files; it does not run or install them. Review them before building or running anything.</p>
+        <p className="project-copy__boundary">Only save projects from someone you trust. Saving copies the files; it does not run or install them. Review them before building or running anything. Any instructions or skills it has for agents stay off until you turn them on in its Settings.</p>
         {error && <p className="project-copy__error" role="alert">{error} Try saving again to recover this same copy, without creating a duplicate.</p>}
         <div className="project-copy__actions"><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button className="project-copy__primary" type="submit" disabled={busy || !(name ?? preview.data.name).trim()}>{busy ? 'Saving your copy…' : 'Save my copy'}</button></div>
       </form>}
