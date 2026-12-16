@@ -1718,8 +1718,7 @@ export const api = {
     // sandboxed srcDoc). The owner token is NEVER placed in a URL a sandboxed
     // artifact could read from window.location.
     // `no-cache` revalidates every read: a rebuild rewrites the same output
-    // path (the server also sends `private, no-cache`). An unchanged file
-    // still costs only a 304.
+    // path (the server also sends `private, no-cache`).
     artifactOutput: (projectId, artifactId, path, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/output/${path.split('/').map(encodeURIComponent).join('/')}`,
       { signal, cache: 'no-cache' },

@@ -693,8 +693,9 @@ _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 # Built artifact output is project-member-authored. The shell never navigates
 # to it: it fetches the bytes with the owner's Bearer header (pdfjs for a PDF,
 # a sandboxed srcDoc for a website), so this policy never constrains the in-app
-# preview. It governs the URL opened as a document (a link, a new tab, a cached
-# copy), where the `sandbox` directive (WITHOUT allow-same-origin) keeps the
+# preview. It governs the URL opened as a document (the route authenticates by
+# header only, so in practice a stored copy of a Bearer read), where the
+# `sandbox` directive (WITHOUT allow-same-origin) keeps the
 # page's scripts at an opaque origin, away from the shell origin's
 # localStorage/cookies/owner token. It is set HERE rather than on the route
 # because this middleware is authoritative for CSP — it strips any route-set

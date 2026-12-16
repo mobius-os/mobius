@@ -3757,9 +3757,9 @@ def serve_project_artifact_output(
   # The per-response CSP for this namespace (the exact policy the spec gives) is
   # applied authoritatively by main._SecurityHeadersMiddleware — it strips any
   # CSP a route sets, so setting it here would be dead. See _ARTIFACT_OUTPUT_CSP.
-  # `no-cache` makes every reuse revalidate, and only the shell's Bearer fetch
-  # authenticates; a rebuild rewrites the same path, and a stored copy must
-  # never open from the cache as a document.
+  # `no-cache` makes every reuse go back to the server, where only the shell's
+  # Bearer fetch authenticates; a rebuild rewrites the same path, and a stored
+  # copy must never open from the cache as a document.
   try:
     return AnchoredFileResponse(
       file_fd, media_type=media_type,
