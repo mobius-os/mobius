@@ -690,20 +690,18 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
+# Built artifact output is project-member-authored. The shell never navigates
+# to it: it fetches the bytes with the owner's Bearer header (pdfjs for a PDF,
+# a sandboxed srcDoc for a website), so this policy never constrains the in-app
+# preview. It governs the URL opened as a document (a link, a new tab, a cached
+# copy), where the `sandbox` directive (WITHOUT allow-same-origin) keeps the
+# page's scripts at an opaque origin, away from the shell origin's
+# localStorage/cookies/owner token. It is set HERE rather than on the route
+# because this middleware is authoritative for CSP — it strips any route-set
+# value — so the only place a route's intended policy can reach the wire is
+# this namespace table. Must be enforcing, never Report-Only.
 _ARTIFACT_OUTPUT_CSP = (
+  "sandbox allow-scripts; "
   "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
   "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
   "frame-ancestors 'self'"

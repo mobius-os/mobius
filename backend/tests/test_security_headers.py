@@ -544,3 +544,13 @@ def test_app_service_documents_run_only_at_an_opaque_origin():
     "/api/app-services/svc/page", "/api/services/svc/page", "/api/apps/7/service/page",
   ):
     assert _headers(path).get("content-security-policy") == _PUBLISHED_SITE_CSP
+
+
+def test_artifact_output_sandbox_rides_every_response_on_its_path():
+  # The output route authenticates by header only, so an unauthenticated
+  # direct open gets an error; that response must still carry the sandbox.
+  csp = _headers("/api/projects/p1/artifacts/site/output/index.html").get(
+    "content-security-policy",
+  )
+  assert csp.startswith("sandbox allow-scripts;")
+  assert "allow-same-origin" not in csp
