@@ -641,6 +641,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			};
 		});
 	}
+	function hasPendingWrite(path) {
+		return withStore(STORE, "readonly", (store, box) => {
+			box.value = false;
+			store.openCursor().onsuccess = (e) => {
+				const cursor = e.target.result;
+				if (!cursor) return;
+				const op = cursor.value;
+				if (op.path === path && belongsToInstance(op)) box.value = true;
+				else cursor.continue();
+			};
+		});
+	}
 	function deleteOp(seq) {
 		return withStore(STORE, "readwrite", (store) => {
 			store.delete(seq);
@@ -1418,7 +1430,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	function scheduleRevalidate(path, kind = "json") {
 		withPathLock(path, async () => {
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			let refreshed;
 			try {
 				refreshed = await fetchValueWithVersion(path, kind, true);
@@ -1426,7 +1438,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			const { value: data, version } = refreshed;
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
 				await cacheConfirmVersion(path, prev.ver, version);
@@ -1438,7 +1450,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	async function getInner(path, kind = "json") {
 		const cached = await cacheGet(path);
-		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow();
+		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow() && !await hasPendingWrite(path);
 		if (cached && !staleBlobTombstone) {
 			if (cached.present !== false) assertReadKind(path, cached.kind, kind);
 			if (kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
@@ -1693,8 +1705,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					offline: true
 				};
 			}
+			const pending = hasIdb && await hasPendingWrite(path);
 			const { value, version } = await fetchValueWithVersion(path, kind, true);
-			if (!hasIdb) return {
+			if (!hasIdb || pending) return {
 				value: finalizeRead(value, kind, null, path),
 				version
 			};
