@@ -501,12 +501,17 @@ def login(
   )
   # Constant-time: always run bcrypt so a missing username can't be told from a
   # wrong password by response timing. Verifying against a dummy hash when the
-  # owner is absent keeps the cost identical; the boolean is then discarded.
+  # owner is absent keeps the cost identical; the boolean is then discarded. A
+  # desktop-bootstrapped owner with no browser password yet carries an unusable
+  # marker that bcrypt would reject without any work, so it goes through the
+  # dummy too: that login is always rejected (a no-password owner can never sign
+  # in with a password) and the no-password state stays invisible to timing.
   equalizer_hash = _login_timing_equalizer_hash()
+  owner_has_password = owner is not None and auth.password_is_set(owner.hashed_password)
   password_ok = auth.verify_password(
-    form.password, owner.hashed_password if owner else equalizer_hash
+    form.password, owner.hashed_password if owner_has_password else equalizer_hash
   )
-  if not owner or not password_ok:
+  if not owner_has_password or not password_ok:
     _record_login_failure(login_key)
     raise HTTPException(
       status_code=401,

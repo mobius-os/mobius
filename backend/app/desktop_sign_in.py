@@ -65,10 +65,11 @@ def _bootstrap_owner(db) -> models.Owner:
   The owner is created with no browser password at all: they sign in through
   the desktop pass, so a fresh machine opens with no setup code and no password.
   If they ever want to open the machine directly in a browser (not through the
-  desktop app), they set their first password with
-  ``scripts/update-owner-credentials.py``, which accepts an initial password
-  with no current one precisely because none was ever set here. Until then
-  browser password login simply has nothing to match, so it stays closed.
+  desktop app), they set their first password from inside the container with
+  ``scripts/update-owner-credentials.py --initial`` — a host-only entry point
+  that accepts an initial password with no current one, unreachable through the
+  ordinary credential card. Until then browser password login simply has nothing
+  to match, so it stays closed.
   """
   if get_settings().mobius_sso_enabled:
     raise LookupError(

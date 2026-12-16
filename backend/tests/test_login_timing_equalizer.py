@@ -87,6 +87,35 @@ def test_unknown_user_login_still_verifies_against_a_hash_at_the_current_cost(
   assert _bcrypt_cost(verified[0]) == _bcrypt_cost(auth.hash_password("probe"))
 
 
+def test_no_password_owner_login_verifies_against_the_equalizer_and_is_rejected(
+  client, db, monkeypatch,
+):
+  # A desktop-bootstrapped owner has no browser password (an unusable marker).
+  # Its login must pay the same bcrypt cost as an unknown user — verifying
+  # against the dummy, not short-circuiting on the marker — and always reject,
+  # so the no-password state cannot be told apart by timing.
+  from app import desktop_sign_in
+
+  desktop_sign_in.mint(create=True)
+  _forget_equalizer(monkeypatch)
+  verified = []
+  real_verify = auth.verify_password
+  monkeypatch.setattr(
+    auth, "verify_password",
+    lambda plain, hashed: verified.append(hashed) or real_verify(plain, hashed),
+  )
+
+  response = client.post(
+    "/api/auth/token", data={"username": "owner", "password": "any-password"},
+  )
+
+  assert response.status_code == 401
+  assert len(verified) == 1
+  # The equalizer hash, never the unusable marker, so the work is identical.
+  assert verified[0].startswith(auth.PASSWORD_HASH_PREFIX)
+  assert _bcrypt_cost(verified[0]) == _bcrypt_cost(auth.hash_password("probe"))
+
+
 def test_known_user_login_pays_the_one_off_hashing_too(client, monkeypatch):
   """The first attempt after a restart is as slow for a real name as a fake one."""
   client.post("/api/auth/setup", json={

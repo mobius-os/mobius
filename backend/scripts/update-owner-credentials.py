@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import sys
@@ -16,7 +17,18 @@ from app import auth, models
 from app.database import SessionLocal
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+  # --initial is a host-only entry point: it lets a desktop-bootstrapped owner,
+  # who has no browser password yet, set their first one with no current
+  # password to verify. The sealed owner-credentials card invokes this script
+  # with no arguments (saved_secure_inputs.validate_consumer_spec fixes the
+  # command), so the participant-submit path can never reach this flag and
+  # always proves the current password. Only a caller with host access to the
+  # container can pass it.
+  parser = argparse.ArgumentParser(add_help=False)
+  parser.add_argument("--initial", action="store_true")
+  args, _ = parser.parse_known_args(sys.argv[1:] if argv is None else argv)
+
   try:
     values = json.load(sys.stdin)
   except Exception:
@@ -40,11 +52,12 @@ def main() -> int:
     new_username = values.get("new_username", "").strip()
     new_password = values.get("new_password", "")
     confirm_password = values.get("confirm_password", "")
-    # A desktop-bootstrapped owner has no browser password yet, so there is no
-    # current password to verify: this is their host-authorized initial set
-    # (the script only ever runs inside the container). An owner who already
-    # has a password still proves it, so ordinary changes are unchanged.
-    if auth.password_is_set(owner.hashed_password):
+    # The current password is skipped only for a genuine host-authorized first
+    # set: --initial and an owner with no password yet. An owner who already has
+    # a password always proves it (so --initial can never reset a real one), and
+    # without --initial the current password is always required, so the
+    # participant-submit card path is unchanged.
+    if auth.password_is_set(owner.hashed_password) or not args.initial:
       if not auth.verify_password(current_password, owner.hashed_password):
         return 5
     if not 1 <= len(new_username) <= 64:
