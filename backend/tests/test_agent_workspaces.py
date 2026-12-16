@@ -604,21 +604,21 @@ def test_a_partial_scan_never_publishes_a_removal_or_removes_from_the_copy(clien
 
 
 def test_a_members_assistant_refused_for_room_keeps_its_changes_and_is_told(client, auth, db, monkeypatch):
-  from app import resource_pressure
+  from app import project_member_storage
   project, _mo = _project(client, auth)
   root = _root(db, project)
   member = db.query(models.ProjectMember).filter_by(project_id=project).one()
   db.rollback()
   ws = _ws(db, project, "member-agent")
   ws.author_key = f"member:{member.id}"
-  monkeypatch.setattr(resource_pressure, "disk_has_room_for", lambda _data_dir, _needed: False)
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
   (ws.folder / "notes.md").write_text("new\n")
   report = _step(ws)
   assert not (root / "notes.md").exists()
   assert (ws.folder / "notes.md").read_text() == "new\n"
   assert "low on disk space" in report.note() and "stay in your copy" in report.note()
   # Once there is room, the next step publishes them.
-  monkeypatch.setattr(resource_pressure, "disk_has_room_for", lambda _data_dir, _needed: True)
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
   assert _step(ws).no_room is None
   assert (root / "notes.md").read_text() == "new\n"
 

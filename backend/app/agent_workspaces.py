@@ -64,7 +64,8 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from app import (
-  line_merge, project_autobuild, project_scan, project_versions, project_writes, settled, storage_io, workspace_files,
+  line_merge, project_autobuild, project_member_storage, project_scan, project_versions, project_writes, settled,
+  storage_io,
 )
 from app.config import get_settings
 
@@ -128,7 +129,7 @@ class StepReport:
   blocked: list[str] = field(default_factory=list)
   # Files or folders the scan could not read: neither published nor removed.
   unread: list[str] = field(default_factory=list)
-  # A member's changes refused for room (``project_mutations.StorageRefused``): what they were told.
+  # A member's changes refused for room (``project_member_storage.StorageRefused``): what they were told.
   no_room: str | None = None
 
   def note(self) -> str | None:
@@ -411,13 +412,26 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
   return paths, size
 
 
+def _tree_bytes(folder: Path) -> int:
+  total = 0
+  for current, _dirs, files in os.walk(folder, followlinks=False):
+    for name in files:
+      with contextlib.suppress(OSError):
+        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_size
+  return total
+
+
 def _make_room_for(needed: int) -> None:
   """Refuse a copy that would push the data volume into low space: the turn
   waits for storage like any other (``agent_admission``) instead of filling
   the disk before it starts."""
   from app.agent_admission import AgentTurnDeferred
-  from app.resource_pressure import MIB, disk_has_room_for
-  if not disk_has_room_for(get_settings().data_dir, needed):
+  from app.resource_pressure import MIB, disk_status
+  status = disk_status(get_settings().data_dir)
+  pressure = status["pressure"]
+  if pressure.get("state") == "unknown":
+    return
+  if int(status["facts"]["free_bytes"]) - needed < int(pressure["constrained_below_bytes"]):
     raise AgentTurnDeferred(
       f"This chat's own copy of the shared project needs about {max(needed // MIB, 1)} MB, "
       "more than the free space allows.",
@@ -433,7 +447,7 @@ def _seed(ws: Workspace) -> None:
   rules = project_scan.IgnoreRules.for_root(ws.root)
   paths, size = _seed_files(ws.root, rules)
   has_git = (ws.root / ".git").is_dir()
-  _make_room_for(size + (workspace_files.tree_bytes(ws.root / ".git") if has_git else 0))
+  _make_room_for(size + (_tree_bytes(ws.root / ".git") if has_git else 0))
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
     # A local clone copies the objects and writes a fresh config, so nothing a
@@ -725,7 +739,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     # A member's chat whose member may no longer edit (demoted or removed
     # while it ran): their edits stay in this copy, unpublished.
     return []
-  except pm.StorageRefused as exc:
+  except project_member_storage.StorageRefused as exc:
     ws.no_room = exc.message
     return []
   sources = {dest: source for source, dest in renames.items()}
@@ -1170,7 +1184,7 @@ async def reclaim_idle(idle_seconds: float) -> int:
   def remove() -> int:
     freed = 0
     for folder in doomed:
-      freed += workspace_files.tree_bytes(folder)
+      freed += _tree_bytes(folder)
       shutil.rmtree(folder, ignore_errors=True)
     return freed
 

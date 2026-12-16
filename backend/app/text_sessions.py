@@ -584,7 +584,7 @@ async def _checkpoint(session: Session) -> None:
 
 
 async def _write_checkpoint(session: Session) -> None:
-  from app import project_mutations as pm
+  from app import project_member_storage, project_mutations as pm
   content = to_file(session.text, session.line_break).encode("utf-8")
   actor_key = max(session.authors, key=lambda key: session.authors[key][1])
   display_name = ", ".join(name for name, _count in session.authors.values())[:256]
@@ -597,7 +597,7 @@ async def _write_checkpoint(session: Session) -> None:
       changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision)],
       check_author=False,
     )
-  except pm.StorageRefused:
+  except project_member_storage.StorageRefused:
     # A member's typing past the room members are given stays in the
     # session, as text too large for the file does; a later checkpoint
     # writes it once there is room.

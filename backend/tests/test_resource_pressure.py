@@ -238,25 +238,3 @@ def test_uncapped_or_unreadable_task_counts_stay_unknown():
 
 def _process_pressure_state(processes):
   return assess_resource_pressure({"processes": processes})["processes"]["state"]
-
-
-def test_room_for_a_write_is_measured_against_the_constrained_line():
-  from app.resource_pressure import disk_has_room_for
-
-  # A 1 GiB volume is constrained below a tenth of it free.
-  def disk(free):
-    return lambda _path: SimpleNamespace(total=1024 * MIB, used=1024 * MIB - free, free=free)
-
-  line = int(1024 * MIB * 0.10)
-  assert disk_has_room_for("/data", 10 * MIB, disk_usage=disk(line + 10 * MIB))
-  assert not disk_has_room_for("/data", 10 * MIB + 1, disk_usage=disk(line + 10 * MIB))
-  assert not disk_has_room_for("/data", 0, disk_usage=disk(line - 1))
-
-
-def test_an_unmeasurable_volume_refuses_no_write():
-  from app.resource_pressure import disk_has_room_for
-
-  def unreadable(_path):
-    raise OSError("statvfs failed")
-
-  assert disk_has_room_for("/data", 10 * MIB, disk_usage=unreadable)

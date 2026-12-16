@@ -470,22 +470,6 @@ def disk_status(
   return {"facts": disk, "pressure": _disk_pressure(disk)}
 
 
-def disk_has_room_for(
-  data_dir: str | Path,
-  needed_bytes: int,
-  *,
-  disk_usage: Callable[[str | Path], Any] = shutil.disk_usage,
-) -> bool:
-  """Whether ``needed_bytes`` more still leave the data volume above its
-  constrained line. Unknown facts count as room: nothing is refused on a
-  guess, and a write that truly does not fit still fails on its own."""
-  status = disk_status(data_dir, disk_usage=disk_usage)
-  pressure = status["pressure"]
-  if pressure["state"] == "unknown":
-    return True
-  return int(status["facts"]["free_bytes"]) - needed_bytes >= int(pressure["constrained_below_bytes"])
-
-
 def disk_is_critical(
   data_dir: str | Path,
   *,

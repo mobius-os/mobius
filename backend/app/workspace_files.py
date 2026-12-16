@@ -284,19 +284,6 @@ def file_revision(target: Path) -> str | None:
   return digest.hexdigest()
 
 
-def tree_bytes(folder: Path) -> int:
-  """The bytes of every file under ``folder``, never following a link;
-  a file that cannot be looked at counts as nothing."""
-  total = 0
-  for current, _dirs, files in os.walk(folder, followlinks=False):
-    for name in files:
-      try:
-        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_size
-      except OSError:
-        continue
-  return total
-
-
 def parse_revision(value: str) -> str | None:
   """Normalize a client-sent revision (optionally ETag-quoted) or ``None``."""
   candidate = value.strip().strip('"').lower()

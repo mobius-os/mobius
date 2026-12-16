@@ -44,7 +44,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from app import build_confinement, project_git, workspace_files
+from app import build_confinement, project_git, project_member_storage, workspace_files
 from app.agent_roles import FENCE_SCRIPT
 from app.project_templates import linked_app_id
 from app.terminal_output import strip_terminal_noise
@@ -74,11 +74,11 @@ _BUILD_TIMEOUT_SECS = 180
 # member's edits can queue in one project.
 MEMBER_RESULTS_MAX = 20
 
-# A shared project's build (``confined``) is held to the room members' writes
-# are (``project_mutations.refuse_member_growth``): it does not start, and is
-# stopped, while the data volume is below its constrained free-space line, and
-# its output is not kept if it took the volume there. A member may have
-# written what it builds, so its output must not fill the owner's disk.
+# A shared project's build (``confined``) is held to the free-space reserve
+# members' writes are (``project_member_storage.has_room_for``): it does not
+# start, and is stopped, while less than the reserve is free, and its output
+# is not kept if it took the volume there. A member may have written what it
+# builds, so its output must not fill the owner's disk.
 _ROOM_CHECK_SECS = 2.0
 # Logged as "Build failed: ..." to the owner and members alike.
 LOW_DISK_BUILD = "this Möbius is low on disk space. Once some space is free, build again."
@@ -604,18 +604,16 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
 
 
 class _OutOfRoom(Exception):
-  """The data volume fell below its constrained line during a shared build."""
+  """Less than the free-space reserve was left during a shared build."""
 
 
 def _disk_has_room() -> bool:
-  from app.config import get_settings
-  from app.resource_pressure import disk_has_room_for
-  return disk_has_room_for(get_settings().data_dir, 0)
+  return project_member_storage.has_room_for(0)
 
 
 async def _watched(work: Any, *, watch_disk: bool) -> Any:
   """Await ``work``; with ``watch_disk``, raise ``_OutOfRoom`` (and cancel
-  it) once the data volume falls below its constrained line."""
+  it) once less than the free-space reserve is left."""
   task = asyncio.ensure_future(work)
   try:
     while watch_disk:

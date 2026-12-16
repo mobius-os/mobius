@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import json
 import os
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_mutations as pm, project_versions, project_writes
+from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes
 
 
 def _rev(text: str) -> str:
@@ -369,22 +370,27 @@ def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace
 # -- members' writes stay within the room they are given -----------------------------
 
 def _disk_room(monkeypatch, room: bool):
-  from app import resource_pressure
-  monkeypatch.setattr(resource_pressure, "disk_has_room_for", lambda _data_dir, _needed: room)
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: room)
 
 
-def test_a_member_write_past_the_project_limit_is_refused_and_changes_nothing(client, auth, db, monkeypatch):
-  from app import workspace_files
+def _counted(project_id) -> dict:
+  from app.config import get_settings
+  path = Path(get_settings().data_dir) / "project-knowledge" / project_id / "member-bytes.json"
+  return json.loads(path.read_text()) if path.exists() else {}
+
+
+def test_a_member_is_refused_past_the_limit_of_what_members_added(client, auth, db, monkeypatch):
   project_id, mo, root = _shared_file(client, auth, db, "x" * 400 + "\n")
   _disk_room(monkeypatch, True)
-  monkeypatch.setattr(pm, "MEMBER_PROJECT_MAX_BYTES", workspace_files.tree_bytes(root) + 100)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
   refused = client.put(
     f"/api/projects/{project_id}/file?path=big.txt", headers=mo,
     json={"content": "y" * 200, "expected_revision": None},
   )
   assert refused.status_code == 413
   assert refused.json()["detail"]["code"] == "project_storage_limit"
-  assert "limit for collaborators" in refused.json()["detail"]["message"]
+  assert "Collaborators have added" in refused.json()["detail"]["message"]
   assert not (root / "big.txt").exists()
   assert not [row for row in _rows(db, project_id) if row.path == "big.txt"]
   # A changeset is refused whole.
@@ -394,19 +400,91 @@ def test_a_member_write_past_the_project_limit_is_refused_and_changes_nothing(cl
   assert changeset.status_code == 413
   assert not (root / "big.txt").exists()
   # Within the limit, and anything that frees room, still lands.
-  _save(client, mo, project_id, "small.txt", "y" * 50, None)
-  _save(client, mo, project_id, "notes.txt", "shorter\n", _rev("x" * 400 + "\n"))
+  _save(client, mo, project_id, "small.txt", "y" * 100, None)
+  _save(client, mo, project_id, "a.txt", "y" * 50, _rev("y" * 200))
   # The owner is not held to it.
-  _save(client, auth, project_id, "big.txt", "y" * 200, None)
-  assert (root / "big.txt").read_text() == "y" * 200
+  _save(client, auth, project_id, "big.txt", "y" * 2000, None)
+  assert (root / "big.txt").read_text() == "y" * 2000
+
+
+def test_the_owners_own_files_never_count_against_members(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "x" * 5000 + "\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  # Her project is far past the limit, and her agents' writes do not count either.
+  pm.apply_changes(
+    project_id=project_id, root=root, actor_key="agent:helper", display_name="Agent",
+    changes=[pm.Change(path="data.bin", content=b"z" * 5000, base_revision=None)],
+  )
+  # A member's edit of her file counts only what it adds.
+  _save(client, mo, project_id, "notes.txt", "x" * 5000 + "\n" + "m" * 100, _rev("x" * 5000 + "\n"))
+  _save(client, mo, project_id, "mine.txt", "y" * 150, None)
+  assert sum(_counted(project_id).values()) == 250
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=more.txt", headers=mo,
+    json={"content": "y" * 100, "expected_revision": None},
+  )
+  assert refused.status_code == 413
+  # Shrinking her file takes members' additions off first.
+  _save(client, mo, project_id, "notes.txt", "x" * 10, _rev("x" * 5000 + "\n" + "m" * 100))
+  _save(client, mo, project_id, "more.txt", "y" * 100, None)
+
+
+def test_what_members_added_is_stored_and_given_back_when_files_go(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  # Kept on disk, not in memory, so a restart keeps it.
+  assert _counted(project_id) == {"a.txt": 200}
+  # A move takes the count along.
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "d/a.txt"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"d/a.txt": 200}
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=b.txt", headers=mo,
+    json={"content": "y" * 200, "expected_revision": None},
+  ).status_code == 413
+  # The member's removal gives the room back.
+  assert client.delete(f"/api/projects/{project_id}/file?path=d/a.txt", headers=mo).status_code == 200
+  assert _counted(project_id) == {}
+  _save(client, mo, project_id, "b.txt", "y" * 200, None)
+  # So does the owner's, by any route (here her agent, straight in the folder).
+  (root / "b.txt").unlink()
+  _save(client, mo, project_id, "c.txt", "y" * 200, None)
+  assert _counted(project_id) == {"c.txt": 200}
 
 
 def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, auth, db, monkeypatch):
-  project_id, mo, root = _shared_file(client, auth, db, "x" * 400 + "\n")
-  monkeypatch.setattr(pm, "MEMBER_PROJECT_MAX_BYTES", 10)
-  removed = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 400, None)
+  _save(client, mo, project_id, "b.txt", "y" * 400, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 10)
+  _save(client, mo, project_id, "a.txt", "z" * 400, _rev("y" * 400))
+  removed = client.delete(f"/api/projects/{project_id}/file?path=b.txt", headers=mo)
   assert removed.status_code == 200, removed.text
-  assert not (root / "notes.txt").exists()
+  assert not (root / "b.txt").exists()
+
+
+def test_members_keep_a_fixed_reserve_free_not_the_volumes_constrained_line(monkeypatch):
+  from types import SimpleNamespace
+
+  def disk(free):
+    return lambda _path: SimpleNamespace(free=free)
+
+  mib = 1024 * 1024
+  assert project_member_storage.MEMBER_DISK_RESERVE_BYTES == 256 * mib
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(266 * mib))
+  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(266 * mib))
+  # An 8.8 GB volume with 600 MB free is below its constrained line (a tenth),
+  # yet members may still add to it.
+  assert project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+
+  def unreadable(_path):
+    raise OSError("statvfs failed")
+
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=unreadable)
 
 
 def test_while_the_disk_is_low_a_member_write_is_refused_and_the_owners_lands(client, auth, db, monkeypatch):

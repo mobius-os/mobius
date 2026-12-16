@@ -31,7 +31,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -709,12 +709,12 @@ DISK_FULL = "This Möbius is out of disk space, so nothing was saved. Free some 
 @contextlib.contextmanager
 def _storage_refusals():
   """A write refused for room says why: a member's write past the room
-  members are given (413, ``project_mutations.StorageRefused``), or any write
+  members are given (413, ``project_member_storage.StorageRefused``), or any write
   the full data volume refused (507), rather than an opaque server error.
   The write path puts back whatever it had written (``project_writes``)."""
   try:
     yield
-  except project_mutations.StorageRefused as exc:
+  except project_member_storage.StorageRefused as exc:
     raise HTTPException(413, {"code": exc.code, "message": exc.message}) from None
   except OSError as exc:
     if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
@@ -3340,10 +3340,8 @@ async def keep_project_version(
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
   with _storage_refusals():
-    # Kept outside the folder, so it grows only the disk, not the project.
-    project_mutations.refuse_member_growth(
-      _project_root(project), _change_actor(principal)[0], written=len(content), growth=0,
-    )
+    # Kept outside the folder: held to the free-space reserve, not counted.
+    project_member_storage.refuse_without_room(_change_actor(principal)[0], len(content))
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
@@ -3458,6 +3456,9 @@ async def move_project_path(
       revision=revision,
     )
     db.commit()
+    project_member_storage.follow_move(
+      str(project.id), source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
+    )
   _publish_project_change(project.id, change)
   return {
     "ok": True,
