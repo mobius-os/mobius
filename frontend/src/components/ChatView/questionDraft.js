@@ -192,3 +192,40 @@ export function writeOwnerRequestDrafts(chatId, { drafts, files = [] }, storage)
     } catch { /* quota or blocked store: try the next */ }
   }
 }
+
+
+// A request's saved files, as stored: only finished uploads, by what they are.
+function savedRequestFiles(files, requestId) {
+  return JSON.stringify(files.filter(file => file.group === requestId && file.status === 'done')
+    .map(({ name, size, mime_type }) => [name, size, mime_type]))
+}
+
+
+/**
+ * Save what one panel changed in a chat's owner-request drafts since `before`
+ * (what it last read or saved), request by request, over the record as now
+ * stored. Two panels can be open on one chat (the chat's own block, an app's
+ * answer sheet), each hydrated once: neither may write back its stale copy
+ * of a request the other edited since.
+ */
+export function saveOwnerRequestDraftChanges(chatId, before, after, storage) {
+  const ids = new Set([
+    ...Object.keys(before.drafts), ...Object.keys(after.drafts),
+    ...before.files.map(file => file.group), ...after.files.map(file => file.group),
+  ])
+  const changed = [...ids].filter(id => id && (
+    JSON.stringify(before.drafts[id]) !== JSON.stringify(after.drafts[id])
+    || savedRequestFiles(before.files, id) !== savedRequestFiles(after.files, id)))
+  if (!changed.length) return
+  const stored = readOwnerRequestDrafts(chatId, storage)
+  const drafts = { ...stored.drafts }
+  for (const id of changed) {
+    if (after.drafts[id] === undefined) delete drafts[id]
+    else drafts[id] = after.drafts[id]
+  }
+  const files = [
+    ...stored.files.filter(file => !changed.includes(file.group)),
+    ...after.files.filter(file => changed.includes(file.group)),
+  ]
+  writeOwnerRequestDrafts(chatId, { drafts, files }, storage)
+}

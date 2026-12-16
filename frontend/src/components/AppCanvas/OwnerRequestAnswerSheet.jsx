@@ -13,6 +13,7 @@ import { fileExportInk } from '../../lib/appFileExport.js'
 import { ANSWERED, DISMISSED, REFUSED, STALE, ownerRequestOffer } from '../../lib/ownerRequestAnswer.js'
 import { appendComposerDraft } from '../ChatView/composerDraft.js'
 import OwnerRequestsPanel from '../ChatView/OwnerRequestsPanel.jsx'
+import useOwnerAnswerFiles from '../ChatView/ownerAnswerFiles.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 
 // Where the owner's answer is: still theirs to give or withhold (OPEN), on
@@ -25,11 +26,11 @@ const SENDING = 'sending'
 const TAKEN = 'taken'
 
 /**
- * `onChatDraft(chatId, draft)` hands the chat's combined composer draft to a
- * copy of that chat the shell keeps open, after a reply the card could not
- * send (an option was sent instead) joined the chat's saved draft.
+ * `onChatDraftSaved(chatId)` tells the shell the chat's saved composer draft
+ * changed, after a reply the card could not send (an option was sent
+ * instead) joined it, so a copy of that chat the shell keeps open takes it.
  */
-export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, onFinish, onChatDraft }) {
+export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, onFinish, onChatDraftSaved }) {
   const { chatId, chatTitle, stale, suggested } = offer
   // The request as the chat shows it now: re-read when the server refuses an
   // answer because it changed.
@@ -45,8 +46,13 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
   const titleId = useId()
   const finishRef = useRef(onFinish)
   finishRef.current = onFinish
-  const onChatDraftRef = useRef(onChatDraft)
-  onChatDraftRef.current = onChatDraft
+  const onChatDraftSavedRef = useRef(onChatDraftSaved)
+  onChatDraftSavedRef.current = onChatDraftSaved
+  // The card's paperclip opens this sheet's own chooser, as the chat's does
+  // (ownerAnswerFiles.jsx). A file its entry could not take (being sent, or
+  // reworded since the chooser opened) is not attached, and the sheet says so.
+  const [fileRefused, setFileRefused] = useState(false)
+  const chooser = useOwnerAnswerFiles({ onUnplaced: () => setFileRefused(true) })
   // Submit (its button and a reply box's Enter alike) counts only once the
   // card has been seen still for a moment, as on the shell's other sheets
   // over an app, so a sheet raised under a finger or a key cannot take that
@@ -98,12 +104,13 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
   // draft, and handed to a copy of the chat the shell keeps open.
   const rescueReply = useCallback(({ text, files }) => {
     void appendComposerDraft(chatId, { text, files })
-      .then(draft => onChatDraftRef.current?.(chatId, draft))
+      .then(() => onChatDraftSavedRef.current?.(chatId))
   }, [chatId])
 
   return (
     <div className="canvas-file-export canvas-owner-answer" role="dialog" aria-modal="true"
       aria-labelledby={titleId} tabIndex={-1} {...guard.cardProps}>
+      {chooser.input}
       <div className="canvas-owner-answer__card" style={themeColor ? {
         '--file-export-accent': themeColor,
         '--file-export-ink': fileExportInk(themeColor),
@@ -122,9 +129,16 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
           <OwnerRequestsPanel chatId={chatId} requests={[request]}
             onSubmitAnswers={submitAnswers} onSubmitAccepted={() => setPhase(TAKEN)}
             onRescue={rescueReply} submitGate={guard.counts}
+            attachControl={chooser.attachControl} attachRef={chooser.attachRef}
+            attachClosedAtOnce={chooser.closedAtOnce}
             suggestion={suggested && request.revision === offer.request.revision
               ? { requestId: request.id, label: suggested, by: appName } : null} />
         </ul>
+        {fileRefused && (
+          <p className="canvas-owner-confirm__notice" role="status">
+            The file you chose was not attached: this answer was being sent or had changed.
+          </p>
+        )}
         {guard.early !== null && <p className="canvas-owner-confirm__notice" role="status">{earlyAnswerHint()}</p>}
         <div className="canvas-file-export__actions">
           <button type="button" ref={closeRef} disabled={phase !== OPEN} onClick={dismiss}>Close</button>

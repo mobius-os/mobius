@@ -18,7 +18,7 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'answer-sheet-hooks', enforce: 'pre',
     transform(source, id) {
-      if (!/\/(OwnerRequestAnswerSheet\.jsx|useKeyAnswerGuard\.js)$/.test(id)) return undefined
+      if (!/\/(OwnerRequestAnswerSheet\.jsx|useKeyAnswerGuard\.js|ownerAnswerFiles\.jsx)$/.test(id)) return undefined
       let out = source.replaceAll("from 'react'", "from 'sheet-hooks'")
       for (const [from, to] of Object.entries(STUBS)) out = out.replaceAll(from, `from '${to}'`)
       return out
@@ -86,7 +86,7 @@ function elements(node) {
 }
 
 // The sheet as the shell draws it: `finished` lists every outcome it
-// reported, `drafts` every draft handed to a chat the shell keeps open.
+// reported, `drafts` every chat whose saved draft it told the shell changed.
 function sheet({ answer = async () => ({ ok: true, status: 202, body: { status: 'started' } }) } = {}) {
   globalThis.__sheet.answer = answer
   globalThis.__sheet.detail = async () => {
@@ -97,7 +97,7 @@ function sheet({ answer = async () => ({ ok: true, status: 202, body: { status: 
   const drafts = []
   const view = renderHook(OwnerRequestAnswerSheet, {
     appName: 'Planner', themeColor: '', onFinish: outcome => finished.push(outcome),
-    onChatDraft: (chatId, draft) => drafts.push([chatId, draft]),
+    onChatDraftSaved: chatId => drafts.push(chatId),
     offer: { chatId: 'chat-1', chatTitle: 'Release prep', request: decide, stale: false, suggested: null },
   })
   const tree = () => view.result.current
@@ -181,6 +181,33 @@ test('a reply set aside by a sent option joins the chat’s saved draft and any 
     view.panel().onRescue({ text: 'Ship after the demo', files, focus: false })
     await tick()
     assert.deepEqual(globalThis.__sheet.rescued, [['chat-1', { text: 'Ship after the demo', files }]])
-    assert.deepEqual(view.drafts, [['chat-1', 'Earlier text\nShip after the demo']])
+    // The shell's open copy of the chat re-reads that saved draft, files too.
+    assert.deepEqual(view.drafts, ['chat-1'])
+  } finally { view.view.unmount() }
+})
+
+test('the card’s paperclip opens the sheet’s own file chooser, and a file its answer refused is reported', () => {
+  const view = sheet()
+  try {
+    const { attachControl, attachRef } = view.panel()
+    // A label for the sheet's file input, drawn inside the dialog.
+    const input = elements(view.dialog()).find(node => node.type === 'input' && node.props.type === 'file')
+    assert.ok(input)
+    assert.equal(attachControl({ requestId: 'req-decide', revision: 2 }).htmlFor, input.props.id)
+    // A file chosen for the entry goes to the card's own attach.
+    const taken = []
+    attachRef.current = (target, files) => { taken.push([target.requestId, files.map(file => file.name)]); return true }
+    const choose = name => {
+      attachControl({ requestId: 'req-decide', revision: 2 }).onClick({ currentTarget: {} })
+      const chosen = elements(view.dialog()).find(node => node.type === 'input' && node.props.type === 'file')
+      chosen.props.onChange({ target: { files: [{ name }], value: 'x' } })
+    }
+    choose('plan.png')
+    assert.deepEqual(taken, [['req-decide', ['plan.png']]])
+    assert.doesNotMatch(JSON.stringify(view.dialog()), /was not attached/)
+    // One the entry could no longer take is not dropped silently.
+    attachRef.current = () => false
+    choose('late.png')
+    assert.match(JSON.stringify(view.dialog()), /The file you chose was not attached/)
   } finally { view.view.unmount() }
 })

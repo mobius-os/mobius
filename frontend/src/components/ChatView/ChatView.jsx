@@ -1150,6 +1150,15 @@ export default function ChatView({
     const requestChatId = composerRequest?.chatId
     if (requestChatId == null || String(requestChatId) !== String(chatId)) return
 
+    // The saved draft changed outside this composer (an app's answer sheet
+    // added text and files): take it whole, as on being shown again, so the
+    // files come too and a draft set aside for history stays the draft.
+    if (composerRequest.adoptSavedDraft) {
+      restoreDurableDraft()
+      onComposerRequestHandled?.(token)
+      return
+    }
+
     if (typeof composerRequest.draft === 'string'
         && inputValueRef.current !== composerRequest.draft) {
       handleComposerInputChange(composerRequest.draft)

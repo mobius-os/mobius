@@ -5,6 +5,7 @@ import {
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
+import { saveOwnerRequestDraftChanges } from '../questionDraft.js'
 
 // The owner-requests block: the chat's open requests as one block in the
 // conversation, where they were asked.
@@ -533,6 +534,29 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     assert.equal(option(view.tree(), 'US').props['aria-checked'], false)
     assert.equal(view.rescued.length, count, 'a pick is not typed text')
   } finally { view.panel.unmount(); server.restore() }
+})
+
+test('a panel saves only the requests it changed, never its stale copy of one another panel saved since', () => {
+  // The chat's own block stays open while an app's answer sheet shows one of
+  // its requests. The block hydrated before the sheet saved a reply to that
+  // request (the sheet's panel saves through the same per-request path).
+  const block = mount([tone, regions])
+  const saved = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+  try {
+    const empty = { drafts: {}, files: [] }
+    saveOwnerRequestDraftChanges('panel-chat', empty, {
+      drafts: { 'r-tone': { revision: 1, text: 'Casual, typed in the app', selected: [] } },
+      files: [{ name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }],
+    })
+    click(option(block.tree(), 'US'))
+    assert.equal(saved().drafts['r-tone'].text, 'Casual, typed in the app')
+    assert.deepEqual(saved().files.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+    // The block's own later edit of that request is still the block's to save.
+    type(block, 'How formal?', 'Formal')
+    assert.equal(saved().drafts['r-tone'].text, 'Formal')
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+  } finally { block.panel.unmount() }
 })
 
 test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {

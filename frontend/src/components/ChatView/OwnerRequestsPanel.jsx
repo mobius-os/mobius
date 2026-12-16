@@ -12,7 +12,7 @@ import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
-import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
+import { readOwnerRequestDrafts, saveOwnerRequestDraftChanges } from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
@@ -242,7 +242,15 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }
-  useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
+  // Only what this panel changed is saved, request by request: another panel
+  // on this chat (an app's answer sheet over the chat's own block) keeps its
+  // edits to the other requests.
+  const savedDraftsRef = useRef(saved)
+  useEffect(() => {
+    const next = { drafts: local.drafts, files: local.files }
+    saveOwnerRequestDraftChanges(chatId, savedDraftsRef.current, next)
+    savedDraftsRef.current = next
+  }, [chatId, local.drafts, local.files])
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent): the list is the server's versioned projection,

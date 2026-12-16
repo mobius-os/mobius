@@ -309,6 +309,17 @@ test('app-supplied drafts update retained composers as well as remounted chats',
     'a draft-only handoff must settle without stealing focus')
 })
 
+test('a draft saved outside the composer is adopted whole by a retained composer, never typed over it', () => {
+  // The answer sheet over an app saves a rescued reply and its files as the
+  // chat's draft; the open composer re-reads that saved draft (files and a
+  // draft set aside for history included) instead of taking text as input.
+  assert.match(shell,
+    /adoptSavedChatDraft = useCallback\(chatId => requestComposer\(chatId, \{ adoptSavedDraft: true \}\)/)
+  assert.match(shell, /onChatDraftSaved=\{adoptSavedChatDraft\}/)
+  assert.match(chatView,
+    /if \(composerRequest\.adoptSavedDraft\) \{\s*restoreDurableDraft\(\)\s*onComposerRequestHandled\?\.\(token\)\s*return\s*\}/)
+})
+
 test('direct chat actions hand focus to the destination composer', () => {
   assert.match(shell,
     /startupChatComposerFocusPendingRef = useRef\([\s\S]*activeView === 'chat' && effectiveViewMode === 'single'[\s\S]*\)/,

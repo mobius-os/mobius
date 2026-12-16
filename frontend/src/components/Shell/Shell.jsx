@@ -1010,9 +1010,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     focus = false,
     submit = false,
     restoreExistingDraft = false,
+    adoptSavedDraft = false,
   } = {}) => {
     if (chatId == null) return
-    if (draft == null && !focus && !restoreExistingDraft) return
+    if (draft == null && !focus && !restoreExistingDraft && !adoptSavedDraft) return
     composerRequestTokenRef.current += 1
     const request = {
       chatId,
@@ -1021,14 +1022,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       focus: focus === true,
       submit: submit === true,
       restoreExistingDraft: restoreExistingDraft === true,
+      adoptSavedDraft: adoptSavedDraft === true,
     }
     composerRequestRef.current = request
     setComposerRequest(request)
   }, [])
 
-  // A reply an app's answer sheet could not send, already saved as that
-  // chat's draft: a ChatView the shell retains takes it too.
-  const requestChatDraft = useCallback((chatId, draft) => requestComposer(chatId, { draft }), [requestComposer])
+  // A chat's saved draft changed outside its composer (an app's answer sheet
+  // added a reply it could not send, with its files): a ChatView the shell
+  // retains takes the saved draft whole, never as typed text.
+  const adoptSavedChatDraft = useCallback(chatId => requestComposer(chatId, { adoptSavedDraft: true }), [requestComposer])
 
   function focusDesktopChatPaneComposer(chatId) {
     if (!supportsDesktopPaneComposerFocus()) return
@@ -5673,7 +5676,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // while the owner looks at it, and an app may show another
                 // chat's request for the owner to answer there.
                 ownerShell={!isSharedBrowserAccess}
-                onChatDraft={requestChatDraft}
+                onChatDraftSaved={adoptSavedChatDraft}
                 version={versionForApp(id)}
                 storageGeneration={app?.storage_generation}
                 appName={app?.name}
