@@ -146,7 +146,16 @@ service address in its canonical spelling (lowercase scheme and host, no
 default port, no trailing slash). `"*/<app>"` still covers every creator. A
 charge without `listing_id` then pays nothing: it answers the charge already
 booked under that key before the switch (so a retry whose answer was lost
-still learns it was paid) or 409 `listing_required`. Outside this mode a
+still learns it was paid) or 409 `listing_required`. A charge with
+`listing_id` that has no Pay held for its key (its first ask, or a retry
+after Möbius restarted) also answers a charge already booked for that same
+listing under the key, even if the listing is no longer for sale, before it
+is quoted; only when nothing is booked does it go on to the quote, the grant
+and Pay. A booking for another call under the key answers 409
+`idempotency_conflict`, and one the service has since reversed in whole or
+part answers 409 `charge_reversed` (it no longer pays for the call; buying
+again takes a new key). A lookup that fails or answers unreadably answers 503
+`charge_outcome_unknown`: retry with the same key. Outside this mode a
 charge with `listing_id` answers 409 `stable_listing_unavailable`. The
 permission review names each such creator by their credits wallet alias and
 service host, read from the service; the alias is not the creator's

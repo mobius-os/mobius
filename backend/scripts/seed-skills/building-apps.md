@@ -1334,7 +1334,13 @@ address (lowercase scheme and host, no default port, no trailing slash). A
 charge without `listing_id` then answers only a charge already booked under
 its key, so a retry whose answer was lost still learns it was paid, and
 otherwise 409 `listing_required`; outside that mode a `listing_id` answers 409
-`stable_listing_unavailable`.
+`stable_listing_unavailable`. A retry with `listing_id` after Möbius restarted
+likewise answers the charge already booked for that listing under its key,
+even once the listing is withdrawn, without asking the owner again. A booking
+the service has since reversed answers 409 `charge_reversed`: do not unlock,
+and buy again only with a new key. If that lookup cannot tell, the charge
+answers 503 `charge_outcome_unknown` as above: keep the checkout pending and
+retry with the same key.
 
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:

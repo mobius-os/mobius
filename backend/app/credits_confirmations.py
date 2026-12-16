@@ -15,8 +15,11 @@ asked again (the same key) is still one question, so the owner is never asked
 twice for it.
 
 Questions live in memory: they are minutes long, and a restart only means
-the app's next retry asks again. Only the owner's human input answers a
-question (``routes/app_consent.py``), never an app or an agent.
+the app's next retry asks again. With listing-bound Pay that retry first reads
+back a charge already booked under its key, so a payment made before the
+restart is never asked for twice (``routes/credits.py``). Only the owner's
+human input answers a question (``routes/app_consent.py``), never an app or an
+agent.
 """
 
 from __future__ import annotations
@@ -161,6 +164,13 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
     "code": "confirmation_required",
     "message": "Confirm this payment in Möbius.",
   })
+
+
+def holds(app_id: int, key: str) -> bool:
+  """Whether this app's charge under ``key`` has a question or answer here."""
+  with _lock:
+    _expire()
+    return _find(app_id, key) is not None
 
 
 def forget(payment: Payment) -> None:

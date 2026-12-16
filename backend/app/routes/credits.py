@@ -198,7 +198,8 @@ def charge_credits_for_call(
   allowed. With listing-bound Pay the charge names a ``listing_id`` and pays
   only a ``"seller:<id>/<app>"`` (or ``"*/<app>"``) entry; the handle it sends
   is never who is paid. A handle-named retry then only reads back a charge
-  booked under its key before the cutover, and pays nothing.
+  booked under its key before the cutover, and pays nothing; a listing-bound
+  one with no Pay held here reads back its booked charge before it is quoted.
   """
   if body.method != "credits":
     raise HTTPException(422, {
@@ -211,14 +212,25 @@ def charge_credits_for_call(
   # A payer may read its own charge; only an app that also manages the owner's
   # credits may read the owner's balance the service returns alongside it.
   manages = app_manages_credits(app)
+  key = credits_client.app_scoped_key(payer, body.idempotency_key)
   stable = credits_client.listing_binding_enabled()
-  if stable and body.listing_id is None:
+  if stable and (body.listing_id is None or not credits_confirmations.holds(app.id, key)):
+    # A charge already booked under this key is read back, never quoted again:
+    # the owner's Pay lives in memory and a restart forgets it, and the listing
+    # may since have been withdrawn or repriced. Only a real miss goes on to the
+    # quote, the grant and Pay.
     try:
-      booked = credits_client.booked_handle_charge(
-        body.seller, body.app, body.action, body.idempotency_key, payer=payer)
+      booked = credits_client.booked_charge(
+        key, body.app, body.action, listing_id=body.listing_id, seller=body.seller)
     except credits_client.CreditsUnavailable as error:
       raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
-    return booked if manages else credits_client.payer_charge_view(booked)
+    if booked is not None:
+      return booked if manages else credits_client.payer_charge_view(booked)
+    if body.listing_id is None:
+      raise HTTPException(409, {
+        "code": "listing_required",
+        "message": "Choose a specific creator listing before Pay.",
+      })
   if not stable and body.listing_id is not None:
     raise HTTPException(409, {
       "code": "stable_listing_unavailable",
@@ -234,8 +246,7 @@ def charge_credits_for_call(
     })
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
-    app_id=app.id, app_name=app.name,
-    key=credits_client.app_scoped_key(payer, body.idempotency_key),
+    app_id=app.id, app_name=app.name, key=key,
     seller="" if stable else body.seller, priced_app=body.app, action=body.action,
     max_price_micro=body.max_price_micro,
     describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,

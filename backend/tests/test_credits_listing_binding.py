@@ -9,6 +9,7 @@ by handle exactly as before.
 
 import hashlib
 
+import httpx
 import pytest
 from fastapi import HTTPException
 
@@ -216,15 +217,21 @@ def _booked_key(app):
   return credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
 
 
+def _booking(**fields):
+  """The service's by-key answer: the replayed charge, the call it paid for,
+  and how much of it still stands."""
+  return (200, {
+    "charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40", "seller_micro": 360_000,
+    "platform_micro": 40_000, "balance_micro": 9, "balance": "0.000009", "replayed": True,
+    "listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run",
+    "status": "charged", "reversed_micro": 0, **fields})
+
+
 def test_a_handle_retry_after_the_cutover_reads_back_its_booked_charge(client, auth, db, bound):
   # The charge was booked by handle before listing-bound Pay was turned on and
   # its answer was lost; the app retries the same request with the same key.
   app = _payer(db, "payer", grants=("ana/prompts",), store=False)
-  # The service's answer: the replayed charge, and the call it paid for.
-  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (200, {
-    "charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40", "seller_micro": 360_000,
-    "platform_micro": 40_000, "balance_micro": 9, "balance": "0.000009", "replayed": True,
-    "listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run"})
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
   bound.calls.clear()
   recovered = client.post("/api/identity/credits/charges", json=NO_LISTING,
                           headers=_as(db, app, "private"))
@@ -243,9 +250,7 @@ def test_a_handle_retry_naming_another_call_than_its_booking_is_refused(
   client, auth, db, bound, booked,
 ):
   app = _payer(db, "payer", grants=("ana/prompts",), store=False)
-  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (200, {
-    "charge_id": CHARGE_ID, "seller": "ana", "app": "prompts", "action": "run",
-    "amount_micro": 400_000, **booked})
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(**booked)
   refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "idempotency_conflict"
@@ -259,6 +264,98 @@ def test_a_handle_retry_against_a_service_without_the_lookup_is_listing_required
   refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+# --- A booking whose answer was lost ---------------------------------------------
+
+
+def _lose_the_answer_and_restart(client, auth, app, headers, bound):
+  """The owner pays, the wallet books the charge, its answer never arrives, and
+  a restart then forgets the owner's Pay."""
+  _ask_and_pay(client, auth, app, headers)
+  bound.answers["v2/charges"] = httpx.ReadTimeout("no answer")
+  lost = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
+  credits_confirmations.clear()
+  bound.calls.clear()
+
+
+def test_a_listing_retry_after_a_restart_reads_back_its_paid_charge_without_a_new_quote(
+  client, auth, db, bound,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer_and_restart(client, auth, app, headers, bound)
+  # The creator has since stopped selling: a new quote would be refused.
+  _listing(bound, enabled=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+
+  recovered = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40",
+                              "replayed": True}
+  # Read back only: no quote, no question for the owner, and no charge sent.
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [
+    ("GET", f"v2/charges/by-key/{_booked_key(app)}")]
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+def test_a_listing_payment_with_nothing_booked_is_quoted_and_asked_once(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING})
+  _ask_and_pay(client, auth, app, headers)
+  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
+  # Only the first ask looks for a booking; the held question and Pay do not.
+  assert len(_calls(bound, f"v2/charges/by-key/{_booked_key(app)}")) == 1
+  assert len(_calls(bound, "v2/charges")) == 1
+
+
+@pytest.mark.parametrize("booked", [
+  {"listing_id": "aaaaaaaa-bbbb-4ccc-8ddd-000000000000"}, {"app": "notes"}, {"action": "edit"},
+])
+def test_a_listing_retry_naming_another_call_than_its_booking_is_refused(
+  client, auth, db, bound, booked,
+):
+  app = _payer(db, "payer")
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(**booked)
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "idempotency_conflict"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "v2/charges") and not _calls(bound, f"v2/listings/{LISTING}")
+
+
+@pytest.mark.parametrize("body", [CHARGE, NO_LISTING])
+@pytest.mark.parametrize("status", ["reversed", "partially_reversed"])
+def test_a_reversed_booking_is_never_recovered_as_paid(client, auth, db, bound, body, status):
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(
+    status=status, reversed_micro=400_000 if status == "reversed" else 100_000)
+  refused = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "charge_reversed"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("body", [CHARGE, NO_LISTING])
+@pytest.mark.parametrize("answer", [
+  httpx.ConnectTimeout("no answer"), (503, "Server down"), (500, {"detail": "boom"}),
+  (200, "not a receipt"), (200, {"listing_id": LISTING, "status": "charged"}),
+  (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run"}),
+  (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run",
+         "status": "refunded"}),
+])
+def test_a_lookup_that_cannot_tell_keeps_the_same_key_retry_signal(
+  client, auth, db, bound, body, answer,
+):
+  # Whether the earlier payment was booked is unknown, so the app keeps its
+  # checkout pending under the same key; nothing is asked or charged meanwhile.
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = answer
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 

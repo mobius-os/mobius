@@ -84,10 +84,17 @@ def as_http(error: CreditsUnavailable) -> HTTPException:
 # A server/transport failure or unreadable receipt on ``charges`` (or its
 # listing-bound ``v2/charges``) may follow a committed charge, so its retry must
 # replay the same payment rather than ask again (see ``_charge_outcome_unknown``).
-# Every other charge refusal is definite: nothing was charged.
+# Every other charge refusal is definite: nothing was charged. Reading a booking
+# back by its key (``booked_charge``) fails the same way: a lookup that could not
+# answer is no evidence that nothing was booked.
 CHARGE_OUTCOME_UNKNOWN = "charge_outcome_unknown"
 CHARGE_PAIRING_CHANGED = "pairing_changed"
 _CHARGE_PATHS = ("charges", "v2/charges")
+_BOOKED_CHARGE_PATH = "v2/charges/by-key/"
+
+
+def _charge_outcome_at_stake(path: str) -> bool:
+  return path in _CHARGE_PATHS or path.startswith(_BOOKED_CHARGE_PATH)
 
 # A charge answer from the service carries the owner's running balance
 # (``balance``/``balance_micro``), and a refusal can carry the owner's own
@@ -248,7 +255,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
   except httpx.InvalidURL as error:
     raise CreditsUnavailable("That does not look like a web address.", status=422) from error
   except httpx.HTTPError as error:
-    if path in _CHARGE_PATHS:
+    if _charge_outcome_at_stake(path):
       raise _charge_outcome_unknown() from error
     host = urlsplit(credentials["operator_url"]).hostname
     raise CreditsUnavailable(f"Could not reach {host}.", status=503) from error
@@ -256,7 +263,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     body = response.json()
   except ValueError:
     body = None
-  if path in _CHARGE_PATHS and response.status_code >= 500:
+  if _charge_outcome_at_stake(path) and response.status_code >= 500:
     raise _charge_outcome_unknown()
   if response.status_code >= 400:
     # The service refuses with {"detail": {"code", "message", ...}}.
@@ -278,7 +285,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
       message or f"The credits service answered HTTP {response.status_code}.",
       status=response.status_code, code=code, extra=extra)
   if not isinstance(body, dict):
-    if path in _CHARGE_PATHS:
+    if _charge_outcome_at_stake(path):
       raise _charge_outcome_unknown()
     raise CreditsUnavailable("The credits service sent something unreadable.")
   return body
@@ -654,32 +661,47 @@ def creator_review_labels(targets: list[str]) -> dict[str, tuple[str, str, str]]
   return labels
 
 
-def booked_handle_charge(seller: str, app: str, action: str, idempotency_key: str, *,
-                         payer: str) -> dict:
-  """The handle-named charge this app already booked under this key, read back.
+# What the service's receipt ``status`` says is left of a booked charge: only a
+# charge still ``charged`` pays for its call; a reversal gave the buyer back
+# some or all of it.
+_STANDING, _REVERSED = "charged", ("partially_reversed", "reversed")
 
-  With listing-bound Pay a handle never starts a payment, but a charge booked
-  before the cutover whose answer was lost must still reach the app that
-  retries it. ``GET v2/charges/by-key/{key}`` reads that booking in any checkout
-  phase and moves nothing. Nothing booked, or an older service without the
-  route, refuses with ``listing_required``; another call under the same key is
-  ``idempotency_conflict``, as the service answers a replay.
+
+def booked_charge(scoped_key: str, app: str, action: str, *,
+                  listing_id: str | None, seller: str) -> dict | None:
+  """The charge this owner already booked under ``scoped_key``, read back, or
+  None when nothing is booked under it.
+
+  ``GET v2/charges/by-key/{key}`` reads the booking in any checkout phase and
+  moves nothing, so a retry whose answer was lost learns it was paid without
+  sending a charge, after a restart forgot the owner's Pay or after the cutover
+  to listing-bound Pay, and whether or not the listing is still for sale. The
+  booking must be for the same call: the same listing when ``listing_id`` is
+  given, otherwise the same handle, and the same app and action; another call
+  under the key is ``idempotency_conflict``, as the service answers a replay.
+  An older service without the route has nothing to replay and reads as
+  nothing booked. A reversed booking is ``charge_reversed``, never a paid
+  replay; a lookup that fails or answers unreadably is ``charge_outcome_unknown``.
   """
-  credentials = _paired()
-  key = app_scoped_key(payer, idempotency_key)
   try:
-    booked = _call("GET", f"v2/charges/by-key/{key}", credentials)
+    booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", _paired())
   except CreditsUnavailable as error:
     # ``not_found`` is an older service without the route.
-    if error.code not in ("charge_not_found", "not_found"):
-      raise
-    raise CreditsUnavailable("Choose a specific creator listing before Pay.",
-                             status=409, code="listing_required") from error
-  if not isinstance(booked.get("charge_id"), str):
-    raise CreditsUnavailable("The credits service sent something unreadable.")
-  if (booked.get("seller"), booked.get("app"), booked.get("action")) != (seller, app, action):
+    if error.code in ("charge_not_found", "not_found"):
+      return None
+    raise
+  status = booked.get("status")
+  if not isinstance(booked.get("charge_id"), str) or status not in (_STANDING, *_REVERSED):
+    raise _charge_outcome_unknown()
+  same = (booked.get("listing_id") == listing_id if listing_id is not None
+          else booked.get("seller") == seller)
+  if not same or (booked.get("app"), booked.get("action")) != (app, action):
     raise CreditsUnavailable("That key was used for a different call.", status=409,
                              code="idempotency_conflict")
+  if status != _STANDING:
+    raise CreditsUnavailable(
+      "The payment made under this key was refunded, so it no longer pays for this call.",
+      status=409, code="charge_reversed")
   return {**booked, "replayed": True}
 
 
