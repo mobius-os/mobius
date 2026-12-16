@@ -2,7 +2,7 @@
 
 A restart request's exact action is bound to the boot current at the turn end
 that shows it (`restart_requirement`, the requirement of its one activation
-wait, `owner_input_requests.stage_shown`), and its wording is derived from
+wait, `owner_input_requests.stage_turn_end_show`), and its wording is derived from
 that requirement (`restart_prompt`). Building it never grants anything: the
 action is derived here, never supplied by the agent.
 """

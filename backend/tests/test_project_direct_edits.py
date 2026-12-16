@@ -42,7 +42,7 @@ def shared(client, auth, db):
   _write(client, auth, project["id"], ".mobius/memory.md", "# Memory\n")
   invite = client.post(
     f"/api/projects/{project['id']}/invites", headers=auth,
-    json={"invitee_name": "Bob", "role": "editor"},
+    json={"invitee_name": "Bob"},
   )
   assert invite.status_code == 200, invite.text
   redeemed = client.post("/api/projects/invites/redeem", json={

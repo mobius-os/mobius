@@ -1,7 +1,9 @@
-/* The Finder's file tree: folders expand in place and load on first open; each row carries the file actions menu. */
+/* The Finder's file tree: folders expand in place and load on first open; each row carries the file actions menu
+   (its ⋯ button, a right-click, or on a touch screen a long press). */
 import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
@@ -15,16 +17,17 @@ import Hammer from 'lucide-react/dist/esm/icons/hammer.mjs'
 import Image from 'lucide-react/dist/esm/icons/image.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
+import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { jsonOrThrow } from '../../api/client.js'
 import { artifactTypeForFile } from '../../lib/projectArtifacts.js'
-import { filterEntries } from '../../lib/projectFinderNav.js'
+import { filterEntries, parentPath } from '../../lib/projectFinderNav.js'
 import { gitAnnotationForEntry } from '../../lib/projectGit.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 
 export const CODE_EXTS = new Set([
   'html', 'htm', 'css', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'json', 'py',
   'sh', 'bash', 'yml', 'yaml', 'toml', 'sql', 'rs', 'go', 'java', 'c', 'cpp',
-  'h', 'xml', 'svg',
+  'h', 'xml', 'svg', 'jsonl', 'ndjson', 'ipynb', 'gitignore',
 ])
 
 export function extensionOf(path) {
@@ -48,16 +51,26 @@ export function formatSize(bytes) {
 }
 
 // Folders list directories first, then files, each alphabetical. A filter
-// keeps every folder visible (and open) so matches deeper down stay reachable.
-function visibleRows(entries, filter) {
+// keeps only the folders with a match somewhere inside (`filterFolders`, from
+// the project's file index) and opens them; until that index is known
+// (`undefined`) folders stay as they are, and when it cannot tell (`null`: a
+// listing too large to index) every folder stays visible and open.
+function visibleRows(entries, filter, filterFolders) {
   const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
-  const dirs = entries.filter(entry => entry.type === 'directory').sort(byName)
+  let dirs = entries.filter(entry => entry.type === 'directory').sort(byName)
+  if (filter && filterFolders) dirs = dirs.filter(entry => filterFolders.has(entry.path))
   const files = entries.filter(entry => entry.type !== 'directory')
   return [...dirs, ...(filter ? filterEntries(files, filter) : files.sort(byName))]
 }
 
+function openByFilter(tree, path) {
+  if (!tree.filter || tree.filterFolders === undefined) return false
+  return tree.filterFolders === null || tree.filterFolders.has(path)
+}
+
 // `tree` is one bundle of state and actions from the Finder:
 // { source, filter, expanded, toggle, selected, unsaved (Set of paths),
+//   filterFolders (Set | null | undefined, see visibleRows),
 //   readOnly, busy, gitChanges, artifactTypes, excludedBuilders, onOpen(path),
 //   onRename(entry, name), onMove(entry, folder), onDownload(path),
 //   onDelete(path), onBuildAs(path, type) | null }
@@ -66,7 +79,7 @@ export default function ProjectFileTree({ tree, rootQuery }) {
   if (rootQuery.isLoading) return <p className="projects-empty" role="status">Loading files…</p>
   if (rootQuery.isError) return <div className="projects-empty" role="alert"><p>Files are unavailable.</p><button type="button" onClick={() => rootQuery.refetch()}>Try again</button></div>
   if (entries.length === 0) return <p className="projects-empty">This project has no files yet.</p>
-  const rows = visibleRows(entries, tree.filter)
+  const rows = visibleRows(entries, tree.filter, tree.filterFolders)
   if (rows.length === 0) return <p className="projects-empty" role="status">Nothing matches “{tree.filter}”.</p>
   return (
     // A list of buttons, not an ARIA tree: Tab, Enter and Space move and act,
@@ -78,7 +91,7 @@ export default function ProjectFileTree({ tree, rootQuery }) {
 }
 
 function TreeEntry({ entry, depth, tree }) {
-  const open = entry.type === 'directory' && (tree.expanded.has(entry.path) || !!tree.filter)
+  const open = entry.type === 'directory' && (tree.expanded.has(entry.path) || openByFilter(tree, entry.path))
   return (
     <>
       <TreeRow entry={entry} depth={depth} open={open} tree={tree} />
@@ -96,8 +109,12 @@ function TreeFolder({ path, depth, tree }) {
   const indent = { '--tree-depth': depth }
   if (query.isLoading) return <p className="project-tree__note" style={indent} role="status">Loading…</p>
   if (query.isError) return <p className="project-tree__note" style={indent} role="alert">Folder unavailable. <button type="button" onClick={() => query.refetch()}>Try again</button></p>
-  const rows = visibleRows(query.data?.entries || [], tree.filter)
-  if (rows.length === 0) return <p className="project-tree__note" style={indent}>{tree.filter ? 'No matches' : 'Empty folder'}</p>
+  const rows = visibleRows(query.data?.entries || [], tree.filter, tree.filterFolders)
+  if (rows.length === 0) {
+    // A filtered folder with nothing to show just ends, rather than saying so.
+    if (tree.filter && tree.filterFolders !== null) return null
+    return <p className="project-tree__note" style={indent}>{tree.filter ? 'No matches' : 'Empty folder'}</p>
+  }
   return rows.map(entry => <TreeEntry key={entry.path} entry={entry} depth={depth} tree={tree} />)
 }
 
@@ -109,6 +126,9 @@ function TreeRow({ entry, depth, open, tree }) {
   const [mode, setMode] = useState(null) // 'rename' | 'move' | null
   const [value, setValue] = useState('')
   const menuRef = useRef(null)
+  // Window-scoped by design (PaneHost.jsx): the row action menu is placed by
+  // on-screen coordinates and may extend past the pane. Resolves to the body.
+  const windowHost = useOverlayHost('window').host
   const isDir = entry.type === 'directory'
   const active = !isDir && entry.path === tree.selected
   const annotation = gitAnnotationForEntry(tree.gitChanges, entry)
@@ -116,6 +136,27 @@ function TreeRow({ entry, depth, open, tree }) {
   const hasMenu = !tree.readOnly || !isDir
 
   usePopoverDismiss(!!menu, menuRef, useCallback(() => setMenu(null), []))
+
+  // A long press opens the menu on touch screens, where the ⋯ button stays
+  // hidden; iOS never sends the contextmenu event that does it on Android.
+  // The tap that ends a long press is swallowed so it does not open the file.
+  const pressRef = useRef(null)
+  const pressedRef = useRef(false)
+  function cancelPress() { clearTimeout(pressRef.current?.timer); pressRef.current = null }
+  const longPress = hasMenu ? {
+    onPointerDown: event => {
+      pressedRef.current = false
+      if (event.pointerType !== 'touch') return
+      const { clientX: x, clientY: y } = event
+      pressRef.current = { x, y, timer: setTimeout(() => { pressRef.current = null; pressedRef.current = true; openMenuAt(x, y) }, 500) }
+    },
+    onPointerMove: event => {
+      const press = pressRef.current
+      if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress()
+    },
+    onPointerUp: cancelPress,
+    onPointerCancel: cancelPress,
+  } : {}
 
   function openMenuAt(x, y) {
     setMenu({
@@ -126,25 +167,39 @@ function TreeRow({ entry, depth, open, tree }) {
   function begin(next) {
     setMenu(null)
     setMode(next)
-    setValue(next === 'rename' ? entry.name : '')
+    // A move starts from the folder the item is in now.
+    setValue(next === 'rename' ? entry.name : parentPath(entry.path))
   }
   async function submit(event) {
     event.preventDefault()
     const trimmed = value.trim()
+    if (mode === 'move') {
+      // Empty or "/" is the project's top level.
+      const ok = await tree.onMove(entry, trimmed.replace(/^\/+|\/+$/g, ''))
+      if (ok !== false) setMode(null)
+      return
+    }
     if (!trimmed) { setMode(null); return }
-    const ok = mode === 'rename' ? await tree.onRename(entry, trimmed) : await tree.onMove(entry, trimmed)
+    const ok = await tree.onRename(entry, trimmed)
     if (ok !== false) setMode(null)
   }
   const indent = { '--tree-depth': depth }
 
   if (!tree.readOnly && mode) {
     return (
-      <form className="project-tree__form" style={indent} onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') setMode(null) }}>
-        <label htmlFor={`tree-${mode}-${entry.path}`}>{mode === 'rename' ? 'Rename to' : 'Move to folder'}</label>
-        <input id={`tree-${mode}-${entry.path}`} autoFocus value={value} maxLength={2048} placeholder={mode === 'move' ? 'destination/folder' : entry.name} onChange={event => setValue(event.target.value)} />
-        <button type="submit" disabled={tree.busy}>Save</button>
-        <button type="button" onClick={() => setMode(null)}>Cancel</button>
-      </form>
+      <ProjectNameRow
+        depth={depth}
+        icon={mode === 'rename' ? entryIcon(entry, 15) : <FolderInput size={15} />}
+        label={mode === 'rename' ? `Rename ${entry.name}` : `Move ${entry.name} to folder (empty or / is the top level)`}
+        value={value}
+        placeholder={mode === 'move' ? 'the top level' : entry.name}
+        busy={tree.busy}
+        prefix={mode === 'move' ? `${entry.name} to` : null}
+        selectStem={mode === 'rename'}
+        onChange={setValue}
+        onSubmit={submit}
+        onCancel={() => setMode(null)}
+      />
     )
   }
 
@@ -153,6 +208,7 @@ function TreeRow({ entry, depth, open, tree }) {
       className={`project-tree__row${active ? ' project-tree__row--active' : ''}`}
       style={indent}
       onContextMenu={hasMenu ? event => { event.preventDefault(); openMenuAt(event.clientX, event.clientY) } : undefined}
+      {...longPress}
     >
       <button
         type="button"
@@ -161,7 +217,11 @@ function TreeRow({ entry, depth, open, tree }) {
         title={entry.path}
         aria-current={active ? 'true' : undefined}
         aria-expanded={isDir ? open : undefined}
-        onClick={() => (isDir ? tree.toggle(entry.path) : tree.onOpen(entry.path))}
+        onClick={() => {
+          if (pressedRef.current) { pressedRef.current = false; return }
+          if (isDir) tree.toggle(entry.path)
+          else tree.onOpen(entry.path)
+        }}
       >
         <span className={`project-tree__chevron${open ? ' project-tree__chevron--open' : ''}`} aria-hidden="true">{isDir && <ChevronRight size={13} />}</span>
         <span className="project-tree__icon" aria-hidden="true">{entryIcon(entry, 15, open)}</span>
@@ -191,10 +251,48 @@ function TreeRow({ entry, depth, open, tree }) {
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={14} /> Move…</button>}
           {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={14} /> Download</button>}
           {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={14} /> Build as {artifactType.name}</button>}
-          {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path) }}><Trash2 size={14} /> Delete</button>}
+          {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={14} /> Delete</button>}
         </div>,
-        document.body,
+        windowHost,
       )}
     </div>
+  )
+}
+
+
+/* Naming a file or folder in place (new file, new folder, rename, move): a
+   row shaped like the tree's own rows, so editing a name looks like the row it
+   becomes. Enter saves, Escape cancels. */
+export function ProjectNameRow({ depth = 0, icon, label, value, placeholder, busy, prefix = null, selectStem, onChange, onSubmit, onCancel }) {
+  return (
+    <form
+      className="project-name-row"
+      title={label}
+      style={{ '--tree-depth': depth }}
+      onSubmit={onSubmit}
+      onKeyDown={event => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); onCancel() } }}
+    >
+      <span className="project-tree__icon" aria-hidden="true">{icon}</span>
+      {/* What is being named or moved, when the field itself does not say. */}
+      {prefix && <span className="project-name-row__prefix" aria-hidden="true">{prefix}</span>}
+      <input
+        className="project-name-row__input"
+        aria-label={label}
+        autoFocus
+        value={value}
+        maxLength={2048}
+        placeholder={placeholder}
+        spellCheck={false}
+        autoComplete="off"
+        enterKeyHint="done"
+        readOnly={busy}
+        onFocus={selectStem ? event => {
+          const dot = event.target.value.lastIndexOf('.')
+          event.target.setSelectionRange(0, dot > 0 ? dot : event.target.value.length)
+        } : undefined}
+        onChange={event => onChange(event.target.value)}
+      />
+      <button type="button" className="project-name-row__cancel" aria-label="Cancel" title="Cancel (Esc)" disabled={busy} onClick={onCancel}><X size={14} aria-hidden="true" /></button>
+    </form>
   )
 }

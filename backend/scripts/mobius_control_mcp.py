@@ -130,7 +130,9 @@ DECLARE_WAIT_DESCRIPTION = (
   "delay_secs. Prefer a command when readiness is observable in other ways; "
   "use a timer when no safe read-only check is available. A command exits 0 "
   "when met, silent exit 1 when not yet; it does not inherit turn-only API "
-  "credentials or environment."
+  "credentials or environment, so mapi and other authenticated Möbius API "
+  "calls fail inside it: check with gh, git or read-only local reads, or use "
+  "a timer."
 )
 CANCEL_WAIT_DESCRIPTION = (
   "Withdraw one exact armed wait or owed follow-up owned by this top-level chat when the owner's "
@@ -2216,7 +2218,7 @@ _TOOL_DEFINITIONS = {
         "next_action": {"type": "string", "description": "Next step for unfinished work. Do not combine with complete."},
         "complete": {
           "type": "boolean", "enum": [True],
-          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results or the chat note; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
+          "description": "Set true after verifying the whole outcome. No separate success summary. Keep useful verification evidence in task results and the current state in the chat summary; communicate the outcome and any consequential caveats in your normal final reply. Do not combine with next_action; final task edits may share this call.",
         },
         "cannot_complete": {
           "type": "object", "additionalProperties": False,
@@ -2591,29 +2593,9 @@ _PEER_TOOLS_ABSENT_MESSAGE = (
 )
 
 
-# A session started before these tools were retired still carries instructions
-# that name them. Its call is not run; the refusal says what replaced them.
-# Transitional: remove this map and its branch below in the release after the
-# one that retired these tools, once no live session can still name them.
-_RETIRED_CARD_TOOLS = {
-  "request_question": "question",
-  "request_approval": "approval",
-  "request_restart": "restart",
-  "request_secret": "secret",
-}
-
-
 def _unavailable_tool_message(name: Any) -> str:
   if name in _PLATFORM_TOOLS.PEER_TOOL_NAMES:
     return _PEER_TOOLS_ABSENT_MESSAGE
-  if name in _RETIRED_CARD_TOOLS:
-    return (
-      f"{name} no longer exists and nothing was saved. Record what you need "
-      f"with owner_input (op add, kind {_RETIRED_CARD_TOOLS[name]}) instead. It "
-      "does not end your turn: keep doing the work that does not depend on the "
-      "answer, write your closing message, and end the turn normally; the "
-      "open requests are then shown to the owner."
-    )
   return "Tool is unavailable for this agent run."
 
 

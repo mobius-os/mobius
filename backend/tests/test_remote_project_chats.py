@@ -96,7 +96,7 @@ def joined(client, auth, db, peers):
   so his chats there run on his own subscription."""
   project = client.post("/api/projects", headers=auth, json={"name": "Garden", "template_id": "blank"}).json()
   sent = client.post("/api/project-invites/send", headers=auth, json={
-    "project_id": project["id"], "handle": "@bob", "role": "editor",
+    "project_id": project["id"], "handle": "@bob",
   })
   assert sent.status_code == 200, sent.text
   invite = client.get("/api/project-invites", headers=auth).json()[0]

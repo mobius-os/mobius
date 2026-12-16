@@ -1,8 +1,10 @@
-"""File the chats that work on an app under the Project made from its source.
+"""File the chats that work on an app under that app's Project.
 
-A Project imported from an installed app manages that app's source
-(``imported_from`` with ``management: "linked"``). Chats that update the app
-belong with the Project, so:
+A Project owns an installed app's source in one of two ways: it was imported
+as the app's linked source (``imported_from`` with ``management: "linked"``),
+or a builder that generates the app (Game Studio publishing a game) names it
+in the app's mobius.json as ``"source_project"``. Chats that update such an
+app belong with the Project, so:
 
 - the first time a chat updates the app, it is filed under the Project
   (``file_chat``); later updates leave it alone, so a chat the owner took out
@@ -24,6 +26,9 @@ must not change what its agent can do mid-conversation.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 
 from app import models, project_agent_access
@@ -34,13 +39,28 @@ from app.project_templates import linked_app_id
 _MAX_HELPER_DEPTH = 16
 
 
+def declared_source_project_id(app: models.App) -> str | None:
+  """The Project a builder recorded as this app's real source, if any."""
+  locator = Path(app.source_dir) / "mobius.json"
+  if locator.is_symlink() or not locator.is_file():
+    return None
+  try:
+    manifest = json.loads(locator.read_text(encoding="utf-8"))
+  except (OSError, UnicodeError, json.JSONDecodeError):
+    return None
+  project_id = manifest.get("source_project") if isinstance(manifest, dict) else None
+  return project_id if isinstance(project_id, str) and project_id else None
+
+
 def project_for_app(db: Session, app: models.App) -> models.Project | None:
-  """The one live Project made from this app's source, unless it is confined."""
+  """The one live Project that owns this app's source, unless it is confined."""
+  declared = declared_source_project_id(app)
   owners = [
     project for project in db.query(models.Project).filter(
       models.Project.deleted_at.is_(None),
     ).all()
-    if linked_app_id(project.template_snapshot_json or {}) == str(app.id)
+    if project.id == declared
+    or linked_app_id(project.template_snapshot_json or {}) == str(app.id)
   ]
   if len(owners) != 1 or project_agent_access.is_confined(db, owners[0]):
     return None

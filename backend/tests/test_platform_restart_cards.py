@@ -12,22 +12,16 @@ import asyncio
 import pytest
 
 from app import chat_writer, models
-from app import auth as auth_mod
 from app.broadcast import create_broadcast
-from app.chat_event_sink import (
-  ChatEventSink, register_active_sink, unregister_active_sink,
-)
+from app.chat_event_sink import ChatEventSink
 from app.chat_writer import (
-  AppendRestartFeedback,
   AnswerQuestion,
   PrepareChatStop,
-  ResolvePlatformRestartCard,
   StartContinuation,
   get_writer,
 )
 from app.database import SessionLocal
 from app.platform_restart import activation_notice, activation_wait_verdict
-from app.routes import chats_stream
 from app.timeutil import now_naive_utc
 from tests import owner_input_fixtures as inputs
 
@@ -132,90 +126,27 @@ def _submit(command):
   return get_writer().submit(command).result(timeout=5)
 
 
-def test_restart_press_dispatches_once_and_retry_is_idempotent():
-  q1, w1, _r1, _requirement = _install("restart-one")
-
-  first = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-one", question_id=q1, selected_option_id="restart-id",
-  ))
-  retry = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-one", question_id=q1, selected_option_id="restart-id",
-  ))
-
-  # Pressing restart always dispatches; an identical retry of the same settled
-  # card does not. The one-actual-restart-per-worker guarantee lives in
-  # restart_util's in-process admission latch, not a durable claim row.
-  assert first["dispatch"] is True
-  assert first["status"] == "restart_requested"
-  assert retry["dispatch"] is False
+def _settled(chat_id, question_id, wait_id, *, choice):
+  """Leave a card as an earlier release's press did: Restart now approves its
+  wait, Not now (version 1) defers it; either releases the chat."""
   with SessionLocal() as db:
-    assert db.get(models.ChatWait, w1).action_approved_at is not None
-
-
-def test_retained_restart_button_does_not_orphan_newer_question():
-  old_id, _wait_id, _run, _requirement = _install("restart-retained")
-  newer_id = "question-newer"
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-retained")
-    transcript_rows.replace_all(object_session(chat), chat, [*list(transcript_rows.history(chat)), {
-      "role": "assistant", "ts": 3,
-      "blocks": [{
-        "type": "question", "question_id": newer_id,
-        "questions": [{"id": "new", "question": "New?", "options": []}],
-      }],
-    }])
-    chat.pending_question_id = newer_id
+    chat = db.get(models.Chat, chat_id)
+    messages = list(transcript_rows.history(chat))
+    card = next(block for message in messages for block in message.get("blocks") or []
+                if block.get("question_id") == question_id)
+    option = "restart-id" if choice == "restart" else "cancel-id"
+    card["answers"] = {"Restart?": "Restart now" if choice == "restart" else "Not now"}
+    card["selected_options"] = {"restart": [option]}
+    card["platform_action"]["status"] = "restart_requested" if choice == "restart" else "deferred"
+    transcript_rows.replace_all(db, chat, messages)
+    chat.pending_question_id = None
+    if choice == "restart":
+      db.get(models.ChatWait, wait_id).action_approved_at = now_naive_utc()
     db.commit()
 
-  result = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-retained", question_id=old_id,
-    selected_option_id="restart-id",
-  ))
-  assert result["dispatch"] is True
-  with SessionLocal() as db:
-    assert db.get(models.Chat, "restart-retained").pending_question_id == newer_id
 
-
-def test_restart_press_keeps_card_open_when_next_boot_would_fall_back(
-  monkeypatch,
-):
-  from app import restart_util
-
-  qid, wait_id, _run, _requirement = _install("restart-invalid-source")
-  monkeypatch.setattr(
-    restart_util,
-    "validate_restart_source",
-    lambda: (_ for _ in ()).throw(
-      restart_util.RestartSourceInvalid("dangling Settings reference")
-    ),
-  )
-
-  with pytest.raises(
-    chat_writer.RestartCardActionConflict,
-    match="dangling Settings reference",
-  ):
-    _submit(ResolvePlatformRestartCard(
-      chat_id="restart-invalid-source", question_id=qid,
-      selected_option_id="restart-id",
-    ))
-
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-invalid-source")
-    wait = db.get(models.ChatWait, wait_id)
-    card = list(transcript_rows.history(chat))[0]["blocks"][0]
-    assert chat.pending_question_id == qid
-    assert wait.action_approved_at is None
-    assert card["platform_action"]["status"] == "awaiting_owner"
-    assert not card.get("answers")
-
-
-def test_free_text_cannot_claim_restart_but_post_stop_button_still_does():
+def test_a_legacy_restart_card_takes_no_answer_and_stop_still_cancels_its_wait():
   qid, wait_id, _run, _requirement = _install("restart-guard")
-  with pytest.raises(Exception):
-    _submit(ResolvePlatformRestartCard(
-      chat_id="restart-guard", question_id=qid,
-      selected_option_id="Restart now",
-    ))
   with pytest.raises(Exception):
     _submit(AnswerQuestion(
       chat_id="restart-guard", question_id=qid,
@@ -230,233 +161,61 @@ def test_free_text_cannot_claim_restart_but_post_stop_button_still_does():
     assert chat.pending_question_id is None
     assert card["platform_action"]["status"] == "awaiting_owner"
 
-  result = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-guard", question_id=qid,
-    selected_option_id="restart-id",
-  ))
-  assert result["dispatch"] is True
-  assert result["status"] == "restart_requested"
 
+@pytest.mark.parametrize("body", [
+  {"selected_options": {"restart": ["restart-id"]}},
+  {"answers": {"Restart?": "Please check the rollout first"}, "selected_options": {}},
+])
+def test_the_send_route_refuses_any_answer_to_a_legacy_restart_card(client, auth, monkeypatch, body):
+  """Old transcripts keep the card; no press or written reply settles it."""
+  calls = []
 
-def test_written_restart_response_atomically_closes_wait_and_queues_feedback():
-  qid, wait_id, _run, _requirement = _install("restart-feedback")
-  result = _submit(AppendRestartFeedback(
-    chat_id="restart-feedback", question_id=qid,
-    answers={"Restart?": "Please check the rollout first"},
-    user_msg={
-      "role": "user", "content": "Please check the rollout first",
-      "hidden": True, "cid": "restart-feedback-answer",
-      "kind": "continuation", "continuation_reason": "question_answer",
-      "ts": 3,
-    },
-  ))
+  async def captured_restart(*_args, **_kwargs):
+    calls.append("restart")
 
-  assert result["platform_action"]["status"] == "responded"
+  monkeypatch.setattr("app.restart_util.restart_this_worker", captured_restart)
+  qid, wait_id, _run, _requirement = _install("restart-closed-route")
+
+  response = client.post("/api/chats/restart-closed-route/messages", headers=auth, json={
+    "content": "", "hidden": True, "question_id": qid, "cid": "closed-route", **body,
+  })
+
+  assert response.status_code == 410, response.text
+  assert response.json()["detail"]["code"] == "question_state_changed"
+  assert calls == []
   with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback")
+    chat = db.get(models.Chat, "restart-closed-route")
     wait = db.get(models.ChatWait, wait_id)
     card = list(transcript_rows.history(chat))[0]["blocks"][0]
-    assert wait.status == "cancelled"
-    assert wait.cancelled_at is not None
-    assert chat.pending_question_id is None
-    assert card["answers"] == {"Restart?": "Please check the rollout first"}
-    assert card["selected_options"] == {}
-    assert card["platform_action"]["status"] == "responded"
-    assert [row["cid"] for row in chat.pending_messages] == [
-      "restart-feedback-answer",
-    ]
-
-
-def test_written_restart_response_retries_only_the_same_message_identity():
-  qid, _wait_id, _run, _requirement = _install("restart-feedback-identity")
-  answer = {"Restart?": "Please check the rollout first"}
-  original = {
-    "role": "user", "content": answer["Restart?"], "hidden": True,
-    "cid": "restart-feedback-original", "kind": "continuation",
-    "continuation_reason": "question_answer", "ts": 3,
-  }
-
-  first = _submit(AppendRestartFeedback(
-    chat_id="restart-feedback-identity", question_id=qid,
-    answers=answer, user_msg=original,
-  ))
-  retry = _submit(AppendRestartFeedback(
-    chat_id="restart-feedback-identity", question_id=qid,
-    answers=answer, user_msg=original,
-  ))
-
-  assert first["duplicate"] is False
-  assert retry["duplicate"] is True
-  with pytest.raises(chat_writer.RestartCardStateChanged):
-    _submit(AppendRestartFeedback(
-      chat_id="restart-feedback-identity", question_id=qid,
-      answers=answer,
-      user_msg={**original, "cid": "restart-feedback-other-tab", "ts": 4},
-    ))
-
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-identity")
-    assert [row["cid"] for row in chat.pending_messages] == [
-      "restart-feedback-original",
-    ]
-
-
-def test_existing_unrelated_cid_cannot_false_acknowledge_an_open_restart_card():
-  qid, wait_id, _run, _requirement = _install("restart-feedback-cid-collision")
-  collision = {
-    "role": "user", "content": "Older unrelated message",
-    "cid": "restart-feedback-collision", "ts": 1,
-  }
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-cid-collision")
-    transcript_rows.replace_all(object_session(chat), chat, [collision, *list(transcript_rows.history(chat))])
-    db.commit()
-
-  with pytest.raises(chat_writer.RestartCardActionConflict):
-    _submit(AppendRestartFeedback(
-      chat_id="restart-feedback-cid-collision", question_id=qid,
-      answers={"Restart?": "Please check the rollout first"},
-      user_msg={
-        "role": "user", "content": "Please check the rollout first",
-        "hidden": True, "cid": collision["cid"], "kind": "continuation",
-        "continuation_reason": "question_answer", "ts": 3,
-      },
-    ))
-
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-cid-collision")
-    wait = db.get(models.ChatWait, wait_id)
-    card = list(transcript_rows.history(chat))[-1]["blocks"][0]
-    assert wait.status == "armed"
-    assert chat.pending_question_id == qid
-    assert not card.get("answers")
     assert chat.pending_messages == []
+    assert wait.status == "armed" and wait.action_approved_at is None
+    assert "answers" not in card
 
 
-def test_promoted_written_restart_retry_is_acknowledged_without_a_new_turn(
-  client, auth,
-):
-  qid, _wait_id, _run, _requirement = _install("restart-feedback-promoted")
-  answer = {"Restart?": "Please check the rollout first"}
-  original = {
-    "role": "user", "content": answer["Restart?"], "hidden": True,
-    "cid": "restart-feedback-promoted-cid", "kind": "continuation",
-    "continuation_reason": "question_answer", "ts": 3,
-  }
-  _submit(AppendRestartFeedback(
-    chat_id="restart-feedback-promoted", question_id=qid,
-    answers=answer, user_msg=original,
-  ))
+@pytest.mark.parametrize("body", [
+  {"selected_options": {"restart": ["restart-id"]}},
+  {"answers": {"Restart?": "Restart now"}, "selected_options": {}},
+])
+def test_an_agent_answer_to_a_legacy_restart_card_is_refused_as_closed(client, auth, body):
+  """An agent's answer meets the same closed card as the owner's, before any
+  agent-card validation."""
+  del auth  # creates the owner the agent token names
+  qid, wait_id, run_id, _requirement = _install("restart-closed-agent")
   with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-promoted")
-    chat.pending_messages = []
-    transcript_rows.replace_all(object_session(chat), chat, [*list(transcript_rows.history(chat)), original])
+    db.get(models.ChatRun, run_id).status = "running"  # a live agent run
     db.commit()
+    agent = inputs.agent_auth(db, "restart-closed-agent", run_id)
 
-  response = client.post(
-    "/api/chats/restart-feedback-promoted/messages", headers=auth, json={
-      "content": answer["Restart?"], "hidden": True,
-      "answers": answer, "question_id": qid,
-      "selected_options": {}, "cid": original["cid"],
-    },
-  )
-
-  assert response.status_code == 202, response.text
-  assert response.json()["status"] == "duplicate"
-  assert response.json()["answer_turn"] == "none"
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-promoted")
-    assert chat.pending_messages == []
-    assert [row.get("cid") for row in list(transcript_rows.history(chat))].count(original["cid"]) == 1
-
-
-def test_queued_written_restart_retry_is_acknowledged_while_turn_is_running(
-  client, auth, monkeypatch,
-):
-  qid, _wait_id, _run, _requirement = _install("restart-feedback-running")
-  answer = {"Restart?": "Please check the rollout first"}
-  body = {
-    "content": answer["Restart?"], "hidden": True,
-    "answers": answer, "question_id": qid,
-    "selected_options": {}, "cid": "restart-feedback-running-cid",
-  }
-  monkeypatch.setattr(chats_stream, "is_chat_running", lambda _chat_id: True)
-
-  first = client.post(
-    "/api/chats/restart-feedback-running/messages", headers=auth, json=body,
-  )
-  retry = client.post(
-    "/api/chats/restart-feedback-running/messages", headers=auth, json=body,
-  )
-
-  assert first.status_code == 202, first.text
-  assert first.json()["status"] == "queued"
-  assert retry.status_code == 202, retry.text
-  assert retry.json()["status"] == "duplicate"
-  assert retry.json()["answer_turn"] == "none"
-  assert retry.json()["running"] is True
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-running")
-    assert [row["cid"] for row in chat.pending_messages] == [body["cid"]]
-
-
-def test_same_written_restart_text_from_another_tab_refreshes_stale_card(
-  client, auth, monkeypatch,
-):
-  qid, _wait_id, _run, _requirement = _install("restart-feedback-other-tab")
-  answer = {"Restart?": "Please check the rollout first"}
-  monkeypatch.setattr(chats_stream, "_selected_model_for_chat", lambda _chat: None)
-
-  first = client.post(
-    "/api/chats/restart-feedback-other-tab/messages", headers=auth, json={
-      "content": answer["Restart?"], "hidden": True,
-      "answers": answer, "question_id": qid,
-      "selected_options": {}, "cid": "restart-feedback-first-tab",
-    },
-  )
-
-  assert first.status_code == 202, first.text
-  assert first.json()["status"] == "queued"
-
-  response = client.post(
-    "/api/chats/restart-feedback-other-tab/messages", headers=auth, json={
-      "content": answer["Restart?"], "hidden": True,
-      "answers": answer, "question_id": qid,
-      "selected_options": {}, "cid": "restart-feedback-second-tab",
-    },
-  )
+  response = client.post("/api/chats/restart-closed-agent/messages", headers=agent, json={
+    "content": "", "hidden": True, "question_id": qid, "cid": "closed-agent", **body,
+  })
 
   assert response.status_code == 410, response.text
   assert response.json()["detail"]["code"] == "question_state_changed"
   with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-other-tab")
-    assert [row["cid"] for row in chat.pending_messages] == [
-      "restart-feedback-first-tab",
-    ]
-
-
-def test_stale_written_restart_response_has_a_state_changed_outcome():
-  qid, _wait_id, _run, _requirement = _install("restart-feedback-stale")
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-stale")
-    chat.pending_question_id = None
-    db.commit()
-
-  with pytest.raises(chat_writer.RestartCardStateChanged):
-    _submit(AppendRestartFeedback(
-      chat_id="restart-feedback-stale", question_id=qid,
-      answers={"Restart?": "Please check the rollout first"},
-      user_msg={
-        "role": "user", "content": "Please check the rollout first",
-        "hidden": True, "cid": "restart-feedback-stale-answer",
-        "kind": "continuation", "continuation_reason": "question_answer",
-        "ts": 3,
-      },
-    ))
-
-  with SessionLocal() as db:
-    chat = db.get(models.Chat, "restart-feedback-stale")
+    chat = db.get(models.Chat, "restart-closed-agent")
     assert chat.pending_messages == []
+    assert db.get(models.ChatWait, wait_id).action_approved_at is None
 
 
 def test_restart_activation_wait_does_not_expire_while_owner_is_deciding(monkeypatch):
@@ -549,11 +308,7 @@ def test_generic_wait_cancel_cannot_desynchronize_a_deferred_legacy_card(
   client, auth,
 ):
   qid, wait_id, _run, _requirement = _install("restart-deferred-boundary")
-  result = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-deferred-boundary", question_id=qid,
-    selected_option_id="cancel-id",
-  ))
-  assert result["status"] == "deferred"
+  _settled("restart-deferred-boundary", qid, wait_id, choice="cancel")
 
   response = client.post(f"/api/chat-waits/{wait_id}/cancel", headers=auth)
 
@@ -590,341 +345,6 @@ def test_activation_continuation_precedes_and_preserves_queued_b():
     run = db.get(models.ChatRun, f"activation-resume-{wait_id}")
     assert run.root_run_id == root_id
     assert run.goal_id == "goal-restart-order"
-
-
-def test_not_now_defers_execution_without_abandoning_activation():
-  qid, wait_id, _run, _requirement = _install("restart-cancel")
-  result = _submit(ResolvePlatformRestartCard(
-    chat_id="restart-cancel", question_id=qid,
-    selected_option_id="cancel-id",
-  ))
-  assert result["dispatch"] is False
-  assert result["status"] == "deferred"
-  with SessionLocal() as db:
-    wait = db.get(models.ChatWait, wait_id)
-    assert wait.status == "armed"
-    assert wait.action_approved_at is None
-
-
-def test_authenticated_agent_from_another_chat_dispatches_restart_once(
-  client, chat, auth, db, monkeypatch,
-):
-  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-route")
-  calls = []
-
-  async def captured_restart(*_args, **_kwargs):
-    calls.append("restart")
-
-  monkeypatch.setattr(
-    "app.restart_util.restart_this_worker", captured_restart,
-  )
-  run_id = f"request-{chat.id}"
-  _submit(chat_writer.StartTurn(
-    chat_id=chat.id, run_token=run_id,
-    user_msg={"role": "user", "content": "Prepare", "ts": 1},
-  ))
-  sink = ChatEventSink(
-    create_broadcast(chat.id), chat.id, run_token=run_id,
-  )
-  register_active_sink(chat.id, sink)
-  owner = db.query(models.Owner).first()
-  token = auth_mod.create_agent_token(
-    chat_id=chat.id, owner_username=owner.username,
-    token_epoch=owner.token_epoch, run_id=run_id,
-    expires_delta=timedelta(minutes=5),
-  )
-  answerer_id = client.post(
-    "/api/chats", json={"title": "Restart answerer"}, headers=auth,
-  ).json()["id"]
-  answerer_token = auth_mod.create_agent_token(
-    chat_id=answerer_id, owner_username=owner.username,
-    token_epoch=owner.token_epoch,
-    expires_delta=timedelta(minutes=5),
-  )
-  answerer_auth = {"Authorization": f"Bearer {answerer_token}"}
-  try:
-    qid = inputs.save_legacy_restart(sink)
-    with SessionLocal() as read:
-      row = read.get(models.Chat, chat.id)
-      block = list(transcript_rows.history(row))[-1]["blocks"][-1]
-      assert block["platform_action"]["version"] == 2
-      assert [option["label"] for option in block["questions"][0]["options"]] == [
-        "Restart now",
-      ]
-      assert "cancel_option_id" not in block["platform_action"]
-      restart_id = block["platform_action"]["restart_option_id"]
-    body = {
-      "content": "", "hidden": True, "question_id": qid,
-      "selected_options": {"restart": [restart_id]},
-    }
-    first = client.post(
-      f"/api/chats/{chat.id}/messages", json=body, headers=answerer_auth,
-    )
-    retry = client.post(
-      f"/api/chats/{chat.id}/messages", json=body, headers=answerer_auth,
-    )
-  finally:
-    unregister_active_sink(chat.id, sink)
-
-  assert first.status_code == 202, first.text
-  assert first.json()["answer_turn"] == "none"
-  assert retry.status_code == 202, retry.text
-  assert calls == ["restart"]
-
-
-def test_route_sends_written_restart_feedback_without_restart_authority(
-  client, chat, auth, db, monkeypatch,
-):
-  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-feedback-route")
-  run_id = f"request-feedback-{chat.id}"
-  _submit(chat_writer.StartTurn(
-    chat_id=chat.id, run_token=run_id,
-    user_msg={"role": "user", "content": "Prepare", "ts": 1},
-  ))
-  sink = ChatEventSink(
-    create_broadcast(chat.id), chat.id, run_token=run_id,
-  )
-  register_active_sink(chat.id, sink)
-  owner = db.query(models.Owner).first()
-  token = auth_mod.create_agent_token(
-    chat_id=chat.id, owner_username=owner.username,
-    token_epoch=owner.token_epoch, run_id=run_id,
-    expires_delta=timedelta(minutes=5),
-  )
-  try:
-    sink.publish({"type": "text", "content": "The fix is committed and tested."})
-    qid = inputs.save_legacy_restart(sink)
-    with SessionLocal() as read:
-      row = read.get(models.Chat, chat.id)
-      message = list(transcript_rows.history(row))[-1]
-      block = message["blocks"][-1]
-      # The turn's closing text is saved with its card, before it.
-      assert message["blocks"][0]["content"] == "The fix is committed and tested."
-      prompt = block["questions"][0]["question"]
-      wait_id = block["platform_action"]["wait_id"]
-    response = client.post(
-      f"/api/chats/{chat.id}/messages", headers=auth, json={
-        "content": f"- {prompt}: Please run the broader checks first",
-        "hidden": True,
-        "answers": {prompt: "Please run the broader checks first"},
-        "question_id": qid,
-        "selected_options": {},
-        "cid": "restart-feedback-route-answer",
-      },
-    )
-  finally:
-    unregister_active_sink(chat.id, sink)
-
-  assert response.status_code == 202, response.text
-  assert response.json()["answer_turn"] == "queued"
-  assert response.json()["platform_action"]["status"] == "responded"
-  with SessionLocal() as read:
-    row = read.get(models.Chat, chat.id)
-    wait = read.get(models.ChatWait, wait_id)
-    assert wait.status == "cancelled"
-    assert row.pending_question_id is None
-    assert [item["cid"] for item in row.pending_messages] == [
-      "restart-feedback-route-answer",
-    ]
-
-
-def test_stale_restart_route_signals_authoritative_card_refresh(
-  client, chat, auth, monkeypatch,
-):
-  from concurrent.futures import Future
-  from app.chat_writer import RestartCardStateChanged
-
-  requirement = _requirement("platform-restart:stale-route")
-  block = _card("stale-restart-card", "stale-wait", requirement)
-  monkeypatch.setattr(
-    "app.platform_restart.restart_action_block", lambda _chat, _qid: block,
-  )
-
-  class RefusingWriter:
-    def submit(self, _command):
-      result = Future()
-      result.set_exception(RestartCardStateChanged("card already settled"))
-      return result
-
-  monkeypatch.setattr(chats_stream, "get_writer", lambda: RefusingWriter())
-  response = client.post(
-    f"/api/chats/{chat.id}/messages", headers=auth, json={
-      "content": "", "hidden": True,
-      "question_id": "stale-restart-card",
-      "selected_options": {"restart": ["restart-id"]},
-    },
-  )
-
-  assert response.status_code == 410, response.text
-  assert response.json()["detail"]["code"] == "question_state_changed"
-
-
-def test_restart_route_keeps_transient_writer_failure_retryable(
-  client, chat, auth, monkeypatch,
-):
-  from concurrent.futures import Future
-
-  requirement = _requirement("platform-restart:writer-failure")
-  block = _card("writer-failure-card", "writer-failure-wait", requirement)
-  monkeypatch.setattr(
-    "app.platform_restart.restart_action_block", lambda _chat, _qid: block,
-  )
-
-  class FailingWriter:
-    def submit(self, _command):
-      result = Future()
-      result.set_exception(RuntimeError("database temporarily unavailable"))
-      return result
-
-  monkeypatch.setattr(chats_stream, "get_writer", lambda: FailingWriter())
-  response = client.post(
-    f"/api/chats/{chat.id}/messages", headers=auth, json={
-      "content": "", "hidden": True,
-      "question_id": "writer-failure-card",
-      "selected_options": {"restart": ["restart-id"]},
-    },
-  )
-
-  assert response.status_code == 503, response.text
-  assert "try again" in response.json()["detail"].lower()
-
-
-def test_stale_written_restart_feedback_refreshes_instead_of_ghost_queuing(
-  client, chat, auth, monkeypatch,
-):
-  from concurrent.futures import Future
-
-  requirement = _requirement("platform-restart:stale-written-route")
-  block = _card("stale-written-card", "stale-written-wait", requirement)
-  monkeypatch.setattr(
-    "app.platform_restart.restart_action_block", lambda _chat, _qid: block,
-  )
-
-  class RefusingWriter:
-    def submit(self, _command):
-      result = Future()
-      result.set_exception(
-        chat_writer.RestartCardStateChanged("card already settled")
-      )
-      return result
-
-  monkeypatch.setattr(chats_stream, "get_writer", lambda: RefusingWriter())
-  response = client.post(
-    f"/api/chats/{chat.id}/messages", headers=auth, json={
-      "content": "- Restart?: Please check the rollout first",
-      "hidden": True,
-      "answers": {"Restart?": "Please check the rollout first"},
-      "question_id": "stale-written-card",
-      "selected_options": {},
-      "cid": "stale-written-feedback",
-    },
-  )
-
-  assert response.status_code == 410, response.text
-  assert response.json()["detail"]["code"] == "question_state_changed"
-
-
-def test_written_restart_feedback_keeps_transient_failure_retryable(
-  client, chat, auth, monkeypatch,
-):
-  from concurrent.futures import Future
-
-  requirement = _requirement("platform-restart:written-writer-failure")
-  block = _card("written-failure-card", "written-failure-wait", requirement)
-  monkeypatch.setattr(
-    "app.platform_restart.restart_action_block", lambda _chat, _qid: block,
-  )
-
-  class FailingWriter:
-    def submit(self, _command):
-      result = Future()
-      result.set_exception(RuntimeError("database temporarily unavailable"))
-      return result
-
-  monkeypatch.setattr(chats_stream, "get_writer", lambda: FailingWriter())
-  response = client.post(
-    f"/api/chats/{chat.id}/messages", headers=auth, json={
-      "content": "- Restart?: Please check the rollout first",
-      "hidden": True,
-      "answers": {"Restart?": "Please check the rollout first"},
-      "question_id": "written-failure-card",
-      "selected_options": {},
-      "cid": "written-failure-feedback",
-    },
-  )
-
-  assert response.status_code == 503, response.text
-  assert "try again" in response.json()["detail"].lower()
-
-
-def test_failed_restart_wait_still_honors_exact_restart_button(
-  client, auth, monkeypatch,
-):
-  calls = []
-
-  async def captured_restart(*_args, **_kwargs):
-    calls.append("restart")
-
-  monkeypatch.setattr("app.restart_util.restart_this_worker", captured_restart)
-  qid, _wait_id, _run, _requirement = _install(
-    "restart-failed-wait", status="failed",
-  )
-
-  response = client.post(
-    "/api/chats/restart-failed-wait/messages", headers=auth, json={
-      "content": "", "hidden": True, "question_id": qid,
-      "selected_options": {"restart": ["restart-id"]},
-    },
-  )
-
-  assert response.status_code == 202, response.text
-  assert response.json()["status"] == "restart_requested"
-  assert response.json()["answer_turn"] == "none"
-  assert calls == ["restart"]
-
-
-def test_idle_written_restart_feedback_starts_exactly_one_continuation(
-  client, auth, monkeypatch,
-):
-  """The ordinary post-turn card path must not leave feedback queued idle."""
-  chat_id = "restart-feedback-idle"
-  qid, wait_id, _run, _requirement = _install(chat_id)
-  scheduled = []
-  monkeypatch.setattr(
-    chats_stream, "_selected_model_for_chat", lambda _chat: "test-model",
-  )
-  monkeypatch.setattr(
-    chats_stream, "_schedule_continuation",
-    lambda **kwargs: scheduled.append(kwargs),
-  )
-  try:
-    response = client.post(
-      f"/api/chats/{chat_id}/messages", headers=auth, json={
-        "content": "- Restart?: Please run the broader checks first",
-        "hidden": True,
-        "answers": {"Restart?": "Please run the broader checks first"},
-        "question_id": qid,
-        "selected_options": {},
-        "cid": "restart-feedback-idle-answer",
-      },
-    )
-
-    assert response.status_code == 202, response.text
-    assert response.json()["status"] == "started"
-    assert response.json()["answer_turn"] == "new"
-    assert response.json()["message"]["cid"] == "restart-feedback-idle-answer"
-    assert len(scheduled) == 1
-    assert scheduled[0]["next_user"]["cid"] == "restart-feedback-idle-answer"
-    with SessionLocal() as read:
-      row = read.get(models.Chat, chat_id)
-      wait = read.get(models.ChatWait, wait_id)
-      assert wait.status == "cancelled"
-      assert row.pending_question_id is None
-      assert row.pending_messages == []
-      assert list(transcript_rows.history(row))[-1]["cid"] == "restart-feedback-idle-answer"
-  finally:
-    from app.chat import discard_starting
-    discard_starting(chat_id)
 
 
 def test_activation_delivery_repairs_committed_but_unscheduled_run(
@@ -1047,46 +467,6 @@ def test_one_ready_boot_wakes_every_linked_restart_goal(
     assert db.get(models.ChatWait, w1).resume_delivered_at is not None
     assert db.get(models.ChatWait, w2).resume_delivered_at is not None
     assert db.get(models.ChatWait, w3).resume_delivered_at is not None
-
-
-def _save_restart_card(client, chat, db, *, objective=None) -> str:
-  run_id = f"request-disclosure-{chat.id}"
-  _submit(chat_writer.StartTurn(
-    chat_id=chat.id, run_token=run_id,
-    user_msg={"role": "user", "content": "Prepare", "ts": 1},
-  ))
-  sink = ChatEventSink(create_broadcast(chat.id), chat.id, run_token=run_id)
-  register_active_sink(chat.id, sink)
-  owner = db.query(models.Owner).first()
-  token = auth_mod.create_agent_token(
-    chat_id=chat.id, owner_username=owner.username,
-    token_epoch=owner.token_epoch, run_id=run_id,
-    expires_delta=timedelta(minutes=5),
-  )
-  try:
-    if objective is not None:
-      promoted = client.post(
-        f"/api/chats/{chat.id}/goal", json={"objective": objective},
-        headers={"Authorization": f"Bearer {token}"},
-      )
-      assert promoted.status_code == 200, promoted.text
-    inputs.save_legacy_restart(sink)
-  finally:
-    unregister_active_sink(chat.id, sink)
-  if objective is not None:
-    from app import chat as chat_mod
-
-    async def finish():
-      with SessionLocal() as read:
-        await chat_mod._complete_turn(
-          bc=sink.bc, sink=sink, db=read, chat_id=chat.id, run_gen=None,
-          provider_id=chat.provider, cost_usd=0, close_browser=False,
-        )
-
-    asyncio.run(finish())
-  with SessionLocal() as read:
-    block = list(transcript_rows.history(read.get(models.Chat, chat.id)))[-1]["blocks"][-1]
-    return block["questions"][0]["question"]
 
 
 def _restart_request_prompt(client, chat, db) -> str:
@@ -1233,180 +613,6 @@ def test_uncommitted_restart_paths_name_dual_use_boot_module_edits(
   ]
 
 
-def test_each_chat_saves_its_own_restart_decision_without_a_shared_claim(
-  client, auth, db, monkeypatch,
-):
-  # The card registers this chat's follow-through, not ownership of the worker.
-  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-independent-cards")
-  saved = []
-  for title in ("Activate first fix", "Activate second fix"):
-    created = client.post("/api/chats", headers=auth, json={"title": title})
-    assert created.status_code == 200, created.text
-    chat_id = created.json()["id"]
-    _save_restart_card(client, db.get(models.Chat, chat_id), db)
-    with SessionLocal() as read:
-      row = read.get(models.Chat, chat_id)
-      qid = row.pending_question_id
-      card = list(transcript_rows.history(row))[-1]["blocks"][-1]
-      wait = read.get(models.ChatWait, card["platform_action"]["wait_id"])
-      assert qid == card["question_id"]
-      assert wait.chat_id == chat_id
-      assert wait.linked_question_id == qid
-      assert wait.status == "armed"
-      assert wait.resume_delivered_at is None
-      saved.append((chat_id, qid, wait.id, wait.condition_json["action_id"]))
-    detail = client.get(f"/api/chats/{chat_id}", headers=auth)
-    assert detail.status_code == 200, detail.text
-    assert detail.json()["pending_question_id"] == qid
-    assert [wait["kind"] for wait in detail.json()["waits"]] == [
-      "platform_activation",
-    ]
-  assert len({qid for _, qid, _, _ in saved}) == 2
-  assert len({wid for _, _, wid, _ in saved}) == 2
-  assert len({action for _, _, _, action in saved}) == 2
-  with SessionLocal() as read:
-    assert read.query(models.AgentWorkClaim).count() == 0
-    for chat_id, qid, _, _ in saved:
-      assert read.get(models.Chat, chat_id).pending_question_id == qid
-
-
-@pytest.mark.real_in_process_restart
-@pytest.mark.parametrize("selected", ["first", "second"])
-@pytest.mark.parametrize("also_click_other", [False, True])
-def test_any_restart_card_wakes_all_registered_chats_once_without_bypassing_input(
-  client, auth, db, monkeypatch, selected, also_click_other,
-):
-  from app import chat as chat_mod, chat_waits, restart_util
-
-  monkeypatch.setenv("MOBIUS_BOOT_ID", "boot-old")
-  participants = {}
-  for name in ("first", "second", "unrelated-input", "stopped"):
-    created = client.post("/api/chats", headers=auth, json={"title": name})
-    assert created.status_code == 200, created.text
-    chat_id = created.json()["id"]
-    _save_restart_card(client, db.get(models.Chat, chat_id), db,
-                       objective=f"Activate {name}")
-    with SessionLocal() as read:
-      row = read.get(models.Chat, chat_id)
-      card = list(transcript_rows.history(row))[-1]["blocks"][-1]
-      wait = read.get(models.ChatWait, card["platform_action"]["wait_id"])
-      assert card["platform_action"]["version"] == 2
-      participants[name] = (chat_id, row.pending_question_id, wait.id,
-                            wait.root_run_id, wait.condition_json)
-    _submit(chat_writer.AppendPending(chat_id=chat_id, user_msg={
-      "role": "user", "content": "B", "cid": f"b-{chat_id}", "ts": 3,
-    }))
-  stopped_id, _, stopped_wait, _, _ = participants["stopped"]
-  assert _submit(PrepareChatStop(chat_id=stopped_id)).cancelled_activations == 1
-  input_id, input_qid, input_wait, _, _ = participants["unrelated-input"]
-  newer_qid = "unrelated-owner-decision"
-  with SessionLocal() as read:
-    row = read.get(models.Chat, input_id)
-    transcript_rows.replace_all(object_session(row), row, [*list(transcript_rows.history(row)), {"role": "assistant", "ts": 3, "blocks": [{
-      "type": "question", "question_id": newer_qid,
-      "questions": [{"id": "later", "question": "Keep the data?", "options": []}],
-    }]}])
-    row.pending_question_id = newer_qid
-    read.commit()
-
-  restarts = []
-  drains = []
-
-  class NoSignalTimer:
-    def __init__(self, *_args):
-      self.daemon = False
-
-    def start(self):
-      pass
-
-  async def drain():
-    drains.append(True)
-    return "boot-old", "shared-restart-nonce", []
-
-  monkeypatch.setattr(restart_util, "validate_restart_source", lambda: None)
-  monkeypatch.setattr(restart_util, "_drain_exact_restart", drain)
-  monkeypatch.setattr(restart_util.threading, "Timer", NoSignalTimer)
-  monkeypatch.setattr(
-    "app.restart_ledger.request_restart", lambda **kwargs: restarts.append(kwargs),
-  )
-  # No live shutdown path may escape this fixture, even on failure.
-  monkeypatch.setattr(restart_util.os, "kill", lambda *_args: pytest.fail("unexpected signal"))
-  selected_id, qid, _, _, _ = participants[selected]
-  with SessionLocal() as read:
-    card = list(transcript_rows.history(read.get(models.Chat, selected_id)))[-1]["blocks"][-1]
-    restart_id = card["platform_action"]["restart_option_id"]
-  body = {"content": "", "hidden": True, "question_id": qid,
-          "selected_options": {"restart": [restart_id]}}
-  answer = client.post(f"/api/chats/{selected_id}/messages", headers=auth, json=body)
-  retry = client.post(f"/api/chats/{selected_id}/messages", headers=auth, json=body)
-  assert answer.status_code == retry.status_code == 202
-  if also_click_other:
-    other_id, other_qid, _, _, _ = participants["second" if selected == "first" else "first"]
-    with SessionLocal() as read:
-      other_card = list(transcript_rows.history(read.get(models.Chat, other_id)))[-1]["blocks"][-1]
-      other_option = other_card["platform_action"]["restart_option_id"]
-    other_answer = client.post(f"/api/chats/{other_id}/messages", headers=auth, json={
-      "content": "", "hidden": True, "question_id": other_qid,
-      "selected_options": {"restart": [other_option]},
-    })
-    assert other_answer.status_code == 202, other_answer.text
-  assert len(drains) == len(restarts) == 1
-  with SessionLocal() as read:
-    created = max(read.get(models.ChatWait, item[2]).created_at for item in participants.values())
-    read.add(models.PlatformBootSnapshot(
-      boot_id="boot-one-ready", source_kind="platform", source_sha="d" * 40,
-      loaded_files_json={}, service_ready=True, captured_at=created + timedelta(seconds=1),
-    ))
-    read.commit()
-  scheduled = []
-  monkeypatch.setattr(chat_mod, "_schedule_continuation", lambda **kwargs: (
-    scheduled.append(kwargs) or True
-  ))
-  try:
-    for name, (chat_id, _, wait_id, _, _) in participants.items():
-      if name == "stopped":
-        assert asyncio.run(chat_waits._check_one(wait_id)) is False
-      else:
-        assert asyncio.run(chat_waits._check_one(wait_id)) is True
-      delivered = asyncio.run(chat_waits._deliver_resume(wait_id))
-      assert delivered is (name in ("first", "second"))
-      assert asyncio.run(chat_waits._deliver_resume(wait_id)) is False
-    assert {call["chat_id"] for call in scheduled} == {
-      participants["first"][0], participants["second"][0],
-    }
-    with SessionLocal() as read:
-      assert read.get(models.ChatWait, stopped_wait).status == "cancelled"
-      assert read.get(models.Chat, input_id).pending_question_id == newer_qid
-      assert read.get(models.ChatWait, input_wait).resume_delivered_at is None
-      for name in ("first", "second"):
-        chat_id, _, wait_id, root_id, _ = participants[name]
-        row = read.get(models.Chat, chat_id)
-        resumed = read.get(models.ChatRun, f"activation-resume-{wait_id}")
-        assert resumed.root_run_id == root_id
-        saved_goal_id = read.get(models.ChatWait, wait_id).goal_id
-        assert saved_goal_id and saved_goal_id != root_id
-        assert resumed.goal_id == saved_goal_id
-        assert row.pending_question_id is None
-        assert [m["content"] for m in row.pending_messages] == ["B"]
-        assert sum(m.get("cid") == f"activation-result-{wait_id}" for m in list(transcript_rows.history(row))) == 1
-        card = next(block for message in list(transcript_rows.history(row)) for block in message.get("blocks", [])
-                    if block.get("question_id") == participants[name][1])
-        assert card["platform_action"]["status"] == "activated"
-        if name != selected and not also_click_other:
-          assert not card.get("answers")  # A ready boot is not manufactured consent.
-    _submit(AnswerQuestion(chat_id=input_id, question_id=newer_qid,
-                           answers={"Keep the data?": "Yes"}))
-    assert asyncio.run(chat_waits._deliver_resume(input_wait)) is True
-    assert asyncio.run(chat_waits._deliver_resume(input_wait)) is False
-    assert len(scheduled) == 3
-    with SessionLocal() as read:
-      assert read.get(models.Chat, input_id).pending_question_id is None
-      assert read.get(models.ChatWait, input_wait).resume_delivered_at is not None
-  finally:
-    for chat_id, *_ in participants.values():
-      chat_mod.discard_starting(chat_id)
-
-
 def test_fresh_restart_card_waits_for_a_new_boot_after_the_previous_shared_restart():
   from copy import deepcopy
   from app import chat_waits
@@ -1437,3 +643,110 @@ def test_fresh_restart_card_waits_for_a_new_boot_after_the_previous_shared_resta
     ))
     db.commit()
   assert asyncio.run(chat_waits._check_one(wait_id)) is True
+
+
+def _card_in(chat_id, question_id):
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, chat_id)
+    for message in transcript_rows.history(chat):
+      for block in message.get("blocks") or []:
+        if block.get("question_id") == question_id:
+          return block
+  raise AssertionError(f"no card {question_id} in {chat_id}")
+
+
+def test_closing_migration_retires_every_open_legacy_restart_card():
+  """0134 closes what only the removed card settle paths could have settled."""
+  from app.database import engine
+  from app.schema_migrations import _close_legacy_owner_cards
+
+  # An open card holding its chat, its unpressed wait armed, its block also
+  # in the separated live snapshot.
+  open_qid, open_wait, _run, _req = _install("legacy-open")
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, "legacy-open")
+    chat.live_assistant = list(transcript_rows.history(chat))[0]
+    db.commit()
+  # An open card whose wait already saw a ready boot: that continuation is
+  # still owed, so the wait is left for its own delivery.
+  met_qid, met_wait, _run, _req = _install("legacy-met", status="met")
+  # A pressed card whose restart was confirmed by a delivered continuation
+  # that never moved the card off "restart_requested".
+  pressed_qid, pressed_wait, _run, _req = _install("legacy-pressed")
+  # A pressed card still waiting for its ready boot: left to that boot.
+  waiting_qid, waiting_wait, _run, _req = _install("legacy-waiting")
+  now = now_naive_utc()
+  with SessionLocal() as db:
+    for chat_id, qid, wait_id, delivered in (
+      ("legacy-pressed", pressed_qid, pressed_wait, True),
+      ("legacy-waiting", waiting_qid, waiting_wait, False),
+    ):
+      chat = db.get(models.Chat, chat_id)
+      messages = list(transcript_rows.history(chat))
+      card = messages[0]["blocks"][0]
+      card["answers"] = {"Restart?": "Restart now"}
+      card["selected_options"] = {"restart": ["restart-id"]}
+      card["platform_action"]["status"] = "restart_requested"
+      transcript_rows.replace_all(db, chat, messages)
+      chat.pending_question_id = None
+      wait = db.get(models.ChatWait, wait_id)
+      wait.action_approved_at = now
+      if delivered:
+        wait.status, wait.met_at, wait.resume_delivered_at = "met", now, now
+    # Other saved cards keep their own settle paths.
+    db.add(create_chat(
+      id="legacy-key-card", title="Key", pending_question_id="key-q",
+      messages=[{"role": "assistant", "ts": 2, "blocks": [{
+        "type": "question", "question_id": "key-q", "key_request": {"name": "K"},
+        "questions": [{"id": "k", "question": "Add K?", "options": []}],
+      }]}],
+    ))
+    db.add(create_chat(
+      id="legacy-native-question", title="Ask", pending_question_id="ask-q",
+      messages=[{"role": "assistant", "ts": 2, "blocks": [{
+        "type": "question", "question_id": "ask-q",
+        "questions": [{"id": "a", "question": "Which?", "options": []}],
+      }]}],
+    ))
+    db.commit()
+    versions = {row.id: row.owner_requests_version for row in db.query(models.Chat)}
+
+  _close_legacy_owner_cards(engine)
+  with SessionLocal() as db:
+    first = {chat.id: transcript_rows.read_all(db, chat) for chat in db.query(models.Chat)}
+  _close_legacy_owner_cards(engine)  # idempotent
+
+  with SessionLocal() as db:
+    assert {chat.id: transcript_rows.read_all(db, chat) for chat in db.query(models.Chat)} == first
+    chats = {row.id: row for row in db.query(models.Chat)}
+    waits = {row.id: row for row in db.query(models.ChatWait)}
+    assert chats["legacy-open"].pending_question_id is None
+    assert chats["legacy-open"].owner_requests_version == versions["legacy-open"] + 1
+    assert chats["legacy-open"].live_assistant["blocks"][0]["platform_action"]["status"] == "expired"
+    assert waits[open_wait].status == "cancelled"
+    assert waits[open_wait].result_disposition == "withdrawn"
+    assert chats["legacy-met"].pending_question_id is None
+    assert waits[met_wait].status == "met"
+    assert waits[met_wait].result_disposition is None
+    assert waits[waiting_wait].status == "armed"
+    assert waits[waiting_wait].action_approved_at is not None
+    # Other saved cards and their chats are untouched.
+    for chat_id, qid in (("legacy-key-card", "key-q"), ("legacy-native-question", "ask-q")):
+      assert chats[chat_id].pending_question_id == qid
+      assert chats[chat_id].owner_requests_version == versions[chat_id]
+  for chat_id, qid in (
+    ("legacy-open", open_qid), ("legacy-met", met_qid),
+  ):
+    card = _card_in(chat_id, qid)
+    assert card["platform_action"]["status"] == "expired", chat_id
+    assert "answers" not in card  # closing is never a forged answer
+  assert _card_in("legacy-pressed", pressed_qid)["platform_action"]["status"] == "activated"
+  assert _card_in("legacy-waiting", waiting_qid)["platform_action"]["status"] == "restart_requested"
+  assert "platform_action" not in _card_in("legacy-key-card", "key-q")
+
+
+def test_closing_migration_is_a_no_op_on_an_empty_database():
+  from app.database import engine
+  from app.schema_migrations import _close_legacy_owner_cards
+
+  assert _close_legacy_owner_cards(engine) == {"cards_closed": 0, "chats_released": 0, "waits_withdrawn": 0}

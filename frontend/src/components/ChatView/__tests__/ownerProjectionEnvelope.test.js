@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../../lib/ownerProjectionEnvelope.js'
+import { acceptedOwnerEnvelope, ownerEnvelope, chooseOwnerEnvelope, retainNewerOwnerEnvelope } from '../../../lib/ownerProjectionEnvelope.js'
 import { chatDetailCacheValue } from '../../../lib/chatDetailCache.js'
 
 test('stale detail can refresh metadata but never regress owner block on remount', () => {
@@ -30,4 +30,18 @@ test('detached return to latest retains a newer version and rejects equal confli
   const original = ownerEnvelope(current)
   assert.equal(chooseOwnerEnvelope(original, ownerEnvelope({ ...fetched,
     owner_requests_version: 7 })), original, 'equal version with different content cannot replace it')
+})
+
+// A view trusts the versioned envelope: an accepted one that lacks a request
+// closes it (its typed text moves to the message box at once), so an older
+// envelope arriving after a newer one must never be applied.
+test('an older envelope after a newer one is refused; a newer one or a replay is applied', () => {
+  const v2 = ownerEnvelope({ owner_requests: [{ id: 'tone' }], owner_requests_version: 2, owner_block_run_id: 'rt' })
+  const v3 = ownerEnvelope({ owner_requests: [], owner_requests_version: 3, owner_block_run_id: 'rt' })
+  assert.equal(acceptedOwnerEnvelope(null, v2), v2)
+  assert.equal(acceptedOwnerEnvelope(v2, v3), v3)
+  assert.equal(acceptedOwnerEnvelope(v3, v2), null, 'a late older list cannot reopen or close anything')
+  assert.equal(acceptedOwnerEnvelope(v3, { ...v3 }).version, 3, 'a replay of the same data is applied')
+  assert.equal(acceptedOwnerEnvelope(v3, { ...v3, requests: [{ id: 'other' }] }), null, 'equal version, different data')
+  assert.equal(acceptedOwnerEnvelope(v3, null), null)
 })

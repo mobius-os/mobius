@@ -42,10 +42,11 @@ WAITING, CONFIRMED, DECLINED = "waiting", "confirmed", "declined"
 
 @dataclass(frozen=True)
 class Quote:
-  """What the owner is asked to pay, as the seller priced it."""
+  """What the owner is asked to pay, and which wallet supplied that quote."""
   description: str
   price_micro: int
   currency: str
+  pairing: str
 
 
 @dataclass
@@ -60,7 +61,8 @@ class Payment:
   max_price_micro: int
   description: str
   currency: str
-  price_micro: int = 0
+  price_micro: int
+  pairing: str
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
 
@@ -142,7 +144,7 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
                           max_price_micro=max_price_micro,
                           description=quote.description or action,
                           currency=quote.currency,
-                          price_micro=quote.price_micro)
+                          price_micro=quote.price_micro, pairing=quote.pairing)
         _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})

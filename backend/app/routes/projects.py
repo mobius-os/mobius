@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import time
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
@@ -295,21 +296,12 @@ class ProjectInviteCreate(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
   invitee_name: str | None = Field(default=None, max_length=128)
-  role: str = Field(default="editor", min_length=1, max_length=16)
 
   @field_validator("invitee_name")
   @classmethod
   def clean_invitee_name(cls, value: str | None) -> str | None:
     value = value.strip() if value is not None else None
     return value or None
-
-  @field_validator("role")
-  @classmethod
-  def valid_role(cls, value: str) -> str:
-    value = value.strip().lower()
-    if value not in {"viewer", "editor", "maintainer"}:
-      raise ValueError("role must be viewer, editor, or maintainer")
-    return value
 
 
 class ProjectInviteRedeem(BaseModel):
@@ -324,20 +316,6 @@ class ProjectInviteRedeem(BaseModel):
     value = value.strip()
     if not value:
       raise ValueError("display name must not be blank")
-    return value
-
-
-class ProjectMemberPatch(BaseModel):
-  model_config = ConfigDict(extra="forbid")
-
-  role: str = Field(min_length=1, max_length=16)
-
-  @field_validator("role")
-  @classmethod
-  def valid_role(cls, value: str) -> str:
-    value = value.strip().lower()
-    if value not in {"viewer", "editor", "maintainer"}:
-      raise ValueError("role must be viewer, editor, or maintainer")
     return value
 
 
@@ -429,6 +407,13 @@ class ArtifactCreate(BaseModel):
 def _project_response(
   project: models.Project, chats: list[models.Chat] | None = None,
 ) -> dict[str, Any]:
+  # The same sharing state the project's chat list reports, so a screen that
+  # starts from this response shows a shared chat as shared.
+  shared: set[str] = set()
+  session = object_session(project)
+  if chats and session is not None:
+    from app import project_guest_chats
+    shared = project_guest_chats.owner_shared_ids(session, (chat.id for chat in chats))
   return {
     "id": project.id,
     "name": project.name,
@@ -442,11 +427,15 @@ def _project_response(
     "updated_at": project.updated_at,
     "last_opened_at": getattr(project, "last_opened_at", None),
     "pinned_at": getattr(project, "pinned_at", None),
-    "chats": [_project_chat_response(chat) for chat in (chats or [])],
+    "chats": [_project_chat_response(chat, str(chat.id) in shared) for chat in (chats or [])],
+    # Its results rebuild by themselves after any saved change
+    # (``project_autobuild``). A member's Möbius reaching an older host,
+    # which never says so, asks for the builds after each save itself.
+    "autobuild": True,
   }
 
 
-def _project_chat_response(chat: models.Chat) -> dict[str, Any]:
+def _project_chat_response(chat: models.Chat, shared: bool = False) -> dict[str, Any]:
   return {
     "id": chat.id,
     "title": chat.title,
@@ -459,6 +448,8 @@ def _project_chat_response(chat: models.Chat) -> dict[str, Any]:
     "updated_at": chat.updated_at,
     "activity_at": chat.activity_at,
     "archived_at": chat.archived_at,
+    # Shared with the project's members, who read it (project_guest_chats).
+    "shared": shared,
   }
 
 
@@ -593,8 +584,31 @@ def _publish_project_change(project_id: str, row: models.ProjectChange) -> None:
   })
 
 
+_OWNER_LABEL_TTL = 600.0
+_owner_labels: dict[int, tuple[float, str]] = {}
+
+
+async def _owner_label(db: Session, owner: models.Owner) -> str:
+  """How the owner appears to people in a project: their Möbius @handle when
+  they have one, else the local username. Remembered for a few minutes,
+  because the handle comes from the Möbius account service and People
+  refreshes every few seconds."""
+  now = time.monotonic()
+  cached = _owner_labels.get(owner.id)
+  if cached and cached[0] > now:
+    return cached[1]
+  try:
+    from app.routes.identity import owner_handle
+    handle = await owner_handle(db, owner)
+  except Exception:  # an unreachable account service only loses the handle
+    handle = None
+  label = f"@{handle}" if handle else (owner.username or "Owner")
+  _owner_labels[owner.id] = (now + (_OWNER_LABEL_TTL if handle else 60.0), label)
+  return label
+
+
 def _project_collaboration_view(
-  db: Session, project: models.Project, principal: ProjectPrincipal,
+  db: Session, project: models.Project, principal: ProjectPrincipal, owner_label: str | None = None,
 ) -> dict[str, Any]:
   now = now_naive_utc()
   online_since = now - _PRESENCE_WINDOW
@@ -607,7 +621,7 @@ def _project_collaboration_view(
   }
   members = [{
     "id": "owner",
-    "display_name": principal.owner.username,
+    "display_name": owner_label or principal.owner.username,
     "role": "owner",
     "joined_at": project.created_at,
     "online": "owner" in active_presence,
@@ -1137,6 +1151,23 @@ def _source_project(db: Session, kind: str, source_id: str) -> models.Project | 
   return None
 
 
+def _declared_source_project(db: Session, app: models.App) -> models.Project | None:
+  """The live Project an app's manifest names as its editable source.
+
+  A builder that generates an installed app from other source (Game Studio
+  publishing a game) writes ``"source_project": "<project id>"`` into the app's
+  mobius.json. Its folder is generated output that the next publish replaces,
+  so the Project that owns the real source is where the work belongs. An id
+  that names no live Project here (another instance, a deleted Project) is
+  ignored and the app imports as ordinary app source.
+  """
+  project_id = app_project_chats.declared_source_project_id(app)
+  if project_id is None:
+    return None
+  project = db.get(models.Project, project_id)
+  return project if project is not None and project.deleted_at is None else None
+
+
 def _project_at_root(db: Session, root: Path) -> models.Project | None:
   return next((p for p in db.query(models.Project).all() if _project_root(p) == root), None)
 
@@ -1493,7 +1524,7 @@ def list_project_import_sources(
     models.App.deleted_at.is_(None), models.App.manifest_url.is_(None),
   ).order_by(models.App.updated_at.desc(), models.App.id.desc()).all()
   for app in app_rows:
-    if ("app", str(app.id)) in imported:
+    if ("app", str(app.id)) in imported or _declared_source_project(db, app) is not None:
       continue
     try:
       root = _linked_app_root(app)
@@ -1549,6 +1580,13 @@ def _import_project_source(body: ProjectImport, db: Session):
   # The async caller owns the same lifecycle locks as Apply/uninstall. This
   # database/filesystem section has no await, so source ownership commits once.
   with PROJECT_LIFECYCLE_LOCK:
+    # Generated output opens the Project that owns its source, even when an
+    # earlier (possibly deleted) Project once managed the output folder itself.
+    if body.kind == "app" and body.source_id.isdecimal():
+      generated = db.get(models.App, int(body.source_id))
+      if generated is not None and generated.deleted_at is None:
+        if (owner_project := _declared_source_project(db, generated)) is not None:
+          return _project_response(owner_project, _live_project_chat_rows(db, owner_project.id))
     existing = _source_project(db, body.kind, body.source_id)
     if existing is not None:
       if existing.deleted_at is not None:
@@ -1643,7 +1681,7 @@ def redeem_project_invite(
     id=member_id,
     project_id=project.id,
     display_name=body.display_name,
-    role=invite.role,
+    role=MEMBER_ROLE,
     token_epoch=0,
     joined_at=now,
   )
@@ -1670,8 +1708,9 @@ def redeem_project_invite(
   if owner is None:
     raise HTTPException(503, "The project owner is unavailable.")
   # The project may have just become shared: the owner's agents lock down.
-  from app import project_agent_access
+  from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(project.id))
+  project_feed.touch(str(project.id), "members")
   token = auth.create_project_collaborator_token(
     owner_username=owner.username,
     owner_epoch=owner.token_epoch,
@@ -1689,13 +1728,13 @@ def redeem_project_invite(
 
 
 @router.get("/{project_id}/collaboration")
-def get_project_collaboration(
+async def get_project_collaboration(
   project_id: str,
   principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
-  return _project_collaboration_view(db, project, principal)
+  return _project_collaboration_view(db, project, principal, await _owner_label(db, principal.owner))
 
 
 @router.post(
@@ -1867,11 +1906,20 @@ def create_project_invite(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return _issue_project_invite(db, project, body.invitee_name, body.role)
+  return _issue_project_invite(db, project, body.invitee_name)
+
+
+# Everyone in a shared project is one kind of member, the owner's equal in
+# the work: they edit, save versions, chat and see every agent and note. Only
+# the owner deletes the project and decides who is in it. It is stored, and
+# sent to another Möbius, as ``maintainer``, the member role every Möbius
+# already knows (viewer and editor members were moved to it, migration
+# 0129_one_member_role).
+MEMBER_ROLE = "maintainer"
 
 
 def _issue_project_invite(
-  db: Session, project: models.Project, invitee_name: str | None, role: str,
+  db: Session, project: models.Project, invitee_name: str | None,
 ) -> dict[str, Any]:
   """Create and commit one single-use invitation; return it with its join URL.
 
@@ -1892,10 +1940,12 @@ def _issue_project_invite(
   invite = models.ProjectInvite(
     id=str(uuid.uuid4()), project_id=project.id,
     token_hash=_invite_hash(secret), invitee_name=invitee_name,
-    role=role, created_at=now, expires_at=now + _INVITE_TTL,
+    role=MEMBER_ROLE, created_at=now, expires_at=now + _INVITE_TTL,
   )
   db.add(invite)
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "members")
   return {
     "id": invite.id,
     "invitee_name": invite.invitee_name,
@@ -1932,37 +1982,9 @@ def revoke_project_invite(
     raise HTTPException(404, "Invitation not found.")
   invite.revoked_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(project_id, "members")
   return Response(status_code=204)
-
-
-@router.patch(
-  "/{project_id}/members/{member_id}",
-  dependencies=[Depends(reject_cross_site)],
-)
-def update_project_member(
-  project_id: str,
-  member_id: str,
-  body: ProjectMemberPatch,
-  _: models.Owner = Depends(get_current_owner_for_lifecycle_control),
-  db: Session = Depends(get_db),
-):
-  _live_project(db, project_id)
-  member = db.query(models.ProjectMember).filter(
-    models.ProjectMember.id == member_id,
-    models.ProjectMember.project_id == project_id,
-    models.ProjectMember.revoked_at.is_(None),
-  ).first()
-  if member is None:
-    raise HTTPException(404, "Project member not found.")
-  member.role = body.role
-  db.commit()
-  # A viewer no longer types into shared files: their editors are told at once.
-  from app.routes.project_documents import recheck_access
-  recheck_access(project_id)
-  if body.role == "viewer":
-    # A viewer's chats stop and turn read-only (project_guest_chats).
-    _retire_member_chats(member_id, removed=False)
-  return {"id": member.id, "display_name": member.display_name, "role": member.role}
 
 
 def _retire_member_chats(member_id: str, *, removed: bool) -> None:
@@ -2014,6 +2036,7 @@ def revoke_project_member(
   # do their co-editing connections, told directly.
   from app import project_feed
   project_feed.wake(project_id)
+  project_feed.touch(project_id, "members")
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
@@ -2054,7 +2077,38 @@ def list_project_chats(
 ):
   _live_project(db, project_id)
   rows = _live_project_chat_rows(db, project_id)
-  return [_project_chat_response(row) for row in rows]
+  from app import project_guest_chats
+  shared = project_guest_chats.owner_shared_ids(db, (row.id for row in rows))
+  return [_project_chat_response(row, row.id in shared) for row in rows]
+
+
+class ProjectChatShareBody(BaseModel):
+  shared: bool
+
+
+@router.put("/{project_id}/chats/{chat_id}/sharing", dependencies=[Depends(reject_cross_site)])
+def share_project_chat(
+  project_id: str,
+  chat_id: str,
+  body: ProjectChatShareBody,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """Share one of the owner's project chats with its members, who may then
+  read it (only she writes in it), or stop sharing it."""
+  project = _live_project(db, project_id)
+  chat = _owner_project_chats(db).filter(
+    models.Chat.id == chat_id,
+    models.Chat.project_id == project.id,
+  ).first()
+  if chat is None:
+    raise HTTPException(404, "Project chat not found.")
+  from app import project_feed, project_guest_chats
+  project_guest_chats.set_owner_shared(db, chat.id, body.shared)
+  db.commit()
+  # Every member's list gains or loses it.
+  project_feed.touch(str(project.id), "chats")
+  return _project_chat_response(chat, body.shared)
 
 
 @router.get("/{project_id}/agents")
@@ -2068,6 +2122,23 @@ def list_project_agents(
     _project_agent_response(db, chat)
     for chat in _live_project_chat_rows(db, project.id)
   ]
+
+
+@router.get("/{project_id}/agent-network")
+def project_agent_network(
+  project_id: str,
+  limit: int = Query(default=50, ge=1, le=100),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Every agent working on the project, whose it is, and the notes between
+  them: the owner and every member see the same. It
+  never carries a chat's conversation."""
+  project = _project_for(db, project_id, principal, "viewer")
+  # The project's own agents and notes only; the owner's instance-wide view
+  # stays on her own Activity route.
+  from app.agent_coordination import project_activity_snapshot
+  return project_activity_snapshot(db, str(project.id), message_limit=limit)
 
 
 @router.get("/{project_id}/agent-messages")
@@ -2208,6 +2279,71 @@ async def create_project_chat(
     "chatId": str(chat.id),
   })
   return _project_chat_response(chat)
+
+
+@router.put(
+  "/{project_id}/chats/{chat_id}/link",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def link_project_chat(
+  project_id: str,
+  chat_id: str,
+  _: models.Owner = Depends(get_current_owner),
+):
+  """File one of the owner's existing chats under this project.
+
+  The chat becomes an ordinary project chat: it is listed with the project's
+  chats, its next turn receives the project context, and deleting the project
+  deletes it with the project (recoverable together). A chat already in
+  another project moves here. A member's own chat is theirs, so it cannot be
+  filed; a running chat keeps the project it started with until it stops.
+  """
+  async with serialize_project_lifecycle(project_id):
+    async with chat_queue.get_transition_lock(chat_id):
+      view, previous, moved = await settled.run_settled(_file_chat_in_project, project_id, chat_id)
+  if moved:
+    get_system_broadcast().publish({
+      "type": "project_chat_linked",
+      "projectId": str(project_id),
+      "previousProjectId": str(previous) if previous else None,
+      "chatId": str(chat_id),
+    })
+  return view
+
+
+def _file_chat_in_project(project_id: str, chat_id: str) -> tuple[dict, str | None, bool]:
+  """The transaction of ``link_project_chat``, off the event loop: the
+  chat's response, the project it was in before, and whether it moved."""
+  from app.database import SessionLocal
+
+  with SessionLocal() as db, PROJECT_LIFECYCLE_LOCK:
+    project = _live_project(db, project_id)
+    chat = _owner_project_chats(db).filter(models.Chat.id == chat_id).first()
+    if chat is None:
+      raise HTTPException(404, "Chat not found.")
+    previous = chat.project_id
+    if previous == project.id:
+      return _project_chat_response(chat), previous, False
+    # As in ``unlink_project_chat``: a shared project's chats run in its
+    # agent room and hold what members wrote, so they stay in it.
+    from app import project_agent_access, project_guest_chats
+    source = db.get(models.Project, previous) if previous else None
+    if source is not None and project_agent_access.is_confined(db, source):
+      raise HTTPException(409, "This chat's project is shared, so its chats stay in it.")
+    if is_chat_running(chat_id):
+      raise HTTPException(409, "The chat is working; stop it before moving it into the project.")
+    # Sharing was a decision about the source project's members; the
+    # destination's members see the chat only if the owner shares it there.
+    was_shared = project_guest_chats.owner_shared(db, chat_id)
+    project_guest_chats.set_owner_shared(db, chat_id, False)
+    chat.project_id = project.id
+    project.updated_at = now_naive_utc()
+    db.commit()
+    db.refresh(chat)
+    if was_shared and previous:
+      from app import project_feed
+      project_feed.touch(str(previous), "chats")
+    return _project_chat_response(chat), previous, True
 
 
 @router.delete(
@@ -2942,6 +3078,42 @@ def push_project_git_remote(
     }
 
 
+def _knowledge_view(project: models.Project) -> dict[str, Any]:
+  from app import project_knowledge
+  knowledge = project_knowledge.read(
+    Path(get_settings().data_dir), project.id, project.project_type, _project_root(project),
+  )
+  return project_knowledge.view(knowledge)
+
+
+@router.get("/{project_id}/knowledge")
+def get_project_knowledge(
+  project_id: str,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The project's instructions, skills, memory and references
+  (``project_knowledge``). Content edits use the ordinary file endpoints;
+  only the owner's review of an imported repository is knowledge-specific."""
+  project = _project_for(db, project_id, principal, "viewer")
+  return _knowledge_view(project)
+
+
+@router.post(
+  "/{project_id}/knowledge/review", dependencies=[Depends(reject_cross_site)],
+)
+def review_project_knowledge(
+  project_id: str,
+  _: models.Owner = Depends(get_current_owner),
+  db: Session = Depends(get_db),
+):
+  """The owner turns on an imported repository's instructions and skills."""
+  from app import project_knowledge
+  project = _live_project(db, project_id)
+  project_knowledge.mark_reviewed(Path(get_settings().data_dir), project.id)
+  return _knowledge_view(project)
+
+
 @router.put(
   "/{project_id}/file", dependencies=[Depends(reject_cross_site)],
 )
@@ -3412,6 +3584,8 @@ async def create_project_artifact(
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "results")
   return _artifact_view(project, root, entry)
 
 
@@ -3458,6 +3632,8 @@ async def delete_project_artifact(
   flag_modified(project, "artifacts_json")
   project.updated_at = now_naive_utc()
   db.commit()
+  from app import project_feed
+  project_feed.touch(str(project.id), "results")
   return Response(status_code=204)
 
 

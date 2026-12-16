@@ -45,7 +45,7 @@ test('Pay is off when the payment sheet first appears', () => {
   assert.doesNotMatch(button(html, 'Pay £0.40 in credits'), / disabled=""/)
   assert.doesNotMatch(button(html, 'Cancel'), /disabled/)
   assert.match(html, /By @ana · in Market/)
-  assert.match(html, /pays at most £0.50 in credits/)
+  assert.doesNotMatch(html, /£0\.50/)
   // The headline reads like the wallet: the figure, then "in credits".
   assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">in credits</)
   assert.doesNotMatch(html, />credits</)

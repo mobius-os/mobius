@@ -1958,8 +1958,47 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0126_delegation_stop_boundary",
     "0127_delegation_stop_resume",
     "0128_text_sessions",
+    "0129_one_member_role",
+    "0130_peer_note_project_audience",
+    "0131_chat_run_end_index",
+    "0132_owner_input_muted_revision",
+    "0133_owner_block_site",
+    "0134_close_legacy_owner_cards",
+    "0122_chat_run_lifecycle_snapshot_index",
   ]
   assert second == first
+
+
+def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'one-role.db'}")
+  migrations._one_member_role(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      conn.execute(text(f"CREATE TABLE {table} (id VARCHAR(8) PRIMARY KEY, role VARCHAR(16))"))
+      conn.execute(text(
+        f"INSERT INTO {table} (id, role) VALUES "
+        "('v', 'viewer'), ('e', 'editor'), ('m', 'maintainer')"
+      ))
+  migrations._one_member_role(eng)
+  migrations._one_member_role(eng)
+  with eng.connect() as conn:
+    for table in ("project_members", "project_invites"):
+      roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
+      assert roles == ["maintainer"] * 3
+
+
+def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'audience.db'}")
+  migrations._add_peer_note_project_audience(eng)  # no table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE agent_coordination_messages (id VARCHAR(64) PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO agent_coordination_messages (id) VALUES ('old')"))
+  migrations._add_peer_note_project_audience(eng)
+  migrations._add_peer_note_project_audience(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT audience_project_id FROM agent_coordination_messages"
+    )).scalars().all() == [None]
 
 
 @pytest.mark.parametrize("start", ["fresh", "schema_0013"])
@@ -5327,3 +5366,16 @@ def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
     )).one()
   assert tuple(row) == (None, None, None, None)
   eng.dispose()
+
+def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'old-runs.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, ended_at DATETIME)"))
+  migrations._index_chat_run_end_time(eng)
+  migrations._index_chat_run_end_time(eng)
+  with eng.connect() as conn:
+    plan = conn.execute(text(
+      "EXPLAIN QUERY PLAN SELECT ended_at FROM chat_runs WHERE ended_at <= :end "
+      "ORDER BY ended_at DESC LIMIT 1"
+    ), {"end": "2026-12-10"}).one()
+  assert "ix_chat_runs_ended_at" in plan[-1]

@@ -196,6 +196,9 @@ def test_claude_processes_run_without_claude_code_auto_memory(tmp_path):
   )
   assert claude_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
   assert codex_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+  # A chat keeps resuming after the owner reconnects another Claude login.
+  assert claude_env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] == "1"
+  assert codex_env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] == "1"
 
 
 # agent-browser relaunches a session's browser on a blank page when a command's
@@ -234,3 +237,9 @@ def test_phone_turn_and_missing_browser_keep_the_configured_executable(tmp_path)
     "VIEWPORT_WIDTH": "1600",
     "AGENT_BROWSER_CONFIG": _browser_config(tmp_path, tmp_path / "missing"),
   }) == {}
+
+
+def test_idle_agent_browsers_close_within_a_few_minutes():
+  """An idle browser costs memory the container is billed for; a short idle
+  lifetime frees it, and the next command relaunches in about two seconds."""
+  assert 60_000 <= int(DEFAULT_AGENT_BROWSER_IDLE_TIMEOUT_MS) <= 300_000

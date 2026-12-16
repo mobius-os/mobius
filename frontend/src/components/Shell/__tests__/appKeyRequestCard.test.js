@@ -85,6 +85,24 @@ test('an app with nothing pending shows no card', () => {
   assert.equal(render({ appId: 9 }, waiting), '')
 })
 
+test('a fresh value reaching four sites names two in its line and lists all four under Details', () => {
+  const site = host => ({ host, methods: ['GET'], paths: ['/v1/*'] })
+  const grants = {
+    sites: [site('one.example')],
+    apps: [{ id: 7, sites: [site('two.example'), site('three.example')], paused: false },
+           { id: 8, sites: [site('four.example')], paused: false }],
+    agents: false,
+  }
+  const html = render({ appId: 7 }, [appAsk(7, 'demo-token', {
+    id: '7-demo-token:renew', renew: true, granted: true, sites: [], key_grants: grants, key_access: 'a1',
+  })])
+  assert.match(html, /It(&#x27;|')s sent only to one\.example, two\.example and 2 more\./)
+  const details = html.slice(html.indexOf('<details'))
+  for (const host of ['one', 'two', 'three', 'four']) {
+    assert.match(details, new RegExp(`<li>${host}\\.example /v1/\\* · GET</li>`))
+  }
+})
+
 // The dialog makes everything else in its pane inert. Two copies over one app
 // each make the other inert, so neither can be answered: only AppCanvas, which
 // knows what covers the app, may draw it.

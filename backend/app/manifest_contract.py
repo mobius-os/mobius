@@ -740,7 +740,7 @@ def validate_manifest_contract(manifest) -> None:
     allowed_efforts = (
       {"low", "medium", "high", "max"}
       if messages
-      else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+      else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
     )
     entries = model_provider["models"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 32:
@@ -758,7 +758,8 @@ def validate_manifest_contract(manifest) -> None:
       efforts = entry.get("effort_levels")
       # On the Claude engine an empty list means the model takes no effort,
       # so the owner's default effort is not sent (Responses has `none`).
-      if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages) or len(efforts) > 8
+      # Unique values from the protocol's vocabulary bound the list's length.
+      if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages)
           or not all(isinstance(value, str) and value in allowed_efforts for value in efforts)
           or len(set(efforts)) != len(efforts)):
         _fail("Manifest model effort_levels contains unsupported or duplicate values.")

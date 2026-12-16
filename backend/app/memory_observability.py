@@ -366,6 +366,34 @@ def process_was_oom_killed(
   ).was_oom_killed(oom_kills_before)
 
 
+def cgroup_memory_stat(group: Path) -> dict[str, int]:
+  """One cgroup's ``memory.stat`` as integers (v1 and v2 share the format)."""
+  stat: dict[str, int] = {}
+  for line in (_read_text(group / "memory.stat") or "").splitlines():
+    key, separator, raw = line.partition(" ")
+    if not separator:
+      continue
+    try:
+      stat[key] = int(raw)
+    except ValueError:
+      continue
+  return stat
+
+
+def cgroup_working_set_bytes(current: int, stat: dict[str, int]) -> int:
+  """Memory a cgroup uses that the kernel cannot simply drop: usage minus
+  both file-LRU lists (see ``cgroup_memory_snapshot`` for why both).
+
+  cgroup v1 reports its hierarchical usage, so it is paired with the
+  hierarchical ``total_*`` counters; v2 counters are hierarchical already.
+  """
+  file_lru = sum(
+    stat.get(f"total_{name}", stat.get(name, 0))
+    for name in ("inactive_file", "active_file")
+  )
+  return max(0, current - file_lru)
+
+
 def cgroup_memory_snapshot(
   *,
   proc_root: Path = Path("/proc"),
@@ -387,15 +415,7 @@ def cgroup_memory_snapshot(
   current = _read_int(root / "memory.current")
   if current is None:
     return {"available": False}
-  stat: dict[str, int] = {}
-  for line in (_read_text(root / "memory.stat") or "").splitlines():
-    key, separator, raw = line.partition(" ")
-    if not separator:
-      continue
-    try:
-      stat[key] = int(raw)
-    except ValueError:
-      continue
+  stat = cgroup_memory_stat(root)
   raw_limit = (_read_text(root / "memory.max") or "").strip()
   limit = None
   if raw_limit and raw_limit != "max":
@@ -404,11 +424,10 @@ def cgroup_memory_snapshot(
     except ValueError:
       pass
   inactive_file = stat.get("inactive_file", 0)
-  file_lru = inactive_file + stat.get("active_file", 0)
   return {
     "available": True,
     "current_bytes": current,
-    "working_set_bytes": max(0, current - file_lru),
+    "working_set_bytes": cgroup_working_set_bytes(current, stat),
     "limit_bytes": limit,
     "swap_current_bytes": _read_int(root / "memory.swap.current"),
     "anon_bytes": stat.get("anon"),

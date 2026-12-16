@@ -19,9 +19,13 @@ from tests.test_claude_sdk_runner import _Bus, _install_fake_client, _run_turn
 
 
 def _add(chat_id, key, prompt="Which environment should the release go to?", **spec):
+  """Record a request and show it, as a turn that asked it and ended does."""
   with SessionLocal() as session:
-    requests.record_request(session, chat_id=chat_id, run_id=None, goal_id=None,
+    requests.record_request(session, chat_id=chat_id, run_id=f"asking-{chat_id}", goal_id=None,
                          key=key, spec={"prompt": prompt, **spec})
+    requests.stage_turn_end_show(session, session.get(models.Chat, chat_id), run=None,
+                                 stopped=False)
+    session.commit()
 
 
 def _restored_keys(text):

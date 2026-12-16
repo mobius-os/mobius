@@ -264,7 +264,6 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
-  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -503,6 +502,14 @@ export default function SettingsView({
       modelRegistryQuery.data,
     ), configuredProviders)
 
+  // Every request that sends the owner to one connected account (an app's
+  // "Connect Google", an agent's open) lands on it open, ready to set up, even
+  // when an earlier request's highlight is still showing.
+  const openArrivedAccount = useCallback((section) => {
+    if (section === 'github') setGithubAccountOpen(true)
+    else if (section === 'google') setGoogleAccountOpen(true)
+  }, [])
+
   useSettingsFocus({
     focusTarget,
     providerReady,
@@ -513,6 +520,7 @@ export default function SettingsView({
     setDetailPage: navigateDetail,
     setupFocusRefs,
     setAttentionSection,
+    onArrive: openArrivedAccount,
   })
 
   const providerModels = useCallback(
@@ -1276,7 +1284,7 @@ export default function SettingsView({
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
-          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
+          inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">

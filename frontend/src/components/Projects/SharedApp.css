@@ -101,8 +101,9 @@
   padding: 0 14px;
   border: 0;
   border-radius: 11px;
-  background: var(--accent-fill);
-  color: var(--accent-fg);
+  background: var(--btn-fill, var(--surface-2));
+  box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  color: var(--text);
   font: inherit;
   font-size: 13px;
   font-weight: 800;

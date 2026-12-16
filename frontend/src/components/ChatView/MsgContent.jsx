@@ -58,9 +58,8 @@ import { waitWokeItsAnswer } from './waitHistory.js'
 import HelperResultCard from './HelperResultCard.jsx'
 
 
-// Answerability is a function of the block + its position + live hint, except
-// for a durable Restart offer: once shown, that exact button stays actionable
-// until it is pressed even if the chat later moves on.
+// Answerability is a function of the block + its position + live hint; a
+// legacy Restart card is history and never answerable (questionCardOpen).
 // Computing it here (rather than passing an arrow from ChatView's render loop)
 // lets React.memo skip re-renders for non-last messages on every streaming
 // tick — the only message that changes during streaming is the streaming <li>
@@ -605,8 +604,6 @@ function MsgContentInner({
               {...(block.key_request ? { keyRequest: block.key_request } : {})}
               submittedOptions={block.selected_options}
               attachments={block.attachments}
-              // A connected service's card takes only its listed choices.
-              choicesOnly={Boolean(block.questions?.[0]?.owner_only)}
               onAnswer={answerable ? answerHandler : undefined}
               onPrepareAnswer={answerable ? onQuestionSubmitIntent : undefined}
               onCancelAnswer={answerable ? onQuestionSubmitCancel : undefined}

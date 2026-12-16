@@ -8047,6 +8047,300 @@ def _add_text_sessions(eng) -> None:
     ))
 
 
+def _one_member_role(eng) -> None:
+  """Every member of a shared project is one kind of member, stored as
+  ``maintainer`` (routes/projects ``MEMBER_ROLE``): viewer and editor members,
+  and invitations not yet used, move to it. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      if table in tables:
+        conn.execute(text(
+          f"UPDATE {table} SET role = 'maintainer' WHERE role IN ('viewer', 'editor')"
+        ))
+
+
+def _add_peer_note_project_audience(eng) -> None:
+  """A direct peer note records the Project it was sent within; notes sent
+  before keep none and stay out of shared Project views. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_coordination_messages" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  if "audience_project_id" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_coordination_messages ADD COLUMN audience_project_id VARCHAR(64)"
+    ))
+
+
+def _index_chat_run_end_time(eng) -> None:
+  """Find the most recent turn end without scanning the full history."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if not inspector.has_table("chat_runs"):
+    return
+  if "ended_at" not in {col["name"] for col in inspector.get_columns("chat_runs")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_runs_ended_at ON chat_runs (ended_at)"))
+
+
+def _add_chat_run_lifecycle_snapshot_index(eng) -> None:
+  """Let boot compare chat runs with their lifecycle cursor without row reads.
+
+  ``agent_lifecycle.reconcile_run_updates`` scans every ``chat_runs`` row for
+  five small columns that SQLite stores after the row's large ``usage_json``,
+  so a cold restart read each row and its overflow pages (about 4,500 pages,
+  seconds on a small volume). This covering index holds exactly those columns
+  and the run id, so the scan reads only the index. The overflow layout is
+  SQLite's; other databases need no such index, and a schema lacking a column
+  skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chat_runs" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("chat_runs")}
+  if not {"id", "chat_id", "provider", "status", "started_at", "ended_at"} <= columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chat_runs_lifecycle_snapshot "
+      "ON chat_runs (id, chat_id, provider, status, started_at, ended_at)"
+    ))
+
+
+def _add_owner_input_muted_revision(eng) -> None:
+  """Move the owner's mute out of the shown spec into its own column.
+
+  A mute was ``shown_spec_json._muted_revision``; the projection matched it
+  against ``shown_revision`` in Python after loading every shown spec. The
+  column keeps the same value, so a request muted before this migration stays
+  muted at the revision it was muted at, and every reader filters it in SQL.
+  The old key is left in the JSON, unread.
+
+  The copy runs only in the pass that adds the column (SQLite DDL commits
+  with it). A database that already has the column has been copied, or was
+  created with it, so a later pass never mutes again what the owner unmuted.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "owner_input_requests" not in set(sa_inspect(eng).get_table_names()):
+    return
+  columns = {column["name"] for column in sa_inspect(eng).get_columns("owner_input_requests")}
+  if "muted_revision" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE owner_input_requests ADD COLUMN muted_revision INTEGER"))
+    if "shown_spec_json" not in columns:
+      return
+    rows = conn.execute(text(
+      "SELECT id, shown_spec_json FROM owner_input_requests "
+      "WHERE status = 'open' AND shown_spec_json IS NOT NULL"
+    )).all()
+    for request_id, raw in rows:
+      spec = raw
+      if isinstance(raw, (str, bytes)):
+        try:
+          spec = json.loads(raw)
+        except ValueError:
+          continue
+      muted = spec.get("_muted_revision") if isinstance(spec, dict) else None
+      if isinstance(muted, int) and not isinstance(muted, bool):
+        conn.execute(text(
+          "UPDATE owner_input_requests SET muted_revision = :muted WHERE id = :id"
+        ), {"muted": muted, "id": request_id})
+
+
+def _backfill_owner_block_site(eng) -> None:
+  """Set each chat's owner-block site to its latest run that no longer runs.
+
+  ``chats.owner_block_run_id`` used to move only when a turn end showed a new
+  request; it is now the latest reply root that no longer grows, which every
+  run moves when it stops running (owner_input_requests.block_site). A chat
+  with such a run (finished or parked) gets its latest one; a chat without
+  one keeps its value. A changed site bumps the projection
+  clock, so a view holding the old site at the same version takes the new.
+  Idempotent: a second pass finds every site already current.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chats", "chat_runs"} <= tables:
+    return
+  if "owner_block_run_id" not in {column["name"] for column in sa_inspect(eng).get_columns("chats")}:
+    return
+  with eng.begin() as conn:
+    rows = conn.execute(text(
+      "SELECT c.id, ("
+      " SELECT r.id FROM chat_runs r WHERE r.chat_id = c.id"
+      " AND r.status != 'running'"
+      " ORDER BY r.started_at DESC, r.ended_at DESC, r.rowid DESC LIMIT 1"
+      ") AS site FROM chats c"
+    )).all()
+    for chat_id, site in rows:
+      if site is None:
+        continue
+      conn.execute(text(
+        "UPDATE chats SET owner_block_run_id = :site,"
+        " owner_requests_version = COALESCE(owner_requests_version, 0) + 1"
+        " WHERE id = :id AND (owner_block_run_id IS NULL OR owner_block_run_id != :site)"
+      ), {"site": site, "id": chat_id})
+
+
+def _close_legacy_owner_cards(eng) -> dict[str, int]:
+  """Close every saved legacy Restart card the removed settle paths could act on.
+
+  Earlier releases asked for a restart with a transcript card (a ``question``
+  block whose ``platform_action`` is ``{"type": "restart"}``), settled by its
+  own press and written-reply paths. Restarts are owner requests now and no
+  code creates such a card; this closes the ones still open so those paths
+  can go. Old transcripts keep every card, read-only:
+
+  - an unanswered card still offering Restart now (``awaiting_owner``) becomes
+    ``expired``: nothing was restarted from it. Its unpressed wait that is
+    still armed is withdrawn; one that already saw its ready boot is still
+    owed to the agent and is left to its own delivery;
+  - a pressed (``restart_requested``) or deferred (``deferred``) card whose
+    wait no longer runs gets the outcome its wait reached (``activated`` or
+    ``activation_uncertain``; ``expired`` for a deferred one), so it stops
+    reading as in progress. While its wait still runs, the ready boot that
+    settles the wait moves it, as before;
+  - a chat whose ``pending_question_id`` names such a card is released.
+
+  Key-request, vault and folder-delete cards and native questions carry no
+  ``platform_action`` and are never touched. Cards are found through their
+  activation waits (every card was saved with one) and the chats' pending
+  questions, and only their assistant rows that carry a ``platform_action``
+  are read. Runs after 0123 retired ``chats.messages``, so only message rows
+  are rewritten. Idempotent: a closed card matches nothing. Plain SQL, never
+  the ORM.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  counts = {"cards_closed": 0, "chats_released": 0, "waits_withdrawn": 0}
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if not {"chats", "chat_waits", "chat_messages"} <= tables:
+    return counts
+  chat_columns = {c["name"] for c in inspector.get_columns("chats")}
+  has_live = "chat_live_assistants" in tables
+  has_version = "owner_requests_version" in chat_columns
+  now = datetime.now(UTC).replace(tzinfo=None)
+
+  def parsed(value):
+    if isinstance(value, (bytes, str)):
+      try:
+        return json.loads(value)
+      except ValueError:
+        return None
+    return value
+
+  def restart_card(block) -> bool:
+    action = block.get("platform_action") if isinstance(block, dict) else None
+    return (block.get("type") == "question" and isinstance(action, dict)
+            and action.get("type") == "restart")
+
+  with eng.begin() as conn:
+    candidates: dict[str, set[str]] = {}
+    for chat_id, question_id in conn.execute(text(
+      "SELECT chat_id, linked_question_id FROM chat_waits "
+      "WHERE kind = 'platform_activation' AND linked_question_id IS NOT NULL"
+    )):
+      candidates.setdefault(chat_id, set()).add(question_id)
+    pending = dict(conn.execute(text(
+      "SELECT id, pending_question_id FROM chats WHERE pending_question_id IS NOT NULL"
+    )).all())
+    for chat_id, question_id in pending.items():
+      candidates.setdefault(chat_id, set()).add(question_id)
+    waits = {row["id"]: row for row in conn.execute(text(
+      "SELECT id, chat_id, status, action_approved_at, resume_delivered_at, result_disposition "
+      "FROM chat_waits WHERE kind = 'platform_activation'"
+    )).mappings()}
+
+    def close(block, chat_id: str) -> bool:
+      """Settle one card in place; True when it changed."""
+      action = block["platform_action"]
+      status = action.get("status")
+      wait = waits.get(action.get("wait_id"))
+      if wait is not None and wait["chat_id"] != chat_id:
+        wait = None
+      running = (wait is not None and wait["resume_delivered_at"] is None
+                 and wait["result_disposition"] is None and wait["status"] != "cancelled")
+      if not block.get("answers") and status in (None, "awaiting_owner"):
+        if running and wait["status"] == "armed" and wait["action_approved_at"] is None:
+          conn.execute(text(
+            "UPDATE chat_waits SET status = 'cancelled', cancelled_at = :now, "
+            "result_disposition = 'withdrawn', result_disposed_at = :now "
+            "WHERE id = :id AND result_disposition IS NULL AND resume_delivered_at IS NULL"
+          ), {"now": now, "id": wait["id"]})
+          waits[wait["id"]] = {**wait, "status": "cancelled", "result_disposition": "withdrawn"}
+          counts["waits_withdrawn"] += 1
+        action["status"] = "expired"
+      elif status == "restart_requested" and not running:
+        action["status"] = ("activated" if wait is not None and wait["status"] == "met"
+                            else "activation_uncertain")
+      elif status == "deferred" and not running:
+        action["status"] = "expired"
+      else:
+        return False
+      return True
+
+    def close_in(blocks, chat_id: str, ids: set[str], found: set[str]) -> int:
+      """Close the matching cards among ``blocks``; collect every card's id."""
+      closed = 0
+      for block in blocks if isinstance(blocks, list) else []:
+        if isinstance(block, dict) and restart_card(block):
+          found.add(block.get("question_id"))
+          if block.get("question_id") in ids and close(block, chat_id):
+            closed += 1
+      return closed
+
+    def assistant_blocks(message):
+      if isinstance(message, dict) and message.get("role") == "assistant":
+        return message.get("blocks")
+      return None
+
+    for chat_id, ids in candidates.items():
+      found: set[str] = set()
+      for seq, raw in conn.execute(text(
+        "SELECT seq, body FROM chat_messages WHERE chat_id = :id AND role = 'assistant' "
+        "AND body LIKE '%\"platform_action\"%' ORDER BY seq"
+      ), {"id": chat_id}).all():
+        message = parsed(raw)
+        closed = close_in(assistant_blocks(message), chat_id, ids, found)
+        if closed:
+          conn.execute(text(
+            "UPDATE chat_messages SET body = :body WHERE chat_id = :id AND seq = :seq"
+          ), {"body": json.dumps(message), "id": chat_id, "seq": seq})
+          counts["cards_closed"] += closed
+      if has_live:
+        snapshot = parsed(conn.execute(text(
+          "SELECT snapshot FROM chat_live_assistants WHERE chat_id = :id"
+        ), {"id": chat_id}).scalar())
+        if isinstance(snapshot, dict) and close_in(snapshot.get("blocks"), chat_id, ids, set()):
+          conn.execute(text("UPDATE chat_live_assistants SET snapshot = :snapshot WHERE chat_id = :id"),
+                       {"snapshot": json.dumps(snapshot), "id": chat_id})
+      if pending.get(chat_id) in found:
+        conn.execute(text(
+          "UPDATE chats SET pending_question_id = NULL"
+          + (", owner_requests_version = COALESCE(owner_requests_version, 0) + 1" if has_version else "")
+          + " WHERE id = :id AND pending_question_id = :qid"
+        ), {"id": chat_id, "qid": pending[chat_id]})
+        counts["chats_released"] += 1
+  return counts
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8197,6 +8491,16 @@ _SCHEMA_MIGRATIONS = (
   ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
   ("0127_delegation_stop_resume", _add_delegation_stop_resume),
   ("0128_text_sessions", _add_text_sessions),
+  ("0129_one_member_role", _one_member_role),
+  ("0130_peer_note_project_audience", _add_peer_note_project_audience),
+  ("0131_chat_run_end_index", _index_chat_run_end_time),
+  ("0132_owner_input_muted_revision", _add_owner_input_muted_revision),
+  ("0133_owner_block_site", _backfill_owner_block_site),
+  ("0134_close_legacy_owner_cards", _close_legacy_owner_cards),
+  # Main's 0122 is another migration: this index keeps its own ID (full IDs
+  # are identities, not sequence positions) and is appended after main's
+  # ledger, so it runs once wherever it has not.
+  ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
 )
 
 

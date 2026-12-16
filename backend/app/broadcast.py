@@ -94,6 +94,9 @@ class ChatBroadcast:
     self.subscribers: list[asyncio.Queue] = []
     self.running = True
     self.completed_at: Optional[float] = None
+    # The loop that owns the subscriber queues (None outside one), so a
+    # change committed on another thread can hand its event here.
+    self.loop = _running_loop_or_none()
 
   def _coalesce_task_progress(self, event: dict) -> bool:
     """Move the latest same-task progress state to the log tail (card 187).
@@ -310,6 +313,13 @@ def get_broadcast(chat_id: str) -> Optional["ChatBroadcast"]:
   return bc
 
 
+def broadcast_loop(chat_id: str) -> asyncio.AbstractEventLoop | None:
+  """From any thread: the loop that owns this chat's broadcast, if one is
+  registered. Never mutates the registry (`get_broadcast` may)."""
+  bc = _broadcasts.get(chat_id)
+  return bc.loop if bc is not None else None
+
+
 def create_broadcast(chat_id: str) -> "ChatBroadcast":
   """Creates and registers a new broadcast for a chat."""
   # Clean up any stale broadcast.
@@ -343,9 +353,12 @@ class SystemSubscription(asyncio.Queue):
   wait, raising after the publisher's own work already committed.
   """
 
-  def __init__(self):
+  def __init__(self, *, internal: bool = False):
     super().__init__(maxsize=256)
     self.id = secrets.token_urlsafe(16)
+    # A supervisor loop waiting for events stands for no client; every other
+    # subscriber is a client page: a shell tab, an installed app, an embedded chat.
+    self.internal = internal
     self.visible_app_ids: frozenset[str] = frozenset()
     self.visible_apps_sequence = 0
     # None when created outside a running loop (synchronous tests and
@@ -415,14 +428,19 @@ class SystemBroadcast:
     for q in tuple(self.subscribers):
       q.offer(event)
 
-  def subscribe(self) -> SystemSubscription:
+  def subscribe(self, *, internal: bool = False) -> SystemSubscription:
     """Returns a queue that receives live events. The caller MUST
     call unsubscribe() in a finally block — a leaked queue keeps
     the subscriber list growing and silently consumes events that
-    no one will read."""
-    q = SystemSubscription()
+    no one will read. A server-side waiter passes ``internal=True`` so it is
+    not counted as a connected client."""
+    q = SystemSubscription(internal=internal)
     self.subscribers.append(q)
     return q
+
+  def client_subscriptions(self) -> tuple[SystemSubscription, ...]:
+    """Live subscribers that are client pages, not the server's own waiters."""
+    return tuple(sub for sub in self.subscribers if not sub.internal)
 
   def unsubscribe(self, q: asyncio.Queue) -> None:
     try:

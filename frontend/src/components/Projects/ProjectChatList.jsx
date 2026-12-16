@@ -22,9 +22,9 @@ function ProjectChatRow({ chat, active, ownerRequired, onOpen, onOpenMenu }) {
   const { triggerProps, consumeHeldClick } = useItemMenuGestures(
     (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
   )
-  // A running chat shows the sidebar's streaming dot; Archived and Empty stay
-  // a quiet word at the row's end.
-  const status = chat.running ? null : projectChatStatus(chat)
+  // A running chat shows the sidebar's streaming dot; Archived, Empty and
+  // Shared stay a quiet word at the row's end.
+  const status = chat.running ? null : projectChatStatus(chat) || (chat.shared ? 'Shared' : null)
   return (
     <button
       type="button"
@@ -69,6 +69,9 @@ export default function ProjectChatList({
   // The chat whose tab is in front, highlighted like the sidebar's current chat.
   activeChatId = '',
   onOpenChat,
+  // (chat, shared) => shares the chat with the project's members, or stops:
+  // the menu offers it in Archive's place.
+  onShare,
   onError,
 }) {
   const [menu, setMenu] = useState(null)
@@ -134,7 +137,11 @@ export default function ProjectChatList({
         restoreFocusRef={restoreFocusRef}
         onClose={closeMenu}
         onPin={() => void chatActions.onPin(menuChatId, !pinned)}
-        onArchive={() => void chatActions.onSetArchived(menuChatId, !archived)}
+        onArchive={onShare ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
+        shareAction={onShare && menuChat ? {
+          label: menuChat.shared ? 'Stop sharing' : 'Share with project',
+          onClick: () => void onShare(menuChat, !menuChat.shared),
+        } : undefined}
         onCopy={() => void writeClipboardText(label).then(copied => {
           if (!copied) onError?.("Couldn't copy the name.")
         })}
