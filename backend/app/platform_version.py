@@ -1,0 +1,146 @@
+"""Settings' Version rows: the release channel, the code it runs, local changes.
+
+One fetch-free answer to "what does this instance follow, and how does its
+code differ from it". ``platform_update.release_baseline`` names the release
+the channel follows and the newest official commit the checkout contains.
+Local changes are everything the checkout adds on top of that commit,
+committed or not: measuring from the installed commit rather than the newest
+release keeps an update that is only available from reading as a local
+change. Like ``source_status`` this returns metadata, plus one bounded diff
+when the owner asks for it, and never fetches.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TypedDict
+
+from app import app_git, platform_activation, platform_update, source_status
+
+
+class RunningVersion(TypedDict):
+  # The newest official commit the checkout contains, and its commit time.
+  sha: str
+  committed_at: str | None
+  # The Stable release name when that commit is the newest Stable release.
+  version: str | None
+  # Changes the followed release has that this code lacks; None while the
+  # channel waits, because it offers nothing then.
+  behind: int | None
+
+
+class LocalChanges(TypedDict):
+  head_sha: str
+  comparison_sha: str
+  # Local commits (not merges); None when Git could not count them.
+  commits: int | None
+  files: int
+  insertions: int
+  deletions: int
+
+
+class StableRelease(TypedDict):
+  sha: str
+  version: str | None
+
+
+class VersionView(TypedDict):
+  channel: str | None
+  stable_available: bool
+  waiting: str | None
+  stable_release: StableRelease | None
+  running: RunningVersion | None
+  local: LocalChanges | None
+
+
+class VersionDiff(TypedDict):
+  head_sha: str
+  comparison_sha: str
+  files: list[dict]
+  files_truncated: bool
+  diff: str
+  diff_truncated: bool
+
+
+class VersionSnapshotChanged(Exception):
+  """The checkout or its baseline moved since the owner read the summary."""
+
+
+def _count(repo: Path, *revisions: str) -> int | None:
+  proc = source_status._git(repo, "rev-list", "--count", "--no-merges", *revisions, "--")
+  value = proc.stdout.strip()
+  return int(value) if proc.returncode == 0 and value.isdigit() else None
+
+
+def _snapshot(repo: Path) -> tuple[platform_update.ReleaseBaseline, str | None]:
+  return platform_update.release_baseline(repo), source_status._rev(repo, "HEAD")
+
+
+def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
+  """The channel, the running version and the size of the local changes."""
+  baseline, head = _snapshot(repo)
+  installed = baseline.installed_sha
+  running = None
+  if installed:
+    followed = baseline.followed_sha
+    running = RunningVersion(
+      sha=installed,
+      committed_at=baseline.installed_committed_at,
+      version=baseline.stable_version if installed == baseline.stable_sha else None,
+      behind=(
+        _count(repo, f"{installed}..{followed}")
+        if followed and not baseline.waiting else None
+      ),
+    )
+  local = None
+  if head and installed:
+    tree = source_status.working_tree_inventory(repo, installed)
+    if tree["available"]:
+      # Official commits beyond the installed one (a newer release merged by
+      # hand, or Stable's own merges) are not the owner's changes.
+      official = [f"^{tip}" for tip in app_git.official_history(repo)]
+      local = LocalChanges(
+        head_sha=head,
+        comparison_sha=installed,
+        commits=_count(repo, "HEAD", f"^{installed}", *official),
+        files=tree["files"],
+        insertions=tree["insertions"],
+        deletions=tree["deletions"],
+      )
+  return VersionView(
+    channel=baseline.channel,
+    # A hosted instance takes its release from the account service, which
+    # serves Main only (``set_release_channel`` refuses Stable there).
+    stable_available=platform_activation.deployment_kind() != "railway",
+    waiting=baseline.waiting,
+    stable_release=(
+      StableRelease(sha=baseline.stable_sha, version=baseline.stable_version)
+      if baseline.stable_sha else None
+    ),
+    running=running,
+    local=local,
+  )
+
+
+def version_diff(
+  repo: Path = platform_update.PLATFORM_REPO, *, head: str, comparison: str,
+) -> VersionDiff:
+  """The local changes as a file list and one bounded unified diff.
+
+  ``head`` and ``comparison`` are the summary the owner read; a checkout or
+  baseline that moved since raises ``VersionSnapshotChanged`` rather than
+  showing a diff the summary did not describe.
+  """
+  baseline, current = _snapshot(repo)
+  if current != head or baseline.installed_sha != comparison:
+    raise VersionSnapshotChanged
+  tree = source_status.working_tree_inventory(repo, comparison)
+  diff, truncated = source_status.working_tree_diff(repo, comparison)
+  return VersionDiff(
+    head_sha=head,
+    comparison_sha=comparison,
+    files=tree["paths"],
+    files_truncated=tree["truncated"],
+    diff=diff,
+    diff_truncated=truncated,
+  )

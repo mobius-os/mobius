@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -154,12 +155,16 @@ def _install_managed_paths(
 def _diff_inventory(
   repo: Path,
   left: str,
-  right: str,
+  right: str | None,
   *,
   classify_install: bool = False,
 ) -> tuple[dict[str, Any], set[str]]:
-  """Count endpoint differences and retain their complete managed path set."""
-  proc = _git(repo, "diff", "--numstat", "--no-renames", left, right, "--")
+  """Count endpoint differences and retain their complete managed path set.
+
+  ``right=None`` compares ``left`` with the working tree."""
+  proc = _git(
+    repo, "diff", "--numstat", "--no-renames", left, *([right] if right else []), "--",
+  )
   if proc.returncode != 0:
     return {
       "available": False, "files": 0, "insertions": 0, "deletions": 0,
@@ -585,8 +590,24 @@ def build_project_diff(
       repo, left, "HEAD", classify_install=True,
     )
     managed_paths.add(".gitignore")
+  diff, truncated = working_tree_diff(repo, left, excluded=managed_paths)
+  return {
+    "schema": 1,
+    "project": project.get("key"),
+    "head_sha": head,
+    "comparison_sha": comparison_sha,
+    "diff": diff,
+    "diff_truncated": truncated,
+  }
+
+
+def working_tree_diff(
+  repo: Path, left: str, *, excluded: Collection[str] = (),
+) -> tuple[str, bool]:
+  """The bounded unified diff from ``left`` to the working tree, untracked
+  files included as additions, and whether it was cut short."""
   pathspec = ["."] + [
-    f":(exclude,literal){path}" for path in sorted(managed_paths)
+    f":(exclude,literal){path}" for path in sorted(excluded)
   ]
 
   patch, truncated = _bounded_diff(
@@ -594,7 +615,7 @@ def build_project_diff(
   )
   remaining = max(0, _DIFF_PREVIEW_BYTES - len(patch))
   for path in _untracked_paths(repo):
-    if path in managed_paths:
+    if path in excluded:
       continue
     if remaining <= 0:
       truncated = True
@@ -610,15 +631,28 @@ def build_project_diff(
     truncated = truncated or addition_truncated
     if addition_truncated:
       break
+  return patch.decode("utf-8", errors="replace"), truncated
 
-  return {
-    "schema": 1,
-    "project": project.get("key"),
-    "head_sha": head,
-    "comparison_sha": comparison_sha,
-    "diff": patch.decode("utf-8", errors="replace"),
-    "diff_truncated": truncated,
-  }
+
+def working_tree_inventory(repo: Path, left: str) -> dict[str, Any]:
+  """``left`` against the working tree, untracked files included, in the
+  bounded shape of ``_diff_inventory``. An untracked file's line counts are
+  not read (None)."""
+  summary, _managed = _diff_inventory(repo, left, None)
+  untracked = _untracked_paths(repo) if summary["available"] else []
+  files = summary["files"] + len(untracked)
+  paths = summary["paths"] + [
+    {"path": path, "insertions": None, "deletions": None, "binary": False,
+     "group": "authored"}
+    for path in untracked[:max(0, _PATH_PREVIEW - len(summary["paths"]))]
+  ]
+  summary.update({
+    "files": files,
+    "authored_files": summary["authored_files"] + len(untracked),
+    "paths": paths,
+    "truncated": files > len(paths),
+  })
+  return summary
 
 
 def _project_status(

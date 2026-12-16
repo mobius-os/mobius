@@ -394,6 +394,6 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, notice, checkResult,
     progress, reconnecting: !!reconnect, slow, check, execute, restart, resolve, resume, cancel,
-    withdrawHostRequest, keepSettling, clearError, chooseAgent,
+    withdrawHostRequest, keepSettling, clearError, chooseAgent, refreshStatus: refreshPlatform,
   }
 }

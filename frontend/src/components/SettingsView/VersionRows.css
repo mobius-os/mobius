@@ -1,0 +1,36 @@
+/* The Version and Local changes rows share the Updates card's label column;
+   each row's action sits in the third column, like Schedule. The Change
+   panel reuses the Schedule panel (AutomaticUpdates.css). */
+.platform-updates .release-channel__action { grid-column: 3; }
+.release-channel__note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+
+.release-channel__form { display: grid; gap: 12px; min-width: 0; }
+.release-channel__options { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.release-channel__options legend { padding: 0; margin-bottom: 4px; font-size: 13px; font-weight: 500; }
+.release-channel__option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--auto-update-control);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.release-channel__option input { margin: 0; accent-color: var(--accent); }
+.release-channel__option span { display: grid; gap: 2px; min-width: 0; }
+.release-channel__option b { font-weight: 500; }
+.release-channel__option small { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.release-channel__option:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.release-channel__option:has(input:disabled) { cursor: not-allowed; opacity: 0.6; }
+.release-channel__option:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.release-channel__hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.release-channel__form .auto-update__error { margin: 0; }
+.platform-updates .release-channel__save { justify-self: end; }
+@media (hover: hover) and (pointer: fine) {
+  .release-channel__option:hover:not(:has(input:checked, input:disabled)) { background: var(--surface-2); }
+}
+
+/* The changes view needs room for the diff. */
+.urm.release-channel__changes { width: min(760px, 100%); }

@@ -8,7 +8,7 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control, platform_update
+from app import deployment_control, platform_update, platform_version
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -787,3 +787,61 @@ def test_a_refused_channel_switch_says_why(client, auth, monkeypatch):
       "An update is in progress. Finish or cancel it before changing the release channel."
     ),
   }
+
+
+
+_SHA = "a" * 40
+
+
+def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
+  view = {
+    "channel": "stable", "stable_available": True, "waiting": None,
+    "stable_release": {"sha": _SHA, "version": "v1.0.0"},
+    "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
+    "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "commits": 2,
+              "files": 3, "insertions": 4, "deletions": 1},
+  }
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
+
+  assert client.get("/api/platform/version").status_code == 401
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 200
+  assert response.json() == view
+
+
+def test_an_unreadable_version_is_an_explicit_failure(client, auth, monkeypatch):
+  def fail():
+    raise RuntimeError("git is unavailable")
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", fail)
+
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 503
+  assert response.json()["detail"]["code"] == "platform_version_unavailable"
+
+
+def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch):
+  asked = []
+
+  def diff(*, head, comparison):
+    asked.append((head, comparison))
+    if head != _SHA:
+      raise platform_version.VersionSnapshotChanged
+    return {"head_sha": head, "comparison_sha": comparison, "files": [],
+            "files_truncated": False, "diff": "", "diff_truncated": False}
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_diff", diff)
+  url = "/api/platform/version/diff"
+
+  assert client.get(url, params={"head": _SHA, "comparison": _SHA}).status_code == 401
+  assert client.get(url, headers=auth, params={"head": "main", "comparison": _SHA}).status_code == 422
+  assert asked == []
+  shown = client.get(url, headers=auth, params={"head": _SHA, "comparison": _SHA})
+  assert shown.status_code == 200 and shown.json()["head_sha"] == _SHA
+
+  moved = client.get(url, headers=auth, params={"head": "b" * 40, "comparison": _SHA})
+
+  assert moved.status_code == 409
+  assert moved.json()["detail"]["code"] == "version_changed"

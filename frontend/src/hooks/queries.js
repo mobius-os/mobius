@@ -54,6 +54,7 @@ const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
 const platformAutoUpdateKey = ['platform', 'auto-update']
+const platformVersionKey = ['platform', 'version']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -669,6 +670,21 @@ function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
 
 export const platformAutoUpdateQueries = {
   current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
+}
+
+async function fetchPlatformVersion() {
+  const res = await api.platform.version()
+  return jsonOrThrow(res, 'platform version fetch failed:')
+}
+
+function usePlatformVersionQuery({ enabled = true } = {}) {
+  // Persisted like the schedule: the Version rows paint their last answer at
+  // once and refresh on every Settings visit.
+  return useQuery({ queryKey: platformVersionKey, queryFn: fetchPlatformVersion, enabled, staleTime: 0 })
+}
+
+export const platformVersionQueries = {
+  current: { key: platformVersionKey, useQuery: usePlatformVersionQuery },
 }
 
 export const platformStatusQueries = {

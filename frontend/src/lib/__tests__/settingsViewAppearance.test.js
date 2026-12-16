@@ -282,9 +282,9 @@ test('compact Updates pairs its status with actions without redundant success co
   assert.match(updates, /Confirm restart/)
   assert.match(updates, /className={`settings__btn settings__btn--sm/)
   // Dedicated restart sits left of the one next action; the version rows keep
-  // a third column for the automatic updates' Schedule button.
+  // a third column for the Version rows' and automatic updates' buttons.
   assert.match(updates, /platform-updates__actions">\s*<button className="settings__btn settings__btn--outline settings__btn--sm"[^\n]*pressRestart\('dedicated'\)[\s\S]*?: 'Restart'\}\s*<\/button>\s*\{repairReason \?/)
-  assert.match(updates, /platform-updates__version-row">\s*<dl className="platform-updates__versions">[\s\S]*<\/dl>\s*\{automatic\}/)
+  assert.match(updates, /platform-updates__version-row">\s*<dl className="platform-updates__versions">[\s\S]*<\/dl>\s*\{versionRows\}\s*\{automatic\}/)
   assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
   assert.match(updateCss, /\.platform-updates__versions\s*\{[^}]*grid-template-columns:\s*subgrid;/s)
   assert.match(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)

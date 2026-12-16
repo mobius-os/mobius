@@ -2066,6 +2066,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(schedule),
     }),
+    // The release channel, the running version and its local changes.
+    version: () => apiFetch('/platform/version'),
+    versionDiff: ({ head, comparison }) => apiFetch(
+      `/platform/version/diff?head=${encodeURIComponent(head)}&comparison=${encodeURIComponent(comparison)}`,
+    ),
+    chooseChannel: (channel) => apiFetch('/platform/channel', {
+      method: 'PUT',
+      body: JSON.stringify({ channel }),
+    }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',
