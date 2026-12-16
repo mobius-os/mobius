@@ -78,6 +78,53 @@ def test_participant_submit_path_cannot_set_a_first_password(db, monkeypatch):
   assert not auth_lib.password_is_set(owner.hashed_password)
 
 
+def test_concurrent_first_password_writes_have_one_winner(db, monkeypatch):
+  # Two overlapping host first-password calls must not both report success while
+  # only the last survives. The conditional write lands only while the owner row
+  # still holds the hash the call read, so a call whose state went stale is
+  # rejected (code 11) rather than silently overwriting the winner.
+  from app.database import SessionLocal
+
+  desktop_sign_in.mint(create=True)
+
+  spec = importlib.util.spec_from_file_location("update_owner_credentials_race", _SCRIPT)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+
+  real_hash = auth_lib.hash_password
+  raced = []
+
+  def racing_hash(password):
+    # Fires after the updater has read the owner's (unset) hash but before its
+    # conditional write: a competing host call wins the race here.
+    if not raced:
+      raced.append(True)
+      other = SessionLocal()
+      try:
+        winner = other.query(models.Owner).one()
+        winner.hashed_password = real_hash("the-winner-password")
+        winner.token_epoch += 1
+        other.commit()
+      finally:
+        other.close()
+    return real_hash(password)
+
+  monkeypatch.setattr(module.auth, "hash_password", racing_hash)
+  monkeypatch.setattr(module.sys, "stdin", io.StringIO(json.dumps({
+    "current_password": "",
+    "new_username": "owner",
+    "new_password": "the-loser-password",
+    "confirm_password": "the-loser-password",
+  })))
+
+  assert module.main(["--initial"]) == 11
+
+  db.expire_all()
+  owner = db.query(models.Owner).one()
+  assert auth_lib.verify_password("the-winner-password", owner.hashed_password)
+  assert not auth_lib.verify_password("the-loser-password", owner.hashed_password)
+
+
 def test_owner_with_a_password_still_proves_the_current_one(db, monkeypatch):
   # Ordinary changes are untouched: once a password is set, a blank or wrong
   # current password is still refused (exit 5) — even with --initial, so the
