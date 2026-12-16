@@ -24,13 +24,15 @@ function workspace() {
     body, activeElement: body, addEventListener() {}, removeEventListener() {},
   }
   const appPane = element('app pane', body)
-  const appFrame = element('app frame', appPane)
+  // Like AppCanvas, every frame version the app renders sits in one branch.
+  const frames = element('app frames', appPane)
+  const appFrame = element('app frame', frames)
   const overlay = element('key request overlay', appPane)
   const dialog = element('key request', overlay)
   const notNow = element('Not now', dialog)
   const chatPane = element('chat pane', body)
   const composer = element('chat composer', chatPane)
-  return { body, appPane, appFrame, dialog, notNow, composer }
+  return { body, appPane, frames, appFrame, dialog, notNow, composer }
 }
 
 function openKeyDialog(dom) {
@@ -81,4 +83,31 @@ test('a pane-local dialog removed with focus in it gives focus back to the app',
   document.activeElement = dom.body
   hook.unmount()
   assert.equal(document.activeElement, dom.appFrame)
+})
+
+// An app canvas keeps every frame version in one stable branch. A rebuild adds
+// a hidden incoming frame and then promotes it, all while the key request
+// stays open: neither frame may take keys the request blocks.
+test('a frame swapped in while a pane-local dialog is open stays blocked', async () => {
+  const dom = workspace()
+  const { frames } = dom
+  const blocked = node => {
+    for (let at = node; at; at = at.parentElement) if (at.inert) return true
+    return false
+  }
+  const liveFrame = dom.appFrame
+  liveFrame.focus()
+  const hook = openKeyDialog(dom)
+  await settle()
+
+  const incomingFrame = { name: 'incoming frame', parentElement: frames, inert: false }
+  frames.children.push(incomingFrame)
+  assert.ok(blocked(liveFrame) && blocked(incomingFrame), 'both frames are blocked while the swap buffers')
+  frames.children.splice(frames.children.indexOf(liveFrame), 1)
+  assert.ok(blocked(incomingFrame), 'the promoted frame is still blocked')
+  assert.ok(!blocked(dom.composer), 'the chat beside the app stays usable')
+
+  hook.rerender(false)
+  assert.ok(!blocked(incomingFrame), 'closing the request lets the app have its keys back')
+  hook.unmount()
 })

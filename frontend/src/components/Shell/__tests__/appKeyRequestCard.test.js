@@ -112,3 +112,12 @@ test('only the app canvas draws the dialog, so two modals never lock each other 
   assert.doesNotMatch(await source('../Shell.jsx'), /AppKeyRequestCard/)
   assert.equal((await source('../../AppCanvas/AppCanvas.jsx')).match(/<AppKeyRequestCard\b/g)?.length, 1)
 })
+
+// The dialog holds inert what its pane held when it opened. A rebuild swaps in
+// a new frame without closing the dialog, so every frame version must sit in
+// the one stable branch it holds, never beside it.
+test('every app frame version sits in the one branch the dialog holds inert', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const canvas = await readFile(new URL('../../AppCanvas/AppCanvas.jsx', import.meta.url), 'utf8')
+  assert.match(canvas, /<div className="canvas-frames">\s*\{frameVersions\.map\(\(v\) => \{[^]*?<iframe\b[^]*?\}\)\}\s*<\/div>/)
+})
