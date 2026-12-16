@@ -31,26 +31,18 @@ jobs:
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A green pull request proves its tree against the base it was tested
+      # on, not the tree that lands after another merge. The merge queue tests
+      # the exact commit it adds to stable; publish only a commit whose
+      # required checks passed there.
       - name: Require that stable received a tested merge
         if: github.ref == 'refs/heads/stable'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # A green pull request proves its tree against the base it was
-          # tested on, not the tree that lands after another merge. The merge
-          # queue tests the exact commit it adds to stable; publish only that.
-          tested="$(
-            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" \
-              --jq '.total_count'
-          )"
-          if [ "$tested" = 0 ]; then
-            echo "No merge queue test run passed for $GITHUB_SHA. Stable must merge through its merge queue." >&2
-            exit 1
-          fi
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+        run: python3 scripts/stable-release.py tested
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:

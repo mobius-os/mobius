@@ -129,6 +129,8 @@ import {
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerIntentAfterScroll,
+  readerInputIsLayoutPress,
+  modeAfterEntrySubmit,
   readerScrollEscapeDirection,
   scrollAuthorityAllowsCommit,
   settledPinMode,
@@ -2188,6 +2190,10 @@ export default function useScrollMode({
       persistMode()
     }
     const onUserInput = (event) => {
+      if (readerInputIsLayoutPress(event?.type, event?.target, event)) {
+        releaseForLayoutPress()
+        return
+      }
       const disclosureTarget = readerInputDisclosureTarget(
         event?.type,
         event?.key,
@@ -2318,7 +2324,17 @@ export default function useScrollMode({
     // pointer/key event that normally reaches onUserInput first. Handle only
     // that zero-detail path here; physical clicks already own the gesture from
     // pointerdown, and keyboard clicks normally own it from keydown.
+    // The block's Submit opens no gesture (readerInputIsLayoutPress), and a
+    // press still waiting for a first scroll (its own touch, or an earlier
+    // tap) is over: it made none.
+    const releaseForLayoutPress = () => {
+      if (!gesture.dirty) releasePendingGesture(gestureSequenceRef.current)
+    }
     const onSyntheticDisclosureClick = (event) => {
+      if (readerInputIsLayoutPress(event.type, event.target)) {
+        releaseForLayoutPress()
+        return
+      }
       if (event.detail !== 0 || gesture.disclosureOwns) return
       onUserInput(event)
     }
@@ -2331,8 +2347,9 @@ export default function useScrollMode({
       }
       onUserInput(event)
       questionTailFocus = event.button === 0 ? captureQuestionTailFocus(event.target) : null
-      // A press inside the owner-requests block then holds its entry.
-      holdWorkedEntry(event)
+      // A press inside the owner-requests block then holds its entry; its
+      // Submit ends that hold instead (endEntryHoldForSubmit).
+      if (!readerInputIsLayoutPress(event.type, event.target, event)) holdWorkedEntry(event)
     }
     // Pointerdown already owns an ordinary gesture. Client-coordinate math is
     // the only per-move work. Once per touch, a meaningful swipe toward the end
@@ -2790,6 +2807,19 @@ export default function useScrollMode({
     if (next) transitionMode(next, 'reader:answer-follows-reply')
   }, [transitionMode])
 
+  // The owner submits the block: a hold on the entry worked in ends here,
+  // before the commit that folds the unanswered entries (modeAfterEntrySubmit).
+  const endEntryHoldForSubmit = useCallback(() => {
+    const next = modeAfterEntrySubmit({
+      mode: modeRef.current,
+      followedAt: entryFollowedAtRef.current,
+      intentVersion: readerIntentVersionRef.current,
+      atBottom: isNearPhysicalBottom(scrollRef.current),
+    })
+    entryFollowedAtRef.current = null
+    if (next) transitionMode(next, 'reader:answer-follows-reply')
+  }, [scrollRef, transitionMode])
+
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
   }, [])
@@ -2812,6 +2842,7 @@ export default function useScrollMode({
     freezeQueuedSubmission,
     resumeQuestionSubmissionOnResponse,
     resumeFollowAfterEntryAnswer,
+    endEntryHoldForSubmit,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

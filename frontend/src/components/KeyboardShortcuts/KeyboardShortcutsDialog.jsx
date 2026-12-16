@@ -5,8 +5,11 @@ import { X } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { shortcutReferenceGroups } from '../../lib/keyboardShortcuts.js'
 import './KeyboardShortcutsDialog.css'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 export default function KeyboardShortcutsDialog({ commands = [], onClose }) {
+  // Window-scoped by design (PaneHost.jsx): the shortcut reference is for the whole workspace.
+  const windowHost = useOverlayHost('window').host
   const dialogRef = useRef(null)
   const closeRef = useRef(null)
   const groups = useMemo(() => shortcutReferenceGroups(commands), [commands])
@@ -80,6 +83,6 @@ export default function KeyboardShortcutsDialog({ commands = [], onClose }) {
         </div>
       </div>
     </div>,
-    document.body,
+    windowHost,
   )
 }

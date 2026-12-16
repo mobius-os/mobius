@@ -28,7 +28,7 @@ const lightboxCss = readFileSync(
   'utf8',
 )
 const panePortalSource = readFileSync(
-  new URL('../ChatPanePortal.jsx', import.meta.url),
+  new URL('../../ui/PanePortal.jsx', import.meta.url),
   'utf8',
 )
 
@@ -164,7 +164,7 @@ test('lightbox fills its actual overlay and dismisses from every backdrop edge',
   assert.match(lightboxCss, /\.lightbox-overlay\s*\{[^}]*position:\s*absolute;/s)
   assert.match(lightboxSource, /viewportWidth:\s*space\.width/)
   assert.match(lightboxSource, /viewportHeight:\s*space\.height/)
-  assert.match(gallerySource, /<ChatPanePortal anchorRef=\{railRef\}>/)
+  assert.match(gallerySource, /<PanePortal>/)
   assert.doesNotMatch(
     lightboxCss,
     /\.lightbox-(?:content|image)\s*\{[^}]*(?:100vw|100vh|100dvh)/s,
@@ -185,15 +185,16 @@ test('zoomed lightbox images re-rasterize instead of stretching a promoted layer
 })
 
 test('chat image viewers mount above only their owning chat pane', () => {
-  assert.match(panePortalSource, /anchorRef\.current\?\.closest\('\.chat'\)/)
-  assert.match(panePortalSource, /createPortal\(children, chat\)/)
+  // The chat provides its own `.chat` as the nearest pane host (PaneHost.jsx).
+  assert.match(panePortalSource, /useOverlayHost\(\)/)
+  assert.match(panePortalSource, /createPortal\(children, host\)/)
   for (const source of [
     gallerySource,
     readFileSync(new URL('../ImagePreviewButton.jsx', import.meta.url), 'utf8'),
     readFileSync(new URL('../FileChips.jsx', import.meta.url), 'utf8'),
     readFileSync(new URL('../markdown/InlineContent.jsx', import.meta.url), 'utf8'),
   ]) {
-    assert.match(source, /<ChatPanePortal anchorRef=/)
+    assert.match(source, /<PanePortal>/)
     assert.doesNotMatch(source, /createPortal\([\s\S]*?document\.body/)
   }
 })

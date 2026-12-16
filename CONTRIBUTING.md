@@ -131,7 +131,10 @@ release is a version tag on it. Instances do not read Stable releases yet.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
-   update and records the digest that passed its launcher proof. When the
+   update and records the digest that passed its launcher proof. It publishes
+   only when every check that the rules of `stable` require passed in the
+   queue's test run of that exact commit; jobs that are not required, such as
+   the browser suite, neither hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
@@ -151,7 +154,10 @@ version, commit and image from the request that creates it, so a rerun adds a
 `release.json` whose upload was interrupted and promotes that same image. It
 does not choose a build again. Only a draft that the workflow's own token
 created (author `github-actions[bot]`) is continued; a draft from anyone else
-is a conflict, whatever its notes say.
+is a conflict, whatever its notes say. After the version, commit and image, the
+notes list the changes since the last published Stable release, cut to fit
+GitHub's limit with a link to the full comparison; the first release names only
+its commit.
 
 The launcher proof of an image on `stable` first installs the last published
 Stable release, the commit and image in its `release.json`, because that is

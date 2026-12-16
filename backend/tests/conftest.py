@@ -140,6 +140,12 @@ from app import platform_boot as _platform_boot
 _platform_boot.UNREADY_BOOTS = Path(_tmp) / ".platform-unready-boots.json"
 _platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
 
+# The saved release channel decides which release every updater test follows;
+# never the host's own choice.
+from app import platform_channel as _platform_channel
+
+_platform_channel.STATE_PATH = Path(_tmp) / ".platform-channel.json"
+
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
 auth_limiter.enabled = False
@@ -355,6 +361,7 @@ def fresh_db():
   chat_mod._clear_after_terminal_status.clear()
   chat_mod._clear_after_terminal_broadcast.clear()
   chat_mod._park_handoffs.clear()
+  chat_mod._stop_drain_takeovers.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
   # Activity log: clear the per-process debounce cache and delete any

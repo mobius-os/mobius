@@ -4,6 +4,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import './ProjectSearch.css'
 
@@ -130,6 +131,9 @@ export function quickOpenRows(files, needle, hits) {
 // The finder (Ctrl+P): type part of a file name or some text; arrows move,
 // Enter opens the file as one of the project's tabs.
 export function ProjectQuickOpen({ source, onOpen, onClose }) {
+  // Window-scoped by design (PaneHost.jsx): the finder is a full-viewport
+  // modal like the project's other windows; its host resolves to the body.
+  const windowHost = useOverlayHost('window').host
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState(0)
   const index = useProjectFileIndex(source, true)
@@ -177,6 +181,6 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
         </div>
       </div>
     </div>,
-    document.body,
+    windowHost,
   )
 }

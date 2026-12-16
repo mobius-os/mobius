@@ -156,14 +156,14 @@ test('a ten-question block renders every prompt and preserves every saved reply'
   }
 })
 
-test('a written Restart card uses its displayed action list for choice instructions', () => {
+test('a legacy Restart card shows its displayed action list and no reply field', () => {
   const html = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'filtered-restart', questionId: 'filtered-restart-q',
     platformAction: { type: 'restart', version: 2, status: 'awaiting_owner', restart_option_id: 'restart' },
     questions: [{ question: 'Restart?', options: [{ id: 'retired', label: 'Retired action' }] }],
   }))
   assert.doesNotMatch(html, /qcard__hint|qcard__opts|Retired action/)
-  assert.match(html, /Or tell me what you’d like to do instead…/)
+  assert.doesNotMatch(html, /textarea|Or tell me what you’d like to do instead…/)
 })
 
 test('question option explanations remain selectable without choosing them', () => {
@@ -195,16 +195,16 @@ test('unanswered question cards do not have a stale gray state', () => {
     'answered cards and cards this mount has shown answerable keep their controls')
   assert.match(component, /\{!completedAction && showsAnswerControls && \([\s\S]*<button[\s\S]*className=\{?[`"]qcard__submit/,
     'submit button should remain in place after an answer is submitted')
-  assert.match(component, /let submitLabel = writtenRestartAction \? 'Continue' : 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
-    'the retained submit button should explain pending and answered states without rewriting legacy Restart cards')
+  assert.match(component, /let submitLabel = 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
+    'the retained submit button should explain pending and answered states')
   assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && (?:showsChoiceHint && )?\(\s*<div className="qcard__hint"/,
     'selection hints should stay in place after submission only when there are choices')
   assert.doesNotMatch(component, /qcard__opt--other/,
     'a custom answer should be a direct writing surface, not an Other option')
   assert.match(component, /const writtenAnswer = writtenRestartResponse \|\| !hasOptions[\s\S]*?unmatchedAnswers\.join\(', '\)[\s\S]*?<CustomAnswerArea[\s\S]*?answered=\{selectionLocked\}[\s\S]*?value=\{selectionLocked[\s\S]*?writtenAnswer/,
     'the custom answer should stay mounted and retain submitted custom text, including a written Restart response that matches an option label')
-  assert.match(component, /writtenRestartAction[\s\S]*\? 'Or tell me what you’d like to do instead…'/,
-    'a version-2 Restart card should replace Not now with a written response')
+  assert.doesNotMatch(component, /Or tell me what you’d like to do instead…/,
+    'a legacy Restart card takes no written response')
   assert.match(component, /writtenRestartAction[\s\S]*options\.filter\(opt => opt\.id === platformAction\.restart_option_id\)/,
     'only a version-2 Restart card should show just its exact Restart now option')
   assert.match(component, /rows=\{1\}/,
@@ -348,16 +348,15 @@ test('a pending question exposes Stop instead of an impossible steer', () => {
 
 test('question submission labels distinguish local delivery from a committed answer', () => {
   const local = { chatId: 'labels', body: { question_id: 'labels-q', answers: { 'Next?': 'Yes' } } }
-  for (const [records, answeredMap, label, platformAction] of [
+  for (const [records, answeredMap, label] of [
     [[], undefined, 'Submit'],
     [[local], undefined, 'Queued on this device'],
     [[{ ...local, deliveryOutcome: 'delivered' }], undefined, 'Confirming answer…'],
     [[local], { 'Next?': 'Yes' }, 'Submitted'],
-    [[], undefined, 'Continue', { type: 'restart', version: 2, status: 'pending', restart_option_id: 'yes' }],
   ]) {
     const html = renderToStaticMarkup(createElement(LocalAnswersContext.Provider, { value: records },
       createElement(QuestionCard, {
-        chatId: 'labels', questionId: 'labels-q', answeredMap, platformAction,
+        chatId: 'labels', questionId: 'labels-q', answeredMap,
         questions: [{ id: 'next', question: 'Next?', options: [{ id: 'yes', label: 'Yes' }] }],
       })))
     assert.match(html, new RegExp(`>${label}</button>`))

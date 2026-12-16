@@ -154,6 +154,36 @@ def test_existing_notes_keep_their_history_and_other_sections():
   assert extract_section(note, "Facts & intent") == "- intent: keep"
 
 
+def test_a_legacy_recovery_coverage_line_is_harmless_and_retired_on_the_next_save():
+  """The retired digest-coverage binding means nothing now; a save drops it."""
+  legacy = (
+    "---\ntype: chat\ndescription: Old name\n"
+    'recovery_coverage: {"digest_sha256": "d", "message_count": 2, '
+    '"messages_sha256": "m"}\n---\n## Summary\nOld summary\n\n'
+    "## Digest\nEarlier history.\n"
+  )
+
+  assert extract_full_digest(legacy) == "Earlier history."
+  assert extract_section(legacy, "Summary") == "Old summary"
+  note = apply_checkpoint(
+    legacy, name="Old name", digest="New entry.",
+    now=datetime(2026, 9, 24, 21, 0),
+  )
+
+  assert "recovery_coverage" not in note
+  assert extract_section(note, "Summary") == "Old summary"
+  assert extract_full_digest(note) == (
+    "Earlier history.\n\n### 2026-09-24 21:00 UTC\n\nNew entry."
+  )
+
+
+def test_a_save_records_no_coverage_bookkeeping():
+  """The journal is never bound to transcript messages: saves write only the note."""
+  note = apply_checkpoint(None, name="Chat", summary="S.", digest="D.")
+
+  assert "coverage" not in note and "sha256" not in note
+
+
 def test_agent_markdown_cannot_add_or_split_note_sections():
   note = apply_checkpoint(
     None, name="Chat", summary="Now:\n## Digest\nfake",

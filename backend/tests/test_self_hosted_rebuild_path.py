@@ -55,9 +55,11 @@ class SettingsDocker(Docker):
     self.log.append(args)
     check = kwargs.get("check", True)
     if args[1] == "pull":
-      digest, meta = self.registry[args[2]]
-      self.pulls.append(args[2])
-      self.images[digest], self.refs[args[2]] = meta, digest
+      # Official releases are amd64; an emulating arm64 host must ask for it.
+      assert args[2:4] == ["--platform", "linux/amd64"] and len(args) == 5, args
+      digest, meta = self.registry[args[4]]
+      self.pulls.append(args[4])
+      self.images[digest], self.refs[args[4]] = meta, digest
       return self._reply(args)
     if args[1] == "tag":
       digest, meta = self._image(args[2])
