@@ -126,22 +126,23 @@
   background: var(--surface);
   color: var(--text);
   font: inherit;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .side-question__button:hover { background: var(--surface-2); }
 
+/* The main button is the neutral button Settings uses: the button fill, a
+   faint ink edge and the bold label (the other buttons are regular weight). */
 .side-question__button--primary {
-  border-color: var(--accent-fill, var(--accent));
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
+  font-weight: 600;
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
 }
 
-/* Deepen rather than brighten: a lighter fill would drop the label below 4.5:1. */
 .side-question__button--primary:hover {
-  border-color: var(--accent-fill-hover, var(--accent-hover));
-  background: var(--accent-fill-hover, var(--accent-hover));
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
 }
 
 .side-question__button:focus-visible,

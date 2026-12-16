@@ -3,7 +3,7 @@ import useAgentRepair from '../../hooks/useAgentRepair.js'
 import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import { buildPlatformUpdateRepairPrompt, platformUpdateRepairEvidence, platformUpdateRepairFingerprint } from '../../lib/platformUpdateRepair.js'
 
-export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
+export default function UpdateRepairAction({ preview, platform, rebuild, error, errorCode, disabled, buttonRef, onRepairReady, className = 'settings__btn settings__btn--sm', label = 'Ask Möbius' }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const evidence = platformUpdateRepairEvidence({ preview, platform, rebuild, error, errorCode })
   const fingerprint = platformUpdateRepairFingerprint(evidence)
@@ -14,7 +14,7 @@ export default function UpdateRepairAction({ preview, platform, rebuild, error, 
   const start = async () => {
     const agent = attempt?.agent || await chooseAgent()
     if (!agent) return
-    await repair({ agent, archiveOnGoalComplete: true })
+    await repair({ agent, archiveOnGoalComplete: true, onRepairReady })
   }
   return <>
     <button ref={buttonRef} type="button" className={className} disabled={disabled || repairActive} onClick={start}>

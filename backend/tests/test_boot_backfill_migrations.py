@@ -161,6 +161,10 @@ def test_boot_plan_no_longer_rescans_every_chat_for_session_links():
 
 
 def _prompt_backfill_plan(eng) -> str:
+  # Plan on fresh connections: a pooled one may keep this statement as it was
+  # planned before the index existed, depending on how many connections the
+  # migrations happened to use.
+  eng.dispose()
   with Session(eng) as db:
     query = (
       db.query(models.Chat)

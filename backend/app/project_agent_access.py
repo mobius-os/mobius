@@ -4,8 +4,8 @@ for Projects, decided by whether the project is shared.
   private ... the owner's agent has full access, as in any of their chats
   confined .. (anyone else is a member, or has been since the owner last
               trusted the project) every agent chat runs locked down: an
-              Edit room on the project's files, with the web and questions
-              to the owner
+              Edit room on the project's files, with the web, questions to
+              the owner and package installs
 
 Members' edits are files the owner's agent then reads, so in a shared
 project a hidden instruction in one could otherwise steer an agent that
@@ -30,27 +30,39 @@ repository's settings name in a confined project (``project_git``), and a
 project stays confined until its owner, with it private again, explicitly
 trusts its files and Git settings (``trust``).
 
-Not covered yet: the project's builds, and an app Apply from a linked app's
-project, still run as the backend user on files the agent (or a member)
-wrote. Running them, and app Git, in rooms follows app jobs and services, the
-next step named in #2154; until then an agent in a shared project on an app's
-source folder can read it but not change it.
+A confined project's builds run in a room too (``project_builders``): its
+files and the provider's script read-only, a scratch output, the download
+exit below as its only network, and the guest limits. An app Apply from a
+linked app's project still runs as the backend user, so an agent in a shared
+project on an app's source folder can read it but not change it.
+
+``packages`` is a Projects-only tool, not one of the app tools
+(``agent_roles.TOOLS``): an app cannot declare it. It gives the room a second
+door, the logged exit that reaches public HTTPS sites only
+(``egress_proxy``), points package managers at it, and lets the agent's copy
+hold links, which package managers make (``agent_workspaces`` never follows
+or publishes one).
+
+A member's own chat (``project_guest_chats``) also runs with lower CPU and
+I/O priority and is the first the kernel stops when memory runs out
+(``mobius_fence --guest-limits``): the member's agent runs on the owner's
+server.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
-from dataclasses import dataclass
-
-from app.agent_roles import AgentRole, Room, tools_prompt, web_sentence
+from app.agent_roles import ROOM_HOST, AgentRole, Room, tools_prompt, web_sentence
 
 log = logging.getLogger(__name__)
 
-# Every agent chat of a shared project: the project's files, the web and
-# questions to the owner; nothing else.
-SHARED_ROLE = AgentRole("edit", ("ask", "web"), "")
+PACKAGES = "packages"
+# Every agent chat of a shared project: the project's files, the web,
+# questions to the owner and package installs; nothing else.
+SHARED_ROLE = AgentRole("edit", ("ask", PACKAGES, "web"), "")
 # A shared project on an installed app's source folder reads it only: Möbius's
 # app Git (Apply, updates, rebuild checks; ``app_git``) runs in that folder as
 # the backend user with the repository's own settings, so an agent that could
@@ -177,7 +189,13 @@ def system_prompt(
     f'You are an AI agent working in the Möbius project "{project_name}", with '
     f"{role.spec.label} access. Other people work on this project too. {reach} "
     f"{web_sentence(room)} The owner's other projects, apps, accounts and "
-    "everything else are blocked by the system. You cannot install packages. "
+    "everything else are blocked by the system. "
+    + (
+      "You can install packages and download files from public websites "
+      "over HTTPS (npm, pip and similar use the proxy already set); every "
+      "download is recorded. "
+      if PACKAGES in role.tools else "You cannot install packages. "
+    )
     + tools_prompt(role, room)
   )
   if member:
@@ -193,19 +211,42 @@ def system_prompt(
   return prompt
 
 
+# --- the project's room ----------------------------------------------------------
+
+# What package managers need to use the download door. Only https goes through
+# it (the proxy refuses plain http), so the room's own http door to Möbius,
+# the model gateway included, is never sent there.
+_PROXY_ENV = ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
+
 # Set in an editing project agent's room: it works in its own copy.
 PROJECT_COPY_ENV = "MOBIUS_PROJECT_COPY"
 
 
 @dataclass(frozen=True)
 class ProjectRoom(Room):
-  """An app room (``agent_roles.Room``) whose files are a project's. One that
-  may change them also asks the owner before its agent's copy removes many
-  files at once (``deletion_cards``)."""
+  """An app room (``agent_roles.Room``) whose files are a project's, plus the
+  download door when its agents have ``packages``. One that may change them
+  works in its own copy (``PROJECT_COPY_ENV``) and asks before that copy
+  removes many files at once (``deletion_cards``). A member's own chat runs
+  with the fence's guest limits (``guest``)."""
+
+  door: tuple[str, int] | None = None
+  guest: bool = False
+
+  @classmethod
+  def for_project(cls, role: AgentRole, *, guest: bool = False, **kwargs: Any) -> "ProjectRoom":
+    """``for_run`` plus the download door (starting the exit, so call it
+    off the event loop)."""
+    from app import egress_proxy
+    room = cls.for_run(role, **kwargs)
+    door = egress_proxy.address() if PACKAGES in role.tools else None
+    return cls(**{**room.__dict__, "door": door, "guest": guest})
 
   @property
   def control_tools(self) -> tuple[str, ...]:
-    tools = super().control_tools
+    from app.platform_tools import PEER_TOOL_NAMES
+    # Every agent in the project knows the others and leaves them notes.
+    tools = (*super().control_tools, *PEER_TOOL_NAMES)
     if self.role.spec.data == "write":
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
@@ -213,9 +254,22 @@ class ProjectRoom(Room):
 
   def fence_args(self) -> list[str]:
     args = super().fence_args()
-    if self.role.spec.data != "write":
-      return args
-    return [*args[:-1], "--keep-env", PROJECT_COPY_ENV, "--"]
+    extra: list[str] = []
+    if self.role.spec.data == "write":
+      extra += ["--keep-env", PROJECT_COPY_ENV]
+    if self.door is not None:
+      if self.data is not None and self.role.spec.data == "write":
+        # The agent's own copy (agent_workspaces): Möbius never follows a
+        # link there, and package managers make them.
+        at = next(i for i in range(len(args) - 1)
+                  if args[i] == "--rw" and args[i + 1] == str(self.data))
+        args[at] = "--rw-links"
+      extra += ["--door", f"{self.door[0]}:{self.door[1]}"]
+      for name in _PROXY_ENV:
+        extra += ["--keep-env", name]
+    if self.guest:
+      extra += ["--guest-limits"]
+    return [*args[:-1], *extra, "--"] if extra else args
 
   def env(self, key: str) -> dict[str, str]:
     """An editing agent's own copy is marked, so Codex's tool hook asks for
@@ -223,6 +277,11 @@ class ProjectRoom(Room):
     env = super().env(key)
     if self.role.spec.data == "write":
       env[PROJECT_COPY_ENV] = "1"
+    if self.door is not None:
+      proxy = f"http://{self.door[0]}:{self.door[1]}"
+      direct = f"{ROOM_HOST},127.0.0.1,localhost"
+      env.update({"HTTPS_PROXY": proxy, "https_proxy": proxy,
+                  "NO_PROXY": direct, "no_proxy": direct})
     return env
 
 
@@ -234,9 +293,19 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
   copy removes many files at once (``deletion_cards``)."""
   from app.agent_roles import ROLES
   role = ROLES.get(key.role)
-  if role is None or role.data != "write":
+  if role is None:
     return []
+  # Every agent in the project, whoever's, sees the others working on it and
+  # leaves them notes (the peer tools, ``agent_coordination``).
+  peers = [
+    (frozenset({"GET"}), r"/api/agent-coordination/room"),
+    (frozenset({"POST"}), r"/api/agent-coordination/messages"),
+    (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
+  ]
+  if role.data != "write":
+    return peers
   return [
+    *peers,
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

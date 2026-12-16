@@ -638,13 +638,24 @@ export function shouldRecoverSettledRuntime({
  * transition retire that transition's assistant owner. A running response has
  * crossed StartTurn's atomic boundary and is safe to adopt; an explicit
  * authoritative transcript refresh is safe for the same reason.
+ *
+ * A read that left the server before a steer cut or a new run can arrive after
+ * the live stream has already moved to a newer answer. It then names an answer
+ * the transcript has already saved. While a live stream names a different
+ * answer, that saved answer cannot be the running one, whatever else is true.
  */
 export function shouldAdoptRuntimeAssistantOwner({
   runtimeRunning = false,
   localAuthoritative = false,
   authoritativeRefresh = false,
+  runtimeOwner,
+  liveOwner,
+  messages = [],
 } = {}) {
-  return !!authoritativeRefresh || !!runtimeRunning || !localAuthoritative
+  const owner = String(runtimeOwner)
+  const superseded = !!runtimeOwner && !!liveOwner && owner !== String(liveOwner)
+    && messages.some(message => message?.role === 'assistant' && String(message.id) === owner)
+  return !superseded && (!!authoritativeRefresh || !!runtimeRunning || !localAuthoritative)
 }
 
 /**

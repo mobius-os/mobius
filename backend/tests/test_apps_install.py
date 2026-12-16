@@ -676,7 +676,7 @@ def test_register_cron_passes_job_name_to_scaffold(tmp_path):
   # The scaffold only declares; the backend then installs that declaration.
   assert mock_run.call_args.kwargs["env"]["MOBIUS_CRON_DECLARE_ONLY"] == "1"
   install_live.assert_called_once_with(
-    app_cron.schedule_state_dir(42) / "init-cron.sh",
+    app_cron.schedule_state_dir(42) / "init-cron.sh", paused=False,
   )
 
 
@@ -738,6 +738,231 @@ def test_register_cron_rejects_invalid_zone_contract_before_subprocess(
       timezone=timezone, zone_cron=zone_cron, scaffold=fake_scaffold,
     )
   mock_run.assert_not_called()
+
+
+def _register_zone_cron(tmp_path, app_dir, timezone, zone_cron):
+  from app import app_cron
+
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: tmp_path / "state"):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone=timezone, zone_cron=zone_cron, scaffold=scaffold,
+    )
+
+
+def test_register_cron_keeps_an_unchanged_schedules_activation_and_replaces_others(
+  tmp_path,
+):
+  """Activation survives re-registration of the same schedule only."""
+  from app import cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  zone, cron = "Europe/Belgrade", "30 2 * * *"
+
+  _register_zone_cron(tmp_path, app_dir, zone, cron)
+  first = cron_activation.activation(state, "fetch.sh", zone, cron)
+  assert first is not None
+  # Boot replay or a repeated apply: same schedule, same activation.
+  (state / "wall-clock-activation.json").write_text(
+    (state / "wall-clock-activation.json").read_text().replace(
+      first.isoformat(), "2026-01-01T00:00:00+00:00",
+    ),
+  )
+  _register_zone_cron(tmp_path, app_dir, zone, cron)
+  assert cron_activation.activation(state, "fetch.sh", zone, cron).year == 2026
+  assert cron_activation.activation(state, "fetch.sh", zone, cron).month == 1
+  # A different schedule is a new activation, and the old one is gone.
+  _register_zone_cron(tmp_path, app_dir, zone, "45 2 * * *")
+  assert cron_activation.activation(state, "fetch.sh", zone, cron) is None
+  assert cron_activation.activation(state, "fetch.sh", zone, "45 2 * * *") is not None
+
+
+def test_dropping_a_schedule_forgets_its_activation_so_a_restore_starts_afresh(
+  tmp_path,
+):
+  from types import SimpleNamespace
+
+  from app import cron_activation, install
+
+  app = SimpleNamespace(id=42, slug="reflection", source_dir=str(tmp_path / "app"))
+  state = tmp_path / "state"
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+    datetime(2026, 12, 7, 1, 0, tzinfo=UTC),
+  )
+
+  with patch("app.install._drop_app_cron"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state):
+    install._sync_manifest_cron(app, {}, True, False, [], None)
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+
+def test_an_unrelated_update_that_keeps_the_schedule_keeps_its_activation(
+  tmp_path,
+):
+  """Apply drops and re-registers the manifest schedule; nothing changed."""
+  from types import SimpleNamespace
+
+  from app import cron_activation, install
+
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/sh\n")
+  app = SimpleNamespace(id=42, slug="reflection", source_dir=str(tmp_path / "app"))
+  state = tmp_path / "state"
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+    datetime(2026, 12, 7, 1, 0, tzinfo=UTC),
+  )
+
+  with patch("app.install.CRON_SCAFFOLD", scaffold), \
+       patch("app.install._drop_app_cron"), \
+       patch("app.app_cron.register_cron"), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state):
+    install._sync_manifest_cron(
+      app, {"schedule": {"default": "30 2 * * *", "job": "fetch.sh"}},
+      True, False, [], "Europe/Belgrade",
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == datetime(2026, 12, 7, 1, 0, tzinfo=UTC)
+
+
+def test_registering_without_an_activation_starts_one_now_not_at_the_declarations_age(
+  tmp_path,
+):
+  """Reinstall or recovery: a retained declaration is not a running schedule."""
+  from app import cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  state.mkdir()
+  (state / "init-cron.sh").write_text("old declaration")
+  os.utime(state / "init-cron.sh", (0, 0))
+
+  _register_zone_cron(tmp_path, app_dir, "Europe/Belgrade", "30 2 * * *")
+
+  started = cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  )
+  assert started is not None and started.year >= 2026
+
+
+def test_a_failed_activation_write_leaves_the_previous_live_schedule_in_place(
+  tmp_path,
+):
+  """A rejected edit must not have replaced the live entry first."""
+  from app import app_cron
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry") as install_entry, \
+       patch("app.app_cron.schedule_state_dir", lambda _id: tmp_path / "state"), \
+       patch("app.cron_activation.ensure_activation", side_effect=OSError("disk")), \
+       pytest.raises(app_cron.CronDeclarationError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
+    )
+  install_entry.assert_not_called()
+
+
+def test_an_unreadable_activation_record_rejects_only_its_own_schedule(tmp_path):
+  """A per-app error: reconciliation disables this entry, not everyone's cron."""
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  (state / cron_activation.ACTIVATION_FILE).mkdir(parents=True)  # not a readable file
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry") as install_entry, \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(app_cron.CronDeclarationError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
+    )
+  install_entry.assert_not_called()
+
+
+def test_a_failed_live_write_leaves_no_activation_for_a_schedule_never_live(
+  tmp_path,
+):
+  """Pending at 08:59, retried at 09:20: the retry must not claim 09:00."""
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry", side_effect=OSError("crontab")), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(OSError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="30 2 * * *", scaffold=scaffold,
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) is None
+
+
+def test_a_failed_live_write_restores_the_previous_schedules_activation(tmp_path):
+  from app import app_cron, cron_activation
+
+  app_dir = tmp_path / "reflection"
+  app_dir.mkdir()
+  state = tmp_path / "state"
+  earlier = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+  cron_activation.ensure_activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *", earlier,
+  )
+  scaffold = tmp_path / "init-cron-scaffold.sh"
+  scaffold.write_text("#!/bin/bash\n")
+  with patch.dict(os.environ, {"MOBIUS_ALLOW_TEST_CRON": "1"}), \
+       patch("app.app_cron.subprocess.run") as run, \
+       patch("app.app_cron._install_declared_entry", side_effect=OSError("crontab")), \
+       patch("app.app_cron.schedule_state_dir", lambda _id: state), \
+       pytest.raises(OSError):
+    run.return_value = MagicMock(returncode=0, stderr="")
+    app_cron.register_cron(
+      "reflection", "* * * * *", app_dir / "fetch.sh", 42,
+      timezone="Europe/Belgrade", zone_cron="45 2 * * *", scaffold=scaffold,
+    )
+
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "30 2 * * *",
+  ) == earlier
+  assert cron_activation.activation(
+    state, "fetch.sh", "Europe/Belgrade", "45 2 * * *",
+  ) is None
 
 
 def test_register_cron_omits_app_id_when_none(tmp_path):
@@ -8287,7 +8512,10 @@ def test_untrusted_synthetic_origin_fails_without_rewriting_history(
     })
 
   assert r2.status_code == 409, r2.text
-  assert r2.json()["detail"]["code"] == "git_update_unavailable"
+  # Unrelated history is an undeclared restart: the owner may only accept it
+  # explicitly, through a reviewed update of this exact commit.
+  assert r2.json()["detail"]["code"] == "upstream_history_restarted"
+  assert r2.json()["detail"]["history_restart"]["declared"] is False
   assert (src / "index.jsx").read_text() == index_v1
   assert (src / "cards.js").read_text() == cards_v1
   assert app_git.head_sha(src, app_git.UPSTREAM_BRANCH) == db_upstream
@@ -11959,3 +12187,151 @@ def test_staged_clone_binds_identity_when_only_the_bounded_read_fails(
     git_transfers.discard_staged(staged)
   assert resolved == [manifest["package_id"]]
   assert candidate.source_identity == "github:42"
+
+
+def _restart_published_history(work: Path, bare: Path, files: dict, message: str) -> str:
+  """The publisher rewrites history: a parentless root, force-pushed as main."""
+  env = app_git._git_env(work)
+  subprocess.run(
+    ["git", "-C", str(work), "checkout", "-q", "--orphan", "rewritten"],
+    check=True, env=env,
+  )
+  for rel, text in files.items():
+    (work / rel).write_text(text, encoding="utf-8")
+  head = _fixture_commit(work, message)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", "--force", str(bare), "rewritten:main"],
+    check=True, env=env,
+  )
+  return head
+
+
+def test_store_update_across_a_history_restart_needs_the_owners_acceptance(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  """A release on rewritten history is explained, refused until the owner
+  accepts that exact release, and then keeps their local edits by merging
+  with the previously installed upstream as the base."""
+  base = "https://raw.githubusercontent.com/example/app-restarted/main/"
+  manifest = {
+    "id": "restarted-history",
+    "name": "Restarted history",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  subprocess.run(
+    ["git", "-C", str(work), "push", "-q", str(bare), "main"],
+    check=True, env=app_git._git_env(work),
+  )
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  source_dir = Path(get_settings().data_dir) / "apps" / manifest["id"]
+  (source_dir / "index.jsx").write_text(
+    JSX_MULTI.replace("ORIGINAL TITLE", "LOCAL TITLE"),
+  )
+  previous = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+  restarted = _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+    "index.jsx": JSX_MULTI.replace("ORIGINAL FOOTER", "SCRUBBED FOOTER"),
+  }, "Scrubbed\n\n" + app_git.history_restart_message("Removed private data"))
+
+  with patch("app.install._derive_repo_ref", return_value=(bare.as_uri(), "main")):
+    preview = client.get(
+      f"/api/apps/{app_id}/update-candidate-preview", headers=auth,
+    )
+  assert preview.status_code == 200, preview.text
+  reviewed = preview.json()
+  assert reviewed["upstream_commit"] == restarted
+  assert reviewed["history_restart"] == {
+    "declared": True, "reason": "Removed private data",
+  }
+  # Still the tree diff from the installed upstream, histories aside.
+  assert "SCRUBBED FOOTER" in reviewed["upstream_diff"]
+  assert "ORIGINAL FOOTER" in reviewed["upstream_diff"]
+
+  def press_update(**extra):
+    with patch("app.install.httpx.AsyncClient"):
+      return client.post("/api/apps/install", headers=auth, json={
+        "manifest_url": base + "mobius.json",
+        "reviewed_source_digest": reviewed["source_digest"],
+        "update_app_id": app_id,
+        "reviewed_upstream_commit": reviewed["upstream_commit"],
+        **extra,
+      })
+
+  refused = press_update()
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["retryable"] is False
+  assert "restarted this app's history" in detail["message"]
+  # Untrusted publisher text stays in its own field, out of the message.
+  assert "Removed private data" not in detail["message"]
+  assert detail["history_restart"] == {
+    "declared": True,
+    "reason": "Removed private data",
+    "previous_upstream_commit": previous,
+    "upstream_commit": restarted,
+  }
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+  assert "LOCAL TITLE" in (source_dir / "index.jsx").read_text()
+
+  # Acceptance binds to the exact reviewed release and never stands alone.
+  unbound = client.post("/api/apps/install", headers=auth, json={
+    "manifest_url": base + "mobius.json",
+    "accept_history_restart": True,
+  })
+  assert unbound.status_code == 422
+  mismatched = press_update(
+    accept_history_restart=True, reviewed_upstream_commit="f" * 40,
+  )
+  assert mismatched.status_code == 409, mismatched.text
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+
+  accepted = press_update(accept_history_restart=True)
+  assert accepted.status_code == 201, accepted.text
+  assert accepted.json()["mode"] == "update"
+  assert accepted.json()["version"] == "2.0.0"
+  merged = (source_dir / "index.jsx").read_text()
+  assert "LOCAL TITLE" in merged
+  assert "SCRUBBED FOOTER" in merged
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == restarted
+  # The adopted history is the base of the next update.
+  assert app_git.ref_is_ancestor(source_dir, restarted, app_git.LOCAL_BRANCH)
+
+
+def test_store_update_across_an_undeclared_history_restart_says_so(
+  client, auth, db, tmp_path, bypass_url_validation,
+):
+  base = "https://raw.githubusercontent.com/example/app-undeclared/main/"
+  manifest = {
+    "id": "undeclared-restart",
+    "name": "Undeclared restart",
+    "version": "1.0.0",
+    "description": "Its publisher rewrote its history silently",
+    "entry": "index.jsx",
+  }
+  work, bare, _ = _make_clone_fixture(tmp_path, JSX_MULTI, "", manifest)
+  installed = _install_clone_fixture(
+    client, auth, base, manifest, JSX_MULTI, "", bare,
+  )
+  assert installed.status_code == 201, installed.text
+  app_id = installed.json()["id"]
+  _restart_published_history(work, bare, {
+    "mobius.json": json.dumps({**manifest, "version": "2.0.0"}),
+  }, "Rewritten")
+
+  refused = _press_reviewed_update(client, auth, app_id, bare, base + "mobius.json")
+
+  assert refused.status_code == 409, refused.text
+  detail = refused.json()["detail"]
+  assert detail["code"] == "upstream_history_restarted"
+  assert detail["history_restart"]["declared"] is False
+  assert detail["history_restart"]["reason"] is None
+  assert "doesn't continue your installed version's history" in detail["message"]
+  assert "publisher restarted" not in detail["message"]

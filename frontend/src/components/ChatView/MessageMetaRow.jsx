@@ -5,7 +5,8 @@
    that is known, began), aligned with the reply's prose, and appears when the
    reply is tapped, keyboard-focused, or hovered with a fine pointer.
    `copy(button)` returns the clipboard payload (see MessageCopyButton), or
-   `copyText` copies that plain text; `branch()` opens a new chat continuing
+   `copyText` copies that plain text, and `copyPending` shows Copy disabled
+   until the full text is loaded; `branch()` opens a new chat continuing
    through this reply.
    The row is memoised: the transcript re-renders on every streamed frame, and
    an owner row's props (time, text, visibility) do not change with it, so a
@@ -21,6 +22,7 @@ function MessageMetaRow({
   timeIsStart = false,
   copy: readCopy,
   copyText,
+  copyPending = false,
   branch,
   side = 'end',
   visible,
@@ -50,7 +52,7 @@ function MessageMetaRow({
       className={`chat__msg-meta chat__msg-meta--${side}${visible ? ' chat__msg-meta--visible' : ''}`}
     >
       {time}
-      {copy && <MessageCopyButton read={copy} />}
+      {(copy || copyPending) && <MessageCopyButton read={copy} pending={copyPending} />}
       {branch && <MessageBranchButton branch={branch} />}
       {children}
     </div>

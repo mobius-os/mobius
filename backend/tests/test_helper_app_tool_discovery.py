@@ -40,7 +40,7 @@ def test_claude_shared_host_discovers_reviewed_tools_before_any_child_identity(
   captured = {}
 
   @contextmanager
-  def config_handle(_plan, *, extra_servers):
+  def config_handle(_plan, *, extra_servers, directory=None):
     captured.update(extra_servers)
     yield None
 

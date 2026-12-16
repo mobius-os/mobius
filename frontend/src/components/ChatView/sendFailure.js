@@ -100,19 +100,6 @@ export function sendFailureMessage(error, { online = true } = {}) {
   return 'Möbius couldn’t send the message. It’s back in the composer—try again.'
 }
 
-// A send that never took the composer draft put nothing
-// back in the composer, so its failure must not point there. Tapping it again
-// reuses the unconfirmed send's identity, so a retry cannot send it twice.
-export function detachedSendFailureMessage(error, { online = true } = {}) {
-  if (error?.outboxRetained === true) return sendFailureMessage(error, { online })
-  if (!sendWasOnline(error, online)) return 'You’re offline. Try again when you reconnect.'
-  if (isHelperChatSendFailure(error)) return helperChatSendMessage(error)
-  if (isAmbiguousSendFailure(error)) {
-    return 'Möbius couldn’t confirm the send. It’s safe to try again.'
-  }
-  return 'Möbius couldn’t send the message. Try again in a moment.'
-}
-
 // An empty Send asks the server to run the queue a Stop held. Nothing left the
 // composer and the queue stays queued, so say that instead of a draft message.
 export function queueSendFailureMessage(error) {

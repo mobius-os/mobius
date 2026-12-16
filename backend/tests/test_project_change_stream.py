@@ -19,7 +19,7 @@ def _rev(text: str) -> str:
 def _shared(client, auth):
   project = client.post("/api/projects", headers=auth, json={"name": "Live", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth,
-                       json={"invitee_name": "Mo", "role": "editor"}).json()
+                       json={"invitee_name": "Mo"}).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Mo",
   }).json()
@@ -174,127 +174,34 @@ def test_a_wake_while_a_follower_is_busy_is_not_missed():
 
 def test_projects_nobody_follows_keep_no_wake_state():
   project_feed.wake("unfollowed-project")
-  assert "unfollowed-project" not in project_feed._wakes
+  assert "unfollowed-project" not in project_feed._followers
 
 
-# -- a live copy listens to the shared project's stream ----------------------------
 
-def test_a_live_copy_syncs_on_each_push_and_looks_again_when_the_stream_ends(monkeypatch):
-  """The first page only fixes the cursor; each later page wakes a pass, and
-  when the stream ends a pass runs at once and the copy reconnects."""
-  import asyncio
-  import contextlib
-  from pathlib import Path
-
-  from app import live_copy_sync
-
-  copy = live_copy_sync._Copy(
-    project_id="copy-1", root=Path("/nonexistent"), host="shared.example",
-    remote_project_id="remote-1", from_handle="ana", cursor=None, token="pass", live=True,
-  )
-  monkeypatch.setattr(live_copy_sync, "_load_copy", lambda _id: copy)
-  runtime = live_copy_sync._runtime("copy-1")
-  sent, wakes = [], []
-  pages = [
-    {"type": "changes", "cursor": 1, "changes": [], "truncated": False},
-    {"type": "ping"},
-    {"type": "changes", "cursor": 2, "changes": [{"id": 2}], "truncated": False},
-    {"type": "ended"},
-  ]
-
-  class _Stream:
-    async def send(self, text):
-      sent.append(json.loads(text))
-
-    def __aiter__(self):
-      return self._frames()
-
-    async def _frames(self):
-      for page in pages:
-        was = runtime.wake.is_set()
-        yield json.dumps(page)
-        wakes.append((page["type"], runtime.wake.is_set() and not was))
-        runtime.wake.clear()
-
-  @contextlib.asynccontextmanager
-  async def fake_socket(url):
-    assert url == "https://shared.example/api/projects/remote-1/changes/stream"
-    yield _Stream()
-
-  async def stop(_delay):
-    raise asyncio.CancelledError
-
-  monkeypatch.setattr(live_copy_sync, "federation_websocket", fake_socket)
-  monkeypatch.setattr(live_copy_sync.asyncio, "sleep", stop)
-  try:
-    with pytest.raises(asyncio.CancelledError):
-      asyncio.run(live_copy_sync._listen_for_pushes("copy-1"))
-    assert sent == [{"type": "hello", "token": "pass", "after": None}]
-    assert wakes == [("changes", False), ("ping", False), ("changes", True)]
-    assert runtime.wake.is_set()  # the stream ended: a pass looks now
-    assert runtime.pushed is False
-  finally:
-    live_copy_sync._runtimes.pop("copy-1", None)
+def test_a_member_sees_people_change_without_polling(client, auth):
+  """What is not a file reaches an open stream as `touched` topics: here the
+  owner inviting someone else."""
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/changes/stream") as ws:
+    ws.send_text(json.dumps({"type": "hello", "token": mo_token, "after": None}))
+    assert json.loads(ws.receive_text())["type"] == "changes"
+    invited = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Kim"})
+    assert invited.status_code == 200, invited.text
+    assert json.loads(ws.receive_text()) == {"type": "touched", "topics": ["members"]}
 
 
-def test_an_edit_arriving_during_a_pass_drives_an_immediate_next_pass(monkeypatch):
-  """A wake set while ``sync_once`` runs (an edit made after the pass has
-  already read the remote feed and scanned local files) must survive the pass
-  and trigger an immediate next pass, not be cleared and left to wait out the
-  idle interval."""
+def test_touches_wake_only_followers_that_asked_for_them():
   import asyncio
 
-  from app import live_copy_sync
+  async def scenario():
+    with project_feed.Follow("topics-project") as files_only, \
+        project_feed.Follow("topics-project", topics=True) as everything:
+      project_feed.touch("topics-project", "chats", "not-a-topic")
+      return (
+        await files_only.changed(0.05),
+        await everything.changed(1),
+        everything.take_topics(),
+        everything.take_topics(),
+      )
 
-  runtime = live_copy_sync._Runtime()
-  sweeps: list[bool] = []
-
-  async def fake_sync_once(project_id, *, sweep):
-    assert project_id == "copy-1"
-    sweeps.append(sweep)
-    if len(sweeps) == 1:
-      # An edit lands mid-pass, after the feed and scan were already read.
-      runtime.wake.set()
-      return live_copy_sync.Outcome("connected", moved=0)
-    return live_copy_sync.Outcome("ended")
-
-  monkeypatch.setattr(live_copy_sync, "sync_once", fake_sync_once)
-  # The idle interval is seconds long; only a wake that survives the pass
-  # makes the second pass run inside this short bound.
-  asyncio.run(asyncio.wait_for(
-    live_copy_sync._sync_until_done("copy-1", runtime), timeout=0.5))
-  assert len(sweeps) == 2
-
-
-def test_an_open_stream_keeps_the_idle_pass_at_the_normal_cap(monkeypatch):
-  """The idle pass is the only local-file scan, so even while the shared
-  project's stream is open (``pushed``), its cadence must stay at
-  ``IDLE_MAX_S``. A longer push-fallback cap would delay a project agent's
-  direct edits reaching the shared project, since those write no change-log
-  row to wake ``_follow_local_changes`` until the agent's turn ends."""
-  import asyncio
-
-  from app import live_copy_sync
-
-  runtime = live_copy_sync._Runtime()
-  runtime.pushed = True
-  delays: list[float] = []
-
-  async def fake_sync_once(project_id, *, sweep):
-    return live_copy_sync.Outcome("connected", moved=0)  # idle: nothing moved
-
-  async def fake_wait_for(awaitable, timeout):
-    if asyncio.iscoroutine(awaitable):
-      awaitable.close()  # we never actually wait on the wake here
-    delays.append(timeout)
-    if len(delays) >= 12:  # enough iterations to reach and hold the cap
-      raise asyncio.CancelledError
-    return None
-
-  monkeypatch.setattr(live_copy_sync, "sync_once", fake_sync_once)
-  monkeypatch.setattr(live_copy_sync.asyncio, "wait_for", fake_wait_for)
-  with pytest.raises(asyncio.CancelledError):
-    asyncio.run(live_copy_sync._sync_until_done("copy-1", runtime))
-  assert delays
-  assert max(delays) <= live_copy_sync.IDLE_MAX_S
-  assert delays[-1] == live_copy_sync.IDLE_MAX_S  # it does reach the cap
+  assert asyncio.run(scenario()) == (False, True, ["chats"], [])

@@ -267,3 +267,18 @@ export function deriveContentVisibility({
     chatPanesVisible, settingsOverlay,
   }
 }
+
+// The chats on screen: the layout's visible chats plus the chat each visible
+// project shows in front of its own tabs. A project hosts its chats outside
+// the pane tree (ProjectWorkspace), so the layout alone cannot see them, yet
+// reconnect catch-up, the attention dot and failure acknowledgement must treat
+// them as on screen like any pane's chat. `projectChatIds` holds one chat id
+// per project that reported one (ProjectWorkspace's onChatOnScreenChange).
+// Returns `layoutChatIds` itself when no project adds a chat, so effects keyed
+// on the set do not re-run for nothing.
+export function withProjectChatsOnScreen(layoutChatIds, projectChatIds) {
+  const extra = [...(projectChatIds || [])]
+    .map(String)
+    .filter(chatId => !layoutChatIds.has(chatId))
+  return extra.length ? new Set([...layoutChatIds, ...extra]) : layoutChatIds
+}

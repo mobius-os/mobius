@@ -9,7 +9,8 @@ import {
 /**
  * "Ask the agent to fix it" for one failure of one surface: owns that
  * failure's entry in the shared recovery ledger, runs at most one repair at a
- * time, and navigates to the repair chat on success.
+ * time, and hands the repair chat to its opener on success (by default
+ * navigating to it).
  *
  * `fingerprint` names the failure. A crash surface passes the one it derived
  * from the error (null while nothing has failed: repair is then a no-op); a
@@ -60,7 +61,7 @@ export default function useAgentRepair({
     return () => window.removeEventListener('pageshow', onPageShow)
   }, [cancel, fingerprint, surfaceKey])
 
-  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false } = {}) => {
+  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, onRepairReady } = {}) => {
     if (!fingerprint || controllerRef.current) return
     const controller = new AbortController()
     controllerRef.current = controller
@@ -91,7 +92,8 @@ export default function useAgentRepair({
         archiveOnGoalComplete,
       })
       if (controllerRef.current === controller && !controller.signal.aborted) {
-        window.location.assign(result.href)
+        if (onRepairReady) onRepairReady(result.chatId)
+        else window.location.assign(result.href)
       }
     } catch (error) {
       // Loading the client can fail before the shared runner records an attempt.

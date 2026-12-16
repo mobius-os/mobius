@@ -75,7 +75,7 @@
 }
 
 .setup__subtitle a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -184,7 +184,8 @@
 }
 
 .setup__auth-msg a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
+  text-underline-offset: 2px;
   text-decoration: underline;
 }
 
@@ -244,7 +245,7 @@
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -282,7 +283,7 @@
 .setup__skip-warn {
   margin-top: 16px;
   font-size: 12px;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   text-align: center;
 }
 

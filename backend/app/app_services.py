@@ -62,7 +62,11 @@ _SHARED_CACHE_DIRECTIVES = frozenset({
   "public", "s-maxage", "must-revalidate", "proxy-revalidate",
 })
 _DELEGATION_LINEAGE_KEYS = frozenset({"delegation_id", "delegation_chat"})
-_REQUEST_LINEAGE_KEYS = _DELEGATION_LINEAGE_KEYS | {"browser_grant_id", "browser_session_id"}
+# Signed provenance the platform carries into the invocation's APP_TOKEN but
+# never shows the app's stdin: delegation, and the agent chat (``via_agent_chat``)
+# whose bearer started the call.
+_PRIVATE_LINEAGE_KEYS = _DELEGATION_LINEAGE_KEYS | {"via_agent_chat"}
+_REQUEST_LINEAGE_KEYS = _PRIVATE_LINEAGE_KEYS | {"browser_grant_id", "browser_session_id"}
 _global_slots = {
   "private": asyncio.Semaphore(8),
   "public": asyncio.Semaphore(8),
@@ -1038,12 +1042,12 @@ async def _serialize_request(request_envelope: dict, max_bytes: int) -> bytes:
   serialization too rather than building an arbitrarily large request first.
   The pure-Python encoder yields cooperatively between bounded runs of parts.
   """
-  # Keep signed delegation provenance for token minting, not the app's stdin
-  # API. The actor's delegated/access flags remain app-visible as before.
+  # Keep signed delegation and agent provenance for token minting, not the
+  # app's stdin API. The actor's delegated/access flags remain app-visible.
   if isinstance(request_envelope.get("actor"), dict):
     request_envelope = {**request_envelope, "actor": {
       key: value for key, value in request_envelope["actor"].items()
-      if key not in _DELEGATION_LINEAGE_KEYS
+      if key not in _PRIVATE_LINEAGE_KEYS
     }}
   try:
     buffer = io.BytesIO()
@@ -1091,6 +1095,17 @@ def request_actor(db, principal, caller=None) -> dict:
   if principal.browser is not None:
     actor.update(browser_grant_id=principal.browser.grant_id,
                  browser_session_id=principal.browser.session_id)
+  # The agent's chat: one an app token already carries from the agent that
+  # minted it (auth.create_app_token), a confined app agent's own run chat, or
+  # an owner-scoped agent's. The invocation's APP_TOKEN then stays refused where
+  # the owner's own tap is required (_require_owner_hands).
+  via_agent_chat = (
+    principal.via_agent_chat
+    or (principal.app_agent.chat if principal.app_agent is not None else None)
+    or (principal.chat_id if principal.app_id is None else None)
+  )
+  if via_agent_chat is not None:
+    actor["via_agent_chat"] = via_agent_chat
   return actor
 
 
@@ -1133,6 +1148,7 @@ def service_environment(
   app, owner, service: dict, *, public: bool,
   browser: BrowserLineage | None = None,
   delegation_id: str | None = None, delegation_chat: str | None = None,
+  via_agent_chat: str | None = None,
 ) -> dict[str, str]:
   """The environment of one invocation; its APP_TOKEN's authority follows the caller.
 
@@ -1164,6 +1180,7 @@ def service_environment(
       browser=browser,
       delegation_id=delegation_id,
       delegation_chat=delegation_chat,
+      via_agent_chat=via_agent_chat,
     ),
   })
   return env
@@ -1450,6 +1467,7 @@ async def _invoke_admitted_service(
           # actor, never the app's request body or its current access mode.
           delegation_id=actor.get("delegation_id"),
           delegation_chat=actor.get("delegation_chat"),
+          via_agent_chat=actor.get("via_agent_chat"),
         ), python_env,
       )
       outcome = None

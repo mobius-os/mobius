@@ -22,7 +22,9 @@ variables or `MOBIUS_SCREENSHOT_REAL_BROWSER` on commands for this chat's
 session: a command with different launch settings restarts that browser on a
 blank page, and the prepared state is lost. A separate named session, like the
 full-Chrome recipe below, is unaffected. A `--current-page` capture of a blank page fails
-immediately with that message.
+immediately with that message. The browser also closes itself after about three
+minutes without a command to free the server's memory, so after a longer pause
+open the page again before a `--current-page` capture.
 
 `preview_app.sh <id>` and `preview_shell.sh [chat_id]` are thin wrappers over it
 for those two common cases. `preview_app.sh` is readiness-gated and uses
@@ -58,10 +60,39 @@ capture a different width, override the environment variables for that one
 invocation (`VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 bash
 "$SCRIPTS_DIR/agent-screenshot.sh" …`). The helper's auth probe requires the
 server to be reachable: it cannot capture while the backend is down, by design.
-A capture narrower than 1024 px swaps the browser for one without the desktop
-pointer settings, so your next plain `agent-browser` command restarts the
-session on a blank page. Take the phone-width capture last, after your
-interaction and desktop captures, or prepare the page again afterwards.
+Desktop pointer settings apply from 1024 px wide. An override that crosses
+1024 px from the owner's width, in either direction, relaunches the shared
+browser with the other launch settings, and only the helper's own process sees
+them, so your next plain `agent-browser` command relaunches it again on a blank
+page. Take that capture last, after your interaction and owner-width captures,
+or prepare the page again afterwards. To interact at the other width, the
+helper prints the `AGENT_BROWSER_EXECUTABLE_PATH` value it launched with; give
+your own `agent-browser` commands that value until you return to the owner's
+width. That is the one exception to keeping `AGENT_BROWSER_*` unchanged above:
+the printed value matches the browser the helper left running. Use the
+separate session below if you do not need to interact.
+
+A hidden page (a background tab or minimized window) cannot paint, so a
+capture never waits on one: a normal capture relaunches the browser once, and
+`--current-page` stops and tells you to close the other tabs and select the
+page with `agent-browser tab <id>`.
+
+To capture another device width without touching the shared session, run the
+helper in a throwaway session of its own; it signs that session in, and this
+chat's page, scroll position and launch settings stay as they were:
+
+```bash
+OTHER_SESSION="${AGENT_BROWSER_SESSION:?}-phone"
+OTHER_PROFILE="${TMPDIR:?}/agent-browser-$OTHER_SESSION"
+AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" \
+  VIEWPORT_WIDTH=390 VIEWPORT_HEIGHT=844 \
+  bash "$SCRIPTS_DIR/agent-screenshot.sh" <route> <out.png>
+AGENT_BROWSER_SESSION="$OTHER_SESSION" AGENT_BROWSER_PROFILE="$OTHER_PROFILE" agent-browser close
+python3 "$SCRIPTS_DIR/agent_browser_session_reset.py" "$OTHER_PROFILE" \
+  && rm -rf "$OTHER_PROFILE" "$OTHER_PROFILE.capture.lock"
+```
+
+It opens the route fresh, so it captures a page state you can reach by URL.
 
 Font fidelity: if the container's fontconfig lacks a sans-serif alias (a fresh
 container before setup restores it), generic `sans-serif`/`system-ui` stacks
@@ -163,6 +194,33 @@ The frame context scopes refs and snapshots, not everything:
   view actually moves (a wheel at the very top moves nothing and loads
   nothing), and wait for the page; each burst loads one older page. To read
   older messages as data, use `mapi "/api/chats/$CHAT_ID?limit=500"`.
+- To time an app's own requests, `eval` cannot help (it runs in the shell,
+  not the sandboxed frame), but the browser's network log sees both:
+  `agent-browser network har start --content none`, open or reload the app,
+  wait for its data, then `agent-browser network har stop "$TMPDIR/app.har"`.
+  Each entry's `time` (ms) and `startedDateTime` cover the app's
+  `/api/apps/<id>/frame`, `/module` and its proxied fetches. Handle the HAR
+  as the next point says.
+- **Network output contains credentials.** A HAR, `network request <id>` and
+  raw `network requests` output can include `Authorization` and `Cookie`
+  header values, tokens in URLs, and request and response bodies (the shell's
+  `/api/auth/app-token` reply is a bearer token), and anything printed lands in
+  the transcript. For timings and statuses, record without bodies
+  (`agent-browser network har start --content none`, then `network har stop
+  "$TMPDIR/app.har"`); keep a HAR in `$TMPDIR` and never share or commit it.
+  Never print it whole or `cat`/`grep` it; summarize it instead, keeping each
+  URL's path and only the names of headers sent:
+
+```bash
+python3 -I - "$TMPDIR/app.har" <<'EOF'
+import json, sys, urllib.parse
+for e in json.load(open(sys.argv[1]))["log"]["entries"]:
+  r = e["request"]
+  names = ",".join(sorted({h["name"].lower() for h in r["headers"]}))
+  print(r["method"], e["response"]["status"], round(e["time"]), "ms",
+        urllib.parse.urlsplit(r["url"]).path, "headers:", names)
+EOF
+```
 
 For press-and-hold or drag, let a ref place the pointer, then press (on the
 standalone page; in a shell frame the hover shares the offset shift above):
@@ -216,12 +274,25 @@ Loading a PNG into your vision (`Read` on Claude, `view_image` on Codex) lets YO
 1. Capture with the `screenshot` tool: the file lands in the chat's served media dir and the result carries the image itself **plus a ready-to-paste `![screenshot](/api/chats/…)` embed line**, so steps 2–3 are already done for it. For an already-open Möbius state, mint the unique final media path first and run `agent-screenshot.sh --current-page` with it; reserve raw `agent-browser screenshot "$OUT"` for non-Möbius pages. For an upload or unavoidable pre-existing tool output, publish the exact file with `publish_chat_image.py`. Only files under `media/` embed in replies; `/tmp` images preview only inside their protected tool activity.
 2. `Bash`: verify the final media file and authenticated response as above.
 3. `Read` / `view_image`: inspect that final media file.
-4. **Text** (same message, BEFORE interpreting): paste the verified embed. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown. Then add the one-line description.
+4. **Text** (same message, BEFORE interpreting): paste the verified embed with a meaningful caption, `![Meaningful caption](/api/chats/<resolved-chat-id>/media/<name>.png)`, then add a short explanation. Use the authenticated, relative `/api/` path, not a raw clickable protected URL; never put access tokens or signed query strings in links. The path must carry the resolved chat id; a literal `$CHAT_ID` only expands in Bash, never in markdown.
 5. Continue.
 
 **If you've seen the app working, the partner should too.** Embed first renders (even broken ones — they let the partner redirect early), major visual changes, working interactions, and especially error/unexpected-state screenshots. Near-identical verification frames can be skipped (judgment call). For structural questions ("does button X exist?"), `snapshot` is enough.
 
 **When the partner reported the bug, reproduce THEIR exact conditions — a proxy that passes is not "fixed."** A headless screenshot settles the DOM but can't exercise a device/PWA-only failure (mobile keyboard, OS gesture bar, scroll-pin, a stale service-worker bundle across a rebuild); `agent-browser` scrolls programmatically, not like a thumb. A happy-path render also doesn't prove a data-driven app is fine — the defect usually lives on the empty/partial/error path (an all-or-nothing fetch that blanks the view). Most *data*-state failures you CAN reproduce headlessly, by seeding that empty/partial/error state first and then screenshotting; only the genuinely device-only classes need their device. When it is one of those, say what you verified and what still needs their device — and don't write "fixed" (a local "tests green" is not "validated").
+
+### Phone-screen acceptance
+
+Before calling a phone-layout change done, check:
+
+- **Focused fields:** focus each changed input at the phone width; it stays
+  visible and the page does not jump. Headless capture opens no on-screen
+  keyboard, so keyboard behaviour itself needs a physical device.
+- **Measure movement, not looks:** read the moving element's position before
+  and after the interaction (`agent-browser get box <sel>`) and report both
+  numbers; a screenshot that "looks right" can hide a shift.
+- **Label the evidence:** say whether each result came from an emulated phone
+  width (the separate session above) or a physical device.
 
 ## Light and dark
 
@@ -233,11 +304,11 @@ that reaches their other sessions. Browser colour-scheme emulation
 frames follow the owner's saved mode, not the OS preference.
 
 Check the other theme from source instead: every UI colour comes from a theme
-token, coloured text and labelled fills use the colour roles the component
-catalog shows (`var(--accent-text, var(--accent))`,
-`var(--accent-fill, var(--accent))`), and no hardcoded chrome colour assumes
-one mode (derive a custom domain palette from the tokens, for example with
-`color-mix()` against `--bg` or `--text`). In the closeout, say which theme
+token, text and links use `--text`/`--muted` (never an accent colour; links
+are underlined), buttons and selection use the neutral roles the component
+catalog shows (`var(--btn-fill, var(--surface-2))`), and no hardcoded chrome
+colour assumes one mode (derive a custom domain palette from the tokens, for
+example with `color-mix()` against `--bg` or `--text`). In the closeout, say which theme
 was rendered and that the other was checked in source only.
 
 ## Efficient inspection with agent-browser 0.38+

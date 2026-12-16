@@ -230,6 +230,40 @@ test('the hook moves the rows per frame from reader scrolls only, and restores t
   })
 })
 
+test('a composer line keeps hidden rows hidden in the layout that grew it', () => {
+  // ResizeObserver reports the grown composer after layout and before paint.
+  // Waiting for the next frame painted the new line's worth of hidden rows
+  // above the view bottom: the Goal row peeked on every line the owner typed.
+  withWindow(({ flush }) => {
+    const savedObserver = globalThis.ResizeObserver
+    const observers = []
+    globalThis.ResizeObserver = class {
+      constructor(callback) { observers.push(callback) }
+      observe() {}
+      disconnect() {}
+    }
+    try {
+      const foot = fakeEl()
+      const layer = fakeEl()
+      const scroller = fakeScroller({ scrollTop: BOTTOM })
+      renderHook(() => useFootReveal({ current: scroller }, { current: foot }, { current: layer }, true))
+      scroller.emit('wheel')
+      scroller.move(BOTTOM - 400)
+      flush()
+      assert.equal(foot.v('--foot-hide-fraction'), '1', 'the reader sank the rows')
+
+      foot.offsetHeight += 24 // a new composer line; the rows' rest rises with it
+      for (const callback of observers) callback([])
+      assert.equal(foot.v('--foot-hide'), '160px', 'they travel the extra line before paint')
+      assert.equal(foot.v('--foot-hide-fraction'), '1')
+      flush()
+      assert.equal(foot.v('--foot-hide'), '160px')
+    } finally {
+      globalThis.ResizeObserver = savedObserver
+    }
+  })
+})
+
 test('opening a command group by tap, click or Enter never moves hidden rows', () => {
   // The tapped header is held still by a scroll repair right after the tap.
   // Counting a tap as scrolling read that repair as the reader's own motion:

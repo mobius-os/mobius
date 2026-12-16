@@ -185,7 +185,7 @@ class FakeAnthropic:
       return [self._tool("card", "mcp__mobius_control__request_key",
                          {"key": "weather"})]
     if any("_work_" in tid for tid in results):
-      return [self._tool("checkpoint", "mcp__mobius_control__checkpoint_chat",
+      return [self._tool("checkpoint", "mcp__mobius_control__update_goal_tasks",
                          {"note": "saved"})]
     return [self._tool("work", "Bash", {"command": "echo work", "description": "work"})]
 
@@ -695,9 +695,9 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
   ran: list[str] = []
   hooked: list[str] = []
 
-  @tool("checkpoint_chat", "Save a note.", {"note": str})
-  async def checkpoint_chat(args):
-    ran.append("checkpoint_chat")
+  @tool("update_goal_tasks", "Record progress.", {"note": str})
+  async def update_goal_tasks(args):
+    ran.append("update_goal_tasks")
     return {"content": [{"type": "text", "text": "saved"}]}
 
   @tool("request_key", "Ask the owner for a key.", {"key": str})
@@ -720,7 +720,7 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
     env={k: os.environ[k] for k in os.environ},
     strict_mcp_config=True, setting_sources=None,
     mcp_servers={"mobius_control": create_sdk_mcp_server(
-      "mobius_control", tools=[checkpoint_chat, request_key],
+      "mobius_control", tools=[update_goal_tasks, request_key],
     )},
     permission_mode="default", can_use_tool=allow_all,
     disallowed_tools=["Workflow"], cli_path=str(CLI),
@@ -745,7 +745,7 @@ async def test_pretooluse_matcher_of_exact_mcp_names_reaches_only_those_tools(
   # Neither Bash nor a control tool sharing the card's server prefix reaches
   # the hook; the card does, and its deny keeps the card tool from running.
   assert hooked == ["mcp__mobius_control__request_key"]
-  assert ran == ["checkpoint_chat"]
+  assert ran == ["update_goal_tasks"]
   card = next(text for tid, text in results.items() if "_card_" in tid)
   assert "PROBE-CARD-DENIED" in card
   assert any("CARD-DONE" in str(r["reply"]) for r in fake_api.requests)

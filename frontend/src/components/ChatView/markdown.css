@@ -118,7 +118,7 @@
   padding: 2px 6px;
   font-size: 13px;
   font-family: var(--mono);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 
 .md-project-download {
@@ -126,7 +126,7 @@
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent-text, var(--accent));
+  color: inherit;
   font: inherit;
   text-decoration: underline;
   cursor: pointer;
@@ -218,8 +218,8 @@
 .md-blockquote {
   padding: 8px 12px;
   color: var(--text);
-  background: color-mix(in srgb, var(--accent) 5%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-light));
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
   border-radius: 10px;
 }
 
@@ -509,7 +509,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 /* Links in markdown */
 .md-blocks a {
-  color: var(--accent-text, var(--accent));
+  color: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -537,8 +537,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   transition: border-color 150ms ease, background 150ms ease, transform 90ms ease;
 }
 .md-app-card:hover {
-  border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
-  background: color-mix(in srgb, var(--accent) 4%, var(--surface));
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 .md-app-card:active { transform: scale(0.992); }
 .md-app-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -551,9 +550,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   place-items: center;
   overflow: hidden;
   border-bottom: 1px solid var(--border);
-  background:
-    radial-gradient(circle at 55% 38%, color-mix(in srgb, var(--accent) 23%, transparent), transparent 46%),
-    var(--surface-2);
+  background: var(--surface-2);
   isolation: isolate;
 }
 .md-app-card__visual--mapbook,
@@ -627,7 +624,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 .md-app-card__app-icon { width: 2.25rem; height: 2.25rem; object-fit: contain; }
 .md-app-card__text { min-width: 0; display: flex; flex-direction: column; gap: 0.25rem; }
 .md-app-card__eyebrow {
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 0.6875rem;
   line-height: 1.2;
   font-weight: 760;

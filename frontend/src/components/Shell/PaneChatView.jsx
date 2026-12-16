@@ -35,6 +35,8 @@ function PaneChatView({
   keepTranscriptPainted = false,
   focusedPresentation = false,
   paneContentHeight,
+  readingHandoff,
+  onReadingHandoffDone,
   // Shell selects this chat's stable signal before React.memo compares props.
   // An unrelated chat can replace the global signal Map without crossing this
   // pane's render boundary.
@@ -165,6 +167,8 @@ function PaneChatView({
         hidden={!runtimeActive}
         keepTranscriptPainted={keepTranscriptPainted}
         paneContentHeight={paneContentHeight}
+        readingHandoff={readingHandoff}
+        onReadingHandoffDone={onReadingHandoffDone}
         externalRunSignal={externalRunSignal}
         onStreamEnd={handleStreamEnd}
         onRuntimeSettledIdle={handleRuntimeSettledIdle}

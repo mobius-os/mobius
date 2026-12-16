@@ -62,10 +62,16 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open({ width, height = 900, panes = 1, touch = false }) {
+async function open({ width, height = 900, panes = 1, touch = false, chooser = false }) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, isMobile: touch, hasTouch: touch })
   const page = await context.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
+  // Playwright intercepts file choosers only once a 'filechooser' listener
+  // exists, and turns that on with a message it does not wait for. Added at
+  // the press (waitForEvent), a loaded machine can open the chooser first:
+  // headless Chromium then cancels it unseen and the wait times out. Armed
+  // here, before the page loads, interception is on long before any press.
+  if (chooser) page.on('filechooser', () => {})
   await page.goto(`${origin}/shell/?${panes === 1 ? 'chat=chat-secret-alpha' : `panes=${panes}`}`)
   await page.waitForFunction(count => document.querySelectorAll('label.qcard__attach').length >= count, 2 * Math.min(panes, 2), { timeout: 60000 })
   await page.waitForTimeout(1200)
@@ -147,7 +153,7 @@ test('a mouse divider reaches 4px into each pane; a finger keeps its 44px grab',
 })
 
 test('a press on a paperclip opens the chooser with no client error', { skip }, async () => {
-  const { context, page } = await open({ width: 1440, panes: 2 })
+  const { context, page } = await open({ width: 1440, panes: 2, chooser: true })
   try {
     const box = await page.locator('label.qcard__attach').first().boundingBox()
     const chooser = page.waitForEvent('filechooser', { timeout: 5000 })

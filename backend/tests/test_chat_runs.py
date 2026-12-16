@@ -625,15 +625,89 @@ def test_promote_closes_prior_run_and_opens_the_continuation():
     chat_id="r3", run_token="rt-3a",
     user_msg={"role": "user", "content": "next", "ts": 2},
   )).result(timeout=5)
-  get_writer().submit(
-    PromotePending(chat_id="r3", run_token="rt-3b")
-  ).result(timeout=5)
+  get_writer().submit(PromotePending(
+    chat_id="r3", run_token="rt-3b", ending_run_token="rt-3a",
+  )).result(timeout=5)
   _drain()
   runs = _runs("r3")
   # The prior run is closed completed; the continuation is the live record.
   assert runs["rt-3a"] == ("completed", True)
   assert runs["rt-3b"] == ("running", False)
   assert _active_status("r3") == "running"
+
+
+def _statuses(chat_id):
+  with SessionLocal() as db:
+    return {
+      run.id: (run.status, run.end_reason)
+      for run in db.query(models.ChatRun).filter(
+        models.ChatRun.chat_id == chat_id,
+      ).all()
+    }
+
+
+def _seed_parked_run(run_id, chat_id):
+  from datetime import UTC, datetime, timedelta
+
+  with SessionLocal() as db:
+    db.add(models.ChatRun(
+      id=run_id, chat_id=chat_id, status="parked", provider="claude",
+      started_at=datetime.now(UTC) - timedelta(minutes=5),
+      parked_until=datetime.now(UTC) + timedelta(hours=1),
+      park_reason="rate_limit",
+    ))
+    db.commit()
+
+
+def test_promotion_with_no_ending_turn_records_an_open_run_as_superseded():
+  """A queued message promoted while a parked run is still open (the idle
+  queue sweep, a send's stale-queue drain) replaces that run. No turn ended
+  here, so the run did not complete: it is superseded, as StartTurn records."""
+  _seed_chat("r3-parked", pending=[
+    {"role": "user", "content": "next", "ts": 2, "cid": "next-cid"},
+  ])
+  _seed_parked_run("rt-3-parked", "r3-parked")
+
+  get_writer().submit(PromotePending(
+    chat_id="r3-parked", run_token="rt-3-next",
+  )).result(timeout=5)
+  _drain()
+
+  runs = _statuses("r3-parked")
+  assert runs["rt-3-parked"] == ("interrupted", "superseded")
+  assert runs["rt-3-next"] == ("running", None)
+
+
+@pytest.mark.parametrize("ending_status", ["completed", "failed"])
+def test_turn_end_handoff_closes_only_the_ending_run_with_its_outcome(ending_status):
+  """The ending turn's outcome belongs to its exact run. Another run still
+  open behind it did not end that way and is recorded as superseded."""
+  cid = f"r3-exact-{ending_status}"
+  _seed_chat(cid)
+  _seed_parked_run(f"rt-stray-{ending_status}", cid)
+  _start(cid, f"rt-ending-{ending_status}")
+  # StartTurn already superseded the parked row; reopen it as the leftover a
+  # dropped close would leave beside the live turn.
+  with SessionLocal() as db:
+    stray = db.get(models.ChatRun, f"rt-stray-{ending_status}")
+    stray.status, stray.end_reason, stray.ended_at = "running", None, None
+    db.commit()
+  get_writer().submit(AppendPending(
+    chat_id=cid, run_token=f"rt-ending-{ending_status}",
+    user_msg={"role": "user", "content": "next", "ts": 2},
+  )).result(timeout=5)
+
+  get_writer().submit(PromotePending(
+    chat_id=cid, run_token=f"rt-next-{ending_status}",
+    ending_status=ending_status,
+    ending_run_token=f"rt-ending-{ending_status}",
+  )).result(timeout=5)
+  _drain()
+
+  runs = _statuses(cid)
+  assert runs[f"rt-ending-{ending_status}"] == (ending_status, None)
+  assert runs[f"rt-stray-{ending_status}"] == ("interrupted", "superseded")
+  assert runs[f"rt-next-{ending_status}"] == ("running", None)
 
 
 def test_error_handoff_marks_prior_run_failed_before_continuation():
@@ -649,6 +723,7 @@ def test_error_handoff_marks_prior_run_failed_before_continuation():
     chat_id="r3-failed",
     run_token="rt-3-failed-b",
     ending_status="failed",
+    ending_run_token="rt-3-failed-a",
   )).result(timeout=5)
   _drain()
   runs = _runs("r3-failed")

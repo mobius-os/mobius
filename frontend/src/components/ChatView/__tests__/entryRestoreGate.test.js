@@ -183,3 +183,48 @@ test('terminal detail failure permits the existing fallback, rather than an endl
   assert.equal(decision.resolved, false)
   assert.equal(decision.savedPresent, true, 'failed retrieval does not authorize deleting saved position')
 })
+
+test('the same-chat handoff wins over the older saved reading position', () => {
+  const handoffMode = { kind: 'ANCHOR_AT', key: 'm-1', offset: 75 }
+  const result = entryRestoreDecision({
+    mode: { kind: 'INITIAL' },
+    saved: { kind: 'ANCHOR_AT', key: 'm-1', offset: 12 },
+    handoffMode,
+    messages: [],
+    scrollEl: paintedScrollEl(partedRow('m-1', 140, [300])),
+    phase: 'ready',
+  })
+  assert.equal(result.action, 'commit')
+  assert.deepEqual(result.mode, handoffMode)
+})
+
+test('mode handoff carries an already-following tail; durable restore does not', () => {
+  const follow = { kind: 'FOLLOW_BOTTOM' }
+  const args = {
+    mode: { kind: 'INITIAL' },
+    messages: [],
+    scrollEl: paintedScrollEl(partedRow('m-1', 140, [1300])),
+    phase: 'ready',
+  }
+  const handedOver = entryRestoreDecision({ ...args, handoffMode: follow })
+  assert.equal(handedOver.mode.kind, 'FOLLOW_BOTTOM')
+  assert.equal(handedOver.liveTailHandoff, true, 'the live-follow event keys on the handoff origin')
+  const restored = entryRestoreDecision({ ...args, saved: follow })
+  assert.equal(restored.mode.kind, 'ANCHOR_AT')
+  assert.equal(restored.liveTailHandoff, undefined)
+  const anchored = entryRestoreDecision({ ...args, handoffMode: { kind: 'ANCHOR_AT', key: 'm-1', offset: 0 } })
+  assert.equal(anchored.liveTailHandoff, undefined, 'an anchor handoff restores like any coordinate')
+})
+
+test('a retained world waits for the captured message rather than revealing its stale window', () => {
+  const scrollEl = paintedScrollEl(partedRow('stale-tail', 140, [1300]))
+  const result = entryRestoreDecision({
+    mode: { kind: 'INITIAL' },
+    handoffMode: { kind: 'ANCHOR_AT', key: 'captured-older-message', offset: 75 },
+    messages: [],
+    scrollEl,
+    phase: 'ready',
+  })
+  assert.equal(result.action, 'wait')
+  assert.equal(result.savedPresent, true)
+})

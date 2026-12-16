@@ -214,6 +214,8 @@ def current_network(
       principal.run_id,
       peer_limit=peer_limit,
       peer_after=peer_after,
+      # A confined agent discovers only its own project's agents.
+      scope_only=principal.app_agent is not None,
     )
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc
@@ -230,6 +232,29 @@ async def send_current_message(
 ):
   if principal.chat_id is None or principal.run_id is None:
     raise HTTPException(403, "Current chat-bound agent run required.")
+  if principal.app_agent is not None and body.recipients and not body.broadcast:
+    outside = await asyncio.to_thread(
+      _recipients_outside_scope, principal.chat_id, principal.run_id,
+      list(body.recipients),
+    )
+    if outside:
+      # A confined agent's notes stay inside its project; reaching any other
+      # chat is the owner's own agents' path.
+      raise HTTPException(422, (
+        "These recipients are not agents on this project: "
+        + ", ".join(outside) + ". Send only to agents your room lists."
+      ))
+  if body.delivery == DELIVERY_INTERRUPT and body.recipients:
+    others = await asyncio.to_thread(
+      _others_people, principal.chat_id, list(body.recipients),
+    )
+    if others:
+      # Waking or steering someone else's agent spends on their behalf: a
+      # note to another person's agent waits for its next turn.
+      raise HTTPException(422, (
+        "An interrupt reaches only agents of the same person. These belong to "
+        "someone else: " + ", ".join(others) + ". Send with delivery next_turn."
+      ))
   # Scope resolution, validation, the write and the inbox prune run in a
   # worker with its own session.
   try:
@@ -312,6 +337,43 @@ async def send_current_message(
       "tell the owner."
     )
   return result
+
+
+def _person_of(db: Session, chat_id: str) -> str:
+  """Whose agent a chat is: ``owner`` or ``member:<id>`` (a member's helper
+  counts as theirs)."""
+  from app import project_guest_chats
+  seen = set()
+  while chat_id and chat_id not in seen:
+    seen.add(chat_id)
+    member = project_guest_chats.member_of(db, chat_id)
+    if member is not None:
+      return f"member:{member.id}"
+    parent = db.query(models.Delegation.parent_chat_id).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    chat_id = str(parent[0]) if parent else ""
+  return "owner"
+
+
+def _others_people(sender_chat_id: str, recipients: list[str]) -> list[str]:
+  """Recipients whose agents belong to someone other than the sender's."""
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    sender = _person_of(db, sender_chat_id)
+    return [chat_id for chat_id in recipients if _person_of(db, chat_id) != sender]
+
+
+def _recipients_outside_scope(
+  sender_chat_id: str, sender_run_id: str, recipients: list[str],
+) -> list[str]:
+  from app.agent_coordination import scope_recipients_outside
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    return scope_recipients_outside(
+      db, sender_chat_id, sender_run_id,
+      list(dict.fromkeys(str(value) for value in recipients)),
+    )
 
 
 # One page of a note, with room in a control-tool result for its footer.

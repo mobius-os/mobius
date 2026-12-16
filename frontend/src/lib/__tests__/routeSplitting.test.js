@@ -3,6 +3,12 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
+import {
+  DESKTOP_SIGN_IN_PASS,
+  DESKTOP_SIGN_IN_TIMEOUT_MS,
+  redeemDesktopSignIn,
+} from '../desktopSignIn.js'
+
 const SOURCE = readFileSync(new URL('../../App.jsx', import.meta.url), 'utf8')
 const API_CLIENT = readFileSync(new URL('../../api/client.js', import.meta.url), 'utf8')
 const LOGIN_CSS = readFileSync(
@@ -272,6 +278,8 @@ function bootPage() {
       const observed = window.__mobiusBootSessionExchange(exchange)
       return async () => { settle(); await observed }
     },
+    // Report a real exchange promise to the boot check, as main.jsx does.
+    observeSessionExchange: exchange => window.__mobiusBootSessionExchange(exchange),
     get notice() { return visibleNotice() },
     get failureShown() { return /failed to load/.test(visibleNotice() ?? '') },
     get coverPresent() { return splash.isConnected },
@@ -364,7 +372,7 @@ test('a failure notice leaves if the shell mounts after all', () => {
 test('the installed shell session exchange before first render counts as loading', async () => {
   assert.match(
     MAIN_ENTRY,
-    /await window\.__mobiusBootSessionExchange\(redeemInstalledShellSession\(\)\)/,
+    /await window\.__mobiusBootSessionExchange\(\s*Promise\.all\(\[\s*redeemInstalledShellSession\(\),\s*redeemDesktopSignIn\(\),?\s*\]\),?\s*\)/,
     'main.jsx must report its pre-render network wait to the boot check',
   )
   const page = bootPage()
@@ -380,4 +388,34 @@ test('the installed shell session exchange before first render counts as loading
   assert.equal(page.notice, null, 'the mount grace restarts when the exchange settles')
   page.advanceTo(36_000)
   assert.equal(page.failureShown, true, 'nothing mounted after the exchange is still a failure')
+})
+
+
+test('a stalled desktop sign-in exchange reaches manual sign-in before the boot check', async (t) => {
+  // The boot check only offers reload or more waiting while an exchange is
+  // pending, so the desktop exchange must settle on its own deadline first.
+  const firstCheckMs = Number(INDEX_HTML.match(/var BOOT_FIRST_CHECK_MS = (\d+)/)[1])
+  assert.ok(DESKTOP_SIGN_IN_TIMEOUT_MS < firstCheckMs)
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const page = bootPage()
+  page.finishDownload(ENTRY, 1_000)
+  page.finishDownload(PRELOAD, 1_000)
+  page.advanceTo(1_100)
+  const saved = []
+  const exchange = page.observeSessionExchange(redeemDesktopSignIn({
+    windowTarget: { [DESKTOP_SIGN_IN_PASS]: 'one-use-pass' },
+    hasToken: () => false,
+    redeem: () => new Promise(() => {}),
+    saveToken: token => saved.push(token),
+  }))
+  t.mock.timers.tick(DESKTOP_SIGN_IN_TIMEOUT_MS)
+  assert.equal(await exchange, false, 'the exchange settles at its deadline')
+  assert.deepEqual(saved, [], 'no session, so App opens on manual sign-in')
+
+  // main.jsx renders App as soon as the exchange settles.
+  page.advanceTo(1_100 + DESKTOP_SIGN_IN_TIMEOUT_MS)
+  page.mount()
+  page.advanceTo(120_000)
+  assert.equal(page.notice, null, 'the owner never sees a reload-or-wait notice')
 })

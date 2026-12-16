@@ -7,7 +7,8 @@ caller and applies the whole rule for what it may do:
   The owner, or an app holding the reviewed ``credits_manage`` grant; never
   a shared-browser guest.
 - ``get_credits_controller``: pairing, buying, model funding, publishing a
-  price and moving earnings. As the reader, and never a delegated helper.
+  price and moving earnings. Direct owner input or an accepted Store grant;
+  never an agent acting as the owner or with an agent-minted app credential.
 - ``get_credits_spender``: an app's own service paying for one priced call,
   under its ``spend_credits`` grant.
 - ``get_credits_price_reader``: a seller's public prices, which a paying app
@@ -221,13 +222,14 @@ def charge_credits_for_call(
   manages = app_manages_credits(app)
   try:
     charged = credits_client.charge(
-      body.seller, body.app, body.action, body.idempotency_key, body.max_price_micro,
-      payer=payer, buyer_app=app.package_id or app.slug)
+      body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
+      payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
   except credits_client.CreditsUnavailable as error:
     # A definite refusal charged nothing, so forget the confirmation and ask the
     # owner again next time. An unknown outcome may have charged: its retry must
-    # replay the same confirmed payment, so leave the confirmation in place.
-    if error.code != credits_client.CHARGE_OUTCOME_UNKNOWN:
+    # replay the same confirmed payment. A changed pairing must keep refusing
+    # this confirmation rather than silently start the same charge elsewhere.
+    if error.code not in (credits_client.CHARGE_OUTCOME_UNKNOWN, credits_client.CHARGE_PAIRING_CHANGED):
       credits_confirmations.forget(payment)
     raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
   return charged if manages else credits_client.payer_charge_view(charged)
@@ -241,7 +243,7 @@ def _quote(seller: str, priced_app: str, action: str,
   is asked to pay for it: an action the seller never priced (or switched off),
   a price that cannot be read, or a price above what the app agreed to pay.
   """
-  prices = credits_client.prices(seller, priced_app)
+  prices, pairing = credits_client.prices_for_confirmation(seller, priced_app)
   listed = prices.get("prices") or []
   match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
   if match is None or match.get("enabled") is False:
@@ -264,7 +266,7 @@ def _quote(seller: str, priced_app: str, action: str,
     })
   return credits_confirmations.Quote(
     description=str(match.get("description") or ""), price_micro=price_micro,
-    currency=prices["currency"])
+    currency=prices["currency"], pairing=pairing)
 
 
 @router.get("/charges/{charge_id}")

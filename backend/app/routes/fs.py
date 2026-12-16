@@ -652,10 +652,13 @@ def _git_env(repo: Path) -> dict:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+  # Paths are bytes on Linux: a file whose name is not UTF-8 is listed
+  # verbatim by `status -z`. Show it with a replacement character rather
+  # than failing the whole summary.
   return subprocess.run(
     ["git", "-C", str(repo), *args],
-    capture_output=True, text=True, timeout=_GIT_TIMEOUT,
-    check=False, env=_git_env(repo),
+    capture_output=True, text=True, encoding="utf-8", errors="replace",
+    timeout=_GIT_TIMEOUT, check=False, env=_git_env(repo),
   )
 
 

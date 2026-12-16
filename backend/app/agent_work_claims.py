@@ -832,19 +832,31 @@ def _superseded_revocation():
   ).exists()
 
 
-def stage_retire_obsolete_transfer_notices(db: Session, *, claim_id: str | None = None):
-  """Keep obsolete obligations as history, without pretending delivery occurred."""
+def stage_retire_obsolete_transfer_notices(
+  db: Session, *, claim_id: str | None = None,
+) -> None:
+  """Keep obsolete obligations as history, without pretending delivery occurred.
+
+  Each retirement first reads whether its exact predicate (within the claim
+  filter) matches an unresolved notice, and issues its UPDATE only then: an
+  UPDATE that matches nothing still takes SQLite's write lock, and the sweep
+  and every owed notice's retry reach here each pass. The deleted-recipient
+  retirement still runs before, and takes precedence over, the superseded one.
+  """
   query = _unresolved_transfer_notices(db)
   if claim_id is not None:
     query = query.filter(models.AgentWorkClaimRevocation.claim_id == claim_id)
-  query.filter(_deleted_revocation_recipient()).update(
-    {models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
-  query.filter(_superseded_revocation()).update(
-    {models.AgentWorkClaimRevocation.outcome: "superseded",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
+  for predicate, outcome in (
+    (_deleted_revocation_recipient(), "recipient_deleted"),
+    (_superseded_revocation(), "superseded"),
+  ):
+    matching = query.filter(predicate)
+    if not db.query(matching.exists()).scalar():
+      continue
+    matching.update(
+      {models.AgentWorkClaimRevocation.outcome: outcome,
+       models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
+    )
 
 
 def pending_transfer_notices(db: Session, *, claim_id: str | None = None):

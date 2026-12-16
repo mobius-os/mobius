@@ -8,6 +8,7 @@ import os
 import random
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import tracemalloc
@@ -858,6 +859,7 @@ async def test_service_serialization_hides_lineage_without_mutating_the_actor():
   actor = {
     "scope": "owner", "delegated": True, "access": "read",
     "delegation_id": "original-delegation", "delegation_chat": "original-child",
+    "via_agent_chat": "original-child",
   }
   envelope = {"actor": actor, "body": {"delegation_id": "app-data"}}
   serialized = json.loads(await app_services._serialize_request(envelope, 4096))
@@ -868,6 +870,7 @@ async def test_service_serialization_hides_lineage_without_mutating_the_actor():
   assert envelope["actor"] is actor
   assert actor["delegation_id"] == "original-delegation"
   assert actor["delegation_chat"] == "original-child"
+  assert actor["via_agent_chat"] == "original-child"
 
 
 @pytest.mark.parametrize("scope", ["owner", "app"])
@@ -895,7 +898,7 @@ def test_service_refuses_incomplete_lineage_before_token_mint(
 
 SERVICE_TOKEN = b'''import json, os, sys
 request = json.load(sys.stdin)
-assert not {"delegation_id", "delegation_chat"}.intersection(request.get("actor", {}))
+assert not {"delegation_id", "delegation_chat", "via_agent_chat"}.intersection(request.get("actor", {}))
 print(json.dumps({"status": 200, "body": {"token": os.environ["APP_TOKEN"]}}))
 '''
 
@@ -1008,6 +1011,122 @@ def test_service_hop_cannot_launder_a_helpers_owner_control_restrictions(
     assert client.post(
       "/api/auth/app-job-token", headers=service_headers, json={"app_id": target.id},
     ).status_code == 403
+
+
+@pytest.mark.parametrize("route", ["numeric", "named", "frame", "tool"])
+@pytest.mark.parametrize("caller", ["agent", "guest_agent", "owner"])
+def test_an_agents_service_token_is_still_refused_where_the_owner_must_tap(
+  client, auth, db, route, caller,
+):
+  """An agent reaching an app through its service or tool cannot launder its
+  bearer into a clean app credential: the invocation's APP_TOKEN keeps the
+  agent's chat (never shown on stdin), so an owner-tap route still refuses it.
+  The owner's own browser call stays a clean app credential."""
+  from app.browser_access import BrowserLineage
+  from app.deps import get_principal
+  from app.routes.contribution_reviews import _require_owner_hands
+  from tests.browser_access_fixtures import link_grant
+
+  if route == "tool" and caller == "owner":
+    pytest.skip("App tools are called only by an agent run.")
+  target = _service_app(db, service_bytes=SERVICE_TOKEN)
+  if caller == "owner":
+    headers = auth
+  else:
+    browser = None
+    if caller == "guest_agent":
+      grant, _ = link_grant(db, db.query(models.Owner).one(), "Guest")
+      browser = BrowserLineage(grant.id)
+    headers = {"Authorization": f"Bearer {_service_agent_token(db, delegated=False, browser=browser)}"}
+  path = f"/api/apps/{target.id}/service/token"
+  if route == "named":
+    path = f"/api/services/{target.slug}/token"
+  elif route == "frame":
+    frame = client.post("/api/auth/app-token", headers=headers, json={"app_id": target.id})
+    assert frame.status_code == 200, frame.text
+    headers = {"Authorization": f"Bearer {frame.json()['token']}"}
+  elif route == "tool":
+    target.capability_contract = {
+      **target.capability_contract,
+      "agent": {"tools": [{
+        "name": "token", "description": "Return the invocation token for this test.",
+        "input_schema": {"type": "object"},
+      }]},
+    }
+    db.commit()
+    path = "/api/agent/app-tools/call"
+  # A body field cannot clear the agent's provenance, nor taint the owner's call.
+  body = {"actor": {"via_agent_chat": None if caller != "owner" else "forged"}}
+  if route == "tool":
+    body = {"name": "service_test_token", "arguments": body}
+  response = client.post(path, headers=headers, json=body)
+  assert response.status_code == 200, response.text
+  token = (response.json()["result"] if route == "tool" else response.json())["token"]
+  expected = None if caller == "owner" else "service-agent"
+  assert auth_tokens.decode_access_token(token).get("via_agent_chat") == expected
+  for _hop in range(2):
+    # The provenance survives the service calling its own service again.
+    principal = get_principal(token, db)
+    assert principal.app_id == target.id and principal.chat_id is None
+    assert principal.via_agent_chat == expected
+    if caller == "owner":
+      _require_owner_hands(principal, "refused")
+    else:
+      with pytest.raises(HTTPException) as refused:
+        _require_owner_hands(principal, "An agent cannot press Merge.")
+      assert refused.value.status_code == 403
+    nested = client.get(f"/api/apps/{target.id}/service/token",
+                        headers={"Authorization": f"Bearer {token}"})
+    assert nested.status_code == 200, nested.text
+    token = nested.json()["token"]
+
+
+def test_a_confined_app_agents_tool_token_is_still_refused_where_the_owner_must_tap(
+  client, auth, db,
+):
+  """A confined app agent's key is the app's own credential; reaching another
+  app's tool must not turn it into a clean, unconfined app token."""
+  from app import app_consent
+  from app.agent_roles import AgentKey, confined_role_for_chat
+  from app.app_capabilities import contract_from_manifest
+  from app.chat_writer import create_chat
+  from app.deps import get_principal
+  from app.routes.contribution_reviews import _require_owner_hands
+
+  target = _service_app(db, service_bytes=SERVICE_TOKEN)
+  target.capability_contract = {
+    **target.capability_contract,
+    "agent": {"tools": [{
+      "name": "token", "description": "Return the invocation token for this test.",
+      "input_schema": {"type": "object"},
+    }]},
+  }
+  caller = _service_app(db, slug="tool-caller")
+  caller.capability_contract = contract_from_manifest({
+    "id": "tool-caller", "name": "Tool caller", "description": "Calls a tool.",
+    "version": "1.0.0", "entry": "index.jsx",
+    "agent": {"scope": "tools", "allow_tools": ["service-test.token"], "reason": "Uses a tool."},
+  })
+  db.add(create_chat(id="room-chat", title="Room", created_by_app_id=caller.id))
+  db.add(models.ChatRun(id="room-run", chat_id="room-chat", status="running", provider="claude"))
+  db.commit()
+  role = confined_role_for_chat(caller, db.get(models.Chat, "room-chat"))
+  owner = db.query(models.Owner).one()
+  key = auth_tokens.create_app_agent_token(
+    caller.id, owner.username, owner.token_epoch,
+    app_nonce=caller.token_nonce, consent=app_consent.session_id(caller),
+    chat_id="room-chat", run_id="room-run",
+    grant=AgentKey.claims_for(role, "claude"),
+  )
+  response = client.post("/api/agent/app-tools/call",
+                         headers={"Authorization": f"Bearer {key}"},
+                         json={"name": "service_test_token", "arguments": {}})
+  assert response.status_code == 200, response.text
+  token = response.json()["result"]["token"]
+  assert auth_tokens.decode_access_token(token).get("via_agent_chat") == "room-chat"
+  with pytest.raises(HTTPException) as refused:
+    _require_owner_hands(get_principal(token, db), "An agent cannot press Merge.")
+  assert refused.value.status_code == 403
 
 
 @pytest.mark.parametrize("delegated", [False, True])
@@ -2259,6 +2378,27 @@ def _resource_corpus():
   }
 
 
+# The parsed tree alone, measured in a fresh single-threaded interpreter.
+# Count only the blocks the stdlib json package allocated and still holds (its
+# C scanner runs under json/decoder.py, the pure-Python one in
+# json/scanner.py). In the test process another thread can run between
+# gc.collect() and the parse and leave freed lists and tuples on CPython's
+# interpreter-wide free lists; the parser then reuses them without a traced
+# allocation, and part of the tree goes uncounted.
+_PARSED_TREE_PROBE = """import gc, json, os, sys, tracemalloc
+raw = sys.stdin.buffer.read()
+json.loads(raw)
+gc.collect()
+tracemalloc.start()
+value = json.loads(raw)
+snapshot = tracemalloc.take_snapshot()
+tracemalloc.stop()
+package = os.path.join(os.path.dirname(json.__file__), "*")
+parsed = snapshot.filter_traces([tracemalloc.Filter(True, package)])
+print(sys.getsizeof(value), sum(trace.size for trace in parsed.traces))
+"""
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", sorted(_resource_corpus()))
 async def test_decode_estimates_cover_measured_allocation_peaks(shape):
@@ -2274,9 +2414,12 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
   from starlette.responses import JSONResponse
 
   raw = _resource_corpus()[shape]
-  # Exclude one-time codec module imports from the first measurement.
+  # Exclude one-time codec module imports, and a coverage tracer's growing
+  # record of newly started code objects, from the measurements.
   with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
     await admission.decode(raw)
+  with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
+    await app_services.render_json(await admission.decode_response(raw))
   for direction in ("request", "response"):
     gc.collect()
     with app_services.ServiceExchangeAdmission(60 * MIB) as admission:
@@ -2299,25 +2442,12 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
         tracemalloc.stop()
     print(f"{shape} {direction}: {len(raw)} bytes, decode peak {decode_peak} <= {estimate}")
     del value
-  # The parsed tree alone, measured away from the event loop's own allocations.
-  # tracemalloc traces every thread, so count only the blocks the stdlib
-  # json package allocated and still holds (its C scanner runs under
-  # json/decoder.py, the pure-Python one in json/scanner.py), not what
-  # another thread did meanwhile.
-  gc.collect()
-  tracemalloc.start()
-  try:
-    value = json.loads(raw)
-    snapshot = tracemalloc.take_snapshot()
-  finally:
-    tracemalloc.stop()
-  package = os.path.join(os.path.dirname(json.__file__), "*")
-  parsed = snapshot.filter_traces([tracemalloc.Filter(True, package)])
-  tree = sum(trace.size for trace in parsed.traces)
-  del snapshot, parsed
+  top_level, tree = map(int, subprocess.run(
+    [sys.executable, "-I", "-S", "-c", _PARSED_TREE_PROBE], input=raw, capture_output=True, check=True,
+  ).stdout.split())
   # The filter must still see the value: at least its top-level object.
-  assert sys.getsizeof(value) <= tree <= retained
-  assert rendered == JSONResponse(value).body
+  assert top_level <= tree <= retained
+  assert rendered == JSONResponse(json.loads(raw)).body
   assert app_services._admitted_exchange_cost == 0
 
 
@@ -4611,8 +4741,9 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
 
   monkeypatch.setattr(app_services, "_read_bounded", read_then_release)
   monkeypatch.setattr(preload, "read_bounded", read_then_release)
-  tracemalloc.start()
-  try:
+
+  async def exchange():
+    collected.unlink(missing_ok=True)
     with app_services.ServiceExchangeAdmission(cap) as admission:
       part = min(16384, cap // 8)
       envelope = {"body": [str(i).ljust(part, "x") for i in range(cap // part - 2)], "actor": {}}
@@ -4632,11 +4763,24 @@ async def test_stdio_fits_its_execution_reservation_in_either_order(
       peak = tracemalloc.get_traced_memory()[1]
       assert code == 0 and len(stdout) == cap
       assert _stderr == b"e" * stderr_bytes
-      assert peak <= admission.cost, (peak, admission.cost)
+      return peak, admission.cost
+
+  try:
+    # Run the exchange once untraced: it may start code this process has not
+    # run before, and a coverage tracer records each newly started code object
+    # in a dict that, once it holds tens of thousands, grows by over a megabyte
+    # at a time. Measure a second exchange after the first one's transports
+    # have closed and been collected.
+    await exchange()
+    await asyncio.sleep(0)
+    gc.collect()
+    tracemalloc.start()
+    peak, cost = await exchange()
   finally:
     tracemalloc.stop()
     if host is not None:
       await preload.shutdown()
+  assert peak <= cost, (peak, cost)
   assert app_services._admitted_exchange_cost == 0
 
 

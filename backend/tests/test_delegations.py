@@ -3156,7 +3156,9 @@ def test_unadmitted_activity_restart_reschedules_same_physical_turn(
   def capture_task(coro):
     coro.close()
     scheduled.append(run_token)
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", capture_task)
 
@@ -3204,7 +3206,9 @@ def test_wake_recovery_reschedules_an_unadmitted_activity_orphan(
   def capture_task(coro):
     coro.close()
     scheduled.append(run_token)
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", capture_task)
 
@@ -4420,7 +4424,7 @@ def test_legacy_goal_root_resolves_its_completion_run_after_rebind(db):
 # source and crashed as soon as a parent had two helpers.
 
 def _shared_root_chat(db, chat_id):
-  db.add(models.Chat(id=chat_id, title=chat_id, legacy_messages=[]))
+  db.add(models.Chat(id=chat_id, title=chat_id))
 
 
 def _shared_root_helper(db, helper_id, parent, root, goal=None):

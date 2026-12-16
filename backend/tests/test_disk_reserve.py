@@ -129,3 +129,23 @@ def test_reserve_never_becomes_owner_content():
   assert "/run/" in init_data_repo.DATA_GITIGNORE.splitlines()
   assert "run" in backup.EXCLUDE_NAMES
   assert os.path.basename(str(relative)) == disk_reserve.RESERVE_FILENAME
+
+@pytest.mark.parametrize('error', [errno.ENOSPC, errno.EIO])
+def test_resize_failure_keeps_old_reserve(tmp_path, error):
+  disk_reserve.arm(tmp_path, target_bytes=1 * MIB, disk_usage=_roomy)
+  old = disk_reserve.held_bytes(tmp_path)
+  outcome = disk_reserve.arm(tmp_path, target_bytes=4 * MIB, disk_usage=_roomy,
+    fallocate=lambda _fd, _length: error)
+  assert outcome.state == ('no_room' if error == errno.ENOSPC else 'failed')
+  assert outcome.held_bytes == old
+  assert disk_reserve.held_bytes(tmp_path) == old
+
+
+def test_resize_without_staging_room_keeps_reduced_reserve(tmp_path):
+  disk_reserve.arm(tmp_path, target_bytes=1 * MIB, disk_usage=_roomy)
+  old = disk_reserve.held_bytes(tmp_path)
+  outcome = disk_reserve.arm(tmp_path, target_bytes=4 * MIB,
+    disk_usage=lambda _path: SimpleNamespace(free=3 * MIB))
+  assert outcome.state == 'no_room' and outcome.held_bytes == old
+  assert not outcome.holds_reserve  # The old file is reduced, not fully armed.
+  assert disk_reserve.held_bytes(tmp_path) == old

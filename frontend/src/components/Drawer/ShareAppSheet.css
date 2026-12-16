@@ -50,7 +50,7 @@
 
 .sas__eyebrow {
   margin: 0 0 3px;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
@@ -145,7 +145,7 @@
   height: 24px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 
 .sas__route-line {
@@ -178,14 +178,16 @@
 }
 
 .sas__btn--primary {
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
 }
 
 .sas__btn--secondary {
   border-color: var(--border);
   background: transparent;
   color: var(--text);
+  font-weight: 500;
 }
 
 .sas__btn--quiet {

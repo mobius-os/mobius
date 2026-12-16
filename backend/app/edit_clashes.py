@@ -15,8 +15,8 @@ closes it (``dismissed``). An unanswered note fades after
 ``NOTE_FADES_AFTER``; there are no reminders.
 
 Callers: the project's write path (``project_mutations``, ``project_writes``),
-a live copy's clash report (``routes.live_copy_source``), and the note routes
-(``routes.project_clashes``).
+a direct write to a shared project's folder (``project_direct_edits``), and
+the note routes (``routes.project_clashes``).
 """
 
 from __future__ import annotations
@@ -156,10 +156,7 @@ def clash_for(
 ):
   """The clash a write that replaces someone's lines lands as, or None.
 
-  A clash is recorded where a person's edit was replaced by someone else's.
-  On a live copy the replaced edit may be someone's on the shared project (a
-  ``remote:`` actor): the change row's typed-on revision carries it there,
-  and that project records it."""
+  A clash is recorded where a person's edit was replaced by someone else's."""
   from app import project_writes
   older = replaced_person(project_id, path, current)
   if not _is_person(older[0]) or older[0] == person_actor(actor_key):
@@ -198,8 +195,8 @@ def note_line(row: models.ProjectEditClash) -> str:
 
 def tell_replaced_person(db: Session, row: models.ProjectEditClash) -> None:
   """The one push of a note, and only for the owner of this Möbius. A
-  collaborator sees the note in the project (their own Möbius pushes it when
-  their live copy fetches it); nobody else is told anything."""
+  collaborator sees the note in the project; nobody else is told
+  anything."""
   if row.replaced_actor != "owner":
     return
   owner = db.query(models.Owner).first()

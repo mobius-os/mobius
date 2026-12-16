@@ -26,6 +26,11 @@ test('notification toggles are owned below the workspace shell', () => {
   assert.match(shell, /useShellShortcuts\(shortcutActions\)/)
 })
 
+test('bell and tray controls retain a visible phone keyboard without intercepting scroll or keyboard activation', () => {
+  assert.match(center, /onPointerDownCapture=\{\(event\) => \{[\s\S]*?control === bellRef\.current \|\| control\.closest\('#notification-preview'\)[\s\S]*?activeElement\?\.closest\('\.chat__input'\)[\s\S]*?keepTypingFocus\(event\)/)
+  assert.doesNotMatch(center, /onTouchStartCapture|onClickCapture|onKeyDownCapture/)
+})
+
 test('closed bell hover styling only applies to precise pointing devices', () => {
   const baseActiveRule = bellCss.match(/\.notification-bell--active\s*\{[^}]*\}/s)?.[0] || ''
   const preciseHoverRule = bellCss.match(

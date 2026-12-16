@@ -171,24 +171,32 @@ test('helper, condition and resource handoffs all use the established bordered W
   }
 })
 
-test('helpers are one openable row each, never a "Waiting on N helpers" count', async () => {
+test('a helper is one openable row, never a "Waiting on N helpers" count; a second helper folds into the summary', async () => {
   const { default: WaitingChip } = await vite.ssrLoadModule('/src/components/ChatView/WaitingChip.jsx')
   const { HelperPanelContext } = await vite.ssrLoadModule('/src/components/ChatView/helperPanelContext.js')
   // Rows open only under a chat's preview owner (HelperPanelHost).
-  const html = renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
+  const row = helper => renderWithModels(h(HelperPanelContext.Provider, { value: { open() {}, sync() {} } }, h(WaitingChip, {
+    chatId: 'parent-chat', helpers: [helper], handoff: { kind: 'automatic', reason: 'helpers' },
+  })))
+  const html = row({ delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' })
+  const asking = row({ delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' })
+  assert.match(html, /class="chat__wait-card chat__helper-list"/)
+  assert.equal((html.match(/chat__helper-row/g) || []).length, 1)
+  // Status only: the projection has no live step or start time to tick from.
+  assert.match(html, /aria-label="review-copy: Claude · Working\. Open its conversation"/)
+  assert.match(asking, /aria-label="verify-build: Codex · Waiting for coordinating agent\. Open its conversation"/)
+  assert.doesNotMatch(html + asking, /chat__subagent-elapsed|Waiting on \d helper|Usage unknown/)
+  const two = renderWithModels(h(WaitingChip, {
     chatId: 'parent-chat',
     helpers: [
       { delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' },
       { delegation_id: 'del-b', task_key: 'verify-build', provider: 'codex', status: 'needs_input' },
     ],
-    handoff: { kind: 'automatic', reason: 'helpers' },
-  })))
-  assert.match(html, /class="chat__wait-card chat__helper-list"/)
-  assert.equal((html.match(/chat__helper-row/g) || []).length, 2)
-  // Status only: the projection has no live step or start time to tick from.
-  assert.match(html, /aria-label="review-copy: Claude · Working\. Open its conversation"/)
-  assert.match(html, /aria-label="verify-build: Codex · Waiting for coordinating agent\. Open its conversation"/)
-  assert.doesNotMatch(html, /chat__subagent-elapsed|Waiting on \d helper|Usage unknown/)
+  }))
+  // Two helpers already read as a crowd: one summary line, collapsed.
+  assert.match(two, /1 helper working · 1 waiting on coordinator/)
+  assert.match(two, /aria-expanded="false"/)
+  assert.doesNotMatch(two, /chat__helper-row/)
   const capped = renderWithModels(h(WaitingChip, {
     chatId: 'parent-chat',
     helpers: [{ delegation_id: 'del-a', task_key: 'review-copy', provider: 'claude', status: 'running' }],

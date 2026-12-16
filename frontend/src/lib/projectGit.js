@@ -1,9 +1,11 @@
+// IDE letters with plain-word meanings. Möbius has no staging step, so a file
+// Git has never seen reads as Added, like one already added.
 const STATUS_PRESENTATION = {
   added: { code: 'A', label: 'Added' },
   conflict: { code: '!', label: 'Conflict' },
   deleted: { code: 'D', label: 'Deleted' },
   modified: { code: 'M', label: 'Modified' },
-  untracked: { code: '?', label: 'Untracked' },
+  untracked: { code: 'A', label: 'Added' },
 }
 
 export function gitStatusPresentation(status) {

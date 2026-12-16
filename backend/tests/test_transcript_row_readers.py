@@ -79,7 +79,6 @@ def test_search_applies_legacy_string_visibility_at_query_time(db):
   assert [r["id"] for r in chat_search.search(db, "secretquokka")] == ["hidden-legacy"]
 
 
-@pytest.mark.converted_chats  # A converted chat's row-path query shape.
 def test_whole_materialized_iteration_streams_one_statement_not_per_row_queries(db):
   from sqlalchemy import event
   chat = chat_writer.create_chat(id="reader-streaming", messages=[

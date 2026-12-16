@@ -2,8 +2,9 @@
 """Run one program, such as an app's AI agent, inside a Möbius room.
 
 Usage:
-  mobius_fence.py --home DIR [--tmp DIR] [--rw PATH]... [--ro PATH]... [--cwd PATH]
-                  [--door HOST:PORT]... [--keep-env NAME]... -- CMD...
+  mobius_fence.py --home DIR [--tmp DIR] [--rw PATH]... [--rw-links PATH]...
+                  [--ro PATH]... [--cwd PATH]
+                  [--door HOST:PORT]... [--keep-env NAME]... [--guest-limits] -- CMD...
   mobius_fence.py --check      # can this host build rooms? (JSON)
 
 A room is built only from unprivileged Linux features that work in an
@@ -14,7 +15,9 @@ inherits it and can only narrow it further:
   writable, ``--ro`` is readable. Nothing else on disk can be opened. In a
   ``--rw`` folder the program may make only ordinary files and folders: code
   outside the room reads what it leaves there, so a symlink planted there must
-  not point that code at a file the room itself cannot open. The
+  not point that code at a file the room itself cannot open. A ``--rw-links``
+  folder also takes symlinks (package managers need them); only a caller
+  whose own readers never follow a link there passes one. The
   program cannot signal or inspect processes outside the room, and
   ``no_new_privs`` stops ``sudo``.
 - Doors (Landlock ports + seccomp user notification): a connect() succeeds
@@ -23,6 +26,12 @@ inherits it and can only narrow it further:
   it itself on the program's own socket: the checked address is the one used.
   Only TCP sockets (and route netlink, to list interfaces) can be made;
   io_uring and TCP Fast Open (ways around the doors) are refused. If the supervisor dies, every connect() fails.
+
+- Guest limits (``--guest-limits``, for what a shared project's members can
+  make the owner's server run): the lowest CPU priority, half the CPUs, no core dumps,
+  files of at most ``GUEST_FILE_BYTES``, and the kernel stops this room first
+  when memory runs out. Per-process limits only: memory and process counts are
+  per user, and the room shares the server's user.
 
 The environment is an allow-list: a few basics plus the ``--keep-env`` names.
 Exit status 125 means the room could not be built and the program never ran.
@@ -59,8 +68,9 @@ _MSG_FASTOPEN = 0x20000000
 
 FS_EXECUTE, FS_WRITE_FILE, FS_READ_FILE, FS_READ_DIR = 1, 2, 4, 8
 FS_REFER, FS_TRUNCATE, FS_IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15
+FS_MAKE_SYM = 1 << 12
 FS_MAKE_SPECIAL = (
-  (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)
+  (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | FS_MAKE_SYM
 )  # char, sock, fifo, block, sym
 NET_BIND_TCP, NET_CONNECT_TCP = 1, 2
 SCOPE_ABSTRACT_UNIX, SCOPE_SIGNAL = 1, 2
@@ -93,6 +103,10 @@ BASE_ENV = (
   "LOGNAME",
   "SHELL",
 )
+
+
+GUEST_NICE = 19
+GUEST_FILE_BYTES = 1024 * 1024 * 1024
 
 
 class RoomUnavailable(RuntimeError):
@@ -232,6 +246,26 @@ def _parse_sockaddr(raw: bytes) -> tuple[str | None, int | None]:
 # --- walls and filters (applied in the child, before exec) ---------------------
 
 
+def guest_cpus(available: set[int]) -> set[int]:
+  """The upper half of the CPUs this process may use (at least one)."""
+  ordered = sorted(available)
+  return set(ordered[len(ordered) // 2:]) or set(ordered)
+
+
+def _apply_guest_limits() -> None:
+  """Inherited by everything the room starts; each step only lowers what the
+  process may do, so none needs privileges. Fails closed."""
+  try:
+    with open("/proc/self/oom_score_adj", "w") as handle:
+      handle.write("1000")
+    os.setpriority(os.PRIO_PROCESS, 0, GUEST_NICE)
+    os.sched_setaffinity(0, guest_cpus(os.sched_getaffinity(0)))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (GUEST_FILE_BYTES, GUEST_FILE_BYTES))
+  except (OSError, ValueError) as exc:
+    raise RoomUnavailable(f"guest limits could not be applied: {exc}") from exc
+
+
 def _add_path(ruleset: int, path: str, access: int, handled: int) -> None:
   try:
     fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
@@ -258,7 +292,8 @@ def _add_path(ruleset: int, path: str, access: int, handled: int) -> None:
 
 
 def _apply_walls(
-  *, home: str, tmp: str, rw: list[str], ro: list[str], ports: set[int]
+  *, home: str, tmp: str, rw: list[str], ro: list[str], ports: set[int],
+  rw_links: list[str] = (),
 ) -> None:
   handled = ((1 << 13) - 1) | FS_REFER | FS_TRUNCATE | FS_IOCTL_DEV
   attr = _RulesetAttr(
@@ -283,6 +318,8 @@ def _apply_walls(
       _add_path(ruleset, path, handled, handled)
     for path in rw:
       _add_path(ruleset, path, handled & ~FS_MAKE_SPECIAL, handled)
+    for path in rw_links:
+      _add_path(ruleset, path, handled & ~(FS_MAKE_SPECIAL & ~FS_MAKE_SYM), handled)
     for port in sorted(ports):
       if (
         _libc.syscall(
@@ -428,6 +465,8 @@ def run_in_room(
   tmp: str | None = None,
   doors: set[tuple[str, int]] = frozenset(),
   keep_env: list[str] = (),
+  rw_links: list[str] = (),
+  guest_limits: bool = False,
 ) -> int:
   """Start ``command`` in the room and supervise its doors until it exits.
 
@@ -438,7 +477,7 @@ def run_in_room(
   if tmp is None:
     tmp = os.path.join(home, ".tmp")
     os.makedirs(tmp, exist_ok=True)
-  paths = [os.path.realpath(p) for p in (home, tmp, *rw, *ro)]
+  paths = [os.path.realpath(p) for p in (home, tmp, *rw, *rw_links, *ro)]
   missing = [p for p in paths if not os.path.isdir(p)]
   if not state["available"] or missing:
     reason = " ".join(state["reasons"]) or f"room folder {missing[0]} does not exist"
@@ -451,12 +490,15 @@ def run_in_room(
   if pid == 0:
     try:
       parent_end.close()
+      if guest_limits:
+        _apply_guest_limits()
       _apply_walls(
         home=home,
         tmp=tmp,
         rw=list(map(os.path.realpath, rw)),
         ro=list(map(os.path.realpath, ro)),
         ports={p for _, p in doors},
+        rw_links=list(map(os.path.realpath, rw_links)),
       )
       listener = _apply_seccomp()
       socket.send_fds(child_end, [b"x"], [listener])
@@ -512,11 +554,13 @@ def main(argv: list[str]) -> int:
   parser = argparse.ArgumentParser(prog="mobius-fence")
   parser.add_argument("--home")
   parser.add_argument("--rw", action="append", default=[])
+  parser.add_argument("--rw-links", action="append", default=[])
   parser.add_argument("--ro", action="append", default=[])
   parser.add_argument("--cwd")
   parser.add_argument("--tmp")
   parser.add_argument("--door", action="append", default=[], type=_host_port)
   parser.add_argument("--keep-env", action="append", default=[])
+  parser.add_argument("--guest-limits", action="store_true")
   parser.add_argument("--check", action="store_true")
   args = parser.parse_args(own)
   if args.check:
@@ -533,6 +577,8 @@ def main(argv: list[str]) -> int:
     tmp=args.tmp,
     doors=set(args.door),
     keep_env=args.keep_env,
+    rw_links=args.rw_links,
+    guest_limits=args.guest_limits,
   )
 
 

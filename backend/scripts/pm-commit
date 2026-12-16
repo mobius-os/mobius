@@ -26,6 +26,9 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   pm-commit --from <starting-sha> "message" -- <path> [path ...]
+
+Commits in /data by default. To commit platform work, set the repository root:
+  PM_COMMIT_ROOT=/data/platform pm-commit --from <starting-sha> ...
 EOF
   exit 2
 }
@@ -42,7 +45,8 @@ shift
 PATHS=("$@")
 
 git rev-parse --verify "${START}^{commit}" >/dev/null 2>&1 || {
-  echo "pm-commit: starting revision is not a commit: $START" >&2
+  echo "pm-commit: starting revision is not a commit in $PWD: $START" >&2
+  echo "pm-commit: to commit in another repository, such as /data/platform, set PM_COMMIT_ROOT to it" >&2
   exit 2
 }
 git merge-base --is-ancestor "$START" HEAD || {

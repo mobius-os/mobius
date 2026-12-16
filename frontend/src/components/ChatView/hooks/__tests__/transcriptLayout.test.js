@@ -42,7 +42,7 @@ function setup() {
   const foot = { offsetHeight: 80 }
   const chat = Object.assign(new EventTarget(), { style: { setProperty() {} } })
   const scroll = Object.assign(new EventTarget(), {
-    scrollTop: 0, clientHeight: 700, clientWidth: 1000, offsetWidth: 1000,
+    clientHeight: 700, clientWidth: 1000, offsetWidth: 1000,
     offsetHeight: 700, currentCSSZoom: 1, dataset: {},
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 700 }),
     querySelector(selector) {
@@ -59,6 +59,12 @@ function setup() {
     },
   })
   Object.defineProperty(scroll, 'scrollHeight', { get: () => list.offsetHeight + spacer.offsetHeight })
+  // scrollTop writes clamp to the scroll range, as a browser's do.
+  let scrollTop = 0
+  Object.defineProperty(scroll, 'scrollTop', {
+    get: () => scrollTop,
+    set: value => { scrollTop = Math.max(0, Math.min(value, scroll.scrollHeight - scroll.clientHeight)) },
+  })
   const messages = [{ role: 'user', cid: 'user', content: 'Prompt' }, { role: 'assistant', id: 'a', content: 'Answer' }]
   const args = {
     chatId: 'live-layout', scrollRef: { current: scroll }, spacerRef: { current: spacer },

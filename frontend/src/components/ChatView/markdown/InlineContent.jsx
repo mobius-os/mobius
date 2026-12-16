@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import DOMPurify from 'dompurify'
-import { getToken, isEphemeralAuth, BASE, apiFetch } from '../../../api/client.js'
+import { getToken, isEphemeralAuth, BASE, apiFetch, apiUrl } from '../../../api/client.js'
 import { mediaTokenParam } from '../../../api/mediaToken.js'
 import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
@@ -9,7 +9,7 @@ import {
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
 import ImageLightbox from './ImageLightbox.jsx'
-import ChatPanePortal from '../ChatPanePortal.jsx'
+import PanePortal from '../../ui/PanePortal.jsx'
 import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFileDownload.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
@@ -242,7 +242,7 @@ function resolveStaticImageSrc(href) {
 }
 
 function chatMediaSrc(rawSrc, param) {
-  const src = `${BASE}${new URL(rawSrc, location.origin).pathname}${param}`
+  const src = `${apiUrl(new URL(rawSrc, location.origin).pathname)}${param}`
   // Generated files have no display derivative (preview only selects
   // inline delivery), so the viewer reuses the transcript's URL rather
   // than downloading the original a second time.
@@ -271,7 +271,6 @@ export function ExpandableImage({
   mediaDimensions,
 }) {
   const [open, setOpen] = useState(false)
-  const buttonRef = useRef(null)
   const [resolvedSrc, setResolvedSrc] = useState(null)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
@@ -375,7 +374,6 @@ export function ExpandableImage({
   return (
     <>
       <button
-        ref={buttonRef}
         type="button"
         className="md-image-frame"
         style={imageVars || undefined}
@@ -407,9 +405,9 @@ export function ExpandableImage({
           />
         )}
       </button>
-      {!onOpen && open && viewerSrc && <ChatPanePortal anchorRef={buttonRef}>
+      {!onOpen && open && viewerSrc && <PanePortal>
         <ImageLightbox src={viewerSrc} alt={alt} onClose={historyDismiss.close} />
-      </ChatPanePortal>}
+      </PanePortal>}
     </>
   )
 }

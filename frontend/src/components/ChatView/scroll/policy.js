@@ -273,7 +273,12 @@ export function modeForScrollTransition(previousMode, proposedMode, event) {
     && isQuestionSubmissionMode(previousMode)
     && previousMode.questionPrepareCancelMode === proposedMode
   )
-  if (restoresQuestionSubmissionBase || restoresQuestionPreparationBase) {
+  // The other view already owned live follow for this same visible chat;
+  // Shell captured it at the physical tail before transferring ownership.
+  const transfersLiveTail = event === 'lifecycle:same-chat-tail-handoff'
+    && previousMode?.kind === 'INITIAL'
+    && proposedMode.kind === 'FOLLOW_BOTTOM'
+  if (restoresQuestionSubmissionBase || restoresQuestionPreparationBase || transfersLiveTail) {
     return proposedMode
   }
 
@@ -473,6 +478,35 @@ export function readerInputDisclosureTarget(
 }
 
 
+/** A press on the owner-requests block's Submit. It cannot scroll the
+ * transcript, but it folds the block's unanswered entries away at once, and
+ * the browser clamps the scroll position to that shrink: layout, not the
+ * reader moving. So it opens no reader gesture, and the reader's mode
+ * (following the bottom, or a hold) stays the reader's. A touch or pen
+ * press may still begin a pan, so it keeps its gesture until its click
+ * (which a pan never produces) proves it was a press. */
+export function readerInputIsLayoutPress(type, target = null, { pointerType = 'mouse', button = 0, key = '' } = {}) {
+  const press = type === 'click'
+    // A primary mouse button only: a middle press starts autoscroll.
+    || (type === 'pointerdown' && pointerType === 'mouse' && button === 0)
+    // The keys that press a button; the scroll keys stay the reader's.
+    || (type === 'keydown' && ['Enter', ' ', 'Spacebar'].includes(key))
+  return press && !!target?.closest?.('.owner-requests-row .qcard__submit')
+}
+
+
+/** Submitting the owner-requests block ends the hold on the entry worked in
+ * (entryHoldOnWork) instead of letting the fold carry it: a reader at the
+ * physical bottom, or whose hold replaced following, follows again, as after
+ * a send, so the answered block and the reply below stay in view. A reader
+ * scrolled up keeps their hold. Null when nothing changes. */
+export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false }) {
+  if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+  if (!String(mode.targetKey || '').startsWith('request:')) return null
+  return (followedAt != null && followedAt === intentVersion) || atBottom ? { kind: 'FOLLOW_BOTTOM' } : null
+}
+
+
 /** Wheel and keyboard input have no pointer/touch release event. They get a
  * next-frame no-scroll release only when their requested direction is exactly
  * clamped at the corresponding edge (or cannot move this vertical scroller).
@@ -554,6 +588,45 @@ export function modeForForegroundReturn(scrollEl) {
 export function modeForChatExit(scrollEl) {
   if (!scrollEl) return null
   return contentHoldModeFromScroll(scrollEl)
+}
+
+// Aside and peer lines are laid out near transcript rows but can have
+// different keys in the two mounts; the server can't reopen by that key.
+const UNADDRESSABLE_ROWS = '.owner-requests-row, .chat__msg--peer'
+
+/** Hold the line visible before a same-chat mode switch. `viewportTopShift`
+ * is how far the incoming view's top sits below the outgoing one's; the
+ * anchor describes the line at that incoming top, so it keeps its place on
+ * screen. Physical top and live tail have stronger meanings than a
+ * particular rendered row. Null leaves the incoming view to its saved
+ * position. */
+export function captureChatModePosition(scrollEl, viewportTopShift) {
+  // A view still entering has no reading position of its own to hand over.
+  if (!scrollEl || scrollEl.dataset.scrollMode === 'INITIAL') return null
+  if (scrollEl.scrollTop < 1) {
+    const first = scrollEl.querySelector(`.chat__msg[data-key]:not(${UNADDRESSABLE_ROWS})`)
+    if (!first) return null
+    return { kind: 'ANCHOR_AT', key: first.dataset.key, offset: _scrollTopOf(scrollEl, first) }
+  }
+  if (scrollEl.dataset.scrollMode === 'FOLLOW_BOTTOM' && isNearPhysicalBottom(scrollEl)) {
+    return { kind: 'FOLLOW_BOTTOM' }
+  }
+  const top = scrollEl.scrollTop + viewportTopShift
+  const mode = contentHoldModeFromScroll(scrollEl, top)
+  if (mode?.kind !== 'ANCHOR_AT') return mode
+  const rows = [...scrollEl.querySelectorAll('.chat__msg[data-key]')]
+  if (!rows.find(el => el.dataset.key === mode.key)?.matches?.(UNADDRESSABLE_ROWS)) return mode
+  // The line at the top has no server address: hold the nearest row that has
+  // one at its own distance from that top, so the screen still doesn't move.
+  let nearest = null
+  for (const row of rows) {
+    if (row.matches?.(UNADDRESSABLE_ROWS)) continue
+    const offset = _scrollTopOf(scrollEl, row) - top
+    if (!nearest || Math.abs(offset) < Math.abs(nearest.offset)) {
+      nearest = { kind: 'ANCHOR_AT', key: row.dataset.key, offset }
+    }
+  }
+  return nearest
 }
 
 

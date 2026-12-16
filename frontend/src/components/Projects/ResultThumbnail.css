@@ -1,0 +1,30 @@
+.result-thumbnail {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  background: var(--bg);
+  pointer-events: none;
+  user-select: none;
+}
+.result-thumbnail__stage {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  display: flex;
+  flex-direction: column;
+}
+.result-thumbnail__stage > * { flex: 1 1 auto; min-height: 0; }
+.result-thumbnail__stage .artifact-preview,
+.result-thumbnail__stage .artifact-preview__frame { width: 100%; height: 100%; border: 0; }
+.result-thumbnail__empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+/* A thumbnail shows the page, not the viewer's controls. */
+.result-thumbnail .project-pdf__toolbar { display: none; }
+.result-thumbnail .project-pdf,
+.result-thumbnail .project-pdf__viewport { height: 100%; }

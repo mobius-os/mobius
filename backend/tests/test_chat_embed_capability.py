@@ -421,6 +421,18 @@ def test_embed_session_is_denied_by_generic_owner_app_surfaces(
     ),
     client.get("/api/app-chats", headers=headers),
     client.get(f"/api/chats/{chat_id}/agent-context", headers=headers),
+    # Condensing and provider switching are the owner's, or the paying
+    # project member's own (``chat:lifecycle``); never an app's embed.
+    client.post(f"/api/chats/{chat_id}/compact", json={}, headers=headers),
+    client.get(f"/api/chats/{chat_id}/compact-progress", headers=headers),
+    client.post(f"/api/chats/{chat_id}/compact-stop", headers=headers),
+    client.post(
+      f"/api/chats/{chat_id}/provider-switch", headers=headers,
+      json={
+        "switch_id": "s-1", "provider": "codex",
+        "agent_settings_json": {"model": "gpt-5.4", "effort": "high", "effort_by_provider": {"codex": "high"}},
+      },
+    ),
   ]
   assert [response.status_code for response in checks] == [403] * len(checks)
 

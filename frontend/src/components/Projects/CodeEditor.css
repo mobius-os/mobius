@@ -1,0 +1,20 @@
+/* CodeMirror source editor (CodeEditor.jsx): fills its pane and scrolls inside. */
+.project-code-editor { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.project-code-editor__host { flex: 1; min-height: 0; display: flex; }
+.project-code-editor__host[hidden] { display: none; }
+.project-code-editor__host > .cm-editor { flex: 1; min-width: 0; height: 100%; }
+/* Syntax colours derived from the theme's own, so the editor follows light,
+   dark and custom themes (codeEditorSetup.js reads these). */
+.project-code-editor {
+  --syn-blue: color-mix(in srgb, var(--accent-text, var(--accent)) 50%, var(--green-text, var(--text)));
+  --syn-keyword: var(--accent-text, var(--accent));
+  --syn-string: color-mix(in srgb, var(--green-text, var(--text)) 60%, var(--text));
+  --syn-function: color-mix(in srgb, var(--syn-blue) 70%, var(--text));
+  --syn-number: color-mix(in srgb, var(--warning-text, var(--text)) 70%, var(--text));
+  --syn-type: color-mix(in srgb, var(--accent-text, var(--accent)) 55%, var(--text));
+  --syn-tag: color-mix(in srgb, var(--danger-text, var(--text)) 70%, var(--text));
+  --syn-attr: var(--syn-number);
+  --syn-property: color-mix(in srgb, var(--syn-blue) 50%, var(--text));
+  --syn-variable: var(--syn-tag);
+  --syn-comment: color-mix(in srgb, var(--muted) 70%, var(--bg));
+}

@@ -1,0 +1,30 @@
+import ArtifactWorkspace from './ArtifactWorkspace.jsx'
+import MemberProject, { MemberProjectChat, useMembership } from './MemberProject.jsx'
+
+// A project that lives on another Möbius, opened inside this one like any
+// project (MemberProject). Nothing is copied here. Its id here is
+// `remote-<invitation>` (api/client.js `remoteProjectId`), and every call the
+// screen makes goes through this Möbius to the owner's, where the member's
+// role decides it. `invite` is the accepted invitation row
+// (routes/project_handle_invites).
+export default function RemoteProject({ projectId, invite, ...workspace }) {
+  return (
+    <MemberProject
+      {...workspace}
+      projectId={projectId}
+      projectName={invite.project_name}
+      ownerName={`@${invite.from_handle}`}
+    />
+  )
+}
+
+// A remote project's chat in a shell tab of its own, from a layout saved
+// before chats opened inside the project.
+export const RemoteProjectChat = MemberProjectChat
+
+// A result of a remote project in its own tab: rebuilding it is for those
+// who may edit the project.
+export function RemoteArtifact({ projectId, ...artifact }) {
+  const { canEdit } = useMembership(projectId)
+  return <ArtifactWorkspace {...artifact} projectId={projectId} readOnly={!canEdit} />
+}

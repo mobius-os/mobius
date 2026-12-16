@@ -317,3 +317,36 @@
     padding: 8px;
   }
 }
+
+/* Files or photos and Slash commands share one row: two equal, subtitle-free
+   actions, each with the menu's rounded icon tile. */
+.composer-popover__quick-row {
+  display: flex;
+  gap: 2px;
+}
+
+.composer-popover__quick-row .composer-popover__quick {
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 8px;
+  padding: 11px 6px;
+}
+
+.composer-popover__quick .composer-popover__row-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+.composer-popover__quick .composer-popover__row-title {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.composer-popover__slash-glyph {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+}

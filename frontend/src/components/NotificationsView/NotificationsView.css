@@ -216,9 +216,23 @@
   border-top: 1px solid var(--border-light);
 }
 
+/* The update row stands out by its small purple "update" badge, not a wash. */
 .notifications__row--update {
   padding-block: 14px;
-  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.notifications__update-badge {
+  display: inline-block;
+  margin-left: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-dim);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  vertical-align: 1px;
 }
 
 .notifications__update-actions {
@@ -241,10 +255,11 @@
   cursor: pointer;
 }
 
+/* The neutral primary button Settings uses ("Review update"). */
 .notifications__update-action--primary {
-  border-color: var(--accent-fill, var(--accent));
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
+  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -253,8 +268,7 @@
   }
 
   .notifications__update-action--primary:hover {
-    border-color: var(--accent-fill-hover, var(--accent-hover));
-    background: var(--accent-fill-hover, var(--accent-hover));
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
   }
 }
 
@@ -422,10 +436,10 @@
 .notifications__recovery-action {
   min-height: 32px;
   padding: 0 12px;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--border);
   border-radius: 999px;
   background: transparent;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font: inherit;
   font-size: 13px;
   font-weight: 650;
@@ -434,7 +448,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .notifications__recovery-action:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 

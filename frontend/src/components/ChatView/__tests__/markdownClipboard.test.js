@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { marked } from 'marked'
 import {
   assistantClipboardText,
+  literalMarkdownPasteText,
   copyMarkdownSelection,
   insertClipboardText,
   markdownClipboardHtml,
@@ -13,6 +14,7 @@ import {
   unwrapEnclosingStructure,
 } from '../markdownClipboard.js'
 import { stretchClipboard } from '../messageCopy.js'
+import { tokenize } from '../markdown/markdownParser.js'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
@@ -375,6 +377,30 @@ test('composer prefers Markdown unless paste-without-formatting was requested', 
   assert.equal(assistantClipboardText(clipboard({ 'text/plain': 'ordinary' })), null)
 })
 
+test('paste without formatting keeps copied text literal when the browser exposes only text/plain', () => {
+  // Chrome's paste-and-match-style (Ctrl/Cmd+Shift+V) hides text/markdown and
+  // the HTML carrier, and a copied reply's plain text keeps its list and quote
+  // markers. The composer renders Markdown as typed, so those markers must not
+  // become a list, quote or heading in the box or in the sent message.
+  const plain = '- one\r\n- two\n1. first\n> said\n# Title\n**not bold** and `code` C:\\temp'
+  const pasted = literalMarkdownPasteText(clipboard({ 'text/plain': plain }))
+  const tokens = tokenize(pasted, { writtenByOwner: true })
+  assert.deepEqual(tokens.map(token => token.type), ['paragraph'], pasted)
+  const html = marked.parse(pasted, { breaks: true })
+  assert.deepEqual([...new Set(html.match(/<\/?\w+/g))], ['<p', '<br', '</p'], html)
+  const shown = html.replace(/<[^>]+>\n?/g, match => (match.startsWith('<br') ? '\n' : ''))
+    .replace(/&(gt|lt|quot|#39|amp);/g, (match, name) => ({ gt: '>', lt: '<', quot: '"', '#39': "'", amp: '&' })[name])
+  assert.equal(shown, plain.replace(/\r\n/g, '\n'), 'the sent message reads exactly as copied')
+  assert.equal(literalMarkdownPasteText(clipboard({ 'text/markdown': '**x**' })), null,
+    'a clipboard without text leaves the paste to the editor')
+})
+
+test('paste without formatting keeps web addresses exactly as copied', () => {
+  const url = 'https://en.wikipedia.org/wiki/Python_(programming_language)?q=[a]~b*c'
+  const pasted = literalMarkdownPasteText(clipboard({ 'text/plain': `- see ${url} and *this*\nwww.example.com/a_b_` }))
+  assert.equal(pasted, `\\- see ${url} and \\*this\\*\nwww.example.com/a_b_`)
+})
+
 test('HTML carrier round-trips Markdown when optional clipboard types are lost', () => {
   const markdown = '## Café\n\n**one & two**'
   const html = markdownClipboardHtml(markdown, 'Café\none & two')
@@ -660,7 +686,9 @@ test('chat prose and the composer share the Markdown clipboard boundary', () => 
   assert.match(message, /data-markdown-block=/)
   assert.match(message, /if \(markdownByIndex\) return markdownByIndex\.get\(index\) \?\? ''/,
     'a partial cold render must not fall back to the hidden full message source')
-  assert.match(composer, /assistantClipboardText\(\s*e\.clipboardData,\s*preferPlainText/)
+  assert.match(composer, /\? literalMarkdownPasteText\(e\.clipboardData\)/,
+    'the plain-text chord pastes literal text whatever the clipboard carries')
+  assert.match(composer, /\?\? assistantClipboardText\(e\.clipboardData\)/)
   assert.match(composer, /pasteAsPlainTextRef\.current = isPlainTextPasteShortcut\(e\)/)
   assert.match(composer, /if \(queueClipboardTextUndoably\(textarea, pastedText, applyControlledFallback\)\) return/,
     'Markdown paste should enter the browser undo stack before using the controlled fallback')

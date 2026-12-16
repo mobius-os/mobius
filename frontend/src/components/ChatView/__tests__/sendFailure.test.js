@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  detachedSendFailureMessage,
   isAmbiguousSendFailure,
   isHelperChatSendFailure,
   isModelSelectionRequiredFailure,
@@ -180,31 +179,6 @@ test('a missing model is a distinct recoverable send conflict', () => {
   })), false)
 })
 
-test('a send that never took the composer draft never says its message is in the composer', () => {
-  const failures = [
-    new ChatTransportError(new TypeError('Failed to fetch')),
-    Object.assign(new Error('aborted'), { name: 'AbortError' }),
-    { status: 400 }, { status: 401 }, { status: 429 }, { status: 503 },
-    { status: 409, code: 'pending_question_open' },
-  ]
-  for (const failure of failures) {
-    for (const online of [true, false]) {
-      assert.doesNotMatch(detachedSendFailureMessage(failure, { online }), /composer/)
-    }
-  }
-  assert.equal(detachedSendFailureMessage({ status: 400 }, { online: false }),
-    'You’re offline. Try again when you reconnect.')
-  assert.equal(detachedSendFailureMessage(failures[0]),
-    'Möbius couldn’t confirm the send. It’s safe to try again.')
-  assert.equal(detachedSendFailureMessage({ status: 400 }),
-    'Möbius couldn’t send the message. Try again in a moment.')
-  // A durable outbox write owns the replay either way, so it says so.
-  const retained = Object.assign(new ChatTransportError(new TypeError('Failed to fetch')), {
-    outboxRetained: true,
-  })
-  assert.equal(detachedSendFailureMessage(retained), sendFailureMessage(retained))
-})
-
 test('a refused empty Send says the queue is unchanged, never that a draft came back', () => {
   for (const error of [
     new ChatHttpError(409, { code: 'pending_question_open' }),
@@ -242,7 +216,6 @@ test('a helper chat refusal says whose chat it is and never invites a retry', as
   assert.equal(error.parentChatId, 'parent-chat')
   for (const message of [
     sendFailureMessage(error),
-    detachedSendFailureMessage(error),
     queueSendFailureMessage(error),
   ]) {
     assert.match(message, /^This is a helper's chat\. Message it from its parent chat\./)

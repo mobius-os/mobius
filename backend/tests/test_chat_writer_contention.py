@@ -390,7 +390,6 @@ def test_finalize_ack_only_after_commit(actor):
 
 @pytest.mark.parametrize("command", ["finalize", "question"])
 @pytest.mark.parametrize("provider", ["claude", "codex", "mobius"])
-@pytest.mark.converted_chats  # A converted chat's row-path statements.
 def test_hot_terminal_write_updates_only_owned_message(actor, command, provider):
   """A long chat's terminal boundary must not decode or rewrite its prefix."""
   from sqlalchemy import event
@@ -404,13 +403,11 @@ def test_hot_terminal_write_updates_only_owned_message(actor, command, provider)
     "role": "assistant", "id": "owned-run", "ts": 500,
     "blocks": [{"type": "text", "content": "partial"}],
   }])
-  statements, mirrors = [], []
+  statements = []
 
   def record(_conn, _cursor, statement, _parameters, _context, _many):
     if "chat_messages" in statement.lower():
       statements.append(statement.lower())
-    if statement.lower().lstrip().startswith("update chats set messages"):
-      mirrors.append(statement)
 
   event.listen(engine, "before_cursor_execute", record)
   try:
@@ -436,19 +433,15 @@ def test_hot_terminal_write_updates_only_owned_message(actor, command, provider)
 
   writes = [sql for sql in statements if sql.lstrip().startswith(
     ("update", "insert", "delete"))]
-  # One owned row, plus release 1's single legacy-mirror update for the chat
-  # (transcript_rows joins the stored body text in position order and never
-  # decodes it).
-  assert [sql.split()[1] for sql in writes] == ["chat_messages"], statements
-  assert len(mirrors) == 1, mirrors
-  mirror_read = "select body from chat_messages where chat_id = ? order by seq"
+  # One owned row, plus the commit's one small scalar update for the chat
+  # (has_messages, updated_at); no whole-transcript value is rebuilt.
+  assert [sql.split()[1] for sql in writes] == ["chat_messages", "chats"], statements
+  assert "set has_messages" in writes[1], writes
   assert all("message_key" in sql or "seq =" in sql or "ts" in sql or "max(" in sql
-             or sql.strip() == mirror_read
              for sql in statements if sql.lstrip().startswith("select")), statements
   assert len(_load_chat()["messages"]) == 201
 
 
-@pytest.mark.converted_chats  # A converted chat's row-path statements.
 def test_question_answer_streams_from_the_tail_and_updates_one_row():
   from sqlalchemy import event
   from app.database import engine

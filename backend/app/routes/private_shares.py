@@ -346,6 +346,22 @@ async def _people(
   return sorted(people.values(), key=lambda person: person["login"].casefold())
 
 
+def _sent_invites(
+  record: ShareRecord, people: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+  """Latest known invitation per person, separate from access management."""
+  invites = {
+    login: _person(entry["login"], "", "unknown" if people is None else "closed", entry["invited_at"])
+    for login, entry in record.invited.items()
+  }
+  # GitHub only lists open invitations and current collaborators. Absence
+  # from both lists does not confirm a decline (or how access ended).
+  for person in people or []:
+    if person["invited_at"] or person["status"] != "joined":
+      invites[person["login"].casefold()] = person
+  return list(invites.values())
+
+
 def _share_projection(
   record: ShareRecord, app: models.App, accepted: str | None,
   people: list[dict[str, Any]] | None,
@@ -463,7 +479,7 @@ async def list_private_shares(
         _people(github, record) for record, _ in live
       )))
   shares = [
-    _share_projection(record, app, commit, found)
+    {**_share_projection(record, app, commit, found), "sent_invites": _sent_invites(record, found)}
     for (record, app), commit, found in zip(live, accepted, people)
   ]
   shares.sort(key=lambda share: share["sent_at"], reverse=True)

@@ -30,7 +30,7 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     'only canonical caches containing the durable row may paint or validate',
   )
   assert.match(chatView,
-    /const initialSavedAnchorKey = savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedReadingAnchorHasNestedPart\(chatId\)[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
+    /: savedReadingAnchorHasNestedPart\(chatId\)\s*const initialSavedAnchorKey = handoffMode \? handoffAnchorKey : savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedCoordinateHasNestedPart[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
     'mount paints a safe cache or mounts an exact-part cache behind validation')
   assert.match(chatView,
     /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,

@@ -439,7 +439,7 @@ def _agent(chat_id="chat-1", *, chat_app_id=None, run_app_id=None, **kwargs):
   run_id = f"run-{chat_id}"
   with SessionLocal() as db:
     if db.get(models.Chat, chat_id) is None:
-      db.add(models.Chat(id=chat_id, legacy_messages=[], created_by_app_id=chat_app_id))
+      db.add(models.Chat(id=chat_id, created_by_app_id=chat_app_id))
     if db.get(models.ChatRun, run_id) is None:
       db.add(models.ChatRun(id=run_id, chat_id=chat_id, status="running", initiated_by_app_id=run_app_id))
     db.commit()

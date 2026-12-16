@@ -41,11 +41,14 @@ import {
   readerInputClaimsPhysicalTail,
   readerInputEscapeDirection,
   readerInputDisclosureTarget,
+  readerInputIsLayoutPress,
+  modeAfterEntrySubmit,
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerScrollEscapeDirection,
   settledPinMode,
   shouldPinSend,
+  captureChatModePosition,
 } from '../scroll/policy.js'
 import { _scrollModeForDiagnostics } from '../useScrollMode.js'
 import {
@@ -56,10 +59,15 @@ import {
   snapshotChatUX,
 } from '../chatContract.js'
 
+// scrollTop writes clamp to the scroll range, as a browser's do.
 function makeScrollEl({ scrollHeight, scrollTop, clientHeight, spacerHeight = 0 }) {
   return {
     scrollHeight,
-    scrollTop,
+    _top: scrollTop,
+    get scrollTop() { return this._top },
+    set scrollTop(v) {
+      this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight))
+    },
     clientHeight,
     querySelector(selector) {
       if (selector === '.spacer-dynamic') return { offsetHeight: spacerHeight }
@@ -1101,6 +1109,23 @@ test('reader settlement follows the physical tail even while reservation remains
     'follow owns the one physical tail instead of jumping back before reservation')
 })
 
+test('follow rests at the browser\'s own scroll end on a fractional layout', () => {
+  // At the desktop shell's zoom 0.9 the real end can sit a fraction past
+  // scrollHeight - clientHeight, two rounded integers. Writing that difference
+  // lifted a reader resting at the true bottom on every follow write.
+  const trueEnd = 1440.56
+  let top = trueEnd
+  const scrollEl = {
+    scrollHeight: 2000,
+    clientHeight: 560,
+    get scrollTop() { return top },
+    set scrollTop(v) { top = Math.max(0, Math.min(v, trueEnd)) },
+    querySelector: () => null,
+  }
+  applyMode(scrollEl, { kind: 'FOLLOW_BOTTOM' })
+  assert.equal(scrollEl.scrollTop, trueEnd)
+})
+
 // Direction helpers are part of the same bottom-follow contract exercised above.
 {
   // Wheel up escapes; wheel down points toward the tail but still needs bottom
@@ -1761,6 +1786,49 @@ test('spacer reservation belongs to the latest user row in any mode', () => {
     396,
     'stale mode identity cannot change the latest row reservation',
   )
+})
+
+test('a fractional transcript reserves the device pixel its pin actually scrolls to', () => {
+  // The browser snaps a written scroll offset to the nearest device pixel and
+  // the scroll extent down to one. A reservation built from pixel-snapped
+  // offsetHeight/clientHeight could end a fraction short of the target, so the
+  // first pin clamped one device pixel low and a later reapply of the same pin
+  // moved the sent row (desktop shell zoom 0.9 measured exactly this).
+  const cases = [
+    // Desktop owner geometry: 1720x1402 at the shell's 0.9 zoom.
+    { zoom: 0.9, dpr: 1, view: 1557.7778, list: 3253.507, rowTop: 3068 },
+    { zoom: 0.9, dpr: 2, view: 1557.7778, list: 3253.507, rowTop: 3068 },
+    // Phone: line heights leave the list half a pixel under its offsetHeight.
+    { zoom: 1, dpr: 3, view: 798, list: 4529.6, rowTop: 4343 },
+    { zoom: 1, dpr: 2.625, view: 797.6, list: 4529.55, rowTop: 4343 },
+  ]
+  for (const { zoom, dpr, view, list, rowTop } of cases) {
+    const ownerDocument = { documentElement: {}, defaultView: { devicePixelRatio: dpr } }
+    const scrollEl = {
+      ...makeSpacerScrollEl({ clientHeight: Math.round(view) }),
+      offsetHeight: Math.round(view),
+      currentCSSZoom: zoom,
+      ownerDocument,
+      getBoundingClientRect: () => ({ top: 0, left: 0, height: view * zoom, width: 1000 }),
+    }
+    const listEl = {
+      offsetHeight: Math.round(list),
+      getBoundingClientRect: () => ({ top: 0, left: 0, height: list * zoom, width: 700 }),
+    }
+    const rowEl = { offsetTop: rowTop, offsetHeight: 48, dataset: { cid: 'sent' } }
+    const spacer = _computeSpacerH(scrollEl, listEl, rowEl, { kind: 'PIN_USER_MSG', cid: 'sent' })
+    const devicePx = zoom * dpr
+    const written = Math.round((rowTop - PIN_OFFSET) * devicePx) / devicePx
+    const extent = Math.floor((list + spacer - view) * devicePx + 1e-9) / devicePx
+    assert.ok(
+      extent >= written,
+      `pin lands where it is written (zoom ${zoom}, dpr ${dpr}): extent ${extent} < ${written}`,
+    )
+    assert.ok(
+      extent - written < 1 / devicePx + 0.05,
+      'no more than one device pixel of blank beyond the pin',
+    )
+  }
 })
 
 test('off-screen latest user pre-reserves one stable downward scroll range', () => {
@@ -2655,4 +2723,91 @@ test('a reflowed viewport keeps the semantic anchor instead of re-measuring', ()
 test('live follow still freezes physically on handoff', () => {
   const scrollEl = handoffScrollEl({ scrollTop: 4200 })
   assert.equal(handoffNeedsPhysicalFreeze(scrollEl, { kind: 'FOLLOW_BOTTOM' }, null), true)
+})
+
+test('a same-chat tail transfers to an entering owner without making ordinary restore follow', () => {
+  const initial = { kind: 'INITIAL' }
+  const follow = { kind: 'FOLLOW_BOTTOM' }
+  const reading = { kind: 'ANCHOR_AT', key: 'older', offset: 30 }
+  assert.equal(modeForScrollTransition(initial, follow, 'lifecycle:restore'), initial)
+  assert.equal(modeForScrollTransition(initial, follow, 'lifecycle:same-chat-tail-handoff'), follow)
+  assert.equal(modeForScrollTransition(reading, follow, 'lifecycle:same-chat-tail-handoff'), reading)
+})
+
+test('a same-chat mode capture keeps the physical top and live tail as such', () => {
+  const first = { dataset: { key: 'm-1' }, offsetTop: 12 }
+  const top = { scrollTop: 0, dataset: {}, querySelector: () => first }
+  assert.deepEqual(captureChatModePosition(top, 34), { kind: 'ANCHOR_AT', key: 'm-1', offset: 12 })
+  const tail = { scrollTop: 900, scrollHeight: 1500, clientHeight: 600, dataset: { scrollMode: 'FOLLOW_BOTTOM' } }
+  assert.deepEqual(captureChatModePosition(tail, 34), { kind: 'FOLLOW_BOTTOM' })
+  assert.equal(captureChatModePosition(null, 34), null)
+})
+
+test('a same-chat mode capture describes the line at the incoming view top', () => {
+  const rows = [
+    { offsetTop: 1000, offsetHeight: 80, dataset: { key: 'm-1' } },
+    { offsetTop: 1080, offsetHeight: 300, dataset: { key: 'm-2' } },
+    { offsetTop: 1380, offsetHeight: 900, dataset: { key: 'm-3' } },
+  ]
+  const scrollEl = {
+    scrollTop: 1060, scrollHeight: 2280, clientHeight: 800, dataset: {},
+    querySelector: selector => (selector === '.spacer-dynamic' ? { offsetHeight: 0 } : null),
+    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? rows : []),
+  }
+  // Entering Builder: m-1 shows only 20 px, all of it under the strip, so the
+  // held line is m-2, 14 px above the lower Builder top.
+  assert.deepEqual(captureChatModePosition(scrollEl, 34), { kind: 'ANCHOR_AT', key: 'm-2', offset: -14 })
+  // Leaving Builder: the taller Standard view shows m-1 again.
+  assert.deepEqual(captureChatModePosition(scrollEl, -34), { kind: 'ANCHOR_AT', key: 'm-1', offset: -26 })
+})
+
+test('a same-chat mode capture hands over only rows the server can reopen', () => {
+  const peer = {
+    offsetTop: 1000, offsetHeight: 400, dataset: { key: 'peer-1' },
+    matches: selector => selector.includes('.chat__msg--peer'),
+  }
+  const scrollEl = {
+    scrollTop: 1060, scrollHeight: 2280, clientHeight: 800, dataset: {},
+    querySelector: selector => (selector === '.spacer-dynamic' ? { offsetHeight: 0 } : null),
+    querySelectorAll: selector => (selector === '.chat__msg[data-key]' ? [peer] : []),
+  }
+  assert.equal(captureChatModePosition(scrollEl, 34), null, 'a peer line alone has no server address')
+  const before = { offsetTop: 900, offsetHeight: 100, dataset: { key: 'm-0' }, matches: () => false }
+  const after = { offsetTop: 1400, offsetHeight: 300, dataset: { key: 'm-2' }, matches: () => false }
+  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [before, peer, after] : [])
+  assert.deepEqual(captureChatModePosition(scrollEl, 34), { kind: 'ANCHOR_AT', key: 'm-0', offset: -194 },
+    'a peer line hands over the nearest reopenable row at its own distance from the top')
+  scrollEl.querySelectorAll = selector => (selector === '.chat__msg[data-key]' ? [peer] : [])
+  peer.matches = () => false
+  assert.equal(captureChatModePosition(scrollEl, 34).key, 'peer-1')
+  scrollEl.dataset.scrollMode = 'INITIAL'
+  assert.equal(captureChatModePosition(scrollEl, 34), null, 'a view still entering keeps its saved position')
+})
+
+test('a press on the owner block\'s Submit is layout, never a reader gesture', () => {
+  const submit = { closest: selector => (selector === '.owner-requests-row .qcard__submit' ? {} : null) }
+  const elsewhere = { closest: () => null }
+  assert.equal(readerInputIsLayoutPress('click', submit), true)
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'mouse', button: 0 }), true)
+  for (const key of ['Enter', ' ']) assert.equal(readerInputIsLayoutPress('keydown', submit, { key }), true, key)
+  for (const key of ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End']) {
+    assert.equal(readerInputIsLayoutPress('keydown', submit, { key }), false, `${key} still scrolls`)
+  }
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'mouse', button: 1 }), false, 'a middle press autoscrolls')
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'touch', button: 0 }), false, 'a touch press may pan, until its click')
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'pen', button: 0 }), false)
+  assert.equal(readerInputIsLayoutPress('wheel', submit), false, 'a wheel over Submit still scrolls')
+  assert.equal(readerInputIsLayoutPress('click', elsewhere), false)
+})
+
+test('submitting the block ends the hold on the entry worked in for a reader at the bottom', () => {
+  const entryHold = { kind: 'ANCHOR_AT', key: 'owner-requests', targetKey: 'request:r-title', offset: 400 }
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, atBottom: true }), { kind: 'FOLLOW_BOTTOM' })
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 3, intentVersion: 3 }), { kind: 'FOLLOW_BOTTOM' },
+    'a hold that replaced following follows again')
+  assert.equal(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
+    'a reader who scrolled up since keeps their hold')
+  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
+    'an ordinary reading hold is not an entry hold')
+  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
 })

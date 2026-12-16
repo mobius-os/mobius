@@ -67,6 +67,19 @@ outside the official releases; nothing needs doing. `/api/version` also reports
 `serving_source` and frontend freshness. Use those owning facts to verify a
 ready boot.
 
+To ask whether one change is running, use
+`python3 /data/platform/backend/scripts/is_it_live.py <commit>` (or `--paths
+<path>...` for their committed state; `--json` for the structured report).
+Updates rewrite local commit hashes, so it matches rebased and upstreamed
+copies by content against the served `served_sha`, and groups the paths by
+activation: restart-loaded files such as backend code and seed skills (live,
+or a restart is still needed), frontend inputs (rebuilt automatically; it
+reports the served bundle's freshness), scripts and docs (read on their next
+use), and image or host work, which it names but cannot check. It also says
+when the checkout itself lacks the commit, where a restart would not help.
+Exit 0 means live, 3 means activation is still pending or unverified, and 4
+means everything it can check is live but image or host work remains to verify.
+
 ### Dependencies — live first, durable second
 
 1. Run `sudo -n true` once. Use `sudo` for apt or other system/global install
@@ -134,6 +147,8 @@ mapi /api/debug/status | python3 -m json.tool
 mapi "/api/debug/memory?process_limit=20&allocation_limit=25" | python3 -m json.tool
 mapi "/api/debug/logs?lines=50&chat_id=$CHAT_ID" | python3 -m json.tool
 mapi "/api/debug/profile?seconds=15" | python3 -m json.tool
+mapi /api/debug/sleep-status | python3 -m json.tool
+mapi "/api/debug/sleep-history?days=14" | python3 -m json.tool
 ```
 
 (`mapi` fills in auth + base URL.)
@@ -145,9 +160,32 @@ payload totals; its `runtime_memory.payload_sizing` field points to the detailed
 optional allocation tracing. Add `deep=true` only when a GC object-type walk is
 actually needed.
 
+`memory` also carries `retained`: entry counts for the server's known long-lived
+caches, the loaded-module and thread counts, and the interpreter's allocated
+block count. Read it twice in one process's life before blaming a cache: a heap
+that grows while the block count stays flat is the allocator's, not a cache's.
+Each boot appends one line to `/data/logs/boot-timings.jsonl` (every startup
+task and lifespan phase in order, with seconds), and every periodic cache pass
+logs a `periodic cache pass:` line to the chat log with the cgroup
+anon/file/kernel split before and after. Pages of the image's own files mostly
+cannot be released from inside the container (they share the host's cache), so
+the instance's own files, its database when a scan left more than a budget of it
+cached, and the Python install it runs from are what a pass can give back.
+
 `logs` tails the shared chat log (`/data/logs/chat.log`): chat-turn lines plus
 the platform's own warnings, such as slow database checkouts. The container's
 raw stdout is not stored anywhere an agent can read.
+
+`sleep-status` answers "could this instance have slept right now, and what falls
+due next?" without sleeping or stopping anything: the verdict, what blocks it
+(live turns, open tabs and Connect or project streams, running jobs and builds,
+cron jobs, an update step), the soonest chat wait, park, automatic update or cron
+fire, and how long the instance has been idle. The shell reports the apps it
+shows, not whether its page is visible, so any open tab counts. `sleep-history`
+(`?days=14&tz=Europe/Berlin`) sums the recorded changes in
+`/data/logs/sleep-transitions.jsonl` into minutes per day that it could have
+slept; the server's once-a-minute wedged-run sweep writes a line only when a
+verdict changes.
 
 When the backend is slow or CPU-bound, `profile` samples every thread in-process
 (py-spy cannot attach inside the container) and ranks the busy app frames and
@@ -275,3 +313,12 @@ writer, reconciliation, cron, and database supervisors. Recovery repairs the
 database externally, then the partner approves one normal restart so boot can
 verify the database and start those owners coherently. Do not hand-edit the
 in-memory readiness verdict or try to start skipped owners piecemeal.
+
+Dropping the older transcript format, or deleting chats, leaves free pages in the database file, and only a
+`VACUUM` returns them to the volume. It blocks every writer and needs about
+twice the compacted database free, so it is never automatic.
+`python3 /data/platform/backend/scripts/compact-database.py` only reports what
+it would return, which is safe for an agent to run. `--vacuum` is for the
+owner, from Recovery or a host shell with the service stopped: an agent runs as
+a child of the service, so it cannot stop it and the script refuses while the
+service holds the database.

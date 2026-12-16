@@ -13,8 +13,8 @@ Contract for writers (callers hold the project's source lock):
 
 - ``keep_file(project_id, target)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
-  revision a record names. Every revision a ``ProjectChange``, clash or
-  live-copy base names is therefore readable with ``read``.
+  revision a record names. Every revision a ``ProjectChange`` or clash
+  names is therefore readable with ``read``.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
@@ -172,7 +172,8 @@ class SweepResult:
 def referenced_revisions(db, project_id: str) -> set[str]:
   """Every revision a retained record of this project names: change rows
   (saved, replaced and typed-on revisions), clashes (all their versions,
-  whatever their state), and a live copy's agreed bases."""
+  whatever their state), and co-editing sessions' checkpoints (a session is
+  rebuilt from its last one)."""
   from app import models
   found: set[str | None] = set()
   for row in db.query(
@@ -185,11 +186,9 @@ def referenced_revisions(db, project_id: str) -> set[str]:
     clash.project_id == project_id,
   ):
     found.update(row)
-  found.update(
-    revision for (revision,) in db.query(models.ProjectLiveCopyFile.revision).filter(
-      models.ProjectLiveCopyFile.project_id == project_id,
-    )
-  )
+  found.update(revision for (revision,) in db.query(models.TextSessionCheckpoint.revision).filter(
+    models.TextSessionCheckpoint.project_id == project_id,
+  ))
   return {revision for revision in found if revision}
 
 
@@ -242,11 +241,15 @@ def sweep(*, now: float | None = None) -> SweepResult:
 
 
 async def supervise() -> None:
-  """Sweep a while after boot, then every ``SWEEP_INTERVAL_S``: prune what
-  nobody can need."""
+  """Sweep a while after boot, then every ``SWEEP_INTERVAL_S``. Each pass
+  first writes accepted co-editing typing no session holds any more, so the
+  file (and its kept version) has it, then prunes what nobody can need."""
   await asyncio.sleep(SWEEP_STARTUP_DELAY_S)
   while True:
     try:
+      from app import text_sessions
+      await text_sessions.recover_unsaved()
+      await asyncio.to_thread(text_sessions.prune_history)
       result = await asyncio.to_thread(sweep)
       if result.removed or result.removed_projects:
         log.info("project versions swept: %s", result)

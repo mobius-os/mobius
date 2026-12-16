@@ -58,7 +58,7 @@ async function bootShell(page, viewport) {
 
 // Mock a chat GET so a seeded chat pane mounts a ChatView without a network error,
 // then seed a persisted workspace blob into durable browser storage before boot.
-async function bootSeededWorkspace(page, viewport, ws) {
+async function bootSeededWorkspace(page, viewport, ws, messages = []) {
   await page.setViewportSize(viewport)
   await page.route(/\/api\/chats\/[0-9a-f-]+\/messages$/, r => r.fulfill({ status: 202, body: '{}' }))
   await page.route(/\/api\/chats\/[0-9a-f-]+\/stream$/, r => r.fulfill({ status: 204, body: '' }))
@@ -77,6 +77,8 @@ async function bootSeededWorkspace(page, viewport, ws) {
         id: requestedId,
         title: 'Seeded',
         ...emptyChatPage(),
+        messages,
+        total: messages.length,
         session_id: null,
         provider: 'codex',
         created_by_app_id: null,
@@ -445,6 +447,84 @@ test('phone one-pane Builder keeps the workspace and composer anchored across re
     }
   })
   expect(returned).toEqual(baseline)
+})
+
+// The handoff is not phone-specific: the outgoing world's save can lose the
+// race to the incoming world's restore at any width.
+async function expectOneChatFlipKeepsReadingPosition(page, viewport) {
+  const messages = Array.from({ length: 28 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: `Reading marker ${i}: ${'A full line of transcript text. '.repeat(5)}`,
+    ts: 1700000000000 + i,
+    blocks: [],
+  }))
+  await bootSeededWorkspace(page, viewport, onePaneStandardChat(), messages)
+  const rows = page.locator('[data-chat-surface="painted"] .chat__msg[data-key]')
+  await expect(rows.first()).toBeVisible()
+  const scroller = page.locator('[data-chat-surface="painted"] .chat__scroll')
+  // The incoming view can mount and restore after the beat ends; measure only
+  // once it has rows and has left INITIAL, i.e. settled where it will stay.
+  const flip = async (builder) => {
+    await toggleMode(page)
+    await expect.poll(() => builderActive(page)).toBe(builder)
+    await expect.poll(() => transientClassCount(page)).toBe(0)
+    await expect.poll(() => scroller.evaluate(el => (
+      el.querySelector('.chat__msg[data-key]') ? el.dataset.scrollMode : 'NO_ROWS'
+    ))).not.toMatch(/^(INITIAL|NO_ROWS)$/)
+  }
+  await scroller.hover()
+  // One synthetic wheel can stop short of the top; keep wheeling until it lands.
+  await expect.poll(async () => {
+    await page.mouse.wheel(0, -3000)
+    return scroller.evaluate(el => el.scrollTop)
+  }).toBe(0)
+  await flip(true)
+  const top = await page.evaluate(() => ({
+    first: document.querySelector('[data-chat-surface="painted"] .chat__msg[data-key]')?.getBoundingClientRect().top,
+    strip: document.querySelector('.shell__tabstrip')?.getBoundingClientRect().bottom,
+  }))
+  expect(top.first).toBeGreaterThanOrEqual(top.strip - 1)
+
+  await flip(false)
+  await scroller.hover()
+  await page.mouse.wheel(0, 580)
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(100)
+  const marker = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-chat-surface="painted"] .chat__msg[data-key]')]
+    const index = rows.findIndex(row => row.getBoundingClientRect().top > 180)
+    return { index, y: rows[index]?.getBoundingClientRect().top }
+  })
+  expect(marker.index).toBeGreaterThanOrEqual(0)
+  await flip(true)
+  const builderY = await rows.nth(marker.index).evaluate(el => el.getBoundingClientRect().top)
+  expect(builderY).toBeCloseTo(marker.y, 0)
+  await flip(false)
+  const returnedY = await rows.nth(marker.index).evaluate(el => el.getBoundingClientRect().top)
+  expect(returnedY).toBeCloseTo(marker.y, 0)
+
+  await page.getByRole('button', { name: 'Jump to the latest message' }).click()
+  await expect.poll(() => scroller.evaluate(el => el.dataset.scrollMode)).toBe('FOLLOW_BOTTOM')
+  // The live tail reserves room under the latest turn, so it sits a fixed
+  // distance below the view's top rather than at a fixed screen height.
+  const tailFromTop = () => scroller.evaluate(el => {
+    const rows = el.querySelectorAll('.chat__msg[data-key]')
+    return rows[rows.length - 1].getBoundingClientRect().top - el.getBoundingClientRect().top
+  })
+  const atPhysicalBottom = () => scroller.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2)
+  await expect.poll(atPhysicalBottom).toBe(true)
+  const tailY = await tailFromTop()
+  await flip(true)
+  await expect.poll(() => scroller.evaluate(el => el.dataset.scrollMode)).toBe('FOLLOW_BOTTOM')
+  expect(await atPhysicalBottom()).toBe(true)
+  expect(await tailFromTop()).toBeCloseTo(tailY, 0)
+}
+
+test('phone one-chat Builder keeps a mid-scroll reading line and live follow in place; the first row stays below the strip', async ({ page }) => {
+  await expectOneChatFlipKeepsReadingPosition(page, { width: 412, height: 915 })
+})
+
+test('desktop one-chat Builder keeps a mid-scroll reading line and live follow in place; the first row stays below the strip', async ({ page }) => {
+  await expectOneChatFlipKeepsReadingPosition(page, { width: 1280, height: 800 })
 })
 
 // ── Assemble/scatter v3 browser coverage ─────────────────────────────────────

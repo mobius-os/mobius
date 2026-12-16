@@ -9,9 +9,13 @@ import {
   deriveAppToChatCover,
   deriveChatSurfaceLayers,
   deriveChatSurfaceOwners,
+  oneChatModeHandoff,
+  oneChatSurfaceKey,
   standardContentSurface,
 } from '../chatSurfaceModel.js'
-import { SINGLE_SLOT_PANE } from '../paneModel.js'
+import {
+  closeTab, openTab, seedFromFlatTabs, setSingleScreen, setViewMode, SINGLE_SLOT_PANE, workspaceReducer,
+} from '../paneModel.js'
 
 function workspace({ slot = 'a', left = 'a', right = 'b' } = {}) {
   return {
@@ -237,4 +241,43 @@ test('a Builder full-bleed item never enters the Standard app-to-chat handoff', 
     standardContentSurface({ single: false, fullBleedKey: 'chat:audit' }),
     null,
   )
+})
+
+test('only a same-chat mode flip transfers the position between chat worlds', () => {
+  const tab = { kind: 'chat', id: 'a' }
+  const standard = setViewMode(setSingleScreen(seedFromFlatTabs([tab]), tab), 'single')
+  const builder = setViewMode(standard, 'panes')
+  assert.deepEqual(oneChatModeHandoff(standard, builder), { from: 'standard:chat:a', to: 'builder:chat:a' })
+  assert.deepEqual(oneChatModeHandoff(builder, standard), { from: 'builder:chat:a', to: 'standard:chat:a' })
+  assert.equal(oneChatModeHandoff(standard, standard), null)
+  const elsewhere = setSingleScreen(standard, { kind: 'chat', id: 'b' })
+  assert.equal(oneChatModeHandoff(elsewhere, setViewMode(elsewhere, 'panes')), null)
+  const two = setViewMode(setSingleScreen(seedFromFlatTabs([tab, { kind: 'chat', id: 'b' }]), tab), 'single')
+  assert.equal(oneChatModeHandoff(two, setViewMode(two, 'panes')), null)
+})
+
+test('a pending mode handoff stays addressed only while that one chat is all the screen shows', () => {
+  const tab = { kind: 'chat', id: 'a' }
+  const standard = setViewMode(setSingleScreen(seedFromFlatTabs([tab]), tab), 'single')
+  assert.equal(oneChatSurfaceKey(standard), 'standard:chat:a')
+  assert.equal(oneChatSurfaceKey(setViewMode(standard, 'panes')), 'builder:chat:a')
+  assert.equal(oneChatSurfaceKey(setSingleScreen(standard, { kind: 'chat', id: 'b' })), 'standard:chat:b',
+    'another chat is another surface, so the pending handoff no longer matches')
+  const two = setViewMode(setSingleScreen(seedFromFlatTabs([tab, { kind: 'chat', id: 'b' }]), tab), 'panes')
+  assert.equal(oneChatSurfaceKey(two), null)
+  assert.equal(oneChatSurfaceKey({ viewMode: 'single', singleScreen: null }), null)
+})
+
+test('leaving Builder hands its only chat to the Standard screen the reducer selects', () => {
+  const a = { kind: 'chat', id: 'a' }
+  const b = { kind: 'chat', id: 'b' }
+  const standard = setViewMode(setSingleScreen(seedFromFlatTabs([a]), a), 'single')
+  // Builder navigation never rewrites Standard's screen: it still names A.
+  const builder = closeTab(openTab(setViewMode(standard, 'panes'), b), 'chat:a')
+  assert.equal(builder.singleScreen.id, 'a')
+  assert.equal(oneChatSurfaceKey(builder), 'builder:chat:b')
+  const leaving = workspaceReducer({ ws: builder, undo: null }, { type: 'SET_VIEW_MODE', mode: 'single' }).ws
+  assert.deepEqual(oneChatModeHandoff(builder, leaving), { from: 'builder:chat:b', to: 'standard:chat:b' })
+  assert.equal(oneChatModeHandoff(builder, setViewMode(builder, 'single')), null,
+    'setViewMode alone keeps Standard on A, a different chat')
 })

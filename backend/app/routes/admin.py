@@ -227,6 +227,8 @@ def sign_out_everywhere(
   owner.token_epoch += 1
   db.add(owner)
   db.commit()
+  from app.routes.project_documents import recheck_all
+  recheck_all()
 
 
 @router.post(

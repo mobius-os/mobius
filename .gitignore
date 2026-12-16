@@ -15,6 +15,7 @@ venv/
 # Node
 node_modules/
 frontend/.node_modules.borrow.*
+frontend/.node_modules.retired-*
 dist/
 .vite/
 .vite-cache/

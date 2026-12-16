@@ -26,10 +26,9 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Chat persistence.** Transcript-row and `Chat.pending_messages` mutations
   go through `chat_writer.py` domain commands, using `transcript_rows.py` inside
   that transaction; create chats only through `chat_writer.create_chat`. The
-  legacy `chats.messages` column is a mirror the commit hook derives from the
-  rows: never read or write it directly; `transcript_rows` readers serve an
-  unconverted chat from it themselves. Read `TRANSCRIPT_STORAGE_DESIGN.md`
-  before changing chat persistence.
+  rows are a chat's only transcript copy (the legacy `chats.messages` column
+  is retired). Read `TRANSCRIPT_STORAGE_DESIGN.md` before changing chat
+  persistence.
 - **Local platform commits.** Updates carry local commits as labelled units
   and retire a unit's unchanged files once the release merges its pull
   request. Contribute records that itself; when you open a pull request for a
@@ -65,6 +64,15 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   `backend/app/schema_migrations.py`; never edit a migration already in the
   ledger. Test both a fresh database and the frozen previous-release upgrade
   fixture.
+- **Pane overlays.** A dialog, sheet, preview or viewer opened inside a
+  workspace pane belongs to that pane: it mounts in the pane host
+  (`frontend/src/components/ui/PaneHost.jsx`: `useOverlayHost()`, `PanePortal`),
+  centres in that pane and inerts only it, so a split workspace keeps its other
+  panes usable. Window scope is explicit (`useOverlayHost('window')`) and only
+  for surfaces that belong to the whole workspace. Never portal into
+  `document.body` or use `position: fixed` in a component; `npm run
+  test:overlays` fails on both unless `frontend/pane-overlay-allowlist.json`
+  names the rule and says why it is window-scoped.
 - **Bootstrap and privileged runtime.** `platform_activation.py` is the source of
   truth for the image-owned bootstrap allowlist. `backend/runtime/identity_broker.py`
   is served privileged source: the frozen `/app/runtime/served_runtime_launcher.py`
@@ -99,9 +107,14 @@ The app container has no Docker (see `platform-reference`), which is not a
 reason to hide or skip validation. Inside Möbius:
 
 - run `scripts/test.sh --fast` for the cheap hermetic contracts and
-  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. Run
-  frontend suites, coverage included, through `scripts/wt-npm.sh` too; it
-  keeps their bulky scratch off the small data volume. To re-check one
+  `scripts/wt-pytest.sh <focused tests>` for the changed behavior. When
+  backend tests fail and you need to know whether your change broke them,
+  `scripts/wt-pytest-compare.py --base <rev> -- <wt-pytest arguments>`
+  reruns only the failures on a temporary checkout of `<rev>` (space-checked,
+  removed afterwards) and sorts them into newly broken, already broken,
+  skipped and never ran. Run frontend suites, coverage included, through
+  `scripts/wt-npm.sh` too; it keeps their bulky scratch off the small data
+  volume. To re-check one
   frontend file, use `scripts/wt-npm.sh run -s test:lib:file -- <path>` (or
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
@@ -139,6 +152,16 @@ hosted pull-request checks give full-suite evidence for the exact reviewed
 commit without merging it, and the merge queue remains the unconditional
 authoritative gate. To diagnose failed checks, run
 `scripts/ci-failures.sh <owner/repo> <pr-number|run-id>`.
+
+## Preparing a change for upstream
+
+To check whether one local platform change stands alone upstream, run
+`scripts/upstream-prep.sh <commit>...` (or `--paths <path>...` for
+repository-relative working-tree files). It refuses when free space is low,
+creates a detached checkout at the upstream tip carrying only that change,
+lists open upstream PRs touching the same files, runs the privacy checks and
+prints a summary. It never pushes or opens a PR; publishing stays with
+`contributing`. Remove the checkout when done (the summary prints the command).
 
 ## Platform internals behind the app skills
 

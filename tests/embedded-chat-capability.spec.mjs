@@ -209,7 +209,7 @@ test('opaque embedded chat completes authenticated flow and survives remount', a
     // geometry; workspace-panes separately exercises a physical cross-frame click.
     await chatFrame.getByRole('button', { name: 'Attach files', exact: true }).press('Enter')
     const attachDialog = chatFrame.getByRole('dialog', { name: 'Chat options' })
-    await expect(attachDialog.getByRole('button', { name: /Attach files/ })).toBeVisible()
+    await expect(attachDialog.getByRole('button', { name: /Files or photos/ })).toBeVisible()
     await chatFrame.locator('input[data-attach="composer"]').setInputFiles({
       name: 'e2e.txt',
       mimeType: 'text/plain',

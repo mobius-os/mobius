@@ -381,6 +381,9 @@ async def test_helper_host_owns_catalogue_after_originating_turn_ends(tmp_path):
   owned = Path(json.loads(host._config.config_overrides[0].split('=', 1)[1]))
   source.unlink()
   assert owned.read_text() == '{"models": []}'
+  # On the data volume the storage guard watches, not the system disk's /tmp.
+  from app.config import get_settings
+  assert owned.parent.parent == Path(get_settings().data_dir) / 'run' / 'helper-hosts' / 'tmp'
   assert host._config.launch_args_override[-1] == host._config.config_overrides[0]
   assert config.config_overrides == [option]
   await host.close()

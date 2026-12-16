@@ -84,3 +84,14 @@ test('personal preview storage refuses an oversized namespace without replacing 
     method: 'get', path: 'safe.json',
   }), { ok: true })
 })
+
+test('read-only preview storage answers writes without storing them', () => {
+  const storage = memoryStorage()
+  const key = projectPreviewStorageKey('project-a', 'index.html')
+  applyProjectPreviewStorageRequest(storage, key, { method: 'set', path: 'draft.json', value: 'kept' })
+  const readOnly = { readOnly: true }
+  assert.equal(applyProjectPreviewStorageRequest(storage, key, { method: 'set', path: 'draft.json', value: 'changed' }, readOnly), 'changed')
+  assert.equal(applyProjectPreviewStorageRequest(storage, key, { method: 'delete', path: 'draft.json' }, readOnly), null)
+  assert.equal(applyProjectPreviewStorageRequest(storage, key, { method: 'get', path: 'draft.json' }, readOnly), 'kept')
+  assert.throws(() => applyProjectPreviewStorageRequest(storage, key, { method: 'set', path: '../x', value: 1 }, readOnly))
+})

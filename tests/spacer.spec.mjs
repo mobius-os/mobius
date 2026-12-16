@@ -265,8 +265,8 @@ function assertSpacerReasonable(m, label = '') {
 test.use({ serviceWorkers: 'block' })
 
 test.describe('Spacer mechanics', () => {
-  test('1. First message — spacer reserves space, user msg at top', async ({ page }) => {
-    await setup(page)
+  test('1. Short first turn pins the user message without blank scroll travel', async ({ page }) => {
+    await setup(page, { width: 426, height: 860 })
     await createChat(page)
     await sendMessage(page, 'Hello, first message')
 
@@ -275,6 +275,12 @@ test.describe('Spacer mechanics', () => {
     expect(m.spacerH).toBeGreaterThan(0)
     assertUserMsgAtTop(m)
     assertSpacerReasonable(m)
+    const scroll = page.locator('[data-chat-surface="painted"] .chat__scroll')
+    const physicalTail = await scroll.evaluate(el => {
+      el.scrollTop = el.scrollHeight
+      return el.scrollTop
+    })
+    expect(physicalTail).toBe(0)
   })
 
   test('2. Second message at the physical tail retargets the spacer and pins', async ({ page }) => {

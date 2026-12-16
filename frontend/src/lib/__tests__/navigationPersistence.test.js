@@ -10,6 +10,8 @@ import {
   previousPageDied,
   readRestoredCanvas,
   readStoredChatId,
+  rememberReturnView,
+  rememberSettingsPage,
 } from '../navigationPersistence.js'
 
 function storage(seed = {}) {
@@ -169,6 +171,31 @@ test('return-view is consumed once', () => {
   const store = storage({ 'mobius:return-view': 'settings' })
   assert.deepEqual(consumeReturnView(store), { view: 'settings' })
   assert.equal(consumeReturnView(store), null)
+})
+
+test('reloading the tab while Settings shows returns to the same Settings page', () => {
+  const store = storage()
+  rememberReturnView('settings', store)
+  assert.deepEqual(consumeReturnView(store), { view: 'settings' })
+
+  rememberReturnView('settings', store)
+  rememberSettingsPage('keys', store)
+  assert.deepEqual(consumeReturnView(store), { view: 'settings', page: 'keys' })
+
+  rememberReturnView('settings', store)
+  rememberSettingsPage('keys', store)
+  rememberSettingsPage(null, store)
+  assert.deepEqual(consumeReturnView(store), { view: 'settings' })
+})
+
+test('leaving Settings forgets its reload destination and page', () => {
+  const store = storage()
+  rememberReturnView('settings', store)
+  rememberSettingsPage('claude', store)
+  rememberReturnView('chat', store)
+  assert.equal(consumeReturnView(store), null)
+  rememberReturnView('settings', store)
+  assert.deepEqual(consumeReturnView(store), { view: 'settings' })
 })
 
 test('cold navigation ignores browser storage getters that throw SecurityError', (t) => {

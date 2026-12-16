@@ -158,8 +158,13 @@ function readsByHelper(failing) {
 }
 
 for (const [caller, options, rowFor] of [
+  // Two working helpers fold into the summary line; the reader unfolds it.
   ['the in-progress list', { foot: [helper('one', 'Survey', 'running'), helper('two', 'Draft', 'running')] },
-    (pane, name) => rowNamed(pane, name)],
+    (pane, name) => {
+      const fold = pane.querySelector('.chat__handoff-summary')?.querySelector('button')
+      if (fold?.getAttribute('aria-expanded') === 'false') click(fold)
+      return rowNamed(pane, name)
+    }],
   ['a background-helper list', { subagent: {
     one: { description: 'Survey', status: 'done', summary: 'done' },
     two: { description: 'Draft', status: 'done', summary: 'done' },

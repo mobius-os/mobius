@@ -40,7 +40,7 @@ export function readStoredStreamSnapshot(chatId, storage = defaultStorage()) {
 
 export function writeStoredStreamSnapshot(
   chatId,
-  { items, assistantMessageId = null },
+  { items, assistantMessageId = null, turnOwner = null },
   storage = defaultStorage(),
 ) {
   if (!storage || !chatId || !Array.isArray(items) || items.length === 0) return
@@ -48,10 +48,25 @@ export function writeStoredStreamSnapshot(
     storage.setItem(streamSnapshotKey(chatId), JSON.stringify({
       items,
       assistantMessageId,
+      turnOwner,
     }))
   } catch {
     // Best-effort only. If sessionStorage is unavailable, the durable DB
     // partial plus SSE catch-up still reconstruct the stream.
+  }
+}
+
+/** Evict only the frame written by the turn whose Stop was confirmed. */
+export function retireStoredStreamSnapshot(chatId, turnOwner, storage = defaultStorage()) {
+  if (!storage || !chatId || !turnOwner) return false
+  try {
+    const key = streamSnapshotKey(chatId)
+    const stored = JSON.parse(storage.getItem(key) || 'null')
+    if (stored?.turnOwner !== turnOwner) return false
+    storage.removeItem(key)
+    return true
+  } catch {
+    return false
   }
 }
 

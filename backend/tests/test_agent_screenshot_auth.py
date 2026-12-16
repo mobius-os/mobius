@@ -150,7 +150,7 @@ def _fake_browser(tmp_path: Path) -> tuple[Path, Path]:
     "  eval)\n"
     "    if [ \"$2\" = \"--stdin\" ]; then cat > \"$FAKE_BROWSER_STDIN_LOG\"; exit 0; fi\n"
     "    case \"$2\" in\n"
-    "      *body\\ \\>\\ iframe#app*) printf '[%s,%s]\\n' \"${FAKE_PUBLIC_APP:-false}\" \"$(cat \"$FAKE_POINTER_STATE\" 2>/dev/null || echo false)\" ;;\n"
+    "      *body\\ \\>\\ iframe#app*) printf '[%s,%s,%s]\\n' \"${FAKE_PUBLIC_APP:-false}\" \"$(cat \"$FAKE_POINTER_STATE\" 2>/dev/null || echo false)\" \"$(test -e \"${FAKE_HIDDEN_PAGE:-/nonexistent}\" && echo true || echo false)\" ;;\n"
     "      */api/owner/timezone*) printf '%s\\n' \"$FAKE_AUTH_OUTPUT\" ;;\n"
     "      *src.split*) python3 -c 'import json,os; print(json.dumps(os.environ[\"FAKE_LOADED_ASSET\"]))' ;;\n"
     "      *matchMedia*hover*) cat \"$FAKE_POINTER_STATE\" ;;\n"
@@ -247,6 +247,7 @@ def _run_helper(
       "with Path(sys.argv[1]).with_suffix('.resets').open('a') as log:\n"
       "  log.write(sys.argv[1] + '\\n')\n"
       "Path(sys.argv[1]).with_suffix('.pointer').unlink(missing_ok=True)\n"
+      "Path(sys.argv[1]).with_suffix('.hidden').unlink(missing_ok=True)\n"
     )
   output = tmp_path / "shot.png"
   browser_log = tmp_path / "browser.log"
@@ -1654,3 +1655,82 @@ def test_current_page_pointer_mismatch_preserves_open_session(tmp_path: Path):
   assert "pointer capabilities for a different viewport" in phone.stderr
   assert (tmp_path / "browser-profile.pointer").read_text().strip() == "true"
   assert not (tmp_path / "browser-profile.resets").exists()
+
+
+def test_hidden_target_page_relaunches_once_instead_of_waiting_for_paint(
+  tmp_path: Path,
+):
+  # A hidden page (background tab or minimized window) never paints, so the
+  # paint gate, animation frames and the screenshot would all wait out their
+  # step ceilings. A normal capture owns its page: relaunch once, then capture.
+  hidden = tmp_path / "browser-profile.hidden"
+  hidden.touch()
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, record_resets=True,
+    extra_env={"FAKE_HIDDEN_PAGE": str(hidden)},
+  )
+  assert result.returncode == 0, result.stderr
+  assert "target page is hidden" in result.stderr
+  assert output.exists() and marker.exists()
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+  commands = browser_log.read_text(encoding="utf-8").splitlines()
+  paint_gate = next(c for c in commands if "first-contentful-paint" in c)
+  assert "document.visibilityState === 'hidden' ||" in paint_gate
+
+
+def test_page_that_stays_hidden_fails_after_one_relaunch(tmp_path: Path):
+  stays_hidden = tmp_path / "always-hidden"
+  stays_hidden.touch()
+  result, output, marker, _ = _run_helper(
+    tmp_path, auth_ok=True, record_resets=True,
+    extra_env={"FAKE_HIDDEN_PAGE": str(stays_hidden)},
+  )
+  assert result.returncode != 0
+  assert "stayed hidden after one browser-session restart" in result.stderr
+  assert (tmp_path / "browser-profile.resets").read_text().count("\n") == 1
+  assert not output.exists() and not marker.exists()
+
+
+def test_current_page_hidden_fails_fast_and_keeps_the_prepared_page(tmp_path: Path):
+  hidden = tmp_path / "browser-profile.hidden"
+  hidden.touch()
+  result, output, marker, browser_log = _run_helper(
+    tmp_path, auth_ok=True, current_page=True, record_resets=True,
+    extra_env={"FAKE_HIDDEN_PAGE": str(hidden)},
+  )
+  assert result.returncode != 0
+  assert "prepared page is hidden" in result.stderr
+  assert "agent-browser tab" in result.stderr
+  assert not (tmp_path / "browser-profile.resets").exists()
+  assert not output.exists() and not marker.exists()
+  commands = browser_log.read_text(encoding="utf-8").splitlines()
+  assert not any(command.startswith(("open ", "screenshot ")) for command in commands)
+
+
+def test_width_override_names_the_launch_identity_the_caller_must_reuse(tmp_path: Path):
+  # The helper's executable switch never reaches its caller's shell, so a
+  # width override that crosses 1024 px must name the value raw commands need.
+  crossed, _, _, _ = _run_helper(
+    tmp_path, auth_ok=True, viewport_width=1200, record_resets=True,
+    extra_env={"AGENT_BROWSER_EXECUTABLE_PATH": "/bin/true"},
+  )
+  assert crossed.returncode == 0, crossed.stderr
+  assert "AGENT_BROWSER_EXECUTABLE_PATH=" in crossed.stderr
+  assert "chrome-desktop-pointer.sh" in crossed.stderr
+  (tmp_path / "same").mkdir()
+  same, _, _, _ = _run_helper(tmp_path / "same", auth_ok=True)
+  assert same.returncode == 0, same.stderr
+  assert "AGENT_BROWSER_EXECUTABLE_PATH=" not in same.stderr
+  # Crossing down from a desktop turn swaps the wrapper for the real browser.
+  down_root = tmp_path / "down"
+  down_root.mkdir()
+  wrapper = down_root / "fixture" / "backend" / "scripts" / "chrome-desktop-pointer.sh"
+  down, _, _, _ = _run_helper(
+    down_root, auth_ok=True, viewport_width=390, record_resets=True,
+    extra_env={
+      "AGENT_BROWSER_EXECUTABLE_PATH": str(wrapper),
+      "MOBIUS_SCREENSHOT_REAL_BROWSER": "/opt/real-browser",
+    },
+  )
+  assert down.returncode == 0, down.stderr
+  assert "AGENT_BROWSER_EXECUTABLE_PATH=/opt/real-browser" in down.stderr

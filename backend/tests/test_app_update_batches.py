@@ -1548,3 +1548,17 @@ def test_an_unknown_app_logs_one_line_naming_the_app_and_cause(
   assert "pending update receipt" in entry.getMessage()
   assert "Is a directory" in entry.getMessage()
   assert entry.exc_info is None
+
+
+def test_history_restart_refusal_keeps_its_details_for_the_owner():
+  restart = {
+    "declared": True, "reason": "Removed private data",
+    "previous_upstream_commit": "a" * 40, "upstream_commit": "b" * 40,
+  }
+  failure = batches._failure(HTTPException(409, detail={
+    "code": "upstream_history_restarted", "message": "Restarted.",
+    "retryable": False, "history_restart": restart,
+  }))
+  assert failure["error_code"] == "upstream_history_restarted"
+  assert failure["history_restart"] == restart
+  assert "history_restart" not in batches._failure(RuntimeError("other"))

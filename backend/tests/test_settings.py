@@ -817,6 +817,55 @@ def test_agent_settings_atomic_write_failure_preserves_previous_file(
   assert path.read_bytes() == previous
 
 
+def test_agent_settings_merge_refuses_a_file_it_cannot_read(tmp_path):
+  """A merge must not rebuild an unreadable file from this one patch.
+
+  Starting from an empty document would drop every other owner choice in the
+  file, including a "forever" tool-output retention the sweep honours by
+  refusing the same unreadable file.
+  """
+  from app import providers
+
+  data_dir = str(tmp_path)
+  path = tmp_path / "shared" / "agent-settings.json"
+  path.parent.mkdir(parents=True)
+  calls = []
+
+  def patch(current):
+    calls.append(current)
+    return {**current, "model": "gpt-5.5"}
+
+  for broken in (
+    b'{"model": "x", "tool_output_retention_days": "forever",}',
+    b"[]",
+    b"\xff\xfe",
+  ):
+    path.write_bytes(broken)
+    assert providers.update_agent_settings(data_dir, patch) is False
+    assert path.read_bytes() == broken
+  assert calls == []
+
+  path.unlink()
+  assert providers.update_agent_settings(data_dir, patch) is True
+  assert json.loads(path.read_text()) == {"model": "gpt-5.5"}
+
+
+def test_settings_save_reports_an_unreadable_agent_settings_file(client, auth):
+  """The owner is told the save failed and the broken file is left as it was."""
+  from app.config import get_settings as _gs
+
+  path = Path(_gs().data_dir) / "shared" / "agent-settings.json"
+  path.parent.mkdir(parents=True, exist_ok=True)
+  broken = b'{"tool_output_retention_days": "forever",}'
+  path.write_bytes(broken)
+
+  r = client.post("/api/settings", json={"skills_enabled": True}, headers=auth)
+
+  assert r.status_code == 500
+  assert "could not be read or written" in r.json()["detail"]
+  assert path.read_bytes() == broken
+
+
 def test_background_agent_settings_drops_cross_provider_models(tmp_path):
   """A stale model from the other provider is ignored at read time."""
   from app import providers

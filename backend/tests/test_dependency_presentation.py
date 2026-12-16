@@ -283,7 +283,7 @@ def test_question_anchor_builds_postgresql_nested_json_search_without_executing_
   from sqlalchemy.dialects import postgresql
   from sqlalchemy.orm import Query
   from app import transcript_rows
-  from app.chat_transcript import materialized_messages
+  from app.chat_transcript import MaterializedHistory, materialized_messages
   from app.routes.chats import _question_anchor_index
 
   transcript_rows.append(db, chat, {'role': 'assistant', 'blocks': [
@@ -291,7 +291,7 @@ def test_question_anchor_builds_postgresql_nested_json_search_without_executing_
   ]})
   db.commit()
   messages = materialized_messages(chat)
-  assert messages.history.legacy is None
+  assert isinstance(messages, MaterializedHistory)  # the storage search, not a list scan
   statements = []
 
   def capture(query):

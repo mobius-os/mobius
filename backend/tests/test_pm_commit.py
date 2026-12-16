@@ -122,6 +122,23 @@ def test_scoped_commit_requires_start_and_paths(tmp_path):
   assert "Usage:" in result.stderr
 
 
+def test_usage_names_the_repository_root_setting(tmp_path):
+  work, start = repo(tmp_path)
+  result = run(work, "--from", start)
+  assert result.returncode == 2
+  assert "PM_COMMIT_ROOT=/data/platform" in result.stderr
+
+
+def test_a_revision_from_another_repository_points_at_the_root_setting(tmp_path):
+  # The default root is /data, so a platform SHA there reads as "not a
+  # commit"; the error must say where it looked and how to look elsewhere.
+  work, _start = repo(tmp_path)
+  result = run(work, "--from", "0" * 40, "message", "--", "file.txt")
+  assert result.returncode == 2
+  assert f"not a commit in {work}" in result.stderr
+  assert "PM_COMMIT_ROOT" in result.stderr
+
+
 def test_broad_snapshot_mode_does_not_exist(tmp_path):
   work, _ = repo(tmp_path)
   (work / "owned.txt").write_text("after\n")

@@ -8,6 +8,8 @@ and carries the same delegation lineage, so it stays a delegated credential. A
 top-level agent's app token carries the agent's chat (``via_agent_chat``): it still
 works wherever an app token does, but a route that wants the owner's own tap
 refuses it, so an agent cannot turn its bearer into a clean app credential there.
+An app service or tool invocation an agent starts carries the same chat into its
+APP_TOKEN (app_services.request_actor), so that hop cannot launder it either.
 """
 
 import asyncio
@@ -17,6 +19,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
@@ -465,14 +468,27 @@ def redeem_install_pass(
   )
 
 
-# Bcrypt-verifying against this dummy hash when the username is unknown makes the
+# Bcrypt-verifying against a dummy hash when the username is unknown makes the
 # missing-user path cost the same as a wrong-password path (anti-enumeration —
 # the old short-circuit skipped bcrypt entirely for unknown users, leaking
-# existence by timing). Computed at import with the real hasher so the cost
-# factor matches stored hashes.
-_DUMMY_PASSWORD_HASH = auth.hash_password(
-  "login-timing-equalizer-not-a-real-credential"
-)
+# existence by timing). It is hashed with the real hasher so the cost factor
+# matches stored hashes, but on first use rather than at import: hashing costs
+# about 0.2 s, and a restart imports this module twice. `login` asks for it
+# before it looks at the username, so the first login attempt after a restart
+# pays that cost whether or not the user exists: no unknown name ever answers
+# more slowly than a known one.
+_dummy_password_hash_lock = threading.Lock()
+_dummy_password_hash: str | None = None
+
+
+def _login_timing_equalizer_hash() -> str:
+  global _dummy_password_hash
+  with _dummy_password_hash_lock:
+    if _dummy_password_hash is None:
+      _dummy_password_hash = auth.hash_password(
+        "login-timing-equalizer-not-a-real-credential"
+      )
+    return _dummy_password_hash
 
 
 @router.post("/token", response_model=schemas.TokenResponse)
@@ -506,8 +522,9 @@ def login(
   # Constant-time: always run bcrypt so a missing username can't be told from a
   # wrong password by response timing. Verifying against a dummy hash when the
   # owner is absent keeps the cost identical; the boolean is then discarded.
+  equalizer_hash = _login_timing_equalizer_hash()
   password_ok = auth.verify_password(
-    form.password, owner.hashed_password if owner else _DUMMY_PASSWORD_HASH
+    form.password, owner.hashed_password if owner else equalizer_hash
   )
   if not owner or not password_ok:
     _record_login_failure(login_key)
@@ -915,10 +932,15 @@ async def providers_status(
   window, so the sign-in can end up to three days before it.
   """
   require_chat_embed_operation(principal, "models:read")
-  is_owner_caller = (
+  return await provider_statuses(for_owner=(
     principal.app_id is None and principal.scope == "owner"
     and not acts_for_guest(principal)
-  )
+  ))
+
+
+async def provider_statuses(*, for_owner: bool) -> dict:
+  """Each provider's availability here, as ``providers_status`` answers it.
+  ``for_owner`` adds what only this Möbius's owner sees."""
   from app.providers import PROVIDERS, provider_selectable
   data_dir = get_settings().data_dir
   from app.providers import refresh_app_model_providers
@@ -937,12 +959,12 @@ async def providers_status(
       "error": error,
       "available": enabled,
     }
-    if pid == "mobius" and error is None and is_owner_caller:
+    if pid == "mobius" and error is None and for_owner:
       try:
         out[pid]["trial"] = await run_in_threadpool(provider.trial_status)
       except Exception:
         out[pid]["trial"] = None
-    if pid == "claude" and error is None and is_owner_caller:
+    if pid == "claude" and error is None and for_owner:
       from app.providers import claude_login_expires_at
       out[pid]["login_expires_at"] = await run_in_threadpool(
         claude_login_expires_at, data_dir,

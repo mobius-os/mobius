@@ -46,7 +46,7 @@ test('two editors share saves, preserve conflicting drafts, and deny viewer writ
       await guestPage.getByLabel('Your name', { exact: true }).fill(name)
       await guestPage.getByRole('button', { name: 'Join project', exact: true }).click()
       await expect(guestPage.locator('.project-finder')).toBeVisible()
-      await guestPage.locator('.project-finder__row-main').filter({ hasText: 'notes.txt' }).click()
+      await guestPage.locator('.project-tree__main').filter({ hasText: 'notes.txt' }).click()
       await expect(guestPage.locator('.project-finder__pane-title')).toContainText('notes.txt')
       return guestPage
     }

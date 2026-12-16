@@ -1017,6 +1017,263 @@ def test_transfer_after_crash_recovers_every_former_owner_notice(
   assert "original executor" in _note_body(db, first)
 
 
+def _count_updates():
+  """Count UPDATE statements the app's engine sends while the context is open."""
+  from contextlib import contextmanager
+  from sqlalchemy import event
+  from app.database import engine
+
+  @contextmanager
+  def counting():
+    updates = []
+
+    def record(_conn, _cursor, statement, *_args):
+      if statement.lstrip().upper().startswith("UPDATE"):
+        updates.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      yield updates
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+
+  return counting()
+
+
+def test_an_idle_revocation_sweep_writes_nothing(client, auth, db):
+  _network_fixture(db)
+  assert db.query(models.AgentWorkClaimRevocation).count() == 0
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def test_the_revocation_sweep_still_retires_a_notice_whose_recipient_was_deleted(
+  client, auth, db, monkeypatch,
+):
+  """Skipping idle writes keeps the sweep level-triggered: a pending notice is
+  retired on the next pass, and nothing is delivered to a deleted chat."""
+  from app.agent_work_claims import claim_work
+
+  chats, _ = _network_fixture(db)
+  owner = db.query(models.Owner).one()
+  key = "platform:test:deleted-recipient"
+  claim_work(db, owner_id=owner.id, chat_id=chats["root"].id,
+             run_id="root-run", work_key=key, summary="Do the shared action")
+  claim_work(db, owner_id=owner.id, chat_id=chats["outsider"].id,
+             run_id="outside-run", work_key=key, summary="Continue the action",
+             takeover_reason="The original executor handed over the action.",
+             expected_owner_chat_id=chats["root"].id)
+  chats["root"].deleted_at = chats["root"].created_at
+  db.commit()
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  asyncio.run(agent_coordination.recover_work_claim_revocations())
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome == "recipient_deleted" and notice.closed_at is not None
+  assert delivered == []
+  # Once nothing is owed, the next pass is a read.
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def _transfer(db, chats, key, *, to, previous, run_id):
+  from app.agent_work_claims import claim_work
+
+  owner = db.query(models.Owner).one()
+  return claim_work(db, owner_id=owner.id, chat_id=chats[to].id, run_id=run_id,
+                    work_key=key, summary="Continue the action",
+                    takeover_reason="The previous executor handed over the action.",
+                    expected_owner_chat_id=chats[previous].id)
+
+
+def _claim_then_transfer(db, chats, key):
+  from app.agent_work_claims import claim_work
+
+  owner = db.query(models.Owner).one()
+  claim_work(db, owner_id=owner.id, chat_id=chats["root"].id,
+             run_id="root-run", work_key=key, summary="Do the shared action")
+  _transfer(db, chats, key, to="outsider", previous="root", run_id="outside-run")
+
+
+def test_a_still_owed_notice_is_retried_without_any_update_on_the_next_sweep(
+  client, auth, db, monkeypatch,
+):
+  """An owed notice whose delivery is refused stays owed; retrying it neither
+  rewrites it nor takes the write lock for a retirement that matches nothing."""
+  chats, _ = _network_fixture(db)
+  _claim_then_transfer(db, chats, "platform:test:refused-delivery")
+  attempts = []
+
+  async def refuse(**kwargs):
+    attempts.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=[], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", refuse)
+  asyncio.run(agent_coordination.recover_work_claim_revocations())
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+  assert attempts == [[chats["root"].id], [chats["root"].id]]
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome is None and notice.closed_at is None
+  # The retry reuses the one persisted note rather than sending another.
+  assert db.query(models.AgentCoordinationMessage).filter(
+    models.AgentCoordinationMessage.to_chat_id == chats["root"].id,
+  ).count() == 1
+
+
+def test_delivering_one_claims_notice_still_retires_it_once_its_recipient_is_deleted(
+  client, auth, db, monkeypatch,
+):
+  """The claim-filtered retirement (the transfer route's path) still finds a
+  deleted recipient before it would deliver."""
+  chats, _ = _network_fixture(db)
+  _claim_then_transfer(db, chats, "platform:test:deleted-before-route")
+  chats["root"].deleted_at = chats["root"].created_at
+  db.commit()
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.deliver_work_claim_revocation(db, notice))
+  assert any("agent_work_claim_revocations" in sql for sql in updates)
+  db.expire_all()
+  (notice,) = db.query(models.AgentWorkClaimRevocation).all()
+  assert notice.outcome == "recipient_deleted" and delivered == []
+
+
+def test_a_transfer_chain_supersedes_the_reclaimers_notice_and_delivers_the_other(
+  client, auth, db, monkeypatch,
+):
+  """root -> outsider -> root: root's own stop notice is superseded (it owns the
+  claim again), while outsider's newer notice is still delivered exactly."""
+  chats, _ = _network_fixture(db)
+  key = "platform:test:transfer-chain"
+  _claim_then_transfer(db, chats, key)
+  _transfer(db, chats, key, to="root", previous="outsider", run_id="root-run")
+  db.expire_all()
+  notices = {row.revision: row for row in db.query(models.AgentWorkClaimRevocation).all()}
+  assert set(notices) == {2, 3}
+  assert notices[2].recipient_chat_id == chats["root"].id
+  assert notices[2].outcome == "superseded"
+  assert notices[3].recipient_chat_id == chats["outsider"].id
+  assert notices[3].outcome is None
+  delivered = []
+
+  async def deliver(**kwargs):
+    delivered.append(kwargs["recipients"])
+    return PeerDeliveryResult(steered=kwargs["recipients"], woken=[], queued=[])
+
+  monkeypatch.setattr("app.agent_coordination.deliver_peer_recipients", deliver)
+  # An older path left root's superseded notice unresolved: the guarded
+  # retirement must still see it and write, not skip it as a no-op.
+  db.query(models.AgentWorkClaimRevocation).filter_by(revision=2).update(
+    {"outcome": None, "closed_at": None}, synchronize_session=False)
+  db.commit()
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert any("agent_work_claim_revocations" in sql for sql in updates)
+  db.expire_all()
+  notices = {row.revision: row for row in db.query(models.AgentWorkClaimRevocation).all()}
+  assert notices[2].outcome == "superseded"
+  assert notices[3].outcome == "delivered"
+  assert delivered == [[chats["outsider"].id]]
+  # Nothing is owed any more, so the next pass is a read.
+  with _count_updates() as updates:
+    asyncio.run(agent_coordination.recover_work_claim_revocations())
+  assert updates == []
+
+
+def _stalled_settlement(monkeypatch, *, write):
+  """Replace the settlement's staged repair with one that blocks in its worker
+  until released, then (optionally) writes a row the commit must keep."""
+  import threading
+  from app import agent_work_claims
+
+  started, release = threading.Event(), threading.Event()
+  outcome = {}
+
+  def stalled(db, chat_id):
+    started.set()
+    outcome["released"] = release.wait(10)
+    if write:
+      db.add(create_chat(id="settled-in-worker", title="Committed by the worker"))
+      return ["settled"]
+    return []
+
+  monkeypatch.setattr(agent_work_claims, "stage_settle_claims_with_owner", stalled)
+  return started, release, outcome
+
+
+def test_the_event_loop_keeps_running_while_settlement_waits_on_the_database(
+  client, auth, db, monkeypatch,
+):
+  started, release, outcome = _stalled_settlement(monkeypatch, write=False)
+  nudges = []
+
+  async def nudge():
+    nudges.append(True)
+
+  monkeypatch.setattr("app.goal_dependencies.deliver_pending_dependencies", nudge)
+
+  async def scenario():
+    task = asyncio.create_task(agent_coordination.settle_claims_with_owner("any-chat"))
+    assert await asyncio.to_thread(started.wait, 10)
+    # The worker is blocked inside its unit of work; the loop still runs.
+    await asyncio.sleep(0)
+    assert not task.done() and nudges == []
+    release.set()
+    await task
+
+  asyncio.run(scenario())
+  assert outcome["released"] is True
+  assert nudges == [True]
+
+
+def test_cancelling_settlement_waits_for_its_commit_instead_of_abandoning_it(
+  client, auth, db, monkeypatch,
+):
+  started, release, outcome = _stalled_settlement(monkeypatch, write=True)
+  nudges = []
+
+  async def nudge():
+    nudges.append(True)
+
+  monkeypatch.setattr("app.goal_dependencies.deliver_pending_dependencies", nudge)
+
+  async def scenario():
+    task = asyncio.create_task(agent_coordination.settle_claims_with_owner("any-chat"))
+    assert await asyncio.to_thread(started.wait, 10)
+    task.cancel()
+    await asyncio.sleep(0)
+    # The cancel is held until the worker's unit of work ends.
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+
+  asyncio.run(scenario())
+  assert outcome["released"] is True
+  db.expire_all()
+  assert db.get(models.Chat, "settled-in-worker") is not None
+  # A cancelled caller sends no nudge; the durable repair is already committed.
+  assert nudges == []
+
+
 def test_work_claim_transfer_acknowledges_only_after_delivery(
   client, auth, db, monkeypatch,
 ):
@@ -2785,3 +3042,192 @@ def test_finish_route_persists_authored_work_report_without_rewriting_evidence(c
   assert claim.work_report == report
   assert claim.outcome == "Detailed comparison evidence"
   assert db.query(models.GoalDependency).one().outcome_json["work_report"] == report
+
+
+def test_send_refusing_a_helper_reference_names_its_peer_chat_id(
+  client, auth, db,
+):
+  # Agents pass their own helper's helper_id or name to send_agent_message;
+  # the refusal points at the chat id that addresses that helper.
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  for reference in ("scout-delegation", "scout"):
+    refused = client.post(
+      "/api/agent-coordination/messages", headers=root_auth,
+      json={"recipients": [reference], "kind": "note", "body": "Steer."},
+    )
+    assert refused.status_code == 422, refused.text
+    detail = refused.json()["detail"]
+    assert detail.startswith("A recipient is not an addressable Möbius peer.")
+    assert f"{reference} -> {chats['scout'].id}" in detail
+
+  unknown = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["no-such-peer"], "kind": "note", "body": "Steer."},
+  )
+  assert unknown.json()["detail"] == "A recipient is not an addressable Möbius peer."
+
+
+def test_another_parents_helper_reference_gets_no_peer_chat_id_hint(
+  client, auth, db,
+):
+  chats, _ = _network_fixture(db)
+  root_auth = _top_level_auth(db, chats["root"].id, "root-run")
+
+  refused = client.post(
+    "/api/agent-coordination/messages", headers=root_auth,
+    json={"recipients": ["outside-helper-delegation"], "kind": "note",
+          "body": "Steer."},
+  )
+  assert refused.status_code == 422
+  assert chats["outside_helper"].id not in refused.json()["detail"]
+
+
+def test_in_a_project_every_persons_agents_know_each_other_and_whose_they_are(client, auth, db):
+  """The owner's and a member's agents share one project network, each
+  labelled with whose it is."""
+  from urllib.parse import urlsplit
+  from app.agent_coordination import scope_for_project, scope_participants
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
+  sam = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  guest_chat = client.post(f"/api/projects/{project}/guest-chats",
+                           headers={"Authorization": f"Bearer {sam['access_token']}"}).json()["id"]
+  owner_chat = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  from app import models
+  db.get(models.Chat, owner_chat).project_id = project
+  db.commit()
+  peers = {peer["id"]: peer for peer in scope_participants(db, scope_for_project(db, project), owner_chat)}
+  assert peers[guest_chat]["person"] == "member Sam"
+  assert peers[owner_chat]["person"] == "owner"
+
+
+def test_an_interrupt_never_reaches_another_persons_agent(monkeypatch):
+  from app.routes import agent_coordination as route
+  monkeypatch.setattr(
+    route, "_person_of",
+    lambda _db, chat_id: {"mine": "owner", "my-helper": "owner"}.get(chat_id, "member:sam"),
+  )
+  assert route._others_people("mine", ["my-helper", "sams-chat"]) == ["sams-chat"]
+
+
+def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, auth, db):
+  """Everyone in a project sees its agents, a running member's still marked
+  as theirs, and the notes among them; never an unrelated chat or a note to
+  or from one, even while that chat's agent is running."""
+  from urllib.parse import urlsplit
+  from app.agent_coordination import project_activity_snapshot
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
+  sam = client.post("/api/projects/invites/redeem", json={
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+  }).json()
+  guest_chat = client.post(f"/api/projects/{project}/guest-chats",
+                           headers={"Authorization": f"Bearer {sam['access_token']}"}).json()["id"]
+  owner_chat = create_chat(id="team-owner", title="Owner's project chat", messages=[], project_id=project)
+  outsider = create_chat(id="private-errand", title="Private errand", messages=[])
+  db.add_all([owner_chat, outsider])
+  db.flush()
+  db.add_all([
+    make_goal_run(db, id="sam-run", root_run_id="sam-run", chat_id=guest_chat,
+                  status="running", provider="claude"),
+    make_goal_run(db, id="owner-run", root_run_id="owner-run", chat_id=owner_chat.id,
+                  status="running", provider="claude"),
+    make_goal_run(db, id="errand-run", root_run_id="errand-run", chat_id=outsider.id,
+                  status="running", provider="claude", goal_objective="Private plan"),
+  ])
+  db.commit()
+  for chat_id in (guest_chat, owner_chat.id, outsider.id):
+    registry.mark_starting(chat_id)
+  for sender, recipient, body in (
+    (owner_chat.id, guest_chat, "inside note"),
+    (owner_chat.id, outsider.id, "outside note"),
+  ):
+    agent_coordination.send_agent_message(
+      owner_id=db.query(models.Owner).first().id, sender_chat_id=sender,
+      sender_run_id="owner-run", recipients=[recipient], broadcast=False,
+      kind="note", body=body,
+    )
+
+  snapshot = project_activity_snapshot(db, project)
+  peers = {peer["id"]: peer for peer in snapshot["peers"]}
+  assert set(peers) == {guest_chat, owner_chat.id}
+  assert peers[guest_chat]["status"] == "running"
+  assert peers[guest_chat]["person"] == "member Sam"
+  bodies = json.dumps(snapshot["messages"])
+  assert "inside note" in bodies
+  assert "outside note" not in bodies
+  assert "Private" not in json.dumps(snapshot)
+
+  shared = client.get(f"/api/projects/{project}/agent-network",
+                      headers={"Authorization": f"Bearer {sam['access_token']}"})
+  assert shared.status_code == 200, shared.text
+  assert "Private" not in shared.text and "outside note" not in shared.text
+
+
+def test_shared_activity_never_shows_direct_notes_from_before_chats_joined_the_project(client, auth, db):
+  """Mail between two chats before they were filed into a project kept its
+  original audience; only notes sent within the project appear."""
+  from app.agent_coordination import project_activity_snapshot
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  first = create_chat(id="later-filed-a", title="A", messages=[])
+  second = create_chat(id="later-filed-b", title="B", messages=[])
+  db.add_all([first, second])
+  db.flush()
+  db.add_all([
+    make_goal_run(db, id="a-run", root_run_id="a-run", chat_id=first.id, status="running", provider="claude"),
+    make_goal_run(db, id="b-run", root_run_id="b-run", chat_id=second.id, status="running", provider="claude"),
+  ])
+  db.commit()
+  owner_id = db.query(models.Owner).first().id
+  agent_coordination.send_agent_message(
+    owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
+    recipients=[second.id], broadcast=False, kind="note", body="private before filing",
+  )
+  for chat in (first, second):
+    db.get(models.Chat, chat.id).project_id = project
+  db.commit()
+  agent_coordination.send_agent_message(
+    owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
+    recipients=[second.id], broadcast=False, kind="note", body="sent within the project",
+  )
+  bodies = json.dumps(project_activity_snapshot(db, project)["messages"])
+  assert "sent within the project" in bodies
+  assert "private before filing" not in bodies
+
+
+def test_the_project_only_roster_pages_its_agents_past_chats_that_never_ran(client, auth, db):
+  """Chats that never ran take no roster slot, and an agent beyond the first
+  page is reached through the cursor, not dropped."""
+  from app.agent_coordination import MAX_PEERS, peer_roster, scope_for_project
+  project = client.post("/api/projects", headers=auth, json={"name": "Big", "template_id": "blank"}).json()["id"]
+  idle = [create_chat(id=f"a-idle-{i:03d}", title="Idle", messages=[], project_id=project) for i in range(MAX_PEERS)]
+  worker = create_chat(id="z-worker", title="Worker", messages=[], project_id=project)
+  db.add_all([*idle, worker])
+  db.flush()
+  db.add(make_goal_run(db, id="worker-run", root_run_id="worker-run", chat_id=worker.id,
+                       status="running", provider="claude"))
+  db.commit()
+  registry.mark_starting(worker.id)
+  page = peer_roster(db, scope_for_project(db, project), current_chat_id=None, scope_only=True)
+  assert [peer["id"] for peer in page.peers] == [worker.id]
+
+  many = [create_chat(id=f"b-agent-{i:03d}", title=f"Agent {i:03d}", messages=[], project_id=project)
+          for i in range(MAX_PEERS)]
+  db.add_all(many)
+  db.flush()
+  db.add_all([make_goal_run(db, id=f"run-{i:03d}", root_run_id=f"run-{i:03d}", chat_id=chat.id,
+                            status="completed", provider="claude") for i, chat in enumerate(many)])
+  db.commit()
+  scope = scope_for_project(db, project)
+  seen, after = [], None
+  while True:
+    page = peer_roster(db, scope, current_chat_id=None, scope_only=True, after_id=after)
+    seen += [peer["id"] for peer in page.peers]
+    if page.next_cursor is None:
+      break
+    after = page.next_cursor
+  assert len(seen) == MAX_PEERS + 1 and worker.id in seen

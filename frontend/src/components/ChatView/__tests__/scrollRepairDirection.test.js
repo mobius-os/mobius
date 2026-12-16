@@ -64,7 +64,12 @@ test('reserved-bottom reader settlement enters follow without moving backward', 
   const spacer = { offsetHeight: 1200 }
   const scrollEl = {
     scrollHeight: 1900,
-    scrollTop: 1200,
+    _top: 1200,
+    // Writes clamp to the scroll range, as a browser's do.
+    get scrollTop() { return this._top },
+    set scrollTop(v) {
+      this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight))
+    },
     clientHeight: 700,
     currentCSSZoom: 1,
     clientWidth: 1000,

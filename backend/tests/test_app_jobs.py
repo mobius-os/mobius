@@ -10,13 +10,13 @@ import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import jwt
 
-from app import app_cron, app_jobs, models
+from app import app_cron, app_jobs, models, resource_pressure
 from app.config import get_settings
 
 
@@ -186,31 +186,181 @@ def _load_runner():
   return module
 
 
-def test_wall_clock_claim_is_once_per_identity_and_local_date(
-  monkeypatch, tmp_path,
-):
+def _utc(*moment):
+  return datetime(*moment, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def wall_clock_gate(monkeypatch, tmp_path):
+  """The runner's claim, at an injected instant, with state kept in tmp_path."""
   runner = _load_runner()
-  monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", tmp_path / "state")
-  monkeypatch.setattr(
-    runner.cron_tz, "due_wall_clock_date",
-    lambda zone_cron, tz_name: date(2026, 10, 25),
-  )
+  state_dir = tmp_path / "state"
+  monkeypatch.setattr(runner, "WALL_CLOCK_STATE_DIR", state_dir)
+  monkeypatch.setattr(runner, "SCHEDULES_DIR", tmp_path / "schedules")
   job = tmp_path / "memory" / "fetch.sh"
 
-  def claim():
-    return runner._claim_wall_clock_run(
-      57, job, "Europe/Belgrade", "30 2 * * *",
+  def gate(now, zone_cron="0 9 * * *", tz_name="Europe/Berlin"):
+    return runner._claim_wall_clock_run(57, job, tz_name, zone_cron, now=now)
+
+  gate.state_path = state_dir / "57.json"
+  gate.schedule_dir = tmp_path / "schedules" / "57"
+  gate.state = lambda: json.loads(gate.state_path.read_text())
+  # A schedule that has been running: its per-date claim and the activation
+  # its registration recorded long ago.
+  gate.seed = lambda local_date, zone_cron="0 9 * * *": (
+    state_dir.mkdir(parents=True, exist_ok=True),
+    gate.state_path.write_text(json.dumps({
+      "app_id": 57, "job": str(job), "local_date": local_date,
+      "schema": 1, "timezone": "Europe/Berlin", "zone_cron": zone_cron,
+    })),
+    _load_activation().ensure_activation(
+      gate.schedule_dir, job.name, "Europe/Berlin", zone_cron,
+      _utc(2026, 1, 1),
+    ),
+  )
+  return gate
+
+
+def test_wall_clock_claim_is_once_per_identity_and_local_date(
+  wall_clock_gate,
+):
+  # 02:30 on the fall-back day is 00:30 UTC; the repeated 02:30 is 01:30 UTC.
+  first_pass = _utc(2026, 10, 25, 0, 30)
+
+  def claim(_index):
+    return wall_clock_gate(
+      first_pass, "30 2 * * *", "Europe/Belgrade",
     )
 
   with ThreadPoolExecutor(max_workers=8) as pool:
-    claims = list(pool.map(lambda _index: claim(), range(8)))
+    claims = list(pool.map(claim, range(8)))
 
   assert claims.count(True) == 1
   assert claims.count(False) == 7
-  # An explicit schedule change is a new identity, not a duplicate tick.
-  assert runner._claim_wall_clock_run(
-    57, job, "Europe/Belgrade", "45 2 * * *",
+  # An explicit schedule change is a new identity, not a duplicate tick: its
+  # own occurrence minute runs.
+  assert wall_clock_gate(
+    _utc(2026, 10, 25, 0, 45), "45 2 * * *", "Europe/Belgrade",
   ) is True
+
+
+def test_restart_that_covers_the_occurrence_minute_still_runs_the_day_once(
+  wall_clock_gate,
+):
+  # The state is a live file written before catch-up existed: it must still
+  # count as "yesterday's run is done".
+  wall_clock_gate.seed("2026-12-07")
+  covered = _utc(2026, 12, 8, 8, 0)  # 09:00 Berlin, inside the restart
+
+  assert wall_clock_gate(covered + timedelta(minutes=20)) is True
+  assert wall_clock_gate(covered + timedelta(minutes=21)) is False
+  assert wall_clock_gate(covered + timedelta(hours=4)) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+
+
+def test_on_time_run_is_not_repeated_by_the_catch_up_window(wall_clock_gate):
+  wall_clock_gate.seed("2026-12-07")
+  on_time = _utc(2026, 12, 8, 8, 0)
+
+  assert wall_clock_gate(on_time) is True
+  assert not any(
+    wall_clock_gate(on_time + timedelta(minutes=minute))
+    for minute in range(1, 361)
+  )
+
+
+@pytest.mark.parametrize("late_minutes, runs", [(360, True), (361, False)])
+def test_a_run_later_than_the_catch_up_limit_is_skipped_not_run_late(
+  wall_clock_gate, late_minutes, runs,
+):
+  wall_clock_gate.seed("2026-12-07")
+  due = _utc(2026, 12, 8, 8, 0)
+
+  assert wall_clock_gate(due + timedelta(minutes=late_minutes)) is runs
+  assert wall_clock_gate.state()["local_date"] == (
+    "2026-12-08" if runs else "2026-12-07"
+  )
+  # The skipped day never makes the next one late.
+  assert wall_clock_gate(due + timedelta(days=1)) is True
+
+
+def test_catch_up_after_midnight_claims_the_date_that_was_missed(
+  wall_clock_gate,
+):
+  wall_clock_gate.seed("2026-12-07", "30 23 * * *")
+
+  assert wall_clock_gate(
+    _utc(2026, 12, 9, 1, 0), "30 23 * * *",
+  ) is True  # 02:00 Berlin: the 23:30 run of the 8th
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  assert wall_clock_gate(
+    _utc(2026, 12, 9, 22, 30), "30 23 * * *",
+  ) is True  # and the 9th still runs on its own day
+
+
+def test_spring_forward_day_runs_once_when_the_minute_is_covered(
+  wall_clock_gate,
+):
+  # 02:30 does not exist on 2026-03-29; the run moves to 03:00 CEST (01:00 UTC).
+  wall_clock_gate.seed("2026-03-28", "30 2 * * *")
+
+  assert wall_clock_gate(_utc(2026, 3, 29, 0, 59), "30 2 * * *") is False
+  assert wall_clock_gate(_utc(2026, 3, 29, 1, 40), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 3, 29, 1, 41), "30 2 * * *") is False
+  assert wall_clock_gate(_utc(2026, 3, 30, 0, 30), "30 2 * * *") is True
+
+
+def test_fall_back_repeated_hour_does_not_run_a_second_time(wall_clock_gate):
+  wall_clock_gate.seed("2026-10-24", "30 2 * * *")
+
+  assert wall_clock_gate(_utc(2026, 10, 25, 0, 30), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 30), "30 2 * * *") is False
+
+
+def test_fall_back_catch_up_inside_the_repeated_hour_runs_once(wall_clock_gate):
+  wall_clock_gate.seed("2026-10-24", "30 2 * * *")
+
+  # A restart covered 00:30 UTC; the first gate afterwards is 02:10 CET.
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 10), "30 2 * * *") is True
+  assert wall_clock_gate(_utc(2026, 10, 25, 1, 30), "30 2 * * *") is False
+
+
+def test_fresh_schedule_does_not_run_an_occurrence_that_predates_it(
+  wall_clock_gate,
+):
+  installed_after_nine = _utc(2026, 12, 8, 10, 0)
+
+  assert wall_clock_gate(installed_after_nine) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  assert wall_clock_gate(installed_after_nine + timedelta(minutes=1)) is False
+  # The settled day only covers itself: tomorrow's covered minute runs.
+  assert wall_clock_gate(_utc(2026, 12, 9, 8, 20)) is True
+
+
+def test_fresh_schedule_runs_at_its_own_first_occurrence_minute(
+  wall_clock_gate,
+):
+  assert wall_clock_gate(_utc(2026, 12, 8, 7, 0)) is False
+  assert not wall_clock_gate.state_path.exists()
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 0)) is True
+
+
+def test_edited_schedule_does_not_rerun_an_occurrence_it_already_passed(
+  wall_clock_gate,
+):
+  wall_clock_gate.seed("2026-12-08")  # today's 09:00 run is done
+
+  # Moved to 08:00 at 09:30: that 08:00 predates the edit.
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 30), "0 8 * * *") is False
+  assert wall_clock_gate(_utc(2026, 12, 9, 7, 20), "0 8 * * *") is True
+
+
+def test_unreadable_wall_clock_state_is_settled_not_burst_run(wall_clock_gate):
+  wall_clock_gate.state_path.parent.mkdir(parents=True)
+  wall_clock_gate.state_path.write_text("{not json")
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 10, 0)) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
 
 
 def test_wall_clock_tick_that_is_not_due_stops_before_job_launch(
@@ -241,6 +391,43 @@ def test_wall_clock_tick_that_is_not_due_stops_before_job_launch(
   )
 
   assert runner.run() == 0
+
+
+def test_not_due_wall_clock_gate_loads_no_app_runtime_modules(tmp_path):
+  """Four gates run every minute; saying "not due" must not import FastAPI."""
+  data_dir = tmp_path / "data"
+  job = data_dir / "apps" / "memory" / "fetch.sh"
+  job.parent.mkdir(parents=True)
+  job.write_text("#!/bin/sh\ntouch ran\n")
+  # Twelve hours from now is never inside the 6-hour catch-up window.
+  hour = (datetime.now(timezone.utc).hour + 12) % 24
+  heavy = [
+    "fastapi", "app.app_python_env", "app.process_groups",
+    "app.resource_pressure", "app.manifest_contract",
+  ]
+  probe = (
+    "import json, runpy, sys\n"
+    "script, *sys.argv = sys.argv[1:]\n"
+    "sys.argv.insert(0, script)\n"
+    "try:\n"
+    "  runpy.run_path(script, run_name='__main__')\n"
+    "except SystemExit as stop:\n"
+    "  code = stop.code\n"
+    f"print(json.dumps([code, [m for m in {heavy!r} if m in sys.modules]]))\n"
+  )
+  script = Path(__file__).resolve().parent.parent / "scripts" / "app-job-runner.py"
+
+  result = subprocess.run(
+    [
+      sys.executable, "-c", probe, str(script), "--scheduled",
+      "--wall-clock", "UTC", f"0 {hour} * * *", "57", str(job),
+    ],
+    env={**os.environ, "DATA_DIR": str(data_dir)},
+    capture_output=True, text=True, timeout=60,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert json.loads(result.stdout.splitlines()[-1]) == [0, []]
 
 
 def test_wrapper_skips_an_overlapping_job_for_the_same_app(
@@ -892,8 +1079,10 @@ def test_jobs_wait_while_storage_is_critical(tmp_path, monkeypatch):
   monkeypatch.setattr(runner, "_app_is_live", lambda app_id, token=None: True)
   monkeypatch.setattr(runner.os, "getsid", lambda _pid: os.getpid())
   checked = []
+  # The runner imports it only once a job is really starting.
   monkeypatch.setattr(
-    runner, "disk_is_critical", lambda path: checked.append(path) or True,
+    resource_pressure, "disk_is_critical",
+    lambda path: checked.append(path) or True,
   )
   monkeypatch.setattr(
     runner, "_job_context",
@@ -921,3 +1110,74 @@ def test_storage_counts_as_critical_only_below_the_critical_line():
   assert disk_is_critical("/data", disk_usage=volume(300 * 1024 ** 2)) is True
   assert disk_is_critical("/data", disk_usage=volume(600 * 1024 ** 2)) is False
   assert disk_is_critical("/data", disk_usage=volume(4 * 1024 ** 3)) is False
+
+
+def test_schedule_restored_after_its_occurrence_does_not_claim_yesterdays_claim(
+  wall_clock_gate,
+):
+  """Removed at 09:00, restored at 09:20: the old claim is not an activation."""
+  wall_clock_gate.seed("2026-12-07")  # yesterday's run, kept by the removal
+  restored = _utc(2026, 12, 8, 8, 20)  # 09:20 Berlin
+  runner_activation = _load_activation()
+  runner_activation.clear_activation(wall_clock_gate.schedule_dir)  # the removal
+  runner_activation.ensure_activation(
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
+    restored,
+  )
+
+  assert wall_clock_gate(restored) is False
+  assert wall_clock_gate.state()["local_date"] == "2026-12-08"
+  # Tomorrow's own occurrence is after the activation.
+  assert wall_clock_gate(_utc(2026, 12, 9, 8, 20)) is True
+
+
+def test_schedule_ticking_before_a_covered_occurrence_catches_up_without_a_claim(
+  wall_clock_gate,
+):
+  """Active at 08:59 with no claim yet; a restart covers 09:00."""
+  _load_activation().ensure_activation(
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
+    _utc(2026, 12, 8, 7, 0),
+  )
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is True
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 21)) is False
+
+
+def test_a_claim_without_an_activation_is_not_proof_the_schedule_was_active(
+  wall_clock_gate,
+):
+  """The claim outlives a deletion; only an activation says it was running."""
+  wall_clock_gate.seed("2026-12-07")
+  _load_activation().clear_activation(wall_clock_gate.schedule_dir)
+
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is False
+
+
+def test_gate_records_the_activation_of_a_schedule_it_meets_without_one(
+  wall_clock_gate,
+):
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 0)) is True
+
+  recorded = _load_activation().activation(
+    wall_clock_gate.schedule_dir, "fetch.sh", "Europe/Berlin", "0 9 * * *",
+  )
+  assert recorded == _utc(2026, 12, 8, 8, 0)
+
+
+def test_a_new_job_for_the_same_zone_and_time_does_not_inherit_the_activation(
+  wall_clock_gate,
+):
+  """Scripts switched at 09:20 keeping the zone and expression."""
+  _load_activation().ensure_activation(
+    wall_clock_gate.schedule_dir, "old.sh", "Europe/Berlin", "0 9 * * *",
+    _utc(2026, 12, 8, 7, 0),
+  )
+
+  # The gate's job is fetch.sh: no activation for it, so 09:00 is settled.
+  assert wall_clock_gate(_utc(2026, 12, 8, 8, 20)) is False
+
+
+def _load_activation():
+  from app import cron_activation
+  return cron_activation

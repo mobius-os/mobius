@@ -16,26 +16,21 @@ repeats a scheduled run.
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import UTC, datetime
 import json
 import logging
 from pathlib import Path
 import threading
 from typing import Literal, NamedTuple, TypedDict
-from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
-from app import models
 from app.platform_auto_schedule import AutoUpdateSchedule, latest_slot, next_slot
 from app.storage_io import atomic_write
 
 log = logging.getLogger("mobius.platform.auto_update")
 
 STATE_PATH = Path("/data/.platform-auto-update.json")
-# Settings shows chat activity by hour from this many recent chats.
-ACTIVITY_SAMPLE = 500
 
 
 class OutcomeText(NamedTuple):
@@ -82,6 +77,15 @@ OUTCOMES: dict[str, OutcomeText] = {
   "failed": OutcomeText("warn", "Failed. Nothing changed.", "Automatic update failed"),
 }
 
+# Outcomes where the run stopped on a release and left the update to the owner.
+# Settings' own controls (Finish update, Review update) or an update agent can
+# still finish it, so the runner watches for that release being installed. A
+# skipped run names no release, so it has nothing to watch for.
+WAITS_FOR_OWNER = frozenset({
+  "stopped_overlap", "checks_failed", "needs_help", "needs_review",
+  "container_ready", "restart_postponed", "turned_off",
+})
+
 PENDING_TEXT = {
   "restart": "Ready. Restarts when no chat is working.",
   "restarting": "Restarting to finish the update.",
@@ -114,7 +118,6 @@ class AutoUpdateView(TypedDict):
   # Each carries its Settings wording ("tone", "text") from OUTCOMES.
   last_run: dict | None
   pending: dict | None
-  activity_by_hour: list[int]
 
 
 # ── record ────────────────────────────────────────────────────────────────
@@ -173,6 +176,17 @@ def update_state(mutate, path: Path | None = None) -> dict:
     return state
 
 
+def automatic_run_awaits_agent(target_sha: str | None, path: Path | None = None) -> bool:
+  """Whether a scheduled run waits for an update agent to prepare this exact
+  release. That run, not the agent, then finishes it by the owner's choices
+  (restart when no chat is working, container replacement or Finish update)."""
+  pending = read_state(path).get("pending")
+  return bool(
+    target_sha and pending and pending["stage"] == "agent"
+    and pending["target_sha"] == target_sha
+  )
+
+
 def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dict:
   """Save the owner's choices. Times already past count as handled, so saving
   at 09:00 a schedule for 03:00 waits for the next 03:00 instead of starting now."""
@@ -205,21 +219,6 @@ def pending_step(stage: str, target_sha: str | None, chat_id: str | None = None)
 
 # ── Settings view ─────────────────────────────────────────────────────────
 
-def chat_activity_by_hour(db, timezone: str) -> list[int]:
-  """How many recent chats started in each local hour, for picking a quiet time."""
-  rows = (
-    db.query(models.Chat.created_at)
-    .order_by(models.Chat.created_at.desc())
-    .limit(ACTIVITY_SAMPLE)
-    .all()
-  )
-  zone = ZoneInfo(timezone)
-  hours = Counter(
-    row[0].replace(tzinfo=UTC).astimezone(zone).hour for row in rows if row[0]
-  )
-  return [hours.get(hour, 0) for hour in range(24)]
-
-
 def _with_text(run: RunRecord | None) -> dict | None:
   if not run:
     return None
@@ -231,7 +230,7 @@ def _pending_with_text(pending: PendingStep | None) -> dict | None:
   return {**pending, "text": PENDING_TEXT.get(pending["stage"], "")} if pending else None
 
 
-def view(db, path: Path | None = None) -> AutoUpdateView:
+def view(path: Path | None = None) -> AutoUpdateView:
   state = read_state(path)
   schedule: AutoUpdateSchedule = state["schedule"]
   return AutoUpdateView(
@@ -239,5 +238,4 @@ def view(db, path: Path | None = None) -> AutoUpdateView:
     next_run=iso(next_slot(schedule, now())),
     last_run=_with_text(state.get("last_run")),
     pending=_pending_with_text(state.get("pending")),
-    activity_by_hour=chat_activity_by_hour(db, schedule.timezone),
   )

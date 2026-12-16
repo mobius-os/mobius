@@ -11,12 +11,16 @@ Receiver:  ``/inbox`` trusts nothing in the envelope. It resolves the claimed
            one of that handle's deployments, then asks that host (``/check``)
            to confirm the secret names a live invitation and to describe it.
            Only then does it store the invite and notify its owner.
+Declining: the receiver tells the sender (``/decline``, with the secret as
+           proof), which withdraws the invitation so it stops waiting among
+           the project's people. Best effort: a sender that can't be reached
+           keeps it until it expires or its owner revokes it.
 Accepting: the receiver redeems the secret with the sender's Möbius
            (``/redeem``) and keeps the returned project-only access token, so
-           the Projects list can reopen the shared workspace later. When the
-           sender's Möbius offers ``live_copy``, the receiver instead works in
-           a live copy: an ordinary local project kept in step with the shared
-           one (``live_copy_sync``), opened in its own Projects screen.
+           the Projects list can reopen the shared workspace later. Nothing
+           is copied: the project stays on the sender's Möbius. When the
+           sender offers ``remote_project`` (``project_member_access``), the
+           receiver keeps that token fresh (``remote_project_access``).
 
 ``/check`` also lists ``features``; a receiver that does not know it ignores
 it and opens the shared workspace as before.
@@ -49,21 +53,23 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import auth, live_copy_sync, models
+from app import agent_relay, auth, models, settled
 from app.config import get_settings
-from app.database import get_db
+from app.database import SessionLocal, get_db
 from app.deps import (
   get_current_owner, get_current_owner_for_lifecycle_control, reject_cross_site,
 )
 from app.federation_transport import FederationTransportError, federation_request
-from app.push import notify_owner_async
-from app.routes.live_copy_source import FEATURE as LIVE_COPY
+from app.push import notify_owner, notify_owner_async
+from app.routes.project_member_access import FEATURE as REMOTE_PROJECT
 from app.routes.identity import _HANDLE_RE, owner_handle, resolve_handle_hosts
 from app.routes.projects import (
-  _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
+  MEMBER_ROLE, _INVITE_TTL, _invite_hash, _issue_project_invite, _live_project,
   _project_response,
 )
 from app.timeutil import now_naive_utc
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/project-invites", tags=["project-invites"])
 
@@ -87,7 +93,6 @@ PEER_TIMEOUT_S = 12.0
 # HTTPException; to callers here that is one more unreachable peer.
 PEER_ERRORS = (FederationTransportError, ValueError, httpx.HTTPError, HTTPException)
 
-log = logging.getLogger(__name__)
 # Failures that prove a request never reached the peer, so it changed nothing
 # there. Any other failure, or a 5xx, may have come after the peer acted.
 NOT_SENT = (ValueError, HTTPException, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -112,7 +117,6 @@ def clean_handle(value: str) -> str:
 class HandleInviteSend(StrictBody):
   project_id: str = Field(min_length=1, max_length=64)
   handle: str = Field(min_length=1, max_length=40)
-  role: Role = "editor"
 
 
 class InviteSecret(StrictBody):
@@ -148,8 +152,8 @@ class CheckedInvite(PeerAnswer):
   role: Role
   expires_at: datetime
   invitee: str | None = None
-  # What the sender offers beyond the invitation itself; a sender without
-  # live copies omits it.
+  # What the sender offers beyond the invitation itself; an older sender
+  # omits it.
   features: list[str] = Field(default_factory=list, max_length=32)
 
 
@@ -284,7 +288,7 @@ async def send_handle_invite(
   if not hosts:
     raise HTTPException(404, f"@{handle} doesn’t have a Möbius online right now.")
 
-  invite = _issue_project_invite(db, project, f"@{handle}", body.role)
+  invite = _issue_project_invite(db, project, f"@{handle}")
   envelope = {"format": FORMAT, "from_handle": sender, "invite_url": invite["join_url"]}
   delivered_to = None
   # A host that may hold the invitation although it never said so: one whose
@@ -389,6 +393,44 @@ def check_invite(
   }
 
 
+@router.post("/decline", dependencies=[Depends(reject_cross_site)])
+def decline_handle_invite(body: InviteSecret, db: Session = Depends(get_db)):
+  """The invitee said no: withdraw their invitation and tell the owner.
+  Holding the secret is the proof, as for ``/redeem``; asking twice, or about
+  one already spent, withdrawn or expired, changes nothing."""
+  now = now_naive_utc()
+  token_hash = _invite_hash(body.invite)
+  # One conditional write claims the still-open invitation, so it is ordered
+  # against /redeem's write lock: whichever commits first wins, and the
+  # owner hears of a decline only when this one did.
+  won = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == token_hash,
+    models.ProjectInvite.invitee_name.like("@%"),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.expires_at > now,
+  ).update({models.ProjectInvite.revoked_at: now}, synchronize_session=False)
+  db.commit()
+  if won != 1:
+    return {"status": "declined"}
+  invite = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.token_hash == token_hash,
+  ).one()
+  project = db.get(models.Project, invite.project_id)
+  from app import project_feed
+  project_feed.touch(str(invite.project_id), "members")
+  owner = db.query(models.Owner).first()
+  if owner is not None and project is not None:
+    notify_owner(
+      db, owner.id,
+      title=f"{invite.invitee_name} declined your invitation",
+      body=f"“{project.name}”",
+      source_type="system", source_id=invite.id,
+      target=f"/shell/?project={project.id}", tag=f"project-invite-declined:{invite.id}",
+    )
+  return {"status": "declined"}
+
+
 @router.post("/redeem", dependencies=[Depends(reject_cross_site)])
 def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
   """Spend a handle invitation once; repeat the answer to whoever spent it.
@@ -428,7 +470,7 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
         raise HTTPException(410, GONE)
       member = models.ProjectMember(
         id=str(uuid.uuid4()), project_id=project.id,
-        display_name=invite.invitee_name, role=invite.role,
+        display_name=invite.invitee_name, role=MEMBER_ROLE,
         token_epoch=0, joined_at=now, handle=(invite.invitee_name or "")[1:33] or None,
       )
       db.add(member)
@@ -475,8 +517,9 @@ def redeem_handle_invite(body: HandleRedeem, db: Session = Depends(get_db)):
     db.rollback()
     raise
   # The project may have just become shared: the owner's agents lock down.
-  from app import project_agent_access
+  from app import project_agent_access, project_feed
   project_agent_access.sharing_changed(str(answer["project"]["id"]))
+  project_feed.touch(str(answer["project"]["id"]), "members")
   return answer
 
 
@@ -573,10 +616,11 @@ async def receive_handle_invite(
   except BaseException:
     db.rollback()
     raise
+  _invites_changed()
   await notify_owner_async(
     db, owner.id,
     title=f"@{handle} invited you to a project",
-    body=f"“{row.project_name}” · {row.role.capitalize()}. Open Projects to accept or decline.",
+    body=f"“{row.project_name}”. Open Projects to accept or decline.",
     source_type="system", source_id=row.id,
     target="/shell/?projects=1", tag=f"project-invite:{row.id}",
   )
@@ -592,54 +636,33 @@ def list_received_invites(
   rows = db.query(models.ReceivedProjectInvite).filter(
     models.ReceivedProjectInvite.status.in_(("pending", "accepted")),
   ).order_by(models.ReceivedProjectInvite.received_at.desc()).all()
-  return [{**_view(row, now), **_live_copy_view(db, row)} for row in rows]
+  return [{**_view(row, now), **_remote_view(row)} for row in rows]
 
 
 def offered_features() -> list[str]:
-  """What this Möbius offers an invitee's own Möbius. ``live_copy``: the
-  invitee may work in a live copy on their Möbius (live_copy_source)."""
-  return [LIVE_COPY]
+  """What this Möbius offers an invitee's own Möbius. ``remote_project``:
+  the invitee opens the project from here and renews its access here
+  (project_member_access)."""
+  return [REMOTE_PROJECT]
 
 
 def _record_features(row: models.ReceivedProjectInvite, details: CheckedInvite) -> None:
   """Keep what the sender offers in ``details``."""
-  row.live_copy = LIVE_COPY in details.features
+  row.remote_project = REMOTE_PROJECT in details.features
 
 
-def _live_copy_view(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  """Whether accepting works in a live copy here, and that copy once made."""
+def _remote_view(row: models.ReceivedProjectInvite) -> dict[str, Any]:
+  """Whether an accepted invitation opens here as a remote project (by its
+  id on the sender's Möbius, reached through ``remote_projects``)."""
+  remote = bool(row.remote_project) and row.status == "accepted"
   return {
-    "live_copy": bool(row.live_copy),
-    "local_project_id": live_copy_sync.copy_for_invite(db, row) if row.status == "accepted" else None,
+    "remote_project": bool(row.remote_project),
+    "remote_project_id": row.remote_project_id if remote else None,
   }
 
 
-async def _open_live_copy(db: Session, row: models.ReceivedProjectInvite) -> dict[str, Any]:
-  """Where an accepted invitation opens: its live copy here (made now if
-  the sender offers one), else the shared workspace on the sender's Möbius."""
-  local = live_copy_sync.copy_for_invite(db, row)
-  link = db.get(models.ProjectLiveCopy, local) if local is not None else None
-  # A copy made from an earlier invitation (removed or expired, then invited
-  # again) continues with this invitation's access instead of staying ended.
-  # Only a newer acceptance takes over: opening an old one changes nothing.
-  linked = db.get(models.ReceivedProjectInvite, link.invite_id) if link is not None and link.invite_id else None
-  relink = link is not None and link.invite_id != row.id and (
-    linked is None or (row.responded_at or row.received_at) > (linked.responded_at or linked.received_at)
-  )
-  if (local is None or relink) and row.live_copy:
-    try:
-      local = await live_copy_sync.create_live_copy(row.id)
-    except live_copy_sync.CopyUnavailable as exc:
-      return {"local_project_id": None, "live_copy_error": f"Couldn’t make your copy: {exc}"}
-    except Exception:
-      # The invitation is accepted either way; the hosted workspace still opens.
-      log.exception("live copy for invitation %s could not be made", row.id)
-      return {"local_project_id": None, "live_copy_error": "Couldn’t make your copy here."}
-  return {"local_project_id": local, "live_copy_error": None}
-
-
 def _accepted(db: Session, row: models.ReceivedProjectInvite, now: datetime) -> dict[str, Any]:
-  return {**_view(row, now), **_live_copy_view(db, row), "open_url": _open_url(row)}
+  return {**_view(row, now), **_remote_view(row), "open_url": _open_url(row)}
 
 
 @router.post("/{invite_id}/accept", dependencies=[Depends(reject_cross_site)])
@@ -715,8 +738,12 @@ async def accept_received_invite(
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
   db.commit()
-  opened = await _open_live_copy(db, row)
-  return {**_accepted(db, row, now), **opened}
+  if row.remote_project:
+    # The guest's agent there runs on their own subscription, through this
+    # Möbius. A host that can't be reached now is registered later
+    # (``remote_project_access``).
+    await agent_relay.register_with_host(row.from_host, row.remote_project_id, access.access_token)
+  return _accepted(db, row, now)
 
 
 async def _check_details(host: str, secret: str) -> CheckedInvite | None:
@@ -748,34 +775,71 @@ def _open_url(row: models.ReceivedProjectInvite) -> str:
 
 
 @router.post("/{invite_id}/open", dependencies=[Depends(reject_cross_site)])
-async def open_received_project(
+def open_received_project(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
   row = _row(db, invite_id)
-  opened = await _open_live_copy(db, row) if row.status == "accepted" else {}
-  if opened.get("local_project_id"):
-    # The copy stays usable here even after access to the shared one ended.
-    return {**opened, "url": None}
-  return {**opened, "url": _open_url(row)}
+  return {"url": _open_url(row)}
+
+
+def _invites_changed() -> None:
+  """This owner's open screens read their invitations again."""
+  from app.broadcast import get_system_broadcast
+  try:
+    get_system_broadcast().publish({"type": "project_invites_changed"})
+  except Exception:
+    pass  # a screen that missed it reads them at its next look
 
 
 @router.post("/{invite_id}/decline", dependencies=[Depends(reject_cross_site)])
-def decline_received_invite(
+async def decline_received_invite(
   invite_id: str,
   _: models.Owner = Depends(get_current_owner),
-  db: Session = Depends(get_db),
 ):
+  sender = await settled.run_settled(_decline_target, invite_id)
+  if sender is not None:
+    # Tell the sender, so it stops waiting there. An older sender, or one
+    # that can't be reached, keeps it until it expires or is revoked.
+    host, secret = sender
+    try:
+      await federation_request(
+        "POST", f"https://{host}/api/project-invites/decline",
+        json={"invite": secret}, timeout_seconds=PEER_TIMEOUT_S,
+      )
+    except PEER_ERRORS:
+      log.info("could not tell %s about a declined invitation", host)
+  return await settled.run_settled(_mark_declined, invite_id)
+
+
+def _pending_row(db: Session, invite_id: str) -> models.ReceivedProjectInvite:
   row = _row(db, invite_id)
   if row.status != "pending":
     raise HTTPException(409, "Only a waiting invitation can be declined.")
-  row.status = "declined"
-  row.responded_at = now_naive_utc()
-  row.invite_secret_sealed = None
-  row.redeem_key_sealed = None
-  db.commit()
-  return _view(row, now_naive_utc())
+  return row
+
+
+def _decline_target(invite_id: str) -> tuple[str, str] | None:
+  """The sender's host and the invitation secret, while the sender can still
+  withdraw it (nothing was redeemed yet)."""
+  with SessionLocal() as db:
+    row = _pending_row(db, invite_id)
+    secret = _unseal(row.invite_secret_sealed)
+    if secret is None or row.redeem_key_sealed is not None:
+      return None
+    return row.from_host, secret
+
+
+def _mark_declined(invite_id: str) -> dict[str, Any]:
+  with SessionLocal() as db:
+    row = _pending_row(db, invite_id)
+    row.status = "declined"
+    row.responded_at = now_naive_utc()
+    row.invite_secret_sealed = None
+    row.redeem_key_sealed = None
+    db.commit()
+    return _view(row, now_naive_utc())
 
 
 @router.delete("/{invite_id}", status_code=204, dependencies=[Depends(reject_cross_site)])
@@ -784,6 +848,13 @@ def remove_received_invite(
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  db.delete(_row(db, invite_id))
+  row = _row(db, invite_id)
+  host, remote_project_id = row.from_host, row.remote_project_id
+  db.delete(row)
+  db.flush()
+  if remote_project_id:
+    # The host's relay secret for this project stops working with it, and so
+    # do the tickets of runs still in progress there.
+    agent_relay.forget_grant(db, host, str(remote_project_id))
   db.commit()
   return Response(status_code=204)

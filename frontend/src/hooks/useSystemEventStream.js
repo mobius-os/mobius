@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import {
-  BASE, getToken, getAuthHeaders, isEphemeralAuth,
+  apiUrl, getToken, getAuthHeaders, isEphemeralAuth,
   endExpiredOwnerSession,
 } from '../api/client.js'
 import * as setupSession from '../lib/setupSession.js'
@@ -150,7 +150,7 @@ export default function useSystemEventStream(
       // The credential this connection rides with, so a 401 is judged against it.
       const credential = getToken()
       try {
-        const res = await fetch(`${BASE}/api/events/system`, {
+        const res = await fetch(apiUrl('/api/events/system'), {
           headers: getAuthHeaders(),
           signal: attempt.controller.signal,
         })

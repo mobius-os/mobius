@@ -172,8 +172,10 @@ test('Resume button clears the 44px touch floor with press feedback', () => {
   const block = css.match(/\.chat__recovery-action\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.match(block, /min-height:\s*44px/,
     'the Resume button must be at least 44px tall (touch floor)')
-  assert.match(block, /var\(--accent\)/,
-    'Resume carries an accent-tinted fill so it reads as the primary action')
+  assert.match(block, /background:\s*var\(--btn-fill\b/,
+    'Resume carries the neutral button fill so it reads as the primary action')
+  assert.match(block, /font-weight:\s*6\d\d/,
+    'Resume has a bold label, so primary differs from the outline action without colour')
   assert.match(css, /\.chat__recovery-action:active:not\(:disabled\)\s*\{\s*transform:\s*scale\(0\.97\)/,
     'the Resume button has :active press feedback')
 })

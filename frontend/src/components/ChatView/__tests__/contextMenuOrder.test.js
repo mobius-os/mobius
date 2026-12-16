@@ -73,7 +73,7 @@ test('chat summary window shows each note layer under its own name', () => {
 
   assert.match(viewer, /summary: data\.chat_summary \|\| ''/)
   assert.match(viewer, /digest: data\.chat_digest \|\| ''/)
-  assert.match(viewer, /<h3>Chat summary<\/h3>[\s\S]*?state\.layers\.summary[\s\S]*?<h3>Full digest<\/h3>[\s\S]*?state\.layers\.digest/)
+  assert.match(viewer, /<h3>Chat summary<\/h3>[\s\S]*?state\.layers\.summary[\s\S]*?<h3>Journal<\/h3>[\s\S]*?state\.layers\.digest/)
 })
 
 
@@ -84,4 +84,11 @@ test('agent context inspector is centered inside its owning chat', () => {
   assert.match(overlayCss, /position:\s*absolute/)
   assert.doesNotMatch(overlayCss, /position:\s*fixed/)
   assert.match(chatCss, /position:\s*relative/)
+})
+
+test('the Brain menu leads with Files or photos beside Slash commands', () => {
+  assert.match(composerSource, /composer-popover__row-title">Files or photos</)
+  assert.match(composerSource, /composer-popover__row-title">Slash commands</)
+  assert.doesNotMatch(composerSource, /Images, PDFs, code/)
+  assert.doesNotMatch(composerSource, /row-title">Attach files</)
 })

@@ -8,6 +8,9 @@ export const DRAWER_ROW_HEIGHT = 40
 export const drawerRowHeight = () => dpx(DRAWER_ROW_HEIGHT, { even: true })
 export const DRAWER_ROW_OVERSCAN = 8
 export const DRAWER_INITIAL_WINDOW_ROWS = 48
+// The chat list is paged; ask for more while this many loaded rows remain
+// below the rendered window, so the next page lands before the owner gets there.
+export const DRAWER_LOAD_AHEAD_ROWS = 24
 
 function boundedTotal(total) {
   return Math.max(0, Number.isFinite(total) ? Math.floor(total) : 0)
@@ -16,6 +19,11 @@ function boundedTotal(total) {
 export function initialDrawerRowWindow(total) {
   const count = boundedTotal(total)
   return { start: 0, end: Math.min(count, DRAWER_INITIAL_WINDOW_ROWS) }
+}
+
+/** Whether the rendered window is close enough to the loaded end to load more. */
+export function drawerRowWindowNearsEnd(window, total) {
+  return (window?.end ?? 0) >= boundedTotal(total) - DRAWER_LOAD_AHEAD_ROWS
 }
 
 export function clampDrawerRowWindow(window, total) {

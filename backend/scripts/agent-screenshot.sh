@@ -689,7 +689,15 @@ fi
 # after startup and recycle it when they do not match the requested width.
 # The daemon resolves the executable from its own working directory, so the
 # wrapper path must be absolute.
+#
+# The switch is exported only to this helper's own process. The turn exports
+# the identity matching the owner's viewport (chat.py
+# desktop_pointer_browser_env), so a VIEWPORT_WIDTH override that crosses
+# 1024 relaunches the shared session browser here, and the caller's next raw
+# agent-browser command relaunches it back on a blank page. A child cannot
+# change its caller's environment, so name the identity the caller must use.
 WRAPPER_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/chrome-desktop-pointer.sh"
+CALLER_EXECUTABLE="${AGENT_BROWSER_EXECUTABLE_PATH:-}"
 if [ "$VIEWPORT_WIDTH" -lt 1024 ] && [ "${AGENT_BROWSER_EXECUTABLE_PATH:-}" = "$WRAPPER_PATH" ]; then
   export AGENT_BROWSER_EXECUTABLE_PATH="${MOBIUS_SCREENSHOT_REAL_BROWSER:-}"
   unset MOBIUS_SCREENSHOT_REAL_BROWSER
@@ -709,6 +717,10 @@ if [ "$VIEWPORT_WIDTH" -ge 1024 ] && [ -x "$WRAPPER_PATH" ] \
     export MOBIUS_SCREENSHOT_REAL_BROWSER="$REAL_BROWSER"
     export AGENT_BROWSER_EXECUTABLE_PATH="$WRAPPER_PATH"
   fi
+fi
+if [ "${AGENT_BROWSER_EXECUTABLE_PATH:-}" != "$CALLER_EXECUTABLE" ]; then
+  printf 'agent-screenshot.sh: this %spx-wide capture launches the session browser as AGENT_BROWSER_EXECUTABLE_PATH=%s; give your own agent-browser commands that same value while you work at this width, or the next one relaunches the browser on a blank page\n' \
+    "$VIEWPORT_WIDTH" "${AGENT_BROWSER_EXECUTABLE_PATH:-<unset>}" >&2
 fi
 
 # One chat can host parallel agents, but its browser commands target one
@@ -843,10 +855,15 @@ fi
 # The URL can canonicalize before the replacement document has committed.
 # Applying device metrics during that gap reports success on the outgoing page,
 # then the newly-created shell page falls back to Chromium's default viewport.
-# Wait on browser paint ownership before configuring the final page.
+# Wait on browser paint ownership before configuring the final page. A hidden
+# page (a background tab, for example one left over from an earlier fixture,
+# or a minimized window) never paints: Chromium records no
+# first-contentful-paint, runs no animation frames and blocks screenshots. So
+# a committed hidden document passes this gate, and the page-state probe below
+# handles it before anything that needs a painting page.
 BROWSER_PHASE="target initial paint"
 if ! browser_wait --fn \
-  "document.readyState === 'complete' && performance.getEntriesByName('first-contentful-paint').length > 0" \
+  "document.readyState === 'complete' && (document.visibilityState === 'hidden' || performance.getEntriesByName('first-contentful-paint').length > 0)" \
   >/dev/null; then
   die "target document did not finish its initial paint"
 fi
@@ -899,20 +916,33 @@ SHELL_SETTLED_EXPR=""
 # capture within its command budget on slow servers.
 BROWSER_PHASE="page and pointer capabilities"
 PAGE_STATE="$(browser_eval_retry \
-  "[document.querySelector('body > iframe#app') !== null && document.querySelector('body > #status') !== null, matchMedia('(hover: hover)').matches]" \
+  "[document.querySelector('body > iframe#app') !== null && document.querySelector('body > #status') !== null, matchMedia('(hover: hover)').matches, document.visibilityState === 'hidden']" \
   || true)"
-read -r PUBLIC_APP_PAGE HOVER_STATE <<<"$(printf '%s' "$PAGE_STATE" | python3 -c '
+read -r PUBLIC_APP_PAGE HOVER_STATE PAGE_HIDDEN <<<"$(printf '%s' "$PAGE_STATE" | python3 -c '
 import json, sys
 try:
   values = json.load(sys.stdin)
-  assert isinstance(values, list) and len(values) == 2
+  assert isinstance(values, list) and len(values) == 3
   assert all(isinstance(value, bool) for value in values)
   print(*(str(value).lower() for value in values))
 except (ValueError, AssertionError):
-  print("unknown unknown")
+  print("unknown unknown unknown")
 ')"
 if [ "$PUBLIC_APP_PAGE" = unknown ]; then
   die "browser could not verify page and pointer capabilities"
+fi
+# A hidden page cannot be captured, and no readiness signal changes that. A
+# normal capture owns its page, so it relaunches the browser once; a
+# current-page capture keeps the prepared page and says how to bring it back.
+if [ "$PAGE_HIDDEN" = true ]; then
+  if [ "$CURRENT_PAGE" -eq 1 ]; then
+    die "the prepared page is hidden (a background tab or minimized window), so it cannot paint; run \`agent-browser tab list\`, close the other tabs with \`agent-browser tab close <id>\`, select this page with \`agent-browser tab <id>\`, then capture again; if it is still hidden, open and prepare the page again"
+  elif [ "$SCREENSHOT_RECOVERY_COUNT" -eq 0 ]; then
+    echo "agent-screenshot.sh: the target page is hidden (a background tab or minimized window); restarting this chat's isolated browser session once" >&2
+    restart_capture_once || die "the hidden browser page could not be reset"
+  else
+    die "the target page stayed hidden after one browser-session restart, so it cannot paint"
+  fi
 fi
 EXPECTED_HOVER=false
 if [ "$VIEWPORT_WIDTH" -ge 1024 ] && [ -n "${MOBIUS_SCREENSHOT_REAL_BROWSER:-}" ]; then

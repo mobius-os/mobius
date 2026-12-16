@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, defer
 from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
-  app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
+  app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
@@ -954,6 +954,7 @@ async def install_app(
     update_app_id=body.update_app_id,
     reviewed_upstream_commit=body.reviewed_upstream_commit,
     github_sign_in=github_sign_in,
+    accept_history_restart=body.accept_history_restart,
   )
   app = result.app
   mode = result.mode
@@ -1965,6 +1966,15 @@ async def update_candidate_preview(
       _, pending_state = await settled.run_settled(
         _read_pending_update, repo, app_id,
       )
+      trusted_origin = await settled.run_settled(
+        install.trusted_catalog_checkout,
+        installed_manifest_url, repo, fetch_manifest_url,
+        candidate.manifest.get("id"),
+      )
+      history_restart = await settled.run_settled(
+        install.candidate_history_restart,
+        repo, candidate.commit, trusted_origin=trusted_origin,
+      )
     except HTTPException:
       raise
     except install.PackageTooLarge as exc:
@@ -1998,6 +2008,7 @@ async def update_candidate_preview(
     upstream_diff=upstream_diff,
     source_digest=candidate.source_digest,
     pending_update_state=pending_state or "none",
+    history_restart=install.history_restart_out(history_restart),
   )
 
 
@@ -3726,6 +3737,8 @@ async def delete_app(
       resolved_source = _resolve_app_source_dir(app_source_dir)
       async with fs_locks.source_dir_lock(str(resolved_source)):
         await settled.run_settled(_drop_cron_only, resolved_source)
+      # The deleted app's schedule is not active: recovery starts a new interval.
+      cron_activation.clear_activation(app_cron.schedule_state_dir(app_id))
     except Exception:
       log.exception(
         "App %s was deleted but its source cron could not be disabled",

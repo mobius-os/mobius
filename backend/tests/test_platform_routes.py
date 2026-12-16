@@ -8,7 +8,7 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control
+from app import deployment_control, platform_update
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -709,7 +709,7 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   first = client.get("/api/platform/auto-update", headers=auth).json()
   assert first["schedule"]["enabled"] is False
   assert first["next_run"] is None
-  assert len(first["activity_by_hour"]) == 24
+  assert "activity_by_hour" not in first
 
   saved = client.put("/api/platform/auto-update", headers=auth, json={
     **first["schedule"], "enabled": True, "timezone": "Europe/Berlin",
@@ -717,6 +717,24 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   assert saved.status_code == 200
   assert saved.json()["schedule"]["enabled"] is True
   assert saved.json()["next_run"] is not None
+
+
+def test_a_form_that_still_declines_a_choice_cannot_turn_the_schedule_on(
+  client, auth, tmp_path, monkeypatch,
+):
+  # A tab still running the old Settings sends the choices it offered; an
+  # owner's "wait for me" never saves a schedule that now does both.
+  monkeypatch.setattr(
+    "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",
+  )
+  response = client.put("/api/platform/auto-update", headers=auth, json={
+    "enabled": True, "frequency": "daily", "timezone": "Europe/Berlin",
+    "container": "ask", "on_conflict": "stop",
+  })
+
+  assert response.status_code == 200
+  assert response.json()["schedule"]["enabled"] is False
+  assert response.json()["next_run"] is None
 
 
 def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_path, monkeypatch):
@@ -727,3 +745,45 @@ def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_pat
     "enabled": True, "timezone": "Mars/Olympus",
   })
   assert response.status_code == 422
+
+
+def test_release_channel_is_main_until_the_owner_chooses(client, auth, tmp_path, monkeypatch):
+  monkeypatch.setattr("app.platform_channel.STATE_PATH", tmp_path / "channel.json")
+  chosen = []
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.set_release_channel", chosen.append,
+  )
+  assert client.get("/api/platform/channel").status_code == 401
+  assert client.put("/api/platform/channel", json={"channel": "stable"}).status_code == 401
+
+  assert client.get("/api/platform/channel", headers=auth).json() == {"channel": "main"}
+
+  saved = client.put("/api/platform/channel", headers=auth, json={"channel": "stable"})
+
+  assert saved.status_code == 200
+  assert saved.json() == {"channel": "stable"}
+  assert chosen == ["stable"]
+  unknown = client.put("/api/platform/channel", headers=auth, json={"channel": "beta"})
+  assert unknown.status_code == 422
+  assert chosen == ["stable"]
+
+  # A record that cannot be read names no channel; choosing again repairs it.
+  (tmp_path / "channel.json").write_text("not json")
+  assert client.get("/api/platform/channel", headers=auth).json() == {"channel": None}
+
+
+def test_a_refused_channel_switch_says_why(client, auth, monkeypatch):
+  def refuse(_channel):
+    raise platform_update.PlatformUpdateError("channel_switch_update_in_progress")
+
+  monkeypatch.setattr("app.routes.platform.platform_update.set_release_channel", refuse)
+
+  response = client.put("/api/platform/channel", headers=auth, json={"channel": "stable"})
+
+  assert response.status_code == 409
+  assert response.json()["detail"] == {
+    "code": "channel_switch_update_in_progress",
+    "message": (
+      "An update is in progress. Finish or cancel it before changing the release channel."
+    ),
+  }

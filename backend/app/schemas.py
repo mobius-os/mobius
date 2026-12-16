@@ -90,6 +90,13 @@ class InstallPassRedeemRequest(BaseModel):
   slug: str = Field(min_length=1, max_length=128)
 
 
+class DesktopSignInRedeemRequest(BaseModel):
+  # The opaque one-use pass the desktop app carries into the workspace window.
+  # ``pass`` is a Python keyword, so the field is ``pass_`` behind that alias.
+  model_config = ConfigDict(populate_by_name=True)
+  pass_: str = Field(min_length=1, max_length=512, alias="pass")
+
+
 # Declared storage-access level. Used on two sides of the same coin:
 #   cross_app_access  — what THIS app's token can do against others
 #   share_with_apps   — what others can do against THIS app
@@ -510,6 +517,21 @@ class AppInstall(BaseModel):
     max_length=64,
     pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
   )
+  # The owner's explicit choice to adopt a release whose publisher restarted
+  # the app's history (install's ``upstream_history_restarted`` refusal).
+  # Honoured only for this exact reviewed update; local edits are then
+  # replayed with the previously installed upstream as the merge base.
+  accept_history_restart: bool = False
+
+  @model_validator(mode="after")
+  def history_restart_needs_reviewed_commit(self):
+    if self.accept_history_restart and (
+      self.update_app_id is None or self.reviewed_upstream_commit is None
+    ):
+      raise ValueError(
+        "accept_history_restart needs update_app_id and reviewed_upstream_commit.",
+      )
+    return self
 
 
 class AppPreviewOut(BaseModel):
@@ -607,19 +629,31 @@ class AppScheduleUpdate(BaseModel):
   occurrence. Ambiguous times run once at their first occurrence; nonexistent
   times run at the first valid minute after the gap. Without ``timezone``,
   ``cron`` is interpreted in the server's local timezone as before.
+  Send only ``paused`` to keep the current cadence and change whether it runs.
+  A cadence edit that omits ``paused`` leaves the current pause state alone.
   """
 
-  cron: str
+  cron: str | None = None
   job: str | None = None
   timezone: str | None = None
+  paused: StrictBool | None = None
+
+  @model_validator(mode="after")
+  def require_cadence_or_pause_change(self):
+    if self.cron is None and (
+      self.paused is None or self.job is not None or self.timezone is not None
+    ):
+      raise ValueError("Provide a cron expression, or only the paused state.")
+    return self
 
 
 class AppScheduleOut(BaseModel):
   """Read-only metadata for an installed app's recurring cron job.
 
-  ``cron`` is always the live crontab cadence. For an IANA-owned schedule it
-  is the every-minute gate; ``timezone``/``zone_cron`` carry the durable wall
-  clock identity. ``server_timezone`` is the server clock's own IANA identity.
+  ``cron`` is the declared crontab cadence (not installed when paused). For an
+  IANA-owned schedule it is the every-minute gate; ``timezone``/``zone_cron``
+  carry the durable wall clock identity. ``server_timezone`` is the server
+  clock's own IANA identity.
   """
 
   id: int
@@ -631,6 +665,14 @@ class AppScheduleOut(BaseModel):
   timezone: str | None = None
   zone_cron: str | None = None
   server_timezone: str = "UTC"
+  paused: bool = False
+
+
+class HistoryRestartOut(BaseModel):
+  """A publisher's restart of an app's history, as an update shows it."""
+
+  declared: bool
+  reason: str | None = None
 
 
 class UpdateCandidatePreviewOut(BaseModel):
@@ -652,6 +694,10 @@ class UpdateCandidatePreviewOut(BaseModel):
   pending_update_state: Literal[
     "none", "needs_resolution", "replay_pending", "unknown",
   ] = "none"
+  # Set when the candidate does not continue the recorded upstream history:
+  # Apply then refuses with ``upstream_history_restarted`` unless the owner
+  # accepts the restart (``AppInstall.accept_history_restart``).
+  history_restart: HistoryRestartOut | None = None
 
 
 class UpdateCandidateRejection(BaseModel):
@@ -769,7 +815,7 @@ class ChatStopRequest(BaseModel):
 # One effort vocabulary for owner and app-attributed chat configuration.
 AgentEffort = Literal[
   "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-  "ultracode",
+  "persistent", "ultracode",
 ]
 
 
@@ -786,7 +832,8 @@ class AgentSettingsOverride(BaseModel):
   #   Codex `ReasoningEffort` (openai-codex): none, minimal, low,
   #     medium, high, xhigh — and, since rust-v0.145.0-alpha.13, a
   #     forgiving `str` enum that also accepts the efforts newer models
-  #     advertise (gpt-5.6-sol: max, ultra) instead of rejecting them.
+  #     advertise (gpt-5.6-sol: max, ultra; gpt-6.3-astra: persistent)
+  #     instead of rejecting them.
   #     The picker scopes which values it actually offers per model.
   #   Claude `EffortLevel` (claude-agent-sdk): low, medium, high,
   #     xhigh, max (xhigh + max are Opus-tier only).
@@ -919,6 +966,9 @@ class OwnerRequestAnswers(BaseModel):
 class RestartRequestPress(BaseModel):
   model_config = ConfigDict(extra="forbid")
   revision: int
+  # The reply the block is pinned at, sent only while pinned; validated like
+  # an answer's (`validated_answer_site`).
+  answer_site_run_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class OwnerRequestShown(BaseModel):

@@ -86,9 +86,12 @@ export function _validateSavedMode(saved, messages, scrollEl) {
  *                                          — cannot resolve yet; keep waiting
  *   { action: 'commit', mode, resolved, savedPresent }
  *                                          — concrete restore coordinate
+ *   A same-chat mode flip's live tail also sets `liveTailHandoff`, so the
+ *   caller can hand over live follow that an ordinary restore never grants.
  */
-export function entryRestoreDecision({ mode, saved, messages, scrollEl, phase }) {
-  const savedPresent = !!saved
+export function entryRestoreDecision({ mode, saved, handoffMode, messages, scrollEl, phase }) {
+  const coordinate = handoffMode || saved
+  const savedPresent = !!coordinate
   const restorePhase = phase === 'cache-validating'
     || phase === 'cached'
     || phase === 'stream-catchup'
@@ -96,10 +99,17 @@ export function entryRestoreDecision({ mode, saved, messages, scrollEl, phase })
   if (mode?.kind !== 'INITIAL' || !restorePhase) {
     return { action: 'idle', resolved: false, savedPresent }
   }
-  if (readingLayoutPending(scrollEl)) {
+  if (readingLayoutPending(scrollEl)
+      || (handoffMode?.kind === 'ANCHOR_AT' && !_anchorRow(scrollEl, handoffMode.key))) {
+    // A parked chat can still be marked ready for an entirely different
+    // message window. The captured anchor must arrive before it can reveal.
     return { action: 'wait', resolved: false, savedPresent }
   }
-  const restored = _validateSavedMode(saved, messages, scrollEl)
+  const restored = _validateSavedMode(coordinate, messages, scrollEl)
+  // Unlike a durable restore, a same-chat mode flip hasn't left the live tail.
+  if (handoffMode?.kind === 'FOLLOW_BOTTOM' && restored.kind !== 'INITIAL') {
+    return { action: 'commit', mode: handoffMode, resolved: true, savedPresent, liveTailHandoff: true }
+  }
   // No addressable row yet — revealing now would strand the reader at the top.
   if (restored.kind === 'INITIAL') {
     return { action: 'wait', resolved: false, savedPresent }

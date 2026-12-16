@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event
 
 from app import models, transcript_rows as rows
 from app.chat_writer import create_chat
@@ -50,12 +50,12 @@ def test_append_and_update_never_rewrite_other_rows(db):
   updates = [(sql, params) for sql, params in statements if sql.startswith("UPDATE chat_messages")]
   assert len(updates) == 1
   assert "edited" in str(updates[0][1])
-  # The commit's one mirror statement rewrites the legacy value in SQLite.
-  assert sum(sql.startswith("UPDATE chats SET messages") for sql, _ in statements) == 1
+  # The commit updates only the chat's small scalars, never a transcript value.
+  assert sum(sql.startswith("UPDATE chats SET has_messages") for sql, _ in statements) == 1
   assert rows.at(db, chat, 0)["content"] == "x" * 200_000
 
 
-def test_changed_rows_mirror_and_flags_rollback_together(db):
+def test_changed_rows_and_flags_rollback_together(db):
   chat = seed(db, messages=[{"role": "user", "content": "before"}])
   rows.update_at(db, chat, 0, {"role": "assistant", "blocks": [{"type": "question"}]})
   rows.append(db, chat, {"role": "user", "content": "not committed"})
@@ -63,8 +63,6 @@ def test_changed_rows_mirror_and_flags_rollback_together(db):
   db.rollback()
   assert rows.count(db, chat) == 1
   assert rows.at(db, chat, 0) == {"role": "user", "content": "before"}
-  assert db.execute(text("SELECT messages FROM chats WHERE id = :id"), {"id": chat.id}).scalar() \
-    == '[{"role": "user", "content": "before"}]'
 
 
 def test_duplicate_ids_and_trailing_adoption_keep_old_matching_rules(db):
@@ -88,7 +86,6 @@ def test_metadata_preserves_both_anchor_identities_and_timestamp_type(db):
   assert projected["ts"] == 4.5
 
 
-@pytest.mark.converted_chats  # A converted chat's row-path query shape.
 def test_bounded_window_does_not_hydrate_earlier_bodies(db):
   chat = seed(db, messages=[{"role": "user", "content": "x" * 50_000, "ts": i} for i in range(100)])
   statements = []
