@@ -36,7 +36,7 @@ exit below as its only network, and the guest limits. An app Apply from a
 linked app's project still runs as the backend user, so an agent in a shared
 project on an app's source folder can read it but not change it, and Apply
 publishes members' edits there only once the owner has seen and confirmed
-them (``source_is_confined``).
+them (``source_memberships_ended``).
 
 ``packages`` is a Projects-only tool, not one of the app tools
 (``agent_roles.TOOLS``): an app cannot declare it. It gives the room a second
@@ -99,17 +99,31 @@ def is_confined(db: Any, project: Any) -> bool:
   return query.first() is not None
 
 
-def source_is_confined(db: Any, source_dir: Any) -> bool:
-  """Whether a confined project works on this folder, so its files may hold
-  edits from people other than the owner."""
+def source_memberships_ended(db: Any, source_dir: Any) -> list[Any]:
+  """When each member of a project on this folder last could edit it: None
+  while they still can, else when they were removed or the project deleted.
+
+  Unlike ``is_confined``, trusting the project again does not end anything
+  here: it trusts agents and Git settings, while a member's edits stay
+  unbuilt in the folder until the next Apply."""
   from pathlib import Path
   from app import models
   from app.routes.projects import _project_root
   root = Path(source_dir).resolve()
-  return any(
-    _project_root(project) == root and is_confined(db, project)
+  projects = {
+    str(project.id): project.deleted_at
     for project in db.query(models.Project).all()
+    if _project_root(project) == root
+  }
+  if not projects:
+    return []
+  rows = db.query(models.ProjectMember.project_id, models.ProjectMember.revoked_at).filter(
+    models.ProjectMember.project_id.in_(list(projects)),
   )
+  return [
+    min((at for at in (revoked_at, projects[project_id]) if at is not None), default=None)
+    for project_id, revoked_at in rows
+  ]
 
 
 def trust(db: Any, project: Any) -> None:

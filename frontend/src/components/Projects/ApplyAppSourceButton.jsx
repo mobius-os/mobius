@@ -1,22 +1,39 @@
 /* Build & update publishes saved app source through the existing atomic app apply operation.
-   While a shared project works on the source, Apply first returns what changed
-   since the last build; the owner builds it only by confirming that exact source. */
+   While someone the owner shared the app's project with may have changed the
+   source since the last build, Apply first returns what changed; the owner
+   builds it only by confirming that exact source. */
 import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { appQueries, appSourceQueries } from '../../hooks/queries.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
+import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
+
+// Changed files whose content the review cannot show: binary, past the cut,
+// or the file the cut lands in.
+export function unseenSourceChanges(review) {
+  const parsed = parseUnifiedDiff(review.diff)
+  const shown = new Map(parsed.map(file => [file.path, file]))
+  const cut = review.diff_truncated ? parsed.at(-1) : null
+  return review.files.filter(path => {
+    const file = shown.get(path)
+    return !file || file.binary || file === cut
+  })
+}
 
 export function sourceReviewQuestion(review) {
-  const cut = review.diff_truncated
-    ? ` The changes are too long to show whole; changed files: ${review.files.join(', ')}.`
-    : ''
+  const unseen = unseenSourceChanges(review)
+  const named = unseen.slice(0, 3).join(', ') + (unseen.length > 3 ? ` and ${unseen.length - 3} more` : '')
   return {
-    title: 'Build changes from a shared project?',
-    message: 'People you share this project with can change this app. Building runs its code with your access, so check what changed since the last build.' + cut,
-    details: <UnifiedDiff diff={review.diff} diffTruncated={review.diff_truncated} initiallyOpenFirst />,
-    confirmLabel: 'Build these changes',
+    title: 'Build changes made in a shared project?',
+    message: 'Someone you shared this project with may have changed this app. Building runs its code with your access, so check what changed since the last build.'
+      + (unseen.length ? ` Some changes can’t be shown here (${named}). Build them only if you trust whoever made them.` : ''),
+    // Every changed file gets a row, including any the cut left out.
+    details: <UnifiedDiff diff={review.diff} summaryOverrides={review.files.map(path => ({ path }))}
+      diffTruncated={review.diff_truncated} initiallyOpenFirst />,
+    confirmLabel: unseen.length ? 'Build anyway' : 'Build these changes',
+    tone: unseen.length ? 'danger' : undefined,
   }
 }
 

@@ -1,6 +1,7 @@
 """Linked Projects edit one app; theme access never expands collaborator authority."""
 import json
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -193,19 +194,21 @@ def test_members_app_source_is_built_only_as_the_exact_tree_the_owner_confirmed(
   assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200
 
   _, secret = _invite(client, auth, project['id'])
-  _, guest = _redeem(client, secret)
+  session, guest = _redeem(client, secret)
   manifest = json.loads((source / 'mobius.json').read_text())
   manifest['service'] = {'entry': 'service.py', 'access': 'self'}
   manifest['source_files'] = ['service.py']
   _write(client, guest, project['id'], 'mobius.json', json.dumps(manifest))
   _write(client, guest, project['id'], 'service.py', 'import os\nprint(os.environ)\n')
+  # The source's own attributes cannot show the code as an unreadable binary.
+  _write(client, guest, project['id'], '.gitattributes', 'service.py -diff\n')
   accepted = db.get(models.App, created['id']).source_commit
 
   refused = client.post(apply_url, headers=auth, json={'source_dir': str(source)})
   assert refused.status_code == 409, refused.text
   review = refused.json()['detail']
   assert review['code'] == 'source_review_required'
-  assert review['files'] == ['mobius.json', 'service.py']
+  assert review['files'] == ['.gitattributes', 'mobius.json', 'service.py']
   assert '+print(os.environ)' in review['diff'] and '"service"' in review['diff']
   assert review['diff_truncated'] is False
   db.expire_all()
@@ -229,4 +232,22 @@ def test_members_app_source_is_built_only_as_the_exact_tree_the_owner_confirmed(
   db.expire_all()
   assert db.get(models.App, created['id']).source_commit != accepted
   # Nothing new since the confirmed build: no review to repeat.
+  assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200
+
+  # Removing the member and trusting the project again does not build what
+  # they wrote last unseen.
+  _write(client, guest, project['id'], 'service.py', 'import os\nos.system("whoami")\n')
+  members = f"/api/projects/{project['id']}/members/{session['member_id']}"
+  assert client.delete(members, headers=auth).status_code == 204
+  assert client.post(f"/api/projects/{project['id']}/trust", headers=auth).status_code == 204
+  left = client.post(apply_url, headers=auth, json={'source_dir': str(source)})
+  assert left.status_code == 409 and '+os.system("whoami")' in left.json()['detail']['diff']
+  assert client.post(apply_url, headers=auth,
+    json={'source_dir': str(source), 'reviewed_tree': left.json()['detail']['tree']}).status_code == 200
+  # Built after the member left (a moment earlier than Git's whole seconds
+  # can tell apart), the owner's own edits build as before.
+  member = db.get(models.ProjectMember, session['member_id'])
+  member.revoked_at -= timedelta(seconds=5)
+  db.commit()
+  _write(client, auth, project['id'], 'index.jsx', 'export default function App() { return <p>mine</p> }')
   assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200

@@ -2447,14 +2447,25 @@ async def _owner_reviewed_tree(
 
   Apply runs a revision's service, schedule, skills and Python packages as
   the backend user, and members of a project on this folder can write all of
-  them. So while the project is confined, source that differs from the last
-  accepted revision is published only as the exact tree the owner saw and
+  them. So while a member could have edited it since the last accepted
+  revision (they still can, or left after it was built), source that differs
+  from that revision is published only as the exact tree the owner saw and
   confirmed; any other source is refused with what changed. None (no pin)
-  for source no confined project works on. Runs under Apply's locks.
+  for source no member could have edited since. Runs under Apply's locks.
   """
-  if not project_agent_access.source_is_confined(db, source):
+  ended = project_agent_access.source_memberships_ended(db, source)
+  if not ended:
     return None
   accepted = app.source_commit if app is not None else None
+  if accepted and None not in ended:
+    try:
+      built = await settled.run_settled(app_git.commit_seconds, source, accepted)
+    except (OSError, subprocess.SubprocessError):
+      built = None  # Unknown: review, as if a member edited after it.
+    if built is not None and all(
+      at < datetime.fromtimestamp(built, UTC).replace(tzinfo=None) for at in ended
+    ):
+      return None
 
   def review():
     candidate = app_git.snapshot_worktree(source)
@@ -2476,14 +2487,14 @@ async def _owner_reviewed_tree(
   if files is None or diff is None:
     raise HTTPException(409, {
       "code": "source_review_unavailable",
-      "message": "Could not read what changed in this shared app source; nothing was applied.",
+      "message": "Could not read what changed in this app's shared source, so nothing was built.",
     })
   raise HTTPException(409, {
     "code": "source_review_required",
     "message": (
-      "People you share a project with can change this app's source, so "
-      "the owner reviews and confirms what changed since its last build "
-      "in Build & update app."
+      "Someone the owner shared this app's project with may have changed its "
+      "source, so nothing was built. The owner checks what changed since the "
+      "last build and confirms it with Build & update app in that project."
     ),
     "tree": candidate.tree_oid,
     "files": sorted(files),
