@@ -703,6 +703,15 @@ def _require_save_precondition(
     raise workspace_files.revision_required(path)
 
 
+def _too_large_to_keep(path: str) -> HTTPException:
+  return HTTPException(status_code=409, detail={
+    "code": "too_large_to_keep",
+    "message": f"{path} is too large to keep a copy of, so only the project owner can replace or delete it. "
+               "Nothing was changed.",
+    "path": path,
+  })
+
+
 async def _save_project_file(
   db: Session,
   project: models.Project,
@@ -749,7 +758,11 @@ async def _save_project_file(
         "path": path, "opened_revision": opened_revision,
       }) from None
   if outcome.result == project_mutations.REFUSED:
-    raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+    # Either the content is over the limit, or the file it would replace is
+    # too large to keep a copy of (``project_mutations``).
+    if len(content) > project_versions.MAX_VERSION_BYTES:
+      raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+    raise _too_large_to_keep(path)
   _publish_landed(db, project.id, [outcome])
   saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
   if outcome.content is not None:
@@ -3364,16 +3377,29 @@ async def delete_project_file(
           "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
           **({"current_path": exc.moved_to} if exc.moved_to else {}),
         }) from None
+      if outcomes[0].result == project_mutations.REFUSED:
+        raise _too_large_to_keep(path)
       _publish_landed(db, project.id, outcomes)
       return {"ok": True}
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
-    # A folder is removed whole, as before: nothing reads kept versions of
-    # files that no longer exist, and a dependency tree would only cost time
-    # under the lock and disk.
-    shutil.rmtree(target)
+    # Each file in the folder is kept and recorded through the write path,
+    # in a worker thread: a large folder must not stall the event loop.
+    actor, by = _change_actor(principal)
+    try:
+      outcomes = await settled.run_settled(
+        project_mutations.remove_folder, project_id=str(project.id), root=root, path=path,
+        actor_key=actor, display_name=by,
+      )
+    except project_mutations.TooLargeToKeep as exc:
+      raise _too_large_to_keep(exc.path) from None
+    if target.exists():
+      # A file in it changed meanwhile: that edit stays, and so does the folder.
+      _publish_landed(db, project.id, outcomes)
+      return {"ok": True}
     # Recorded under the lock, so the direct-edit watcher
-    # (``project_direct_edits``) never sees the removal unrecorded.
+    # (``project_direct_edits``) never sees the removal unrecorded. The
+    # broadcast names the folder once rather than every file in it.
     project.updated_at = now_naive_utc()
     change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
     db.commit()

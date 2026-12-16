@@ -16,7 +16,14 @@ source lock, by one rule:
   as the newer edit, both versions stay kept, and the person whose edit it
   replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
-  an edit of a file someone removed brings it back (``applied``).
+  an edit of a file someone removed brings it back (``applied``);
+- a member's change that would replace or remove a file too large to keep a
+  version of (``project_versions.MAX_VERSION_BYTES``; only a direct write
+  makes one) is ``refused``: nothing a member does is unrecoverable. The
+  owner and her agents may, as from her own terminal.
+
+A folder delete (``remove_folder``) is a changeset of its files' removals,
+so each is kept and recorded like a single delete.
 
 A change goes to its own path, unless the file it was made on was moved
 since: then it follows the file (``project_files.follow``), even when a new
@@ -38,6 +45,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -104,6 +112,22 @@ class AuthorMayNotWrite(Exception):
   def __init__(self, actor_key: str):
     super().__init__(f"{actor_key} may no longer edit this project")
     self.actor_key = actor_key
+
+
+class TooLargeToKeep(Exception):
+  """A member's folder delete would remove a file too large to keep a
+  version of: nothing of the folder is removed."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} is too large to keep a version of")
+    self.path = path
+
+
+def _may_lose(actor_key: str, target: Path) -> bool:
+  """Whether this author may replace or remove ``target`` (an existing
+  regular file). Any author may when its version can be kept; only the
+  owner and her agents when it is too large to keep."""
+  return not actor_key.startswith("member:") or os.lstat(target).st_size <= project_versions.MAX_VERSION_BYTES
 
 
 def _may_still_write(project_id: str, actor_key: str) -> bool:
@@ -182,6 +206,9 @@ def apply_changes(
     executable = current_executable if change.executable is None else change.executable
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
+    if current is not None and not _may_lose(actor_key, target):
+      plans.append((change, REFUSED, None))
+      continue
     base = change.opened_revision or change.base_revision
     if change.content is None:
       if current is None:
@@ -250,6 +277,42 @@ def apply_changes(
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
+
+
+# Dependency folders a package manager reinstalls: a folder delete removes
+# them without keeping a version of every file in them.
+REINSTALLED_DIRS = frozenset({"node_modules", "__pycache__", ".venv", "venv"})
+
+
+def remove_folder(
+  *, project_id: str, root: Path, path: str, actor_key: str, display_name: str,
+) -> list[Outcome]:
+  """Delete a folder: every file in it removed as one changeset, so each is
+  kept and recorded as a single delete is, then what remains removed
+  (reinstalled dependency folders, Git metadata, links, empty folders).
+  Should a file in it change meanwhile (only a direct write can), its edit
+  is ``kept`` and the folder stays, holding it. A member's delete of a
+  folder holding a file too large to keep raises ``TooLargeToKeep`` and
+  removes nothing. The caller holds the project's source lock."""
+  folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+  skipped = REINSTALLED_DIRS | workspace_files.GIT_METADATA_NAMES
+  changes: list[Change] = []
+  for at, dirs, files in os.walk(folder):
+    dirs[:] = [name for name in dirs if name not in skipped]
+    for name in files:
+      target = Path(at) / name
+      if name in skipped or target.is_symlink() or not target.is_file():
+        continue
+      file_path = target.relative_to(root).as_posix()
+      if not _may_lose(actor_key, target):
+        raise TooLargeToKeep(file_path)
+      changes.append(Change(path=file_path, content=None, base_revision=workspace_files.file_revision(target)))
+  _txn, outcomes = apply_changes(
+    project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
+  )
+  if all(outcome.result in (APPLIED, UNCHANGED) for outcome in outcomes):
+    shutil.rmtree(folder)
+  return outcomes
 
 
 def _exists(root: Path, path: str) -> bool:

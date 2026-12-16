@@ -167,20 +167,98 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
   assert project_versions.read(project_id, _rev("doomed\n")) == b"doomed\n"
 
 
-def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
-  """A folder delete keeps nothing: kept versions serve combining and
-  rollback of files that still exist, and copying a dependency tree would hold
-  the project's lock and spend disk on a delete."""
+def test_deleting_a_folder_keeps_every_file_in_it_and_records_each_removal(client, auth, db):
+  """A folder delete is a changeset of file deletes: each file (including
+  ones written directly, never through a route) is kept and named by its
+  ``path_deleted`` row, so the version store holds it like a single delete.
+  Only a reinstalled dependency tree is removed without keeping a copy."""
   project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "pages").mkdir(parents=True)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
   (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "pages" / "about.md").write_text("written directly\n")
   (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 200, response.text
   assert not (root / "web").exists()
-  [*_, last] = _rows(db, project_id)
-  assert (last.kind, last.path) == ("path_deleted", "web")
+  rows = _rows(db, project_id)
+  deleted = {row.path: row.base_revision for row in rows if row.kind == "path_deleted"}
+  assert deleted["web/index.html"] == _rev("<p>hi</p>\n")
+  assert deleted["web/pages/about.md"] == _rev("written directly\n")
+  assert "web" in deleted and (rows[-1].kind, rows[-1].path) == ("path_deleted", "web")
+  assert project_versions.read(project_id, _rev("<p>hi</p>\n")) == b"<p>hi</p>\n"
+  assert project_versions.read(project_id, _rev("written directly\n")) == b"written directly\n"
   assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
+
+
+def test_a_folder_delete_runs_off_the_event_loop(client, auth, db, monkeypatch):
+  import asyncio
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  on_loop = []
+  real = pm.remove_folder
+
+  def spy(**kwargs):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "remove_folder", spy)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 200, response.text
+  assert on_loop == [False]
+
+
+def test_a_folder_delete_that_cannot_keep_a_copy_is_refused_and_changes_nothing(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "too_large_to_keep"
+  assert response.json()["detail"]["path"] == "media/clip.bin"
+  assert (root / "media" / "notes.md").read_text() == "small\n"
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert len(_rows(db, project_id)) == before
+
+
+def test_the_owner_may_delete_a_folder_holding_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+
+
+def test_a_member_may_not_delete_or_replace_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "clip.bin").write_bytes(b"x" * 64)
+  current = hashlib.sha256(b"x" * 64).hexdigest()
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  deleted = client.delete(f"/api/projects/{project_id}/file?path=clip.bin", headers=mo)
+  assert deleted.status_code == 409, deleted.text
+  assert deleted.json()["detail"]["code"] == "too_large_to_keep"
+  replaced = client.put(
+    f"/api/projects/{project_id}/file?path=clip.bin", headers=mo,
+    json={"content": "y", "expected_revision": current},
+  )
+  assert replaced.status_code == 409, replaced.text
+  assert replaced.json()["detail"]["code"] == "too_large_to_keep"
+  assert (root / "clip.bin").read_bytes() == b"x" * 64
+  # The owner (whose disk it is) still may.
+  _txn, [outcome] = _apply(db, project_id, pm.Change(path="clip.bin", content=None, base_revision=current))
+  assert outcome.result == pm.APPLIED and not (root / "clip.bin").exists()
 
 
 # -- the gate's rule for edits made from an older version ----------------------------
