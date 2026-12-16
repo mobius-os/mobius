@@ -163,10 +163,11 @@ test('the field and Brain share one see-through frost and one lift that only its
   assert.match(indexCss, /\.drawer, \.chat__input-row \{\s*--composer-fill: color-mix\(in srgb, var\(--surface-2\) \d+%, transparent\);/,
     'the composer and a selected drawer row share one frosted pigment')
   assert.ok(shared.split('\n').includes('  backdrop-filter: blur(var(--composer-backdrop-blur));'))
-  // Strong enough to dissolve chat text behind into a wash; a light blur leaves
-  // a smeared ghost that makes the glyph and typed words look blurred.
+  // The chat text behind the field stays readable: a hairline blur only softens
+  // its edges, and the tint is the page colour so it dims that text.
   const blur = Number(css.match(/--composer-backdrop-blur: (\d+(?:\.\d+)?)px;/)?.[1])
-  assert.ok(blur >= 12, `composer blur ${blur}px is too light`)
+  assert.ok(blur > 0 && blur <= 1, `composer blur ${blur}px hides the text behind the field`)
+  assert.match(shared, /--composer-fill: color-mix\(in srgb, var\(--bg\) 60%, transparent\);/)
   // Desktop pointers carry the tint only: under the shell zoom Chrome drew
   // ghost copies of nearby buttons with a backdrop filter on.
   const sharedAt = css.indexOf('.chat__pill,\n.chat__plus {\n  --composer-shadow-color:')
