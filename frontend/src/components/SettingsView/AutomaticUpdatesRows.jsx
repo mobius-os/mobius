@@ -1,6 +1,7 @@
 /** The automatic update rows in the Updates card: the schedule and the last run, and one Schedule button that opens the choices in a small panel. */
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { lastRunSummary, runDateLabel, scheduleRule } from '../../lib/platformAutoUpdate.js'
+import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import useAutomaticUpdates from './useAutomaticUpdates.js'
 import AutomaticUpdatesForm from './AutomaticUpdatesForm.jsx'
 import './AutomaticUpdates.css'
@@ -28,6 +29,8 @@ export default function AutomaticUpdatesRows({ active }) {
   const { view, error, savedAt, save } = useAutomaticUpdates({ active })
   const panelId = useId()
   const [open, setOpen] = useState(false)
+  const panelRef = useRef(null)
+  useEffect(() => open ? guardDismissTap(panelRef.current) : undefined, [open])
   return <>
     <hr className="platform-updates__rule" />
     <dl className="platform-updates__versions">
@@ -37,7 +40,7 @@ export default function AutomaticUpdatesRows({ active }) {
     {open && <span className="auto-update__dim" aria-hidden="true" />}
     <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open}
       className="settings__btn settings__btn--outline settings__btn--sm auto-update__open">Schedule</button>
-    <div id={panelId} popover="auto" className="auto-update__panel" aria-label="Automatic updates"
+    <div ref={panelRef} id={panelId} popover="auto" className="auto-update__panel" aria-label="Automatic updates"
       onToggle={event => setOpen(event.newState === 'open')}>
       {view && <AutomaticUpdatesForm view={view} save={save} />}
       {view && error && <p className="auto-update__error" role="alert">{error}</p>}

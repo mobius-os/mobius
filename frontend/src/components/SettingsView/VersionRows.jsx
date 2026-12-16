@@ -1,5 +1,6 @@
 /** The Version rows in the Updates card: the release channel with a Change panel, and the local changes with a read-only view of them. */
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import {
   CHANNEL_SWITCH_HINT, RELEASE_CHANNELS, STABLE_NOT_HOSTED,
   channelWaitNote, localChangesSummary, versionSummary,
@@ -46,6 +47,8 @@ export function VersionRowsView({ view, loadError, error, saving, choose, clearE
   const [open, setOpen] = useState(false)
   const [showChanges, setShowChanges] = useState(false)
   const changesRef = useRef(null)
+  const panelRef = useRef(null)
+  useEffect(() => open ? guardDismissTap(panelRef.current) : undefined, [open])
   const note = channelWaitNote(view)
   function toggle(event) {
     const isOpen = event.newState === 'open'
@@ -68,7 +71,7 @@ export function VersionRowsView({ view, loadError, error, saving, choose, clearE
     )}
     {note && <p className="release-channel__note">{note}</p>}
     {open && <span className="auto-update__dim" aria-hidden="true" />}
-    <div id={panelId} popover="auto" className="auto-update__panel" aria-label="Release channel" onToggle={toggle}>
+    <div ref={panelRef} id={panelId} popover="auto" className="auto-update__panel" aria-label="Release channel" onToggle={toggle}>
       {view && <ChannelForm key={opened} view={view} saving={saving} error={error} onChoose={choose} />}
     </div>
     {showChanges && view?.local && (
