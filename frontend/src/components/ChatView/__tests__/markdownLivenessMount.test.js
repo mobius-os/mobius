@@ -3,6 +3,8 @@
    only toggles the streaming cursor, never the markdown tree under it. */
 import { after, afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { act } from 'react'
+import DOMPurify from 'dompurify'
 import { h, mount, unmountAll } from './mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
@@ -54,3 +56,29 @@ for (const [label, msg] of [['block', blockMessage], ['plain-content', plainMess
     assert.equal(cursor(), 0, 'the cursor leaves when the answer settles')
   })
 }
+
+// The fake DOM cannot host DOMPurify; highlighted code passes through.
+DOMPurify.sanitize ??= html => html
+
+test('a visual followed by tool activity stays code until the whole reply settles', async () => {
+  const visual = { kind: 'flow', title: 'Steps', steps: [
+    { label: 'Input', detail: 'Start here.' }, { label: 'Output', detail: 'End here.' },
+  ] }
+  const msg = {
+    role: 'assistant',
+    id: 'reply-visual',
+    blocks: [
+      { type: 'text', content: ['```mobius-visual', JSON.stringify(visual), '```'].join('\n') },
+      { type: 'tool', tool: 'WebSearch', status: 'running', input: 'more', tool_use_id: 'tool-1' },
+    ],
+  }
+  const view = mount(h(MsgContent, props(msg, streaming)))
+  await act(() => vite.ssrLoadModule('/src/components/ChatView/markdown/NativeVisual.jsx'))
+  const isCode = () => !!view.container.querySelector('pre')
+  assert.ok(isCode(), 'the tool call is the live tail, but the reply is still running')
+  // An earlier row of a running reply: not the row being written.
+  view.rerender(h(MsgContent, props(msg, { ...settled, replyStreaming: true })))
+  assert.ok(isCode(), 'an earlier row waits for its reply')
+  await act(async () => { view.rerender(h(MsgContent, props(msg, settled))) })
+  assert.ok(!isCode(), 'the settled reply shows the visual')
+})

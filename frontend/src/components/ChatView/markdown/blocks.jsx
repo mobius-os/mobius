@@ -9,6 +9,7 @@ import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import { parseVisual } from './nativeVisual.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
@@ -361,10 +362,15 @@ export function BlockToken({
       />
     )
     case 'code': {
-      if (allowVisuals && token.lang === 'mobius-visual' && !fencedCodeIsOpen(token)) {
+      // Validate first: invalid data never waits on the renderer, and valid
+      // data keeps its code readable until the renderer has loaded.
+      const visual = allowVisuals && token.lang === 'mobius-visual' && !fencedCodeIsOpen(token)
+        ? parseVisual(token.text)
+        : null
+      if (visual) {
         return (
-          <Suspense fallback={<span role="status">Loading visual…</span>}>
-            <NativeVisual token={token} />
+          <Suspense fallback={<CodeBlock token={token} />}>
+            <NativeVisual token={token} visual={visual} />
           </Suspense>
         )
       }

@@ -2,10 +2,15 @@
 import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { act } from 'react'
+import DOMPurify from 'dompurify'
 import { click, fire, h, mount, unmountAll } from './mountedRender.js'
 import { StandardMarkdown } from '../markdown/BlockRenderer.jsx'
+import { plainTextFromFragment } from '../markdownClipboard.js'
 
 afterEach(unmountAll)
+// The fake DOM cannot host DOMPurify; code shown once the highlighter has
+// loaded passes through unchanged (codeHighlightCache.test.js does the same).
+DOMPurify.sanitize ??= html => html
 
 const fence = data => ['```mobius-visual', JSON.stringify(data), '```'].join('\n')
 const steps = [
@@ -14,6 +19,40 @@ const steps = [
 ]
 const flow = fence({ kind: 'flow', title: 'Steps', steps })
 const reply = (text, props) => h(StandardMarkdown, { text, allowAppBlocks: true, ...props })
+const loadVisuals = () => act(async () => { await import('../markdown/NativeVisual.jsx') })
+
+// First in this file: the renderer module has not loaded yet.
+test('a visual keeps its code readable until its renderer loads, and invalid data never waits', async () => {
+  const invalid = mount(reply(fence({ kind: 'flow', title: 'Broken', steps: [] })))
+  const view = mount(reply(flow))
+  for (const { container } of [invalid, view]) {
+    assert.ok(container.querySelector('pre'), 'the code shows while the renderer is pending')
+    assert.doesNotMatch(container.textContent, /Loading/)
+  }
+  await loadVisuals()
+  assert.ok(invalid.container.querySelector('pre'), 'invalid data stays code')
+  assert.ok(!view.container.querySelector('pre'), 'valid data becomes the visual')
+})
+
+test('the reply stays code while it is still running, even when this text is not its tail', async () => {
+  const view = mount(reply(flow, { replyStreaming: true }))
+  await loadVisuals()
+  assert.ok(view.container.querySelector('pre'))
+  view.rerender(reply(flow))
+  assert.ok(!view.container.querySelector('pre'), 'the settled reply shows the visual')
+})
+
+test('copying a reply reads each visual as its data, not its controls', async () => {
+  const chart = mount(reply(fence({
+    kind: 'loss-curve', title: 'Loss', caption: 'Two epochs.', samples: [[2, 1.5], [1, 1.2]],
+  })))
+  const diagram = mount(reply(flow))
+  await loadVisuals()
+  assert.equal(plainTextFromFragment(chart.container),
+    'Loss\n\nTwo epochs.\n\nEpoch\tTraining\tValidation\n1\t2\t1.5\n2\t1\t1.2')
+  assert.equal(plainTextFromFragment(diagram.container),
+    'Steps\n\n1. Input: Start here.\n2. Output: End here. (score 90%)')
+})
 
 test('only a closed, valid visual in a settled assistant reply replaces its code', async () => {
   const view = mount(reply(flow, { isStreaming: true }))

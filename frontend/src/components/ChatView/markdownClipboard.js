@@ -177,6 +177,12 @@ function ignoredElement(node) {
   )
 }
 
+// An interactive block (a native chat visual) names the readable text it
+// stands for; its controls and drawing would copy as run-together labels.
+function plainTextProjection(node) {
+  return node.getAttribute?.('data-plain-text') ?? null
+}
+
 function texFrom(node) {
   const annotations = node?.querySelectorAll?.('annotation') || []
   for (const annotation of annotations) {
@@ -244,6 +250,8 @@ function markdownNode(node, linePrefix = '') {
   if (node.nodeType === TEXT_NODE) return escapeMarkdownText(node.nodeValue ?? node.textContent, linePrefix)
   if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return markdownChildren(node)
   if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return ''
+  const projection = plainTextProjection(node)
+  if (projection != null) return `${escapeMarkdownText(projection)}\n\n`
 
   const tag = tagOf(node)
   const childMarkdown = () => markdownChildren(node)
@@ -321,6 +329,8 @@ function plainNode(node) {
   if (node.nodeType === TEXT_NODE) return String(node.nodeValue ?? node.textContent ?? '')
   if (node.nodeType === DOCUMENT_FRAGMENT_NODE) return plainChildren(node)
   if (node.nodeType !== ELEMENT_NODE || ignoredElement(node)) return ''
+  const projection = plainTextProjection(node)
+  if (projection != null) return `${projection}\n\n`
 
   const tag = tagOf(node)
   const children = () => plainChildren(node)

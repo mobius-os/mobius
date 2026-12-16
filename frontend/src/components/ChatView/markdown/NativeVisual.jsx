@@ -1,8 +1,6 @@
 /* Explore loss samples or diagram stages directly in a reply. */
 
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { CodeBlock } from './blocks.jsx'
-import { parseVisual } from './nativeVisual.js'
+import { useEffect, useId, useRef, useState } from 'react'
 import './NativeVisual.css'
 
 const plotHeight = 166
@@ -128,12 +126,26 @@ function Flow({ steps, initial, title }) {
   </>
 }
 
-export default function NativeVisual({ token }) {
+// Reply Copy reads the rendered block (markdownClipboard.js), so the visual
+// names the readable text it stands for: its data, not its controls.
+function visualPlainText({ kind, title, caption, samples, steps }) {
+  const rows = kind === 'loss-curve'
+    ? ['Epoch\tTraining\tValidation', ...samples.map(([train, validation], i) => `${i + 1}\t${train}\t${validation}`)]
+    : steps.map(({ label, detail, marks }, i) => `${i + 1}. ${label}: ${detail}`
+      + (marks.length ? ` (${marks.map(mark => mark.join(' ')).join(', ')})` : ''))
+  return [title, caption, rows.join('\n')].filter(Boolean).join('\n\n')
+}
+
+/** `visual` is the fence's data as parseVisual validated it. */
+export default function NativeVisual({ token, visual }) {
   const titleId = useId()
-  const visual = useMemo(() => parseVisual(token.text), [token.text])
-  if (!visual) return <CodeBlock token={token} />
   return (
-    <section key={token.text} className="md-native-visual" aria-labelledby={titleId}>
+    <section
+      key={token.text}
+      className="md-native-visual"
+      aria-labelledby={titleId}
+      data-plain-text={visualPlainText(visual)}
+    >
       <h3 id={titleId}>{visual.title}</h3>
       {visual.caption && <p className="md-visual-caption">{visual.caption}</p>}
       {visual.kind === 'loss-curve'
