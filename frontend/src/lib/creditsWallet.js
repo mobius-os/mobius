@@ -232,3 +232,40 @@ export function creditsMoney(value, currency) {
 function currencySymbol(currency) {
   return { GBP: '£', USD: '$', EUR: '€' }[String(currency || '').toUpperCase()] || ''
 }
+
+
+/**
+ * An earnings or payout amount the service gives as decimal credits ("8.004"),
+ * rounded to the cent in its currency, whole amounts without ".00" ("$8").
+ * One credit is one unit of that currency.
+ */
+export function earningsMoney(credits, currency) {
+  return money(Math.round(Number(credits) * 100), currency)
+}
+
+/**
+ * What to tell the owner after withdrawing earnings or keeping them as
+ * credits. A withdrawal Stripe has not confirmed is not a failure: checking
+ * again resolves it and can never send the money twice.
+ */
+export function payoutOutcome(action, result, currency) {
+  const amount = earningsMoney(result?.amount, currency)
+  if (result?.status === 'needs_review') {
+    return 'This withdrawal is being checked with Stripe by a person at Möbius. '
+      + 'It is usually settled within two working days.'
+  }
+  if (result?.status === 'pending') {
+    return 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.'
+  }
+  if (result?.status !== 'done') return 'That did not go through. Your earnings are unchanged.'
+  return action === 'withdraw'
+    ? `${amount} is on its way to your Stripe account.`
+    : `${amount} is now credits you can spend.`
+}
+
+/** The service's reason a button is off, as a sentence. */
+export function sentence(reason) {
+  const text = String(reason || '').trim()
+  if (!text) return ''
+  return `${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? '' : '.'}`
+}

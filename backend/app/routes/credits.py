@@ -284,14 +284,6 @@ def read_credits_charge_receipt(
   return _credits(credits_client.own_sale_receipt, charge_id, credits_charge_apps(app))
 
 
-@router.post("/connect")
-def start_credits_connect(
-  _owner: models.Owner = Depends(get_credits_controller),
-):
-  """Stripe's page for connecting the account that receives withdrawals."""
-  return _credits(credits_client.start_connect)
-
-
 @router.post("/convert")
 def convert_credits_earnings(_owner: models.Owner = Depends(get_credits_controller)):
   """Keep cleared earnings as credits."""
@@ -302,9 +294,3 @@ def convert_credits_earnings(_owner: models.Owner = Depends(get_credits_controll
 def withdraw_credits_earnings(_owner: models.Owner = Depends(get_credits_controller)):
   """Withdraw cleared earnings to the connected Stripe account."""
   return _credits(credits_client.payout_action, "withdraw")
-
-
-@router.post("/disconnect")
-def disconnect_credits_payouts(_owner: models.Owner = Depends(get_credits_controller)):
-  """Unlink the Stripe account that receives withdrawals."""
-  return _credits(credits_client.payout_action, "disconnect")

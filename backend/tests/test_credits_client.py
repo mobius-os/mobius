@@ -116,6 +116,7 @@ CHARGE = {"seller": "ana", "app": "prompts", "action": "run",
 def test_an_unpaired_installation_is_told_so(client, auth, service):
   body = client.get("/api/identity/credits", headers=auth).json()
   assert body["mode"] == "unpaired" and body["balance"] is None
+  assert body["payouts_url"] is None
   assert not service.calls
 
 
@@ -446,6 +447,7 @@ def test_a_credentials_file_pointed_at_another_address_never_sends_the_key_there
   paired.calls.clear()
   body = client.get("/api/identity/credits", headers=auth).json()
   assert body["service_host"] == "www.mobius.you"
+  assert body["payouts_url"] == "https://www.mobius.you/account/payouts"
   _the_key_went_only_to_the_paired_service(paired)
 
 
@@ -540,10 +542,17 @@ def test_an_address_the_http_client_cannot_use_is_refused_not_a_crash(
   assert refused.status_code == 422, refused.text
 
 
-def test_summary_passes_the_service_payout_fields_through(client, auth, paired):
+@pytest.mark.parametrize("country_fields", [
+  {},  # Older services leave the country and availability absent.
+  {"country": "BA", "payouts_available": False},
+  {"country": "US", "payouts_available": True},
+  {"country": None, "payouts_available": True},
+])
+def test_summary_passes_the_service_payout_fields_through(client, auth, paired, country_fields):
   payouts = {"earned_micro": 2_000_000, "withdrawable_micro": 1_000_000,
              "keepable_micro": 1_500_000, "withdrawal_status": "pending",
              "destination": "…ab12", "cooldown_ends_at": "2026-11-05T00:00:00+00:00"}
+  payouts.update(country_fields)
   paired.answers["payouts"] = (200, payouts)
   body = client.get("/api/identity/credits", headers=auth).json()
   assert body["service_host"] == "www.mobius.you" and body["error"] is None
@@ -571,8 +580,6 @@ def test_an_unreachable_service_is_an_error_not_a_zero(client, auth, paired, mon
 def test_owner_actions_reach_the_service_routes(client, auth, paired):
   checkout = "https://checkout.stripe.com/c/pay/cs_test_a1#fid=x"
   paired.answers["topups"] = (200, {"topup_id": TOPUP_ID, "checkout_url": checkout})
-  paired.answers["payouts/connect"] = (
-    200, {"connect_url": "https://connect.stripe.com/setup/e/acct_1/abc"})
   started = client.post("/api/identity/credits/topup", headers=auth, json={
     "amount_cents": 1000, "waiver_accepted": True})
   assert started.json() == {"checkout_url": checkout, "topup_id": TOPUP_ID}
@@ -591,20 +598,17 @@ def test_owner_actions_reach_the_service_routes(client, auth, paired):
      "GET", "prices/ana?app_slug=prompts"),
     ("put", "/api/identity/credits/prices/prompts/run", {"price_micro": 250_000},
      "PUT", "priced-actions/prompts/run"),
-    ("post", "/api/identity/credits/connect", None,
-     "POST", "payouts/connect"),
     ("post", "/api/identity/credits/convert", None, "POST", "payouts/convert"),
     ("post", "/api/identity/credits/withdraw", None, "POST", "payouts/withdraw"),
-    ("post", "/api/identity/credits/disconnect", None, "POST", "payouts/disconnect"),
   ]
   for verb, route, body, method, path in requests:
     answer = getattr(client, verb)(route, headers=auth, **({"json": body} if body else {}))
     assert answer.status_code == 200, (route, answer.text)
     call = paired.calls[-1]
     assert (call["method"], call["url"].split("/api/billing/", 1)[1]) == (method, path)
-  assert paired.calls[-5]["json"] == {
+  assert paired.calls[-3]["json"] == {
     "price_micro": 250_000, "description": None, "enabled": True}
-  assert paired.calls[-4]["json"] == {}
+  assert paired.calls[-2]["json"] == {}
 
 
 @pytest.mark.parametrize("page", [
@@ -628,18 +632,19 @@ def test_a_checkout_page_that_is_not_stripes_is_never_passed_on(client, auth, pa
   assert refused.json()["detail"]["code"] == "unexpected_page"
 
 
-@pytest.mark.parametrize("page", [
-  "javascript:alert(1)",
-  "https://checkout.stripe.com/c/pay/cs_test_a1",
-  "https://connect.stripe.com.example.net/setup",
-])
-def test_a_payout_setup_page_that_is_not_stripes_is_never_passed_on(
-  client, auth, paired, page,
-):
-  paired.answers["payouts/connect"] = (200, {"connect_url": page})
-  refused = client.post("/api/identity/credits/connect", headers=auth, json={})
-  assert refused.status_code == 502
-  assert refused.json()["detail"]["code"] == "unexpected_page"
+@pytest.mark.parametrize("route", ["connect", "disconnect"])
+def test_the_payout_account_is_never_changed_from_this_mobius(client, auth, paired, route):
+  # The credits service refuses these to every installation key, so a key in a
+  # Möbius, an app or an agent cannot send the owner's earnings elsewhere.
+  paired.calls.clear()
+  answer = client.post(f"/api/identity/credits/{route}", headers=auth, json={})
+  assert answer.status_code in (404, 405)
+  assert paired.calls == []
+
+
+def test_the_payout_account_is_managed_on_the_services_own_page(client, auth, paired):
+  body = client.get("/api/identity/credits", headers=auth).json()
+  assert body["payouts_url"] == "https://www.mobius.you/account/payouts"
 
 
 def test_owner_actions_before_pairing_say_so(client, auth, service):
@@ -1021,10 +1026,8 @@ OWNER_CREDIT_ROUTES = [
   ("POST", "/api/identity/credits/model-funding",
    {"amount_micro": 1_000_000, "idempotency_key": "fund-0001"}),
   ("PUT", "/api/identity/credits/prices/prompts/run", {"price_micro": 250_000}),
-  ("POST", "/api/identity/credits/connect", {}),
   ("POST", "/api/identity/credits/convert", None),
   ("POST", "/api/identity/credits/withdraw", None),
-  ("POST", "/api/identity/credits/disconnect", None),
   ("POST", "/api/identity/credits/pair/account", None),
   ("POST", "/api/identity/credits/unpair", None),
 ]

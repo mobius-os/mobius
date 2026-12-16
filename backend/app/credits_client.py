@@ -50,6 +50,9 @@ from app.runtime_identity import broker_client
 
 TIMEOUT_SECONDS = 20.0
 KEY_PREFIX = "mbc_"
+# Where the credits service's site lets its signed-in owner connect, change or
+# disconnect the payout account (mobius.you's dashboard page).
+PAYOUTS_PAGE_PATH = "/account/payouts"
 # The credits service's account handles, priced-action slugs and UUID ids.
 _HANDLE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
@@ -291,12 +294,16 @@ def summary() -> dict:
   # Also sent once paired: a key the service refuses can be replaced this way.
   can_pair_with_account = get_settings().mobius_sso_enabled
   if credentials is None:
-    return {"mode": "unpaired", "service_host": None, "pairing": None,
+    return {"mode": "unpaired", "service_host": None, "payouts_url": None, "pairing": None,
             "balance": None, "earnings": None, "error": None,
             "can_pair_with_account": can_pair_with_account}
+  service = urlsplit(credentials["operator_url"])
   result = {
     "mode": "customer",
-    "service_host": urlsplit(credentials["operator_url"]).hostname,
+    "service_host": service.hostname,
+    # The service's signed-in page for the payout account, at its site root
+    # (credits itself is served under a path, e.g. /credits).
+    "payouts_url": f"{service.scheme}://{service.netloc}{PAYOUTS_PAGE_PATH}",
     "pairing": credentials["pairing"],
     "balance": None, "earnings": None, "error": None,
     "can_pair_with_account": can_pair_with_account,
@@ -590,12 +597,12 @@ def app_scoped_key(payer: str, idempotency_key: str) -> str:
 # --- Earnings -----------------------------------------------------------------
 
 
-def start_connect() -> dict:
-  """Stripe's page for connecting the account that receives withdrawals."""
-  started = _call("POST", "payouts/connect", _paired(), {})
-  return {"connect_url": _stripe_page(started.get("connect_url"), "connect.stripe.com")}
-
-
 def payout_action(action: str) -> dict:
-  """``convert`` cleared earnings to credits, ``withdraw`` them, or ``disconnect``."""
+  """``convert`` cleared earnings to credits, or ``withdraw`` them.
+
+  Connecting, changing or disconnecting the payout account is not here: the
+  credits service refuses those to every installation key, so whoever holds
+  a key cannot send the owner's earnings elsewhere. The owner does it on the
+  service's own signed-in page, ``payouts_url`` in :func:`summary`.
+  """
   return _call("POST", f"payouts/{action}", _paired(), {})

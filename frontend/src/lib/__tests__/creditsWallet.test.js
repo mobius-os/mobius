@@ -11,7 +11,8 @@ import ActivityWindow, {
 } from '../../components/SettingsView/ActivityWindow.jsx'
 import {
   activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  openStripeWindow, settleTopup, showsCreditsRow, termsFor, walletGlance,
+  earningsMoney, openStripeWindow, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
+  walletGlance,
 } from '../creditsWallet.js'
 
 const SUMMARY = {
@@ -371,6 +372,89 @@ test('settlement cancellation stops before the next read', async () => {
   }, { signal: controller.signal, sleep: async () => { controller.abort() } })
   assert.equal(status, 'pending')
   assert.equal(reads, 1)
+})
+
+const EARNINGS = {
+  connected: false, transfers_active: false, stripe_unavailable: false, destination: null,
+  earned: '12.50', withdrawable: '8.00', keepable_micro: 8_004_000, hold_days: 120,
+  withdraw_available: false, withdraw_unavailable_reason: 'connect your Stripe account first',
+  withdrawal_unresolved: false, convert_available: true,
+}
+const withEarnings = (earnings, props) => render({
+  summary: { ...SUMMARY, balance: { ...SUMMARY.balance, currency: 'usd' }, earnings }, ...props,
+})
+
+const PAYOUTS = 'https://www.mobius.you/account/payouts'
+
+test('earnings show what was earned and how to start withdrawing', () => {
+  const html = withEarnings(EARNINGS, { earnings: { payoutsUrl: PAYOUTS } })
+  assert.match(html, /Earnings/)
+  assert.match(html, /\$12\.50/)
+  assert.match(html, /\$8</)
+  assert.match(html, /held for 120 days/)
+  // The payout account is connected on mobius.you, signed in, never from here.
+  assert.match(html,
+    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Connect with Stripe<\/a>/)
+  assert.match(html, /Withdrawing: Connect your Stripe account first\./)
+  assert.doesNotMatch(html, /Disconnect/)
+})
+
+test('without the payouts page address, Connect with Stripe waits disabled', () => {
+  const html = withEarnings(EARNINGS)
+  assert.match(html, /<button type="button" class="settings__btn settings__btn--sm" disabled="">Connect with Stripe/)
+  assert.doesNotMatch(html, /<a [^>]*>Connect with Stripe/)
+})
+
+test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
+  const html = withEarnings({
+    ...EARNINGS, connected: true, transfers_active: true, destination: '…a1b2',
+    withdraw_available: true, withdraw_unavailable_reason: null,
+  })
+  assert.match(html, /Linked to your Stripe account \(…a1b2\)\./)
+  // Managing the account sits under the Stripe row, opened like Railway's.
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-stripe"/)
+  assert.doesNotMatch(html, /Connect with Stripe/)
+  assert.match(html, /<button[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw to Stripe/)
+  assert.match(html, /settings-badge--success[^>]*>Connected/)
+  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Withdraw to Stripe/)
+})
+
+test('an unconfirmed withdrawal offers a safe check instead of a second send', () => {
+  const html = withEarnings({
+    ...EARNINGS, connected: true, transfers_active: true,
+    withdraw_available: true, withdrawal_unresolved: true,
+  })
+  assert.match(html, /Check withdrawal/)
+  assert.match(html, /can never send the money twice/)
+})
+
+test('with nothing cleared there is nothing to withdraw or keep', () => {
+  const html = withEarnings({ ...EARNINGS, withdrawable: '0.00', convert_available: false })
+  assert.match(html, /Nothing has cleared the hold yet/)
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Keep as credits/)
+})
+
+test('a wallet without earnings shows no earnings panel', () => {
+  assert.doesNotMatch(render(), /Earnings/)
+})
+
+test('payout outcomes say where the money went or that it is safe', () => {
+  assert.equal(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
+    '$8 is on its way to your Stripe account.')
+  assert.equal(payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd'),
+    '$8 is now credits you can spend.')
+  assert.match(payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd'), /money is safe/)
+  assert.match(payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd'), /person at Möbius/)
+  assert.match(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'), /did not go through/)
+})
+
+test('credit amounts read in the service currency and reasons read as sentences', () => {
+  assert.equal(earningsMoney('12.50', 'usd'), '$12.50')
+  assert.equal(earningsMoney('3', 'gbp'), '£3')
+  assert.equal(earningsMoney('8.004', 'usd'), '$8')
+  assert.equal(sentence('stripe is still checking your account'), 'Stripe is still checking your account.')
+  assert.equal(sentence('the smallest withdrawal is $1.00'), 'The smallest withdrawal is $1.00.')
+  assert.equal(sentence(''), '')
 })
 
 test('a credits figure carries the ledger currency, and no figure shows nothing', () => {

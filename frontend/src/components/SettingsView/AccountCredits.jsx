@@ -1,7 +1,8 @@
 /**
  * The Credits page, opened from the Möbius account page's Credits row: the
- * wallet (or Connect credits for a Möbius launched from mobius.you that is not
- * connected yet), then the whole history last, in a scrolling window.
+ * wallet and its earnings (or Connect credits for a Möbius launched from
+ * mobius.you that is not connected yet), then the whole history last, in a
+ * scrolling window.
  *
  * `wallet` is useWallet's state. Settings owns it rather than this page, so a
  * Stripe checkout is still watched, and the payment confirmed, when the owner
@@ -34,6 +35,15 @@ export default function AccountCredits({ wallet }) {
         refusal={wallet.refusal}
         onBuy={wallet.buy}
         onReconnect={wallet.pairWithAccount}
+        earnings={{
+          busy: wallet.earningsBusy,
+          notice: wallet.earningsNotice,
+          refusal: wallet.earningsRefusal,
+          payoutsUrl: wallet.summary.payouts_url || '',
+          onOpenPayouts: wallet.payoutsOpened,
+          onWithdraw: wallet.withdraw,
+          onKeep: wallet.keepAsCredits,
+        }}
       />
       {/* Last on the page: it can run long, so nothing sits below it. */}
       {wallet.summary.balance && (

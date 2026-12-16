@@ -9,13 +9,26 @@
  * Möbius is paired with. Pairing again can point it at another service, so
  * terms carry the `pairing` they were read under and are only shown, and only
  * bought with, while that is still the current pairing.
+ *
+ * Earnings live there too: what other people's paid runs of this owner's apps
+ * brought in, the Stripe account they are withdrawn to, and keeping them as
+ * credits instead. The service is the authority on every amount; this screen
+ * only asks and shows its answer.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
-import { checkoutPage, openStripeWindow, settleTopup, termsFor } from '../../lib/creditsWallet.js'
+import {
+  checkoutPage, openStripeWindow, payoutOutcome, settleTopup, termsFor,
+} from '../../lib/creditsWallet.js'
 
 const read = async (path, signal) => jsonOrThrow(await apiFetch(path, { signal }))
+const post = async (path, body, signal) => jsonOrThrow(await apiFetch(path, {
+  method: 'POST',
+  signal,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body || {}),
+}))
 const CHECKOUT_LIMIT_MS = 30 * 60 * 1_000
 
 function watchPopup(popup, signal) {
@@ -41,6 +54,7 @@ export function useWallet({ active }) {
   const pairing = useRef(null)
   const mounted = useRef(false)
   const checkout = useRef(null)
+  const returning = useRef(null)
 
   useEffect(() => {
     mounted.current = true
@@ -48,6 +62,7 @@ export function useWallet({ active }) {
       mounted.current = false
       generation.current += 1
       checkout.current?.abort()
+      if (returning.current) window.removeEventListener('focus', returning.current)
     }
   }, [])
 
@@ -172,6 +187,51 @@ export function useWallet({ active }) {
     }
   }, [terms, load])
 
+  const [earningsBusy, setEarningsBusy] = useState('')
+  const [earningsNotice, setEarningsNotice] = useState(null)
+  const [earningsRefusal, setEarningsRefusal] = useState(null)
+  const currency = summary?.balance?.currency || terms?.currency
+
+  /** Run one earnings action, then read the wallet again whatever happened. */
+  const earningsAction = useCallback(async (action, run) => {
+    if (!mounted.current) return
+    setEarningsBusy(action)
+    setEarningsNotice(null)
+    setEarningsRefusal(null)
+    try {
+      await run()
+    } catch (error) {
+      if (mounted.current) setEarningsRefusal(error?.message || 'That could not be done just now.')
+    } finally {
+      if (mounted.current) {
+        setEarningsBusy('')
+        void load()
+      }
+    }
+  }, [load])
+
+  // The payout account is connected, changed or disconnected only on the
+  // credits service's own signed-in page, which opens in a new tab: a key in
+  // this Möbius can never send the owner's earnings elsewhere. The wallet is
+  // read again when the owner comes back to this tab.
+  const payoutsOpened = useCallback(() => {
+    if (returning.current) return
+    const back = () => {
+      window.removeEventListener('focus', back)
+      returning.current = null
+      if (mounted.current) void load()
+    }
+    returning.current = back
+    window.addEventListener('focus', back)
+  }, [load])
+
+  // The server re-computes what has cleared inside a lock, so a stale figure
+  // on this screen can never move more than is there.
+  const movePayout = useCallback(action => earningsAction(action, async () => {
+    const outcome = payoutOutcome(action, await post(`/identity/credits/${action}`), currency)
+    if (mounted.current) setEarningsNotice(outcome)
+  }), [earningsAction, currency])
+
   // A Möbius launched from mobius.you connects to its owner's own wallet: the
   // server asks the launcher for this installation's key, so nobody copies one.
   const pairWithAccount = useCallback(async () => {
@@ -191,5 +251,11 @@ export function useWallet({ active }) {
     }
   }, [load])
 
-  return { summary, terms, busy, notice, refusal, buy, pairWithAccount }
+  return {
+    summary, terms, busy, notice, refusal, buy, pairWithAccount,
+    earningsBusy, earningsNotice, earningsRefusal,
+    payoutsOpened,
+    withdraw: () => movePayout('withdraw'),
+    keepAsCredits: () => movePayout('convert'),
+  }
 }
