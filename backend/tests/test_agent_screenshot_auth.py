@@ -1563,26 +1563,59 @@ def test_capture_at_four_seconds_per_command_finishes_within_the_tool_budget(tmp
   had succeeded in ~100 s before it, well inside the screenshot tool's own
   limit. The helper's budget now comes from the tool, and an app capture makes
   few enough commands to finish at 4 s each.
+
+  Every command is slowed here too, but by an eighth of that, so the check
+  takes seconds rather than two minutes. Its retry loops are bounded by count,
+  so a capture at 4 s per command takes this run's time plus the difference for
+  each command it made. Each command also runs under its own `timeout` limit,
+  which a faster run never reaches, so the limits it was given are recorded
+  and each must outlast a 4 s command. The capture deadline is read back
+  through the one recovery, which hands it on unchanged.
   """
   control = _control_module()
+  budget = control.SCREENSHOT_CAPTURE_BUDGET_SECONDS
+  delay, busy = 0.5, 4
+  command_limits = tmp_path / "command-limits.log"
+  recording_timeout = tmp_path / "timeout"
+  recording_timeout.write_text(
+    "#!/bin/sh\n"
+    "# Called as: timeout --kill-after=2s <limit>s agent-browser <command> ...\n"
+    f"printf '%s %s\\n' \"$4\" \"${{2%s}}\" >> '{command_limits}'\n"
+    f"exec '{shutil.which('timeout')}' \"$@\"\n",
+    encoding="utf-8",
+  )
+  recording_timeout.chmod(0o755)
   started = time.monotonic()
   result, output, marker, browser_log = _run_helper(
     tmp_path, auth_ok=True, route="/app/42", record_resets=True,
     subprocess_timeout=control.SCREENSHOT_TIMEOUT_SECONDS,
-    extra_env={
-      "FAKE_COMMAND_DELAY": "4",
-      "MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(control.SCREENSHOT_CAPTURE_BUDGET_SECONDS),
-    },
+    extra_env={"FAKE_COMMAND_DELAY": str(delay), "MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(budget)},
   )
   elapsed = time.monotonic() - started
+  commands = len(browser_log.read_text().splitlines())
 
   assert result.returncode == 0, result.stderr
   assert "timed out" not in result.stderr and "budget" not in result.stderr
   assert not (tmp_path / "browser-profile.resets").exists()
   assert output.exists() and marker.exists()
-  assert elapsed < control.SCREENSHOT_CAPTURE_BUDGET_SECONDS
+  assert elapsed + commands * (busy - delay) < budget
   # The helper's own pauses are stubbed here; real ones add a few seconds.
-  assert len(browser_log.read_text().splitlines()) <= 29
+  assert commands <= 29
+  limits = [line.split() for line in command_limits.read_text().splitlines()]
+  assert len(limits) == commands
+  assert [(command, limit) for command, limit in limits if float(limit) <= busy] == []
+
+  recovered = tmp_path / "recovered"
+  recovered.mkdir()
+  begun = int(time.time())
+  result, _, _, _ = _run_helper(
+    recovered, auth_ok=True, timeout_eval_mode="once", record_resets=True,
+    extra_env={"MOBIUS_SCREENSHOT_BUDGET_SECONDS": str(budget)},
+  )
+  assert result.returncode == 0, result.stderr
+  deadlines = {value for value in (recovered / "deadline.log").read_text().splitlines() if value}
+  assert len(deadlines) == 1
+  assert begun + budget <= int(deadlines.pop()) <= int(time.time()) + budget
 
 
 def test_tool_budget_covers_a_full_capture_on_a_loaded_small_server():

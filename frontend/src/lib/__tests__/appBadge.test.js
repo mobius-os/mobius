@@ -18,20 +18,38 @@ test('counts show as whole numbers up to the cap, then 99+', () => {
 })
 
 test('an app with unread items shows the pill instead of the activity dot', () => {
-  assert.deepEqual(drawerRowUnread('app', { badge_count: 3 }, true),
-    { badgeLabel: '3', attentionDot: false })
+  const unread = { badgeLabel: '3', badgeAnnouncement: '3 unread', attentionDot: false }
+  assert.deepEqual(drawerRowUnread('app', { badge_count: 3 }, true), unread)
+  assert.deepEqual(drawerRowUnread('app', { badge_count: 3, badge_kind: 'unread' }, true), unread)
+})
+
+test('an updates count keeps the activity dot beside it for other new activity', () => {
+  assert.deepEqual(drawerRowUnread('app', { badge_count: 3, badge_kind: 'updates' }, true),
+    { badgeLabel: '3', badgeAnnouncement: '3 updates available', attentionDot: true })
+  assert.equal(
+    drawerRowUnread('app', { badge_count: 3, badge_kind: 'updates' }, false).attentionDot, false)
+})
+
+test('an updates count is announced as available updates, never as unread', () => {
+  const announce = count =>
+    drawerRowUnread('app', { badge_count: count, badge_kind: 'updates' }, false).badgeAnnouncement
+  assert.equal(announce(1), '1 update available')
+  assert.equal(announce(2), '2 updates available')
+  assert.equal(announce(150), '99+ updates available')
 })
 
 test('an app without a count keeps the activity dot for new activity', () => {
   assert.deepEqual(drawerRowUnread('app', { badge_count: 0 }, true),
-    { badgeLabel: null, attentionDot: true })
+    { badgeLabel: null, badgeAnnouncement: null, attentionDot: true })
+  assert.deepEqual(drawerRowUnread('app', { badge_count: 0, badge_kind: 'updates' }, true),
+    { badgeLabel: null, badgeAnnouncement: null, attentionDot: true })
   assert.deepEqual(drawerRowUnread('app', {}, false),
-    { badgeLabel: null, attentionDot: false })
+    { badgeLabel: null, badgeAnnouncement: null, attentionDot: false })
 })
 
 test('chat and project rows never show an app pill', () => {
   assert.deepEqual(drawerRowUnread('chat', { badge_count: 5 }, true),
-    { badgeLabel: null, attentionDot: true })
+    { badgeLabel: null, badgeAnnouncement: null, attentionDot: true })
   assert.deepEqual(drawerRowUnread('project', { badge_count: 5 }, false),
-    { badgeLabel: null, attentionDot: false })
+    { badgeLabel: null, badgeAnnouncement: null, attentionDot: false })
 })
