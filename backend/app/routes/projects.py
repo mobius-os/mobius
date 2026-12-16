@@ -3081,7 +3081,7 @@ def push_project_git_remote(
 def _knowledge_view(project: models.Project) -> dict[str, Any]:
   from app import project_knowledge
   knowledge = project_knowledge.read(
-    Path(get_settings().data_dir), project.id, project.project_type, _project_root(project),
+    Path(get_settings().data_dir), project, _project_root(project),
   )
   return project_knowledge.view(knowledge)
 
@@ -3094,7 +3094,7 @@ def get_project_knowledge(
 ):
   """The project's instructions, skills, memory and references
   (``project_knowledge``). Content edits use the ordinary file endpoints;
-  only the owner's review of an imported repository is knowledge-specific."""
+  only the owner's review of an outside project is knowledge-specific."""
   project = _project_for(db, project_id, principal, "viewer")
   return _knowledge_view(project)
 
@@ -3107,7 +3107,7 @@ def review_project_knowledge(
   _: models.Owner = Depends(get_current_owner),
   db: Session = Depends(get_db),
 ):
-  """The owner turns on an imported repository's instructions and skills."""
+  """The owner turns on an outside project's instructions and skills."""
   from app import project_knowledge
   project = _live_project(db, project_id)
   project_knowledge.mark_reviewed(Path(get_settings().data_dir), project.id)

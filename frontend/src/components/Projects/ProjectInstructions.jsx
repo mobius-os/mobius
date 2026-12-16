@@ -408,7 +408,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
         <div className="knowledge__review" role="status">
           <ShieldAlert size={18} aria-hidden="true" />
           <span>
-            <strong>This project came from GitHub with its own instructions, memory or skills.</strong>
+            <strong>This project came from someone else, with its own instructions, memory or skills.</strong>
             <small>{isOwner
               ? 'Agents don’t use them until you turn them on, because someone else wrote them. You can read them in Files first.'
               : 'Agents don’t use them until the project owner turns them on.'}</small>
