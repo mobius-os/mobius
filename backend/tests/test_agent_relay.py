@@ -85,9 +85,11 @@ def _relay_reaches_the_provider(monkeypatch):
 
 
 def _ask_ticket(client, secret, chat="chat-1"):
+  body = {"run": "run-1", "provider": "claude"}
+  if chat is not None:
+    body["chat"] = chat
   return client.post(
-    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat},
-    headers={"X-Mobius-Relay": secret},
+    "/api/agent-relay/ticket", json=body, headers={"X-Mobius-Relay": secret},
   )
 
 
@@ -155,15 +157,28 @@ def test_a_host_gets_tickets_only_for_a_chat_the_owner_used_lately(client, db):
   acted.acted_at -= agent_relay.ACTION_WINDOW + timedelta(minutes=1)
   db.commit()
   assert _ask_ticket(client, secret).status_code == 403
+  # A host from before chats were named gets a ticket only while the owner
+  # acted somewhere in the project lately: the same window, not a way round it.
+  assert _ask_ticket(client, secret, chat=None).status_code == 403
   # Acting there again opens it again.
   agent_relay.record_owner_action("peer.example", "proj-1", "chat-1")
   assert _ask_ticket(client, secret).status_code == 200
-  # A host that does not say whose chat the run is for gets nothing.
-  unnamed = client.post(
-    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude"},
-    headers={"X-Mobius-Relay": secret},
+  assert _ask_ticket(client, secret, chat=None).status_code == 200
+
+
+def test_chats_not_acted_in_lately_are_forgotten(db):
+  from datetime import timedelta
+
+  from app.timeutil import now_naive_utc
+
+  grant, _secret = _grant(db)
+  db.query(models.AgentRelayChat).update(
+    {models.AgentRelayChat.acted_at: now_naive_utc() - agent_relay.ACTION_WINDOW - timedelta(minutes=1)},
   )
-  assert unnamed.status_code == 422
+  db.commit()
+  agent_relay.record_owner_action("peer.example", "proj-1", "chat-2")
+  db.expire_all()
+  assert [row.chat_id for row in db.query(models.AgentRelayChat).filter_by(grant_id=grant.id)] == ["chat-2"]
 
 
 def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monkeypatch):
@@ -740,6 +755,21 @@ def test_the_host_passes_the_guests_run_limit_on(monkeypatch):
     asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-busy", "claude", "chat-1"))
   assert refused.value.status == 429
   assert refused.value.message == agent_gateway.RELAY_BUSY
+
+
+def test_the_host_says_what_reopens_a_refused_relay(monkeypatch):
+  import asyncio
+
+  import httpx
+
+  async def refused(method, url, **_):
+    return httpx.Response(403, json={"detail": "not lately"})
+
+  monkeypatch.setattr("app.federation_transport.federation_request", refused)
+  with pytest.raises(agent_gateway.GatewayError) as error:
+    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-idle", "claude", "chat-1"))
+  assert error.value.status == 403
+  assert error.value.message == agent_gateway.RELAY_REFUSED
 
 
 def test_the_host_names_the_guests_chat_when_it_asks_for_a_ticket(monkeypatch):

@@ -6,8 +6,9 @@ adds the guest's own login, and calls the provider, streaming the reply back
 (``agent_relay``). The login never leaves this server.
 
 The host proves itself with the relay secret this Möbius gave it when the
-guest accepted the invitation; the secret only asks for a ticket, for a chat
-the guest acted in lately, and the ticket is what a model request presents.
+guest accepted the invitation; the secret only asks for a ticket, given only
+soon after the guest acted in that project (``agent_relay.create_ticket``),
+and the ticket is what a model request presents.
 A request carries only what the Agent Gateway lets a confined agent ask:
 no hosted MCP servers, containers or provider-run tools other than web
 search, and no content the provider would fetch (``agent_gateway.filter_body``).
@@ -34,8 +35,9 @@ class TicketRequest(BaseModel):
   model_config = ConfigDict(extra="ignore")
   run: str = Field(min_length=1, max_length=64)
   provider: str = Field(min_length=1, max_length=16)
-  # The guest's chat on the host the run belongs to.
-  chat: str = Field(min_length=1, max_length=64)
+  # The guest's chat on the host the run belongs to. A host from before it
+  # was sent names none; its runs then need any recent action in the project.
+  chat: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -62,7 +64,7 @@ def create_ticket(
       db, grant, run=body.run, provider=body.provider, chat=body.chat,
     )
   except agent_relay.NotOwnersRun as exc:
-    raise HTTPException(403, "This Möbius's owner has not used that chat lately.") from exc
+    raise HTTPException(403, "This Möbius's owner has not acted there lately.") from exc
   except agent_relay.TooManyTickets as exc:
     raise HTTPException(429, "Too many runs were started for that host recently.") from exc
   db.commit()

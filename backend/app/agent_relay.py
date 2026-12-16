@@ -13,12 +13,14 @@ and it is bound to one run, provider and expiry. Both stop working once the
 guest removes the project here or its access runs out (``grant_current``).
 
 The host runs the agent, so this Möbius cannot see a run start; it sees its
-own owner act. A ticket is given only for one of the owner's chats there that
-this Möbius passed the owner's own action on to within ``ACTION_WINDOW``
-(``record_owner_action``, ``routes/remote_project_chats``), and each model
-request is cut to what the Agent Gateway lets a confined agent ask
-(``routes/agent_relay``). The secret alone does not let a host spend the
-guest's subscription whenever, or on whatever, it likes.
+own owner act. A ticket is given only within ``ACTION_WINDOW`` of the owner
+acting in one of their chats in that project, as this Möbius passed the action
+on (``record_owner_action``, ``routes/remote_project_chats``): in the chat the
+host names, or in any of them when it names none (a host from before chats
+were named). The named chat is only the host's word, so what holds against a
+host that lies is the window: the secret alone does not let it spend the
+guest's subscription whenever it likes. Each model request is also cut to what
+the Agent Gateway lets a confined agent ask (``routes/agent_relay``).
 """
 
 from __future__ import annotations
@@ -65,7 +67,7 @@ class TooManyTickets(Exception):
 
 
 class NotOwnersRun(Exception):
-  """The host asked for a run in a chat the owner has not acted in lately."""
+  """The host asked for a run where the owner has not acted lately."""
 
 
 def _unseal(value: str | None) -> str | None:
@@ -173,6 +175,10 @@ def record_owner_action(host: str, remote_project_id: str, chat_id: str) -> None
       acted.grant_id == grant.id, acted.chat_id == chat_id,
     ).update({acted.acted_at: now}, synchronize_session=False):
       db.add(acted(grant_id=grant.id, chat_id=chat_id, acted_at=now))
+    # Chats not acted in within the window open nothing: keep the table small.
+    db.query(acted).filter(
+      acted.grant_id == grant.id, acted.acted_at <= now - ACTION_WINDOW,
+    ).delete(synchronize_session=False)
     try:
       db.commit()
     except IntegrityError:
@@ -181,15 +187,22 @@ def record_owner_action(host: str, remote_project_id: str, chat_id: str) -> None
 
 
 def create_ticket(
-  db: Session, grant: models.AgentRelayGrant, *, run: str, provider: str, chat: str,
+  db: Session, grant: models.AgentRelayGrant, *, run: str, provider: str,
+  chat: str | None,
 ) -> models.AgentRelayTicket:
   """One run's ticket, made when the host asks for it. Refused
-  (``NotOwnersRun``) for a chat the owner has not acted in within
-  ``ACTION_WINDOW``, and (``TooManyTickets``) once the host has been given
-  ``MAX_NEW_TICKETS`` within ``TICKET_RATE_WINDOW``."""
+  (``NotOwnersRun``) unless the owner acted within ``ACTION_WINDOW`` in
+  ``chat``, or in any of their chats in the project when ``chat`` is None,
+  and (``TooManyTickets``) once the host has been given ``MAX_NEW_TICKETS``
+  within ``TICKET_RATE_WINDOW``."""
   now = now_naive_utc()
-  acted = db.get(models.AgentRelayChat, (grant.id, chat))
-  if acted is None or acted.acted_at <= now - ACTION_WINDOW:
+  acted = db.query(models.AgentRelayChat.chat_id).filter(
+    models.AgentRelayChat.grant_id == grant.id,
+    models.AgentRelayChat.acted_at > now - ACTION_WINDOW,
+  )
+  if chat is not None:
+    acted = acted.filter(models.AgentRelayChat.chat_id == chat)
+  if acted.first() is None:
     raise NotOwnersRun()
   tickets = db.query(models.AgentRelayTicket).filter(
     models.AgentRelayTicket.grant_id == grant.id,

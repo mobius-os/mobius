@@ -335,12 +335,17 @@ RELAY_BUSY = (
   "Too many of your runs started here recently, so your own Möbius is "
   "pausing new ones. Try again shortly."
 )
+RELAY_REFUSED = (
+  "Your own Möbius did not let this run use your AI login. It allows that "
+  "only within 12 hours of your last message in this chat, and only while "
+  "you have this project: send a message here to continue."
+)
 
 
 async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: str) -> str | None:
   """This run's ticket on the guest's Möbius, asked for once per run of the
   guest's ``chat``. Passes the guest's limit on how fast runs start through
-  as a 429 of its own."""
+  as a 429 of its own, and its refusal as a 403 that says what reopens it."""
   cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
@@ -358,6 +363,8 @@ async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: st
     return None
   if response.status_code == 429:
     raise GatewayError(429, RELAY_BUSY)
+  if response.status_code == 403:
+    raise GatewayError(403, RELAY_REFUSED)
   if response.status_code != 200:
     return None
   try:
