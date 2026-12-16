@@ -1455,6 +1455,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   async function listServer(prefix, options = {}) {
     try {
       const entries = []
+      const cursors = new Set()
       let cursor = null
       for (let guard = 0; guard < 10000; guard++) {
         const include = options.includeContent ? '&include_content=true' : ''
@@ -1473,11 +1474,21 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         )
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const body = await res.json()
-        for (const e of body.entries || []) entries.push(e)
+        // A partial walk must never replace a complete offline snapshot.
+        // An empty page can still advance when a child disappears mid-scan.
+        if (!Array.isArray(body?.entries)) return null
+        for (const entry of body.entries) {
+          if (typeof entry?.name !== 'string' || !entry.name
+              || typeof entry.path !== 'string' || !entry.path
+              || (entry.type !== 'file' && entry.type !== 'directory')) return null
+          entries.push(entry)
+        }
         cursor = body.next_cursor
-        if (!cursor) break
+        if (cursor === null) return entries
+        if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return null
+        cursors.add(cursor)
       }
-      return entries
+      return null
     } catch (e) {
       return null
     }

@@ -407,6 +407,58 @@ test('a delayed old listing cannot hide a concurrent confirmed create or restore
   assert.deepEqual(offline.entries.map((entry) => entry.name), ['create.json'])
 })
 
+for (const [label, invalid] of [
+  ['missing entries', { next_cursor: null }],
+  ['missing continuation field', { entries: [] }],
+  ['invalid continuation', { entries: [], next_cursor: 0 }],
+  ['invalid child', { entries: [{}], next_cursor: null }],
+  ['cursor cycle', { entries: [], next_cursor: 'first' }],
+]) {
+  test('an incomplete listing preserves the offline snapshot: ' + label, async t => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const list = () => s.listWithStatus('records', { includeContent: true })
+    server.seed('records/saved.json', { n: 1 })
+    await list()
+
+    const original = globalThis.fetch
+    t.after(() => { globalThis.fetch = original })
+    const pages = [
+      { entries: [{ name: 'new.json', path: 'records/new.json', type: 'file', content: 2 }],
+        next_cursor: 'first' },
+      { entries: [], next_cursor: 'second' },
+      invalid,
+    ]
+    let calls = 0
+    globalThis.fetch = async (url, opts) => String(url).includes('/apps-list/')
+      ? Response.json(pages[calls++] || { entries: [], next_cursor: null })
+      : original(url, opts)
+    const result = await list()
+    assert.equal(calls, 3)
+    assert.equal(result.source, 'cache')
+    assert.deepEqual(result.entries.map(e => e.content), [{ n: 1 }])
+
+    globalThis.fetch = original
+    server.setOnline(false)
+    assert.deepEqual((await list()).entries.map(e => e.name), ['saved.json'])
+    assert.equal(await s.get('records/new.json'), null)
+  })
+}
+
+test('a valid empty page with a continuation is not the end of the listing', async t => {
+  freshEnv()
+  const s = await newStorage()
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const item = { name: 'x', path: 'x', type: 'directory' }
+  globalThis.fetch = async url => Response.json(String(url).includes('cursor=next')
+    ? { entries: [item], next_cursor: null }
+    : { entries: [], next_cursor: 'next' })
+  const result = await s.listWithStatus('')
+  assert.equal(result.source, 'server')
+  assert.deepEqual(result.entries, [item])
+})
+
 test('content listings page at the server byte-budget boundary', async () => {
   const { server } = freshEnv()
   globalThis.indexedDB = {
