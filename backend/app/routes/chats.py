@@ -60,7 +60,9 @@ from app.chat_waits import (
   outstanding_waits_by_chat,
   outstanding_waits_for_chat,
   serialize_wait,
+  wait_delivery_pending,
   wait_handoff_facts,
+  wait_resume_carriers,
 )
 from app.config import get_settings
 from app.chat import (
@@ -74,6 +76,7 @@ from app.chat import (
   stop_chat_for,
   continuation_handoff_for_chat,
   continuation_wait_for_chat,
+  read_chat_lifecycle_facts,
 )
 from app.broadcast import get_system_broadcast
 from app.chat_compaction_state import compaction_kind
@@ -1305,10 +1308,10 @@ def _drawer_handoffs(
   attention: _DrawerAttention,
   owner_kinds: dict[str, OwnerInputKind | None],
 ) -> dict[str, dict]:
-  """Each drawer row's handoff, from facts already read for these rows.
-
-  The Waits and Goals behind these rows are read once for all of them; only a
-  parked chat the attention facts name costs a read of its own.
+  """Each drawer row's handoff, from facts read once for all of these rows:
+  their Waits and Goals, and the lifecycle rows and resume carriers that
+  classify a fired Wait or a park (``read_chat_lifecycle_facts``). The
+  classification itself is the per-chat one; only its reads are shared.
   """
   goal_chats = [chat.id for chat in chats if chat.id in attention.goal_chat_ids]
   dependency_goals = presented_dependency_goals(db, goal_chats)
@@ -1316,14 +1319,24 @@ def _drawer_handoffs(
   waits = outstanding_waits_by_chat(
     db, [chat.id for chat in chats if chat.id in attention.wait_chat_ids],
   )
+  owed = [row for rows in waits.values() for row in rows if wait_delivery_pending(row)]
+  lifecycle = read_chat_lifecycle_facts(db, [
+    *(row.chat_id for row in owed),
+    *(chat.id for chat in chats if chat.id in attention.park_chat_ids),
+  ])
+  carriers = wait_resume_carriers(db, owed)
   handoffs = {}
   for chat in chats:
-    park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
-      else {"kind": "none", "reason": None}
+    facts = lifecycle.get(chat.id)
+    park = continuation_handoff_for_chat(db, chat.id, facts=facts) \
+      if chat.id in attention.park_chat_ids else {"kind": "none", "reason": None}
     handoffs[chat.id] = project_handoff(
       owner_input=bool(owner_kinds[chat.id]),
       running=attention.running(chat.id),
-      waits=[wait_handoff_facts(db, row) for row in waits.get(chat.id, ())],
+      waits=[
+        wait_handoff_facts(db, row, facts=facts, carriers=carriers)
+        for row in waits.get(chat.id, ())
+      ],
       helper_count=1 if chat.id in attention.helper_chat_ids else 0,
       park=park,
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),

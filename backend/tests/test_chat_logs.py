@@ -835,3 +835,198 @@ def test_chat_logs_refresh_reads_a_pages_waits_at_once(
     owner_input=False, running=False, waits=[chat_waits.serialize_wait(fired, db=db)],
     helper_count=0, park={"kind": "none", "reason": None},
   )["kind"] == "automatic")
+
+
+def _run(db, chat_id, run_id, *, at=0, **fields):
+  from datetime import datetime, timedelta
+
+  db.add(models.ChatRun(
+    id=run_id, chat_id=chat_id, provider="claude",
+    started_at=datetime(2026, 1, 1) + timedelta(seconds=at), **fields,
+  ))
+
+
+def _park(db, chat_id, *, reason="rate_limit", at=10, **fields):
+  from datetime import datetime, timedelta
+
+  _run(db, chat_id, f"park-{chat_id}", at=at, status="parked", park_reason=reason,
+       parked_until=datetime.now() + timedelta(hours=1), **fields)
+
+
+def _helper(db, chat_id, parent_id, **fields):
+  import hashlib
+
+  db.add(models.Delegation(
+    id=f"delegation-{chat_id}", parent_chat_id=parent_id,
+    parent_root_run_id=f"root-{parent_id}", task_key=chat_id, child_chat_id=chat_id,
+    provider="claude", cwd="/data",
+    prompt_sha256=hashlib.sha256(chat_id.encode()).hexdigest(), **{"scope": "write", **fields},
+  ))
+
+
+def _lifecycle_states(db):
+  """Chats in every state that decides a park's or a fired Wait's handoff."""
+  from datetime import datetime
+
+  for chat_id in (
+    "limit-manual", "limit-auto", "park-question", "goal-open", "goal-stopped",
+    "superseded", "busy-fresh", "busy-exhausted", "restart-park", "helper-parent",
+    "helper-ok", "helper-cancelled", "helper-app-live", "helper-app-gone",
+    "w-plain", "w-question", "w-parked", "w-restart-hold", "w-retired",
+    "w-retry-failed", "w-carrier-done", "w-barrier", "w-stopped",
+  ):
+    db.add(create_chat(id=chat_id, title=chat_id, messages=[]))
+  db.commit()
+  live_app, gone_app = _make_app(db, "helper owner"), _make_app(db, "gone owner")
+  gone_app.deleted_at = datetime.now()
+  for chat_id in ("limit-auto", "goal-open", "goal-stopped", "superseded"):
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+  for chat_id in ("park-question", "w-question"):
+    db.get(models.Chat, chat_id).pending_question_id = f"q-{chat_id}"
+  for chat_id in ("limit-manual", "limit-auto", "park-question", "superseded", "w-parked"):
+    _park(db, chat_id)
+  for chat_id, status in (("goal-open", "open"), ("goal-stopped", "stopped")):
+    db.add(models.ChatGoal(id=f"goal-{chat_id}", chat_id=chat_id, objective="Ship", status=status))
+    _park(db, chat_id, goal_id=f"goal-{chat_id}")
+  _run(db, "superseded", "fresh-superseded", at=20, status="completed")
+  for chat_id, earlier in (("busy-fresh", 1), ("busy-exhausted", 5)):
+    for n in range(earlier):
+      _run(db, chat_id, f"busy-{chat_id}-{n}", at=n, status="completed",
+           park_reason="model_capacity", root_run_id=f"park-{chat_id}")
+    _park(db, chat_id, reason="model_capacity", root_run_id=f"park-{chat_id}")
+  _park(db, "restart-park", reason="restart", restart_nonce="unapproved")
+  _helper(db, "helper-ok", "helper-parent")
+  _helper(db, "helper-cancelled", "helper-parent", cancelled_at=datetime.now())
+  for chat_id, app in (("helper-app-live", live_app), ("helper-app-gone", gone_app)):
+    db.get(models.Chat, chat_id).created_by_app_id = app.id
+    _helper(db, chat_id, "helper-parent", app_id=app.id)
+  for chat_id in ("helper-ok", "helper-cancelled"):
+    _park(db, chat_id)
+  for chat_id, app in (("helper-app-live", live_app), ("helper-app-gone", gone_app)):
+    _park(db, chat_id, initiated_by_app_id=app.id)
+  _run(db, "w-restart-hold", "hold-w-restart-hold", status="interrupted", park_reason="restart",
+       end_reason="restart_drain")
+  _helper(db, "w-retired", "helper-parent", scope="read")
+  _run(db, "w-stopped", "stopped-w-stopped", status="completed")
+  _helper(db, "w-stopped", "helper-parent", stop_boundary_run_id="stopped-w-stopped")
+  db.add(models.ChatWait(
+    id="barrier-w-barrier", chat_id="w-barrier", description="Restart",
+    kind="platform_activation", status="armed", action_approved_at=datetime.now(),
+    deadline_at=datetime.now(), next_check_at=datetime.now(),
+  ))
+  db.commit()
+  waits = {
+    chat_id: _wait(db, chat_id, status="met") for chat_id in (
+      "w-plain", "w-question", "w-parked", "w-restart-hold", "w-retired",
+      "w-retry-failed", "w-carrier-done", "w-barrier", "w-stopped",
+    )
+  }
+  _run(db, "w-retry-failed", "wait-resume-wait-w-retry-failed", at=30, status="failed")
+  _run(db, "w-retry-failed", "wait-resume-wait-w-retry-failed.retry", at=31, status="failed")
+  _run(db, "w-carrier-done", "wait-resume-wait-w-carrier-done", at=30, status="completed")
+  db.commit()
+  return waits
+
+
+def test_page_lifecycle_facts_classify_exactly_as_per_chat_reads(db, monkeypatch):
+  """A page's batched reads classify every park and fired Wait the same way
+  as the per-chat reads the scheduler and chat detail use."""
+  from app import restart_ledger
+  from app.chat import continuation_handoff_for_chat, read_chat_lifecycle_facts
+  from app.chat_waits import wait_resume_blocker, wait_resume_carriers
+
+  monkeypatch.setattr(restart_ledger, "authorized_restart_nonce", lambda: "approved")
+  waits = _lifecycle_states(db)
+  parked = [
+    "limit-manual", "limit-auto", "park-question", "goal-open", "goal-stopped",
+    "superseded", "busy-fresh", "busy-exhausted", "restart-park",
+    "helper-ok", "helper-cancelled", "helper-app-live", "helper-app-gone",
+  ]
+  facts = read_chat_lifecycle_facts(db, [*parked, *waits])
+  carriers = wait_resume_carriers(db, waits.values())
+
+  parks = {chat_id: continuation_handoff_for_chat(db, chat_id) for chat_id in parked}
+  for chat_id in parked:
+    assert continuation_handoff_for_chat(db, chat_id, facts=facts[chat_id]) == parks[chat_id], chat_id
+  blockers = {chat_id: wait_resume_blocker(db, row) for chat_id, row in waits.items()}
+  for chat_id, row in waits.items():
+    assert wait_resume_blocker(
+      db, row, facts=facts[chat_id], carriers=carriers,
+    ) == blockers[chat_id], chat_id
+
+  # The states really differ, so agreement is not vacuous.
+  assert {chat_id: (park["kind"], park["reason"]) for chat_id, park in parks.items()} == {
+    "limit-manual": ("recovery", "manual_resume"),
+    "limit-auto": ("automatic", "rate_limit"),
+    "park-question": ("owner_input", "question"),
+    "goal-open": ("automatic", "rate_limit"),
+    "goal-stopped": ("recovery", "goal_held"),
+    "superseded": ("none", None),
+    "busy-fresh": ("automatic", "model_capacity"),
+    "busy-exhausted": ("recovery", "model_retry_exhausted"),
+    "restart-park": ("recovery", "restart_manual"),
+    "helper-ok": ("automatic", "rate_limit"),
+    "helper-cancelled": ("recovery", "delegation_barrier"),
+    "helper-app-live": ("automatic", "rate_limit"),
+    "helper-app-gone": ("recovery", "delegation_barrier"),
+  }
+  assert blockers == {
+    "w-plain": None, "w-question": "owner_input", "w-parked": "provider_park",
+    "w-restart-hold": "manual_resume", "w-retired": True,
+    "w-retry-failed": "resume_failed", "w-carrier-done": "manual_resume",
+    "w-barrier": "restart", "w-stopped": "helper_stopped",
+  }
+
+
+def test_chat_logs_refresh_reads_fired_waits_and_parks_at_once(client, owner_token, db):
+  """Fired Waits and parks cost the app refresh the same lifecycle reads for
+  one chat of each kind as for many: their blockers, carriers and park facts
+  are read for the page, not per chat."""
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  def group(n):
+    ids = [f"fired{n}", f"retried{n}", f"limit{n}", f"goal{n}", f"busy{n}", f"helper{n}"]
+    for chat_id in ids:
+      _seed_chat(db, chat_id=chat_id)
+    _wait(db, f"fired{n}", status="met")
+    _wait(db, f"retried{n}", status="met")
+    _run(db, f"retried{n}", f"wait-resume-wait-retried{n}", at=30, status="failed")
+    _park(db, f"limit{n}")
+    db.add(models.ChatGoal(id=f"goal-goal{n}", chat_id=f"goal{n}", objective="Ship", status="open"))
+    _park(db, f"goal{n}", goal_id=f"goal-goal{n}")
+    _run(db, f"busy{n}", f"busy-early{n}", at=1, status="completed",
+         park_reason="model_capacity", root_run_id=f"park-busy{n}")
+    _park(db, f"busy{n}", reason="model_capacity", root_run_id=f"park-busy{n}")
+    _helper(db, f"helper{n}", f"limit{n}")
+    _park(db, f"helper{n}")
+    db.commit()
+    return ids
+
+  pages = [group(n) for n in range(4)]
+  auth = _reader_auth(client, owner_token, db)
+  lifecycle_tables = (
+    "FROM chat_runs", "FROM chat_waits", "FROM delegations", "FROM chat_goals", "FROM apps",
+  )
+
+  def lifecycle_reads(ids):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      r = client.get("/api/chat-logs", params={"ids": ids}, headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["items"]) == len(ids)
+    return sum(
+      statement.lstrip().startswith("SELECT") and any(t in statement for t in lifecycle_tables)
+      for statement in statements
+    )
+
+  one = lifecycle_reads(pages[0])
+  assert lifecycle_reads([chat_id for page in pages for chat_id in page]) == one

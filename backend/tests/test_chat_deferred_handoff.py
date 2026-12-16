@@ -53,7 +53,7 @@ def test_deferred_chat_status_and_unrelated_work_precedence(client, auth, db, ch
     db.add(models.ChatRun(id="park", chat_id=chat.id, status="parked", park_reason="restart",
                          started_at=datetime.now(UTC) + timedelta(seconds=2)))
     monkeypatch.setattr("app.routes.chats.continuation_handoff_for_chat",
-                        lambda *_: {"kind": "recovery", "reason": "restart"})
+                        lambda *_, **__: {"kind": "recovery", "reason": "restart"})
   db.commit()
   row, runtime = read(client, auth, chat)
   shown = runtime["goal"]
