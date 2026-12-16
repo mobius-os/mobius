@@ -32,10 +32,10 @@ bases' update only makes the next step find the same content already there.
 The gateway's own transaction recovery covers a crash inside a publication.
 
 What a workspace publishes is exactly the set live copies sync
-(``project_scan.included``: no dependencies, build output, version control,
-credentials or saved data, and nothing the project's .gitignore excludes); everything else
-in it (``.env`` edits, ``node_modules``, build output, logs) stays private
-to the workspace. It starts as a copy of exactly those files, after a free
+(``project_scan.included``: no dependencies, version control or credentials,
+and nothing the project's .gitignore excludes); everything else in it
+(``.env`` edits, ``node_modules``, ignored build output and logs) stays
+private to the workspace. It starts as a copy of exactly those files, after a free
 space check, with its own Git clone (copied, never hard-linked), so
 destructive Git in it touches nobody else, and the project's own history is
 out of the room's reach. Idle workspaces are reclaimed when the disk runs
@@ -380,7 +380,7 @@ def move_file(folder: Path, old: str, new: str) -> bool:
 
 def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str], int]:
   """The project files a workspace starts with (exactly what publishes, so
-  no dependencies, build output or links) and their size in bytes."""
+  no dependencies, credentials or links) and their size in bytes."""
   import stat
   paths, size = [], 0
   for current, dirs, files in os.walk(root, followlinks=False):
@@ -434,8 +434,8 @@ def _make_room_for(needed: int) -> None:
 def _seed(ws: Workspace) -> None:
   """Create the workspace: its own Git clone (when the project has one),
   then a copy of the project's files that publish over it, and the bases.
-  Dependencies and build output are not copied; the agent installs or
-  builds them in its copy when it needs them."""
+  Dependencies are not copied; the agent installs them in its copy when it
+  needs them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   paths, size = _seed_files(ws.root, rules)
   has_git = (ws.root / ".git").is_dir()

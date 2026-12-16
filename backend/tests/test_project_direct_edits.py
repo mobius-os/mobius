@@ -351,6 +351,22 @@ def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared)
   assert _direct_changes(db, shared["project"]) == [".gitignore"]
 
 
+def test_direct_edits_in_data_and_build_folders_are_followed_and_credentials_are_not(client, auth, db, shared):
+  root = _root(db, shared["project"])
+  for folder in ("data", "build", "uploads", ".ssh"):
+    (root / folder).mkdir()
+  watch = _watched(db, shared["project"])
+  (root / "data/survey.csv").write_text("a,b\n")
+  (root / "build/main.pdf").write_text("%PDF\n")
+  (root / "uploads/photo.txt").write_text("photo\n")
+  (root / "results.db").write_text("rows\n")
+  (root / ".ssh/config").write_text("Host x\n")
+  (root / "key.pem").write_text("KEY\n")
+  assert _scan(watch) == 4
+  assert sorted(_direct_changes(db, shared["project"])) == [
+    "build/main.pdf", "data/survey.csv", "results.db", "uploads/photo.txt"]
+
+
 def test_a_partial_scan_records_nothing_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
   from app import project_scan
   root = _root(db, shared["project"])

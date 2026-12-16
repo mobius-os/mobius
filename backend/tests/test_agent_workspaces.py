@@ -672,13 +672,60 @@ def test_a_copy_holds_only_what_publishes(client, auth, db):
   root = _root(db, project)
   (root / "node_modules" / "pkg").mkdir(parents=True)
   (root / "node_modules" / "pkg" / "index.js").write_text("big\n")
-  (root / "dist").mkdir()
-  (root / "dist" / "bundle.js").write_text("built\n")
+  (root / ".venv" / "lib").mkdir(parents=True)
+  (root / ".venv" / "lib" / "site.py").write_text("installed\n")
   (root / "linked.txt").symlink_to(root / "README.md")
   ws = _ws(db, project, "agent-lean")
   assert (ws.folder / "app.py").exists() and (ws.folder / "README.md").exists()
-  assert not (ws.folder / "node_modules").exists() and not (ws.folder / "dist").exists()
+  assert not (ws.folder / "node_modules").exists() and not (ws.folder / ".venv").exists()
   assert not os.path.lexists(ws.folder / "linked.txt")
+
+
+# Folders a stranger's copy leaves out (Share a copy) are ordinary files to the
+# people working on the project: inviting someone must not hide them from agents.
+_USER_FOLDERS = {
+  "data/survey.csv": "a,b\n1,2\n", "analysis/data/raw.json": "{}\n", "build/main.pdf": "%PDF\n",
+  "dist/index.html": "<p>hi</p>\n", "uploads/photo.txt": "photo\n", "storage/notes.txt": "notes\n",
+  "chats/log.md": "# Log\n", "results.db": "rows\n", "src/artifacts/chart.svg": "<svg/>\n",
+}
+_NEVER_SHARED = {
+  ".env": "SECRET=1\n", ".env.local": "SECRET=2\n", "deploy/server.pem": "KEY\n", "deploy/id_rsa": "KEY\n",
+  ".ssh/config": "Host x\n", ".aws/config": "[default]\n", "cli-auth/token.json": "{}\n",
+  ".vault/item": "secret\n", "node_modules/pkg/index.js": "dep\n", "__pycache__/a.pyc": "x\n",
+  "artifacts/page/output/index.html": "<p>built by the server</p>\n",
+}
+
+
+def test_a_copy_starts_with_the_projects_data_and_build_folders_but_no_credentials(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  for path, text in {**_USER_FOLDERS, **_NEVER_SHARED}.items():
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text)
+  ws = _ws(db, project, "agent-folders")
+  assert {path: (ws.folder / path).read_text() for path in _USER_FOLDERS} == _USER_FOLDERS
+  assert [path for path in _NEVER_SHARED if os.path.lexists(ws.folder / path)] == []
+
+
+def test_an_agents_work_in_data_and_build_folders_publishes_and_counts_as_unpublished_until_then(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/survey.csv": "a,b\n1,2\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-data")
+  assert (ws.folder / "data/survey.csv").read_text() == "a,b\n1,2\n"
+  (ws.folder / "data/survey.csv").write_text("a,b\n1,2\n3,4\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/report.txt").write_text("built\n")
+  (ws.folder / ".env").write_text("SECRET=1\n")
+  # Until it publishes, the copy holds work the project does not have.
+  assert agent_workspaces._holds_unpublished(ws)
+  report = _step(ws)
+  published = {o.path for o in report.published if o.result == pm.APPLIED}
+  assert published == {"data/survey.csv", "build/report.txt"}
+  assert (root / "data/survey.csv").read_text() == "a,b\n1,2\n3,4\n"
+  assert (root / "build/report.txt").read_text() == "built\n"
+  assert not (root / ".env").exists()
+  # The credential file stays private to the copy and never pins it.
+  assert not agent_workspaces._holds_unpublished(ws)
 
 
 def test_a_copy_that_would_leave_the_disk_low_waits_for_storage(client, auth, db, monkeypatch):
