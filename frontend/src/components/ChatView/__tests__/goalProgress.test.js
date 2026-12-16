@@ -366,9 +366,11 @@ function invalidationHarness({ running = false } = {}) {
     externalReconcileInFlightRef: { current: false }, externalClaimedRunRef: { current: false },
     sendingRef: { current: running }, isStreamingRef: { current: running },
     localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, chatId: 'owner',
+    handlingStopRef: { current: false },
     chatRunSignalDelta, invalidateSharedRuntimeRead: () => {},
     readRuntime: async () => {}, readDetail: async () => {},
     refreshRuntimeState: (...args) => state.readRuntime(...args),
+    reconcileRuntimeState: (...args) => state.readRuntime(...args),
     fetchMessages: (...args) => state.readDetail(...args),
   }
   const drain = new Function('state', `const { ${Object.keys(state).join(', ')} } = state; return ${callback}`)(state)

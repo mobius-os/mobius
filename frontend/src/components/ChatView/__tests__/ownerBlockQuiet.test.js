@@ -768,6 +768,17 @@ test('a run that closes after Stop has stopped reading still ends the turn, and 
     await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
     const stop = page.getByRole('button', { name: 'Stop' })
     await stop.waitFor()
+    // Every frame from the press: once Stop has gone, it never comes back.
+    await page.evaluate(() => {
+      window.stopShown = []
+      const tick = () => {
+        if (!window.stopShown) return
+        const shown = !!document.querySelector('.chat__stop')
+        if (window.stopShown.at(-1) !== shown) window.stopShown.push(shown)
+        requestAnimationFrame(tick)
+      }
+      tick()
+    })
     await stop.click()
     await page.waitForFunction(() => window.stopCalls > 0)
     // Longer than every confirmation read (STOP_CLOSE_READS_MS) and their latency.
@@ -781,5 +792,7 @@ test('a run that closes after Stop has stopped reading still ends the turn, and 
       while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
       return before?.textContent.includes('Checking every link')
     }, null, { timeout: 10000 })
+    const shown = await page.evaluate(() => { const list = window.stopShown; window.stopShown = null; return list })
+    assert.deepEqual(shown, [true, false], 'Stop, once gone, never returns while the stopped run closes')
   })
 })

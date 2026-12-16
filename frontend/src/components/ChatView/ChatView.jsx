@@ -2428,6 +2428,13 @@ export default function ChatView({
         const target = externalSignalRef.current
         processedExternalSignalRef.current = target
         const delta = chatRunSignalDelta(previous, target)
+        // A Stop in flight ends this turn itself (handleStop). Until it
+        // settles, a detail read would still show the stopped run open (its
+        // runner closes it later) and bring the turn, and Stop, back.
+        if (handlingStopRef.current) {
+          await reconcileRuntimeState()
+          continue
+        }
         const locallyActive = (
           sendingRef.current
           || isStreamingRef.current
@@ -5165,6 +5172,9 @@ export default function ChatView({
       promoteStreamToMessages()
       setSending(false)
       setServerRunningLocalState(false)
+      // Stop ended the run, whoever started it. Its end signal, if it came
+      // while the Stop ran, was left to this (reconcileExternalActivity).
+      externalClaimedRunRef.current = false
       retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
