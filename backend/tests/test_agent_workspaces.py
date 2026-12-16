@@ -781,6 +781,28 @@ def test_a_copy_holding_unpublished_work_is_never_reclaimed(client, auth, db, mo
   assert (ws.folder / "app.py").read_text() == "y\n" * 100
 
 
+def test_a_large_project_file_the_agent_never_touched_does_not_pin_its_copy(client, auth, db, monkeypatch):
+  # Data files over the size limit are copied so the agent can read them, but
+  # one it left as copied holds nothing the project lacks.
+  from app import project_scan
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": "a,b\n" + "1,2\n" * 40})
+  chat_id = f"agent-bigdata-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      assert (ws.folder / "data/big.csv").read_text().startswith("a,b\n")
+      (ws.folder / "app.py").write_text("edited\n")
+    return ws
+
+  ws = asyncio.run(run())
+  assert (ws.meta / "clean").exists() and not agent_workspaces._holds_unpublished(ws)
+  # Once the agent changes it, the copy holds work that cannot publish.
+  (ws.folder / "data/big.csv").write_text("a,b\n" + "3,4\n" * 40)
+  assert agent_workspaces._holds_unpublished(ws)
+
+
 def test_a_run_that_ends_with_everything_published_leaves_its_copy_reclaimable(client, auth, db):
   project, _mo = _project(client, auth)
   chat_id = f"agent-clean-{project[:8]}"

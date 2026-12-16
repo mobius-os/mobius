@@ -1114,17 +1114,32 @@ def _clean_marker(ws: Workspace) -> Path:
   return ws.meta / "clean"
 
 
+def _as_copied(ws: Workspace, path: str) -> bool:
+  """Whether a file in the copy is still the project's, as seeding copied it
+  (same size and modification time): a large data file the agent only read
+  holds nothing the project lacks."""
+  try:
+    mine = os.stat(ws.folder / path, follow_symlinks=False)
+    theirs = os.stat(ws.root / path, follow_symlinks=False)
+  except OSError:
+    return False
+  return (mine.st_size, mine.st_mtime_ns) == (theirs.st_size, theirs.st_mtime_ns)
+
+
 def _holds_unpublished(ws: Workspace) -> bool:
   """Whether the workspace holds something the project does not: a change not
-  yet published (a mode change counts like an edit), a file too large or past
-  the file cap to publish, or removals still held for the owner's OK. Removals
-  already published (``removed.json``, the running count toward the card) are
-  in the project, so they do not keep a copy from being reclaimed — otherwise
-  one ordinary deletion would pin a copy, and those are the large ones once the
-  agent installs dependencies in them."""
+  yet published (a mode change counts like an edit), a file past the file cap
+  or too large to publish (unless still as copied), or removals still held
+  for the owner's OK. Removals already published (``removed.json``, the
+  running count toward the card) are in the project, so they do not keep a
+  copy from being reclaimed — otherwise one ordinary deletion would pin a
+  copy, and those are the large ones once the agent installs dependencies in
+  them."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   seen = _scan_published(ws.folder, rules, ws.workspace_cache)
-  if not seen.complete or seen.oversized or _unread(seen, rules) or held_deletions(ws):
+  if not seen.complete or _unread(seen, rules) or held_deletions(ws):
+    return True
+  if any(not _as_copied(ws, path) for path in seen.oversized):
     return True
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
