@@ -359,6 +359,40 @@ def test_a_lookup_that_cannot_tell_keeps_the_same_key_retry_signal(
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 
+@pytest.mark.parametrize("body, field", [
+  (CHARGE, "listing_id"), (CHARGE, "app"), (CHARGE, "action"),
+  (NO_LISTING, "seller"), (NO_LISTING, "app"), (NO_LISTING, "action"),
+])
+@pytest.mark.parametrize("unreadable", ["absent", None, ""])
+def test_a_booking_that_does_not_name_its_whole_call_is_not_another_call(
+  client, auth, db, bound, body, field, unreadable,
+):
+  # Missing a part of its call, the booking cannot prove the key paid for
+  # another one, so the app keeps its checkout pending under the same key.
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  status, booking = _booking()
+  if unreadable == "absent":
+    del booking[field]
+  else:
+    booking[field] = unreadable
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (status, booking)
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+def test_a_listing_booking_whose_seller_has_no_handle_is_still_recovered(client, auth, db, bound):
+  # A listing-bound call is named by its listing; the seller's handle may since
+  # have been cleared without changing which call the key paid for.
+  app = _payer(db, "payer")
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(seller=None)
+  recovered = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json()["charge_id"] == CHARGE_ID and recovered.json()["replayed"] is True
+  assert not _calls(bound, "v2/charges")
+
+
 def test_an_older_service_without_v2_never_falls_back_to_the_handle(client, auth, db, bound):
   app = _payer(db, "payer", grants=("*/prompts",))
   bound.answers[f"v2/listings/{LISTING}"] = (404, {"detail": "Not Found"})

@@ -681,7 +681,8 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
   under the key is ``idempotency_conflict``, as the service answers a replay.
   An older service without the route has nothing to replay and reads as
   nothing booked. A reversed booking is ``charge_reversed``, never a paid
-  replay; a lookup that fails or answers unreadably is ``charge_outcome_unknown``.
+  replay; a lookup that fails or answers unreadably, including a booking that
+  does not name its whole call, is ``charge_outcome_unknown``.
   """
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", _paired())
@@ -691,11 +692,14 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
       return None
     raise
   status = booked.get("status")
-  if not isinstance(booked.get("charge_id"), str) or status not in (_STANDING, *_REVERSED):
+  # The booked call is read as a whole before it is compared: only a complete
+  # call that differs proves the key paid for another one.
+  named = ("listing_id" if listing_id is not None else "seller", "app", "action")
+  booked_call = tuple(booked.get(name) for name in named)
+  if not isinstance(booked.get("charge_id"), str) or status not in (_STANDING, *_REVERSED) \
+      or not all(isinstance(part, str) and part for part in booked_call):
     raise _charge_outcome_unknown()
-  same = (booked.get("listing_id") == listing_id if listing_id is not None
-          else booked.get("seller") == seller)
-  if not same or (booked.get("app"), booked.get("action")) != (app, action):
+  if booked_call != (listing_id if listing_id is not None else seller, app, action):
     raise CreditsUnavailable("That key was used for a different call.", status=409,
                              code="idempotency_conflict")
   if status != _STANDING:
