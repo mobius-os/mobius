@@ -131,7 +131,10 @@ release is a version tag on it. Instances do not read Stable releases yet.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
-   update and records the digest that passed its launcher proof. When the
+   update and records the digest that passed its launcher proof. It publishes
+   only when every check that the rules of `stable` require passed in the
+   queue's test run of that exact commit; jobs that are not required, such as
+   the browser suite, neither hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`

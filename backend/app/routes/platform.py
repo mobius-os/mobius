@@ -10,8 +10,9 @@ and merge it with local edits, or record a conflict),
 ``POST /overlay-finish`` (the backend-owned finish of a staged resolution),
 ``POST /conflict-resolver-chat`` (owner-clicked resolver chat), and
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
-supervisor-handled path as the normal Settings restart), and
-``GET``/``PUT /auto-update`` (the owner's automatic update schedule). Read failures are
+supervisor-handled path as the normal Settings restart),
+``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
+``GET``/``PUT /channel`` (the release channel this instance follows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -99,6 +100,22 @@ _PLAN_ERROR_MESSAGES = {
   ),
   "platform_update_in_progress": (
     "Möbius is finishing another update task. Wait a moment, then review again."
+  ),
+  "channel_switch_update_in_progress": (
+    "An update is in progress. Finish or cancel it before changing the release channel."
+  ),
+  "channel_switch_replacement_in_progress": (
+    "A container replacement is queued or running. Wait for it to end before "
+    "changing the release channel."
+  ),
+  "release_record_failed": (
+    "The release this check found could not be recorded. Try the check again."
+  ),
+  "channel_switch_busy": (
+    "Möbius is busy with an update task. Wait a moment, then choose the channel again."
+  ),
+  "stable_channel_not_hosted": (
+    "Stable releases are not available on hosted Möbius yet."
   ),
 }
 
@@ -528,6 +545,41 @@ async def save_automatic_updates(
   it needs the same access as Apply."""
   await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
   return await asyncio.to_thread(platform_auto_update.view)
+
+
+class ReleaseChannelChoice(BaseModel):
+  channel: Literal["main", "stable"]
+
+
+class ReleaseChannelOut(BaseModel):
+  # None: the saved choice cannot be read. Nothing is offered until the owner
+  # chooses again, which rewrites it.
+  channel: Literal["main", "stable"] | None
+
+
+@router.get("/channel")
+async def get_release_channel(
+  _: models.Owner = Depends(get_current_owner),
+) -> ReleaseChannelOut:
+  """The release channel this instance follows; Main unless the owner chose."""
+  return ReleaseChannelOut(
+    channel=await asyncio.to_thread(platform_update.followed_channel),
+  )
+
+
+@router.put("/channel", dependencies=[Depends(reject_cross_site)])
+async def choose_release_channel(
+  choice: ReleaseChannelChoice,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> ReleaseChannelChoice:
+  """Record the channel. It decides which releases Möbius may install, so it
+  needs the same access as Apply. Nothing is installed or checked here: the
+  owner's next check, or the next scheduled run, follows the new channel."""
+  try:
+    await asyncio.to_thread(platform_update.set_release_channel, choice.channel)
+  except PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  return choice
 
 
 class LauncherSideOut(BaseModel):
