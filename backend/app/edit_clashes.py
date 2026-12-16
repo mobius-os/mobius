@@ -292,7 +292,10 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
   target = project_file(root, path)
   if target is None:
     raise NoteGone("That file can no longer be changed here.")
+  from app import project_mutations
   async with fs_locks.source_dir_lock(str(root)):
+    if target.is_file() and not project_mutations.may_replace(actor, target):
+      raise NoteGone(f"{path} is too large to keep a copy of, so only the project owner can replace it.")
     current = await settled.run_settled(read_file, target)
     if current == mine:
       written, lands_as_clash = None, False

@@ -50,7 +50,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
+from app import file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -123,7 +123,16 @@ class TooLargeToKeep(Exception):
     self.path = path
 
 
-def _may_lose(actor_key: str, target: Path) -> bool:
+class TooManyToKeep(Exception):
+  """A member's folder delete holds more files than the change log can name
+  (``MEMBER_FOLDER_DELETE_MAX``): nothing of the folder is removed."""
+
+  def __init__(self, path: str, count: int):
+    super().__init__(f"{path} holds {count} files")
+    self.path, self.count = path, count
+
+
+def may_replace(actor_key: str, target: Path) -> bool:
   """Whether this author may replace or remove ``target`` (an existing
   regular file). Any author may when its version can be kept; only the
   owner and her agents when it is too large to keep."""
@@ -206,7 +215,7 @@ def apply_changes(
     executable = current_executable if change.executable is None else change.executable
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
-    if current is not None and not _may_lose(actor_key, target):
+    if current is not None and not may_replace(actor_key, target):
       plans.append((change, REFUSED, None))
       continue
     base = change.opened_revision or change.base_revision
@@ -282,6 +291,10 @@ def apply_changes(
 # Dependency folders a package manager reinstalls: a folder delete removes
 # them without keeping a version of every file in them.
 REINSTALLED_DIRS = frozenset({"node_modules", "__pycache__", ".venv", "venv"})
+# The most files a member's folder delete removes. Each removal's change row
+# names its kept version; past the change log's length (``project_activity``)
+# the oldest rows, the folder's own among them, would be forgotten.
+MEMBER_FOLDER_DELETE_MAX = project_activity.PROJECT_CHANGE_LIMIT // 2
 
 
 def remove_folder(
@@ -292,21 +305,26 @@ def remove_folder(
   (reinstalled dependency folders, Git metadata, links, empty folders).
   Should a file in it change meanwhile (only a direct write can), its edit
   is ``kept`` and the folder stays, holding it. A member's delete of a
-  folder holding a file too large to keep raises ``TooLargeToKeep`` and
-  removes nothing. The caller holds the project's source lock."""
+  folder holding a file too large to keep (``TooLargeToKeep``) or more than
+  ``MEMBER_FOLDER_DELETE_MAX`` files (``TooManyToKeep``) removes nothing.
+  The caller holds the project's source lock."""
   folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
   skipped = REINSTALLED_DIRS | workspace_files.GIT_METADATA_NAMES
-  changes: list[Change] = []
+  targets: list[Path] = []
   for at, dirs, files in os.walk(folder):
     dirs[:] = [name for name in dirs if name not in skipped]
     for name in files:
       target = Path(at) / name
-      if name in skipped or target.is_symlink() or not target.is_file():
-        continue
-      file_path = target.relative_to(root).as_posix()
-      if not _may_lose(actor_key, target):
-        raise TooLargeToKeep(file_path)
-      changes.append(Change(path=file_path, content=None, base_revision=workspace_files.file_revision(target)))
+      if name not in skipped and not target.is_symlink() and target.is_file():
+        targets.append(target)
+  if actor_key.startswith("member:") and len(targets) > MEMBER_FOLDER_DELETE_MAX:
+    raise TooManyToKeep(path, len(targets))
+  changes: list[Change] = []
+  for target in targets:
+    file_path = target.relative_to(root).as_posix()
+    if not may_replace(actor_key, target):
+      raise TooLargeToKeep(file_path)
+    changes.append(Change(path=file_path, content=None, base_revision=workspace_files.file_revision(target)))
   _txn, outcomes = apply_changes(
     project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
   )

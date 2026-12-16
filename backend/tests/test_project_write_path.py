@@ -261,6 +261,43 @@ def test_a_member_may_not_delete_or_replace_a_file_too_large_to_keep(client, aut
   assert outcome.result == pm.APPLIED and not (root / "clip.bin").exists()
 
 
+def test_a_member_may_not_bring_back_an_edit_over_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+  from app import edit_clashes
+  project_id, mo, root = _shared_file(client, auth, db, "colour = red\n")
+  _save(client, mo, project_id, "notes.txt", "colour = green\n", _rev("colour = red\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"colour = blue\n", base_revision=_rev("colour = red\n"),
+  ))
+  assert outcome.result == pm.CLASH
+  clash = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  clash.state = edit_clashes.REPLACED
+  db.commit()
+  (root / "notes.txt").write_bytes(b"x" * 64)  # since grown past what can be kept, directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert response.status_code == 409, response.text
+  assert "too large to keep" in response.json()["detail"]
+  assert (root / "notes.txt").read_bytes() == b"x" * 64
+
+
+def test_a_member_may_not_delete_a_folder_of_more_files_than_the_log_can_name(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db)
+  for name in ("a.md", "b.md", "c.md"):
+    (root / "notes" / name).parent.mkdir(exist_ok=True)
+    (root / "notes" / name).write_text(f"{name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "too_many_to_keep"
+  assert sorted(p.name for p in (root / "notes").iterdir()) == ["a.md", "b.md", "c.md"]
+  assert len(_rows(db, project_id)) == before
+  # The owner's delete of the same folder keeps a copy of each.
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes", headers=auth).status_code == 200
+  assert not (root / "notes").exists()
+  assert project_versions.read(project_id, _rev("c.md\n")) == b"c.md\n"
+
+
 # -- the gate's rule for edits made from an older version ----------------------------
 
 def test_edits_to_different_lines_combine(client, auth, db):

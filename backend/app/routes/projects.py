@@ -3393,6 +3393,14 @@ async def delete_project_file(
       )
     except project_mutations.TooLargeToKeep as exc:
       raise _too_large_to_keep(exc.path) from None
+    except project_mutations.TooManyToKeep as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "too_many_to_keep",
+        "message": f"{exc.path} holds {exc.count} files, more than a collaborator can delete at once "
+                   f"({project_mutations.MEMBER_FOLDER_DELETE_MAX}) with a copy of each kept. "
+                   "Delete smaller folders inside it, or ask the project owner to delete it. Nothing was changed.",
+        "path": exc.path,
+      }) from None
     if target.exists():
       # A file in it changed meanwhile: that edit stays, and so does the folder.
       _publish_landed(db, project.id, outcomes)
