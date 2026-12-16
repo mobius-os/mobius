@@ -65,7 +65,8 @@ export function RecentActivity({ children }) {
 }
 
 /**
- * `refreshKey` changes when the balance does (a purchase, a paid run); the
+ * `refreshKey` changes when the balance does (a purchase, a paid run) or a
+ * payout may have written history without moving it (a withdrawal); the
  * window then reads its history again so the new line appears at the top.
  */
 export default function ActivityWindow({ pairing = null, refreshKey = null, currency = null }) {

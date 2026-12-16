@@ -4,10 +4,12 @@
  *
  * Presentational, like WalletSection: figures and the reasons a button is off
  * come from the credits service as it worded them, and `useWallet` runs every
- * action. Moving money asks once more first. The payout account itself is
- * connected, changed or disconnected only on the credits service's own
- * signed-in page (`payoutsUrl`, opened in a new tab), so a key in this Möbius
- * can never send the owner's earnings elsewhere.
+ * action. Moving money asks once more first, and that answer holds only for
+ * the amount, payout account and pairing it showed. The payout account itself
+ * is connected, changed or disconnected only on the credits service's side:
+ * on mobius.you (`payoutsUrl`, opened in a new tab) when the paired service is
+ * Möbius's own site, so a key in this Möbius can never send the owner's
+ * earnings elsewhere.
  */
 
 import { useEffect, useState } from 'react'
@@ -16,7 +18,9 @@ import { earningsMoney, sentence } from '../../lib/creditsWallet.js'
 
 const CONFIRM = {
   withdraw: amount => `Send ${amount} to your Stripe account? Stripe then pays it out to your bank on your schedule.`,
-  convert: amount => `Turn ${amount} of earnings into credits you can spend? This cannot be turned back into money.`,
+  // The service pays any credits owed out of a conversion first, so the
+  // amount converted is not necessarily what becomes spendable.
+  convert: amount => `Turn ${amount} of earnings into credits? Any credits you owe are paid from it first, and the rest is added to what you can spend. This cannot be turned back into money.`,
 }
 
 const CONFIRM_LABEL = { withdraw: 'Send to Stripe', convert: 'Keep as credits' }
@@ -24,7 +28,6 @@ const CONFIRM_LABEL = { withdraw: 'Send to Stripe', convert: 'Keep as credits' }
 /** A button-styled link to the payouts page on mobius.you, in a new tab. */
 function PayoutsLink({ url, outline = false, onOpen, children }) {
   const className = `settings__btn settings__btn--sm${outline ? ' settings__btn--outline' : ''}`
-  if (!url) return <button type="button" className={className} disabled>{children}</button>
   return (
     <a className={className} href={url} target="_blank" rel="noopener noreferrer" onClick={onOpen}>
       {children}
@@ -33,16 +36,37 @@ function PayoutsLink({ url, outline = false, onOpen, children }) {
 }
 
 /**
- * Which money moves the service allows right now. A confirmation is shown and
- * acted on only while its move is still allowed: a refreshed wallet (a new
- * country, a withdrawal in progress) can take it away while it is open.
+ * Which money moves the service allows right now. A withdrawal still being
+ * confirmed allows only a check of it, never a new one.
  */
 export function allowedActions(earnings, busy = '') {
   const idle = !busy
   return {
-    withdraw: idle && earnings.payouts_available !== false && Boolean(earnings.withdraw_available),
+    withdraw: idle && earnings.payouts_available !== false && Boolean(earnings.withdraw_available)
+      && !earnings.withdrawal_unresolved,
     convert: idle && Boolean(earnings.convert_available),
   }
+}
+
+/**
+ * What a confirmation for `action` shows, from the wallet as it is read now:
+ * the amount, the payout account it goes to, and the pairing they came from.
+ * The service checks the amount and account again before moving money.
+ */
+export function confirmationTerms(action, earnings, pairing) {
+  return action === 'withdraw'
+    ? { action, pairing, amount_micro: earnings.withdrawable_micro, destination: earnings.destination ?? null }
+    : { action, pairing, amount_micro: earnings.keepable_micro }
+}
+
+/**
+ * Whether an open confirmation may still be shown and acted on: its move is
+ * still allowed and a refreshed wallet shows exactly what it showed.
+ */
+export function confirmationHolds(confirmation, earnings, pairing, busy = '') {
+  if (!confirmation || !allowedActions(earnings, busy)[confirmation.action]) return false
+  const now = confirmationTerms(confirmation.action, earnings, pairing)
+  return Object.keys(now).every(field => now[field] === confirmation[field])
 }
 
 function countryName(code) {
@@ -64,10 +88,11 @@ function stripeStatus(earnings) {
 }
 
 export default function EarningsPanel({
-  earnings, currency, busy = '', notice = null, refusal = null,
-  payoutsUrl = '', onOpenPayouts = () => {}, onWithdraw = () => {}, onKeep = () => {},
+  earnings, currency, pairing = null, busy = '', notice = null, refusal = null,
+  payoutsUrl = '', serviceHost = '', onOpenPayouts = () => {},
+  onWithdraw = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
-  const [confirming, setConfirming] = useState('')
+  const [confirming, setConfirming] = useState(null)
   const [stripeOpen, setStripeOpen] = useState(false)
   const payoutsComing = earnings.payouts_available === false
   const amount = earningsMoney(earnings.withdrawable, currency)
@@ -75,18 +100,22 @@ export default function EarningsPanel({
   const keepable = Number.isFinite(earnings.keepable_micro)
     ? earningsMoney(earnings.keepable_micro / 1_000_000, currency)
     : amount
+  // Only mobius.you, Möbius's own site, is named as where the owner is
+  // signed in; any other paired service is named by its host, with no link.
+  const elsewhere = serviceHost ? `the credits service at ${serviceHost}` : 'your credits service'
   const run = { withdraw: onWithdraw, convert: onKeep }
-  const allowed = allowedActions(earnings, busy)
-  const active = allowed[confirming] ? confirming : ''
+  const active = confirmationHolds(confirming, earnings, pairing, busy) ? confirming.action : ''
   const stale = Boolean(confirming) && !active
   useEffect(() => {
-    if (stale) setConfirming('')
+    if (stale) setConfirming(null)
   }, [stale])
   const confirm = () => {
-    const action = active
-    setConfirming('')
-    if (action) run[action]()
+    const terms = active ? confirming : null
+    setConfirming(null)
+    if (terms) run[terms.action](terms)
   }
+  const ask = action => setConfirming(confirmationTerms(action, earnings, pairing))
+  const checking = Boolean(earnings.withdrawal_unresolved)
   const holdDays = Number(earnings.hold_days) || 0
   const stripeBadge = earnings.stripe_unavailable
     ? <span className="settings-badge settings-badge--warning">Unavailable</span>
@@ -96,8 +125,14 @@ export default function EarningsPanel({
 
   // Why nothing can move right now, in the service's own words.
   let status = null
-  if (earnings.withdrawal_unresolved) {
-    status = 'A withdrawal is still being confirmed with Stripe. Checking again is safe: it can never send the money twice.'
+  if (checking) {
+    // The service says why a withdrawal it can no longer retry is waiting
+    // (held for a person to check, credits owing); one it can retry is
+    // checked by reading its state again, which never starts another.
+    status = earnings.withdraw_available
+      ? 'A withdrawal is still being confirmed with Stripe. Checking it reads where it stands and never starts another.'
+      : `Withdrawing: ${sentence(earnings.withdraw_unavailable_reason
+        || 'a withdrawal is still open, so nothing more can be withdrawn until it is settled')}`
   } else if (!earnings.convert_available) {
     status = 'Nothing has cleared the hold yet, so there is nothing to withdraw or keep.'
   } else if (!payoutsComing && !earnings.withdraw_available && earnings.withdraw_unavailable_reason) {
@@ -134,9 +169,11 @@ export default function EarningsPanel({
                 {`Payouts to ${countryName(earnings.country)} are coming — your earnings are safe; you can keep them as credits now.`}
               </span>
             </span>
-            <span className="settings-item__trail">
-              <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Change country</PayoutsLink>
-            </span>
+            {payoutsUrl && (
+              <span className="settings-item__trail">
+                <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Change country</PayoutsLink>
+              </span>
+            )}
           </div>
         ) : earnings.connected ? (
           <button type="button" className="settings-item" aria-expanded={stripeOpen} aria-controls="credits-earnings-stripe" onClick={() => setStripeOpen(open => !open)}>
@@ -154,20 +191,28 @@ export default function EarningsPanel({
             <span className="settings-item__body">
               <span className="settings-item__title">Stripe</span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                Connect your Stripe account on mobius.you, where you are signed in. Withdrawals then go straight into it.
+                {payoutsUrl
+                  ? 'Connect your Stripe account on mobius.you, where you are signed in. Withdrawals then go straight into it.'
+                  : `Connect your Stripe account with ${elsewhere}. Withdrawals then go straight into it.`}
               </span>
             </span>
-            <span className="settings-item__trail">
-              <PayoutsLink url={payoutsUrl} onOpen={onOpenPayouts}>Connect with Stripe</PayoutsLink>
-            </span>
+            {payoutsUrl && (
+              <span className="settings-item__trail">
+                <PayoutsLink url={payoutsUrl} onOpen={onOpenPayouts}>Connect with Stripe</PayoutsLink>
+              </span>
+            )}
           </div>
         )}
         {!payoutsComing && earnings.connected && stripeOpen && (
           <div className="settings-item-panel" id="credits-earnings-stripe">
-            <p className="settings-item-panel__text">Withdrawals go to this Stripe account, and Stripe pays them out to your bank on your schedule. Change or disconnect it on mobius.you.</p>
-            <div className="settings-actions">
-              <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Manage on mobius.you</PayoutsLink>
-            </div>
+            <p className="settings-item-panel__text">
+              {`Withdrawals go to this Stripe account, and Stripe pays them out to your bank on your schedule. Change or disconnect it ${payoutsUrl ? 'on mobius.you' : `with ${elsewhere}`}.`}
+            </p>
+            {payoutsUrl && (
+              <div className="settings-actions">
+                <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Manage on mobius.you</PayoutsLink>
+              </div>
+            )}
           </div>
         )}
         <div className="settings-item settings-item--block" role={active ? 'group' : undefined} aria-label={active ? 'Confirm' : undefined}>
@@ -178,7 +223,7 @@ export default function EarningsPanel({
                 <button type="button" className="settings__btn settings__btn--sm" onClick={confirm}>
                   {CONFIRM_LABEL[active]}
                 </button>
-                <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setConfirming('')}>
+                <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setConfirming(null)}>
                   Cancel
                 </button>
               </div>
@@ -191,18 +236,18 @@ export default function EarningsPanel({
                   type="button"
                   className="settings__btn settings__btn--sm"
                   disabled={Boolean(busy) || !earnings.withdraw_available}
-                  aria-busy={busy === 'withdraw'}
-                  onClick={() => (earnings.withdrawal_unresolved ? onWithdraw() : setConfirming('withdraw'))}
+                  aria-busy={busy === 'withdraw' || busy === 'check'}
+                  onClick={() => (checking ? onCheck() : ask('withdraw'))}
                 >
-                  {busy === 'withdraw' ? 'Working…'
-                    : earnings.withdrawal_unresolved ? 'Check withdrawal' : 'Withdraw to Stripe'}
+                  {busy === 'check' ? 'Checking…' : busy === 'withdraw' ? 'Working…'
+                    : checking ? 'Check withdrawal' : 'Withdraw to Stripe'}
                 </button>}
                 <button
                   type="button"
                   className="settings__btn settings__btn--outline settings__btn--sm"
                   disabled={Boolean(busy) || !earnings.convert_available}
                   aria-busy={busy === 'convert'}
-                  onClick={() => setConfirming('convert')}
+                  onClick={() => ask('convert')}
                 >
                   {busy === 'convert' ? 'Working…' : 'Keep as credits'}
                 </button>

@@ -39,9 +39,12 @@ export default function AccountCredits({ wallet }) {
           busy: wallet.earningsBusy,
           notice: wallet.earningsNotice,
           refusal: wallet.earningsRefusal,
+          pairing: wallet.summary.pairing ?? null,
           payoutsUrl: wallet.summary.payouts_url || '',
+          serviceHost: wallet.summary.service_host || '',
           onOpenPayouts: wallet.payoutsOpened,
           onWithdraw: wallet.withdraw,
+          onCheck: wallet.checkWithdrawal,
           onKeep: wallet.keepAsCredits,
         }}
       />
@@ -49,7 +52,7 @@ export default function AccountCredits({ wallet }) {
       {wallet.summary.balance && (
         <RecentActivity>
           <ActivityWindow pairing={wallet.summary.pairing ?? null}
-            refreshKey={wallet.summary.balance.balance_micro ?? null}
+            refreshKey={`${wallet.summary.balance.balance_micro ?? ''}:${wallet.activityRevision}`}
             currency={wallet.summary.balance.currency} />
         </RecentActivity>
       )}

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -645,6 +646,64 @@ def test_the_payout_account_is_never_changed_from_this_mobius(client, auth, pair
 def test_the_payout_account_is_managed_on_the_services_own_page(client, auth, paired):
   body = client.get("/api/identity/credits", headers=auth).json()
   assert body["payouts_url"] == "https://www.mobius.you/account/payouts"
+
+
+@pytest.mark.parametrize("operator_url", [
+  "https://credits.example.net/credits",
+  "https://www.mobius.you.example.net/credits",
+  "https://www.mobius.you:8443/credits",
+])
+def test_a_service_that_is_not_the_mobius_account_site_gets_no_mobius_sign_in_link(
+  client, auth, service, operator_url,
+):
+  # An app with the credits-management grant can pair any HTTPS service;
+  # sealing the pairing does not make that host Möbius's sign-in site.
+  credits_client.pair(operator_url, "mbc_example_key")
+  body = client.get("/api/identity/credits", headers=auth).json()
+  assert body["payouts_url"] is None
+  assert body["service_host"] == urlsplit(operator_url).hostname
+
+
+def test_a_managed_mobius_trusts_its_launchers_payouts_page(client, auth, service, launcher):
+  credits_client.pair("https://www.mobius.you/credits", "mbc_example_key")
+  body = client.get("/api/identity/credits", headers=auth).json()
+  assert body["payouts_url"] == "https://www.mobius.you/account/payouts"
+
+
+@pytest.mark.parametrize("route", ["convert", "withdraw"])
+def test_moving_earnings_shown_under_another_pairing_moves_nothing(client, auth, paired, route):
+  # Paired again while the confirmation was open: the old wallet's terms.
+  paired.calls.clear()
+  refused = client.post(f"/api/identity/credits/{route}", headers=auth, json={
+    "pairing": "0000000000000000", "amount_micro": 8_000_000})
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "pairing_changed"
+  assert paired.calls == []
+
+
+def test_the_confirmed_amount_and_account_go_to_the_service_to_check(client, auth, paired):
+  pairing = client.get("/api/identity/credits", headers=auth).json()["pairing"]
+  paired.answers["payouts/withdraw"] = (200, {"status": "done", "amount": "8.00"})
+  paired.answers["payouts/convert"] = (200, {"status": "done", "amount": "8.004"})
+  withdrawn = client.post("/api/identity/credits/withdraw", headers=auth, json={
+    "pairing": pairing, "amount_micro": 8_000_000, "destination": "…ab12"})
+  assert withdrawn.status_code == 200, withdrawn.text
+  assert paired.calls[-1]["json"] == {"amount_micro": 8_000_000, "destination": "…ab12"}
+  # Keeping earnings as credits has no payout account to check.
+  kept = client.post("/api/identity/credits/convert", headers=auth, json={
+    "pairing": pairing, "amount_micro": 8_004_000, "destination": "…ab12"})
+  assert kept.status_code == 200, kept.text
+  assert paired.calls[-1]["json"] == {"amount_micro": 8_004_000}
+
+
+def test_a_service_refusing_changed_payout_terms_is_passed_on(client, auth, paired):
+  paired.answers["payouts/withdraw"] = (409, {"detail": {
+    "code": "payout_terms_changed",
+    "message": "the amount or payout account changed since it was shown; check it and try again"}})
+  refused = client.post("/api/identity/credits/withdraw", headers=auth, json={
+    "amount_micro": 8_000_000, "destination": "…ab12"})
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "payout_terms_changed"
 
 
 def test_owner_actions_before_pairing_say_so(client, auth, service):

@@ -50,6 +50,12 @@ export function useWallet({ active }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
   const [refusal, setRefusal] = useState(null)
+  const [earningsBusy, setEarningsBusy] = useState('')
+  const [earningsNotice, setEarningsNotice] = useState(null)
+  const [earningsRefusal, setEarningsRefusal] = useState(null)
+  // Bumped whenever a payout may have written the ledger, so Recent activity
+  // reads its history again even when the spendable balance did not move.
+  const [activityRevision, setActivityRevision] = useState(0)
   const generation = useRef(0)
   const pairing = useRef(null)
   const mounted = useRef(false)
@@ -80,6 +86,10 @@ export function useWallet({ active }) {
     // History is keyed by pairing (ActivityWindow), so another service's never sits under this balance.
     pairing.current = nextPairing
     setSummary(next)
+    // A fresh earnings read states where a withdrawal stands, so it replaces
+    // anything said provisionally about one. Its absence there does not show
+    // that the withdrawal went through, so nothing is said in its place.
+    if (next?.earnings) setEarningsNotice(said => (said?.provisional ? null : said))
   }, [])
 
   useEffect(() => {
@@ -187,12 +197,13 @@ export function useWallet({ active }) {
     }
   }, [terms, load])
 
-  const [earningsBusy, setEarningsBusy] = useState('')
-  const [earningsNotice, setEarningsNotice] = useState(null)
-  const [earningsRefusal, setEarningsRefusal] = useState(null)
   const currency = summary?.balance?.currency || terms?.currency
 
-  /** Run one earnings action, then read the wallet again whatever happened. */
+  /**
+   * Run one earnings action, then read the wallet and its history again
+   * whatever happened: a refused or interrupted request may still have
+   * moved money.
+   */
   const earningsAction = useCallback(async (action, run) => {
     if (!mounted.current) return
     setEarningsBusy(action)
@@ -205,6 +216,7 @@ export function useWallet({ active }) {
     } finally {
       if (mounted.current) {
         setEarningsBusy('')
+        setActivityRevision(revision => revision + 1)
         void load()
       }
     }
@@ -225,12 +237,30 @@ export function useWallet({ active }) {
     window.addEventListener('focus', back)
   }, [load])
 
-  // The server re-computes what has cleared inside a lock, so a stale figure
-  // on this screen can never move more than is there.
-  const movePayout = useCallback(action => earningsAction(action, async () => {
-    const outcome = payoutOutcome(action, await post(`/identity/credits/${action}`), currency)
+  // `terms` are what the owner confirmed (EarningsPanel's confirmationTerms):
+  // this Möbius refuses them under another pairing, and the service refuses
+  // an amount or payout account that changed since, before moving money.
+  const movePayout = useCallback((action, terms = {}) => earningsAction(action, async () => {
+    const { pairing: shownUnder, amount_micro, destination } = terms
+    const outcome = payoutOutcome(action, await post(`/identity/credits/${action}`,
+      { pairing: shownUnder, amount_micro, destination }), currency)
     if (mounted.current) setEarningsNotice(outcome)
   }), [earningsAction, currency])
+
+  // Checking a withdrawal still being confirmed only reads the wallet: the
+  // service settles a pending withdrawal while reading, and never starts a
+  // new one from a read, even when the old one settled meanwhile.
+  const checkWithdrawal = useCallback(async () => {
+    if (!mounted.current) return
+    setEarningsBusy('check')
+    setEarningsNotice(null)
+    setEarningsRefusal(null)
+    await load()
+    if (mounted.current) {
+      setEarningsBusy('')
+      setActivityRevision(revision => revision + 1)
+    }
+  }, [load])
 
   // A Möbius launched from mobius.you connects to its owner's own wallet: the
   // server asks the launcher for this installation's key, so nobody copies one.
@@ -253,9 +283,9 @@ export function useWallet({ active }) {
 
   return {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
-    earningsBusy, earningsNotice, earningsRefusal,
-    payoutsOpened,
-    withdraw: () => movePayout('withdraw'),
-    keepAsCredits: () => movePayout('convert'),
+    earningsBusy, earningsNotice: earningsNotice?.text ?? null, earningsRefusal, activityRevision,
+    payoutsOpened, checkWithdrawal,
+    withdraw: terms => movePayout('withdraw', terms),
+    keepAsCredits: terms => movePayout('convert', terms),
   }
 }

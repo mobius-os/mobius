@@ -399,10 +399,17 @@ test('earnings show what was earned and how to start withdrawing', () => {
   assert.doesNotMatch(html, /Disconnect/)
 })
 
-test('without the payouts page address, Connect with Stripe waits disabled', () => {
-  const html = withEarnings(EARNINGS)
-  assert.match(html, /<button type="button" class="settings__btn settings__btn--sm" disabled="">Connect with Stripe/)
-  assert.doesNotMatch(html, /<a [^>]*>Connect with Stripe/)
+test('a paired service that is not mobius.you is named by its host, with no sign-in link', () => {
+  // Only the earnings panel: the wallet above names its own host.
+  const panel = markup => markup.slice(markup.indexOf('credits-earnings-title'))
+  const html = panel(withEarnings(EARNINGS, { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.match(html, /Connect your Stripe account with the credits service at credits\.example\.net\./)
+  assert.doesNotMatch(html, /mobius\.you|signed in|<a /)
+  assert.doesNotMatch(html, /Connect with Stripe/)
+
+  const linked = panel(withEarnings({ ...EARNINGS, connected: true, transfers_active: true },
+    { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.doesNotMatch(linked, /mobius\.you|<a /)
 })
 
 test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
@@ -424,9 +431,24 @@ test('an unconfirmed withdrawal offers a safe check instead of a second send', (
     ...EARNINGS, connected: true, transfers_active: true,
     withdraw_available: true, withdrawal_unresolved: true,
   })
-  assert.match(html, /Check withdrawal/)
-  assert.match(html, /can never send the money twice/)
+  assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
+  assert.match(html, /never starts another/)
 })
+
+for (const [status, reason] of [
+  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
+  ['pending', 'credits are owing; the debt must be paid before this withdrawal can be sent'],
+]) {
+  test(`a withdrawal waiting on something else says what, not to check again (${status})`, () => {
+    const html = withEarnings({
+      ...EARNINGS, connected: true, transfers_active: true, withdrawal_status: status,
+      withdraw_available: false, withdrawal_unresolved: true, withdraw_unavailable_reason: reason,
+    })
+    assert.ok(html.includes(`Withdrawing: ${reason[0].toUpperCase()}${reason.slice(1)}.`))
+    assert.doesNotMatch(html, /check again|Checking it/i)
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Check withdrawal/)
+  })
+}
 
 test('with nothing cleared there is nothing to withdraw or keep', () => {
   const html = withEarnings({ ...EARNINGS, withdrawable: '0.00', convert_available: false })
@@ -439,13 +461,23 @@ test('a wallet without earnings shows no earnings panel', () => {
 })
 
 test('payout outcomes say where the money went or that it is safe', () => {
-  assert.equal(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
-    '$8 is on its way to your Stripe account.')
-  assert.equal(payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd'),
-    '$8 is now credits you can spend.')
-  assert.match(payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd'), /money is safe/)
-  assert.match(payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd'), /person at Möbius/)
-  assert.match(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'), /did not go through/)
+  assert.deepEqual(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
+    { provisional: false, text: '$8 is on its way to your Stripe account.' })
+  const pending = payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd')
+  assert.equal(pending.provisional, true)
+  assert.match(pending.text, /money is safe/)
+  const review = payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd')
+  assert.equal(review.provisional, true)
+  assert.match(review.text, /person at Möbius/)
+  assert.deepEqual(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'),
+    { provisional: false, text: 'That did not go through. Your earnings are unchanged.' })
+})
+
+test('a conversion never promises its whole amount as spendable while credits may be owed', () => {
+  // The service pays debt out of a conversion first; its receipt names the gross amount.
+  const { text } = payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd')
+  assert.equal(text, '$8 of earnings became credits, after paying off any credits you owed.')
+  assert.doesNotMatch(text, /you can spend/)
 })
 
 test('credit amounts read in the service currency and reasons read as sentences', () => {

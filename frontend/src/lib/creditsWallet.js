@@ -255,22 +255,30 @@ function centsOf(credits) {
 
 /**
  * What to tell the owner after withdrawing earnings or keeping them as
- * credits. A withdrawal Stripe has not confirmed is not a failure: checking
- * again resolves it and can never send the money twice.
+ * credits, as `{ text, provisional }`. A withdrawal Stripe has not confirmed
+ * is not a failure, and what is said about it is provisional: the next
+ * wallet read states where it stands instead (useWallet).
+ *
+ * The service pays any credits owed out of a conversion before the rest
+ * becomes spendable, and its receipt names the whole amount converted, so
+ * that amount is never promised as spendable.
  */
 export function payoutOutcome(action, result, currency) {
   const amount = earningsMoney(result?.amount, currency)
   if (result?.status === 'needs_review') {
-    return 'This withdrawal is being checked with Stripe by a person at Möbius. '
-      + 'It is usually settled within two working days.'
+    return { provisional: true, text: 'This withdrawal is being checked with Stripe by a person at Möbius. '
+      + 'It is usually settled within two working days.' }
   }
   if (result?.status === 'pending') {
-    return 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.'
+    return { provisional: true, text: 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.' }
   }
-  if (result?.status !== 'done') return 'That did not go through. Your earnings are unchanged.'
-  return action === 'withdraw'
-    ? `${amount} is on its way to your Stripe account.`
-    : `${amount} is now credits you can spend.`
+  if (result?.status !== 'done') return { provisional: false, text: 'That did not go through. Your earnings are unchanged.' }
+  return {
+    provisional: false,
+    text: action === 'withdraw'
+      ? `${amount} is on its way to your Stripe account.`
+      : `${amount} of earnings became credits, after paying off any credits you owed.`,
+  }
 }
 
 /** The service's reason a button is off, as a sentence. */

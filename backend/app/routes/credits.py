@@ -61,6 +61,14 @@ class _TopupRequest(BaseModel):
   pairing: str | None = Field(default=None, max_length=64)
 
 
+class _PayoutRequest(BaseModel):
+  # What the owner confirmed: the pairing the earnings were read under, and
+  # the amount (and withdrawal account, as shown) the service must still find.
+  pairing: str | None = Field(default=None, max_length=64)
+  amount_micro: int | None = Field(default=None, ge=0)
+  destination: str | None = Field(default=None, max_length=40)
+
+
 class _FundingRequest(BaseModel):
   amount_micro: int = Field(gt=0)
   idempotency_key: str = Field(min_length=8, max_length=200)
@@ -285,12 +293,21 @@ def read_credits_charge_receipt(
 
 
 @router.post("/convert")
-def convert_credits_earnings(_owner: models.Owner = Depends(get_credits_controller)):
+def convert_credits_earnings(
+  body: _PayoutRequest | None = None,
+  _owner: models.Owner = Depends(get_credits_controller),
+):
   """Keep cleared earnings as credits."""
-  return _credits(credits_client.payout_action, "convert")
+  body = body or _PayoutRequest()
+  return _credits(credits_client.payout_action, "convert", body.pairing, body.amount_micro)
 
 
 @router.post("/withdraw")
-def withdraw_credits_earnings(_owner: models.Owner = Depends(get_credits_controller)):
+def withdraw_credits_earnings(
+  body: _PayoutRequest | None = None,
+  _owner: models.Owner = Depends(get_credits_controller),
+):
   """Withdraw cleared earnings to the connected Stripe account."""
-  return _credits(credits_client.payout_action, "withdraw")
+  body = body or _PayoutRequest()
+  return _credits(
+    credits_client.payout_action, "withdraw", body.pairing, body.amount_micro, body.destination)
