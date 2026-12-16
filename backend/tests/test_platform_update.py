@@ -11736,3 +11736,71 @@ def test_resolver_adds_no_recorded_conflict_paragraph_when_all_are_marked(
 
   assert "also recorded a conflict" not in content
 
+
+
+# A work branch left checked out in the served clone: the swap that installs a
+# prepared update only accepts ``main``, and for an image update it runs after
+# the container was replaced, so every boot of the new image refused. Starting
+# the update must refuse instead, while nothing has changed.
+
+
+def _offered_update_on_a_work_branch(clone_env) -> tuple[Path, str, str]:
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  return platform, current, target
+
+
+def test_reviewing_an_update_on_a_work_branch_says_to_return_to_main(clone_env):
+  platform, _current, _target = _offered_update_on_a_work_branch(clone_env)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.platform_update_preview(platform)
+
+
+def test_starting_an_update_on_a_work_branch_refuses_with_nothing_changed(clone_env):
+  platform, current, target = _offered_update_on_a_work_branch(clone_env)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "feat/work-in-progress"
+  assert _served_sha(platform) == current
+  assert _git(platform, "rev-parse", "main").stdout.strip() == current
+
+
+def test_a_work_branch_does_not_block_review_when_nothing_is_offered(clone_env):
+  _origin, platform = clone_env
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["actionable"] is False
+
+
+def test_a_detached_checkout_can_still_review_an_update(clone_env):
+  """The updater reattaches a detached HEAD to main itself."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["available"] is True and preview["actionable"] is True
+
+
+def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_source_off_main"))
+
+  assert detail["code"] == "platform_source_off_main"
+  assert "main" in detail["message"] and "kept" in detail["message"]

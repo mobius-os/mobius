@@ -882,6 +882,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
+  require_update_branch(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -970,6 +971,21 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
     "rev-parse", "--abbrev-ref", "HEAD", repo=repo, check=False,
   ).stdout.strip()
   return name == "HEAD"
+
+
+def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse to start an update while another branch is checked out.
+
+  The served source has one writable branch, ``LOCAL_BRANCH``. The swap that
+  installs a prepared update carries working edits through
+  ``app_git.commit_local``, which refuses any other branch, and for an image
+  update that swap runs only after the container was replaced: every boot of
+  the new image then refuses until someone checks the branch out again. Refuse
+  while nothing has changed instead. A detached HEAD is accepted because the
+  updater reattaches it to ``LOCAL_BRANCH`` itself (``_reattach_detached_head``).
+  """
+  if not _head_detached(repo) and _local_branch(repo) != LOCAL_BRANCH:
+    raise PlatformUpdateError("platform_source_off_main")
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:
@@ -7054,6 +7070,10 @@ def platform_update_preview(
       target_sha=target_sha,
       image_digest=image_digest,
     )
+    # Say so at review rather than letting Apply refuse a plan the owner
+    # already approved. Nothing to do leaves a work branch alone.
+    if preview["actionable"]:
+      require_update_branch(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(
