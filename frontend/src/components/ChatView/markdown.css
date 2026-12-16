@@ -666,7 +666,7 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
   cursor: grab;
 }
 .md-orbit canvas:active { cursor: grabbing; }
-.md-orbit canvas:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.md-orbit__stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Scene backdrops can be fixed colours, so a notice brings its own surface. */
 .md-orbit__notice {
   margin: 0.75rem;

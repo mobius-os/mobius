@@ -1,7 +1,8 @@
 // Native chat scenes in Chromium, through the app's own Vite config
 // (nativeScene.fixture.jsx): a scene that cannot load or loses its graphics
-// context stays a local, readable notice inside an otherwise intact reply, and
-// a scene far outside the transcript's view holds no WebGL context.
+// context stays a local, readable notice inside an otherwise intact reply, a
+// scene far outside the transcript's view holds no WebGL context, and keyboard
+// focus, the notice and held pointers follow each fresh canvas correctly.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer as createHttpServer } from 'node:http'
@@ -40,8 +41,8 @@ after(async () => {
   if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
 
-async function open(query, { block, init } = {}) {
-  const page = await browser.newPage({ viewport: { width: 800, height: 700 } })
+async function open(query, { block, init, hasTouch = false } = {}) {
+  const page = await browser.newPage({ viewport: { width: 800, height: 700 }, hasTouch })
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   if (block) await page.route(block, route => route.abort())
@@ -149,6 +150,95 @@ test('a scene holds a WebGL context only while it is near the transcript view', 
     await page.locator('.chat__scroll').evaluate(node => { node.scrollTop = 0 })
     await page.waitForFunction(() => window.sceneProbe.contexts[0].isContextLost(), null, { timeout: 10000 })
     assert.equal(await page.getByText('The browser paused').count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
+// Resolves once the scenes on the page have made more than `count` draw calls.
+const drawnSince = (page, count) => page.waitForFunction(seen => window.sceneProbe.draws > seen, count, { timeout: 10000 })
+const sceneHasFocus = page => page.locator('.md-orbit').evaluate(node => node.contains(document.activeElement))
+
+test('a far scene focused from the keyboard keeps focus and turns on arrow keys', { skip, timeout: 120000 }, async t => {
+  const { page } = await open('scene=ball&far', { init: probeWebGl })
+  try {
+    await page.locator('.md-orbit canvas').waitFor({ state: 'attached' })
+    // Focusing scrolls the scene into view, which gives it a fresh canvas.
+    await page.keyboard.press('Tab')
+    if (!await ballDrawn(page)) return t.skip('this Chromium has no WebGL')
+    assert.equal(await sceneHasFocus(page), true)
+    const before = await page.evaluate(() => window.sceneProbe.draws)
+    await page.keyboard.press('ArrowRight')
+    await drawnSince(page, before)
+  } finally {
+    await page.close()
+  }
+})
+
+test('drawing again from the keyboard returns focus to the scene', { skip, timeout: 120000 }, async t => {
+  const { page } = await open('scene=ball', { init: probeWebGl })
+  try {
+    if (!await ballDrawn(page)) return t.skip('this Chromium has no WebGL')
+    await page.evaluate(() => window.sceneProbe.contexts[0].getExtension('WEBGL_lose_context').loseContext())
+    const retry = page.getByRole('button', { name: 'Draw again' })
+    await retry.focus()
+    const before = await page.evaluate(() => window.sceneProbe.draws)
+    await page.keyboard.press('Enter')
+    await retry.waitFor({ state: 'detached' })
+    await drawnSince(page, before)
+    assert.equal(await sceneHasFocus(page), true)
+  } finally {
+    await page.close()
+  }
+})
+
+test('a scene that lost its context and scrolled away comes back drawn, without the notice', { skip, timeout: 120000 }, async t => {
+  const { page } = await open('scene=ball&far', { init: probeWebGl })
+  const scroller = page.locator('.chat__scroll')
+  try {
+    await scroller.evaluate(node => { node.scrollTop = 4000 })
+    if (!await ballDrawn(page)) return t.skip('this Chromium has no WebGL')
+    await page.evaluate(() => window.sceneProbe.contexts[0].getExtension('WEBGL_lose_context').loseContext())
+    const notice = page.getByText('The browser paused')
+    await notice.waitFor()
+    await scroller.evaluate(node => { node.scrollTop = 0 })
+    await notice.waitFor({ state: 'detached' })
+    const before = await page.evaluate(() => window.sceneProbe.draws)
+    await scroller.evaluate(node => { node.scrollTop = 4000 })
+    await drawnSince(page, before)
+    assert.equal(await notice.count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
+test('a drag released while its scene was away does not block the next drag', { skip, timeout: 120000 }, async t => {
+  const { page } = await open('scene=ball&far', { init: probeWebGl, hasTouch: true })
+  const scroller = page.locator('.chat__scroll')
+  const showScene = () => page.locator('.md-orbit').evaluate(node => node.scrollIntoView({ block: 'center' }))
+  try {
+    await page.locator('.md-orbit canvas').waitFor({ state: 'attached' })
+    await showScene()
+    if (!await ballDrawn(page)) return t.skip('this Chromium has no WebGL')
+    const box = await page.locator('.md-orbit canvas').boundingBox()
+    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2]
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await scroller.evaluate(node => { node.scrollTop = 0 })
+    await page.waitForFunction(() => window.sceneProbe.contexts[0].isContextLost(), null, { timeout: 10000 })
+    await page.mouse.up()
+    let before = await page.evaluate(() => window.sceneProbe.draws)
+    await showScene()
+    await drawnSince(page, before)
+    await page.waitForTimeout(300)
+    before = await page.evaluate(() => window.sceneProbe.draws)
+    // One finger, sideways: a different pointer from the released mouse.
+    const cdp = await page.context().newCDPSession(page)
+    const touch = (type, dx) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x: x + dx, y }] })
+    await touch('touchStart', 0)
+    for (const dx of [10, 20, 30, 40]) await touch('touchMove', dx)
+    await touch('touchEnd', 40)
+    await drawnSince(page, before)
   } finally {
     await page.close()
   }
