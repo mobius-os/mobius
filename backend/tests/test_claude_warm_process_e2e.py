@@ -5,6 +5,9 @@ Möbius control server against the scripted fake Messages API of
 ``test_claude_subagent_hook_stop_e2e`` (no real model or credential). Each
 turn runs one Bash command and one control tool; the fake API also stands in
 for the Möbius backend, so it sees which agent token each control call used.
+Neither turn carries a fresh session's one-time startup context; through the
+owner-chat entry point that first turn is not kept, which
+``test_claude_warm_processes`` covers.
 """
 
 from __future__ import annotations

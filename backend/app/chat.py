@@ -7409,6 +7409,9 @@ async def _run_chat_impl_with_db(
 
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
+  # The Claude runner gets the two apart: a process it keeps for the chat's
+  # next turn must not carry this turn's one-time context into it.
+  session_system_prompt = system_prompt
   if startup_context:
     system_prompt = f"{system_prompt}\n\n{startup_context}"
 
@@ -7856,7 +7859,8 @@ async def _run_chat_impl_with_db(
             base_env=sdk_env,
             cwd=cwd,
             chat_id=chat_id,
-            skill_text=system_prompt,
+            skill_text=session_system_prompt,
+            session_start_context=startup_context,
             bc=sink,
             agent_settings=runner_agent_settings,
             skills_enabled=_skills_enabled(settings.data_dir),

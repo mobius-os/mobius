@@ -171,6 +171,54 @@ async def test_a_model_change_switches_the_kept_process_in_place(warm, tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_a_turn_cancelled_while_switching_a_kept_process_model_closes_it(warm, tmp_path):
+  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
+  [client] = warm.clients
+  switching = asyncio.Event()
+
+  async def hanging_set_model(model):
+    switching.set()
+    await asyncio.Event().wait()
+
+  client.set_model = hanging_set_model
+  turn = asyncio.create_task(
+    _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"}),
+  )
+  await switching.wait()
+  turn.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await turn
+  await claude_sdk_runner.join_claude_releases(timeout=5)
+
+  assert client.disconnected
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_cancelled_while_its_process_is_being_parked_closes_it(warm, tmp_path, monkeypatch):
+  checking = asyncio.Event()
+  answer = asyncio.Event()
+
+  async def slow_resource_check():
+    checking.set()
+    await answer.wait()
+    return True
+
+  monkeypatch.setattr(claude_warm, "resources_allow_parking", slow_resource_check)
+  turn = asyncio.create_task(_turn(tmp_path, session_id=None))
+  await checking.wait()
+  turn.cancel()
+  answer.set()
+  with pytest.raises(asyncio.CancelledError):
+    await turn
+  await claude_sdk_runner.join_claude_releases(timeout=5)
+
+  [client] = warm.clients
+  assert client.disconnected
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
 async def test_each_turn_carries_its_own_identity_never_the_previous_ones(warm, tmp_path):
   await _turn(tmp_path, session_id=None, turn=1)
   await _turn(tmp_path, turn=2)
@@ -491,3 +539,130 @@ async def test_a_turn_of_another_lineage_never_reuses_connection_capabilities(wa
   owner_process, grant_process = warm.clients
   assert owner_process.queries == ["message 1", "message 2"]
   assert owner_process.disconnected and grant_process.queries == ["message 3"]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_disabled_and_enabled_again_starts_a_fresh_process(warm, tmp_path):
+  from app import connectors
+  from tests.test_connectors import _FakeDb, _row
+
+  row = _row(1, "mail", "https://mail.example/mcp")
+
+  def plan():
+    return connectors.build_turn_plan(
+      _FakeDb([row]), include_owner_connectors=True,
+      owner_id=None, owner_epoch=None, browser_grant_id=None,
+    )
+
+  await _turn(tmp_path, session_id=None, connector_plan=plan())
+  await _turn(tmp_path, turn=2, connector_plan=plan())
+  # Disabling and enabling it again rotates its generation, so the
+  # capability the kept process holds is no longer accepted by the broker.
+  row.capability_id = "rotated-" + "y" * 56
+  await _turn(tmp_path, turn=3, connector_plan=plan())
+
+  before, after = warm.clients
+  assert before.queries == ["message 1", "message 2"]
+  assert before.disconnected and after.queries == ["message 3"]
+
+
+@pytest.mark.asyncio
+async def test_a_process_started_with_one_time_session_context_is_not_kept(warm, tmp_path):
+  await _turn(tmp_path, session_id=None, session_start_context="<agent_experience/>")
+  # Resumed without that context, the first follow-up's process is kept.
+  await _turn(tmp_path, turn=2)
+  await _turn(tmp_path, turn=3)
+
+  first, kept = warm.clients
+  assert first.disconnected and first.queries == ["message 1"]
+  assert kept.queries == ["message 2", "message 3"] and kept.connects == 1
+
+
+def test_an_owner_chat_keeps_its_first_follow_ups_process_for_later_turns(
+  warm, client, auth, db, monkeypatch,
+):
+  """Through the owner-chat entry point, whose fresh session's first turn
+  carries one-time startup context that later turns resume without: that
+  turn's process is not kept, and the first follow-up's serves the rest."""
+  from app import schemas
+  from app.broadcast import create_broadcast
+  from tests.goal_fixtures import goal_run as make_run
+
+  monkeypatch.setattr("app.providers.ClaudeProvider.check_auth", lambda self, _d: None)
+  monkeypatch.setattr(
+    "app.providers.ClaudeProvider.ensure_auth", lambda self, _d: asyncio.sleep(0),
+  )
+  # The fake client writes no transcript for `--resume` to find.
+  monkeypatch.setattr(claude_sdk_runner, "_resumable", lambda *_args: True)
+  chat_id = client.post(
+    "/api/chats", json={"title": "Warm follow-ups"}, headers=auth,
+  ).json()["id"]
+
+  async def owner_turn(turn: int, session_id: str | None) -> None:
+    run_token = f"warm-chat-path-{turn}"
+    db.add(make_run(
+      db, id=run_token, root_run_id=run_token, chat_id=chat_id,
+      status="running", provider="claude", provider_execution_admitted=False,
+    ))
+    db.commit()
+    create_broadcast(chat_id)
+    await chat_mod._run_chat_impl(
+      messages=[schemas.ChatMessage(role="user", content=f"message {turn}")],
+      chat_id=chat_id, session_id=session_id, provider_id="claude",
+      run_token=run_token, run_gen=chat_mod.current_run_generation(chat_id),
+    )
+    await claude_sdk_runner.join_claude_releases(timeout=5)
+
+  async def scenario() -> None:
+    await owner_turn(1, None)
+    assert warm.pool.parked_chat_ids() == []
+    await owner_turn(2, "sess-1")
+    assert warm.pool.parked_chat_ids() == [chat_id]
+    await owner_turn(3, "sess-1")
+
+  asyncio.run(scenario())
+
+  first, kept = warm.clients
+  assert first.disconnected and len(first.queries) == 1
+  assert len(kept.queries) == 2 and kept.connects == 1 and not kept.disconnected
+
+
+@pytest.mark.asyncio
+async def test_overlapping_admissions_both_join_a_kept_process_close_in_flight(warm, tmp_path):
+  await _turn(tmp_path, session_id=None)
+  [client] = warm.clients
+  closing = asyncio.Event()
+  finish_close = asyncio.Event()
+  real_disconnect = client.disconnect
+
+  async def paused_disconnect():
+    closing.set()
+    await finish_close.wait()
+    await real_disconnect()
+
+  client.disconnect = paused_disconnect
+
+  def status(_data_dir):
+    # Short of memory until the kept process has closed.
+    ratio = 0.5 if client.disconnected else 0.95
+    return {"pressure": {"memory": {"working_set_ratio": ratio, "critical_at_ratio": 0.9}}}
+
+  holds = agent_admission.TurnStartHolds()
+  # The first admission detaches the kept process and waits for its close.
+  first = asyncio.create_task(agent_admission.agent_turn_deferral(
+    "/tmp", status_reader=status, holds=holds,
+  ))
+  await closing.wait()
+  assert warm.pool.parked_chat_ids() == []
+  # The second finds nothing parked, but joins the close still in flight.
+  second = asyncio.create_task(agent_admission.require_agent_turn_admission(
+    "/tmp", status_reader=status, holds=holds,
+  ))
+  await asyncio.sleep(0)
+  assert not second.done()
+  finish_close.set()
+
+  assert await first is None
+  hold = await second
+  hold.release()
+  assert client.disconnected

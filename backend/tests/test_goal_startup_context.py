@@ -68,8 +68,8 @@ def test_goal_receives_startup_context_only_through_system_prompt(
   assert not captured["user_message"].startswith("/goal")
   assert digest not in captured["user_message"]
   assert skills not in captured["user_message"]
-  assert digest in captured["skill_text"]
-  assert skills in captured["skill_text"]
+  assert digest in captured["session_start_context"]
+  assert skills in captured["session_start_context"]
 
   db.expire_all()
   chat = db.query(models.Chat).filter(models.Chat.id == chat_id).one()

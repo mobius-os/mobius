@@ -18,6 +18,10 @@ A warm process serves exactly one chat and carries no turn's identity:
   bound: the callbacks refuse what the CLI tries on its own, and any such
   activity rules the process out for reuse.
 
+A fresh session's first turn carries one-time startup context in its system
+prompt, which the session's next turn resumes without, so that process is not
+kept: reuse starts with the process of a chat's first follow-up.
+
 Eviction closes the process through the runner's release registry
 (``claude_sdk_runner._release_in_background``), so the next turn's resume and
 the restart drain wait for it like for any other finished turn. A parked
@@ -214,6 +218,8 @@ class WarmPool:
     # Insertion order is least recently parked first.
     self._parked: dict[str, WarmProcess] = {}
     self._live: set[WarmProcess] = set()
+    # Evicted processes whose close has not finished yet.
+    self._closing: set[asyncio.Task] = set()
 
   def adopt(self, process: WarmProcess) -> None:
     """A warm-mode process started; it counts as live until it is closed."""
@@ -236,6 +242,11 @@ class WarmPool:
 
   def parked_chat_ids(self) -> list[str]:
     return list(self._parked)
+
+  def closing(self) -> list[asyncio.Task]:
+    """Closes still running on this loop, which a resource wait may join."""
+    loop = asyncio.get_running_loop()
+    return [task for task in self._closing if task.get_loop() is loop]
 
   def take(
     self, chat_id: str, *, config: str, session_id: str | None,
@@ -325,7 +336,10 @@ class WarmPool:
     log.info(
       "Closing warm Claude process chat_id=%s reason=%s", process.chat_id, reason,
     )
-    return _close_warm_process(process, reason)
+    task = _close_warm_process(process, reason)
+    self._closing.add(task)
+    task.add_done_callback(self._closing.discard)
+    return task
 
 
 POOL = WarmPool()
@@ -356,9 +370,12 @@ async def resources_allow_parking() -> bool:
 async def release_for_resource_wait(timeout: float = 10.0) -> bool:
   """Close every parked process before a turn waits for memory or processes.
 
-  Returns whether any was closed, so the caller measures again.
+  Also joins closes already in flight: an overlapping admission finds nothing
+  parked while an earlier one's evictions are still freeing their memory.
+  Returns whether any close was awaited, so the caller measures again.
   """
-  tasks = POOL.evict_all("resource pressure")
+  POOL.evict_all("resource pressure")
+  tasks = POOL.closing()
   if not tasks:
     return False
   await asyncio.wait(tasks, timeout=timeout)

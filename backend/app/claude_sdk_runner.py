@@ -616,15 +616,21 @@ def _connector_identity(connector_plan) -> dict | None:
 
   As in a helper host, a warm process keeps the capabilities minted for the
   turn that started it (valid for 24 h; claude_warm.MAX_AGE_SECONDS is 12 h).
-  They act for that turn's lineage, so a turn of another lineage (a browser
-  grant instead of the owner, or a newer owner epoch) needs a new process.
+  They act for that turn's lineage and for each connection's generation, so a
+  turn of another lineage (a browser grant instead of the owner, or a newer
+  owner epoch) or after a connection was disabled and enabled again needs a
+  new process.
   """
   if connector_plan is None:
     return None
   return {
     "lineage": list(connector_plan.lineage),
     "servers": sorted(
-      (name, server.get("url") if isinstance(server, dict) else None)
+      (
+        name,
+        server.get("url") if isinstance(server, dict) else None,
+        list(connector_plan.generations.get(name, ())),
+      )
       for name, server in (connector_plan.claude_servers or {}).items()
     ),
   }
@@ -655,7 +661,7 @@ def _warm_control_server_env(files: ExitStack, catalogue: dict[str, Any]) -> dic
   }
 
 
-async def _keep_warm_process(
+def _keep_warm_process(
   process: "claude_warm.WarmProcess",
   active_client: "ActiveClaudeClient",
   *,
@@ -663,12 +669,10 @@ async def _keep_warm_process(
 ) -> bool:
   """Park a cleanly finished turn's process for the chat's next turn.
 
+  Synchronous, so the process passes straight from its turn to the pool.
   Returns False when it may not be kept; the caller then closes it.
   """
-  if not await claude_warm.resources_allow_parking():
-    return False
-  # After that await: a Stop, a deletion or a restart drain since the turn
-  # ended keeps nothing.
+  # A Stop, a deletion or a restart drain since the turn ended keeps nothing.
   if (
     registry.current_generation(process.chat_id) != active_client._run_generation
     or not registry.admission_open()
@@ -1574,6 +1578,7 @@ async def run_claude_sdk_turn(
   chat_id: str,
   skill_text: str,
   bc,
+  session_start_context: str = "",
   agent_settings: dict | None = None,
   skills_enabled: bool = False,
   run_policy=None,
@@ -1599,6 +1604,10 @@ async def run_claude_sdk_turn(
     chat_id: Möbius chat identifier used for registries.
     skill_text: Möbius skill/system prompt text, passed as the system
       prompt on every turn (including resumes).
+    session_start_context: One-time context for a fresh session's first
+      turn (chat.py's startup context), appended to the system prompt. The
+      session's next turn resumes without it, which a process started with
+      it cannot do, so such a process is never kept (claude_warm).
     run_generation: The chat run generation this turn was admitted for. A
       Stop or delete during startup supersedes it, and the turn then ends
       before sending its prompt instead of running unseen.
@@ -1641,7 +1650,7 @@ async def run_claude_sdk_turn(
   # share their own hosts, and an app room is one process for one run.
   warm_mode = (
     claude_warm.enabled() and run_policy is None and app_room is None
-    and provider_id == "claude"
+    and provider_id == "claude" and not session_start_context
   )
   # Set when a kept process failed before it took this turn's prompt; the turn
   # then runs once more in a new process.
@@ -2165,7 +2174,10 @@ async def run_claude_sdk_turn(
     options_kwargs = {
       # A room reaches the chat's deliverables inbox too (Room.outbox).
       "system_prompt": (
-        _system_prompt_with_register(skill_text).rstrip()
+        _system_prompt_with_register(
+          f"{skill_text}\n\n{session_start_context}" if session_start_context
+          else skill_text
+        ).rstrip()
         + "\n\n" + generated_files.delivery_instruction(generated_dir) + "\n"
       ),
       "resume": session_id if session_id is not None else None,
@@ -2274,6 +2286,11 @@ async def run_claude_sdk_turn(
         try:
           await warm_process.client.set_model(_model)
           warm_process.model = _model
+        except asyncio.CancelledError:
+          # Taken from the pool but not yet registered as this turn's client:
+          # nothing else can find it to close it.
+          claude_warm.POOL.discard(warm_process, "cancelled")
+          raise
         except Exception:
           log.warning("Kept Claude process could not switch model chat_id=%s",
                       chat_id, exc_info=True)
@@ -2745,13 +2762,26 @@ async def run_claude_sdk_turn(
         and native_work is not None and not native_work.left_tasks_running
         and current_session_id
       ):
-        try:
-          kept = await _keep_warm_process(
-            warm_process, active_client, session_id=current_session_id,
-          )
-        except Exception:
-          log.warning("Keeping the Claude process failed chat_id=%s", chat_id,
-                      exc_info=True)
+        room_to_park = False
+
+        async def check_room_to_park() -> None:
+          nonlocal room_to_park
+          room_to_park = await claude_warm.resources_allow_parking()
+
+        # The process is already unregistered and not yet parked, so a
+        # cancellation here must not skip the release below.
+        await teardown.step(
+          check_room_to_park(), "Claude parking resource check",
+          level=logging.WARNING,
+        )
+        if room_to_park and teardown.cancel is None:
+          try:
+            kept = _keep_warm_process(
+              warm_process, active_client, session_id=current_session_id,
+            )
+          except Exception:
+            log.warning("Keeping the Claude process failed chat_id=%s", chat_id,
+                        exc_info=True)
       if kept:
         # The process stays for the chat's next turn; only this turn's own
         # commands end. The next turn waits for that like for a release.
