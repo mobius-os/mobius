@@ -8,13 +8,14 @@ import '../Projects/Projects.css'
 import './FileWorkspace.css'
 
 const RASTER_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif', 'image/bmp'])
+const TOO_LARGE = 'This file is too large to open here. Ask the agent to work with it instead.'
 
 async function readFileResponse(url, signal) {
   const response = await apiFetch(url, { signal, timeoutMs: 20000, cache: 'no-store' })
   if (response.ok) return response
   if (response.status === 401 || response.status === 403) throw new Error('You don’t have access to this file.')
   if (response.status === 404) throw new Error('This file no longer exists or has moved.')
-  if (response.status === 413) throw new Error('This file is too large to open here.')
+  if (response.status === 413) throw new Error(TOO_LARGE)
   throw new Error('Couldn’t open this file.')
 }
 
@@ -48,7 +49,10 @@ export default function FileWorkspace({ path, onBack }) {
         const file = await (await readFileResponse(`${url}&meta=1`, signal)).json()
         const mime = file.mime_type
         let content
-        if (mime === 'application/pdf') {
+        if (!file.downloadable && (file.is_binary || mime === 'application/pdf' || RASTER_TYPES.has(mime))) {
+          // These previews read the whole file, which the reader refuses past its cap.
+          content = { kind: 'no-preview', text: TOO_LARGE }
+        } else if (mime === 'application/pdf') {
           content = { kind: 'pdf', data: new Uint8Array(await (await readFileResponse(url, signal)).arrayBuffer()) }
         } else if (RASTER_TYPES.has(mime)) {
           const image = await (await readFileResponse(url, signal)).blob()
@@ -61,7 +65,9 @@ export default function FileWorkspace({ path, onBack }) {
         } else {
           content = { kind: 'no-preview', text: 'This file type doesn’t have a preview.' }
         }
-        if (!signal.aborted) setView({ ...content, url, revision })
+        // A truncated head means the file is past the cap, even if it grew after metadata.
+        const downloadUrl = file.downloadable && !content.truncated ? url : null
+        if (!signal.aborted) setView({ ...content, url: downloadUrl, revision })
       } catch (error) {
         if (!signal.aborted) setView({ kind: 'error', text: error.message, revision })
       }
@@ -102,9 +108,13 @@ export default function FileWorkspace({ path, onBack }) {
         <p>{current.text}</p>
         <button type="button" onClick={() => retry(value => value + 1)}>Try again</button>
       </div>}
-      {current?.kind === 'no-preview' && <p className="file-workspace__status">{current.text} Use Download to open it in a compatible app.</p>}
+      {current?.kind === 'no-preview' && <p className="file-workspace__status">
+        {current.text}{current.url && ' Use Download to open it in a compatible app.'}
+      </p>}
       {current?.kind === 'text' && <>
-        {current.truncated && <p className="file-workspace__status">Showing the beginning of a large file.</p>}
+        {current.truncated && <p className="file-workspace__status">
+          Showing the beginning of a file too large to open here. Ask the agent to work with the whole file.
+        </p>}
         <pre className="file-workspace__text" aria-label="File contents" tabIndex={0}>{current.text || 'Empty file'}</pre>
       </>}
       {current?.kind === 'image' && <div className="file-workspace__image">

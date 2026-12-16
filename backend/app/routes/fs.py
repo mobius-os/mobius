@@ -489,7 +489,8 @@ def fs_read(
   Text ≤256 KB is returned inline; larger text + binaries stream. Over the
   5 MB cap → 413. `?meta=1` returns size/mime/is_binary/writable without the
   body so the UI can avoid auto-loading a big log or a binary, and know
-  whether to offer editing. `?head=1` on a text file over the cap returns the
+  whether to offer editing; `downloadable` says whether the file is within
+  the cap, so the UI offers only a download this reader can serve. `?head=1` on a text file over the cap returns the
   first 256 KB (utf-8, errors replaced) as text with `X-Mobius-Truncated: 1`
   and `X-Mobius-Total-Size` headers, so the UI can peek the top of a big log
   instead of refusing it; on a file within the cap `head` changes nothing, and
@@ -509,6 +510,7 @@ def fs_read(
   if meta:
     return {"name": resolved.name, "size": size, "mime_type": mime,
             "is_binary": is_binary, "writable": _is_writable(resolved),
+            "downloadable": size <= _READ_MAX,
             "modified_at": datetime.datetime.fromtimestamp(
               resolved.stat().st_mtime, tz=datetime.timezone.utc
             ).isoformat().replace("+00:00", "Z")}

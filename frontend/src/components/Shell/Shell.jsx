@@ -376,6 +376,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // outgoing surface becomes inert. The callback is filled after the shared
   // composer handoff exists below.
   const beforeRestoreRouteRef = useRef(null)
+  const openEmptyChatHomeRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
   const {
@@ -405,6 +406,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     blobValid,
     replaceImplicitBootTab,
     dragActiveRef,
+    openEmptyChatHomeRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
     navigationStorage: workspaceStorage,
@@ -5231,6 +5233,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
+
+  // Back reached Builder's home with no previous chat: open a new chat in the
+  // focused pane, as the bootstrap above does, unless the owner moves on first.
+  openEmptyChatHomeRef.current = () => {
+    void newChat({ expectedNavigationEpoch: navigationEpochRef.current })
+  }
 
   // A project's chat tab hosts the same chat view a shell pane would, wired to
   // the same shell services (keep its props in step with the pane's

@@ -166,6 +166,8 @@ export const coldRestoredCanvasAppId =
  *   beforeDrawerOpenRef   captures focus before the modal makes content inert.
  *   beforeRestoreRouteRef optional synchronous Back/Forward destination hook,
  *                       run after validation but before workspace mutation.
+ *   openEmptyChatHomeRef  Shell's Builder New chat for a Back that reaches the
+ *                       empty home with no previous chat; Shell owns creation.
  *
  * Three load-bearing pieces remain: `openDrawer` pushes one mobile sentinel;
  * `navTo` retags that sentinel or pushes one ordinary destination; every modal
@@ -183,6 +185,7 @@ export default function useNavigation({
   dragActiveRef,
   beforeRestoreRouteRef,
   beforeDrawerOpenRef,
+  openEmptyChatHomeRef,
   navigationStorage = localStore(),
   routePath = '/shell/',
 }) {
@@ -1373,13 +1376,16 @@ export default function useNavigation({
       // focusedContentRoute keeps projecting canvas and Back is a no-op — the
       // "can't get out of the restored app" trap. Close the active APP tab so the
       // pane projects the empty CHAT surface; the chat bootstrap then creates the
-      // first chat (§2.3.3). A pane already showing chat/empty just gets focus.
+      // first chat (§2.3.3). Any other non-chat surface (a cold-opened file or
+      // project) stays open as a tab while Builder's New chat opens in front of
+      // it. A pane already showing chat/empty just gets focus.
       const pane = ws.panes[paneId]
       const active = pane?.tabs.find(t => tabModel.tabKey(t) === pane.activeTabKey)
       if (active && active.kind === 'app') {
         dispatchWorkspace({ type: 'CLOSE_TAB', paneId, tabKey: pane.activeTabKey })
       } else {
         dispatchWorkspace({ type: 'FOCUS', paneId })
+        if (active && active.kind !== 'chat') openEmptyChatHomeRef?.current?.()
       }
     }
     setSettingsOpen(false)
@@ -1389,6 +1395,7 @@ export default function useNavigation({
     applySettingsDestination,
     beforeRestoreRouteRef,
     dispatchWorkspace,
+    openEmptyChatHomeRef,
     workspaceStateRef,
   ])
 

@@ -82,6 +82,19 @@ def test_raw_read_keeps_the_deny_list_and_size_cap(client, auth, fsroot):
                     headers=auth).status_code == 413
 
 
+def test_meta_offers_a_download_only_within_the_read_cap(client, auth, fsroot):
+  _, work, _ = fsroot
+  (work / "at-cap.bin").write_bytes(b"\0" * (5 * 1024 * 1024))
+  (work / "over-cap.bin").write_bytes(b"\0" * (5 * 1024 * 1024 + 1))
+  def meta(name):
+    return client.get("/api/fs/read", params={"path": f"fstest/{name}", "meta": 1},
+                      headers=auth).json()
+  assert meta("at-cap.bin")["downloadable"] is True
+  assert meta("over-cap.bin")["downloadable"] is False
+  assert client.get("/api/fs/read", params={"path": "fstest/over-cap.bin", "raw": 1},
+                    headers=auth).status_code == 413
+
+
 def test_read_denied_secret_403(client, auth, fsroot):
   root, _, made = fsroot
   secret = root / "service-token.txt"
