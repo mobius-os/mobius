@@ -10,7 +10,7 @@
  * can never send the owner's earnings elsewhere.
  */
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { earningsMoney, sentence } from '../../lib/creditsWallet.js'
 
@@ -30,6 +30,19 @@ function PayoutsLink({ url, outline = false, onOpen, children }) {
       {children}
     </a>
   )
+}
+
+/**
+ * Which money moves the service allows right now. A confirmation is shown and
+ * acted on only while its move is still allowed: a refreshed wallet (a new
+ * country, a withdrawal in progress) can take it away while it is open.
+ */
+export function allowedActions(earnings, busy = '') {
+  const idle = !busy
+  return {
+    withdraw: idle && earnings.payouts_available !== false && Boolean(earnings.withdraw_available),
+    convert: idle && Boolean(earnings.convert_available),
+  }
 }
 
 function countryName(code) {
@@ -63,10 +76,16 @@ export default function EarningsPanel({
     ? earningsMoney(earnings.keepable_micro / 1_000_000, currency)
     : amount
   const run = { withdraw: onWithdraw, convert: onKeep }
+  const allowed = allowedActions(earnings, busy)
+  const active = allowed[confirming] ? confirming : ''
+  const stale = Boolean(confirming) && !active
+  useEffect(() => {
+    if (stale) setConfirming('')
+  }, [stale])
   const confirm = () => {
-    const action = confirming
+    const action = active
     setConfirming('')
-    run[action]()
+    if (action) run[action]()
   }
   const holdDays = Number(earnings.hold_days) || 0
   const stripeBadge = earnings.stripe_unavailable
@@ -151,13 +170,13 @@ export default function EarningsPanel({
             </div>
           </div>
         )}
-        <div className="settings-item settings-item--block" role={confirming ? 'group' : undefined} aria-label={confirming ? 'Confirm' : undefined}>
-          {confirming ? (
+        <div className="settings-item settings-item--block" role={active ? 'group' : undefined} aria-label={active ? 'Confirm' : undefined}>
+          {active ? (
             <>
-              <p className="settings-item-panel__text">{CONFIRM[confirming](confirming === 'convert' ? keepable : amount)}</p>
+              <p className="settings-item-panel__text">{CONFIRM[active](active === 'convert' ? keepable : amount)}</p>
               <div className="settings-actions">
                 <button type="button" className="settings__btn settings__btn--sm" onClick={confirm}>
-                  {CONFIRM_LABEL[confirming]}
+                  {CONFIRM_LABEL[active]}
                 </button>
                 <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setConfirming('')}>
                   Cancel

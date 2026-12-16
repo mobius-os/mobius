@@ -452,6 +452,11 @@ test('credit amounts read in the service currency and reasons read as sentences'
   assert.equal(earningsMoney('12.50', 'usd'), '$12.50')
   assert.equal(earningsMoney('3', 'gbp'), '£3')
   assert.equal(earningsMoney('8.004', 'usd'), '$8')
+  // Half cents round up from the digits as written, never through a float.
+  assert.equal(earningsMoney('1.005', 'usd'), '$1.01')
+  assert.equal(earningsMoney('1.015', 'usd'), '$1.02')
+  assert.equal(earningsMoney('1.0049', 'usd'), '$1')
+  assert.equal(earningsMoney(1_005_000 / 1_000_000, 'usd'), '$1.01')
   assert.equal(sentence('stripe is still checking your account'), 'Stripe is still checking your account.')
   assert.equal(sentence('the smallest withdrawal is $1.00'), 'The smallest withdrawal is $1.00.')
   assert.equal(sentence(''), '')

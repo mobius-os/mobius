@@ -236,11 +236,21 @@ function currencySymbol(currency) {
 
 /**
  * An earnings or payout amount the service gives as decimal credits ("8.004"),
- * rounded to the cent in its currency, whole amounts without ".00" ("$8").
- * One credit is one unit of that currency.
+ * rounded half up to the cent in its currency, whole amounts without ".00"
+ * ("$8"). One credit is one unit of that currency. Rounding reads the decimal
+ * digits themselves, so "1.005" is $1.01 rather than a binary float's $1.
  */
 export function earningsMoney(credits, currency) {
-  return money(Math.round(Number(credits) * 100), currency)
+  return money(centsOf(credits), currency)
+}
+
+function centsOf(credits) {
+  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(String(credits ?? '').trim())
+  if (!match) return Math.round(Number(credits) * 100)
+  const [, sign, whole, fraction = ''] = match
+  const digits = fraction.padEnd(3, '0')
+  const cents = Number(whole) * 100 + Number(digits.slice(0, 2)) + (Number(digits[2]) >= 5 ? 1 : 0)
+  return sign ? -cents : cents
 }
 
 /**

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import EarningsPanel from '../../components/SettingsView/EarningsPanel.jsx'
+import EarningsPanel, { allowedActions } from '../../components/SettingsView/EarningsPanel.jsx'
 
 const earnings = {
   earned: '12.00', withdrawable: '10.00', keepable_micro: 10_000_000,
@@ -44,3 +44,14 @@ for (const connected of [false, true]) {
     assert.match(html, /Keep as credits/)
   })
 }
+
+test('an open confirmation is allowed only while the refreshed wallet still allows its move', () => {
+  const ready = { ...earnings, connected: true, withdraw_available: true, payouts_available: true }
+  assert.deepEqual(allowedActions(ready), { withdraw: true, convert: true })
+  // The owner changed country on mobius.you while "Send to Stripe" was open.
+  assert.deepEqual(allowedActions({ ...ready, country: 'BA', payouts_available: false }),
+    { withdraw: false, convert: true })
+  assert.equal(allowedActions({ ...ready, withdraw_available: false }).withdraw, false)
+  assert.equal(allowedActions({ ...ready, convert_available: false }).convert, false)
+  assert.deepEqual(allowedActions(ready, 'convert'), { withdraw: false, convert: false })
+})
