@@ -93,84 +93,6 @@
   gap: 8px;
 }
 
-/* An empty slot keeps the details button's 44px width, so search and the bell
-   stay put when the drawer or Settings removes that button. */
-.shell__phone-details-slot:empty {
-  width: 44px;
-  height: 44px;
-  visibility: hidden;
-}
-
-.shell__phone-details-slot,
-.shell__pane-details-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-}
-
-.shell__pane-details-bar {
-  flex: 0 0 36px;
-  padding-inline: 8px;
-}
-
-.shell__chat-details-toggle {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  padding: 0;
-  background: transparent;
-  color: var(--muted);
-  border: 0;
-  border-radius: 8px;
-  cursor: pointer;
-}
-
-.shell__pane-details-bar .shell__chat-details-toggle {
-  width: 36px;
-  height: 32px;
-  /* Share the centre line of the drawer header's search and bell without
-     making the bar taller, so the chat below does not move. */
-  position: relative;
-  top: 11px;
-  z-index: 1;
-}
-
-.shell__chat-details-toggle:hover,
-.shell__chat-details-toggle[aria-expanded="true"] {
-  background: var(--surface);
-  color: var(--text);
-}
-
-.shell__chat-details-toggle:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-
-/* M4: the desktop details toggle sits beside the review dock, never over it.
-   When the "Conversation details" dock is open in a pane that shows the
-   details bar, the toggle moves left of the dock (with an 8px gap) and the
-   dock rises over the 36px bar band so its own header leads at the pane top
-   and no empty strip shows above it. All rules are scoped to the open review
-   dock, so the closed state, the bottom sheet, and the helper preview dock are
-   untouched. */
-.shell__chat-view:has(> .chat > .integrated-chat-layer--dock[data-panel-purpose="review"]) {
-  --integrated-chat-dock-width: clamp(320px, 34%, 480px);
-}
-.shell__pane-details-bar:has(+ .chat > .integrated-chat-layer--dock[data-panel-purpose="review"]) {
-  padding-right: calc(var(--integrated-chat-dock-width) + 8px);
-}
-.shell__pane-details-bar + .chat:has(> .integrated-chat-layer--dock[data-panel-purpose="review"]) {
-  overflow: visible;
-  min-height: 0;
-}
-.shell__pane-details-bar + .chat > .integrated-chat-layer--dock[data-panel-purpose="review"] {
-  /* -36px matches the details bar's own 36px flex-basis, so the dock's top edge
-     lands exactly at the pane top at every desktop density (both values scale
-     together). */
-  top: -36px;
-}
-
 .screen-control-button {
   position: fixed;
   top: max(12px, env(safe-area-inset-top));
@@ -361,7 +283,6 @@
   letter-spacing: 0.02em;
   text-transform: uppercase;
 }
-
 
 /* ── Immersive mode (moebius:immersive, .pm/128) ───── */
 
@@ -848,98 +769,6 @@
   .shell__tab:not(.shell__tab--active):focus-within .shell__tab-close { opacity: 0.55; }
   .shell__tab:not(.shell__tab--active) .shell__tab-close:hover { opacity: 1; }
 }
-
-/* "+N" hidden tabs: shown only when the tabs do not fit. It stays pinned at
-   the trailing edge, just before the pane-focus button when there is one,
-   and stretches to the tab height. */
-.shell__tab-overflow {
-  position: sticky;
-  right: 0;
-  flex: 0 0 auto;
-  align-self: stretch;
-  margin-left: auto;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--m-radius-control, 8px);
-  background: var(--surface);
-  color: var(--text);
-  font-size: var(--m-text-secondary, 12px);
-  font-weight: var(--m-weight-semibold, 600);
-  cursor: pointer;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-  z-index: 1;
-}
-.shell__tab-overflow:has(~ .workspace__pane-focus) { right: 32px; }
-.shell__tab-overflow ~ .workspace__pane-focus { margin-left: 0; }
-.shell__tab-overflow:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-.workspace__menu.shell__tab-overflow-menu {
-  border: 1px solid var(--border);
-  border-radius: var(--m-radius-card, 12px);
-  background: var(--surface);
-}
-/* The all-tabs list behind "+N": a search field, then one row per tab with
-   its close button; the active tab reads as the selected row. */
-.workspace__menu.shell__tab-overflow-menu { width: min(320px, calc(100vw - 16px)); }
-.shell__tab-list-search {
-  display: flex;
-  align-items: center;
-  gap: var(--m-space-2, 8px);
-  margin-bottom: var(--m-space-1, 4px);
-  padding: 0 var(--m-space-3, 12px);
-  height: 36px;
-  border-radius: var(--m-radius-control, 8px);
-  background: var(--surface-2);
-  color: var(--muted);
-}
-.shell__tab-list-search:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
-.shell__tab-list-search input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 16px;
-}
-.shell__tab-list-search input::-webkit-search-cancel-button { display: none; }
-/* The field's frame shows focus; no second ring on the input itself. */
-.shell__tab-list-search input:focus-visible { outline: none !important; }
-.shell__tab-list-row {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  border-radius: var(--m-radius-control, 8px);
-}
-.shell__tab-list-row .workspace__menu-item {
-  flex: 1;
-  width: auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.shell__tab-list-row--active { background: var(--surface-2); }
-.shell__tab-list-row--active .workspace__menu-item { font-weight: 600; }
-.shell__tab-list-close {
-  display: grid;
-  place-items: center;
-  flex: 0 0 32px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--m-radius-control, 8px);
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
-}
-.shell__tab-list-close:hover { background: var(--surface-2); color: var(--text); }
-.shell__tab-list-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.shell__tab-list-empty { margin: 0; padding: 9px 12px; color: var(--muted); font-size: 13px; }
 
 /* The install affordance lives in the first-sign-in walkthrough now
    (see frontend/src/components/Walkthrough/WalkthroughOverlay.jsx).

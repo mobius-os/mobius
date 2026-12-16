@@ -190,7 +190,6 @@
   position: relative;  /* makes this the offsetParent for children */
 }
 
-
 /* ── Message list ──────────────────────────────────── */
 
 .chat__list {
@@ -3124,9 +3123,15 @@
   opacity: 0;
 }
 
-/* ArrowUp keeps its 24px box and draws with the shell icon set's 2px Lucide
-   stroke; no CSS stroke override, which would thin the outline. The idle
-   microphone owns its lighter 22px treatment in ComposerMicIcon. */
+/* ArrowUp keeps its established 24px SDK box, but its long straight edges read
+   optically light. Add a hairline around the existing path rather than
+   enlarging the glyph. The idle microphone owns its lighter 22px treatment in
+   ComposerMicIcon. */
+.chat__action-glyph--send path {
+  stroke: currentColor;
+  stroke-width: 0.24;
+  stroke-linejoin: round;
+}
 
 .chat__action-glyphs--send .chat__action-glyph--send,
 .chat__action-glyphs--steer .chat__action-glyph--steer {
@@ -3310,7 +3315,6 @@
   50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 0%, transparent); }
 }
 
-
 /* Row aligns children to the BOTTOM so the brain button stays 48×48
    pinned at the bottom-left when the pill grows multi-line. Without
    this the row would `stretch` the brain button to the pill's grown
@@ -3396,7 +3400,6 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 90%, transparent);
   pointer-events: none;
 }
-
 
 @keyframes composer-icon-presence-reduced {
   0%, 92% {
@@ -3491,8 +3494,6 @@
   overscroll-behavior: contain;
 }
 
-.composer-popover__sheet-header { display: none; }
-
 [data-theme="light"] .composer-popover {
   box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
 }
@@ -3584,53 +3585,6 @@
   .composer-popover {
     width: min(320px, calc(100vw - 18px));
     padding: 4px;
-  }
-
-  /* The sheet remains inside the chat's clipping pane and above the composer.
-     Bounds follow the actual form, not the viewport (which may contain splits). */
-  .composer-popover--mobile-sheet {
-    left: var(--sheet-left);
-    width: var(--sheet-width);
-    box-sizing: border-box;
-    border-radius: 18px 18px 12px 12px;
-    padding: 8px;
-  }
-
-  .composer-popover--bottom-sheet {
-    left: var(--bottom-sheet-left);
-    width: var(--bottom-sheet-width);
-    bottom: var(--bottom-sheet-bottom);
-    max-height: var(--bottom-sheet-max-height) !important;
-    border-radius: 18px 18px 0 0;
-    padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .composer-popover__sheet-header {
-    position: relative;
-    height: 28px;
-    display: flex;
-    justify-content: center;
-    align-items: flex-start;
-  }
-  .composer-popover__sheet-handle {
-    width: 36px;
-    height: 4px;
-    border-radius: 4px;
-    background: var(--muted);
-  }
-  .composer-popover__sheet-close {
-    position: absolute;
-    right: 0;
-    top: -4px;
-    width: 36px;
-    height: 36px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 24px;
-    cursor: pointer;
   }
 
   .composer-popover__section--picker,
@@ -5747,7 +5701,6 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
   outline-offset: 2px;
 }
-
 
 /* Handoffs exit at the viewport bottom, behind stationary input. The chat's
    overflow clips the transform; layout and transcript clearance stay fixed. */
