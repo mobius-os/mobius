@@ -10,6 +10,8 @@ when they do not.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import os
 import time
@@ -362,3 +364,99 @@ def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace
   os.utime(project_versions._blob_path(project_id, revision), (long_ago, long_ago))
   assert project_versions.sweep().removed_projects == 1
   assert not folder.exists()
+
+
+# -- members' writes stay within the room they are given -----------------------------
+
+def _disk_room(monkeypatch, room: bool):
+  from app import resource_pressure
+  monkeypatch.setattr(resource_pressure, "disk_has_room_for", lambda _data_dir, _needed: room)
+
+
+def test_a_member_write_past_the_project_limit_is_refused_and_changes_nothing(client, auth, db, monkeypatch):
+  from app import workspace_files
+  project_id, mo, root = _shared_file(client, auth, db, "x" * 400 + "\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(pm, "MEMBER_PROJECT_MAX_BYTES", workspace_files.tree_bytes(root) + 100)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=big.txt", headers=mo,
+    json={"content": "y" * 200, "expected_revision": None},
+  )
+  assert refused.status_code == 413
+  assert refused.json()["detail"]["code"] == "project_storage_limit"
+  assert "limit for collaborators" in refused.json()["detail"]["message"]
+  assert not (root / "big.txt").exists()
+  assert not [row for row in _rows(db, project_id) if row.path == "big.txt"]
+  # A changeset is refused whole.
+  changeset = client.post(f"/api/projects/{project_id}/changeset", headers=mo, json={
+    "txn_id": "txn-limit-1", "changes": [{"path": "big.txt", "content": "eXl5" * 70}],
+  })
+  assert changeset.status_code == 413
+  assert not (root / "big.txt").exists()
+  # Within the limit, and anything that frees room, still lands.
+  _save(client, mo, project_id, "small.txt", "y" * 50, None)
+  _save(client, mo, project_id, "notes.txt", "shorter\n", _rev("x" * 400 + "\n"))
+  # The owner is not held to it.
+  _save(client, auth, project_id, "big.txt", "y" * 200, None)
+  assert (root / "big.txt").read_text() == "y" * 200
+
+
+def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "x" * 400 + "\n")
+  monkeypatch.setattr(pm, "MEMBER_PROJECT_MAX_BYTES", 10)
+  removed = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert removed.status_code == 200, removed.text
+  assert not (root / "notes.txt").exists()
+
+
+def test_while_the_disk_is_low_a_member_write_is_refused_and_the_owners_lands(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, False)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 413
+  assert refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "notes.txt").read_text() == "one\n"
+  # Handing over a version is refused too: it is kept on the same disk.
+  version = client.put(f"/api/projects/{project_id}/versions/{_rev('orphan')}", headers=mo, content=b"orphan")
+  assert version.status_code == 413
+  assert project_versions.read(project_id, _rev("orphan")) is None
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo).status_code == 200
+  _save(client, auth, project_id, "notes.txt", "owner's\n", None)
+
+
+def test_a_members_typing_refused_for_room_stays_in_the_session(client, auth, db, monkeypatch):
+  from app import text_sessions
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  member = db.query(models.ProjectMember).filter_by(project_id=project_id).one()
+  db.rollback()
+  session = text_sessions.Session(
+    project_id=project_id, root=root, path="notes.txt", text="one\ntwo\n", version=1,
+    checkpoint_revision=_rev("one\n"), checkpoint_version=0, log_from=0,
+    authors={f"member:{member.id}": ["Mo", 1]},
+  )
+  _disk_room(monkeypatch, False)
+  asyncio.run(text_sessions._write_checkpoint(session))
+  assert (root / "notes.txt").read_text() == "one\n"
+  assert session.checkpoint_revision == _rev("one\n")
+
+
+def test_a_full_disk_answers_with_a_clear_error_and_puts_the_file_back(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def full(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", full)
+  for headers in (auth, mo):
+    refused = client.put(
+      f"/api/projects/{project_id}/file?path=notes.txt", headers=headers,
+      json={"content": "two\n", "expected_revision": _rev("one\n")},
+    )
+    assert refused.status_code == 507
+    assert refused.json()["detail"]["code"] == "disk_full"
+    assert "out of disk space" in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "one\n"

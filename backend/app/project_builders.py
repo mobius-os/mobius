@@ -68,6 +68,12 @@ BUILTIN_ARTIFACT_TYPES: dict[str, dict[str, Any]] = {
 # A provider build that has not finished in this many seconds is killed.
 _BUILD_TIMEOUT_SECS = 180
 
+# The most results a project member may bring a project to. Every result is
+# rebuilt after a change (``project_autobuild``) and keeps its own output, and
+# each has at most one build queued, so this also bounds the builds a
+# member's edits can queue in one project.
+MEMBER_RESULTS_MAX = 20
+
 # The on-disk build.log is capped so a pathologically chatty build cannot fill
 # the volume. The log-read endpoint tails a smaller window on top of this.
 _LOG_MAX_BYTES = 256 * 1024

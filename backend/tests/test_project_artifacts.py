@@ -301,6 +301,34 @@ def test_build_and_delete_conflict_with_a_live_task(client, auth):
   ).status_code == 409
 
 
+def test_a_member_cannot_add_results_past_the_limit_but_the_owner_can(client, auth, monkeypatch):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "index.html", "<h1>x</h1>")
+  member = _guest_headers(client, auth, project["id"], "editor")
+  monkeypatch.setattr(project_builders, "MEMBER_RESULTS_MAX", 1)
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "One", "builder": "website", "source": "index.html"},
+  )
+  assert created.status_code == 201, created.text
+  refused = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "Two", "builder": "website", "source": "index.html"},
+  )
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "results_limit"
+  # Reusing the result already there is not a new one.
+  reused = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=member,
+    json={"name": "One", "builder": "website", "source": "index.html", "reuse_source": True},
+  )
+  assert reused.status_code == 200, reused.text
+  assert client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"name": "Two", "builder": "website", "source": "index.html"},
+  ).status_code == 201
+
+
 def test_template_previews_auto_register_as_artifacts(client, auth, db):
   source = Path(os.environ["DATA_DIR"]) / "apps" / "latex"
   (source / "templates").mkdir(parents=True)

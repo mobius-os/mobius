@@ -703,6 +703,25 @@ def _require_save_precondition(
     raise workspace_files.revision_required(path)
 
 
+DISK_FULL = "This Möbius is out of disk space, so nothing was saved. Free some space, then try again."
+
+
+@contextlib.contextmanager
+def _storage_refusals():
+  """A write refused for room says why: a member's write past the room
+  members are given (413, ``project_mutations.StorageRefused``), or any write
+  the full data volume refused (507), rather than an opaque server error.
+  The write path puts back whatever it had written (``project_writes``)."""
+  try:
+    yield
+  except project_mutations.StorageRefused as exc:
+    raise HTTPException(413, {"code": exc.code, "message": exc.message}) from None
+  except OSError as exc:
+    if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+      raise
+    raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+
+
 async def _save_project_file(
   db: Session,
   project: models.Project,
@@ -730,10 +749,11 @@ async def _save_project_file(
       expected_revision=expected_revision, check_expected=not force,
     )
     try:
-      _txn, [outcome] = await settled.run_settled(
-        project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-        actor_key=actor, display_name=author or by, txn_id=txn_id,
-      )
+      with _storage_refusals():
+        _txn, [outcome] = await settled.run_settled(
+          project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
+          actor_key=actor, display_name=author or by, txn_id=txn_id,
+        )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
         "code": "file_revision_conflict",
@@ -3274,10 +3294,11 @@ async def apply_project_changeset(
     ))
   actor, by = _change_actor(principal)
   try:
-    txn_id, outcomes = await project_mutations.apply_changeset(
-      project_id=str(project.id), root=root, changes=changes, actor_key=actor,
-      display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
-    )
+    with _storage_refusals():
+      txn_id, outcomes = await project_mutations.apply_changeset(
+        project_id=str(project.id), root=root, changes=changes, actor_key=actor,
+        display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+      )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
       "code": "opened_revision_unavailable",
@@ -3318,7 +3339,12 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  await settled.run_settled(project_versions.keep, str(project.id), content)
+  with _storage_refusals():
+    # Kept outside the folder, so it grows only the disk, not the project.
+    project_mutations.refuse_member_growth(
+      _project_root(project), _change_actor(principal)[0], written=len(content), growth=0,
+    )
+    await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
 
@@ -3349,14 +3375,15 @@ async def delete_project_file(
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)
       try:
-        _txn, outcomes = await settled.run_settled(
-          project_mutations.apply_changes, project_id=str(project.id), root=root,
-          changes=[project_mutations.Change(
-            path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
-            expected_revision=expected, check_expected=expected is not None,
-          )],
-          actor_key=actor, display_name=by,
-        )
+        with _storage_refusals():
+          _txn, outcomes = await settled.run_settled(
+            project_mutations.apply_changes, project_id=str(project.id), root=root,
+            changes=[project_mutations.Change(
+              path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
+              expected_revision=expected, check_expected=expected is not None,
+            )],
+            actor_key=actor, display_name=by,
+          )
       except project_mutations.ExpectedRevisionChanged as exc:
         raise HTTPException(status_code=409, detail={
           "code": "file_revision_conflict",
@@ -3575,6 +3602,12 @@ async def create_project_artifact(
       suffix_number += 1
   elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
+  if not principal.is_owner and len(entries) >= project_builders.MEMBER_RESULTS_MAX:
+    raise HTTPException(409, {
+      "code": "results_limit",
+      "message": f"This project already has {len(entries)} results, the most collaborators can add. "
+                 "Delete one you no longer need, or ask the project owner.",
+    })
   _refuse_artifact_symlink(root, artifact_id, "output")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,

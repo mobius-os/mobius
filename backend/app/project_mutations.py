@@ -30,6 +30,10 @@ browser editor's strict check (the file must still be that revision, or the
 save is refused for the editor to combine and retry), kept so editors can
 show the combination before it lands.
 
+A project member's changeset that adds content is held to the room members
+are given (``refuse_member_growth``): it never takes the data volume into low
+space nor grows the project past ``MEMBER_PROJECT_MAX_BYTES``.
+
 Callers hold the project's source lock (``apply_changes``) or let
 ``apply_changeset`` take it.
 """
@@ -38,11 +42,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
+from app.config import get_settings
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -106,6 +112,66 @@ class AuthorMayNotWrite(Exception):
     self.actor_key = actor_key
 
 
+class StorageRefused(Exception):
+  """A project member's changeset would take more room than members are
+  given (``refuse_member_growth``): nothing of it lands. ``code`` says which
+  limit; the message says what to do about it."""
+
+  def __init__(self, code: str, message: str):
+    super().__init__(message)
+    self.code, self.message = code, message
+
+
+MIB = 1024 * 1024
+GIB = 1024 * MIB
+# The most a member's writes (theirs or their own assistant's) grow a project
+# folder to. The owner and her agents are not held to it, so a project she
+# filled herself still takes members' removals and same-size edits.
+MEMBER_PROJECT_MAX_BYTES = 1 * GIB
+# A folder's measured size is reused this long, plus what landed since, so a
+# member typing in a large project does not walk its tree on every save.
+_SIZE_REUSE_S = 30.0
+_sizes: dict[str, tuple[float, int]] = {}  # project root -> (measured at, bytes)
+
+
+def refuse_member_growth(root: Path, actor_key: str, *, written: int, growth: int) -> None:
+  """Raise ``StorageRefused`` when a member's write of ``written`` new bytes,
+  growing the project folder by ``growth``, would leave the data volume in
+  low space (``resource_pressure.disk_has_room_for``) or grow the folder past
+  ``MEMBER_PROJECT_MAX_BYTES``. Removals always pass, so members can make room."""
+  if not actor_key.startswith("member:") or written <= 0:
+    return
+  from app import resource_pressure
+  if not resource_pressure.disk_has_room_for(get_settings().data_dir, written):
+    raise StorageRefused(
+      "storage_low",
+      "This Möbius is low on disk space, so it is not taking new content from collaborators. "
+      "Ask the project owner to free some space, then try again.",
+    )
+  if growth > 0 and _folder_bytes(root) + growth > MEMBER_PROJECT_MAX_BYTES:
+    limit = MEMBER_PROJECT_MAX_BYTES
+    amount = f"{limit / GIB:g} GB" if limit >= GIB else f"{max(limit // MIB, 1)} MB"
+    raise StorageRefused(
+      "project_storage_limit",
+      f"This project has reached its {amount} limit for collaborators. "
+      "Remove files you no longer need, or ask the project owner to make room.",
+    )
+
+
+def _folder_bytes(root: Path) -> int:
+  measured = _sizes.get(str(root))
+  if measured is None or time.monotonic() - measured[0] > _SIZE_REUSE_S:
+    measured = (time.monotonic(), workspace_files.tree_bytes(root))
+    _sizes[str(root)] = measured
+  return measured[1]
+
+
+def _count_growth(root: Path, growth: int) -> None:
+  if growth and str(root) in _sizes:
+    at, size = _sizes[str(root)]
+    _sizes[str(root)] = (at, size + growth)
+
+
 def _may_still_write(project_id: str, actor_key: str) -> bool:
   """Whether the changeset's author may edit the project now. The owner and
   her agents always may; a member only while they still may write, read
@@ -149,6 +215,7 @@ def apply_changes(
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
   moved: dict[int, str] = {}
+  growth = 0  # what the writes add to the folder (negative: they free room)
   for change in changes:
     moving = None
     if change.from_path is not None:
@@ -178,7 +245,9 @@ def apply_changes(
     ).exists():
       raise MoveBlocked(change.path)
     current = workspace_files.file_revision(target)
-    current_executable = current is not None and bool(os.lstat(target).st_mode & 0o111)
+    current_stat = os.lstat(target) if current is not None else None
+    current_executable = current_stat is not None and bool(current_stat.st_mode & 0o111)
+    current_size = current_stat.st_size if current_stat is not None else 0
     executable = current_executable if change.executable is None else change.executable
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
@@ -191,6 +260,7 @@ def apply_changes(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
         ))
+        growth -= current_size
         plans.append((change, APPLIED, None))
       else:
         plans.append((change, KEPT, None))  # an edit made since stays
@@ -233,8 +303,13 @@ def apply_changes(
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
       executable=executable, clash=clash, moves_from=moving,
     ))
+    growth += len(landed) - current_size
     plans.append((change, result, landed))
+  refuse_member_growth(
+    root, actor_key, written=sum(len(write.content) for write in writes if not write.deletes), growth=growth,
+  )
   landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  _count_growth(root, growth)
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:

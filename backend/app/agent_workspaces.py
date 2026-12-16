@@ -63,7 +63,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
 
-from app import line_merge, project_autobuild, project_scan, project_versions, project_writes, settled, storage_io
+from app import (
+  line_merge, project_autobuild, project_scan, project_versions, project_writes, settled, storage_io, workspace_files,
+)
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -101,6 +103,7 @@ class Workspace:
   unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
+  no_room: str | None = None  # why the last publish was refused for room (a member's chat)
 
   @property
   def actor_key(self) -> str:
@@ -125,6 +128,8 @@ class StepReport:
   blocked: list[str] = field(default_factory=list)
   # Files or folders the scan could not read: neither published nor removed.
   unread: list[str] = field(default_factory=list)
+  # A member's changes refused for room (``project_mutations.StorageRefused``): what they were told.
+  no_room: str | None = None
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -161,6 +166,8 @@ class StepReport:
         f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so neither published nor removed: "
         f"{_names(self.too_large)}. The project keeps its last published version."
       )
+    if self.no_room:
+      parts.append(f"Nothing was published: {self.no_room} Your changes stay in your copy.")
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
       parts.append(
@@ -404,26 +411,13 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
   return paths, size
 
 
-def _tree_bytes(folder: Path) -> int:
-  total = 0
-  for current, _dirs, files in os.walk(folder, followlinks=False):
-    for name in files:
-      with contextlib.suppress(OSError):
-        total += os.stat(os.path.join(current, name), follow_symlinks=False).st_size
-  return total
-
-
 def _make_room_for(needed: int) -> None:
   """Refuse a copy that would push the data volume into low space: the turn
   waits for storage like any other (``agent_admission``) instead of filling
   the disk before it starts."""
   from app.agent_admission import AgentTurnDeferred
-  from app.resource_pressure import MIB, disk_status
-  status = disk_status(get_settings().data_dir)
-  pressure = status["pressure"]
-  if pressure.get("state") == "unknown":
-    return
-  if int(status["facts"]["free_bytes"]) - needed < int(pressure["constrained_below_bytes"]):
+  from app.resource_pressure import MIB, disk_has_room_for
+  if not disk_has_room_for(get_settings().data_dir, needed):
     raise AgentTurnDeferred(
       f"This chat's own copy of the shared project needs about {max(needed // MIB, 1)} MB, "
       "more than the free space allows.",
@@ -439,7 +433,7 @@ def _seed(ws: Workspace) -> None:
   rules = project_scan.IgnoreRules.for_root(ws.root)
   paths, size = _seed_files(ws.root, rules)
   has_git = (ws.root / ".git").is_dir()
-  _make_room_for(size + (_tree_bytes(ws.root / ".git") if has_git else 0))
+  _make_room_for(size + (workspace_files.tree_bytes(ws.root / ".git") if has_git else 0))
   ws.meta.mkdir(parents=True, exist_ok=True)
   if has_git:
     # A local clone copies the objects and writes a fresh config, so nothing a
@@ -663,6 +657,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
   local = seen.files
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
+  ws.no_room = None
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -729,6 +724,9 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   except pm.AuthorMayNotWrite:
     # A member's chat whose member may no longer edit (demoted or removed
     # while it ran): their edits stay in this copy, unpublished.
+    return []
+  except pm.StorageRefused as exc:
+    ws.no_room = exc.message
     return []
   sources = {dest: source for source, dest in renames.items()}
   for outcome in outcomes:
@@ -1020,7 +1018,7 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
     ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked, unread=list(ws.unread))
+                    list(ws.too_large), partial, blocked, unread=list(ws.unread), no_room=ws.no_room)
 
 
 async def step_note(chat_id: str) -> str | None:
@@ -1172,7 +1170,7 @@ async def reclaim_idle(idle_seconds: float) -> int:
   def remove() -> int:
     freed = 0
     for folder in doomed:
-      freed += _tree_bytes(folder)
+      freed += workspace_files.tree_bytes(folder)
       shutil.rmtree(folder, ignore_errors=True)
     return freed
 

@@ -591,11 +591,17 @@ async def _write_checkpoint(session: Session) -> None:
   # Typing is admitted per person as it arrives (``routes.project_documents``
   # checks access on every push), so the checkpoint carries only text its
   # authors were allowed to type, whoever of them is its actor.
-  _txn, [outcome] = await pm.apply_changeset(
-    project_id=session.project_id, root=session.root, actor_key=actor_key, display_name=display_name,
-    changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision)],
-    check_author=False,
-  )
+  try:
+    _txn, [outcome] = await pm.apply_changeset(
+      project_id=session.project_id, root=session.root, actor_key=actor_key, display_name=display_name,
+      changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision)],
+      check_author=False,
+    )
+  except pm.StorageRefused:
+    # A member's typing past the room members are given stays in the
+    # session, as text too large for the file does; a later checkpoint
+    # writes it once there is room.
+    return
   if outcome.result == pm.REFUSED:
     return
   await asyncio.to_thread(_publish, session.project_id, outcome)
