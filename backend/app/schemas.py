@@ -90,6 +90,13 @@ class InstallPassRedeemRequest(BaseModel):
   slug: str = Field(min_length=1, max_length=128)
 
 
+class DesktopSignInRedeemRequest(BaseModel):
+  # The opaque one-use pass the desktop app carries into the workspace window.
+  # ``pass`` is a Python keyword, so the field is ``pass_`` behind that alias.
+  model_config = ConfigDict(populate_by_name=True)
+  pass_: str = Field(min_length=1, max_length=512, alias="pass")
+
+
 # Declared storage-access level. Used on two sides of the same coin:
 #   cross_app_access  — what THIS app's token can do against others
 #   share_with_apps   — what others can do against THIS app
