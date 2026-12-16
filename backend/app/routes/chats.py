@@ -57,8 +57,10 @@ from app.owner_input_requests import (
 from app.chat_activity import chat_activity_page
 from app.chat_waits import (
   outstanding_wait_chat_ids,
+  outstanding_waits_by_chat,
   outstanding_waits_for_chat,
   serialize_wait,
+  wait_handoff_facts,
 )
 from app.config import get_settings
 from app.chat import (
@@ -1305,22 +1307,23 @@ def _drawer_handoffs(
 ) -> dict[str, dict]:
   """Each drawer row's handoff, from facts already read for these rows.
 
-  Only a chat the attention facts name costs a read of its own (its waits or
-  park); the Goals behind the rest are read once for all of them.
+  The Waits and Goals behind these rows are read once for all of them; only a
+  parked chat the attention facts name costs a read of its own.
   """
   goal_chats = [chat.id for chat in chats if chat.id in attention.goal_chat_ids]
   dependency_goals = presented_dependency_goals(db, goal_chats)
   deferred_goals = presented_deferred_goals(db, goal_chats)
+  waits = outstanding_waits_by_chat(
+    db, [chat.id for chat in chats if chat.id in attention.wait_chat_ids],
+  )
   handoffs = {}
   for chat in chats:
-    waits = [serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)] \
-      if chat.id in attention.wait_chat_ids else []
     park = continuation_handoff_for_chat(db, chat.id) if chat.id in attention.park_chat_ids \
       else {"kind": "none", "reason": None}
     handoffs[chat.id] = project_handoff(
       owner_input=bool(owner_kinds[chat.id]),
       running=attention.running(chat.id),
-      waits=waits,
+      waits=[wait_handoff_facts(db, row) for row in waits.get(chat.id, ())],
       helper_count=1 if chat.id in attention.helper_chat_ids else 0,
       park=park,
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),

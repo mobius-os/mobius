@@ -740,3 +740,98 @@ def test_chat_logs_live_state_keeps_the_permission_gate(client, owner_token, db)
 
   assert client.get("/api/chat-logs?ids=logchat", headers=auth).status_code == 403
   assert client.get("/api/chat-logs/logchat", headers=auth).status_code == 403
+
+
+def test_deleted_chats_show_no_live_state_or_open_requests(client, owner_token, db):
+  """Deletion leaves an ordinary shown question open; a tombstone must still
+  read as asking nothing, since the owner can no longer reach it."""
+  _seed_chat(db, chat_id="asked-then-deleted")
+  _seed_chat(db, chat_id="still-asking")
+  _request(db, "asked-then-deleted", "pick", {"kind": "question", "prompt": "Which one?"})
+  kept = _request(db, "still-asking", "pick", {"kind": "question", "prompt": "Which one?"})
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  assert client.delete("/api/chats/asked-then-deleted", headers=owner).status_code == 204
+  reader = _make_app(db, "tombstone reader", chat_log_access="summary_with_deleted")
+  auth = {"Authorization": f"Bearer {_app_token(client, owner_token, reader.id)}"}
+
+  listed = client.get("/api/chat-logs", params={"include_deleted": True}, headers=auth)
+  assert listed.status_code == 200, listed.text
+  items = {item["id"]: item for item in listed.json()["items"]}
+  assert items["asked-then-deleted"]["deleted_at"] is not None
+  detail = client.get(
+    "/api/chat-logs/asked-then-deleted", params={"include_deleted": True}, headers=auth,
+  )
+  assert detail.status_code == 200, detail.text
+  for tombstone in (items["asked-then-deleted"], detail.json()):
+    assert (tombstone["running"], tombstone["waiting"], tombstone["open_requests"]) == (
+      False, False, [],
+    )
+  assert [req["id"] for req in items["still-asking"]["open_requests"]] == [kept]
+
+
+def _wait(db, chat_id, *, status="armed"):
+  from datetime import datetime, timedelta
+
+  now = datetime.now()
+  row = models.ChatWait(
+    id=f"wait-{chat_id}", chat_id=chat_id, description="CI turns green",
+    kind="command", command="true", status=status,
+    deadline_at=now + timedelta(hours=1), next_check_at=now + timedelta(minutes=5),
+    met_at=now if status == "met" else None,
+  )
+  db.add(row)
+  db.commit()
+  return row
+
+
+def test_chat_logs_refresh_reads_a_pages_waits_at_once(
+  client, owner_token, db, monkeypatch,
+):
+  """Refreshing known chats reads their outstanding Waits in one query, however
+  many are armed, and never the withdrawal history a Wait chip needs."""
+  from sqlalchemy import event
+
+  from app import chat_waits
+  from app.chat_handoffs import project_handoff
+  from app.database import engine
+
+  chat_ids = [f"armed{index}" for index in range(6)]
+  for chat_id in chat_ids:
+    _seed_chat(db, chat_id=chat_id)
+    _wait(db, chat_id)
+  _seed_chat(db, chat_id="fired")
+  fired = _wait(db, "fired", status="met")
+  auth = _reader_auth(client, owner_token, db)
+
+  def wait_reads(ids):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      r = client.get("/api/chat-logs", params={"ids": ids}, headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    return r.json()["items"], sum("FROM chat_waits" in s for s in statements)
+
+  def no_withdrawal_read(_db, _row):
+    raise AssertionError("a handoff needs no withdrawal outcome")
+
+  monkeypatch.setattr(chat_waits, "wait_withdrawal_outcome", no_withdrawal_read)
+  _, one_armed = wait_reads(chat_ids[:1])
+  items, whole_page = wait_reads(chat_ids)
+  fired_items, _ = wait_reads(["fired"])
+  monkeypatch.undo()
+
+  assert whole_page == one_armed, (one_armed, whole_page)
+  states = {item["id"]: item["waiting"] for item in [*items, *fired_items]}
+  assert all(states[chat_id] for chat_id in chat_ids)
+  # The fired Wait classifies exactly as its full serialization would.
+  db.refresh(fired)
+  assert states["fired"] is (project_handoff(
+    owner_input=False, running=False, waits=[chat_waits.serialize_wait(fired, db=db)],
+    helper_count=0, park={"kind": "none", "reason": None},
+  )["kind"] == "automatic")

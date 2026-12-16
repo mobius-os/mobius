@@ -17,9 +17,10 @@ Gating (design §2):
 
 Each chat also carries its live state as the owner's drawer shows it:
 `running`, `waiting` (durable automatic work) and `open_requests`, the
-identities (`id`, `kind`, `revision`) of what it currently asks its owner.
-Identities only: a request's prompt, options, context, answer and a secret's
-labels never leave through here.
+identities (`id`, `kind`, `revision`) of the saved requests it has shown its
+owner. A secure-input card raised live by a running chat is not saved, so it
+is not among them. Identities only: a request's prompt, options, context,
+answer and a secret's labels never leave through here.
 
 Read-only. No mutation endpoints. Every app-initiated read is written to
 the activity log (which app, which scope, when) so the owner can audit
@@ -71,11 +72,18 @@ def _iso(dt) -> str | None:
 
 def _live_states(db: Session, chats: list[models.Chat]) -> dict[str, dict]:
   """Each chat's `running`, `waiting` and `open_requests`, read for all of
-  them at once by the same projections the owner's drawer and chat use."""
-  states = live_chat_states(db, chats)
-  requests = open_request_identities(db, chats)
+  them at once by the same projections the owner's drawer and chat use.
+
+  A deleted chat asks nothing and does nothing: deletion stops its work but
+  leaves an ordinary shown request open, which the owner can no longer reach.
+  """
+  active = [chat for chat in chats if chat.deleted_at is None]
+  states = live_chat_states(db, active)
+  requests = open_request_identities(db, active)
   return {
     chat.id: {**states[chat.id], "open_requests": requests[chat.id]}
+    if chat.deleted_at is None
+    else {"running": False, "waiting": False, "open_requests": []}
     for chat in chats
   }
 
