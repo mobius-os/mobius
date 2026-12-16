@@ -924,8 +924,8 @@ test('mouse hover slides any clipped tab title to its end, measured on pointeren
   const effect = paneStrip.match(/One-off measurement per label[\s\S]*?\}, \[label\]\)/)?.[0] || ''
   assert.match(effect, /measureTitleClip\(titleRef\.current\)/)
   assert.doesNotMatch(effect, /ResizeObserver/, 'hover adds no observer')
-  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
-    'no observer is added by hover (the two existing ones are untouched)')
+  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 1,
+    'no observer is added by hover (the existing one is untouched)')
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
   assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-hover-ready="true"\]\)/,
     'hover waits for a pending or running cycle')
