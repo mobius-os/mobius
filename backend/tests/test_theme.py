@@ -42,6 +42,32 @@ def _chromium_dump_dom(chromium, page):
   return json.loads(match.group(1))
 
 
+def _chromium_probe_each_stylesheet(chromium, page, stylesheets, probe):
+  """Run the JS function `probe(document, getComputedStyle)` once per stylesheet,
+  each in its own fresh standards-mode document, in a single Chromium launch.
+
+  Each stylesheet is assigned to a new style element's textContent, as a whole
+  page of its own would do, so a leading FEFF stays part of the string. One
+  launch per stylesheet is what made these the slowest theme tests.
+  """
+  import json
+  page.write_text(
+    "<!doctype html><meta charset=utf-8><body><script>"
+    "document.addEventListener('DOMContentLoaded',()=>{"
+    f"const probe={probe};"
+    f"const results={json.dumps(stylesheets)}.map(css=>{{"
+    "const frame=document.createElement('iframe');document.body.append(frame);"
+    "const doc=frame.contentDocument;"
+    "doc.open();doc.write('<!doctype html><meta charset=utf-8><body>');doc.close();"
+    "const style=doc.createElement('style');style.textContent=css;doc.head.append(style);"
+    "return probe(doc,element=>frame.contentWindow.getComputedStyle(element));});"
+    "document.body.textContent=JSON.stringify({results});"
+    "})</script>", encoding="utf-8")
+  results = _chromium_dump_dom(chromium, page)["results"]
+  assert len(results) == len(stylesheets)
+  return results
+
+
 def test_ensure_core_vars_injects_missing():
   """If the theme defines only some variables, missing core
   variables get filled in from DEFAULT_THEME so the shell can't
@@ -1332,7 +1358,6 @@ def test_combined_startup_migrates_leading_utf8_bom_and_restores_exact_snapshot(
 def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monkeypatch):
   """The saved signature survives, but effective CSS is a Unicode string
   assigned to style.textContent, where a leading FEFF is not a file BOM."""
-  import json
   import logging
   import shutil
   import types
@@ -1367,53 +1392,54 @@ def test_bom_migration_serves_owner_accent_and_toggle_in_chromium(tmp_path, monk
   assert (shared / "theme.css.bak-1001").read_bytes() == original.replace(
     "--surface2", "--surface-2").encode("utf-8")
 
-  def computed():
+  def effective_css():
     css = load_effective_theme(str(tmp_path)).css
     assert not css.startswith("\ufeff")
     assert css.count("\ufeff") == 1  # owner's interior string remains
-    page = tmp_path / "computed.html"
-    page.write_text(
-      "<!doctype html><meta charset=utf-8><body>"
-      "<script>document.addEventListener('DOMContentLoaded',()=>{"
-      "const style=document.createElement('style');"
-      f"style.textContent={json.dumps(css)};document.head.append(style);"
-      "document.body.style.cssText='color:var(--accent-text);background:var(--bg)';"
-      "const badge=document.createElement('span');"
-      "badge.style.background='var(--accent-fill)';document.body.append(badge);"
-      "let s=getComputedStyle(document.documentElement),b=getComputedStyle(document.body);"
-      "const paintFill=getComputedStyle(badge).backgroundColor;"
-      "document.body.textContent=JSON.stringify({accent:s.getPropertyValue('--accent').trim(),"
-      "bg:s.getPropertyValue('--bg').trim(),text:s.getPropertyValue('--accent-text').trim(),"
-      "fill:s.getPropertyValue('--accent-fill').trim(),"
-      "paintText:b.color,paintBg:b.backgroundColor,"
-      "paintFill,scheme:s.colorScheme})"
-      "})</script>", encoding="utf-8")
-    return _chromium_dump_dom(chromium, page)
+    return css
 
-  dark = computed()
+  # Each state's effective CSS is kept, and all are read in one Chromium launch.
+  dark_css = effective_css()
+  assert set_theme_mode(str(tmp_path), "light") is True
+  assert (shared / "theme.css.bak-1002").read_bytes() == expected.encode("utf-8")
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
+  light_css = effective_css()
+  assert set_theme_mode(str(tmp_path), "dark") is True
+  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
+  dark_again_css = effective_css()
+  snapshots = {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")}
+  _migrate_saved_theme(context)  # restart leaves saved bytes and snapshots alone
+  assert {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")} == snapshots
+  restarted_css = effective_css()
+
+  dark, light, dark_again, restarted = _chromium_probe_each_stylesheet(
+    chromium, tmp_path / "computed.html", [dark_css, light_css, dark_again_css, restarted_css],
+    "(document,getComputedStyle)=>{"
+    "document.body.style.cssText='color:var(--accent-text);background:var(--bg)';"
+    "const badge=document.createElement('span');"
+    "badge.style.background='var(--accent-fill)';document.body.append(badge);"
+    "let s=getComputedStyle(document.documentElement),b=getComputedStyle(document.body);"
+    "const paintFill=getComputedStyle(badge).backgroundColor;"
+    "return {accent:s.getPropertyValue('--accent').trim(),"
+    "bg:s.getPropertyValue('--bg').trim(),text:s.getPropertyValue('--accent-text').trim(),"
+    "fill:s.getPropertyValue('--accent-fill').trim(),"
+    "paintText:b.color,paintBg:b.backgroundColor,"
+    "paintFill,scheme:s.colorScheme};}",
+  )
   assert dark["accent"] == "#ff00aa"
   assert dark["bg"] == "#000000"
   assert dark["text"] and dark["paintText"] != "rgb(0, 0, 0)"
   assert dark["paintBg"] == "rgb(0, 0, 0)"
   assert dark["fill"] and dark["paintFill"] != "rgba(0, 0, 0, 0)"
   assert dark["scheme"] == "normal"
-  assert set_theme_mode(str(tmp_path), "light") is True
-  assert (shared / "theme.css.bak-1002").read_bytes() == expected.encode("utf-8")
-  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
-  light = computed()
   assert light["accent"] == "#ff00aa"
   assert light["bg"] == "#ffffff"
   assert light["text"] and light["paintText"] != "rgb(0, 0, 0)"
   assert light["paintBg"] == "rgb(255, 255, 255)"
   assert light["fill"] and light["paintFill"] != "rgba(0, 0, 0, 0)"
   assert light["scheme"] == "light"
-  assert set_theme_mode(str(tmp_path), "dark") is True
-  assert path.read_bytes().count(b"\xef\xbb\xbf") == 2
-  assert computed()["accent"] == "#ff00aa"
-  snapshots = {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")}
-  _migrate_saved_theme(context)  # restart leaves saved bytes and snapshots alone
-  assert {p.name: p.read_bytes() for p in shared.glob("theme.css.bak-*")} == snapshots
-  assert computed()["bg"] == "#000000"
+  assert dark_again["accent"] == "#ff00aa"
+  assert restarted["bg"] == "#000000"
 
 
 def test_rootless_signed_theme_preview_save_reload_restart_and_chromium(tmp_path, monkeypatch):
@@ -1619,7 +1645,6 @@ def test_space_before_feff_file_backed_chromium_parity(tmp_path):
 def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
   """The switch and generated-layer cleanup cannot turn selector content
   into a file signature. Ordinary selectors and a real BOM remain controls."""
-  import json
   import shutil
 
   from app import theme
@@ -1628,17 +1653,12 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
   if not chromium:
     pytest.skip("Chromium unavailable (set CHROMIUM_BIN)")
 
-  def color(css):
-    page = tmp_path / "badge.html"
-    page.write_text(
-      "<!doctype html><meta charset=utf-8><div class=badge>badge</div><script>"
-      "document.addEventListener('DOMContentLoaded',()=>{"
-      "const style=document.createElement('style');"
-      f"style.textContent={json.dumps(css)};document.head.append(style);"
-      "document.body.textContent=JSON.stringify({color:"
-      "getComputedStyle(document.querySelector('.badge')).color})"
-      "})</script>", encoding="utf-8")
-    return _chromium_dump_dom(chromium, page)["color"]
+  # Every stylesheet the steps below produce is collected with the colour its
+  # badge must have, then all are read in one Chromium launch.
+  checks = []
+
+  def color_is(css, expected, label):
+    checks.append((css, expected, label))
 
   path = tmp_path / "shared" / "theme.css"
   path.parent.mkdir()
@@ -1653,22 +1673,30 @@ def test_feff_selector_boundary_and_generated_prefix_in_chromium(tmp_path):
     path.write_bytes(source.encode("utf-8"))
     theme._EFFECTIVE_THEME_MEMO.clear()
     expected = "rgb(255, 0, 0)" if active else "rgb(0, 0, 0)"
-    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    color_is(theme.get_theme_css(str(tmp_path)), expected, (source, "served"))
     preview = theme.theme_with_toggle(str(tmp_path))["toggle"]["css"]
-    assert color(preview) == expected
+    color_is(preview, expected, (source, "toggle preview"))
     assert theme.set_theme_mode(str(tmp_path), "light")
-    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    color_is(theme.get_theme_css(str(tmp_path)), expected, (source, "light"))
     theme._EFFECTIVE_THEME_MEMO.clear()
-    assert color(theme.get_theme_css(str(tmp_path))) == expected
+    color_is(theme.get_theme_css(str(tmp_path)), expected, (source, "light, reloaded"))
     assert theme.set_theme_mode(str(tmp_path), "dark")
 
   # This is not a disk signature: dropping an old generated layer statement
   # from a caller's CSS must leave the following FEFF inside the stylesheet.
   prefixed = "@layer mobius-defaults;\n\ufeff.badge { color: red }\n:root {}"
-  assert color(theme._ensure_core_vars(prefixed)) == "rgb(0, 0, 0)"
+  color_is(theme._ensure_core_vars(prefixed), "rgb(0, 0, 0)", "generated prefix")
   toggled = theme.toggled_theme_css(prefixed, "dark", "light")
   assert not toggled.startswith("\ufeff")
-  assert color(theme._ensure_core_vars(toggled)) == "rgb(0, 0, 0)"
+  color_is(theme._ensure_core_vars(toggled), "rgb(0, 0, 0)", "generated prefix, toggled")
+
+  colors = _chromium_probe_each_stylesheet(
+    chromium, tmp_path / "badge.html", [css for css, _, _ in checks],
+    "(document,getComputedStyle)=>{const badge=document.createElement('div');badge.className='badge';"
+    "badge.textContent='badge';document.body.append(badge);return getComputedStyle(badge).color;}",
+  )
+  assert [(label, got) for (_, _, label), got in zip(checks, colors)] == [
+    (label, expected) for _, expected, label in checks]
 
 
 def test_theme_source_preserves_line_endings_on_mode_switch(tmp_path):
