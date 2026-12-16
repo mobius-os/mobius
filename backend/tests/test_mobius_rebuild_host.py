@@ -799,14 +799,14 @@ def test_run_timeout_never_guesses_the_replacement_outcome(
     monkeypatch.setattr(host, "app_container", lambda _c: ("c" * 64, "sha256:old"))
     monkeypatch.setattr(host, "require_pull_space", lambda _image: None)
     def pull_timeout(args, **kwargs):
-      deadlines.append((args[1:3], kwargs["timeout"]))
+      deadlines.append((args[1:], kwargs["timeout"]))
       raise subprocess.TimeoutExpired(args, kwargs["timeout"])
     monkeypatch.setattr(host, "docker_command", pull_timeout)
     assert host.run() == 1
     assert host.read_json(host.STATUS)["state"] == "failed"
     assert host.read_json(host.STATUS)["code"] == "observation_timed_out"
     assert not host.TRANSACTION.exists()
-    assert deadlines == [(["pull", f"{host.IMAGE}:sha-{expected}"], 3600)]
+    assert deadlines == [(["pull", "--platform", "linux/amd64", f"{host.IMAGE}:sha-{expected}"], 3600)]
     return
 
   c = admitted_incident
@@ -973,11 +973,11 @@ def test_a_pinned_request_pulls_its_digest_not_the_commit_tag(tmp_path, monkeypa
   assert host.run() == 0
 
   assert commands[:2] == [
-    ["pull", f"{host.IMAGE}@{pinned}"],
+    ["pull", "--platform", "linux/amd64", f"{host.IMAGE}@{pinned}"],
     ["tag", f"{host.IMAGE}@{pinned}", f"{host.IMAGE}:sha-{expected}"],
   ]
   # The commit's tag is never pulled: it can name another image.
-  assert ["pull", f"{host.IMAGE}:sha-{expected}"] not in commands
+  assert not any(c[0] == "pull" and c[-1] == f"{host.IMAGE}:sha-{expected}" for c in commands)
   assert host.read_json(host.STATUS)["state"] == "no_change"
 
 
