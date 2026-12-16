@@ -8341,6 +8341,21 @@ def _close_legacy_owner_cards(eng) -> dict[str, int]:
   return counts
 
 
+def _add_app_badge_kind(eng) -> None:
+  """Say what an app's sidebar count means; every existing count is unread,
+  which is all a badge could mean before."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "app_badge_state" not in inspector.get_table_names():
+    return
+  if "kind" not in {c["name"] for c in inspector.get_columns("app_badge_state")}:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE app_badge_state ADD COLUMN kind VARCHAR NOT NULL DEFAULT 'unread'"
+      ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8501,6 +8516,7 @@ _SCHEMA_MIGRATIONS = (
   # are identities, not sequence positions) and is appended after main's
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
+  ("0135_app_badge_kind", _add_app_badge_kind),
 )
 
 

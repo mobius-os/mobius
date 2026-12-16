@@ -2328,6 +2328,8 @@ class AppBadgeState(Base):
   count = Column(Integer, nullable=False)
   # The app's state revision for this count; NULL after an unrevisioned report.
   revision = Column(Integer, nullable=True)
+  # What the count means: "unread" or "updates" (app_badge.BadgeKind).
+  kind = Column(String, nullable=False, default="unread", server_default="unread")
 
 
 class AppRecencyState(Base):

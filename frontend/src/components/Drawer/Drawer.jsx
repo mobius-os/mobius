@@ -1479,7 +1479,7 @@ const DrawerRow = memo(function DrawerRow({
   const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
-  const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
+  const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
   const waiting = kind === 'chat' && item.handoff?.kind === 'automatic'
   const recovery = kind === 'chat' && item.handoff?.kind === 'recovery'
   const onHold = kind === 'chat' && item.handoff?.kind === 'on_hold'
@@ -1844,8 +1844,8 @@ const DrawerRow = memo(function DrawerRow({
         )}
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (
-          // The app's own unread count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={`${badgeLabel} unread`}>
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
             {badgeLabel}
           </span>
         )}
