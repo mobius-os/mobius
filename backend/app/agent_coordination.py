@@ -380,6 +380,60 @@ def _delegation_status(
   }.get(str(run.status), str(run.status))
 
 
+def person_of(db: Session, chat_id: str) -> str:
+  """Whose agent a chat is: ``owner`` or ``member:<id>`` (a member's helper
+  counts as theirs)."""
+  from app import project_guest_chats
+  seen = set()
+  while chat_id and chat_id not in seen:
+    seen.add(chat_id)
+    member = project_guest_chats.member_of(db, chat_id)
+    if member is not None:
+      return f"member:{member.id}"
+    parent = db.query(models.Delegation.parent_chat_id).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    chat_id = str(parent[0]) if parent else ""
+  return "owner"
+
+
+def _hidden_from(
+  db: Session,
+  viewer: str,
+  chat_ids: list[str],
+  delegation_by_chat: dict[str, models.Delegation],
+) -> set[str]:
+  """The project chats (and their helpers) that do not exist to ``viewer``
+  (``person_of``): another person's chat nobody shared
+  (``project_guest_chats``)."""
+  from app import project_guest_chats
+
+  def root(chat_id: str) -> str:
+    seen = set()
+    while chat_id in delegation_by_chat and chat_id not in seen:
+      seen.add(chat_id)
+      chat_id = str(delegation_by_chat[chat_id].parent_chat_id)
+    return chat_id
+
+  roots = {chat_id: root(chat_id) for chat_id in chat_ids}
+  if not roots:
+    return set()
+  guests = {
+    str(row.chat_id): row for row in db.query(models.ProjectGuestChat).filter(
+      models.ProjectGuestChat.chat_id.in_(set(roots.values())),
+    ).all()
+  }
+  shared = project_guest_chats.owner_shared_ids(db, set(roots.values())) | {
+    chat_id for chat_id, row in guests.items() if row.shared_at is not None
+  }
+  return {
+    chat_id for chat_id, top in roots.items()
+    if top not in shared and viewer != (
+      f"member:{guests[top].member_id}" if top in guests else "owner"
+    )
+  }
+
+
 def scope_participants(
   db: Session,
   scope: CoordinationScope,
@@ -387,9 +441,15 @@ def scope_participants(
   *,
   limit: int | None = MAX_PEERS,
   alive_chat_ids: frozenset[str] | None = None,
+  viewer: str | None = None,
 ) -> list[dict[str, Any]]:
   """Project a bounded affinity roster without exposing peer transcripts.
   ``limit=None`` lists every member, for a caller that pages the result.
+
+  In a Project, ``viewer`` (``person_of``) is the person the roster is for:
+  another person's unshared chat is listed only as "an agent of" them, so
+  it stays addressable without its title or Goal. None is the owner's
+  instance-wide view.
 
   A caller in a worker thread passes ``alive_chat_ids`` captured on the event
   loop, so the thread never reads the loop-owned runner registry.
@@ -413,6 +473,10 @@ def scope_participants(
   }
   runs = _latest_runs(db, chat_ids)
   people = _people_of(db, chat_ids) if scope.kind == "project" else {}
+  hidden = (
+    _hidden_from(db, viewer, chat_ids, delegation_by_chat)
+    if scope.kind == "project" and viewer is not None else set()
+  )
   result = []
   for chat_id in chat_ids:
     chat = chats.get(chat_id)
@@ -456,6 +520,11 @@ def scope_participants(
       "started_at": run.started_at.isoformat() if run and run.started_at else None,
       "ended_at": run.ended_at.isoformat() if run and run.ended_at else None,
     })
+    if chat_id in hidden:
+      result[-1].update(
+        name=f"an agent of {people.get(chat_id, 'the owner')}",
+        title=None, goal=None, reach=None, private=True,
+      )
   return sorted(
     result,
     key=lambda peer: (
@@ -709,6 +778,7 @@ def peer_roster(
   after_id: str | None = None,
   include_global_goals: bool = False,
   scope_only: bool = False,
+  viewer: str | None = None,
 ) -> PeerPage:
   """Every addressable peer: the current scope's agents, every running chat,
   recently active chats and the parents of listed helpers.
@@ -716,12 +786,13 @@ def peer_roster(
   ``scope_only`` keeps the roster to the scope's own agents. A Project's
   shared screen and its confined agents use it: outside chats' titles,
   status and Goals belong to the owner's instance-wide view alone.
+  ``viewer`` is ``scope_participants``'s.
   """
   # Scope-only pages every eligible member below; cutting the scope's chats
   # first would drop real agents behind chats that never ran.
   scope_rows = scope_participants(
     db, scope, current_chat_id=current_chat_id,
-    limit=None if scope_only else MAX_PEERS,
+    limit=None if scope_only else MAX_PEERS, viewer=viewer,
   )
   scope_chat_ids = {str(peer["id"]) for peer in scope_rows}
   scope_agent_ids = _agent_chat_ids(db, scope_chat_ids)
@@ -743,7 +814,9 @@ def peer_roster(
       existing.update(
         status=peer["status"], online=peer["online"],
         started_at=peer["started_at"], ended_at=None,
-        goal=peer.get("goal") or existing.get("goal"),
+        goal=None if existing.get("private") else (
+          peer.get("goal") or existing.get("goal")
+        ),
       )
     elif not scope_only:
       merged[str(peer["id"])] = peer
@@ -983,7 +1056,7 @@ def serialize_messages(
 
 _MODEL_PEER_KEYS = (
   "id", "name", "title", "person", "role", "provider", "parent_chat_id", "status",
-  "reach", "online", "is_current", "scope_member", "goal",
+  "reach", "online", "is_current", "scope_member", "goal", "private",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
@@ -1336,6 +1409,7 @@ def agent_context_snapshot(
     participants = scope_participants(
       db, scope, current_chat_id=chat_id, limit=MAX_CONTEXT_PEERS + 2,
       alive_chat_ids=alive_chat_ids,
+      viewer=person_of(db, chat_id) if scope.kind == "project" else None,
     )
   collaborators = [
     model_peer(peer, include_ended_at=True)
@@ -1423,7 +1497,8 @@ def agent_network_snapshot(
 ) -> dict[str, Any] | None:
   """Run-bound global peer discovery in the model-facing shape; mailbox
   delivery is a separate path. A confined agent passes ``scope_only``: it
-  discovers only its own scope's agents."""
+  discovers only its own scope's agents. In a Project an agent sees what its
+  person would (``scope_participants``)."""
   scope = scope_for_chat(db, chat_id, physical_run_id)
   if scope is None:
     return None
@@ -1435,6 +1510,7 @@ def agent_network_snapshot(
     after_id=peer_after,
     include_global_goals=False,
     scope_only=scope_only,
+    viewer=person_of(db, chat_id) if scope.kind == "project" else None,
   )
   return {
     "scope": {"kind": scope.kind, "id": scope.id},
@@ -1583,20 +1659,26 @@ def project_activity_snapshot(
   db: Session,
   project_id: str,
   *,
+  viewer: str,
   message_limit: int = 50,
 ) -> dict[str, Any]:
-  """What a Project's shared screen shows the owner and every member alike:
-  the project's own agents and the notes among them, nothing from outside.
+  """What a Project's shared screen shows ``viewer`` (``person_of``): the
+  project's own agents and the notes among them, nothing from outside.
 
   Unlike ``owner_project_snapshot`` it lists no running or recent chat outside
   the project, and of the direct notes only those between two of its agents,
-  so a note to or from an unrelated chat never appears here.
+  so a note to or from an unrelated chat never appears here. Another
+  person's unshared chat is only "an agent of" them (``scope_participants``),
+  and no note it sent or received is shown until it is shared.
   """
   scope = scope_for_project(db, project_id)
   page = peer_roster(
     db, scope, current_chat_id=None, limit=MAX_PEERS, scope_only=True,
+    viewer=viewer,
   )
-  member_ids = set(_scope_membership(db, scope, limit=None)[0])
+  member_list, delegation_by_chat = _scope_membership(db, scope, limit=None)
+  member_ids = set(member_list)
+  hidden = _hidden_from(db, viewer, member_list, delegation_by_chat)
   message = models.AgentCoordinationMessage
   # Only a note sent within this Project: its chats' earlier workspace mail
   # (from before they were filed here) keeps its original audience.
@@ -1615,6 +1697,11 @@ def project_activity_snapshot(
     ),
     within_project,
   ))
+  if hidden:
+    query = query.filter(
+      ~message.from_chat_id.in_(hidden),
+      or_(message.to_chat_id.is_(None), ~message.to_chat_id.in_(hidden)),
+    )
   return _snapshot_payload(
     scope,
     self_chat_id=None,

@@ -24,6 +24,7 @@ from app.agent_coordination import (
   classify_undelivered,
   peer_message_page_for_agent,
   peer_message_for_chat,
+  person_of,
   send_agent_message,
   deliver_work_claim_revocation,
   visible_peer_messages,
@@ -339,29 +340,12 @@ async def send_current_message(
   return result
 
 
-def _person_of(db: Session, chat_id: str) -> str:
-  """Whose agent a chat is: ``owner`` or ``member:<id>`` (a member's helper
-  counts as theirs)."""
-  from app import project_guest_chats
-  seen = set()
-  while chat_id and chat_id not in seen:
-    seen.add(chat_id)
-    member = project_guest_chats.member_of(db, chat_id)
-    if member is not None:
-      return f"member:{member.id}"
-    parent = db.query(models.Delegation.parent_chat_id).filter(
-      models.Delegation.child_chat_id == chat_id,
-    ).first()
-    chat_id = str(parent[0]) if parent else ""
-  return "owner"
-
-
 def _others_people(sender_chat_id: str, recipients: list[str]) -> list[str]:
   """Recipients whose agents belong to someone other than the sender's."""
   from app.database import SessionLocal
   with SessionLocal() as db:
-    sender = _person_of(db, sender_chat_id)
-    return [chat_id for chat_id in recipients if _person_of(db, chat_id) != sender]
+    sender = person_of(db, sender_chat_id)
+    return [chat_id for chat_id in recipients if person_of(db, chat_id) != sender]
 
 
 def _recipients_outside_scope(

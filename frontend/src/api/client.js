@@ -1555,8 +1555,8 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ shared }) },
     ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
-    // Every agent on the project and the notes between them: the owner and
-    // every member see the same.
+    // Every agent on the project and the notes between them; another
+    // person's unshared chat appears only as theirs.
     agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
