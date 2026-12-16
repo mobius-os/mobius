@@ -114,8 +114,15 @@ export function dialogTakesFocus({ modal, boundary, active, body }) {
   return boundary.contains(active)
 }
 
-/** Whether focus is in a closing dialog or was lost with it, rather than put elsewhere. */
-export function dialogDroppedFocus(container, active, body) {
+/**
+ * Whether closing a dialog may move the keyboard focus back to where it was
+ * before. A modal always does. A local modal leaves the panes beside it usable,
+ * so the owner may have moved into one while it was open, whether or not it
+ * took focus when it opened: it gives focus back only when focus is still
+ * inside it or was lost with it, never pulling the owner out of another pane.
+ */
+export function dialogGivesFocusBack({ modal, boundary, container, active, body }) {
+  if (modal || !boundary) return true
   return !active || active === body || container.contains(active)
 }
 
@@ -164,8 +171,9 @@ export default function useDialogFocus({
     const stackEntry = { container }
     dialogStack.push(stackEntry)
     const previouslyFocused = document.activeElement
+    const focusBoundary = inertBoundaryRefRef.current?.current
     const takesFocus = dialogTakesFocus({
-      modal, boundary: inertBoundaryRefRef.current?.current, active: previouslyFocused, body: document.body,
+      modal, boundary: focusBoundary, active: previouslyFocused, body: document.body,
     })
     const explicitRestoreTarget = restoreFocusRef?.current
     if (lockScroll) lockBodyScroll()
@@ -240,9 +248,9 @@ export default function useDialogFocus({
       if (blockedRef.current === blocked) blockedRef.current = null
       if (lockScroll) unlockBodyScroll()
       if (shouldRestoreFocus?.() === false) return
-      // Focus it never took stays where the owner has since put it; focus the
-      // closing dialog dropped goes back to where the owner was.
-      if (!takesFocus && !dialogDroppedFocus(container, document.activeElement, document.body)) return
+      if (!dialogGivesFocusBack({
+        modal, boundary: focusBoundary, container, active: document.activeElement, body: document.body,
+      })) return
       if (explicitRestoreTarget) {
         explicitRestoreTarget.focus?.({ preventScroll: true })
       } else {

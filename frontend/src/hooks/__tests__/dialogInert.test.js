@@ -66,15 +66,20 @@ test('a_local_dialog_leaves_focus_in_a_neighbouring_pane', async () => {
   assert.equal(dialogTakesFocus({ modal: false, boundary: null, active: otherPane, body }), true)
 })
 
-// When it closes, it gives focus back only if the owner went into it (or focus
-// was lost with it), never by pulling them out of where they are now.
-test('a_local_dialog_that_never_took_focus_only_returns_focus_it_dropped', async () => {
-  const { dialogDroppedFocus } = await import('../useDialogFocus.js')
+// When it closes, it gives focus back only from inside itself (or when focus
+// was lost with it), never by pulling the owner out of where they are now.
+test('a_local_dialog_gives_focus_back_only_from_inside_itself', async () => {
+  const { dialogGivesFocusBack } = await import('../useDialogFocus.js')
   const body = { name: 'body' }
   const inside = { name: 'Not now' }
+  const otherPane = { name: 'chat composer' }
   const container = { contains: node => node === inside }
-  assert.equal(dialogDroppedFocus(container, inside, body), true)
-  assert.equal(dialogDroppedFocus(container, body, body), true)
-  assert.equal(dialogDroppedFocus(container, null, body), true)
-  assert.equal(dialogDroppedFocus(container, { name: 'chat composer' }, body), false)
+  const boundary = { contains: node => node === inside }
+  const local = { modal: false, boundary, container, body }
+  assert.equal(dialogGivesFocusBack({ ...local, active: inside }), true)
+  assert.equal(dialogGivesFocusBack({ ...local, active: body }), true)
+  assert.equal(dialogGivesFocusBack({ ...local, active: null }), true)
+  assert.equal(dialogGivesFocusBack({ ...local, active: otherPane }), false)
+  assert.equal(dialogGivesFocusBack({ ...local, modal: true, active: otherPane }), true)
+  assert.equal(dialogGivesFocusBack({ ...local, boundary: null, active: otherPane }), true)
 })
