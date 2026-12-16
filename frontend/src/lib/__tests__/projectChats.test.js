@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { liveProjectChat, projectChatActionsFor, projectChatStatus, projectChatTabLabel } from '../projectChats.js'
+import { liveProjectChat, projectChatActionsFor, projectChatIsListed, projectChatStatus, projectChatTabLabel } from '../projectChats.js'
 
 test('a working project chat shows its live title and Working… instead of New chat · Empty', () => {
   const stale = { id: 'c1', title: null, has_messages: false, archived_at: null }
@@ -35,4 +35,12 @@ test('Remove from project is offered only once a project is known not to be shar
   assert.equal(projectChatActionsFor(actions, undefined).onRemoveFromProject, undefined)
   assert.equal(projectChatActionsFor(actions, { confined: true }).onPin, actions.onPin)
   assert.equal(projectChatActionsFor(undefined, { confined: true }), undefined)
+})
+
+test("an untouched blank is the project's New chat, not one of its chats, unless pinned", () => {
+  const blank = { id: 'c1', has_messages: false }
+  assert.equal(projectChatIsListed(blank), false)
+  assert.equal(projectChatIsListed(blank, new Set(['c1'])), true)
+  assert.equal(projectChatIsListed({ ...blank, running: true }), true)
+  assert.equal(projectChatIsListed({ ...blank, has_messages: true }), true)
 })

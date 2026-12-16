@@ -289,6 +289,42 @@ test('openTab dedups an already-open tab by focusing its pane, never duplicating
   assertInvariants(after)
 })
 
+test('opening a project in Standard keeps Standard and leaves no tab behind', () => {
+  const standard = paneModel.setSingleScreen(
+    paneModel.seedFromFlatTabs([makeTab('chat', 'a')]),
+    { kind: 'chat', id: 'a' },
+  )
+  assert.equal(standard.viewMode, 'single')
+  const after = paneModel.revealInBuilder(standard, tabModel.projectTab('p1'))
+  assert.equal(after, standard, 'Standard comes back unchanged')
+  assert.equal(after.viewMode, 'single', 'the owner is never switched into Builder')
+  assert.deepEqual(paneModel.flatten(after), [makeTab('chat', 'a')], 'no project tab is added')
+})
+
+test('opening a project in Builder opens, activates and focuses its tab once', () => {
+  const builder = paneModel.normalize({
+    v: 1,
+    viewMode: 'panes',
+    layout: { id: 's0', dir: 'row', a: 'pA', b: 'pB', ratio: 0.5 },
+    panes: {
+      pA: { id: 'pA', tabs: [makeTab('chat', 'a')], activeTabKey: 'chat:a' },
+      pB: { id: 'pB', tabs: [tabModel.projectTab('p1'), makeTab('chat', 'b')], activeTabKey: 'chat:b' },
+    },
+    focusedPaneId: 'pA',
+    nextId: 2,
+  })
+  const existing = paneModel.revealInBuilder(builder, tabModel.projectTab('p1'))
+  assert.equal(existing.viewMode, 'panes')
+  assert.equal(existing.focusedPaneId, 'pB', 'focus moves to the pane that holds it')
+  assert.equal(existing.panes.pB.activeTabKey, 'project:p1')
+  assert.equal(paneModel.flatten(existing).length, 3, 'never duplicated')
+
+  const fresh = paneModel.revealInBuilder(builder, tabModel.projectTab('p2'))
+  assert.equal(paneModel.flatten(fresh).filter(tab => tab.kind === 'project').length, 2)
+  assert.equal(fresh.panes[fresh.focusedPaneId].activeTabKey, 'project:p2')
+  assertInvariants(fresh)
+})
+
 test('openTab preserves every explicitly opened tab beyond the former six-tab ceiling', () => {
   let ws = paneModel.seedFromFlatTabs([])
   for (const letter of ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']) {

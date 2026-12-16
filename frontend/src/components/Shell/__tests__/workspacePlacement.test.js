@@ -839,6 +839,21 @@ test('a project in front covers the Möbius strips and hosts its own chats as it
   assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
 })
 
+test('opening a project or its result never switches the owner into Builder', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  // Both reveal their tab only in Builder (paneModel.revealInBuilder); in
+  // Standard, navigation alone sets the one screen.
+  for (const name of ['openProject', 'openArtifact']) {
+    const start = shellSource.indexOf(`function ${name}(`)
+    const body = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
+    assert.match(body, /resolve: current => paneModel\.revealInBuilder\(current, /, name)
+    assert.doesNotMatch(body, /setViewMode/, name)
+  }
+  // Every entry (the list, Recents, a new project) opens the project itself,
+  // which lands on its chat, never on a result or source file picked for it.
+  assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
+})
+
 // Prop names of the first `<PaneChatView ... />` element in `source`.
 function paneChatViewPropNames(source) {
   const start = source.indexOf('<PaneChatView')

@@ -9,9 +9,9 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
-import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
+import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { liveProjectChat, projectChatActionsFor, projectChatIsListed } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -23,6 +23,7 @@ import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
@@ -30,6 +31,8 @@ import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
 import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
+import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -82,8 +85,6 @@ export default function ProjectWorkspace({
   onBack,
   // What Back says (ProjectNav `allProjectsLabel`).
   backLabel,
-  entryFile,
-  onEntryFileHandled,
   startRenaming = false,
   onRename,
   onRenameEnd,
@@ -117,7 +118,7 @@ export default function ProjectWorkspace({
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
   // A project the shell opens for a chat, result or file starts on that tab.
-  const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
+  const firstTab = requestedTab?.tab || ''
   const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
   const [activeTab, setActiveTab] = useState(firstTab)
   const tabsRef = useRef(tabs)
@@ -199,14 +200,7 @@ export default function ProjectWorkspace({
     setDrawerOpen(false)
     setFilesIn(false)
   }, [project.id])
-  // A file the shell asks to open (a project opened on its main file) opens as
-  // its tab, and so does a chat or result it asks for.
-  useEffect(() => {
-    if (!entryFile?.path) return
-    openTab(`file:${entryFile.path}`)
-    onEntryFileHandled?.()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entryFile?.key, entryFile?.path])
+  // A chat, result or file the shell asks for opens as its tab.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
   // A result that was deleted closes its tab.
@@ -241,7 +235,7 @@ export default function ProjectWorkspace({
   const openedOnChatRef = useRef(false)
   useEffect(() => { openedOnChatRef.current = false }, [project.id])
   useEffect(() => {
-    if (!inFront || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
+    if (!inFront || openedOnChatRef.current || tabs.length || requestedTab) return
     openedOnChatRef.current = true
     void withChatCreation(async () => {
       const chat = await onStartChat?.()
@@ -457,12 +451,25 @@ export default function ProjectWorkspace({
     }
     return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Artifact'
   }
-  // Nothing open: the same empty state a new Möbius chat shows.
+  // A new chat here greets as a new Möbius chat does, under the project's own
+  // mark and name, with its main result one tap away and its template's
+  // starter prompts as suggestions.
+  const mainArtifact = projectMainArtifact(project.template, artifacts)
+  const landing = {
+    mark: <ProjectIdentityIcon project={project} size={64} />,
+    name: project.name,
+    suggestions: (member ? [] : project.template?.actions || [])
+      .map(action => ({ id: action.id, label: action.name, prompt: action.prompt })),
+    primary: linkedApp ? { label: `Open ${linkedApp.name}`, onOpen: () => onOpenApp?.() }
+      : mainArtifact ? { label: `Open ${mainArtifact.name || artifactTypeName(mainArtifact)}`, onOpen: () => openTab(`artifact:${mainArtifact.id}`) }
+        : null,
+  }
+  // Nothing open yet: that greeting, before the project's chat arrives.
   const chatWaiting = (
     <div className="chat chat--empty project-tabs__waiting">
       <div className="chat__empty-wrap">
         <div className="chat__empty">
-          <p className="chat__empty-title">What’s on your mind?</p>
+          <ChatLandingGreeting />
           {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
         </div>
       </div>
@@ -473,7 +480,7 @@ export default function ProjectWorkspace({
   // reopens them.
   const listedChats = chats
     .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
-    .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+    .filter(chat => projectChatIsListed(chat, pinnedChatIds))
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived. For a
   // member, My chats are their own and Shared chats those others shared (the
   // owner's included). For the owner, My chats are hers and Shared chats those
@@ -636,6 +643,7 @@ export default function ProjectWorkspace({
           {error && <p className="projects-error" role="alert">{error}</p>}
           {canEdit && <ProjectClashes projectId={project.id} />}
 
+          <ChatLandingContext.Provider value={landing}>
           <div className="project-tabs__body">
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
@@ -714,6 +722,7 @@ export default function ProjectWorkspace({
               </div>
             ))}
           </div>
+          </ChatLandingContext.Provider>
         </div>
       </div>
       {compact && projectNav}

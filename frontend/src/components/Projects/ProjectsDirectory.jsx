@@ -9,6 +9,7 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import ProjectInvitations from './ProjectInvitations.jsx'
 import { parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { formatProjectDate } from '../../lib/relativeTime.js'
+import { projectChatIsListed } from '../../lib/projectChats.js'
 import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 
@@ -193,7 +194,7 @@ function ProjectSortMenu({ sort, onChange }) {
 
 // "Website · 26 chats · edited 3 Nov 2026" (or "created …" when sorted that way).
 function projectSummary(project, sort) {
-  const chats = Array.isArray(project.chats) ? project.chats.length : 0
+  const chats = Array.isArray(project.chats) ? project.chats.filter(chat => projectChatIsListed(chat)).length : 0
   const when = formatProjectDate(sort === 'created' ? project.created_at : project.updated_at)
   return [
     project.template?.name,
