@@ -183,17 +183,90 @@ def test_a_resumed_release_takes_its_image_from_the_draft_not_from_a_new_build(m
   assert release.record("o/r", "v1.0.0", SHA, "", "resume") == DIGEST
 
 
-def test_a_new_release_states_its_intent_in_the_request_that_creates_the_draft(monkeypatch):
-  calls = []
+def _created_drafts(monkeypatch) -> list[tuple[tuple, str]]:
+  """Each gh release create the record step makes, with the notes file it was given.
+
+  Git still runs, so the predecessor is placed in the test's clone.
+  """
+  git, creates = release.run, []
+
+  def run(*args, **kwargs):
+    if args[0] == "git":
+      return git(*args, **kwargs)
+    assert args[:3] == ("gh", "release", "create")
+    creates.append((args, Path(args[args.index("--notes-file") + 1]).read_text(encoding="utf-8")))
+
   monkeypatch.setattr(release, "remote_tag_commit", lambda tag: SHA)
-  monkeypatch.setattr(release, "run", lambda *args, **kwargs: calls.append(args))
+  monkeypatch.setattr(release, "run", run)
+  return creates
+
+
+def test_a_new_release_states_its_intent_in_the_request_that_creates_the_draft(monkeypatch):
+  creates = _created_drafts(monkeypatch)
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: None)
   assert release.record("o/r", "v1.0.0", SHA, DIGEST, "new") == DIGEST
-  (create,) = calls
+  ((create, notes),) = creates
   assert create[:4] == ("gh", "release", "create", "v1.0.0")
-  assert {"--draft", "--verify-tag", "--generate-notes"} <= set(create)
-  # gh puts these notes before the generated ones, in the creating request.
-  notes = create[create.index("--notes") + 1]
-  assert release.read_intent({"body": f"{notes}\n## What's Changed\n"}) == RECORD
+  assert {"--draft", "--verify-tag"} <= set(create)
+  # GitHub's own range is never used: with no earlier GitHub release it lists
+  # the whole history, which passed the body limit once.
+  assert "--generate-notes" not in create and "--notes" not in create
+  assert release.read_intent({"body": notes}) == RECORD
+
+
+def test_the_first_stable_release_names_its_commit_instead_of_listing_all_history(monkeypatch):
+  creates = _created_drafts(monkeypatch)
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: None)
+  monkeypatch.setattr(release, "gh_api", lambda *args: pytest.fail("asked GitHub to list changes"))
+  release.record("o/r", "v1.0.0", SHA, DIGEST, "new")
+  ((_, notes),) = creates
+  assert notes == (
+    f"{release.intent_note(RECORD)}\n\n"
+    f"The first Stable release of Möbius, built from https://github.com/o/r/commit/{SHA}."
+  )
+
+
+def test_a_later_release_lists_the_changes_since_the_last_published_stable_release(three_merges, monkeypatch):
+  # v1.1.0 is a tag whose release never finished, as v0.0.1 was: GitHub's own
+  # previous release would be wrong, the last published Stable release is not.
+  origin, (first, middle, tip) = three_merges
+  _tagged(origin, {"v1.0.0": first, "v1.1.0": middle})
+  listed = [
+    _published("v1.0.0", _record_of("v1.0.0", first, "1")),
+    {"tag_name": "v1.1.0", "draft": True, "assets": []},
+  ]
+  monkeypatch.setattr(release, "releases", lambda repo: listed)
+  monkeypatch.setattr(release, "read_record", lambda found: found.get("attached"))
+  asked = []
+  monkeypatch.setattr(release, "gh_api", lambda path, *args: asked.append((path, args)) or json.dumps({
+    "name": "v1.2.0", "body": "## What's Changed\n* A change\n",
+  }))
+  creates = _created_drafts(monkeypatch)
+  wanted = {**RECORD, "version": "v1.2.0", "commit": tip}
+  monkeypatch.setattr(release, "remote_tag_commit", lambda tag: tip)
+  release.record("o/r", "v1.2.0", tip, DIGEST, "new")
+  ((path, args),) = asked
+  assert path == "repos/o/r/releases/generate-notes"
+  fields = {args[i + 1] for i, arg in enumerate(args) if arg == "-f"}
+  assert fields == {"tag_name=v1.2.0", f"target_commitish={tip}", "previous_tag_name=v1.0.0"}
+  ((_, notes),) = creates
+  assert notes == f"{release.intent_note(wanted)}\n\n## What's Changed\n* A change\n"
+
+
+def test_overlong_generated_notes_are_cut_at_a_line_and_keep_the_intent_whole(monkeypatch):
+  monkeypatch.setattr(release, "predecessor", lambda repo, sha: _record_of("v0.9.0", OTHER, "1"))
+  # Multibyte lines: the limit holds in bytes, never fewer than characters.
+  lines = [f"* Änderung {number} in https://github.com/o/r/pull/{number}\n" for number in range(5000)]
+  monkeypatch.setattr(release, "generated_notes", lambda *args: "## What's Changed\n" + "".join(lines))
+  notes = release.release_notes("o/r", "v1.0.0", SHA, RECORD)
+  assert len(notes.encode("utf-8")) <= release.NOTES_LIMIT < 125000
+  assert notes.startswith(f"{release.intent_note(RECORD)}\n\n## What's Changed\n")
+  assert release.read_intent({"body": notes}) == RECORD
+  kept, more = notes.rsplit("\n\n", 1)
+  assert more == "The list is cut to fit GitHub's limit. All changes: https://github.com/o/r/compare/v0.9.0...v1.0.0"
+  listed = kept.split("\n\n", 1)[1].splitlines(keepends=True)[1:]
+  assert 0 < len(listed) < len(lines)
+  assert "".join(listed).rstrip("\n") == "".join(lines[:len(listed)]).rstrip("\n")
 
 
 def test_a_new_release_without_a_proven_digest_writes_nothing(monkeypatch):
