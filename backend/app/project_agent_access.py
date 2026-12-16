@@ -34,7 +34,9 @@ A confined project's builds run in a room too (``project_builders``): its
 files and the provider's script read-only, a scratch output, the download
 exit below as its only network, and the guest limits. An app Apply from a
 linked app's project still runs as the backend user, so an agent in a shared
-project on an app's source folder can read it but not change it.
+project on an app's source folder can read it but not change it, and Apply
+publishes members' edits there only once the owner has seen and confirmed
+them (``source_is_confined``).
 
 ``packages`` is a Projects-only tool, not one of the app tools
 (``agent_roles.TOOLS``): an app cannot declare it. It gives the room a second
@@ -95,6 +97,19 @@ def is_confined(db: Any, project: Any) -> bool:
       models.ProjectMember.revoked_at >= project.trusted_at,
     ))
   return query.first() is not None
+
+
+def source_is_confined(db: Any, source_dir: Any) -> bool:
+  """Whether a confined project works on this folder, so its files may hold
+  edits from people other than the owner."""
+  from pathlib import Path
+  from app import models
+  from app.routes.projects import _project_root
+  root = Path(source_dir).resolve()
+  return any(
+    _project_root(project) == root and is_confined(db, project)
+    for project in db.query(models.Project).all()
+  )
 
 
 def trust(db: Any, project: Any) -> None:

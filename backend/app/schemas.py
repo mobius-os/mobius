@@ -116,6 +116,9 @@ class AppApply(BaseModel):
   # accepting local UI source. This explicit opt-in accepts the local manifest
   # as the package authority for this revision without discarding provenance.
   accept_local_package: bool = False
+  # The exact source tree the owner saw and confirmed, when a shared project
+  # works on this source (``source_review_required``).
+  reviewed_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 class StoreListingImageIn(BaseModel):

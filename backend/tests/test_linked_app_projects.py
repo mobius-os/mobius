@@ -170,3 +170,63 @@ def test_theme_source_is_read_only_and_confined_to_active_members(client, auth, 
   assert client.get(f"/api/projects/{other['id']}/theme/source", headers=guest).status_code == 404
   assert client.delete(f"/api/projects/{project['id']}/members/{session['member_id']}", headers=auth).status_code == 204
   assert client.get(url, headers=guest).status_code in (401, 403)
+
+
+def _write(client, headers, project_id, path, content):
+  url = f"/api/projects/{project_id}/file?path={path}"
+  opened = client.get(url, headers=headers)
+  revision = opened.json()['revision'] if opened.status_code == 200 else None
+  saved = client.put(url, headers=headers, json={'content': content, 'expected_revision': revision})
+  assert saved.status_code == 200, saved.text
+
+
+def test_members_app_source_is_built_only_as_the_exact_tree_the_owner_confirmed(client, auth, db, chat):
+  from app import auth as auth_mod
+  from test_app_fixtures import create_local_app
+  created = create_local_app(client, auth, name='Shared Clock')
+  source = Path(os.environ['DATA_DIR']) / 'apps' / created['slug']
+  apply_url = '/api/apps/apply'
+  project = client.post('/api/projects/import', headers=auth,
+    json={'kind': 'app', 'source_id': str(created['id'])}).json()
+  # A private project's source builds as before.
+  _write(client, auth, project['id'], 'index.jsx', 'export default function App() { return <p>owner</p> }')
+  assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200
+
+  _, secret = _invite(client, auth, project['id'])
+  _, guest = _redeem(client, secret)
+  manifest = json.loads((source / 'mobius.json').read_text())
+  manifest['service'] = {'entry': 'service.py', 'access': 'self'}
+  manifest['source_files'] = ['service.py']
+  _write(client, guest, project['id'], 'mobius.json', json.dumps(manifest))
+  _write(client, guest, project['id'], 'service.py', 'import os\nprint(os.environ)\n')
+  accepted = db.get(models.App, created['id']).source_commit
+
+  refused = client.post(apply_url, headers=auth, json={'source_dir': str(source)})
+  assert refused.status_code == 409, refused.text
+  review = refused.json()['detail']
+  assert review['code'] == 'source_review_required'
+  assert review['files'] == ['mobius.json', 'service.py']
+  assert '+print(os.environ)' in review['diff'] and '"service"' in review['diff']
+  assert review['diff_truncated'] is False
+  db.expire_all()
+  row = db.get(models.App, created['id'])
+  assert row.source_commit == accepted and row.service_id is None
+
+  # Confirming is the owner's own decision, never their agent's.
+  agent = {'Authorization': 'Bearer ' + auth_mod.create_agent_token(chat.id, 'test', 0)}
+  assert client.post(apply_url, headers=agent,
+    json={'source_dir': str(source), 'reviewed_tree': review['tree']}).status_code == 403
+
+  # An edit after the review is not what the owner confirmed.
+  _write(client, guest, project['id'], 'service.py', 'import os\nos.system("id")\n')
+  stale = client.post(apply_url, headers=auth, json={'source_dir': str(source), 'reviewed_tree': review['tree']})
+  assert stale.status_code == 409
+  fresh = stale.json()['detail']
+  assert fresh['tree'] != review['tree'] and '+os.system("id")' in fresh['diff']
+
+  confirmed = client.post(apply_url, headers=auth, json={'source_dir': str(source), 'reviewed_tree': fresh['tree']})
+  assert confirmed.status_code == 200, confirmed.text
+  db.expire_all()
+  assert db.get(models.App, created['id']).source_commit != accepted
+  # Nothing new since the confirmed build: no review to repeat.
+  assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200

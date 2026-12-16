@@ -31,7 +31,7 @@ from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
   app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
-  git_transfers, icon_cache, models, pending_update, private_shares, project_git,
+  git_transfers, icon_cache, models, pending_update, private_shares, project_agent_access, project_git,
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
@@ -90,7 +90,8 @@ from app.deps import (
   require_owner_or_full_access_control,
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
-  Principal, revocable_browser_stream,
+  Principal, revocable_browser_stream, acts_for_guest, get_owner_principal,
+  is_owner_input_principal,
   get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
   update_reads_signed_in,
   require_nondelegated_owner_control, require_nondelegated_owner_or_app_control,
@@ -2354,9 +2355,13 @@ async def create_conflict_resolver_chat(
 async def apply_app_source(
   body: schemas.AppApply,
   db: Session = Depends(get_db),
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ):
   """Accept and publish one coherent revision from an app source directory."""
+  if body.reviewed_tree is not None and (
+    acts_for_guest(principal) or not is_owner_input_principal(principal)
+  ):
+    raise HTTPException(403, "Only the owner can confirm reviewed app source.")
   source_dir = _validate_source_dir(body.source_dir, get_settings().data_dir)
   source_path = Path(source_dir)
   if not source_path.is_dir():
@@ -2377,6 +2382,7 @@ async def apply_app_source(
       app=app,
       chat_id=body.chat_id,
       accept_local_package=body.accept_local_package,
+      expected_tree=await _owner_reviewed_tree(db, source_path, app, body.reviewed_tree),
     )
 
   async with fs_locks.install_uninstall_lock():
@@ -2427,6 +2433,63 @@ async def apply_app_source(
       "Some of this app's running agents did not stop after its agent access changed."
     )
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
+
+
+# Enough of a diff to read in a confirmation; the changed files are always
+# listed in full.
+_SOURCE_REVIEW_DIFF_LIMIT = 256 * 1024
+
+
+async def _owner_reviewed_tree(
+  db: Session, source: Path, app: models.App | None, reviewed_tree: str | None,
+) -> app_git.WorktreeTree | None:
+  """The candidate Apply may accept from a shared project's source, pinned.
+
+  Apply runs a revision's service, schedule, skills and Python packages as
+  the backend user, and members of a project on this folder can write all of
+  them. So while the project is confined, source that differs from the last
+  accepted revision is published only as the exact tree the owner saw and
+  confirmed; any other source is refused with what changed. None (no pin)
+  for source no confined project works on. Runs under Apply's locks.
+  """
+  if not project_agent_access.source_is_confined(db, source):
+    return None
+  accepted = app.source_commit if app is not None else None
+
+  def review():
+    candidate = app_git.snapshot_worktree(source)
+    if reviewed_tree == candidate.tree_oid:
+      return candidate, set(), None
+    base = accepted or app_git.empty_tree(source)
+    return (
+      candidate,
+      app_git.endpoint_diff_paths(source, base, candidate.tree_oid, read_only=True),
+      app_git.readable_diff(source, base, candidate.tree_oid, limit=_SOURCE_REVIEW_DIFF_LIMIT),
+    )
+
+  try:
+    candidate, files, diff = await settled.run_settled(review)
+  except (OSError, RuntimeError, subprocess.SubprocessError):
+    files = None
+  if files == set():
+    return candidate
+  if files is None or diff is None:
+    raise HTTPException(409, {
+      "code": "source_review_unavailable",
+      "message": "Could not read what changed in this shared app source; nothing was applied.",
+    })
+  raise HTTPException(409, {
+    "code": "source_review_required",
+    "message": (
+      "People you share a project with can change this app's source, so "
+      "the owner reviews and confirms what changed since its last build "
+      "in Build & update app."
+    ),
+    "tree": candidate.tree_oid,
+    "files": sorted(files),
+    "diff": diff[0],
+    "diff_truncated": diff[1],
+  })
 
 
 @asynccontextmanager
