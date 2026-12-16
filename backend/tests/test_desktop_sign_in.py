@@ -53,13 +53,13 @@ def test_desktop_pass_mints_inside_the_box_and_redeems_once(client, auth, db):
   assert _redeem(client, secret).status_code == 401
 
 
-def test_desktop_pass_bootstraps_an_owner_on_a_fresh_machine(client, db):
-  # A brand-new machine has no owner yet. Minting in-box creates one (host
-  # access is the authority) so the fresh machine opens signed in, with no
+def test_create_bootstraps_an_owner_on_a_fresh_machine(client, db):
+  # A brand-new machine has no owner yet. The Create flow opts in to bootstrap
+  # (host access is the authority) so the fresh machine opens signed in, with no
   # setup code and no password shown to anyone.
   assert db.query(models.Owner).first() is None
 
-  secret = desktop_sign_in.mint()
+  secret = desktop_sign_in.mint(create=True)
   assert secret
 
   owner = db.query(models.Owner).one()
@@ -71,24 +71,51 @@ def test_desktop_pass_bootstraps_an_owner_on_a_fresh_machine(client, db):
   assert auth_lib.decode_access_token(redeemed.json()["access_token"])["sub"] == "owner"
 
 
-def test_desktop_bootstrap_reuses_the_owner_on_later_opens(client, db):
-  # Only the first open creates the owner; every later mint signs in as that
+def test_open_without_create_never_bootstraps_an_owner(client, db, capsys):
+  # Merely opening a machine must not create an owner or retire its setup code.
+  # On an unconfigured machine mint reports no owner and the CLI exits cleanly,
+  # so the desktop app falls back to the setup screen instead.
+  assert db.query(models.Owner).first() is None
+
+  with pytest.raises(LookupError):
+    desktop_sign_in.mint()
+  assert db.query(models.Owner).first() is None
+
+  assert desktop_sign_in.main([]) == 2
+  out = capsys.readouterr()
+  assert not out.out
+  assert "no owner" in out.err.lower()
+  assert db.query(models.Owner).first() is None
+
+
+def test_create_cli_bootstraps_only_with_the_flag(client, db, capsys):
+  # The desktop Create flow passes --create; the CLI then bootstraps and prints
+  # exactly one usable pass.
+  assert desktop_sign_in.main(["--create"]) == 0
+  printed = capsys.readouterr().out.strip()
+  assert printed and "\n" not in printed
+  assert db.query(models.Owner).count() == 1
+  assert _redeem(client, printed).status_code == 200
+
+
+def test_bootstrap_reuses_the_owner_on_later_opens(client, db):
+  # Create makes the owner once; every later Open (no --create) signs in as that
   # same owner rather than minting a second account.
-  desktop_sign_in.mint()
+  desktop_sign_in.mint(create=True)
   desktop_sign_in.mint()
   assert db.query(models.Owner).count() == 1
 
 
-def test_desktop_bootstrap_is_refused_under_managed_sso(monkeypatch, db, capsys):
-  # A managed-SSO deployment owns its own sign-in, so there is no local owner to
-  # create here: mint reports no owner and the CLI exits non-zero, cleanly.
+def test_bootstrap_is_refused_under_managed_sso(monkeypatch, db, capsys):
+  # Even the Create flow cannot bootstrap under managed SSO: that deployment
+  # owns its own sign-in, so there is no local owner to create here.
   assert db.query(models.Owner).first() is None
 
   class _Managed:
     mobius_sso_enabled = True
 
   monkeypatch.setattr(desktop_sign_in, "get_settings", lambda: _Managed())
-  assert desktop_sign_in.main() == 2
+  assert desktop_sign_in.main(["--create"]) == 2
   out = capsys.readouterr()
   assert not out.out
   assert "sign" in out.err.lower()
@@ -162,7 +189,7 @@ def test_desktop_mint_cli_prints_only_the_pass(client, auth, capsys):
 
 
 def test_desktop_mint_cli_fails_cleanly_without_an_owner(monkeypatch, capsys):
-  def _no_owner():
+  def _no_owner(*, create=False):
     raise LookupError("This workspace has no owner yet.")
 
   monkeypatch.setattr(desktop_sign_in, "mint", _no_owner)

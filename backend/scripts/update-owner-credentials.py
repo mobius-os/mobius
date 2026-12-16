@@ -40,8 +40,13 @@ def main() -> int:
     new_username = values.get("new_username", "").strip()
     new_password = values.get("new_password", "")
     confirm_password = values.get("confirm_password", "")
-    if not auth.verify_password(current_password, owner.hashed_password):
-      return 5
+    # A desktop-bootstrapped owner has no browser password yet, so there is no
+    # current password to verify: this is their host-authorized initial set
+    # (the script only ever runs inside the container). An owner who already
+    # has a password still proves it, so ordinary changes are unchanged.
+    if auth.password_is_set(owner.hashed_password):
+      if not auth.verify_password(current_password, owner.hashed_password):
+        return 5
     if not 1 <= len(new_username) <= 64:
       return 6
     if not new_password.strip() or len(new_password) > 1024:

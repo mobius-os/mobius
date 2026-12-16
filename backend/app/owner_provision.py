@@ -29,8 +29,16 @@ class OwnerAlreadyConfigured(Exception):
   """Raised when an owner already exists, so this caller lost the first-boot race."""
 
 
-def provision_owner(db: Session, username: str, password: str) -> models.Owner:
+def provision_owner(
+  db: Session, username: str, password: str | None
+) -> models.Owner:
   """Insert the single owner, retire the setup code, and write its service token.
+
+  ``password`` is the owner's password, or ``None`` to create an owner with no
+  browser password at all — the desktop bootstrap, whose owner signs in through
+  the desktop pass and sets a password later if they ever want browser access.
+  A ``None`` stores an unusable marker rather than a real hash, so browser login
+  has nothing to match until the owner sets their first password.
 
   The emptiness check and this insert are separate statements, so two
   concurrent first-boot callers with different usernames could both pass an
@@ -42,7 +50,11 @@ def provision_owner(db: Session, username: str, password: str) -> models.Owner:
   """
   owner = models.Owner(
     username=username,
-    hashed_password=auth.hash_password(password),
+    hashed_password=(
+      auth.hash_password(password)
+      if password is not None
+      else auth.UNUSABLE_PASSWORD_HASH
+    ),
   )
   db.add(owner)
   try:
