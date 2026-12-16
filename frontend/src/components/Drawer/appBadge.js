@@ -1,7 +1,8 @@
-// App rows can show the app's own unread count as a pill. The app reports the
-// count (PUT /api/apps/{id}/badge); the pill caps it so a large inbox never
-// widens the row, and it supersedes the generic new-activity dot: a number
-// already says that something is new, and how much.
+// App rows can show a count the app reports (PUT /api/apps/{id}/badge) as a
+// pill. The pill caps it so a large number never widens the row. An unread
+// count (the default kind) supersedes the generic new-activity dot: a number
+// already says that something is new, and how much. An updates count does not
+// say that, so the dot keeps showing new activity beside it.
 export const APP_BADGE_CAP = 99
 
 export function appBadgeLabel(count) {
@@ -10,9 +11,21 @@ export function appBadgeLabel(count) {
   return value > APP_BADGE_CAP ? `${APP_BADGE_CAP}+` : String(Math.floor(value))
 }
 
-// What a drawer row shows for unread state: the pill label (app rows only) and
-// whether the quieter activity dot still applies.
+function badgeAnnouncement(label, kind) {
+  if (kind !== 'updates') return `${label} unread`
+  return `${label} ${label === '1' ? 'update' : 'updates'} available`
+}
+
+// What a drawer row shows for its count and new activity: the pill label and
+// its spoken form (app rows only), and whether the quieter activity dot
+// applies.
 export function drawerRowUnread(kind, item, attention) {
   const badgeLabel = kind === 'app' ? appBadgeLabel(item?.badge_count) : null
-  return { badgeLabel, attentionDot: !!attention && !badgeLabel }
+  if (!badgeLabel) return { badgeLabel, badgeAnnouncement: null, attentionDot: !!attention }
+  const badgeKind = item.badge_kind
+  return {
+    badgeLabel,
+    badgeAnnouncement: badgeAnnouncement(badgeLabel, badgeKind),
+    attentionDot: !!attention && badgeKind === 'updates',
+  }
 }
