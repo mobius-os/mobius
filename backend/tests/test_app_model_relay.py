@@ -1283,7 +1283,7 @@ async def test_messages_declared_effort_survives_switch_turn_helper_and_compacti
     )
   assert len(commands) == 2
   for command in commands:
-    assert command[command.index("--effort") + 1] == effort
+    assert f"--effort={effort}" in command
 
   hosted_efforts = []
 
