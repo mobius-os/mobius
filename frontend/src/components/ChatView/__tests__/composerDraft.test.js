@@ -4,6 +4,7 @@ import 'fake-indexeddb/auto'
 
 import {
   _clearComposerDraftMemoryForTests,
+  appendComposerDraft,
   clearComposerDraft,
   clearDurableComposerDrafts,
   consumeComposerHandoff,
@@ -305,6 +306,33 @@ test('reload recovers an image picked while offline before Send, including a pho
     assert.equal(restored.attachments[0].name, 'photo.png')
     assert.equal(restored.attachments[0].status, 'deferred')
     assert.equal(await restored.attachments[0].sourceFile.text(), 'pixels')
+  } finally {
+    clearComposerDraft(chat)
+    await flushComposerDraftPersistence()
+    if (previous === undefined) delete globalThis.sessionStorage
+    else globalThis.sessionStorage = previous
+  }
+})
+
+test('a reply rescued for a chat that is not open joins its saved draft after the owner’s own text, with its files', async () => {
+  const previous = globalThis.sessionStorage
+  globalThis.sessionStorage = storageStub()
+  const chat = 'chat-rescued-reply'
+  try {
+    persistComposerDraft(chat, 'Already typed  ', [{ id: 'f1', name: 'notes.txt', size: 4, mime_type: 'text/plain', status: 'done' }])
+    await flushComposerDraftPersistence()
+    _clearComposerDraftMemoryForTests()
+    const combined = await appendComposerDraft(chat, {
+      text: 'Use the staging bucket',
+      files: [{ id: 'f2', name: 'plan.png', size: 9, mime_type: 'image/png', status: 'done', group: 'req-1' }],
+    })
+    assert.equal(combined, 'Already typed\nUse the staging bucket')
+    const saved = readComposerDraft(chat)
+    assert.equal(saved.input, combined)
+    assert.deepEqual(saved.attachments.map(file => file.name), ['notes.txt', 'plan.png'])
+    // An empty draft simply takes the reply.
+    clearComposerDraft(chat)
+    assert.equal(await appendComposerDraft(chat, { text: 'Only this' }), 'Only this')
   } finally {
     clearComposerDraft(chat)
     await flushComposerDraftPersistence()

@@ -1083,8 +1083,9 @@ const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests
   shell also requires its own document's transient user activation (a tap in
   the frame activates its ancestors), so an app cannot raise the sheet
   unprompted (`denied`); a browser that cannot report activation does not
-  block. One sheet at a time (`busy`); hiding the app or detaching its frame
-  takes the sheet down (`aborted`).
+  block. One sheet at a time in the owner's whole shell, whichever app pane
+  asks (`busy`); hiding the app or detaching its frame takes the sheet down
+  (`aborted`).
 - **Which request.** `chatId` and `requestId` name one request the chat
   currently shows the owner (its `owner_requests` entry). Anything else,
   including a chat the owner cannot read, resolves `not_found` without a
@@ -1098,11 +1099,12 @@ const { outcome } = await window.mobius.capabilities.invoke('chat.owner-requests
   and Submit, like on the shell's other sheets over an app, wakes only after
   the sheet has been seen still for a moment.
 - **Outcomes.** `answered` once the server accepted the owner's answer here;
-  `dismissed` when the owner closed the sheet; `stale` when the owner's
-  Submit found that the request had closed or become unreadable since the
-  sheet opened (what the owner typed reaches that chat's message box when it
-  is next opened); `refused` as above, or when the server refused the owner's
-  answer.
+  `dismissed` when the owner closed the sheet without sending an answer (once
+  an answer is on its way, the sheet stays until the server settles it);
+  `stale` when the owner's Submit found that the request had closed, or its
+  chat had been deleted or become unreadable, since the sheet opened (what
+  the owner typed reaches that chat's message box when it is next opened);
+  `refused` as above, or when the server refused the owner's answer.
 
 ### Phone location tracking
 

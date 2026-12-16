@@ -365,6 +365,23 @@ export function persistComposerDraft(chatId, input, attachments = [], storage) {
 }
 
 /**
+ * Add text and completed uploads after a chat's saved draft, as its open
+ * composer does with a reply its question block could not send
+ * (ChatView's rescueOwnerDraft), for a surface that answers the chat's
+ * requests while the chat itself may not be mounted (OwnerRequestAnswerSheet).
+ * Resolves to the combined text.
+ */
+export async function appendComposerDraft(chatId, { text = '', files = [] } = {}) {
+  await readComposerDraftAsync(chatId)
+  const saved = readComposerDraft(chatId)
+  const input = !text ? saved.input
+    : saved.input.trim() ? `${saved.input.trimEnd()}\n${text}` : text
+  const attachments = [...saved.attachments, ...files.map(({ group: _group, ...file }) => file)]
+  persistComposerDraft(chatId, input, attachments)
+  return input
+}
+
+/**
  * Stage text for a chat that another app surface is about to open.
  *
  * The per-chat draft is the durable owner. A small chat-keyed intent record

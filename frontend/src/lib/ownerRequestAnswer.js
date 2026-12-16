@@ -71,19 +71,43 @@ export function shellUserActivation(nav = globalThis.navigator) {
 }
 
 /**
+ * The one answer sheet a shell document may show. The sheet is modal to the
+ * whole document (its focus trap makes everything else inert), while each app
+ * pane has its own capability host, so a second pane's request must wait here
+ * rather than stack a second modal that neither could operate. `take()`
+ * returns the release for the slot, or null while another request holds it.
+ */
+export function createOwnerRequestAnswerSlot() {
+  let holder = null
+  return {
+    take() {
+      if (holder) return null
+      const held = {}
+      holder = held
+      return () => { if (holder === held) holder = null }
+    },
+  }
+}
+
+const documentAnswerSlot = createOwnerRequestAnswerSlot()
+
+/**
  * The shell's provider. `isOwnerShell()` says whether this canvas is the
  * owner's own shell (never a shared browser or an embedded block);
  * `readChat(chatId)` resolves the chat's detail or null when it is not
  * readable; `present(offer, finish)` draws the sheet for
  * `{chatId, chatTitle, request, stale, suggested}` and returns a function
  * that takes it down without an outcome; the sheet calls `finish(outcome)`
- * once. One sheet at a time.
+ * once. One sheet per document (`slot`), held from before the chat is read
+ * until the request settles or is aborted: another request meanwhile, from
+ * this pane or any other, is `busy`.
  */
 export function createOwnerRequestAnswerProvider({
   isOwnerShell = () => false,
   hasUserActivation = shellUserActivation,
   readChat,
   present,
+  slot = documentAnswerSlot,
 } = {}) {
   return {
     version: 1,
@@ -99,12 +123,18 @@ export function createOwnerRequestAnswerProvider({
         throw capabilityError('NotAllowedError', 'denied',
           'Ask from the owner’s tap: the sheet opens only in answer to one.')
       }
+      const release = slot.take()
+      if (!release) {
+        throw capabilityError('InvalidStateError', 'busy',
+          'A chat’s request is already showing over an app. Answer or close it first.')
+      }
       let settled = false
       let takeDown = null
       const finish = outcome => {
         if (settled) return
         settled = true
         takeDown = null
+        release()
         channel.result({ outcome })
       }
       void (async () => {
@@ -114,6 +144,7 @@ export function createOwnerRequestAnswerProvider({
         } catch {
           if (!settled) {
             settled = true
+            release()
             channel.error(capabilityError('NetworkError', 'unavailable',
               'Möbius could not read that chat just now. Try again.'))
           }
@@ -138,6 +169,7 @@ export function createOwnerRequestAnswerProvider({
           settled = true
           const close = takeDown
           takeDown = null
+          release()
           close?.()
           channel.error(capabilityError('AbortError', 'aborted', 'The answer sheet was closed.'))
         },

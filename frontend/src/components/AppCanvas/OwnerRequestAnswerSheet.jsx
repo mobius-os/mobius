@@ -3,36 +3,64 @@
    card (OwnerRequestsPanel) for that one request, submitted through the
    chat's answer route with the owner's own session, exactly as in the chat.
    The app supplied only ids and an option label; every word here is the
-   chat's or the shell's. The sheet ends once, through `onFinish(outcome)`. */
+   chat's or the shell's. The sheet ends once, through `onFinish(outcome)`.
+   It is drawn on the file-export dialog's positioned overlay, over the app
+   frame its focus trap makes inert. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { api, jsonOrThrow } from '../../api/client.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { fileExportInk } from '../../lib/appFileExport.js'
 import { ANSWERED, DISMISSED, REFUSED, STALE, ownerRequestOffer } from '../../lib/ownerRequestAnswer.js'
+import { appendComposerDraft } from '../ChatView/composerDraft.js'
 import OwnerRequestsPanel from '../ChatView/OwnerRequestsPanel.jsx'
 import useKeyAnswerGuard, { earlyAnswerHint } from '../SettingsView/useKeyAnswerGuard.js'
 
-export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, onFinish }) {
+// Where the owner's answer is: still theirs to give or withhold (OPEN), on
+// its way from the moment Submit sends it until the card settles it
+// (SENDING), or taken by the server (TAKEN). Only an open sheet can be
+// closed: once an answer is sent, it is the owner's answer whatever they
+// press while it travels, and the app hears how it ended.
+const OPEN = 'open'
+const SENDING = 'sending'
+const TAKEN = 'taken'
+
+/**
+ * `onChatDraft(chatId, draft)` hands the chat's combined composer draft to a
+ * copy of that chat the shell keeps open, after a reply the card could not
+ * send (an option was sent instead) joined the chat's saved draft.
+ */
+export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, onFinish, onChatDraft }) {
   const { chatId, chatTitle, stale, suggested } = offer
   // The request as the chat shows it now: re-read when the server refuses an
   // answer because it changed.
   const [request, setRequest] = useState(offer.request)
-  const [answered, setAnswered] = useState(false)
+  const [phase, setPhaseState] = useState(OPEN)
+  const phaseRef = useRef(OPEN)
+  const setPhase = useCallback(next => {
+    phaseRef.current = next
+    setPhaseState(next)
+  }, [])
   const refusedRef = useRef(false)
   const closeRef = useRef(null)
   const titleId = useId()
   const finishRef = useRef(onFinish)
   finishRef.current = onFinish
-  // Submit wakes only once the card has been seen still for a moment, as on
-  // the shell's other sheets over an app, so a sheet raised under a finger
-  // cannot take that finger's next tap as an answer.
+  const onChatDraftRef = useRef(onChatDraft)
+  onChatDraftRef.current = onChatDraft
+  // Submit (its button and a reply box's Enter alike) counts only once the
+  // card has been seen still for a moment, as on the shell's other sheets
+  // over an app, so a sheet raised under a finger or a key cannot take that
+  // finger's next tap, or a key already on its way, as an answer.
   const guard = useKeyAnswerGuard({ enabled: true })
-  const dismiss = useCallback(() => finishRef.current(refusedRef.current ? REFUSED : DISMISSED), [])
+  const dismiss = useCallback(() => {
+    if (phaseRef.current !== OPEN) return
+    finishRef.current(refusedRef.current ? REFUSED : DISMISSED)
+  }, [])
   useDialogFocus({ containerRef: guard.cardProps.ref, initialFocusRef: closeRef, onClose: dismiss })
 
   // After the panel has stored that this answer was sent (its drafts effect
   // runs before this parent's), so the chat never offers the sent text again.
-  useEffect(() => { if (answered) finishRef.current(ANSWERED) }, [answered])
+  useEffect(() => { if (phase === TAKEN) finishRef.current(ANSWERED) }, [phase])
 
   const reread = useCallback(async () => {
     try {
@@ -47,29 +75,40 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
   }, [chatId, offer.request.id])
 
   const submitAnswers = useCallback(async body => {
+    setPhase(SENDING)
     try {
+      // Stays SENDING until the card reports it accepted (onSubmitAccepted).
       return await jsonOrThrow(await api.chats.ownerAnswers(chatId, body), 'Answers failed')
     } catch (error) {
-      if (Number(error?.status) === 403) refusedRef.current = true
-      if (error?.code === 'request_changed') void reread()
+      const status = Number(error?.status)
+      setPhase(OPEN)
+      // The chat itself is gone (deleted after the sheet opened): its route
+      // says so before it looks at the request. Nothing is left to answer;
+      // what the owner typed stays in the chat's saved answer drafts, which
+      // the card keeps on a refused Submit.
+      if (status === 404) finishRef.current(STALE)
+      else if (status === 403) refusedRef.current = true
+      else if (error?.code === 'request_changed') void reread()
       throw error
     }
-  }, [chatId, reread])
+  }, [chatId, reread, setPhase])
 
-  const holdEarlySubmit = event => {
-    if (!event.target?.closest?.('.qcard__submit') || guard.counts(event)) return
-    event.preventDefault()
-    event.stopPropagation()
-  }
+  // A reply the card could not send because an option was sent instead goes
+  // where the chat's own block sends it, the chat's message box: saved as its
+  // draft, and handed to a copy of the chat the shell keeps open.
+  const rescueReply = useCallback(({ text, files }) => {
+    void appendComposerDraft(chatId, { text, files })
+      .then(draft => onChatDraftRef.current?.(chatId, draft))
+  }, [chatId])
 
   return (
-    <div className="canvas-confirm canvas-owner-answer" role="dialog" aria-modal="true"
-      aria-labelledby={titleId} tabIndex={-1} {...guard.cardProps} onClickCapture={holdEarlySubmit}>
+    <div className="canvas-file-export canvas-owner-answer" role="dialog" aria-modal="true"
+      aria-labelledby={titleId} tabIndex={-1} {...guard.cardProps}>
       <div className="canvas-owner-answer__card" style={themeColor ? {
-        '--confirm-accent': themeColor,
-        '--confirm-ink': fileExportInk(themeColor),
+        '--file-export-accent': themeColor,
+        '--file-export-ink': fileExportInk(themeColor),
       } : undefined}>
-        <div className="canvas-confirm__eyebrow">Waiting in a chat</div>
+        <div className="canvas-file-export__eyebrow">Waiting in a chat</div>
         <h2 id={titleId}>{chatTitle || 'Untitled chat'}</h2>
         <p className="canvas-owner-answer__source">
           Opened from {appName || 'an app'}. Your answer goes to this chat’s agent.
@@ -81,13 +120,14 @@ export default function OwnerRequestAnswerSheet({ appName, themeColor, offer, on
         )}
         <ul className="canvas-owner-answer__list">
           <OwnerRequestsPanel chatId={chatId} requests={[request]}
-            onSubmitAnswers={submitAnswers} onSubmitAccepted={() => setAnswered(true)}
+            onSubmitAnswers={submitAnswers} onSubmitAccepted={() => setPhase(TAKEN)}
+            onRescue={rescueReply} submitGate={guard.counts}
             suggestion={suggested && request.revision === offer.request.revision
               ? { requestId: request.id, label: suggested, by: appName } : null} />
         </ul>
         {guard.early !== null && <p className="canvas-owner-confirm__notice" role="status">{earlyAnswerHint()}</p>}
-        <div className="canvas-confirm__actions">
-          <button type="button" ref={closeRef} onClick={dismiss}>Close</button>
+        <div className="canvas-file-export__actions">
+          <button type="button" ref={closeRef} disabled={phase !== OPEN} onClick={dismiss}>Close</button>
         </div>
       </div>
     </div>

@@ -138,6 +138,9 @@ function newCid() {
  * `suggestion` (`{ requestId, label, by }`), from an app the owner answers
  * through (ownerRequestAnswer.js), tags that request's option with that
  * label as suggested by `by`. It only marks the row: nothing is picked.
+ * `submitGate(event)`, from a surface that raises the card over something
+ * else (OwnerRequestAnswerSheet's answer guard), says whether the press or
+ * key behind a Submit counts; both Submit and a reply box's Enter ask it.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
@@ -145,6 +148,7 @@ export default function OwnerRequestsPanel({
   rowNodeRef,
   recorded = NONE,
   suggestion = null,
+  submitGate = null,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -362,6 +366,12 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => () => onDrawsChange?.(false), []) // eslint-disable-line react-hooks/exhaustive-deps -- unmount draws nothing
   if (placementHidden || !draws) return null
 
+  // Submit and a reply box's Enter: the one way in, through the gate.
+  const submitFrom = event => {
+    if (submitGate && !submitGate(event)) return
+    void submitAnswers()
+  }
+
   async function submitAnswers() {
     if (!submit.ready) return
     const drafted = entries.filter(entry => entry.state === DRAFTED)
@@ -464,7 +474,7 @@ export default function OwnerRequestsPanel({
     </span>
   )
   const submitControl = showSubmit && (
-    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitFrom}>
       {sentOnly ? 'Submitted' : submit.label}
     </button>
   )
@@ -501,7 +511,7 @@ export default function OwnerRequestsPanel({
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
-                  onSubmitShortcut: submitAnswers,
+                  onSubmitShortcut: (_card, event) => submitFrom(event),
                   canSubmit: submit.ready,
                   onInternalNav,
                   chatId,

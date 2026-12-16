@@ -1026,6 +1026,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setComposerRequest(request)
   }, [])
 
+  // A reply an app's answer sheet could not send, already saved as that
+  // chat's draft: a ChatView the shell retains takes it too.
+  const requestChatDraft = useCallback((chatId, draft) => requestComposer(chatId, { draft }), [requestComposer])
+
   function focusDesktopChatPaneComposer(chatId) {
     if (!supportsDesktopPaneComposerFocus()) return
     requestComposer(chatId, { focus: true })
@@ -5669,6 +5673,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 // while the owner looks at it, and an app may show another
                 // chat's request for the owner to answer there.
                 ownerShell={!isSharedBrowserAccess}
+                onChatDraft={requestChatDraft}
                 version={versionForApp(id)}
                 storageGeneration={app?.storage_generation}
                 appName={app?.name}

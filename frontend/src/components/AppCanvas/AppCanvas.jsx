@@ -556,6 +556,9 @@ const AppCanvas = forwardRef(function AppCanvas({
   // (AppKeyRequestCard) and show another chat's request for the owner to
   // answer (`chat.owner-requests.answer`, OwnerRequestAnswerSheet).
   ownerShell = false,
+  // `(chatId, draft)`: in the owner's shell, hands a chat's composer draft to
+  // that chat when the shell keeps it open (OwnerRequestAnswerSheet).
+  onChatDraft,
   // Whether this canvas's live frame is the app's shell navigation target:
   // `data-app-id` (below) and the app's saved shell location. An embedded
   // transcript view of the same app neither restores nor overwrites that place.
@@ -2304,7 +2307,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       {pendingOwnerAnswer && visible && !pendingFileExport && !pendingOwnerGrant && (
         <Suspense fallback={null}>
           <OwnerRequestAnswerSheet key={pendingOwnerAnswer.request.id} appName={appName} themeColor={themeColor}
-            offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} />
+            offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraft={onChatDraft} />
         </Suspense>
       )}
       {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && (

@@ -24,7 +24,9 @@ const render = offer => renderToStaticMarkup(createElement(OwnerRequestAnswerShe
 
 test('the sheet shows the chat’s own card for that request, with the app’s suggestion as a tag only', () => {
   const html = render({ suggested: 'Merge' })
-  assert.match(html, /role="dialog"/)
+  // On the shell's positioned overlay over the app frame (AppCanvas.css
+  // `.canvas-file-export`), never in normal flow behind it.
+  assert.match(html, /^<div class="canvas-file-export canvas-owner-answer" role="dialog"/)
   assert.match(html, /<h2[^>]*>Release prep<\/h2>/)
   assert.match(html, /Opened from Planner\. Your answer goes to this chat’s agent\./)
   // The chat's card: its approval label, prompt, context and options.

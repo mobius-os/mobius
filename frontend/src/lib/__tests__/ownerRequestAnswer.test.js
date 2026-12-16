@@ -5,7 +5,7 @@ import { createCapabilityHost } from '../capabilityHost.js'
 import { builtInCapabilityProviders } from '../capabilityProviders.js'
 import {
   ANSWERED, DISMISSED, NOT_FOUND, OWNER_REQUEST_ANSWER, REFUSED,
-  createOwnerRequestAnswerProvider, ownerRequestOffer, shellUserActivation,
+  createOwnerRequestAnswerProvider, createOwnerRequestAnswerSlot, ownerRequestOffer, shellUserActivation,
 } from '../ownerRequestAnswer.js'
 import { makeCapabilities } from '../../runtime/capabilities.js'
 
@@ -31,7 +31,11 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 // The shell's capability host around the provider. `sheets` lists every sheet
 // presented (with its `finish` and whether it was taken down); `reads` every
 // chat the provider read; `replies` every message the frame received.
-function shell({ ownerShell = true, activation = true, chats = { 'chat-1': chat }, failRead = false, declared = true } = {}) {
+// `slot` is the shell document's one answer sheet, shared by its app panes.
+function shell({
+  ownerShell = true, activation = true, chats = { 'chat-1': chat }, failRead = false, declared = true,
+  slot = createOwnerRequestAnswerSlot(),
+} = {}) {
   const sheets = []
   const reads = []
   const replies = []
@@ -48,6 +52,7 @@ function shell({ ownerShell = true, activation = true, chats = { 'chat-1': chat 
       sheets.push(sheet)
       return () => { sheet.takenDown = true }
     },
+    slot,
   })
   const frame = { id: 'frame' }
   const host = createCapabilityHost({
@@ -174,6 +179,47 @@ test('one sheet at a time, and hiding the app takes the sheet down as aborted', 
   assert.equal(view.replies.filter(message => message.requestId === first).length, 1)
 })
 
+test('the sheet is the whole shell’s: another pane’s request is busy until it settles, and nothing is read for it', async () => {
+  const slot = createOwnerRequestAnswerSlot()
+  const left = shell({ slot })
+  const right = shell({ slot })
+  left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  // Held before the first pane's read resolves, not only once its sheet shows.
+  const early = right.ask({ chatId: 'chat-1', requestId: 'req-approve' })
+  await tick()
+  assert.equal(right.reply(early).code, 'busy')
+  assert.deepEqual([right.reads, right.sheets.length, left.sheets.length], [[], 0, 1])
+  left.sheets[0].finish(ANSWERED)
+  // Settled: the other pane may show its own.
+  right.ask({ chatId: 'chat-1', requestId: 'req-approve' })
+  await tick()
+  assert.equal(right.sheets.length, 1)
+  const busy = left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  assert.equal(left.reply(busy).code, 'busy')
+  // Aborted (the pane hidden) releases it too.
+  right.host.deactivate()
+  left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  assert.equal(left.sheets.length, 2)
+})
+
+test('a request that ends without a sheet (not found, refused, or an unreadable chat) leaves the shell’s sheet free', async () => {
+  const slot = createOwnerRequestAnswerSlot()
+  for (const [options, input] of [
+    [{}, { chatId: 'chat-1', requestId: 'req-closed' }],
+    [{}, { chatId: 'chat-1', requestId: 'req-secret' }],
+    [{ failRead: true }, { chatId: 'chat-1', requestId: 'req-decide' }],
+  ]) {
+    shell({ ...options, slot }).ask(input)
+    await tick()
+  }
+  const view = shell({ slot })
+  view.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  assert.equal(view.sheets.length, 1)
+})
+
 test('a chat read that fails says the shell could not read it, rather than not found', async () => {
   const view = shell({ failRead: true })
   const id = view.ask({ chatId: 'chat-1', requestId: 'req-decide' })
@@ -217,6 +263,7 @@ test('the app’s window.mobius.capabilities.invoke resolves the sheet’s outco
       hasUserActivation: () => true,
       readChat: async () => chat,
       present: (offer, finish) => { view.sheets.push({ offer, finish }); return () => {} },
+      slot: createOwnerRequestAnswerSlot(),
     }) },
     getDeclaration: () => DECLARED,
     isActive: () => true,

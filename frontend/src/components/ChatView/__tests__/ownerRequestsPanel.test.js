@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
@@ -868,6 +868,42 @@ test('an app’s suggestion only tags its option on its request; nothing is pick
     await tick()
     assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['1'] }])
   } finally { view.panel.unmount() }
+})
+
+test('a surface’s submit gate decides Submit and a reply box’s Enter alike', async () => {
+  const view = mount([tone])
+  try {
+    let counts = false
+    const asked = []
+    const enter = { key: 'Enter' }
+    view.show({ submitGate: event => { asked.push(event === enter ? 'enter' : 'click'); return counts } })
+    type(view, 'How formal?', 'Casual')
+    // Refused either way: nothing is sent, and the reply stays to send.
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual([view.sent, asked], [[], ['enter', 'click']])
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    counts = true
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    await tick()
+    assert.deepEqual(view.sent.map(body => body.answers), [[{ request_id: 'r-tone', revision: 1, text: 'Casual' }]])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply box’s Enter hands its key event to the submit shortcut, for the gate to judge', () => {
+  const shortcuts = []
+  const box = renderHook(CustomAnswerArea, {
+    canSubmit: true, value: 'Casual', onChange: () => {},
+    onSubmitShortcut: (card, event) => shortcuts.push([card, event]),
+  })
+  try {
+    const textarea = elements(box.result.current).find(node => node.type === 'textarea')
+    const card = { id: 'card' }
+    const enter = { key: 'Enter', preventDefault() {}, currentTarget: { closest: () => card } }
+    textarea.props.onKeyDown(enter)
+    assert.deepEqual(shortcuts, [[card, enter]])
+  } finally { box.unmount() }
 })
 
 test('the owner’s own reply is the last row of an entry, numbered after the options', () => {
