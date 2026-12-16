@@ -43,6 +43,8 @@ OPERATION_RE = re.compile(r"^[0-9a-f]{32}$")
 CONTAINER_RE = re.compile(r"^[0-9a-f]{12,64}$")
 IMAGE = "ghcr.io/mobius-os/mobius"
 IMAGE_SOURCE = "https://github.com/mobius-os/mobius"
+# Official releases are published for this platform only.
+IMAGE_PLATFORM = "linux/amd64"
 ROLLBACK_TAG = f"{IMAGE}:mobius-rebuild-last-good"
 # Helper-owned local tag pointed at the verified image ID right before Compose
 # starts it, so a concurrent pull of the release tag cannot change what runs.
@@ -59,7 +61,7 @@ REQUEST_VERSIONS = [1, 2, 3]
 # each requested official image only when this number is higher than every
 # worker it has run. Increase it with every change to this file; never lower
 # it. The launcher reads it as text, so keep it a plain literal on one line.
-WORKER_REVISION = 16
+WORKER_REVISION = 17
 # The frozen launcher runs the worker selected here; see offer_worker().
 WORKERS = STATE_DIR / "workers"
 WORKER_INDEX = STATE_DIR / "workers.json"
@@ -1817,9 +1819,12 @@ def run() -> int:
             # A pinned request pulls the release's proven image by digest: the
             # commit's tag can be rebuilt after its proof. That image is then
             # tagged as the commit's image, which everything after this reads
-            # and retires.
+            # and retires. Name the platform too: an arm64 host that emulates
+            # amd64 (Rosetta on a desktop-hosted workspace) would otherwise ask
+            # for its own.
             pull_ref = f"{IMAGE}@{pinned}" if pinned else image_ref
-            docker_command(["docker", "pull", pull_ref], timeout=3600)
+            docker_command(["docker", "pull", "--platform", IMAGE_PLATFORM, pull_ref],
+                           timeout=3600)
             record_pulled_image(image_ref)
             pulled_recorded = True
             if pinned:

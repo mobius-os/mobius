@@ -794,7 +794,9 @@ async def read_rebuild_status() -> RebuildStatus:
       code="not_configured",
       message=(
         "Finish the one-time host setup by running sudo "
-        "scripts/install-rebuild-helper.sh from the trusted Möbius checkout."
+        "scripts/install-rebuild-helper.sh from the trusted Möbius checkout. "
+        "A workspace the Möbius desktop app hosts gets this from the desktop "
+        "app instead: update the app, then open the workspace from it."
       ),
     )
   raw = await asyncio.to_thread(_read_host_status)
