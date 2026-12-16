@@ -53,6 +53,48 @@ def test_desktop_pass_mints_inside_the_box_and_redeems_once(client, auth, db):
   assert _redeem(client, secret).status_code == 401
 
 
+def test_desktop_pass_bootstraps_an_owner_on_a_fresh_machine(client, db):
+  # A brand-new machine has no owner yet. Minting in-box creates one (host
+  # access is the authority) so the fresh machine opens signed in, with no
+  # setup code and no password shown to anyone.
+  assert db.query(models.Owner).first() is None
+
+  secret = desktop_sign_in.mint()
+  assert secret
+
+  owner = db.query(models.Owner).one()
+  assert owner.username == "owner"
+  assert owner.auth_mode == "local"
+
+  redeemed = _redeem(client, secret)
+  assert redeemed.status_code == 200
+  assert auth_lib.decode_access_token(redeemed.json()["access_token"])["sub"] == "owner"
+
+
+def test_desktop_bootstrap_reuses_the_owner_on_later_opens(client, db):
+  # Only the first open creates the owner; every later mint signs in as that
+  # same owner rather than minting a second account.
+  desktop_sign_in.mint()
+  desktop_sign_in.mint()
+  assert db.query(models.Owner).count() == 1
+
+
+def test_desktop_bootstrap_is_refused_under_managed_sso(monkeypatch, db, capsys):
+  # A managed-SSO deployment owns its own sign-in, so there is no local owner to
+  # create here: mint reports no owner and the CLI exits non-zero, cleanly.
+  assert db.query(models.Owner).first() is None
+
+  class _Managed:
+    mobius_sso_enabled = True
+
+  monkeypatch.setattr(desktop_sign_in, "get_settings", lambda: _Managed())
+  assert desktop_sign_in.main() == 2
+  out = capsys.readouterr()
+  assert not out.out
+  assert "sign" in out.err.lower()
+  assert db.query(models.Owner).first() is None
+
+
 def test_desktop_redeem_rejects_an_unknown_pass(client, auth):
   assert _redeem(client, "not-a-real-pass").status_code == 401
 

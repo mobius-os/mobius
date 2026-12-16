@@ -35,7 +35,9 @@ from slowapi import Limiter
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import app_consent, auth, models, runtime_identity, schemas, setup_code
+from app import (
+  app_consent, auth, models, owner_provision, runtime_identity, schemas, setup_code,
+)
 from app.broadcast import get_system_broadcast
 from app.config import _validated_origin, get_settings
 from app.database import get_db
@@ -311,32 +313,10 @@ def setup(
         "the setup-code file in the data folder."
       ),
     )
-  owner = models.Owner(
-    username=body.username,
-    hashed_password=auth.hash_password(body.password),
-  )
-  db.add(owner)
   try:
-    # The emptiness check above and this insert are separate statements, so
-    # two concurrent first-boot requests with different usernames could both
-    # pass it and leave two owners — a silent second account with full owner
-    # authority. Flushing takes SQLite's single write lock for the rest of
-    # this transaction, so the count below sees any owner committed before
-    # it, and a concurrent setup waits and then sees this one.
-    db.flush()
-    if db.query(models.Owner).count() != 1:
-      db.rollback()
-      raise HTTPException(status_code=400, detail="Already configured.")
-    db.commit()
-  except IntegrityError:
-    db.rollback()
+    owner = owner_provision.provision_owner(db, body.username, body.password)
+  except owner_provision.OwnerAlreadyConfigured:
     raise HTTPException(status_code=400, detail="Already configured.")
-  setup_code.retire()
-  db.refresh(owner)
-  try:
-    auth.write_service_token(owner.username, owner.token_epoch)
-  except OSError as exc:
-    log.warning("Could not write service token: %s", exc)
   token = auth.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch
   )
