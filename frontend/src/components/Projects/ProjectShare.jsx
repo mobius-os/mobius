@@ -5,7 +5,7 @@ import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
-import { forgetKeptFileDrafts, keptFileTextToCopy } from '../../lib/projectFileDrafts.js'
+import { endGuestFileDrafts, forgetGuestFileDrafts, keptFileTextToCopy } from '../../lib/projectFileDrafts.js'
 import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
@@ -26,6 +26,17 @@ function sessionKey(projectId) {
   return `mobius:project-session:${projectId}`
 }
 
+// The session is over in this tab: its pass goes, returned (or '') so the end
+// screen can tell which session's text is left.
+function dropSessionPass(projectId) {
+  let token = ''
+  try {
+    token = sessionStorage.getItem(sessionKey(projectId)) || ''
+    sessionStorage.removeItem(sessionKey(projectId))
+  } catch { /* ignore */ }
+  return token
+}
+
 // A member's own Möbius opens their accepted project as
 // `/shared/project/<id>#access=<token>`. Move that pass into this tab's
 // session at once so it leaves the address bar and history.
@@ -38,15 +49,16 @@ function adoptHandedAccess(projectId) {
   } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
 
-// The text a guest still has unsaved: what the open editors hold, and file
-// typing kept in this tab (lib/projectFileDrafts.js) that none holds, such as
-// a file not reopened since a reload. An Instructions draft and a file's
-// typing can be for the same file, so each is told apart by its label too.
+// The text a guest still has unsaved as their session (its access `token`)
+// ends: what the open editors hold, and file typing that session kept in this
+// tab (lib/projectFileDrafts.js) that none holds, such as a file not reopened
+// since a reload. An Instructions draft and a file's typing can be for the
+// same file, so each is told apart by its label too.
 const unsavedKeyOf = entry => `${entry.label}\u0000${entry.path}`
-function unsavedTextToCopy() {
+function unsavedTextToCopy(token) {
   const open = unsavedTextSnapshot()
   const held = new Set(open.map(unsavedKeyOf))
-  return [...open, ...keptFileTextToCopy().filter(entry => !held.has(unsavedKeyOf(entry)))]
+  return [...open, ...endGuestFileDrafts(token).filter(entry => !held.has(unsavedKeyOf(entry)))]
 }
 
 function releaseSplash() {
@@ -102,7 +114,7 @@ export default function ProjectShare() {
         setPhase('workspace')
       } else {
         // Typing kept in this tab outlives a reload of the end screen.
-        setLeftBehind(keptFileTextToCopy())
+        setLeftBehind(keptFileTextToCopy(initialProjectId))
         setPhase('expired')
       }
     } else {
@@ -113,13 +125,11 @@ export default function ProjectShare() {
 
   useEffect(() => {
     const expired = () => {
-      if (projectId) {
-        try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
-      }
+      const token = projectId ? dropSessionPass(projectId) : ''
       // Taken before the project's screen goes, while its drafts still exist,
       // and only once: every request that meets the ended session reports it,
       // and a later report comes after the screen (and its drafts) are gone.
-      setLeftBehind(current => (current.length ? current : unsavedTextToCopy()))
+      setLeftBehind(current => (current.length ? current : unsavedTextToCopy(token)))
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
@@ -146,8 +156,6 @@ export default function ProjectShare() {
         invite: secret, display_name: name,
       }), 'Invitation failed:')
       setEphemeralAuthSession(payload.access_token, null)
-      // A new guest in this tab: typing an earlier one kept here is not theirs.
-      forgetKeptFileDrafts()
       try { sessionStorage.setItem(sessionKey(payload.project.id), payload.access_token) } catch { /* tab remains usable */ }
       setProjectId(payload.project.id)
       setProjectSeed(payload.project)
@@ -166,8 +174,7 @@ export default function ProjectShare() {
       confirmLabel: 'Leave',
       tone: 'danger',
     }))) return
-    try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
-    setLeftBehind(unsavedTextToCopy())
+    setLeftBehind(unsavedTextToCopy(dropSessionPass(projectId)))
     clearEphemeralAuthSession()
     setPhase('expired')
   }
@@ -196,7 +203,7 @@ export default function ProjectShare() {
         <p>Project access</p><h1>This session has ended</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
-      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetKeptFileDrafts(); setLeftBehind([]) }} />}
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetGuestFileDrafts(projectId); setLeftBehind([]) }} />}
     </main>
   )
 

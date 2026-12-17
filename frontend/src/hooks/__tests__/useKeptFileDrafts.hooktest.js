@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
-import { keptFileDraft } from '../../lib/projectFileDrafts.js'
+import { clearToken } from '../../api/client.js'
+import { clearOwnerDraftStorage } from '../../lib/ownerDraftStorage.js'
+import { KEPT_FILE_DRAFTS_KEY, keptFileDraft } from '../../lib/projectFileDrafts.js'
 import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import useKeptFileDrafts, { KEEP_TYPING_AFTER_MS } from '../useKeptFileDrafts.js'
 
@@ -27,15 +29,17 @@ function listenerTarget(extra = {}) {
   }
 }
 
-// The owner's browser: its storage, its page and its tab.
+// The owner's browser, signed in: its storage, its page and its tab.
 function installBrowser(t) {
-  const previous = { window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage }
+  const previous = { window: globalThis.window, document: globalThis.document, localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage }
   const browser = {
     storage: memoryStorage(),
-    window: listenerTarget(),
+    window: listenerTarget({ dispatchEvent() {} }),
     document: listenerTarget({ visibilityState: 'visible' }),
   }
+  browser.storage.setItem('token', 'owner-token')
   globalThis.localStorage = browser.storage
+  globalThis.sessionStorage = memoryStorage()
   globalThis.window = browser.window
   globalThis.document = browser.document
   t.after(() => {
@@ -48,7 +52,7 @@ function installBrowser(t) {
 }
 
 const typing = (content, baseline = 'v1\n', revision = 'r1') => ({ content, baseline, revision })
-const kept = path => keptFileDraft('project-1', path, globalThis.localStorage)
+const kept = path => keptFileDraft('project-1', path, { storage: globalThis.localStorage })
 
 test('a file starting unsaved typing is kept at once; more typing is kept after a pause', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -105,7 +109,7 @@ test('nothing unsaved: nothing is kept and the browser does not ask', t => {
   const browser = installBrowser(t)
   const view = renderHook(unsaved => useKeptFileDrafts('project-1', unsaved), {})
   assert.equal(browser.window.listeners.has('beforeunload'), false)
-  assert.equal(globalThis.localStorage.length, 0)
+  assert.equal(globalThis.localStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
   view.unmount()
 })
 
@@ -128,6 +132,26 @@ test('another file source keeps the first one’s typing under its own name', t 
   view.rerender('project-1', { 'a.md': typing('v1\nfirst, more') })
   view.rerender('project-2', {})
   assert.equal(kept('a.md').content, 'v1\nfirst, more')
-  assert.equal(keptFileDraft('project-2', 'a.md', globalThis.localStorage), null)
+  assert.equal(keptFileDraft('project-2', 'a.md', { storage: globalThis.localStorage }), null)
   view.unmount()
+})
+
+test('typing still pending when the owner’s session ends is not written back after its drafts are cleared', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const browser = installBrowser(t)
+  const view = renderHook(unsaved => useKeptFileDrafts('project-1', unsaved), { 'a.md': typing('v1\na') })
+  // Newer than the last write: it waits for the pause.
+  view.rerender({ 'a.md': typing('v1\nprivate words') })
+  // Sign-out and expiry both drop the credential, then clear the owner's
+  // drafts (clearExplicitOwnerSession, clearExpiredOwnerSession).
+  clearToken()
+  clearOwnerDraftStorage()
+  assert.equal(browser.storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  // The pause ends, then the expiry's own reload hides and leaves the page.
+  t.mock.timers.tick(KEEP_TYPING_AFTER_MS)
+  browser.document.visibilityState = 'hidden'
+  browser.document.fire('visibilitychange')
+  browser.window.fire('pagehide')
+  view.unmount()
+  assert.equal(browser.storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
 })

@@ -1,7 +1,9 @@
 /* Typing in a project file that has not saved yet is kept in this browser
-   until it saves: by file source and path, bounded, forgotten once saved or
-   discarded, cleared with the owner's other drafts at sign-out, and offered
-   back on reopening combined with what was saved meanwhile, or beside it. */
+   until it saves: by file source and path, one version per editor, bounded,
+   forgotten once saved or discarded, written and offered back only under the
+   sign-in it was typed in, cleared with the owner's other drafts at sign-out,
+   and offered back on reopening combined with what was saved meanwhile, or
+   beside it. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
@@ -9,11 +11,13 @@ import {
   KEPT_FILE_DRAFTS_KEY,
   MAX_KEPT_CHARS,
   MAX_KEPT_DRAFTS,
+  endGuestFileDrafts,
   fileDraftKeeper,
-  forgetFileDraft,
-  forgetKeptFileDrafts,
+  forgetGuestFileDrafts,
+  guestDraftSession,
   keptFileDraft,
   keptFileTextToCopy,
+  reopenFileDraft,
   reopenKeptDraft,
 } from '../projectFileDrafts.js'
 import { clearOwnerDraftStorage } from '../ownerDraftStorage.js'
@@ -36,32 +40,36 @@ function memoryStorage({ limit = Infinity } = {}) {
 }
 
 const draft = (content, baseline = 'v1\n', revision = 'r1') => ({ content, baseline, revision })
+// Typing kept, and read back, under one sign-in (the owner's, here).
+const signedIn = () => 'signed-in'
+const keeperFor = (scope, storage, session = signedIn) => fileDraftKeeper(scope, { storage: () => storage, session })
+const keptIn = (storage, scope, path) => keptFileDraft(scope, path, { storage, session: 'signed-in' })
 
 test('a keeper writes unsaved typing by file and forgets a file once it is saved', () => {
   const storage = memoryStorage()
-  const keeper = fileDraftKeeper('project-1', { storage: () => storage })
+  const keeper = keeperFor('project-1', storage)
   keeper.note({ 'notes.md': draft('v1\nmine\n') })
   keeper.flush()
   assert.deepEqual(
-    keptFileDraft('project-1', 'notes.md', storage),
-    { ...draft('v1\nmine\n'), at: keptFileDraft('project-1', 'notes.md', storage).at },
+    keptIn(storage, 'project-1', 'notes.md'),
+    { ...draft('v1\nmine\n'), at: keptIn(storage, 'project-1', 'notes.md').at },
   )
   // Another project's file of the same name is another draft.
-  assert.equal(keptFileDraft('project-2', 'notes.md', storage), null)
+  assert.equal(keptIn(storage, 'project-2', 'notes.md'), null)
   // Saved: no longer unsaved, so no longer kept.
   keeper.note({})
   keeper.flush()
-  assert.equal(keptFileDraft('project-1', 'notes.md', storage), null)
+  assert.equal(keptIn(storage, 'project-1', 'notes.md'), null)
 })
 
 test('a keeper rewrites only what changed, and leaves drafts it never kept alone', () => {
   const storage = memoryStorage()
   // A draft kept by an earlier visit, for a file not reopened yet.
-  const earlier = fileDraftKeeper('project-1', { storage: () => storage })
+  const earlier = keeperFor('project-1', storage)
   earlier.note({ 'old.md': draft('from before') })
   earlier.flush()
 
-  const keeper = fileDraftKeeper('project-1', { storage: () => storage })
+  const keeper = keeperFor('project-1', storage)
   const typing = draft('v1\ntyping\n')
   keeper.note({ 'a.md': typing })
   keeper.flush()
@@ -72,111 +80,114 @@ test('a keeper rewrites only what changed, and leaves drafts it never kept alone
   assert.equal(storage.writes, writes, 'the same draft is not written again')
   keeper.note({})
   keeper.flush()
-  assert.equal(keptFileDraft('project-1', 'a.md', storage), null)
-  assert.equal(keptFileDraft('project-1', 'old.md', storage).content, 'from before')
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'old.md').content, 'from before')
 })
 
 test('a draft reopened from storage is forgotten once that file saves or is discarded', () => {
   const storage = memoryStorage()
-  const before = fileDraftKeeper('project-1', { storage: () => storage })
+  const before = keeperFor('project-1', storage)
   before.note({ 'a.md': draft('kept') })
   before.flush()
-  const keeper = fileDraftKeeper('project-1', { storage: () => storage })
-  keeper.adopt('a.md')
+  const keeper = keeperFor('project-1', storage)
+  keeper.adopt('a.md', reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }).kept)
   keeper.note({ 'a.md': draft('kept, and more') })
   keeper.flush()
-  assert.equal(keptFileDraft('project-1', 'a.md', storage).content, 'kept, and more')
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'kept, and more')
   keeper.note({})
   keeper.flush()
-  assert.equal(keptFileDraft('project-1', 'a.md', storage), null)
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
 })
 
 test('kept drafts are bounded: the newest win by count, size and age', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const storage = memoryStorage()
-  const older = fileDraftKeeper('project-1', { storage: () => storage })
+  const older = keeperFor('project-1', storage)
   older.note({ 'oldest.md': draft('oldest') })
   older.flush()
   t.mock.timers.tick(1_000)
   const many = Object.fromEntries(Array.from({ length: MAX_KEPT_DRAFTS }, (_, index) => [`g${index}.md`, draft(`g ${index}`)]))
-  const newer = fileDraftKeeper('project-2', { storage: () => storage })
+  const newer = keeperFor('project-2', storage)
   newer.note(many)
   newer.flush()
   assert.equal(JSON.parse(storage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.length, MAX_KEPT_DRAFTS)
-  assert.equal(keptFileDraft('project-1', 'oldest.md', storage), null)
+  assert.equal(keptIn(storage, 'project-1', 'oldest.md'), null)
 
   // One file too large to keep is not kept, and does not push others out.
-  forgetKeptFileDrafts(storage)
-  const small = fileDraftKeeper('project-3', { storage: () => storage })
+  storage.removeItem(KEPT_FILE_DRAFTS_KEY)
+  const small = keeperFor('project-3', storage)
   small.note({ 'small.md': draft('small') })
   small.flush()
-  const huge = fileDraftKeeper('project-4', { storage: () => storage })
+  const huge = keeperFor('project-4', storage)
   huge.note({ 'huge.md': draft('x'.repeat(MAX_KEPT_CHARS)) })
   huge.flush()
-  assert.equal(keptFileDraft('project-4', 'huge.md', storage), null)
-  assert.equal(keptFileDraft('project-3', 'small.md', storage).content, 'small')
+  assert.equal(keptIn(storage, 'project-4', 'huge.md'), null)
+  assert.equal(keptIn(storage, 'project-3', 'small.md').content, 'small')
 
-  // A draft untouched for longer than the age bound goes at the next write.
+  // A draft untouched for longer than the age bound is never offered back,
+  // even before anything else is written, and goes at the next write.
   t.mock.timers.tick(KEPT_DRAFT_MAX_AGE_MS + 1)
-  const later = fileDraftKeeper('project-5', { storage: () => storage })
+  assert.equal(keptIn(storage, 'project-3', 'small.md'), null)
+  assert.equal(reopenFileDraft('project-3', 'small.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }), null)
+  const later = keeperFor('project-5', storage)
   later.note({ 'new.md': draft('new') })
   later.flush()
-  assert.equal(keptFileDraft('project-3', 'small.md', storage), null)
-  assert.equal(keptFileDraft('project-5', 'new.md', storage).content, 'new')
+  assert.equal(keptIn(storage, 'project-3', 'small.md'), null)
+  assert.equal(keptIn(storage, 'project-5', 'new.md').content, 'new')
 })
 
 test('a full browser storage drops the oldest drafts until the newer ones fit', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const storage = memoryStorage({ limit: 400 })
-  const older = fileDraftKeeper('project-1', { storage: () => storage })
+  const older = keeperFor('project-1', storage)
   older.note({ 'old.md': draft('o'.repeat(120)) })
   older.flush()
   t.mock.timers.tick(1_000)
-  const newer = fileDraftKeeper('project-1', { storage: () => storage })
+  const newer = keeperFor('project-1', storage)
   newer.note({ 'new.md': draft('n'.repeat(120)) })
   newer.flush()
-  assert.equal(keptFileDraft('project-1', 'new.md', storage).content, 'n'.repeat(120))
-  assert.equal(keptFileDraft('project-1', 'old.md', storage), null)
+  assert.equal(keptIn(storage, 'project-1', 'new.md').content, 'n'.repeat(120))
+  assert.equal(keptIn(storage, 'project-1', 'old.md'), null)
 })
 
 test('a draft too large for the storage left leaves what was kept before', () => {
   const storage = memoryStorage({ limit: 300 })
-  const before = fileDraftKeeper('project-1', { storage: () => storage })
+  const before = keeperFor('project-1', storage)
   before.note({ 'a.md': draft('kept') })
   before.flush()
-  const keeper = fileDraftKeeper('project-2', { storage: () => storage })
+  const keeper = keeperFor('project-2', storage)
   keeper.note({ 'b.md': draft('b'.repeat(400)) })
   keeper.flush()
-  assert.equal(keptFileDraft('project-1', 'a.md', storage).content, 'kept')
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'kept')
 })
 
 test('broken or blocked storage never stops the editor', () => {
   const broken = { getItem() { throw new Error('blocked') }, setItem() { throw new Error('blocked') }, removeItem() { throw new Error('blocked') } }
-  const keeper = fileDraftKeeper('project-1', { storage: () => broken })
+  const keeper = keeperFor('project-1', broken)
   keeper.note({ 'a.md': draft('typing') })
   assert.doesNotThrow(() => keeper.flush())
-  assert.equal(keptFileDraft('project-1', 'a.md', broken), null)
-  const none = fileDraftKeeper('project-1', { storage: () => null })
+  assert.equal(keptIn(broken, 'project-1', 'a.md'), null)
+  const none = keeperFor('project-1', null)
   none.note({ 'a.md': draft('typing') })
   assert.doesNotThrow(() => none.flush())
   const garbled = memoryStorage()
   garbled.setItem(KEPT_FILE_DRAFTS_KEY, '{not json')
-  assert.equal(keptFileDraft('project-1', 'a.md', garbled), null)
+  assert.equal(keptIn(garbled, 'project-1', 'a.md'), null)
 })
 
-test('forgetting one file keeps the others', () => {
+test('reopening a file forgets a kept version it already holds, and keeps the other files’', () => {
   const storage = memoryStorage()
-  const keeper = fileDraftKeeper('project-1', { storage: () => storage })
+  const keeper = keeperFor('project-1', storage)
   keeper.note({ 'a.md': draft('a'), 'b.md': draft('b') })
   keeper.flush()
-  forgetFileDraft('project-1', 'a.md', storage)
-  assert.equal(keptFileDraft('project-1', 'a.md', storage), null)
-  assert.equal(keptFileDraft('project-1', 'b.md', storage).content, 'b')
+  assert.equal(reopenFileDraft('project-1', 'a.md', { content: 'a', revision: 'r2' }, { storage, session: 'signed-in' }), null)
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'b')
 })
 
 test('signing out clears kept file typing with the owner’s other drafts', () => {
   const local = memoryStorage()
-  const keeper = fileDraftKeeper('project-1', { storage: () => local })
+  const keeper = keeperFor('project-1', local)
   keeper.note({ 'a.md': draft('private words') })
   keeper.flush()
   local.setItem('mobius:theme', 'dark')
@@ -215,12 +226,123 @@ test('a draft the file already holds is not offered back, and a changed file nev
   assert.equal(reopened.changedElsewhere.content, 'v2\nmine\n')
 })
 
-test('a guest’s end screen lists every file’s kept typing, and Done clears it', () => {
+// A link guest's pass names the project and membership it is for.
+const guestPass = (project, member) => `h.${Buffer.from(JSON.stringify({ project_id: project, project_member: member })).toString('base64url')}.s`
+
+test('a guest’s typing is bound to the project and membership of their pass, which a renewed pass keeps', () => {
+  assert.equal(guestDraftSession(guestPass('project-9', 'm1')), 'guest:project-9:m1')
+  assert.equal(guestDraftSession(guestPass('project-9', 'm1')), guestDraftSession(`${guestPass('project-9', 'm1')}x`))
+  assert.equal(guestDraftSession('not-a-pass'), 'guest')
+})
+
+test('a guest’s end screen lists only the ended session’s typing; Done forgets the project’s guest typing only', () => {
   const tab = memoryStorage()
-  const keeper = fileDraftKeeper('member:project-9', { storage: () => tab })
-  keeper.note({ 'notes/plan.md': draft('my plan') })
+  const keepAs = (session, scope, path, content) => {
+    const keeper = keeperFor(scope, tab, () => session)
+    keeper.note({ [path]: draft(content) })
+    keeper.flush()
+  }
+  const mine = guestPass('project-9', 'm1')
+  keepAs(guestDraftSession(mine), 'member:project-9', 'notes/plan.md', 'my plan')
+  // An earlier guest of the same project in this tab, and another project.
+  keepAs(guestDraftSession(guestPass('project-9', 'm0')), 'member:project-9', 'notes/plan.md', 'someone else’s plan')
+  keepAs(guestDraftSession(guestPass('project-7', 'm5')), 'member:project-7', 'other.md', 'another project')
+  assert.deepEqual(endGuestFileDrafts(mine, tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  // The end screen reloaded: the project's ended session is all that is left.
+  assert.deepEqual(keptFileTextToCopy('project-9', tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  forgetGuestFileDrafts('project-9', tab)
+  assert.deepEqual(keptFileTextToCopy('project-9', tab), [])
+  assert.deepEqual(keptFileTextToCopy('project-7', tab), [{ path: 'other.md', label: 'File', text: 'another project' }])
+})
+
+test('only the sign-in a draft was typed under gets it back', () => {
+  const storage = memoryStorage()
+  const guest = keeperFor('member:project-9', storage, () => 'guest:project-9:m0')
+  guest.note({ 'a.md': draft('v1\nearlier guest\n') })
+  guest.flush()
+  const latest = { content: 'v1\n', revision: 'r1' }
+  assert.equal(reopenFileDraft('member:project-9', 'a.md', latest, { storage, session: 'guest:project-9:m1' }), null)
+  assert.equal(reopenFileDraft('member:project-9', 'a.md', latest, { storage, session: null }), null)
+  assert.equal(reopenFileDraft('member:project-9', 'a.md', latest, { storage, session: 'guest:project-9:m0' }).reopened.content, 'v1\nearlier guest\n')
+})
+
+test('a keeper writes nothing once its sign-in ends, so a pending edit cannot come back after sign-out clears storage', () => {
+  const storage = memoryStorage()
+  let session = 'signed-in'
+  const keeper = keeperFor('project-1', storage, () => session)
+  keeper.note({ 'a.md': draft('v1\nfirst') })
   keeper.flush()
-  assert.deepEqual(keptFileTextToCopy(tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
-  forgetKeptFileDrafts(tab)
-  assert.deepEqual(keptFileTextToCopy(tab), [])
+  // Typing newer than the last write is pending when the owner signs out:
+  // the credential goes, then the owner's drafts are cleared.
+  keeper.note({ 'a.md': draft('v1\nfirst, private') })
+  session = null
+  clearOwnerDraftStorage([storage])
+  keeper.flush()
+  assert.equal(storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  // Signed in again on the same page: still not this keeper's sign-in.
+  session = 'signed-in'
+  keeper.note({ 'a.md': draft('v1\nfirst, private, more') })
+  keeper.flush()
+  assert.equal(storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+})
+
+test('two tabs typing in one file keep both versions; each forgets only its own', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const tabA = keeperFor('project-1', storage)
+  const tabB = keeperFor('project-1', storage)
+  tabA.note({ 'a.md': draft('v1\nfrom A\n') })
+  tabA.flush()
+  t.mock.timers.tick(1_000)
+  tabB.note({ 'a.md': draft('v1\nfrom B, newer\n') })
+  tabB.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nfrom B, newer\n')
+  // A saves its own typing: B's newer, unsaved version stays.
+  tabA.note({})
+  tabA.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nfrom B, newer\n')
+  // A types again: it replaces only its own version.
+  t.mock.timers.tick(1_000)
+  tabA.note({ 'a.md': draft('v1\nfrom A again\n') })
+  tabA.flush()
+  tabB.note({})
+  tabB.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nfrom A again\n')
+})
+
+test('a reopened version is replaced by the typing that continues it, and the older version of another tab waits its turn', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const older = keeperFor('project-1', storage)
+  older.note({ 'a.md': draft('v1\nolder tab\n') })
+  older.flush()
+  t.mock.timers.tick(1_000)
+  const newer = keeperFor('project-1', storage)
+  newer.note({ 'a.md': draft('v1\nnewer tab\n') })
+  newer.flush()
+  const latest = { content: 'v1\n', revision: 'r1' }
+  const options = { storage, session: 'signed-in' }
+  const reload = keeperFor('project-1', storage)
+  const { kept, reopened } = reopenFileDraft('project-1', 'a.md', latest, options)
+  assert.equal(reopened.content, 'v1\nnewer tab\n')
+  reload.adopt('a.md', kept)
+  t.mock.timers.tick(1_000)
+  reload.note({ 'a.md': draft('v1\nnewer tab, more\n') })
+  reload.flush()
+  const versions = () => JSON.parse(storage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.map(entry => entry.content).sort()
+  assert.deepEqual(versions(), ['v1\nnewer tab, more\n', 'v1\nolder tab\n'])
+  // Saved: the reopened version goes; the other tab's is offered next time.
+  reload.note({})
+  reload.flush()
+  assert.deepEqual(versions(), ['v1\nolder tab\n'])
+})
+
+test('a new version too large to keep leaves the earlier copy of that file kept', () => {
+  const storage = memoryStorage()
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'a.md': draft('v1\nkept\n') })
+  keeper.flush()
+  keeper.note({ 'a.md': draft('x'.repeat(MAX_KEPT_CHARS)) })
+  keeper.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nkept\n')
 })

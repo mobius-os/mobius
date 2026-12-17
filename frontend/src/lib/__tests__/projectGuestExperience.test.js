@@ -61,7 +61,7 @@ const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/Gue
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
 const { reportUnsavedText, unsavedTextSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedText.js')
 const { KEPT_FILE_DRAFTS_KEY, fileDraftKeeper } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
-const { beginEphemeralAuth } = await vite.ssrLoadModule('/src/api/client.js')
+const { beginEphemeralAuth, setEphemeralAuthSession } = await vite.ssrLoadModule('/src/api/client.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 const openChatEmbed = await chatEmbedDriver(vite)
@@ -332,9 +332,14 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
   }
 })
 
+// A link guest's pass names the project and membership it is for.
+const guestPass = ({ project = 'project-9', member = 'm1' } = {}) => (
+  `h.${Buffer.from(JSON.stringify({ project_id: project, project_member: member })).toString('base64url')}.s`
+)
+
 // A guest's browser tab on the owner's Möbius: its session pass and kept
 // typing in this tab's storage, the owner's own storage beside it.
-function installGuestTab({ pass = 'member-pass', path = '/shared/project/project-9' } = {}) {
+function installGuestTab({ pass = guestPass(), path = '/shared/project/project-9' } = {}) {
   const memory = () => {
     const values = new Map()
     return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) }
@@ -364,8 +369,10 @@ function installGuestTab({ pass = 'member-pass', path = '/shared/project/project
   }
 }
 
-function keepGuestTyping(path, content) {
-  const keeper = fileDraftKeeper('member:project-9')
+// Typing kept in this tab while a session (`pass`) was signed in.
+function keepGuestTyping(path, content, { pass = guestPass(), scope = 'member:project-9' } = {}) {
+  setEphemeralAuthSession(pass, null)
+  const keeper = fileDraftKeeper(scope)
   keeper.note({ [path]: { content, baseline: '', revision: 'r1' } })
   keeper.flush()
 }
@@ -409,6 +416,27 @@ test('a guest’s end screen reloaded still offers the file typing kept in the t
   try {
     const rescue = elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
     assert.deepEqual(rescue.props.drafts, [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  } finally {
+    view.unmount()
+    tab.restore()
+  }
+})
+
+test('a guest’s end screen offers only their own session’s typing: not an earlier guest’s in this tab, nor another project’s', () => {
+  beginEphemeralAuth()
+  const tab = installGuestTab()
+  keepGuestTyping('notes/plan.md', 'my plan')
+  keepGuestTyping('notes/plan.md', 'an earlier guest’s plan', { pass: guestPass({ member: 'm0' }) })
+  keepGuestTyping('other.md', 'another project', { pass: guestPass({ project: 'project-7', member: 'm5' }), scope: 'member:project-7' })
+  const view = renderHook(() => ProjectShare())
+  try {
+    tab.listeners.get('mobius:ephemeral-auth-expired')()
+    view.rerender()
+    const rescue = () => elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
+    assert.deepEqual(rescue().props.drafts, [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+    rescue().props.onDone()
+    const left = JSON.parse(globalThis.sessionStorage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.map(draft => draft.content)
+    assert.deepEqual(left, ['another project'])
   } finally {
     view.unmount()
     tab.restore()

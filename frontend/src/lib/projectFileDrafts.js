@@ -8,15 +8,20 @@
 // Each draft is kept by its file source (`scope`: a project, a member's view
 // of one, an app's source) and path, with the text it was typed on
 // (`baseline`, `revision`), so reopening it can tell whether the file changed
-// meanwhile (`reopenKeptDraft`). It is forgotten once saved or discarded.
+// meanwhile (`reopenKeptDraft`). Every editor (a tab, a page load) keeps its
+// own version, marked with its `writer`: it replaces or forgets only that
+// version, and the one it reopened, so two tabs typing in one file never
+// erase each other's. A version is forgotten once saved or discarded.
 //
-// Whose browser storage: the owner's keeps it across visits, and the key
-// starts with `draft:` so signing out clears it with the owner's other drafts
-// (ownerDraftStorage.js). A link guest's session lives in one tab, so their
-// text does too, and their end screen clears it (ProjectShare.jsx), so a
-// later guest in the same tab never sees it.
+// Whose: each draft belongs to the sign-in it was typed under (`session`).
+// An editor stops writing once that sign-in ends, and only that sign-in's
+// drafts are offered back. The owner's storage keeps them across visits, and
+// the key starts with `draft:` so signing out clears it with the owner's
+// other drafts (ownerDraftStorage.js). A link guest's typing stays in their
+// tab, marked with the project and membership of their access, and their end
+// screen lists only theirs (ProjectShare.jsx).
 
-import { isEphemeralAuth } from '../api/client.js'
+import { getToken, isEphemeralAuth } from '../api/client.js'
 import { mergeText } from './textMerge.js'
 import { localStore } from './workspaceStorage.js'
 
@@ -34,11 +39,47 @@ function draftStorage() {
   return localStore()
 }
 
+function tokenClaims(token) {
+  try {
+    const encoded = String(token).split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+    return JSON.parse(atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')))
+  } catch { return null }
+}
+
+/**
+ * The sign-in a link guest's `token` is for: its project and membership,
+ * which a renewed pass keeps. An unreadable pass is one guest session.
+ */
+export function guestDraftSession(token) {
+  const claims = tokenClaims(token)
+  return claims?.project_id && claims.project_member
+    ? `guest:${claims.project_id}:${claims.project_member}`
+    : 'guest'
+}
+
+// The sign-in typing is kept for now, or null when signed out. The owner's
+// storage, and a shared-browser grant's, already belong to that sign-in alone.
+function draftSession() {
+  const token = getToken()
+  if (!token) return null
+  return isEphemeralAuth() ? guestDraftSession(token) : 'signed-in'
+}
+
 function readAll(storage) {
   try {
     const parsed = JSON.parse(storage?.getItem(KEPT_FILE_DRAFTS_KEY) || 'null')
     return Array.isArray(parsed?.drafts) ? parsed.drafts : []
   } catch { return [] }
+}
+
+const fresh = (draft, now) => now - draft.at <= KEPT_DRAFT_MAX_AGE_MS
+
+// The drafts that may still be offered back: the session's, within the age
+// bound, newest first.
+function liveDrafts(storage, session, now = Date.now()) {
+  return readAll(storage)
+    .filter(draft => draft.session === session && fresh(draft, now))
+    .sort((a, b) => b.at - a.at)
 }
 
 const sizeOf = draft => draft.content.length + draft.baseline.length
@@ -48,7 +89,7 @@ function bounded(drafts, now) {
   const kept = []
   let chars = 0
   for (const draft of [...drafts].sort((a, b) => b.at - a.at)) {
-    if (now - draft.at > KEPT_DRAFT_MAX_AGE_MS || kept.length >= MAX_KEPT_DRAFTS) continue
+    if (!fresh(draft, now) || kept.length >= MAX_KEPT_DRAFTS) continue
     if (chars + sizeOf(draft) > MAX_KEPT_CHARS) continue
     kept.push(draft)
     chars += sizeOf(draft)
@@ -71,52 +112,92 @@ function writeAll(storage, drafts) {
   }
 }
 
-const sameFile = (draft, scope, path) => draft.scope === scope && draft.path === path
+// One editor's draft of one file, as written at one moment.
+const sameVersion = (draft, version) => !!version
+  && draft.path === version.path && draft.writer === version.writer && draft.at === version.at
 
-function update(storage, scope, kept, forgotten, now = Date.now()) {
+// Replaces the drafts `replaces` picks with `added`. A new version that does
+// not fit the bounds leaves the one it would have replaced.
+function update(storage, replaces, added, now) {
   if (!storage) return
-  const touched = new Set([...Object.keys(kept), ...forgotten])
-  const others = readAll(storage).filter(draft => !(draft.scope === scope && touched.has(draft.path)))
-  const fresh = Object.entries(kept).map(([path, draft]) => ({
-    scope, path, content: draft.content, baseline: draft.baseline, revision: draft.revision ?? null, at: now,
-  }))
-  writeAll(storage, bounded([...others, ...fresh], now))
+  const all = readAll(storage)
+  const replaced = all.filter(replaces)
+  let next = bounded([...all.filter(draft => !replaces(draft)), ...added], now)
+  const refused = new Set(added.filter(draft => !next.includes(draft)).map(draft => draft.path))
+  if (refused.size) next = bounded([...next, ...replaced.filter(draft => refused.has(draft.path))], now)
+  writeAll(storage, next)
 }
 
-/** The kept draft of one file, as { content, baseline, revision, at }, or null. */
-export function keptFileDraft(scope, path, storage = draftStorage()) {
-  const draft = readAll(storage).find(candidate => sameFile(candidate, scope, path))
+let writers = 0
+const newWriter = () => `${Math.random().toString(36).slice(2, 10)}-${(writers += 1)}`
+
+/**
+ * Offers back the newest kept draft of one file still worth offering, given
+ * the file as it is now (`latest`: { content, revision }): { kept, reopened },
+ * where `reopened` is what to show (`reopenKeptDraft`) and `kept` the version
+ * to `adopt`. Versions the file already holds are forgotten on the way.
+ * null when there is nothing to offer.
+ */
+export function reopenFileDraft(scope, path, latest, { storage = draftStorage(), session = draftSession() } = {}) {
+  if (!session) return null
+  const now = Date.now()
+  for (const kept of liveDrafts(storage, session, now).filter(draft => draft.scope === scope && draft.path === path)) {
+    const reopened = reopenKeptDraft(kept, latest)
+    if (reopened) return { kept, reopened }
+    update(storage, draft => draft.scope === scope && sameVersion(draft, kept), [], now)
+  }
+  return null
+}
+
+/** The newest kept draft of one file, as { content, baseline, revision, at }, or null. */
+export function keptFileDraft(scope, path, { storage = draftStorage(), session = draftSession() } = {}) {
+  const draft = session && liveDrafts(storage, session).find(candidate => candidate.scope === scope && candidate.path === path)
   return draft ? { content: draft.content, baseline: draft.baseline, revision: draft.revision, at: draft.at } : null
 }
 
-export function forgetFileDraft(scope, path, storage = draftStorage()) {
-  if (keptFileDraft(scope, path, storage)) update(storage, scope, {}, [path])
-}
-
 /**
- * Keeps one file source's unsaved typing in sync with browser storage.
- * `note(unsaved)` hands it the current { [path]: { content, baseline,
- * revision } }; `flush()` writes what changed and forgets each file it kept
- * that is no longer unsaved (saved, or discarded). Drafts it never kept or
- * `adopt`ed (another tab's, a file not reopened yet) are left alone.
+ * Keeps one file source's unsaved typing in sync with browser storage, for
+ * the sign-in it was created under. `note(unsaved)` hands it the current
+ * { [path]: { content, baseline, revision } }; `flush()` writes what changed
+ * and forgets each version it kept, or `adopt`ed (`reopenFileDraft`), of a
+ * file that is no longer unsaved (saved, or discarded). Other versions
+ * (another tab's, a file not reopened yet) are left alone. Once its sign-in
+ * ends it writes nothing more: signing out clears the storage after it.
  */
-export function fileDraftKeeper(scope, { storage = draftStorage } = {}) {
+export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
+  const writer = newWriter()
+  // Cleared for good once the sign-in it was created under ends.
+  let own = session()
   let noted = {}
-  // Per file: the draft last written, or null for one adopted from storage.
+  // Per file: the draft last written, and the stored version reopened here.
   const written = new Map()
+  const adopted = new Map()
+  const mine = paths => draft => draft.scope === scope && paths.has(draft.path)
+    && (draft.writer === writer || sameVersion(draft, adopted.get(draft.path)))
   return {
     scope,
     note(unsaved) { noted = unsaved },
-    adopt(path) { if (!written.has(path)) written.set(path, null) },
+    adopt(path, version) { adopted.set(path, version) },
     flush() {
-      const forgotten = [...written.keys()].filter(path => !Object.hasOwn(noted, path))
-      const kept = Object.fromEntries(Object.entries(noted).filter(([path, draft]) => written.get(path) !== draft))
-      if (!forgotten.length && !Object.keys(kept).length) return
-      update(storage(), scope, kept, forgotten)
-      for (const path of forgotten) written.delete(path)
-      for (const [path, draft] of Object.entries(kept)) written.set(path, draft)
+      if (own && session() !== own) own = null
+      if (!own) return
+      const forgotten = [...new Set([...written.keys(), ...adopted.keys()])].filter(path => !Object.hasOwn(noted, path))
+      const kept = Object.entries(noted).filter(([path, draft]) => written.get(path) !== draft)
+      if (!forgotten.length && !kept.length) return
+      const now = Date.now()
+      update(storage(), mine(new Set([...forgotten, ...kept.map(([path]) => path)])), kept.map(([path, draft]) => ({
+        scope, path, content: draft.content, baseline: draft.baseline, revision: draft.revision ?? null, at: now, writer, session: own,
+      })), now)
+      for (const path of forgotten) { written.delete(path); adopted.delete(path) }
+      for (const [path, draft] of kept) written.set(path, draft)
     },
   }
+}
+
+/** The typing combined with the `latest` text line by line, or null where both changed the same lines. */
+export function combineWithLatest(typing, latest) {
+  const merged = mergeText(typing.baseline, typing.content, latest)
+  return merged.clashes.length ? null : merged.text
 }
 
 /**
@@ -126,29 +207,51 @@ export function fileDraftKeeper(scope, { storage = draftStorage } = {}) {
  * draft comes back as typing, and saves itself like any other. Once the file
  * changed since, it comes back unsaved, beside the newer version
  * (`changedElsewhere`), for a choice: combine them (`combined`, the two
- * combined line by line, offered only where they changed different lines),
- * keep it as a new file, or load the latest. Never combined unasked: a draft
- * whose save reached the file just before the page went may already be in it.
+ * combined line by line, offered only where they changed different lines;
+ * Combine computes it again from the typing then), keep it as a new file, or
+ * load the latest. Never combined unasked: a draft whose save reached the
+ * file just before the page went may already be in it.
  */
 export function reopenKeptDraft(kept, latest) {
   if (kept.content === latest.content) return null
   const draft = { content: kept.content, baseline: kept.baseline, revision: kept.revision }
   if (kept.baseline === latest.content) return draft
-  const merged = mergeText(kept.baseline, kept.content, latest.content)
   return {
     ...draft,
     changedElsewhere: {
       content: latest.content, revision: latest.revision, reopened: true,
-      combined: merged.clashes.length ? null : merged.text,
+      combined: combineWithLatest(kept, latest.content),
     },
   }
 }
 
-/** Every kept draft in this tab's storage, as the end screen lists unsaved text. */
-export function keptFileTextToCopy(storage = draftStorage()) {
-  return readAll(storage).map(draft => ({ path: draft.path, label: 'File', text: draft.content }))
+const toCopy = draft => ({ path: draft.path, label: 'File', text: draft.content })
+// The sessions of one project's link guests share `guest:<project>:`.
+const ofGuestsOf = projectId => draft => fresh(draft, Date.now()) && !!draft.session?.startsWith(`guest:${projectId}:`)
+
+/**
+ * A link guest's session (its access `token`) ended: the file typing it kept
+ * in this tab, to copy. The same project's typing from any other guest
+ * session in this tab is forgotten, so a reload of the end screen lists
+ * exactly this (`keptFileTextToCopy`).
+ */
+export function endGuestFileDrafts(token, storage = draftStorage()) {
+  const session = guestDraftSession(token)
+  const drafts = liveDrafts(storage, session)
+  const project = tokenClaims(token)?.project_id
+  if (project) {
+    const guests = ofGuestsOf(project)
+    update(storage, draft => guests(draft) && draft.session !== session, [], Date.now())
+  }
+  return drafts.map(toCopy)
 }
 
-export function forgetKeptFileDrafts(storage = draftStorage()) {
-  try { storage?.removeItem(KEPT_FILE_DRAFTS_KEY) } catch { /* storage unavailable */ }
+/** The file typing a link guest's ended session left in this tab for `projectId`, as its reloaded end screen lists it. */
+export function keptFileTextToCopy(projectId, storage = draftStorage()) {
+  return readAll(storage).filter(ofGuestsOf(projectId)).sort((a, b) => b.at - a.at).map(toCopy)
+}
+
+/** Done with the end screen: the project's guest typing in this tab goes. */
+export function forgetGuestFileDrafts(projectId, storage = draftStorage()) {
+  update(storage, ofGuestsOf(projectId), [], Date.now())
 }

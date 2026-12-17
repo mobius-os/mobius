@@ -2,7 +2,9 @@
    closed project, a phone discarding the tab): as typing when the file has
    not changed since, beside the newer version for a choice when it has. A
    member's new role keeps the open file and its typing, and one who can no
-   longer edit keeps the text to copy, with nothing sent. (A plain text file:
+   longer edit keeps the text to copy, with nothing sent. A rename, or a
+   replacement by a file that is not text, never drops the typing or its
+   choice. (A plain text file:
    a Markdown preview needs a DOM this suite does not have.) */
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -60,7 +62,14 @@ function fileSource({ id = 'project-1', readOnly = false, liveSync = false } = {
     files: async () => json({ entries: [] }),
     gitStatus: async () => json({ available: false }),
     gitDiff: async () => json({ available: false }),
-    readFile: async path => { server.reads.push(path); return json(server.files[path]) },
+    readFile: async path => {
+      server.reads.push(path)
+      const file = server.files[path]
+      if (!file) return new Response(null, { status: 404 })
+      // A file that is not text (bytes that are not UTF-8) comes back raw.
+      if (file.bytes) return new Response(file.bytes, { headers: { 'content-type': 'application/octet-stream', etag: `"${file.revision}"` } })
+      return json(file)
+    },
     ...(readOnly ? {} : {
       writeFile: async (path, content, expected) => {
         server.writes.push({ path, content, expected })
@@ -73,13 +82,15 @@ function fileSource({ id = 'project-1', readOnly = false, liveSync = false } = {
 }
 
 beforeEach(() => {
+  // The owner's browser, signed in.
   globalThis.localStorage = memoryStorage()
+  globalThis.localStorage.setItem('token', 'owner-token')
   server = { files: { 'notes.txt': { content: 'one\ntwo\n', revision: 'r1' } }, reads: [], writes: [] }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
 })
 
-function openFinder(source = fileSource()) {
-  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
+function openFinder(source = fileSource(), extra = {}) {
+  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {}, ...extra }
   const view = renderHook(next => ProjectFinder(next), props)
   const all = () => elementsOf(view.result.current)
   return {
@@ -130,7 +141,7 @@ test('typing kept from before waits beside a newer version, and Combine takes bo
     await new Promise(resolve => setTimeout(resolve, 800))
     await settle()
     assert.deepEqual(server.writes.map(({ content, expected }) => ({ content, expected })), [{ content: 'one\nmine\nthree\n', expected: 'r2' }])
-    assert.equal(keptFileDraft('project-1', 'notes.txt', globalThis.localStorage), null, 'saved, so no longer kept')
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null, 'saved, so no longer kept')
   } finally { finder.view.unmount() }
 })
 
@@ -143,7 +154,7 @@ test('Load latest drops typing kept from before', async () => {
     assert.equal(finder.button('Combine'), undefined, 'the same lines changed: nothing to combine')
     finder.button('Load latest').props.onClick()
     await settle()
-    assert.equal(keptFileDraft('project-1', 'notes.txt', globalThis.localStorage), null)
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
   } finally { finder.view.unmount() }
 })
 
@@ -175,7 +186,7 @@ test('a member’s new role keeps the open file’s typing; one who can no longe
     await new Promise(resolve => setTimeout(resolve, 1_100))
     assert.deepEqual(server.writes, [])
     await settle()
-    assert.equal(keptFileDraft('member:project-1', 'notes.txt', globalThis.localStorage)?.content, 'one\ntwo\nmine, more\n')
+    assert.equal(keptFileDraft('member:project-1', 'notes.txt', { storage: globalThis.localStorage })?.content, 'one\ntwo\nmine, more\n')
     const copied = []
     Object.defineProperty(globalThis.navigator, 'clipboard', { value: { writeText: async text => { copied.push(text) } }, configurable: true })
     await finder.button('Copy').props.onClick()
@@ -184,7 +195,7 @@ test('a member’s new role keeps the open file’s typing; one who can no longe
     finder.button('Discard').props.onClick()
     await settle()
     assert.equal(finder.editor(), undefined)
-    assert.equal(keptFileDraft('member:project-1', 'notes.txt', globalThis.localStorage), null)
+    assert.equal(keptFileDraft('member:project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
   } finally { finder.view.unmount() }
 })
 
@@ -222,7 +233,7 @@ test('switching from a file with typing to one with kept typing leaves the other
     await settle()
     const editorB = finder.all().find(element => element.props.label === 'Edit b.txt')
     assert.equal(editorB?.props.value, 'bee\nkept\n', 'b.txt comes back with its own kept typing')
-    assert.equal(keptFileDraft('project-1', 'b.txt', globalThis.localStorage)?.content, 'bee\nkept\n')
+    assert.equal(keptFileDraft('project-1', 'b.txt', { storage: globalThis.localStorage })?.content, 'bee\nkept\n')
   } finally { finder.view.unmount() }
 })
 
@@ -237,5 +248,85 @@ test('Done and Save leave a reopened draft waiting for its choice', async () => 
     await settle()
     assert.deepEqual(server.writes, [], 'not combined unasked')
     assert.ok(finder.button('Combine'))
+  } finally { finder.view.unmount() }
+})
+
+const projectChange = change => windowListeners.get('mobius:project-change')({ detail: { projectId: 'project-1', change } })
+
+test('Combine takes in typing entered after the choice appeared', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  const finder = openFinder()
+  try {
+    await settle()
+    // A line neither side changed, typed while the card is open.
+    finder.editor().props.onChange('zero\none\nmine\n')
+    finder.button('Combine').props.onClick()
+    assert.equal(finder.editor().props.value, 'zero\none\nmine\nthree\n')
+  } finally { finder.view.unmount() }
+})
+
+test('Combine combines nothing once later typing changed the same lines as the newer version', async () => {
+  keepEarlierTyping('one\nmine\nthree\n', { baseline: 'one\ntwo\nthree\n' })
+  server.files['notes.txt'] = { content: 'one\ntwo\ntheirs\n', revision: 'r2' }
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.ok(finder.button('Combine'))
+    finder.editor().props.onChange('one\nmine\nmy three\n')
+    finder.button('Combine').props.onClick()
+    assert.equal(finder.editor().props.value, 'one\nmine\nmy three\n')
+    assert.equal(finder.button('Combine'), undefined)
+    assert.match(finder.text(), /The same lines changed since/)
+    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.deepEqual(server.writes, [])
+  } finally { finder.view.unmount() }
+})
+
+test('a file replaced by one that is not text keeps the typing, unsaved and kept, until a choice', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const finder = openFinder(fileSource({ liveSync: true }))
+  try {
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
+    server.files['notes.txt'] = { bytes: new Uint8Array([0xff, 0xfe, 0x00]), revision: 'b1' }
+    projectChange({ path: 'notes.txt' })
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /This file was replaced elsewhere/)
+    assert.ok(finder.button('Keep as a new file'))
+    finder.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [], 'nothing is saved into the replaced file')
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content, 'one\ntwo\nmine\n')
+    // Load latest is the discard: the typing goes, and its kept copy.
+    finder.button('Load latest').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
+  } finally { finder.view.unmount() }
+})
+
+test('a reopened draft renamed elsewhere keeps waiting for its choice at its new name, with nothing written', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  let finder
+  const onFilesMoved = (from, to) => finder.rerender({ file: to, openFiles: [to], onFilesMoved })
+  finder = openFinder(fileSource({ liveSync: true }), { onFilesMoved })
+  try {
+    await settle()
+    assert.ok(finder.button('Combine'))
+    server.files['renamed.txt'] = server.files['notes.txt']
+    delete server.files['notes.txt']
+    projectChange({ path: 'renamed.txt', prior_path: 'notes.txt' })
+    await settle()
+    const editor = finder.all().find(element => element.props.label === 'Edit renamed.txt')
+    assert.equal(editor?.props.value, 'one\nmine\n')
+    assert.match(finder.text(), /This file changed since your unsaved typing/)
+    assert.ok(finder.button('Combine'))
+    await new Promise(resolve => setTimeout(resolve, 800))
+    await settle()
+    assert.deepEqual(server.writes, [], 'not combined or saved unasked')
   } finally { finder.view.unmount() }
 })

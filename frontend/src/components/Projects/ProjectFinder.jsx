@@ -24,7 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
-import { forgetFileDraft, keptFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
+import { combineWithLatest, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
 import useKeptFileDrafts from '../../hooks/useKeptFileDrafts.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -95,6 +95,23 @@ const HLJS_LANG = {
   ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
   yml: 'yaml', jsonl: 'json', ndjson: 'json', ipynb: 'json', html: 'xml', htm: 'xml', svg: 'xml', json: 'json', css: 'css',
   sql: 'sql',
+}
+
+// What the changed-elsewhere card (`remoteChange`) says: the file went, was
+// replaced by one that is not text, or changed beside typing not saved yet.
+function changedElsewhereTitle(change) {
+  if (change.deleted) return 'This file was removed elsewhere'
+  if (change.replaced) return 'This file was replaced elsewhere'
+  return change.reopened ? 'This file changed since your unsaved typing' : 'This file changed elsewhere'
+}
+
+function changedElsewhereMessage(change) {
+  if (change.deleted) return 'Your text is still here. Keep it as a new file, or close it.'
+  if (change.replaced) return 'It can’t be edited as text any more. Your text is still here, not saved: keep it as a new file, or load the latest version.'
+  if (!change.reopened) return 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'
+  return change.combined != null
+    ? 'Your typing is back, not saved yet. Combine it with the latest version, keep it as a new file, or load the latest.'
+    : 'Your typing is back, not saved yet. The same lines changed since, so keep it as a new file, or load the latest version.'
 }
 
 // Matches the `project-finder (min-width: 680px)` container query that shows
@@ -245,7 +262,7 @@ export default function ProjectFinder({
       ...Object.fromEntries(Object.entries(current).map(([path, draft]) => [movedPath(path, from, to), draft])),
       // The shown file's edit moves with it and comes back at its new path.
       ...(live?.dirty && isAtOrUnder(live.selected, from)
-        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision } }
+        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision, waiting: live.waiting } }
         : {}),
     }))
     if (inProject) onFilesMoved?.(from, to)
@@ -383,7 +400,13 @@ export default function ProjectFinder({
   const [copiedText, setCopiedText] = useState(null)
   useEffect(() => { setExistsError(''); setReopenedDraft(false) }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
-  liveFileRef.current = { selected, dirty, editing, revision, content, baseline, reopened: !!remoteChange?.reopened }
+  // The changed-elsewhere card a reopened draft waits in for its choice.
+  const waiting = remoteChange?.reopened ? remoteChange : null
+  // Typing that saves only once a choice is made: a reopened draft (a save
+  // would combine it unasked), or text whose file was replaced by one that
+  // is not text.
+  const saveWaits = !!(waiting || remoteChange?.replaced)
+  liveFileRef.current = { selected, dirty, editing, revision, content, baseline, waiting }
   // The file whose text the editor holds: just after a switch, `selected`
   // already names the next one while the text is still the last one's.
   const loadedFileRef = useRef(null)
@@ -469,9 +492,9 @@ export default function ProjectFinder({
     setDrafts(current => ({ ...current, [path]: draft }))
     saveDraftInBackground(path, draft)
   }, [saveDraftInBackground, setDrafts])
-  // A reopened draft waiting for its choice (Combine, Keep as a new file,
-  // Load latest) is not co-edited: the session would combine it unasked.
-  const liveDocument = !readOnly && !remoteChange?.reopened && source.documentUrl && selected && !liveOffRef.current.has(selected)
+  // Typing waiting for a choice is not co-edited: the session would combine
+  // it unasked.
+  const liveDocument = !readOnly && !saveWaits && source.documentUrl && selected && !liveOffRef.current.has(selected)
     ? {
         url: source.documentUrl,
         token: projectDocumentToken,
@@ -599,8 +622,8 @@ export default function ProjectFinder({
   // and keep the previously-shown file until the new one arrives.
   useEffect(() => {
     // The file that was shown keeps its unsaved edit while another takes its
-    // place (another tab, the tree, Back); showing it again restores it. A
-    // closed tab's edit goes with the tab.
+    // place (another tab, the tree, Back, a rename); showing it again restores
+    // it. A closed tab's edit goes with the tab.
     // A file of another source (another project) is never kept here.
     const previous = shownRef.current?.sourceId === source.id ? shownRef.current : null
     const settled = settledRef.current
@@ -671,11 +694,9 @@ export default function ProjectFinder({
           // Typing kept from before (a reload, a closed project) comes back:
           // as typing on the version it was typed on, or beside a newer one
           // for a choice.
-          const kept = keptFileDraft(source.id, selected)
-          const reopened = kept && reopenKeptDraft(kept, { content: data.content, revision: data.revision || null })
-          if (kept && !reopened) forgetFileDraft(source.id, selected)
+          const { kept, reopened } = reopenFileDraft(source.id, selected, { content: data.content, revision: data.revision || null }) || {}
           if (reopened) {
-            keptDrafts.adopt(selected)
+            keptDrafts.adopt(selected, kept)
             setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
             setRemoteChange(reopened.changedElsewhere || null)
             setEditing(true)
@@ -716,7 +737,7 @@ export default function ProjectFinder({
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
   useEffect(() => {
-    shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision, waiting: remoteChange?.reopened ? remoteChange : null }
+    shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision, waiting }
   })
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
@@ -728,8 +749,9 @@ export default function ProjectFinder({
       if (liveFileRef.current?.selected !== selectedAtStart) return
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
       if (movedTo) {
-        // Renamed: the file, and any typing not saved yet, go on at its new name.
-        setRemoteChange(null)
+        // Renamed: the file, and any typing not saved yet, go on at its new
+        // name; a reopened draft's choice goes with it (the new name shows it).
+        if (!liveFileRef.current?.waiting) setRemoteChange(null)
         followMoveRef.current(selectedAtStart, movedTo)
         return
       }
@@ -749,7 +771,7 @@ export default function ProjectFinder({
       const live = liveFileRef.current
       // A reopened draft waiting for its choice keeps waiting, beside the
       // newest version.
-      if (!force && live?.dirty && live.reopened) {
+      if (!force && live?.dirty && live.waiting) {
         setRemoteChange(reopenKeptDraft(live, { content: data.content, revision: nextRevision })?.changedElsewhere || null)
         return
       }
@@ -783,6 +805,13 @@ export default function ProjectFinder({
     if (!res.ok) throw new Error(`File refresh failed: ${res.status}`)
     const nextRevision = res.headers.get('etag')?.replaceAll('"', '') || null
     if (nextRevision && nextRevision === liveFileRef.current?.revision) return
+    if (liveFileRef.current?.selected !== selectedAtStart) return
+    // Replaced by a file that is not text while this editor has typing not
+    // saved yet: the typing stays, unsaved and kept, for a choice.
+    if (!force && liveFileRef.current?.dirty) {
+      setRemoteChange({ replaced: true })
+      return
+    }
     const blob = await res.blob()
     if (liveFileRef.current?.selected !== selectedAtStart) return
     const isPdf = blob.type === 'application/pdf' || selectedAtStart.toLowerCase().endsWith('.pdf')
@@ -1027,8 +1056,7 @@ export default function ProjectFinder({
   // Writes this editor's typing into the file. Typing that continued while it
   // saved, and edits that arrived from others, are folded together.
   async function saveFile({ finish = false } = {}) {
-    // A reopened draft saves only once its choice is made.
-    if (fileKind !== 'text' || readOnly || remoteChange?.reopened || savingRef.current) return
+    if (fileKind !== 'text' || readOnly || saveWaits || savingRef.current) return
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
@@ -1452,7 +1480,7 @@ export default function ProjectFinder({
                         </span>
                       )}
                       <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : readOnly && dirty ? 'Not saved' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
-                      {!readOnly && <button type="button" disabled={saving || !!remoteChange?.reopened} onClick={() => void saveFile({ finish: true })}>Done</button>}
+                      {!readOnly && <button type="button" disabled={saving || saveWaits} onClick={() => void saveFile({ finish: true })}>Done</button>}
                     </>
                   )}
                 </div>
@@ -1506,14 +1534,8 @@ export default function ProjectFinder({
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
                   <div>
-                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : remoteChange.reopened ? 'This file changed since your unsaved typing' : 'This file changed elsewhere'}</strong>
-                    <span>{remoteChange.deleted
-                      ? 'Your text is still here. Keep it as a new file, or close it.'
-                      : !remoteChange.reopened
-                        ? 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'
-                        : remoteChange.combined != null
-                          ? 'Your typing is back, not saved yet. Combine it with the latest version, keep it as a new file, or load the latest.'
-                          : 'Your typing is back, not saved yet. The same lines changed since, so keep it as a new file, or load the latest version.'}</span>
+                    <strong>{changedElsewhereTitle(remoteChange)}</strong>
+                    <span>{changedElsewhereMessage(remoteChange)}</span>
                   </div>
                   <div>
                     {remoteChange.combined != null && (
@@ -1521,7 +1543,14 @@ export default function ProjectFinder({
                         type="button"
                         disabled={busy || saving}
                         onClick={() => {
-                          setContent(remoteChange.combined)
+                          // Combined from the typing as it is now: it may
+                          // have changed since the card opened.
+                          const combined = combineWithLatest({ content, baseline }, remoteChange.content)
+                          if (combined == null) {
+                            setRemoteChange({ ...remoteChange, combined: null })
+                            return
+                          }
+                          setContent(combined)
                           setBaseline(remoteChange.content)
                           setRevision(remoteChange.revision)
                           setRemoteChange(null)
@@ -1544,6 +1573,10 @@ export default function ProjectFinder({
                           return
                         }
                         delete typedFromRef.current[selected]
+                        if (remoteChange.replaced) {
+                          void refreshSelectedFromRemote({ force: true }).catch(() => {})
+                          return
+                        }
                         setContent(remoteChange.content)
                         setBaseline(remoteChange.content)
                         setRevision(remoteChange.revision)
