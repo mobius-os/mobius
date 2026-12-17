@@ -915,17 +915,23 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
   assert.match(shellCss, /\.shell__tab-text-inner \{ animation: none !important; \}/)
 })
 
-test('mouse hover slides any clipped tab title to its end, measured on pointerenter only', () => {
+test('mouse hover slides any clipped tab title to its end; one shared observer keeps the fade current', () => {
   assert.match(paneStrip, /const TITLE_HOVER_PX_PER_S = 40/)
   assert.match(paneStrip, /\(shift \/ TITLE_HOVER_PX_PER_S\)\.toFixed\(2\)\}s/,
     'duration is the measured distance divided by 40px/s')
   assert.match(paneStrip, /onPointerEnter=\{\(e\) => \{ if \(e\.pointerType === 'mouse'\) measureTitleClip\(titleRef\.current\) \}\}/,
     'only a mouse pointerenter measures; touch and pen do nothing')
-  const effect = paneStrip.match(/One-off measurement per label[\s\S]*?\}, \[label\]\)/)?.[0] || ''
+  const effect = paneStrip.match(/Marks clipped titles so they[\s\S]*?\}, \[label\]\)/)?.[0] || ''
   assert.match(effect, /measureTitleClip\(titleRef\.current\)/)
   assert.doesNotMatch(effect, /ResizeObserver/, 'hover adds no observer')
-  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 1,
-    'no observer is added by hover (the existing one is untouched)')
+  // A width change (wider or narrower strip) re-measures without a pointer, so
+  // touch gets a correct fade too, through one observer shared by every title.
+  assert.match(paneStrip, /let titleClipObserver = null/)
+  assert.match(paneStrip, /titleClipObserver \|\|= new ResizeObserver\(entries => \{\s*for \(const entry of entries\) measureTitleClip\(entry\.target\)/)
+  assert.match(paneStrip, /return \(\) => titleClipObserver\.unobserve\(title\)/)
+  assert.match(paneStrip, /useLayoutEffect\(\(\) => watchTitleClip\(titleRef\.current\), \[\]\)/)
+  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
+    'the focused-title cycle observer plus one shared title observer, never one per tab')
   const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
   assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-hover-ready="true"\]\)/,
     'hover waits for a pending or running cycle')

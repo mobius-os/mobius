@@ -12,9 +12,23 @@ import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.
 // titles accelerate.
 const TITLE_CYCLE_MS_PER_PX = 1000 / 14.4
 // Mouse hover on any clipped title slides it to its end at 40px/s, so the
-// duration is shift / 40 seconds. Measured only on pointerenter and written to
-// CSS variables on the DOM node: no ResizeObserver, no React render.
+// duration is shift / 40 seconds. Written to CSS variables on the DOM node, with
+// no React render.
 const TITLE_HOVER_PX_PER_S = 40
+
+// One observer for every tab title in the app (not one per tab): when a title's
+// width changes because the strip or a pane resized, its fade and hover distance
+// are measured again. Touch has no hover to correct them, so this must not wait
+// for the pointer.
+let titleClipObserver = null
+function watchTitleClip(title) {
+  if (!title || typeof ResizeObserver === 'undefined') return undefined
+  titleClipObserver ||= new ResizeObserver(entries => {
+    for (const entry of entries) measureTitleClip(entry.target)
+  })
+  titleClipObserver.observe(title)
+  return () => titleClipObserver.unobserve(title)
+}
 
 // Measures one title and marks it clipped (drives the right-edge fade and the
 // hover slide). Returns the clipped distance in px, 0 when the whole title fits.
@@ -152,12 +166,13 @@ export function PaneTab({
     }
   }, [active, focused, label, tab.kind])
 
-  // One-off measurement per label (no observer): marks clipped titles so they
-  // show the edge fade. pointerenter re-measures, so a resized strip is corrected
-  // before the hover slide starts.
+  // Marks clipped titles so they show the edge fade: measured when the label
+  // changes, and again whenever the title's width changes (the shared observer).
+  // pointerenter re-measures too, right before the hover slide starts.
   useLayoutEffect(() => {
     measureTitleClip(titleRef.current)
   }, [label])
+  useLayoutEffect(() => watchTitleClip(titleRef.current), [])
 
   // A tab activated from outside the strip (drawer/history restore) must not stay
   // clipped beyond an overflow edge. Browser focus already handles keyboard
