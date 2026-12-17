@@ -17,7 +17,7 @@ import re
 import stat
 from collections import deque
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from fastapi import HTTPException, Request
 
@@ -203,27 +203,40 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
     raise FileNotFoundError(path)
   if target.stat().st_size > READ_MAX:
     raise OverflowError("File is too large to open in this workspace.")
-  media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-  if (
+  media_type, textual = _media_type(target.name)
+  if not textual:
+    return None, media_type
+  with target.open("rb") as handle:
+    raw = handle.read(READ_MAX + 1)
+  if len(raw) > READ_MAX:
+    raise OverflowError("File is too large to open in this workspace.")
+  return _text_payload(raw, path, media_type), media_type
+
+
+def content_payload(raw: bytes, path: str) -> tuple[dict | None, str]:
+  """``read_file`` for content already in hand (a kept version of ``path``)."""
+  media_type, textual = _media_type(PurePosixPath(path).name)
+  return (_text_payload(raw, path, media_type) if textual else None), media_type
+
+
+def _text_payload(raw: bytes, path: str, media_type: str) -> dict | None:
+  try:
+    content = raw.decode("utf-8")
+  except UnicodeDecodeError:
+    return None
+  return {"path": path, "content": content, "mime_type": media_type, "revision": hashlib.sha256(raw).hexdigest()}
+
+
+def _media_type(name: str) -> tuple[str, bool]:
+  """A file's media type by its name, and whether it is shown as text."""
+  media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+  textual = (
     media_type.startswith("text/")
     or media_type in TEXT_MEDIA_TYPES
-    or target.suffix.lower() in TEXT_SUFFIXES
-    or target.name.lower() in TEXT_NAMES
-  ):
-    try:
-      with target.open("rb") as handle:
-        raw = handle.read(READ_MAX + 1)
-      if len(raw) > READ_MAX:
-        raise OverflowError("File is too large to open in this workspace.")
-      return {
-        "path": path,
-        "content": raw.decode("utf-8"),
-        "mime_type": media_type,
-        "revision": hashlib.sha256(raw).hexdigest(),
-      }, media_type
-    except UnicodeDecodeError:
-      pass
-  return None, media_type
+    or PurePosixPath(name).suffix.lower() in TEXT_SUFFIXES
+    or name.lower() in TEXT_NAMES
+  )
+  return media_type, textual
 
 
 # What an open of the final name may fail with when there is no plain file
