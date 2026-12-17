@@ -67,6 +67,7 @@ def test_lightweight_sample_reads_cgroup_procs(tmp_path):
   sample = oom.lightweight_process_sample(
     proc_root=proc_root, cgroup_root=cgroup_root,
   )
+  assert sample is not None
   by_pid = {p["pid"]: p for p in sample["processes"]}
   assert by_pid[7]["name"] == "backend"
   assert by_pid[9]["rss_bytes"] == 250 * oom._PAGE_SIZE
@@ -93,3 +94,24 @@ def test_capture_event_shape(monkeypatch):
   assert event["kills_since_last"] == 1
   assert event["likely_victims"] == [{"pid": 2, "name": "agent", "rss_bytes": 9}]
   assert event["cgroup"] == {"current_bytes": 1}
+
+
+def test_unreadable_membership_is_not_an_empty_cgroup(tmp_path):
+  pre = {"processes": [{"pid": 7}]}
+
+  def victims():
+    post = oom.lightweight_process_sample(proc_root=tmp_path, cgroup_root=tmp_path)
+    return oom._vanished_processes(pre, post)
+
+  assert victims() == []
+  (tmp_path / "cgroup.procs").write_text("bad\n")
+  assert victims() == []
+  (tmp_path / "cgroup.procs").write_text("")
+  assert victims() == [{"pid": 7}]
+
+
+def test_pid_with_unavailable_rss_is_still_present(tmp_path):
+  pre = {"processes": [{"pid": 7}, {"pid": 9}]}
+  (tmp_path / "cgroup.procs").write_text("7\n")
+  post = oom.lightweight_process_sample(proc_root=tmp_path, cgroup_root=tmp_path)
+  assert oom._vanished_processes(pre, post) == [{"pid": 9}]
