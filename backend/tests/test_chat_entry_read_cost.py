@@ -207,6 +207,31 @@ def test_detail_history_with_many_goals_reads_transcript_only_once(
   assert {call.args[1].goal_id for call in spy.call_args_list} == {"goal-5"}
 
 
+def test_detail_history_never_reads_native_handoffs_of_finished_goals(
+  client, auth, db, monkeypatch,
+):
+  """Each finished Goal on the page skips the chat-wide native progress reads."""
+  from app import chat_handoffs
+  messages = [{
+    "role": "assistant", "content": f"Answer {i}",
+    "ts": 1787486401000 + i * 10000,
+  } for i in range(4)]
+  chat_id = _new_chat(client, auth, messages)
+  for i in range(4):
+    _run(
+      db, chat_id, run_id=f"run-{i}", goal_id=f"goal-{i}",
+      start=i * 10, end=i * 10 + 5,
+    )
+  native = Mock(wraps=chat_handoffs.native_goal_handoffs)
+  monkeypatch.setattr(chat_handoffs, "native_goal_handoffs", native)
+  response = client.get(f"/api/chats/{chat_id}?compact=true&limit=200", headers=auth)
+  assert response.status_code == 200, response.text
+  summaries = [goal["id"] for message in response.json()["messages"]
+               for goal in message.get("goal_summaries", ())]
+  assert summaries == ["goal-0", "goal-1", "goal-2", "goal-3"]
+  assert native.call_count == 0
+
+
 def test_cold_runtime_with_an_open_card_never_reads_transcript(
   client, auth, db,
 ):
