@@ -298,9 +298,16 @@ test('an open Goal label in the foot has a height limit and scrolls inside itsel
 })
 
 test('an open wait in the foot keeps its line on top while the details scroll', () => {
-  assert.match(ruleBody('.chat__foot .chat__wait-card--expanded'), /overflow:\s*clip/)
-  const line = ruleBody('.chat__foot .chat__wait-card--expanded > .chat__wait-line')
+  assert.match(ruleBody('.chat__foot .chat__waits > .chat__wait-card--expanded'), /overflow:\s*clip/)
+  const line = ruleBody('.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line')
   assert.match(line, /position:\s*sticky/)
   assert.match(line, /top:\s*0/)
   assert.match(line, /background:\s*var\(--surface\)/)
+})
+
+// In the grouped list the Handoffs summary is the pinned line; a wait line
+// pinned beside it would cover its collapse control (Review Bot, PR #2671).
+test('only the ungrouped stack pins an open wait line', () => {
+  assert.doesNotMatch(css, /\.chat__foot \.chat__wait-card--expanded > \.chat__wait-line\s*\{/)
+  assert.doesNotMatch(css, /\.chat__handoff-group[^{]*\.chat__wait-line\s*\{[^}]*position:\s*sticky/)
 })

@@ -4719,12 +4719,15 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 /* An open wait taller than the stack keeps its own line (what it waits for, the
    chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
-   hidden, so the card does not become the scroller the line sticks to. */
-.chat__foot .chat__wait-card--expanded {
+   hidden, so the card does not become the scroller the line sticks to. Only in
+   the ungrouped stack (cards are its direct children): in the grouped list the
+   Handoffs summary is the line pinned on top, and a wait line pinned beside it
+   would paint over its collapse control. */
+.chat__foot .chat__waits > .chat__wait-card--expanded {
   overflow: clip;
 }
 
-.chat__foot .chat__wait-card--expanded > .chat__wait-line {
+.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line {
   position: sticky;
   top: 0;
   z-index: 1;

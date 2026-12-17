@@ -152,8 +152,11 @@
   background: var(--border);
 }
 
+/* The row wraps: with native sharing and unpublished edits it holds Publish
+   update, Share link, Copy link and Stop, wider than the card on a phone. */
 .sas__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 18px;
 }
