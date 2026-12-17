@@ -5130,6 +5130,7 @@ def test_hash_only_lock_update_needs_no_image_from_preview_to_boot(
   plan.pop("repo")
   record = pu.prepare_reviewed_update(**plan, repo=platform)
   assert record["requires_image"] is False
+  assert pu.restart_swaps_prepared_update()
 
   # The outgoing server swaps it in and the same image boots the new source.
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is True
@@ -6803,6 +6804,23 @@ def _prepare_package_update(platform: Path, origin: Path) -> dict:
   _local_commit(platform, edits={"backend/app/late.py": "LATE = 1\n"})
   (platform / "backend/app/local.py").write_text("LOCAL = 'in progress'\n")
   return record
+
+
+def test_a_restart_installs_a_prepared_image_update_once_its_image_runs(clone_env):
+  """Until its image runs, a replacement is owed and a restart installs
+  nothing. Once it runs, the next boot swaps the update in, and on a work
+  branch that boot refuses (every boot, as restart admission must foresee)."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+
+  assert not pu.restart_swaps_prepared_update()
+  _boot_image(record["target"])
+  assert pu.restart_swaps_prepared_update()
+
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  with pytest.raises(pu.BootTransactionError):
+    pu.settle_prepared_update_for_this_image(platform)
+  assert pu.read_prepared_update()["state"] == "prepared"
 
 
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:

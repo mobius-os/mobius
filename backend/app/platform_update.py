@@ -4400,6 +4400,18 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
   _record_update_activation(repo, record["prepared"], record["target"])
 
 
+def restart_swaps_prepared_update() -> bool:
+  """Whether the next restart installs a prepared update: one that needs no new
+  image is swapped in at shutdown (``swap_in_prepared_update``), and one whose
+  image is already running by that image's boot
+  (``settle_prepared_update_for_this_image``)."""
+  record = read_prepared_update()
+  return bool(
+    record is not None and record["state"] == "prepared"
+    and (not record["requires_image"] or frozen_image_sha() == record["target"])
+  )
+
+
 def swap_in_prepared_update(
   *, cutover: bool, repo: Path = PLATFORM_REPO,
 ) -> bool:
