@@ -9,7 +9,8 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
-  changeSentence, changeSpan, changeWhat, groupByDay, historyDay, historyViewer, undoChange, undoQuestion, whoName,
+  changeSentence, changeSpan, changeWhat, followProjectChanges, groupByDay, historyDay, historyViewer, undoChange, undoQuestion,
+  whoName,
 } from '../projectHistory.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
@@ -110,6 +111,28 @@ test('the confirmation says what goes back, and names a file changed since that 
   assert.equal(deleted.message, 'old-ideas.md comes back as it was.')
   const none = undoQuestion({ ...RUN_CHANGE, files: [RUN_CHANGE.files[1]] }, OWNER)
   assert.deepEqual(none, { title: 'This change can’t be undone', message: 'faq.md (Ben, 10:42) changed since.', confirmLabel: null })
+  const folder = status => undoQuestion({ ...entry({ folder: true, status }), files: [file({ path: 'notes', folder: true, status, undoable: false })] }, OWNER)
+  assert.equal(folder('renamed').message, 'A folder’s new name stays: rename it back in Files.')
+  assert.equal(folder('deleted').message, 'Nothing in this folder was kept, so it can’t come back.', 'a delete is not called a rename')
+})
+
+test('a burst of file changes reads History again once, after it settles', async () => {
+  const target = new EventTarget()
+  const announce = projectId => target.dispatchEvent(Object.assign(new Event('mobius:project-change'), { detail: { projectId } }))
+  let reads = 0
+  const stop = followProjectChanges(target, 'p1', () => { reads += 1 }, { wait: 5 })
+  for (let index = 0; index < 30; index += 1) announce('p1')
+  announce('p2')
+  assert.equal(reads, 0, 'not once per file')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(reads, 1)
+  announce('p1')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(reads, 2, 'a later change reads again')
+  announce('p1')
+  stop()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(reads, 2, 'nothing after it stops following')
 })
 
 test('undo asks first and sends nothing when cancelled', async () => {

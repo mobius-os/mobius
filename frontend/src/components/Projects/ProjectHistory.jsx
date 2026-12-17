@@ -6,7 +6,7 @@
    are the sidebar's (Drawer.css), its header and banner the file pane's, its
    diffs those Changes shows (ProjectChangeDiff.jsx); Undo asks in Möbius's
    confirmation. */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { HISTORY_PAGE, listChanges, readChange, undoChangeFiles } from '../../api/projectHistory.js'
@@ -14,7 +14,7 @@ import { confirmDialog } from '../../lib/confirmDialog.js'
 import { formatTime } from '../../lib/dateTimeFormat.js'
 import { gitStatusPresentation } from '../../lib/projectGit.js'
 import {
-  changeSentence, changeWhat, changeWhen, groupByDay, undoChange, undoPlan,
+  changeSentence, changeWhat, changeWhen, followProjectChanges, groupByDay, undoChange, undoPlan,
 } from '../../lib/projectHistory.js'
 import DiffView from '../DiffView/DiffView.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
@@ -46,17 +46,15 @@ export function historyChangeQuery(projectId, entryId) {
 
 /** Reads History again whenever the project's files change, whoever changed
  *  them: the owner's event stream (Shell.jsx) and a member's change stream
- *  (lib/projectLive.js) both announce it as `mobius:project-change`. */
+ *  (lib/projectLive.js) both announce it as `mobius:project-change`; a burst
+ *  of them is one read (followProjectChanges). */
 export function useHistoryFollowsChanges(projectId, active) {
   const queryClient = useQueryClient()
   useEffect(() => {
     if (!active || typeof window === 'undefined') return undefined
-    const onChange = event => {
-      if (String(event.detail?.projectId) !== String(projectId)) return
+    return followProjectChanges(window, projectId, () => {
       void queryClient.invalidateQueries({ queryKey: historyKey(projectId) })
-    }
-    window.addEventListener('mobius:project-change', onChange)
-    return () => window.removeEventListener('mobius:project-change', onChange)
+    })
   }, [active, projectId, queryClient])
 }
 
@@ -157,26 +155,33 @@ export function HistoryChange({ projectId, entryId, viewer, canEdit, compact = f
   const [busy, setBusy] = useState(false)
   useEffect(() => { setChangedPath(null); setError('') }, [entryId])
   const change = query.data
+  // Undo's button leaves when it lands, so focus moves on: to Load latest
+  // when nothing was undone, else to this change, which becomes the undo's.
+  const sectionRef = useRef(null)
+  const loadLatestRef = useRef(null)
+  useEffect(() => { if (changedPath != null) loadLatestRef.current?.focus({ preventScroll: true }) }, [changedPath])
 
   async function undo() {
-    setBusy(true)
     setError('')
     try {
       const outcome = await undoChange({
         change,
         viewer,
         confirm: confirmDialog,
-        send: body => undoChangeFiles(projectId, change.id, body),
+        // Busy once confirmed: while it asks, Cancel hands focus back to Undo.
+        send: body => { setBusy(true); return undoChangeFiles(projectId, change.id, body) },
       })
       if (outcome.status === 'cancelled') return
+      // Read again behind the result rather than before it.
       const id = String(projectId)
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: historyKey(projectId) }),
-        queryClient.invalidateQueries({ queryKey: ['projects', 'files', id] }),
-        queryClient.invalidateQueries({ queryKey: ['projects', 'git', id] }),
-      ])
+      void queryClient.invalidateQueries({ queryKey: historyKey(projectId) })
+      void queryClient.invalidateQueries({ queryKey: ['projects', 'files', id] })
+      void queryClient.invalidateQueries({ queryKey: ['projects', 'git', id] })
       if (outcome.status === 'changed') setChangedPath(outcome.path || '')
-      else onUndone?.(outcome)
+      else {
+        sectionRef.current?.focus({ preventScroll: true })
+        onUndone?.(outcome)
+      }
     } catch (cause) {
       setError(cause?.message || 'Couldn’t undo this change.')
     } finally {
@@ -220,7 +225,7 @@ export function HistoryChange({ projectId, entryId, viewer, canEdit, compact = f
               <span>Nothing was undone.</span>
             </div>
             <div>
-              <button type="button" onClick={() => { setChangedPath(null); void query.refetch() }}>Load latest</button>
+              <button type="button" ref={loadLatestRef} onClick={() => { setChangedPath(null); void query.refetch() }}>Load latest</button>
             </div>
           </div>
         )}
@@ -234,9 +239,9 @@ export function HistoryChange({ projectId, entryId, viewer, canEdit, compact = f
     )
   }
   return (
-    <section className="project-finder project-finder--in-project project-history" aria-label={change ? changeSentence(change, viewer) : 'Change'}>
+    <section ref={sectionRef} tabIndex={-1} className="project-finder project-finder--in-project project-history" aria-label={change ? changeSentence(change, viewer) : 'Change'}>
       <div className="project-finder__body">
-        <div className="project-finder__pane" aria-live="polite">{pane}</div>
+        <div className="project-finder__pane">{pane}</div>
       </div>
     </section>
   )

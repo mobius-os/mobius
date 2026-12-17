@@ -126,9 +126,11 @@ export function undoQuestion(change, viewer) {
   const before = formatTime(change.first_at)
   const all = n === 2 ? 'Both' : `All ${n}`
   if (n === 0) {
+    // Only a folder: renamed, or deleted with no file History knew in it.
+    const deleted = (change.files || []).some(file => file.folder && file.status === 'deleted')
     return {
       title: 'This change can’t be undone',
-      message: 'A folder’s new name stays: rename it back in Files.',
+      message: deleted ? 'Nothing in this folder was kept, so it can’t come back.' : 'A folder’s new name stays: rename it back in Files.',
       confirmLabel: null,
     }
   }
@@ -163,6 +165,25 @@ export function undoQuestion(change, viewer) {
     return { title, message, confirmLabel: 'Undo' }
   }
   return { title, message: `${all} files go back to how they were before ${before}.`, confirmLabel: 'Undo' }
+}
+
+/** Calls `onChange` once a burst of `mobius:project-change` events for
+ *  `projectId` on `target` settles into one read: an agent's step announces
+ *  each file it writes, and a member's stream each change of a batch at once,
+ *  while History reads every page it shows and the opened change's diffs.
+ *  Returns the unsubscribe. */
+export function followProjectChanges(target, projectId, onChange, { wait = 400 } = {}) {
+  let timer = null
+  const listener = event => {
+    if (String(event?.detail?.projectId) !== String(projectId) || timer != null) return
+    timer = setTimeout(() => { timer = null; onChange() }, wait)
+  }
+  target.addEventListener('mobius:project-change', listener)
+  return () => {
+    clearTimeout(timer)
+    timer = null
+    target.removeEventListener('mobius:project-change', listener)
+  }
 }
 
 /** Ask, then undo the files that can go back, each only while it still holds

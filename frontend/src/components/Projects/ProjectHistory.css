@@ -12,6 +12,8 @@
 .project-history__day:first-of-type,
 .project-history__day:first-of-type > .drawer__label { margin-top: 0; }
 
+/* Focus lands on the change after Undo (never by Tab): no ring round the pane. */
+.project-history:focus { outline: none; }
 .project-history__change { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 4px 12px 28px; }
 .project-history__file + .project-history__file { margin-top: 16px; padding-top: 4px; border-top: 1px solid var(--border-light); }
 .project-history__file-head { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 2px; }
