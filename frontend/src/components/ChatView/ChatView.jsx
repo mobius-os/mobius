@@ -2166,10 +2166,12 @@ export default function ChatView({
         const endingGoal = goalPresentationRef.current
         // Goal status and pending rows both belong to durable server truth at
         // this boundary, so either condition earns one terminal reconcile.
-        // A Stop reads the held queue itself once the run is confirmed idle;
-        // a refetch now could overwrite the partial it is about to promote.
-        if (endingGoal || (pendingQueue.pendingMessagesRef.current.length > 0
-          && !handlingStopRef.current)) {
+        // A Stop reads the held queue and the Goal itself once the run is
+        // confirmed idle (it pauses the Goal); a refetch now could overwrite
+        // the partial it is about to promote, and would show the stopped run
+        // still open, bringing the turn, and Stop, back until the run closes.
+        if (!handlingStopRef.current
+          && (endingGoal || pendingQueue.pendingMessagesRef.current.length > 0)) {
           fetchMessages({ force: true, authoritative: true })
         }
         setPinnedSettleSeq(seq => seq + 1)
@@ -2409,6 +2411,10 @@ export default function ChatView({
   const processedExternalSignalRef = useRef(effectiveRunSignal)
   const externalReconcileInFlightRef = useRef(false)
   const externalClaimedRunRef = useRef(false)
+  // A run's end signal drained while a Stop was in flight: the Stop read only
+  // the runtime for it, so handleStop reads the saved transcript once the run
+  // is confirmed closed.
+  const runEndedDuringStopRef = useRef(false)
   const reconcileExternalActivity = useCallback(async () => {
     // A retained surface from the other workspace world is layout state, not a
     // second chat runtime. Its visible twin owns fetch/stream reconciliation.
@@ -2432,6 +2438,7 @@ export default function ChatView({
         // settles, a detail read would still show the stopped run open (its
         // runner closes it later) and bring the turn, and Stop, back.
         if (handlingStopRef.current) {
+          if (delta.finished) runEndedDuringStopRef.current = true
           await reconcileRuntimeState()
           continue
         }
@@ -5065,6 +5072,7 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    runEndedDuringStopRef.current = false
     const stoppedTurnOwner = streamTurnOwnerRef.current
     setStopInFlight(true)
     try {
@@ -5077,6 +5085,8 @@ export default function ChatView({
       let stoppedCleanly = false
       // The latest runtime read after a Stop request that carried the queue.
       let serverQueue = null
+      // That read showed the run closed, not just its runner gone.
+      let runClosed = false
       const requestStopOnce = async () => {
         const stopRes = await fetch(apiUrl('/api/chat/stop'), {
           method: 'POST',
@@ -5115,12 +5125,14 @@ export default function ChatView({
           // it from the read that confirms the stop, so the block returns
           // there, not briefly at the previous site.
           // Still closing past the reads: stopped all the same, the site not taken.
-          if (data?.running === false && !closing && !chatIdStaleRef.current) applyOwnerProjection(data)
+          runClosed = data?.running === false && !closing
+          if (runClosed && !chatIdStaleRef.current) applyOwnerProjection(data)
           return {
             failed: false, running: data?.running,
             pending: data?.pending_messages, revision: data?.pending_revision,
           }
         } catch {
+          runClosed = false
           return { failed: true, running: null }
         }
       }
@@ -5199,6 +5211,12 @@ export default function ChatView({
       // the next render mirrors the state.
       sendingRef.current = false
       onStreamEnd?.({ continues: false })
+      // The run's end signal came while Stop confirmed, and Stop read only the
+      // runtime for it: take the saved reply now that the run is closed. A run
+      // still closing announces its end again when it closes.
+      if (runEndedDuringStopRef.current && runClosed && !chatIdStaleRef.current) {
+        await fetchMessages({ force: true, authoritative: true })
+      }
     } finally {
       handlingStopRef.current = false
       setStopInFlight(false)

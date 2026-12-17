@@ -98,6 +98,10 @@ const runStream = () => eventStream(controller => {
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 })
 
+// `?goal=1`: the chat carries an active Goal, as a Goal chat does through its turns.
+const goal = { id: 'goal-notes', revision: 1, objective: 'Publish the release notes', status: 'active',
+  resumable: false, handoff: { kind: 'automatic', reason: 'helpers' }, plan: null }
+
 // While a stopped run's row is still open, a read returns its reply as saved
 // so far, as the server persists it.
 const shownMessages = () => (stopping
@@ -108,7 +112,7 @@ const detail = () => ({
   offset: 0, total: shownMessages().length,
   run_id: running ? runId : null, run_status: running ? 'running' : null,
   runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
-  active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
 })
@@ -182,10 +186,11 @@ window.turn = {
     changed()
   },
   // The stopped run's close: its partial reply saved, the block site moved
-  // to it (a bump), then the run's end on the system stream.
-  stopped() {
+  // to it (a bump), then the run's end on the system stream. `saved` is the
+  // reply the close persists, when it differs from what the stream showed.
+  stopped(saved = reply) {
     messages.push({ role: 'assistant', id: runId, ts: Math.max(Date.now() - 1000, startedAt), run_ended_ts: Date.now(),
-      blocks: reply ? [{ type: 'text', content: reply }] : [] })
+      blocks: saved ? [{ type: 'text', content: saved }] : [] })
     blockRunId = runId
     requestsVersion += 1
     running = false

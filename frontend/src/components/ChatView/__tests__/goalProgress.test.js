@@ -164,8 +164,8 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatView,
-    /if \(endingGoal \|\| \(pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
-    'the existing authoritative refresh owns completed versus paused Goal status',
+    /if \(!handlingStopRef\.current\s*&& \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
+    'the existing authoritative refresh owns completed versus paused Goal status, except while a Stop runs: it pauses the Goal itself',
   )
   assert.match(
     chatView,
