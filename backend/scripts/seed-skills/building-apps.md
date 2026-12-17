@@ -389,6 +389,16 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **A model provider (models in the picker for every chat and agent).**
+  `"model_provider"` declares one HTTPS provider, its vault key and its models;
+  the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
+  `"runtime_models": true` when the app learns of models while running (a
+  fine-tune that finished, a model the owner types in): it then adds or removes
+  them with `PATCH /api/auth/providers/app-<id>/runtime-models`
+  (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
+  (`{"models": [rows]}`), using its own token, without an update. Rows follow
+  the same rules as the manifest's `models`; the endpoint, key and
+  `default_model` stay the declared ones.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
