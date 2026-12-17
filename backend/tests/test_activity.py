@@ -442,6 +442,31 @@ def test_read_events_archive_with_counter_suffix():
   assert sorted(e["app_id"] for e in events) == [1, 2]
 
 
+@pytest.mark.parametrize("damaged", [b"null", b"[]", b'{"value":"\xff"}'])
+def test_activity_skips_damaged_records_before_and_after_rotation(damaged):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  old = now - timedelta(days=activity.ROTATION_DAYS + 1)
+  event = {"ev": "app_open", "ts": old.isoformat(), "slug": "old"}
+  path.write_bytes(damaged + b"\n" + json.dumps(event).encode() + b"\n")
+
+  assert activity.log_event("app_open", slug="new")
+  assert [line["slug"] for line in _read_lines()] == ["new"]
+  events = activity.read_events(old, datetime.now(timezone.utc))
+  assert [line["slug"] for line in events] == ["old", "new"]
+
+
+@pytest.mark.parametrize("damaged", [b"true", b"\xff"])
+def test_activity_read_keeps_events_on_both_sides_of_damage(damaged):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  event = json.dumps({"ev": "app_open", "ts": now.isoformat()}).encode()
+  path.write_bytes(b"\n".join([event, damaged, event]) + b"\n")
+  assert len(list(activity.read_events(now, now))) == 2
+
+
 def test_read_events_skips_malformed_lines():
   """A corrupt JSON line in the middle must not block the rest from
   yielding."""
