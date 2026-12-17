@@ -1,6 +1,7 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
+import { DownloadCircle, Reload } from '@openai/apps-sdk-ui/components/Icon'
 import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
 import { containerVersionIdentity, platformVersionIdentity } from '../../lib/platformVersionIdentity.js'
@@ -161,7 +162,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         </div>
       </div>
       <div className="settings-list platform-updates">
-        <div className="settings-item platform-updates__row">
+        <div className="settings-item settings-item--icon-row platform-updates__row">
+          <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
             <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
@@ -260,7 +262,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
           {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
         </div>
-        <div className="settings-item platform-updates__row">
+        <div className="settings-item settings-item--icon-row platform-updates__row">
+          <span className="settings-item__icon" aria-hidden="true"><Reload width={18} height={18} /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Restart</span>
             <span className="settings-item__sub settings-item__sub--wrap">Briefly pauses active chats</span>

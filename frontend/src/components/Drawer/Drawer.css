@@ -998,7 +998,7 @@
 .drawer__item--projects,
 .drawer__item--settings {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* Desktop's collapsed rail and expanded drawer are two presentations of the
