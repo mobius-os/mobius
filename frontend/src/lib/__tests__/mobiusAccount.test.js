@@ -19,6 +19,8 @@ import {
   mergeDeployments,
   mobiusAccessRequest,
   parseDeploymentMetrics,
+  resourceSummary,
+  deploymentMeterPercent,
   parseIdentity,
   parseRailway,
   railwayAccountChanged,
@@ -294,4 +296,22 @@ test('deployments in flight are followed live, and only running ones can be open
   assert.deepEqual(deploymentPresentation({ status: 'ready', current_step: 'Ready' }), { label: 'Active', detail: '', tone: 'success' })
   assert.equal(deploymentPresentation({ status: 'error' }).detail, 'This deployment needs your attention.')
   assert.equal(deploymentPresentation({ status: 'paused' }).label, 'paused')
+})
+
+
+test('deployment meters require a known positive capacity and measured percentage', () => {
+  assert.equal(deploymentMeterPercent('55%', '4 GB'), 55)
+  assert.equal(deploymentMeterPercent('0%', '2 vCPU'), 0)
+  assert.equal(deploymentMeterPercent('150%', '4 GB'), 100)
+  assert.equal(deploymentMeterPercent('55%', ''), null)
+  assert.equal(deploymentMeterPercent('55%', '0 GB'), null)
+  assert.equal(deploymentMeterPercent('', '4 GB'), null)
+  assert.equal(deploymentMeterPercent('unknown', '4 GB'), null)
+})
+
+test('resource summary leaves out the account-reported disk size, which live storage metrics already cover', () => {
+  assert.equal(
+    resourceSummary({ cpu: '2', memory_mb: 4096, volume_size_mb: 5000, plan: 'pro' }),
+    '2 vCPU · 4096 MB RAM',
+  )
 })

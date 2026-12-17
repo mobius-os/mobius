@@ -1217,6 +1217,37 @@ test('legacy set() keeps an exact {synced}/{queued} shape over a dead-lettered w
   assert.equal(await s.pendingCount(), 0)
 })
 
+test('a cancelled save waiting behind another edit cannot supersede the queued value', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  const controller = new AbortController()
+  const first = s.durableWrite('note.json', { n: 1 })
+  const second = s.durableWrite('note.json', { n: 2 }, { signal: controller.signal })
+  controller.abort()
+  await assert.rejects(second, { name: 'AbortError' })
+  assert.equal((await first).durability, 'queued')
+  assert.deepEqual(await s.get('note.json'), { n: 1 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 1 })
+})
+
+test('a cancelled save does not dispatch after waiting for storage availability', async () => {
+  const { server } = freshEnv()
+  const controller = new AbortController()
+  globalThis.indexedDB = {
+    open() {
+      controller.abort()
+      throw new DOMException('unavailable', 'InvalidStateError')
+    },
+  }
+  const s = await newStorage()
+  const write = s.durableWrite('cancelled.json', { n: 1 }, { signal: controller.signal })
+  await assert.rejects(write, { name: 'AbortError' })
+  assert.equal(server.serverHas('cancelled.json'), false)
+})
+
 test('durableWrite resolves synced only after an accepted server write', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
@@ -1366,6 +1397,33 @@ test('more than 200 unhandled conflicts remain durable for replay', async () => 
   await waitFor(() => replayed.size === 205)
   assert.equal(replayed.has('many-conflicts/0.json'), true)
   assert.equal(replayed.has('many-conflicts/204.json'), true)
+})
+
+test('conflict context size counts JSON bytes, including multibyte values', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  const exact = 'é'.repeat(32_767) // two bytes each, plus the JSON quotes
+  await s.durableWrite('exact.json', { n: 1 }, { conflictContext: exact })
+  await assert.rejects(
+    s.durableWrite('over.json', { n: 2 }, { conflictContext: exact + 'a' }),
+    /64 KiB/,
+  )
+  assert.equal(await s.pendingCount(), 1)
+  assert.equal(await s.get('over.json'), null)
+})
+
+test('coalescing keeps separate writes when only the UTF-8 batch exceeds 64 KiB', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  for (const n of [1, 2]) {
+    await s.durableWrite('notes.json', { n }, {
+      conflictContext: { n, text: '🌍'.repeat(8_200) },
+    })
+  }
+  assert.equal(await s.pendingCount(), 2)
+  assert.deepEqual(await s.get('notes.json'), { n: 2 })
 })
 
 test('oversized combined conflict context retains separate writes and the newest refusal', async () => {
