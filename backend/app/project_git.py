@@ -345,6 +345,25 @@ def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[by
   return content, mode == b"100755"
 
 
+def committed_files(root: Path, paths: list[str], max_bytes: int) -> dict[str, bytes]:
+  """The content in the last commit of each of ``paths`` (relative to the
+  project root) that it holds as a regular file of at most ``max_bytes``."""
+  context = _discover(root)
+  if context is None:
+    return {}
+  found = {}
+  for path in paths:
+    try:
+      content, _executable = _committed_file(
+        context, path if context.scope == "." else f"{context.scope}/{path}", max_bytes,
+      )
+    except GitProjectError:
+      continue
+    if content is not None:
+      found[path] = content
+  return found
+
+
 def unstage(root: Path, paths: list[str]) -> None:
   """Take ``paths`` out of Git's index, back to the last commit's entries,
   so a discarded file is not left staged."""

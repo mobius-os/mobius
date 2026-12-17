@@ -65,7 +65,8 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from app import (
-  line_merge, project_autobuild, project_history, project_scan, project_versions, project_writes, settled, storage_io,
+  line_merge, project_autobuild, project_direct_edits, project_history, project_scan, project_versions, project_writes,
+  settled, storage_io,
 )
 from app.config import get_settings
 
@@ -1079,16 +1080,19 @@ def session_open(chat_id: str) -> bool:
 
 @contextlib.asynccontextmanager
 async def session(chat_id: str) -> AsyncIterator[Workspace | None]:
-  """Around one agent run: prepare the workspace (or nothing for a project
-  only the owner works on), take in what changed since the last run, follow
-  background writes, and publish what is left at the end. A shared project
-  whose workspace cannot be prepared fails the run rather than letting the
-  agent work in the project folder (or, short of disk space, waits for it)."""
+  """Around one agent run: prepare the workspace, take in what changed since
+  the last run, follow background writes, and publish what is left at the
+  end. A shared project whose workspace cannot be prepared fails the run
+  rather than letting the agent work in the project folder (or, short of disk
+  space, waits for it). In a project only the owner works on there is no
+  workspace: the agent writes the folder, and History follows it there
+  (``project_direct_edits.owner_agent_run``)."""
   _in_use[chat_id] = _in_use.get(chat_id, 0) + 1  # before any await: reclaim_idle decides on the same loop
   try:
     ws = await prepare(chat_id)
     if ws is None:
-      yield None
+      async with project_direct_edits.owner_agent_run(chat_id):
+        yield None
       return
     _active[chat_id] = ws
     with contextlib.suppress(OSError):

@@ -1,10 +1,11 @@
 """A project's History: one list of changes, each of which can be undone.
 
 These hold how changes become History entries as they land (one person's
-typing in one file, one agent run, one multi-file save, one direct-edit scan,
-a rename or a folder delete), that History outlives the bounded change log
-and keeps the versions it names, what a member may see, and undo: all of a
-change's chosen files back in one transaction, never over an edit made since.
+typing in one file, one agent run, also one in a project only the owner works
+on, one multi-file save, one direct-edit scan, a rename or a folder delete),
+that History outlives the bounded change log and keeps the versions it names,
+what a member may see, and undo: all of a change's chosen files back in one
+transaction, never over an edit made since.
 """
 
 from __future__ import annotations
@@ -439,6 +440,262 @@ def test_a_deleted_folder_lists_the_files_history_knew_and_undo_brings_them_back
   root = _root(db, project_id)
   assert (root / "notes" / "a.md").read_text() == "a\n" and (root / "notes" / "sub" / "b.md").read_text() == "b\n"
   assert not (root / "notes" / "gone.md").exists()
+
+
+# -- the owner's agent in a project of her own -----------------------------------------
+
+@pytest.fixture
+def solo_runs():
+  """Runs of the owner's agent in projects nobody else works on, followed
+  from scratch for each test."""
+  yield
+  project_direct_edits._agent_watches.clear()
+  project_direct_edits._agent_caches.clear()
+
+
+def _solo_run(project_id, chat_id, *steps):
+  """One run of the agent in ``chat_id``: each step changes the folder (or
+  does anything else a tool might), then the step is looked at."""
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      assert ws is None  # no copy: the agent writes the folder itself
+      for step in steps:
+        await asyncio.to_thread(step)
+        await project_direct_edits.agent_step(project_id, chat_id)
+  asyncio.run(run())
+
+
+def test_the_owners_agent_run_in_her_own_project_is_one_change(client, auth, db, solo_runs):
+  project_id = _project(client, auth, "Mine")
+  v1 = _save(client, auth, project_id, "notes.md", "one\n", None)
+  root = _root(db, project_id)
+  (root / "old.md").write_text("old\n")  # never through Möbius: no version of it is kept
+  chat_id = _agent_chat(db, project_id, "Tidy the notes")
+
+  def first():
+    (root / "notes.md").write_text("one\ntwo\n")
+    (root / "new.md").write_text("new\n")
+
+  def second():
+    (root / "old.md").unlink()
+    (root / "notes.md").write_text("one\ntwo\nthree\n")
+
+  _solo_run(project_id, chat_id, first, second)
+  run, _saved = _history(client, auth, project_id)
+  assert (run["actor_key"], run["display_name"], run["agent_of"]) == (f"agent:{chat_id}", "Tidy the notes", "owner")
+  files = {f["path"]: f for f in _change(client, auth, project_id, run["id"])["files"]}
+  assert {path: f["status"] for path, f in files.items()} == {
+    "new.md": "added", "notes.md": "modified", "old.md": "deleted",
+  }
+  assert (files["notes.md"]["before_revision"], files["notes.md"]["after_revision"]) == (
+    v1, _rev("one\ntwo\nthree\n"),
+  )
+  # Nothing was copied up front: a version from before that was never kept is
+  # named, and undo leaves it out.
+  assert files["notes.md"]["undoable"] and files["new.md"]["undoable"]
+  assert (files["old.md"]["before_revision"], files["old.md"]["undoable"]) == (_rev("old\n"), False)
+  assert _undo(client, auth, project_id, _change(client, auth, project_id, run["id"]), ["notes.md", "new.md"]).status_code == 200
+  assert (root / "notes.md").read_text() == "one\n" and not (root / "new.md").exists()
+
+  _solo_run(project_id, chat_id, lambda: (root / "notes.md").write_text("again\n"))
+  assert [e["file_count"] for e in _history(client, auth, project_id)] == [1, 2, 3, 1]
+  assert not project_direct_edits._agent_watches  # followed only while it runs
+
+
+def test_her_own_saves_and_edits_between_runs_are_never_her_agents(client, auth, db, solo_runs):
+  project_id = _project(client, auth, "Mine")
+  root = _root(db, project_id)
+  (root / "draft.md").write_text("hers\n")  # before any run
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  def step():
+    (root / "agent.md").write_text("the agent's\n")
+    _save(client, auth, project_id, "saved.md", "saved in the browser\n", None)
+
+  _solo_run(project_id, chat_id, step)
+  (root / "draft.md").write_text("hers, edited between runs\n")
+  _solo_run(project_id, chat_id, lambda: (root / "agent.md").write_text("the agent's, again\n"))
+
+  second, first, saved = _history(client, auth, project_id)
+  assert (saved["actor_key"], saved["path"]) == ("owner", "saved.md")
+  assert first["agent_of"] == second["agent_of"] == "owner"
+  assert [f["path"] for f in _change(client, auth, project_id, first["id"])["files"]] == ["agent.md"]
+  [file] = _change(client, auth, project_id, second["id"])["files"]
+  assert (file["path"], file["before_revision"]) == ("agent.md", _rev("the agent's\n"))
+
+
+def test_a_files_version_from_before_the_run_comes_from_the_last_commit(client, auth, db, solo_runs):
+  import subprocess
+  project_id = _project(client, auth, "Mine")
+  root = _root(db, project_id)
+  (root / "plan.md").write_text("committed\n")
+  (root / "todo.md").write_text("committed\n")
+  git = ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.com"]
+  subprocess.run([*git, "init", "-q"], check=True)
+  subprocess.run([*git, "add", "plan.md", "todo.md"], check=True)
+  subprocess.run([*git, "commit", "-qm", "start"], check=True)
+  (root / "todo.md").write_text("changed since the commit\n")
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  def step():
+    (root / "plan.md").write_text("the agent's plan\n")
+    (root / "todo.md").write_text("the agent's list\n")
+
+  _solo_run(project_id, chat_id, step)
+  [run] = _history(client, auth, project_id)
+  change = _change(client, auth, project_id, run["id"])
+  files = {f["path"]: f for f in change["files"]}
+  assert files["plan.md"]["undoable"] and files["plan.md"]["kept"]
+  assert not files["todo.md"]["kept"]  # the commit does not hold what it held before
+  assert _undo(client, auth, project_id, change, ["plan.md"]).status_code == 200
+  assert (root / "plan.md").read_text() == "committed\n"
+
+
+def test_a_runs_steps_refresh_screens_and_its_end_rebuilds_results(client, auth, db, solo_runs, monkeypatch):
+  from app import project_feed
+  rebuilt = []
+  monkeypatch.setattr(project_feed, "_source_changed", rebuilt.append)
+  monkeypatch.setattr(project_feed, "_deliver", lambda callback, *args: callback(*args))
+  project_id = _project(client, auth, "Mine")
+  root = _root(db, project_id)
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id):
+      (root / "index.html").write_text("<h1>Half done</h1>\n")
+      await project_direct_edits.agent_step(project_id, chat_id)
+      assert rebuilt == []
+      (root / "index.html").write_text("<h1>Done</h1>\n")  # its last step, not looked at yet
+  asyncio.run(run())
+  assert rebuilt == [project_id]
+  [run_entry] = _history(client, auth, project_id)
+  [file] = _change(client, auth, project_id, run_entry["id"])["files"]
+  assert file["after_revision"] == _rev("<h1>Done</h1>\n")
+
+
+def test_over_the_file_cap_a_run_only_refreshes_screens(client, auth, db, solo_runs, monkeypatch):
+  from app import project_scan, project_watch
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 2)
+  project_watch.reset_for_tests()
+  project_id = _project(client, auth, "Big")
+  root = _root(db, project_id)
+  for name in ("a.md", "b.md", "c.md"):
+    (root / name).write_text("x\n")
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id):
+      (root / "a.md").write_text("edited\n")
+      assert await project_direct_edits.agent_step(project_id, chat_id) is False
+      await project_watch._look(project_id, chat_id)
+  try:
+    asyncio.run(run())
+  finally:
+    project_watch.reset_for_tests()
+  assert _history(client, auth, project_id) == []
+  db.expire_all()
+  assert db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").count() == 1
+
+
+def test_a_project_walking_too_many_ignored_files_only_refreshes_screens(client, auth, db, solo_runs, monkeypatch):
+  from app import project_scan
+  monkeypatch.setattr(project_scan, "MAX_WALKED", 4)
+  project_id = _project(client, auth, "Logs")
+  root = _root(db, project_id)
+  (root / ".gitignore").write_text("*.log\n")
+  for index in range(5):
+    (root / f"{index}.log").write_text("x\n")  # never project files, still walked
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id):
+      (root / "a.md").write_text("edited\n")
+      assert await project_direct_edits.agent_step(project_id, chat_id) is False
+  asyncio.run(run())
+  assert _history(client, auth, project_id) == []
+
+
+def test_a_run_joining_one_under_way_starts_after_its_baseline(client, auth, db, solo_runs, monkeypatch):
+  import time
+  taking = project_direct_edits.take_baseline
+  monkeypatch.setattr(project_direct_edits, "take_baseline", lambda watch: (time.sleep(0.3), taking(watch)))
+  project_id = _project(client, auth, "Mine")
+  root = _root(db, project_id)
+  first, second = (_agent_chat(db, project_id, title) for title in ("First", "Second"))
+  joined = asyncio.Event()
+
+  async def first_run():
+    async with project_direct_edits.owner_agent_run(first):
+      await joined.wait()
+
+  async def second_run():
+    await asyncio.sleep(0.05)  # once the first run is taking the baseline
+    async with project_direct_edits.owner_agent_run(second):
+      (root / "second.md").write_text("the second run's\n")
+      await project_direct_edits.agent_step(project_id, second)
+    joined.set()
+
+  async def both():
+    await asyncio.gather(first_run(), second_run())
+  asyncio.run(both())
+  [entry] = _history(client, auth, project_id)
+  assert entry["actor_key"] == f"agent:{second}"
+  assert [f["path"] for f in _change(client, auth, project_id, entry["id"])["files"]] == ["second.md"]
+
+
+def test_a_stopped_run_still_records_its_last_edits_and_is_followed_no_more(client, auth, db, solo_runs, monkeypatch):
+  project_id = _project(client, auth, "Mine")
+  root = _root(db, project_id)
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  async def run():
+    async with agent_workspaces.session(chat_id):
+      (root / "half.md").write_text("half done\n")
+      await asyncio.sleep(3600)  # stopped here
+
+  async def stop():
+    task = asyncio.ensure_future(run())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+  asyncio.run(stop())
+  [entry] = _history(client, auth, project_id)
+  assert [f["path"] for f in _change(client, auth, project_id, entry["id"])["files"]] == ["half.md"]
+  assert not project_direct_edits._agent_watches
+
+  # Stopped again during its last scan: nothing is recorded then, but the
+  # watch still goes, so edits between runs never reach the next one's entry.
+  scanning = asyncio.Event()
+
+  async def stuck_scan(*_args, **_kwargs):
+    scanning.set()
+    await asyncio.sleep(3600)
+  monkeypatch.setattr(project_direct_edits, "_scan_logged", stuck_scan)
+
+  async def stop_twice():
+    async def run_again():
+      async with agent_workspaces.session(chat_id):
+        await asyncio.sleep(3600)
+    task = asyncio.ensure_future(run_again())
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await scanning.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+  asyncio.run(stop_twice())
+  assert not project_direct_edits._agent_watches
+
+
+def test_an_agent_in_a_shared_project_is_never_followed_in_the_folder(client, auth, db, solo_runs):
+  project_id = _project(client, auth)
+  _member(client, auth, project_id)
+  chat_id = _agent_chat(db, project_id, "Project agent")
+
+  async def run():
+    async with project_direct_edits.owner_agent_run(chat_id):
+      assert not project_direct_edits._agent_watches
+      assert await project_direct_edits.agent_step(project_id, chat_id) is False
+  asyncio.run(run())
 
 
 # -- keeping History -------------------------------------------------------------------

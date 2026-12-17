@@ -12,6 +12,11 @@ of at the next full sweep. Where file events are unavailable it falls back
 to rescanning every ``SCAN_S``, recording a change once it looked the same
 on two scans in a row (a file being written settles first).
 
+In a project nobody else works on, the owner's agent writes the folder
+itself. While one of its runs is under way the same scan follows the folder
+after each tool step and credits what it finds to that run
+(``owner_agent_run``, at the end of this module).
+
 A scan and its record happen under the project's source lock. Every other
 writer writes and records its change under that same lock, so a scan never
 mistakes their edits for direct ones: by the time it runs they are in the
@@ -40,20 +45,27 @@ every version stays kept), but it is not prevented.
 
 Cheap and bounded: one watch per shared project, of the project's files
 (``project_scan.scan``), hashing only files whose size or modification time
-changed. Projects nobody else works on are never watched.
+changed. A project nobody else works on is scanned only while its owner's
+agent runs there, and never on file events.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import logging
+import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from sqlalchemy import func
 
-from app import edit_clashes, fs_locks, line_merge, models, project_history, project_scan, project_versions, settled
+from app import (
+  edit_clashes, fs_locks, line_merge, models, project_git, project_history, project_scan, project_versions, settled,
+)
 from app.database import SessionLocal
 from app.project_files import MOVED_OR_DELETED as _MOVED_OR_DELETED
 from app.timeutil import now_naive_utc
@@ -77,6 +89,20 @@ RETRY_S = SCAN_S
 
 DIRECT_ACTOR = "owner"
 DIRECT_NAME = "Owner (direct edit)"
+
+
+@dataclass(frozen=True)
+class _Author:
+  """Who the edits a scan finds are credited to, and how they are recorded."""
+  actor_key: str
+  display_name: str
+  origin: project_history.Origin = project_history.Origin()
+  # False for an agent's step mid-run: it refreshes screens, and results
+  # rebuild once the run ends (``append_project_change``).
+  builds: bool = True
+
+
+_DIRECT = _Author(DIRECT_ACTOR, DIRECT_NAME)
 
 
 @dataclass
@@ -104,6 +130,14 @@ class _Watch:
   # the write paths only as scans account for them) what a file held.
   recorded_through: int = 0
   task: asyncio.Task | None = None
+  # Followed for the owner's agent runs in a project nobody else works on
+  # (``owner_agent_run``), not for a shared project: every edit is the
+  # owner's (no clash to tell anyone of), and its Git is hers to read.
+  solo: bool = False
+  # Those runs, by chat: whom each one's edits are credited to; and whether
+  # the first one's baseline is taken (or given up), for a run joining it.
+  runs: dict[str, _Author] = field(default_factory=dict)
+  started: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 _watches: dict[str, _Watch] = {}
@@ -131,14 +165,19 @@ def _scan(watch: _Watch) -> _Observed | None:
     rules = project_scan.IgnoreRules.for_root(watch.root)
   except OSError:
     return None  # an unreadable .gitignore: which files count is unknown
-  result = project_scan.scan(watch.root, rules, watch.cache)
+  # A project nobody else works on is scanned after every tool step of its
+  # agent, so its walk is bounded too: past it, the scan is partial.
+  result = project_scan.scan(
+    watch.root, rules, watch.cache, max_entries=project_scan.MAX_WALKED if watch.solo else None,
+  )
   if "" in result.unread:
     return None  # the folder itself is missing or unreadable: nothing is known
   if not result.complete:
     if not watch.partial:
       log.warning(
-        "project %s has over %s files; its direct edits are not recorded until it has fewer",
+        "project %s has over %s files%s; its direct edits are not recorded until it has fewer",
         watch.project_id, project_scan.MAX_TRACKED_FILES,
+        f" (or {project_scan.MAX_WALKED} files and folders, ignored ones included)" if watch.solo else "",
       )
     watch.partial = True
     return None
@@ -231,17 +270,19 @@ def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
 
 
 def _record(
-  watch: _Watch, changes: dict[str, str | None],
-) -> tuple[list[int], dict[str, str | None]]:
+  watch: _Watch, changes: dict[str, str | None], author: _Author,
+) -> tuple[list[int], dict[str, str | None], list[tuple[str, str]]]:
   """Record the direct edits the change log does not already account for,
   keeping each version, and any edit of someone else's they replaced.
-  Returns the recorded change ids and every change now accounted for (at the
+  Returns the recorded change ids; every change now accounted for (at the
   revision it was accounted at), for the caller to remember once this
-  returns. The edits of one scan are one change in History. The caller
-  holds the project's source lock."""
+  returns; and, in a solo project, each recorded file whose version from
+  before the store does not hold, with that revision. The edits of one scan
+  are one change in History. The caller holds the project's source lock."""
   from app.project_activity import append_project_change
   clashes: list[dict] = []
   handled: dict[str, str | None] = {}
+  unkept: list[tuple[str, str]] = []
   with SessionLocal() as db:
     rows = []
     history: list[project_history.FileChange] = []
@@ -261,23 +302,41 @@ def _record(
         db, project_id=watch.project_id,
         kind="path_deleted" if revision is None else "file_saved", path=path,
         revision=revision, base_revision=watch.known.get(path),
-        actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
+        actor_key=author.actor_key, display_name=author.display_name, builds=author.builds,
       )
       rows.append(row)
-      history.append(project_history.FileChange(
-        path=path, before=_held_before(watch, path, previous), after=revision, change_id=row.id,
-      ))
+      before = _held_before(watch, path, previous)
+      history.append(project_history.FileChange(path=path, before=before, after=revision, change_id=row.id))
+      if watch.solo:
+        if before is not None and not project_versions.holds(watch.project_id, before):
+          unkept.append((path, before))
+        continue
       clash = _replaced_edit(db, watch, path, previous, revision) if revision is not None else None
       if clash is not None:
         clashes.append(clash)
     project_history.record(
-      db, watch.project_id, history, actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME, at=now_naive_utc(),
+      db, watch.project_id, history, actor_key=author.actor_key, display_name=author.display_name,
+      at=now_naive_utc(), origin=author.origin,
     )
     db.commit()
     ids = [row.id for row in rows]
   for clash in clashes:
     edit_clashes.record_clash(**clash)
-  return ids, handled
+  return ids, handled, unkept
+
+
+def _keep_committed(watch: _Watch, versions: list[tuple[str, str]]) -> None:
+  """Keep each file's version from before where the project's last commit
+  holds exactly that (as it does for most files an agent edits), so undoing
+  the change can put it back. Any other stays unkept: undo names it and
+  leaves it as it is."""
+  committed = project_git.committed_files(
+    watch.root, [path for path, _revision in versions], project_versions.MAX_VERSION_BYTES,
+  )
+  for path, revision in versions:
+    content = committed.get(path)
+    if content is not None and project_versions.revision_of(content) == revision:
+      project_versions.keep(watch.project_id, content)
 
 
 def _replaced_edit(
@@ -338,13 +397,15 @@ def _keeps_edit(base: bytes, edited: bytes, written: bytes) -> bool:
   return bool(added) and added <= kept
 
 
-async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
-  """Record the settled direct edits since the last scan; returns how many.
+async def scan_once(watch: _Watch, *, quiet: bool = False, author: _Author = _DIRECT) -> int:
+  """Record the settled direct edits since the last scan, credited to
+  ``author``; returns how many.
 
   ``quiet`` means the files just went quiet after a burst of file events, so
   every change found is settled; otherwise a change must look the same on two
   scans in a row."""
   watch.progressed = False
+  unkept: list[tuple[str, str]] = []
   async with fs_locks.source_dir_lock(str(watch.root)):
     observed = await settled.run_settled(_scan, watch)
     if observed is None:
@@ -378,7 +439,7 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
     # paths accounted for while ``known`` still holds the old ones.
     batch = dict(sorted(ready.items(), key=lambda item: (item[1] is None, item[0]))[:MAX_CHANGES_PER_SCAN])
     watch.behind = True
-    ids, handled = await settled.run_settled(_record, watch, batch)
+    ids, handled, unkept = await settled.run_settled(_record, watch, batch, author)
     for path, revision in handled.items():
       watch.seen.pop(path, None)
       if revision is None:
@@ -392,15 +453,18 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
     from app.routes.projects import _publish_change_rows
     with SessionLocal() as db:
       _publish_change_rows(db, watch.project_id, ids)
+  if unkept:
+    # Off the source lock: Git is read once the edits are recorded.
+    await settled.run_settled(_keep_committed, watch, unkept)
   return len(ids)
 
 
-async def _scan_logged(watch: _Watch, *, quiet: bool) -> None:
+async def _scan_logged(watch: _Watch, *, quiet: bool, author: _Author = _DIRECT) -> None:
   """Scan until the watch has caught up or a pass makes no progress; a scan
   that fails is tried again after ``RETRY_S``."""
   try:
     while True:
-      await scan_once(watch, quiet=quiet)
+      await scan_once(watch, quiet=quiet, author=author)
       if not watch.behind or not watch.progressed:
         return
   except asyncio.CancelledError:
@@ -509,3 +573,123 @@ async def supervise_shared_projects() -> None:
     except Exception:
       log.exception("could not follow shared projects")
     await asyncio.sleep(SHARED_PROJECTS_CHECK_S)
+
+
+# -- the owner's agent in a project nobody else works on ---------------------------
+#
+# There her agent writes the project's folder itself (only a shared project's
+# agents work in a copy, ``agent_workspaces``), so while one of its runs is
+# under way the same watch follows the folder, with no file events: a baseline
+# when the run starts, a scan after each of its tool steps (``agent_step``,
+# from ``project_watch``) and a last one when it ends. What they find, less what
+# the change log already accounts for (her saves in the browser meanwhile), is
+# credited to that run, one History entry per run. Nothing is copied up front:
+# the version a file held before the run is kept only where the project's last
+# commit holds it (``_keep_committed``). Measured limits, by design:
+#
+# - her own editor's or terminal's writes during a run are credited to the run;
+# - runs of two chats at once in one project share the watch, and a scan
+#   credits what it finds to the chat whose step asked for it (the run that ends
+#   for the last scan), so an edit can land in the other run's entry;
+# - a process the run leaves behind that writes after its last scan is not
+#   recorded, nor is anything over the scan's file cap (``project_scan``).
+
+# Projects whose file revisions are remembered between runs, so a run's
+# baseline rereads only what changed since the last.
+AGENT_CACHES = 8
+
+_agent_watches: dict[str, _Watch] = {}
+_agent_caches: OrderedDict[str, project_scan.RevisionCache] = OrderedDict()
+
+
+def _solo_project(chat_id: str) -> tuple[str, Path, str] | None:
+  """(project id, folder, agent name) when ``chat_id`` is an agent's chat in
+  a project nobody else works on, whose agents run unconfined
+  (``project_agent_access.role_for``); else None."""
+  from app import project_agent_access
+  from app.routes.projects import _project_root
+  with SessionLocal() as db:
+    chat = db.get(models.Chat, chat_id) if chat_id else None
+    project = db.get(models.Project, chat.project_id) if chat is not None and chat.project_id else None
+    if project is None or project.deleted_at is not None or project_agent_access.role_for(db, project) is not None:
+      return None
+    return str(project.id), _project_root(project), chat.title or "Project agent"
+
+
+@contextlib.asynccontextmanager
+async def owner_agent_run(chat_id: str):
+  """Around one agent run: in a project nobody else works on, record its
+  edits to the folder in History as they happen (see above). Following the
+  folder never fails the run: a watch that cannot start records nothing."""
+  watch, starts = None, False
+  try:
+    found = await asyncio.to_thread(_solo_project, chat_id)
+  except Exception:
+    found = None
+    log.warning("could not tell whether chat %s works in a project alone", chat_id, exc_info=True)
+  if found is not None:
+    project_id, root, name = found
+    author = _Author(
+      f"agent:{chat_id}", name, builds=False,
+      origin=project_history.Origin(agent_of="owner", group_key=f"run:{chat_id}:{uuid.uuid4().hex}"),
+    )
+    watch = _agent_watches.get(project_id)
+    starts = watch is None
+    if starts:
+      watch = _agent_watches[project_id] = _Watch(
+        project_id, root, _agent_caches.pop(project_id, None) or project_scan.RevisionCache(), solo=True,
+      )
+    watch.runs[chat_id] = author  # a run joining one under way shares its baseline
+  try:
+    if starts:
+      await _start(watch)
+    elif watch is not None:
+      await watch.started.wait()  # its agent edits nothing before the baseline
+    yield
+  finally:
+    if watch is not None:
+      await _leave(watch, chat_id, author)
+
+
+async def _start(watch: _Watch) -> None:
+  """Take the run's baseline before the agent can edit anything: an edit
+  made first would be taken for how the files were. Under the source lock,
+  as every scan is, so another run's step waits for it."""
+  try:
+    async with fs_locks.source_dir_lock(str(watch.root)):
+      await settled.run_settled(take_baseline, watch)
+  except Exception:
+    log.warning("could not start following project %s; its first usable scan starts it",
+                watch.project_id, exc_info=True)
+  finally:
+    watch.started.set()
+
+
+async def _leave(watch: _Watch, chat_id: str, author: _Author) -> None:
+  # The run's last edits, and what its tools left running wrote meanwhile;
+  # the run's results rebuild on them.
+  try:
+    await _scan_logged(watch, quiet=True, author=dataclasses.replace(author, builds=True))
+  finally:
+    # Even when the run is cancelled again meanwhile: a watch left behind
+    # would credit edits made between runs to the next one.
+    if watch.runs.get(chat_id) is author:
+      del watch.runs[chat_id]
+    if not watch.runs and _agent_watches.get(watch.project_id) is watch:
+      del _agent_watches[watch.project_id]
+      _agent_caches[watch.project_id] = watch.cache
+      while len(_agent_caches) > AGENT_CACHES:
+        _agent_caches.popitem(last=False)
+
+
+async def agent_step(project_id: str, chat_id: str) -> bool:
+  """After a tool step in ``chat_id``: record what its run changed in the
+  project's folder. False when no complete scan follows the project for
+  that chat (no run of it is followed, or the project is over the file cap),
+  so the caller only tells screens that something changed."""
+  watch = _agent_watches.get(project_id)
+  author = watch.runs.get(chat_id) if watch is not None else None
+  if author is None:
+    return False
+  await _scan_logged(watch, quiet=True, author=author)
+  return watch.baseline and not watch.partial

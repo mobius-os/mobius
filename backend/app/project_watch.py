@@ -10,6 +10,9 @@ paths, sizes and times only) moved since the last look, one change-log row
 ``agent_edited`` is recorded for the project. That row wakes every follower
 (``project_feed``) and reaches the owner's screens as a file change; it never
 rebuilds results, which wait for the turn's end (``agent_run_completed``).
+In a project nobody else works on, the look is instead a scan that records
+each file the run changed, for History (``project_direct_edits.agent_step``);
+the fingerprint is the fallback when no such scan follows the project.
 
 A look taken while a tool runs is no baseline: the files may already hold
 that tool's edit. So no look is taken at a tool's start, and the first look
@@ -84,7 +87,10 @@ def _start_look(project_id: str, chat_id: str) -> None:
 
 
 async def _look(project_id: str, chat_id: str) -> None:
+  from app import project_direct_edits
   try:
+    if await project_direct_edits.agent_step(project_id, chat_id):
+      return  # recorded file by file; those rows wake every follower
     await asyncio.to_thread(look, project_id, chat_id)
   except Exception:
     log.warning("could not look at project %s", project_id, exc_info=True)

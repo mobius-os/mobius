@@ -13,7 +13,8 @@ part. The rules:
   becoming excluded never deletes anything.
 - A scan tracks at most ``MAX_TRACKED_FILES`` files. Beyond it the scan is
   partial (``complete`` is False), and a partial scan never implies that a
-  file was deleted.
+  file was deleted. A scan may also bound the files and folders it walks,
+  excluded ones included (``max_entries``); past that it is partial too.
 - A file or folder the scan could not read is unknown, never deleted
   (``Scan.gone``).
 """
@@ -37,6 +38,9 @@ EXCLUDED = project_copies.EXCLUDED - {".mobius"}
 
 MAX_FILE_BYTES = workspace_files.WRITE_MAX
 MAX_TRACKED_FILES = 2000
+# The most files and folders, ignored ones included, a bounded scan looks
+# at (``scan``'s ``max_entries``).
+MAX_WALKED = 10 * MAX_TRACKED_FILES
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,7 @@ class IgnoreRules:
   Nested ``.gitignore`` files are not read."""
 
   def __init__(self, text: str = ""):
+    self.text = text
     self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
     for raw in text.splitlines():
       line = raw.rstrip()
@@ -167,18 +172,25 @@ def included(path: str, rules: IgnoreRules) -> bool:
 
 
 class RevisionCache:
-  """Remembers file revisions by (size, mtime) so a scan rereads only what
-  changed. One per root; bounded by the tracked-file cap."""
+  """What scans of one root found, so the next does only the work that
+  changed: each file's revision by (size, mtime), rereading only a file
+  whose size or time moved, and whether each path the walk met takes part,
+  judged again only for a new path or new rules. Bounded by the tracked-file
+  cap and ``MAX_JUDGED``."""
+
+  MAX_JUDGED = MAX_WALKED
 
   def __init__(self):
     self._known: dict[str, tuple[int, int, str]] = {}
+    self._judged: dict[str, bool] = {}
+    self._judged_by: str | None = None
 
-  def revision(self, path: str, target: Path, stat: os.stat_result) -> str | None:
+  def revision(self, path: str, target: str, stat: os.stat_result) -> str | None:
     key = (stat.st_size, stat.st_mtime_ns)
     known = self._known.get(path)
     if known is not None and known[:2] == key:
       return known[2]
-    revision = workspace_files.file_revision(target)
+    revision = workspace_files.file_revision(Path(target))
     if revision is not None:
       self._known[path] = (*key, revision)
     return revision
@@ -187,9 +199,25 @@ class RevisionCache:
     for path in set(self._known) - set(paths):
       self._known.pop(path, None)
 
+  def judgements(self, rules: IgnoreRules) -> dict[str, bool]:
+    """Whether each path the last scan met takes part (a folder's key ends
+    in "/"), when it used these rules; else nothing is known."""
+    return self._judged if rules.text == self._judged_by else {}
 
-def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None) -> Scan:
-  """Every included file under ``root`` with its revision."""
+  def judged(self, rules: IgnoreRules, judged: dict[str, bool]) -> None:
+    """Remember what a scan judged: only the paths it met, so a path gone
+    since is forgotten, and at most ``MAX_JUDGED`` of them (a followed
+    folder full of files the rules leave out is judged anew each time)."""
+    self._judged, self._judged_by = judged, rules.text
+
+
+def scan(
+  root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None, *,
+  max_entries: int | None = None,
+) -> Scan:
+  """Every included file under ``root`` with its revision. With
+  ``max_entries``, a walk that meets more files and folders than that
+  (excluded ones too) is cut short, as at the tracked-file cap."""
   rules = rules if rules is not None else IgnoreRules.for_root(root)
   files: dict[str, str] = {}
   oversized: set[str] = set()
@@ -205,19 +233,27 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
     # A missing (or unreachable) root is not an observation that every file
     # is gone: nothing under it is known.
     return Scan({}, frozenset(), True, frozenset({""}), frozenset({""}))
-  stack = [root]
+  # Whether each path takes part, judged once per path while the rules stay
+  # the same (``RevisionCache.judgements``).
+  known = cache.judgements(rules) if cache is not None else {}
+  judged: dict[str, bool] = {}
+  walked = 0
+  stack = [(os.fspath(root), "")]  # a folder, and its project-relative path
   while stack and complete:
-    folder = stack.pop()
+    folder, relative = stack.pop()
     try:
       children = sorted(os.scandir(folder), key=lambda entry: entry.name)
     except OSError:
-      relative = folder.relative_to(root).as_posix()
-      relative = "" if relative == "." else relative
       unread.add(relative)  # everything under it is unknown
       unread_folders.add(relative)
       continue
+    prefix = relative + "/" if relative else ""
     for entry in children:
-      path = Path(entry.path).relative_to(root).as_posix()
+      walked += 1
+      if max_entries is not None and walked > max_entries:
+        complete = False
+        break
+      path = prefix + entry.name
       try:
         if entry.is_symlink():
           continue
@@ -227,12 +263,21 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         unread.add(path)  # not even its kind is known: it may be a folder
         unread_folders.add(path)
         continue
-      if is_folder:
-        # Prune whole excluded folders (node_modules, .git, ignored builds).
-        if eligible(path + "/x") and not rules.ignores(path + "/x"):
-          stack.append(Path(entry.path))
+      if not is_folder and not is_file:
         continue
-      if not is_file or not included(path, rules):
+      key = path + "/" if is_folder else path
+      takes_part = known.get(key)
+      if takes_part is None:
+        # A folder is followed unless excluded whole (node_modules, .git,
+        # ignored builds).
+        takes_part = included(path + "/x" if is_folder else path, rules)
+      if len(judged) < RevisionCache.MAX_JUDGED:
+        judged[key] = takes_part
+      if is_folder:
+        if takes_part:
+          stack.append((entry.path, path))
+        continue
+      if not takes_part:
         continue
       try:
         stat = entry.stat(follow_symlinks=False)
@@ -246,7 +291,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         complete = False
         break
       try:
-        revision = (cache.revision(path, Path(entry.path), stat) if cache is not None
+        revision = (cache.revision(path, entry.path, stat) if cache is not None
                     else workspace_files.file_revision(Path(entry.path)))
       except OSError:
         revision = None
@@ -258,7 +303,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         files[path] = revision
         if stat.st_mode & 0o111:
           executable.add(path)
-  if cache is not None and complete:
-    cache.retain(files)
+  if cache is not None:
+    cache.judged(rules, judged)
+    if complete:
+      cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
               frozenset(executable))
