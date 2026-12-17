@@ -64,7 +64,11 @@ class AutoUpdateSchedule(BaseModel):
       return data
     days = data["weekdays"]
     rest = {key: value for key, value in data.items() if key != "weekdays"}
-    return {**rest, "weekday": min(days)} if isinstance(days, list) and days else rest
+    if not isinstance(days, list) or not days:
+      return rest
+    if not all(type(day) is int and 0 <= day <= 6 for day in days):
+      raise ValueError("invalid saved weekdays")
+    return {**rest, "weekday": min(days)}
 
   @field_validator("timezone")
   @classmethod

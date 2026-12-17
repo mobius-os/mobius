@@ -5,11 +5,13 @@ hour, a missed run is caught up only shortly after, and turning the schedule
 off means nothing is ever due.
 """
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 
+from app import platform_auto_update as record
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot, latest_slot, next_slot
 
 BERLIN = "Europe/Berlin"
@@ -112,6 +114,24 @@ def test_other_choices_saved_by_earlier_versions_are_ignored_and_keep_it_on():
 
   assert schedule.enabled is True
   assert not hasattr(schedule, "on_conflict")
+
+
+@pytest.mark.parametrize("saved", [None, [], "broken"])
+def test_non_object_record_reads_as_off_and_can_be_replaced(tmp_path, saved):
+  path = tmp_path / "auto.json"
+  path.write_text(json.dumps(saved))
+  assert not record.view(path)["schedule"]["enabled"]
+  record.save_schedule(_weekly(), path)
+  assert record.read_state(path)["schedule"] == _weekly()
+
+
+@pytest.mark.parametrize("days", [[1, None], [2, 9]])
+def test_invalid_legacy_weekdays_do_not_start_an_update(tmp_path, days):
+  path = tmp_path / "auto.json"
+  path.write_text(json.dumps({"schedule": {"enabled": True, "weekdays": days}, "last_run": None}))
+  state = record.read_state(path)
+  assert not state["schedule"].enabled
+  assert "last_run" in state
 
 
 def test_several_weekdays_saved_by_earlier_versions_read_as_the_first():

@@ -145,6 +145,8 @@ def read_state(path: Path | None = None) -> dict:
     raw = json.loads((path or STATE_PATH).read_text())
   except (OSError, ValueError):
     return {"schedule": AutoUpdateSchedule()}
+  if not isinstance(raw, dict):
+    return {"schedule": AutoUpdateSchedule()}
   try:
     schedule = AutoUpdateSchedule.model_validate(raw.get("schedule") or {})
   except ValidationError:
