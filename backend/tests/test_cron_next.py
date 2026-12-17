@@ -154,6 +154,15 @@ def test_plain_lines_follow_the_wall_clock_of_the_servers_zone_through_a_clock_c
   assert fire("0 9 * * *", utc(2026, 10, 24, 12, 0), belgrade) == utc(2026, 10, 25, 8, 0)
 
 
+@pytest.mark.parametrize(("after", "line", "expected"), [
+  # Chatham skips from 02:44 to 03:45 in spring and repeats from 02:45 in autumn.
+  (utc(2026, 9, 26, 13, 30), "50 3 * * *", utc(2026, 9, 26, 14, 5)),
+  (utc(2026, 4, 4, 13, 30), "50 2 * * *", utc(2026, 4, 4, 14, 5)),
+])
+def test_plain_lines_find_the_partial_hour_after_a_clock_change(after, line, expected):
+  assert fire(line, after, ZoneInfo("Pacific/Chatham")) == expected
+
+
 def test_the_zone_decides_the_calendar_day_not_utc():
   auckland = ZoneInfo("Pacific/Auckland")
   # 22:00 UTC on the 8th is already the 9th, 11:00, in Auckland (UTC+13 in summer).
