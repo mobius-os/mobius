@@ -5,7 +5,8 @@ import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
-import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
+import { forgetKeptFileDrafts, keptFileTextToCopy } from '../../lib/projectFileDrafts.js'
+import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -37,6 +38,17 @@ function adoptHandedAccess(projectId) {
   } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
 
+// The text a guest still has unsaved: what the open editors hold, and file
+// typing kept in this tab (lib/projectFileDrafts.js) that none holds, such as
+// a file not reopened since a reload. An Instructions draft and a file's
+// typing can be for the same file, so each is told apart by its label too.
+const unsavedKeyOf = entry => `${entry.label}\u0000${entry.path}`
+function unsavedTextToCopy() {
+  const open = unsavedTextSnapshot()
+  const held = new Set(open.map(unsavedKeyOf))
+  return [...open, ...keptFileTextToCopy().filter(entry => !held.has(unsavedKeyOf(entry)))]
+}
+
 function releaseSplash() {
   const splash = document.getElementById('splash')
   if (!splash) return
@@ -50,17 +62,17 @@ function releaseSplash() {
 export function UnsavedTextToCopy({ drafts, onDone }) {
   const [copied, setCopied] = useState('')
   async function copy(entry) {
-    try { await navigator.clipboard.writeText(entry.text); setCopied(entry.path) } catch { setCopied('') }
+    try { await navigator.clipboard.writeText(entry.text); setCopied(unsavedKeyOf(entry)) } catch { setCopied('') }
   }
   return (
     <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
       <h2 id="project-share-unsaved-title">Your unsaved text</h2>
       <p>This wasn’t saved before your access ended. Copy anything you want to keep: it’s gone once you leave this page.</p>
-      {drafts.map(entry => (
-        <div key={entry.path} className="project-share__unsaved-item">
-          <label htmlFor={`unsaved-${entry.path}`}>{entry.label} <code>{entry.path}</code></label>
-          <textarea id={`unsaved-${entry.path}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
-          <button type="button" onClick={() => void copy(entry)}>{copied === entry.path ? 'Copied' : 'Copy'}</button>
+      {drafts.map((entry, index) => (
+        <div key={unsavedKeyOf(entry)} className="project-share__unsaved-item">
+          <label htmlFor={`unsaved-${index}`}>{entry.label} <code>{entry.path}</code></label>
+          <textarea id={`unsaved-${index}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
+          <button type="button" onClick={() => void copy(entry)}>{copied === unsavedKeyOf(entry) ? 'Copied' : 'Copy'}</button>
         </div>
       ))}
       <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
@@ -76,8 +88,8 @@ export default function ProjectShare() {
   const [displayName, setDisplayName] = useState('')
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
-  // Unsaved Knowledge text the guest had typed when their session ended:
-  // the end screen shows it to copy, with no project data or access.
+  // Unsaved text the guest had typed when their session ended: the end
+  // screen shows it to copy, with no project data or access.
   const [leftBehind, setLeftBehind] = useState([])
 
   useEffect(() => {
@@ -89,6 +101,8 @@ export default function ProjectShare() {
         setEphemeralAuthSession(token, null)
         setPhase('workspace')
       } else {
+        // Typing kept in this tab outlives a reload of the end screen.
+        setLeftBehind(keptFileTextToCopy())
         setPhase('expired')
       }
     } else {
@@ -105,7 +119,7 @@ export default function ProjectShare() {
       // Taken before the project's screen goes, while its drafts still exist,
       // and only once: every request that meets the ended session reports it,
       // and a later report comes after the screen (and its drafts) are gone.
-      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
+      setLeftBehind(current => (current.length ? current : unsavedTextToCopy()))
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
@@ -132,6 +146,8 @@ export default function ProjectShare() {
         invite: secret, display_name: name,
       }), 'Invitation failed:')
       setEphemeralAuthSession(payload.access_token, null)
+      // A new guest in this tab: typing an earlier one kept here is not theirs.
+      forgetKeptFileDrafts()
       try { sessionStorage.setItem(sessionKey(payload.project.id), payload.access_token) } catch { /* tab remains usable */ }
       setProjectId(payload.project.id)
       setProjectSeed(payload.project)
@@ -151,6 +167,7 @@ export default function ProjectShare() {
       tone: 'danger',
     }))) return
     try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
+    setLeftBehind(unsavedTextToCopy())
     clearEphemeralAuthSession()
     setPhase('expired')
   }
@@ -179,7 +196,7 @@ export default function ProjectShare() {
         <p>Project access</p><h1>This session has ended</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
-      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => setLeftBehind([])} />}
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetKeptFileDrafts(); setLeftBehind([]) }} />}
     </main>
   )
 

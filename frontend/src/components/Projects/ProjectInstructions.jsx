@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { writeProjectFile } from '../../api/projectFiles.js'
-import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
+import { reportUnsavedText } from '../../lib/unsavedText.js'
 import './ProjectInstructions.css'
 
 // How long a 'Saved' note stays (ProjectSettings uses the same).
@@ -251,13 +251,13 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 export function useKeptDrafts(onDirtyChange, labelFor) {
   const [drafts, setDrafts] = useState({})
   // The same unsaved text, held outside the screen for a link guest whose
-  // session ends (lib/unsavedKnowledge.js): it is all they can still copy.
+  // session ends (lib/unsavedText.js): it is all they can still copy.
   const owner = useId()
   const unsavedText = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
     .map(path => ({ path, label: labelFor(path), text: drafts[path].text })))
   useEffect(() => {
-    reportUnsavedKnowledge(owner, JSON.parse(unsavedText))
-    return () => reportUnsavedKnowledge(owner, [])
+    reportUnsavedText(owner, JSON.parse(unsavedText))
+    return () => reportUnsavedText(owner, [])
   }, [owner, unsavedText])
   const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
     .map(path => [path, labelFor(path), drafts[path].pending === true]))

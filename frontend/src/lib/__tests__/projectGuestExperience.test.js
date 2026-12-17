@@ -59,7 +59,9 @@ const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModul
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
-const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { reportUnsavedText, unsavedTextSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedText.js')
+const { KEPT_FILE_DRAFTS_KEY, fileDraftKeeper } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
+const { beginEphemeralAuth } = await vite.ssrLoadModule('/src/api/client.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 const openChatEmbed = await chatEmbedDriver(vite)
@@ -275,13 +277,13 @@ test('leaving a link-shared project asks first: the invitation opened once', asy
 })
 
 test('unsaved Knowledge text is held by file, replaced on each report, and forgotten with []', () => {
-  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'one' }])
-  reportUnsavedKnowledge('b', [{ path: '.mobius/memory.md', label: 'Memory', text: 'notes' }])
-  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'two' }])
-  assert.deepEqual(unsavedKnowledgeSnapshot().map(entry => entry.text).sort(), ['notes', 'two'])
-  reportUnsavedKnowledge('a', [])
-  reportUnsavedKnowledge('b', [])
-  assert.deepEqual(unsavedKnowledgeSnapshot(), [])
+  reportUnsavedText('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'one' }])
+  reportUnsavedText('b', [{ path: '.mobius/memory.md', label: 'Memory', text: 'notes' }])
+  reportUnsavedText('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'two' }])
+  assert.deepEqual(unsavedTextSnapshot().map(entry => entry.text).sort(), ['notes', 'two'])
+  reportUnsavedText('a', [])
+  reportUnsavedText('b', [])
+  assert.deepEqual(unsavedTextSnapshot(), [])
 })
 
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
@@ -299,7 +301,7 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
   globalThis.sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) }
   globalThis.document = { getElementById: () => null }
   // The guest's Knowledge editor holds an unsaved draft when access is revoked.
-  reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+  reportUnsavedText('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
   const view = renderHook(() => ProjectShare())
   try {
     const all = () => elementsOf(view.result.current)
@@ -307,7 +309,7 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
     // The workspace goes, and with it the editor's report.
-    reportUnsavedKnowledge('guest-editor', [])
+    reportUnsavedText('guest-editor', [])
     view.rerender()
     assert.equal(all().some(element => element.type?.name === 'SharedProjectWorkspace'), false)
     const rescue = all().find(element => element.type === UnsavedTextToCopy)
@@ -327,5 +329,115 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
   } finally {
     view.unmount()
     Object.assign(globalThis, saved)
+  }
+})
+
+// A guest's browser tab on the owner's Möbius: its session pass and kept
+// typing in this tab's storage, the owner's own storage beside it.
+function installGuestTab({ pass = 'member-pass', path = '/shared/project/project-9' } = {}) {
+  const memory = () => {
+    const values = new Map()
+    return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) }
+  }
+  const listeners = new Map()
+  const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
+  globalThis.__shareSession = { cleared: 0, confirm: async () => true }
+  globalThis.window = {
+    location: { pathname: path, hash: '', search: '' },
+    history: { replaceState() {} },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: type => listeners.delete(type),
+    setTimeout() {},
+  }
+  globalThis.sessionStorage = memory()
+  globalThis.localStorage = memory()
+  if (pass) globalThis.sessionStorage.setItem('mobius:project-session:project-9', pass)
+  globalThis.document = { getElementById: () => null }
+  return {
+    listeners,
+    restore() {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete globalThis[name]
+        else globalThis[name] = value
+      }
+    },
+  }
+}
+
+function keepGuestTyping(path, content) {
+  const keeper = fileDraftKeeper('member:project-9')
+  keeper.note({ [path]: { content, baseline: '', revision: 'r1' } })
+  keeper.flush()
+}
+
+test('when a guest’s session ends, the end screen offers their file typing too, open or kept in the tab, and Done forgets it', () => {
+  // The project page runs as a link guest (App.jsx), so typing is kept in
+  // this tab, never in the owner's storage.
+  beginEphemeralAuth()
+  const tab = installGuestTab()
+  // Typing kept since a reload, in a file not reopened; and a file open now,
+  // whose kept copy is older than what its editor holds.
+  keepGuestTyping('notes/plan.md', 'my plan')
+  keepGuestTyping('open.md', 'older typing')
+  assert.equal(globalThis.localStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the open file' }])
+  const view = renderHook(() => ProjectShare())
+  try {
+    tab.listeners.get('mobius:ephemeral-auth-expired')()
+    reportUnsavedText('guest-finder', [])
+    view.rerender()
+    const rescue = () => elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
+    assert.deepEqual(rescue().props.drafts, [
+      { path: 'open.md', label: 'File', text: 'typing in the open file' },
+      { path: 'notes/plan.md', label: 'File', text: 'my plan' },
+    ])
+    rescue().props.onDone()
+    view.rerender()
+    assert.equal(rescue(), undefined)
+    assert.equal(globalThis.sessionStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  } finally {
+    view.unmount()
+    tab.restore()
+  }
+})
+
+test('a guest’s end screen reloaded still offers the file typing kept in the tab', () => {
+  beginEphemeralAuth()
+  const tab = installGuestTab({ pass: null })
+  keepGuestTyping('notes/plan.md', 'my plan')
+  const view = renderHook(() => ProjectShare())
+  try {
+    const rescue = elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
+    assert.deepEqual(rescue.props.drafts, [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  } finally {
+    view.unmount()
+    tab.restore()
+  }
+})
+
+test('an Instructions draft and a file’s typing for the same file are both offered, each with its own field', () => {
+  const markup = renderToStaticMarkup(React.createElement(UnsavedTextToCopy, {
+    drafts: [{ path: 'AGENTS.md', label: 'Instructions', text: 'rules' }, { path: 'AGENTS.md', label: 'File', text: 'file typing' }],
+    onDone() {},
+  }))
+  assert.match(markup, /for="unsaved-0"[\s\S]*id="unsaved-0"[^>]*>rules<[\s\S]*for="unsaved-1"[\s\S]*id="unsaved-1"[^>]*>file typing</)
+})
+
+test('a guest who leaves is offered the typing they had not saved', async () => {
+  beginEphemeralAuth()
+  const tab = installGuestTab()
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'last words' }])
+  const view = renderHook(() => ProjectShare())
+  try {
+    const workspace = elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace')
+    await workspace.props.exit.onClick()
+    await flush()
+    reportUnsavedText('guest-finder', [])
+    view.rerender()
+    const rescue = elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
+    assert.deepEqual(rescue.props.drafts, [{ path: 'open.md', label: 'File', text: 'last words' }])
+  } finally {
+    view.unmount()
+    tab.restore()
   }
 })

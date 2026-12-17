@@ -1,0 +1,201 @@
+/* The project file editor gives back typing it kept from before (a reload, a
+   closed project, a phone discarding the tab): as typing when the file has
+   not changed since, beside the newer version for a choice when it has. A
+   member's new role keeps the open file and its typing, and one who can no
+   longer edit keeps the text to copy, with nothing sent. (A plain text file:
+   a Markdown preview needs a DOM this suite does not have.) */
+import test, { after, beforeEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { QueryClient } from '@tanstack/react-query'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+import { QUERY_SHIM, HOOK_SHIM, elementsOf, flush, shimHooksFor } from './componentHooksHarness.mjs'
+
+const hooks = shimHooksFor({
+  '/components/Projects/ProjectFinder.jsx?hooks': {
+    './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
+    '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
+  },
+  '/hooks/useKeptFileDrafts.js': {},
+})
+
+const vite = await createSsrRenderServer({ plugins: [hooks] })
+const { default: ProjectFinder } = await vite.ssrLoadModule('/src/components/Projects/ProjectFinder.jsx?hooks')
+const { fileDraftKeeper, keptFileDraft } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
+const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
+const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
+after(() => vite.close())
+
+function memoryStorage() {
+  const values = new Map()
+  return {
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  }
+}
+
+const listeners = () => ({ addEventListener() {}, removeEventListener() {} })
+globalThis.window ??= globalThis
+globalThis.document ??= { ...listeners(), hidden: false, visibilityState: 'visible' }
+// The page's listeners, so a test can deliver a project change.
+const windowListeners = new Map()
+globalThis.window.addEventListener = (type, fn) => windowListeners.set(type, fn)
+globalThis.window.removeEventListener = (type, fn) => { if (windowListeners.get(type) === fn) windowListeners.delete(type) }
+
+const json = body => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
+
+// The project's files on its server: what a read answers and what saves sent.
+let server
+function fileSource({ id = 'project-1', readOnly = false, liveSync = false } = {}) {
+  return {
+    id,
+    readOnly,
+    liveSync,
+    changes: async () => json({ cursor: 1, changes: [] }),
+    filesKey: path => ['projects', 'files', 'project-1', path],
+    gitStatusKey: () => ['projects', 'git', 'project-1', 'status'],
+    gitDiffKey: path => ['projects', 'git', 'project-1', 'diff', path],
+    files: async () => json({ entries: [] }),
+    gitStatus: async () => json({ available: false }),
+    gitDiff: async () => json({ available: false }),
+    readFile: async path => { server.reads.push(path); return json(server.files[path]) },
+    ...(readOnly ? {} : {
+      writeFile: async (path, content, expected) => {
+        server.writes.push({ path, content, expected })
+        server.files[path] = { content, revision: `r${server.writes.length + 1}` }
+        return json(server.files[path])
+      },
+    }),
+    invalidate: async () => {},
+  }
+}
+
+beforeEach(() => {
+  globalThis.localStorage = memoryStorage()
+  server = { files: { 'notes.txt': { content: 'one\ntwo\n', revision: 'r1' } }, reads: [], writes: [] }
+  setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
+})
+
+function openFinder(source = fileSource()) {
+  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
+  const view = renderHook(next => ProjectFinder(next), props)
+  const all = () => elementsOf(view.result.current)
+  return {
+    view,
+    all,
+    rerender: next => view.rerender({ ...props, ...next }),
+    editor: () => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt'),
+    text: () => all().filter(element => typeof element.props.children === 'string').map(element => element.props.children).join('\n'),
+    button: label => all().find(element => element.type === 'button' && [element.props.children].flat().includes(label)),
+  }
+}
+
+function keepEarlierTyping(content, { baseline = 'one\ntwo\n', revision = 'r1', scope = 'project-1' } = {}) {
+  const earlier = fileDraftKeeper(scope, { storage: () => globalThis.localStorage })
+  earlier.note({ 'notes.txt': { content, baseline, revision } })
+  earlier.flush()
+}
+
+const settle = async () => { for (let turn = 0; turn < 6; turn += 1) await flush() }
+
+test('typing kept from before comes back as typing when the file has not changed since', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /Restored typing that hadn’t saved\./)
+    assert.doesNotMatch(finder.text(), /changed since/)
+  } finally { finder.view.unmount() }
+})
+
+test('typing kept from before waits beside a newer version, and Combine takes both', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\nmine\n')
+    assert.equal(finder.editor().props.live, null, 'no co-editing session combines it unasked')
+    assert.match(finder.text(), /This file changed since your unsaved typing/)
+    assert.ok(finder.button('Keep as a new file'))
+    assert.ok(finder.button('Load latest'))
+    await new Promise(resolve => setTimeout(resolve, 800))
+    assert.deepEqual(server.writes, [], 'nothing saves before the choice')
+    finder.button('Combine').props.onClick()
+    assert.equal(finder.editor().props.value, 'one\nmine\nthree\n')
+    // It saves itself like any typing, on the newer version.
+    await new Promise(resolve => setTimeout(resolve, 800))
+    await settle()
+    assert.deepEqual(server.writes.map(({ content, expected }) => ({ content, expected })), [{ content: 'one\nmine\nthree\n', expected: 'r2' }])
+    assert.equal(keptFileDraft('project-1', 'notes.txt', globalThis.localStorage), null, 'saved, so no longer kept')
+  } finally { finder.view.unmount() }
+})
+
+test('Load latest drops typing kept from before', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntheirs\n', revision: 'r2' }
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.button('Combine'), undefined, 'the same lines changed: nothing to combine')
+    finder.button('Load latest').props.onClick()
+    await settle()
+    assert.equal(keptFileDraft('project-1', 'notes.txt', globalThis.localStorage), null)
+  } finally { finder.view.unmount() }
+})
+
+test('another project’s kept typing never opens here', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n', { scope: 'project-2' })
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.doesNotMatch(finder.text(), /Restored/)
+  } finally { finder.view.unmount() }
+})
+
+test('a member’s new role keeps the open file’s typing; one who can no longer edit can copy it, and nothing is sent', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n', { scope: 'member:project-1' })
+  const finder = openFinder(fileSource({ id: 'member:project-1' }))
+  try {
+    await settle()
+    finder.editor().props.onChange('one\ntwo\nmine, more\n')
+    const reads = server.reads.length
+    // The owner makes them a viewer while they type.
+    finder.rerender({ fileSource: fileSource({ id: 'member:project-1', readOnly: true }) })
+    await settle()
+    assert.equal(server.reads.length, reads, 'the open file is not read again over the typing')
+    assert.equal(finder.editor().props.value, 'one\ntwo\nmine, more\n')
+    assert.match(finder.text(), /You can no longer edit this file/)
+    assert.equal(finder.button('Done'), undefined)
+    // Past the autosave pause and the pause before typing is kept.
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    assert.deepEqual(server.writes, [])
+    await settle()
+    assert.equal(keptFileDraft('member:project-1', 'notes.txt', globalThis.localStorage)?.content, 'one\ntwo\nmine, more\n')
+    finder.button('Discard').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.equal(keptFileDraft('member:project-1', 'notes.txt', globalThis.localStorage), null)
+  } finally { finder.view.unmount() }
+})
+
+test('a reopened draft waiting for its choice keeps waiting when someone saves again, beside the newest version', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  const finder = openFinder(fileSource({ liveSync: true }))
+  try {
+    await settle()
+    assert.ok(finder.button('Combine'))
+    server.files['notes.txt'] = { content: 'one\ntwo\nthree\nfour\n', revision: 'r3' }
+    windowListeners.get('mobius:project-change')({ detail: { projectId: 'project-1', change: { path: 'notes.txt' } } })
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\nmine\n', 'not combined unasked')
+    finder.button('Combine').props.onClick()
+    assert.equal(finder.editor().props.value, 'one\nmine\nthree\nfour\n')
+    assert.deepEqual(server.writes, [])
+  } finally { finder.view.unmount() }
+})

@@ -20,7 +20,9 @@ export function projectCollaborationKey(projectId) {
 export function memberFileSource(projectId, role) {
   const canEdit = roleAllows(role, 'editor')
   return {
-    id: `member:${projectId}:${role}`,
+    // One source whatever the role: a new role keeps the open file and
+    // its unsaved typing (ProjectFinder resets only for another source).
+    id: `member:${projectId}`,
     readOnly: !canEdit,
     liveSync: true,
     filesKey: nextPath => ['projects', 'files', projectId, nextPath],
