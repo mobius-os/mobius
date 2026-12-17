@@ -4,12 +4,15 @@
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { h, mount, unmountAll } from '../../ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const { PaneHostProvider, usePaneHostRefs } = await vite.ssrLoadModule('/src/components/ui/PaneHost.jsx')
 const { default: ModelSheet } = await vite.ssrLoadModule('/src/components/ui/ModelSheet.jsx')
+const { default: AgentChooserDialog } = await vite.ssrLoadModule('/src/components/ui/AgentChooserDialog.jsx')
+const { authQueries, modelQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 afterEach(unmountAll)
 after(() => vite.close())
 
@@ -35,6 +38,26 @@ test('a sheet opened in one pane mounts in that pane and inerts only that pane',
   assert.equal(!!view.container.querySelector('.chat-content').inert, false, 'the chat beside it stays usable')
   view.rerender(h(Workspace, {}))
   assert.equal(!!view.container.querySelector('.settings-content').inert, false, 'closing releases the pane')
+})
+
+test('the update agent chooser opens in the Settings pane, not over the window', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(modelQueries.registry.key, { claude: [{ id: 'opus', label: 'Opus' }] })
+  client.setQueryData(modelQueries.prefs.key, {
+    hidden_ids: [], recent_ids: [], selected_agent: { provider: 'claude', model: 'opus' },
+  })
+  client.setQueryData(authQueries.provider.statuses.key, { claude: { configured: true, available: true } })
+  const chooser = h(AgentChooserDialog, { title: 'Update agent', onChoose() {}, onCancel() {} })
+  const view = mount(h(Workspace, { settingsOverlay: chooser }), {
+    wrap: node => h(QueryClientProvider, { client }, node),
+  })
+  await settle()
+  const layer = view.container.querySelector('.agent-chooser')
+  assert.equal(layer.parentNode.className, 'shell__view shell__settings-view', 'it belongs to the Settings pane')
+  assert.ok(layer.className.includes('overlay-layer--pane'))
+  assert.equal(!!view.container.querySelector('.chat-content').inert, false, 'the chat beside it stays usable')
+  view.unmount()
+  client.clear()
 })
 
 test('outside every pane an overlay covers the page; inside one, the pane', async () => {
