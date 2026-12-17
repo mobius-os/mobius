@@ -131,6 +131,24 @@ def test_normalize_codex_usage_surfaces_redeemable_reset_credits():
   assert resets["credits"][0]["expires_at"] == "2026-08-24T17:20:00+00:00"
 
 
+@pytest.mark.parametrize("invalid", [2 ** 63 - 1, -62135596801, True])
+def test_bad_credit_date_does_not_discard_usage_or_other_dates(invalid):
+  from app.provider_usage import normalize_codex_usage
+
+  snapshot = normalize_codex_usage({
+    "rate_limits": {"primary": {"used_percent": 21}},
+    "rate_limit_reset_credits": {
+      "available_count": 1,
+      "credits": [{"id": "a", "expires_at": invalid, "granted_at": 1785000000}],
+    },
+  })
+
+  assert snapshot["windows"][0]["used_percent"] == 21
+  credit = snapshot["reset_credits"]["credits"][0]
+  assert credit["expires_at"] is None
+  assert credit["granted_at"] == datetime.fromtimestamp(1785000000, UTC).isoformat()
+
+
 def test_normalize_codex_usage_reset_credits_count_only_without_detail_rows():
   from app.provider_usage import normalize_codex_usage
 
