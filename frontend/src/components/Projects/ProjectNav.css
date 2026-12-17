@@ -239,7 +239,7 @@
 .project-nav__viewport { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .project-nav--resizing,
 .project-nav--resizing * { cursor: col-resize !important; user-select: none !important; }
-.project-nav__level--home .drawer__group--bottom { flex: none; }
+.project-nav__level .drawer__group--bottom { flex: none; }
 @media (min-width: 1024px) {
   .project-nav:not(.project-nav--overlay) .project-nav__level { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }

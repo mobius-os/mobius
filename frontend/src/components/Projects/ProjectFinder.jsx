@@ -140,6 +140,8 @@ export default function ProjectFinder({
   explorerView = 'files',
   // Opens the project's finder (file names and text inside files).
   onSearch = null,
+  // Opens the project's History on one file's changes (a file's ••• menu).
+  onHistory = null,
 }) {
   const inProject = !!onOpenFile
   const queryClient = useQueryClient()
@@ -1349,6 +1351,7 @@ export default function ProjectFinder({
             onDownload: path => downloadFile(path),
             onDelete: (path, entry) => deleteEntry(path, entry),
             onBuildAs: onBuildFile ? (path, type) => onBuildFile(path, type.id) : null,
+            onHistory,
           }}
         />
       </div>

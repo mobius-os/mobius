@@ -2,7 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
 // the shared Icon chunk every first paint downloads.
+import ChevronLeft from 'lucide-react/dist/esm/icons/chevron-left.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
+import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -18,6 +20,7 @@ import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
+import { historyViewer, whoName } from '../../lib/projectHistory.js'
 import { ChangesCount } from './ProjectChangeDiff.jsx'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
@@ -30,6 +33,9 @@ import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
 import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import {
+  HistoryChange, HistoryList, historyChangeQuery, useHistoryFollowsChanges,
+} from './ProjectHistory.jsx'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -46,7 +52,10 @@ const LINKED_APP_ROW = 'linked-app'
 // in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
+// History is a step below Files: the project's changes, or one file's (from
+// its ••• menu); the change opened from it is the 'history' tab.
+//
+// Tab ids: 'results', 'history', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerName,
@@ -125,8 +134,12 @@ export default function ProjectWorkspace({
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
   const [filesIn, setFilesIn] = useState(false)
-  // Which level of Files: the tree, or (from its count) the project's changes.
+  // Which level of Files: the tree, (from its count) the project's changes,
+  // or its History.
   const [filesView, setFilesView] = useState('files')
+  // History: the file it is narrowed to, and the change open in its tab.
+  const [historyPath, setHistoryPath] = useState(null)
+  const [historyEntry, setHistoryEntry] = useState(null)
   const [filesNode, setFilesNode] = useState(null)
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const unsavedRef = useRef(unsavedFiles)
@@ -182,14 +195,21 @@ export default function ProjectWorkspace({
     staleTime: 5_000,
   })
   const changedFiles = gitChangeCount(gitStatusQuery.data)
+  const historyShown = (filesIn && filesView === 'history') || tabs.includes('history')
+  useHistoryFollowsChanges(project.id, historyShown)
   const collaborationQuery = useQuery({
     queryKey: ['projects', 'collaboration', project.id],
     queryFn: async () => jsonOrThrow(
       await api.projects.collaboration(project.id), 'Project access failed:',
     ),
-    enabled: Boolean(chatActions?.onRemoveFromProject),
+    // History names the project's people, and says "You" for the owner.
+    enabled: Boolean(chatActions?.onRemoveFromProject) || (!member && historyShown),
   })
   const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
+  // Who is looking, for History's "You" and "Your agent".
+  const historyMembers = member ? membership.members : collaborationQuery.data?.members
+  const viewer = useMemo(() => historyViewer(historyMembers, { member }), [historyMembers, member])
+  const openedChange = useQuery(historyChangeQuery(project.id, activeTab === 'history' ? historyEntry : null))
 
   useEffect(() => {
     setError('')
@@ -198,6 +218,8 @@ export default function ProjectWorkspace({
     setRequestedFile(null)
     setDrawerOpen(false)
     setFilesIn(false)
+    setHistoryPath(null)
+    setHistoryEntry(null)
   }, [project.id])
   // A file the shell asks to open (a project opened on its main file) opens as
   // its tab, and so does a chat or result it asks for.
@@ -390,6 +412,16 @@ export default function ProjectWorkspace({
   // A row that opens something leaves a phone's drawer.
   const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
   const openFromDrawer = fromDrawer(openTab)
+  // History, one step below Files: the project's changes, or one file's.
+  function openHistory(path = null) {
+    setHistoryPath(path)
+    setFilesView('history')
+    setFilesIn(true)
+  }
+  function openChange(entryId) {
+    setHistoryEntry(entryId)
+    openFromDrawer('history')
+  }
   const renameForm = (
     <form className="project-workspace__rename" onSubmit={event => { event.preventDefault(); renameInputRef.current?.blur() }}>
       <input
@@ -439,6 +471,7 @@ export default function ProjectWorkspace({
 
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
+    if (id === 'history') return 'History'
     if (id.startsWith('file:')) {
       // Two open files with one name read with their folder.
       const path = id.slice(5)
@@ -581,7 +614,21 @@ export default function ProjectWorkspace({
         },
       ]}
       chats={chatsSection}
-      sub={filesView === 'changes' ? {
+      sub={filesView === 'history' ? {
+        title: 'History',
+        backLabel: 'Files',
+        onBack: () => setFilesView('files'),
+        content: (
+          <HistoryList
+            projectId={project.id}
+            path={historyPath}
+            viewer={viewer}
+            selectedId={activeTab === 'history' ? historyEntry : null}
+            onOpen={openChange}
+            onShowAll={() => setHistoryPath(null)}
+          />
+        ),
+      } : filesView === 'changes' ? {
         title: 'Changes',
         backLabel: 'Files',
         onBack: () => setFilesView('files'),
@@ -592,6 +639,13 @@ export default function ProjectWorkspace({
         aside: <ChangesCount count={changedFiles} onClick={() => setFilesView('changes')} />,
         onBack: () => setFilesIn(false),
         content: <div ref={setFilesNode} className="project-nav__files" />,
+        // History sits at the bottom of Files.
+        footer: (
+          <button type="button" className="drawer__item project-nav__row" onClick={() => openHistory()}>
+            <span className="drawer__item-icon" aria-hidden="true"><History width="1em" height="1em" className="navigation-action-icon" /></span>
+            <span className="drawer__item-text">History</span>
+          </button>
+        ),
       }}
       inside={filesIn}
       overlay={compact ? { open: drawerOpen, onClose: () => setDrawerOpen(false) } : null}
@@ -602,11 +656,19 @@ export default function ProjectWorkspace({
     <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
       {compact && (
         <div className="project-workspace__bar">
-          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
-            <Menu width={20} height={20} aria-hidden="true" />
-          </button>
+          {activeTab === 'history' ? (
+            // An opened change is a step in from History: back is History.
+            <button type="button" className="project-workspace__menu" aria-label="Back to History" onClick={() => { setFilesView('history'); setFilesIn(true); setDrawerOpen(true) }}>
+              <ChevronLeft width={22} height={22} aria-hidden="true" />
+            </button>
+          ) : (
+            <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
+              <Menu width={20} height={20} aria-hidden="true" />
+            </button>
+          )}
           <div className="project-workspace__identity">
             {renaming && !member ? renameForm
+              : activeTab === 'history' ? <span className="project-workspace__title">{openedChange.data ? whoName(openedChange.data, viewer) : 'History'}</span>
               : activeTab.startsWith('chat:') || activeTab.startsWith('shared:') || activeTab.startsWith('artifact:') || activeTab.startsWith('file:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
                 : member ? memberTitle('project-workspace__title') : renameButton('project-workspace__title')}
           </div>
@@ -651,6 +713,23 @@ export default function ProjectWorkspace({
                 />
               </div>
             )}
+            {activeTab === 'history' && historyEntry != null && (
+              <div className="project-workspace__view">
+                <HistoryChange
+                  projectId={project.id}
+                  entryId={historyEntry}
+                  viewer={viewer}
+                  canEdit={canEdit}
+                  compact={compact}
+                  // The undo is a change of its own, opened in its place; the
+                  // list stays on the file only if the undo touched it.
+                  onUndone={({ entryId, paths }) => {
+                    if (entryId != null) setHistoryEntry(entryId)
+                    if (historyPath && !paths.includes(historyPath)) setHistoryPath(null)
+                  }}
+                />
+              </div>
+            )}
             {/* The open file tabs share one Finder; its tree is in the
                 sidebar while Files is stepped in. */}
             {(filesIn || activeFile || filePaths.length > 0) && (
@@ -678,6 +757,7 @@ export default function ProjectWorkspace({
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
                     onSearch={() => setQuickOpen(true)}
+                    onHistory={path => openHistory(path)}
                     explorerView={filesView}
                   />
                 </div>

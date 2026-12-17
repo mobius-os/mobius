@@ -14,6 +14,7 @@ import Folder from 'lucide-react/dist/esm/icons/folder.mjs'
 import FolderInput from 'lucide-react/dist/esm/icons/folder-input.mjs'
 import FolderOpen from 'lucide-react/dist/esm/icons/folder-open.mjs'
 import Hammer from 'lucide-react/dist/esm/icons/hammer.mjs'
+import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Image from 'lucide-react/dist/esm/icons/image.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
@@ -119,7 +120,7 @@ function TreeFolder({ path, depth, tree }) {
 }
 
 const MENU_WIDTH = 220
-const MENU_HEIGHT = 230
+const MENU_HEIGHT = 264
 
 function TreeRow({ entry, depth, open, tree }) {
   const [menu, setMenu] = useState(null) // { left, top } while open
@@ -250,6 +251,7 @@ function TreeRow({ entry, depth, open, tree }) {
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('rename')}><Pencil size={14} /> Rename</button>}
           {!tree.readOnly && <button type="button" role="menuitem" onClick={() => begin('move')}><FolderInput size={14} /> Move…</button>}
           {!isDir && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onDownload(entry.path) }}><Download size={14} /> Download</button>}
+          {!isDir && tree.onHistory && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onHistory(entry.path) }}><History size={14} /> History</button>}
           {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={14} /> Build as {artifactType.name}</button>}
           {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={14} /> Delete</button>}
         </div>,

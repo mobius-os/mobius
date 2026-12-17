@@ -1,0 +1,42 @@
+/* A project's History (ProjectHistory.jsx). Its rows and labels, header,
+   banner and diffs are the sidebar's (Drawer.css), the file pane's and the
+   Changes diff's (Projects.css), and its file chip the New project dialog's
+   (ProjectNewDialog.css). This lays out only what those have no shape for:
+   the chip's place above the list, and an opened change's files one under
+   another, each with its own diff. */
+.project-history__filter { display: flex; margin: 0 12px 6px; }
+.project-history__filter .project-new__chip { min-width: 0; max-width: 100%; font-weight: 500; }
+.project-history__filter .project-new__chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The first day sits right under the History title, as the first row does
+   under Files. */
+.project-history__day:first-of-type,
+.project-history__day:first-of-type > .drawer__label { margin-top: 0; }
+
+.project-history__change { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 4px 12px 28px; }
+.project-history__file + .project-history__file { margin-top: 16px; padding-top: 4px; border-top: 1px solid var(--border-light); }
+.project-history__file-head { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 2px; }
+.project-history__file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.project-history__file > p { margin: 4px 2px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+/* Each diff is as tall as its lines; the change scrolls as a whole. */
+.project-history__file .project-split-diff { flex: none; overflow: auto hidden; }
+.project-history__file .project-split-diff__head { position: static; }
+
+/* The pane's one primary action: the primary button's fill and hairline
+   (ConfirmDialog.css), which the pane's plain buttons do not carry. */
+.project-finder__pane-actions .project-history__undo {
+  background: var(--btn-fill, var(--surface-2));
+  box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
+}
+.project-finder__pane-actions .project-history__undo:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
+.project-finder__pane-actions .project-history__undo:disabled { opacity: .6; cursor: default; }
+
+/* A phone: the headline may take two lines, and paths read at body size. */
+.project-workspace--compact .project-history .project-finder__pane-title strong { white-space: normal; }
+.project-workspace--compact .project-history__change { padding: 2px 10px 28px; }
+.project-workspace--compact .project-history__file-name { font-size: 14px; }
+
+@media (pointer: coarse) {
+  .project-history__filter .project-new__chip { height: 36px; }
+  .project-history__filter .project-new__chip button { width: 32px; height: 32px; }
+  .project-finder__pane-actions .project-history__undo { min-height: 44px; padding: 0 14px; }
+}

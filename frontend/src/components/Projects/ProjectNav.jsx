@@ -2,7 +2,7 @@
    is the project's sidebar; on a phone it is a drawer over the project
    (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
-   level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
+   level at a time (`sub`: Files, then Changes or History), with Back to the level above. Its header is one
    row the height of the Möbius bar (back to All projects, the project's icon
    and name, and Settings at its end), so New chat sits where it does in the Möbius sidebar. */
 import { useContext, useEffect, useRef } from 'react'
@@ -51,7 +51,8 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
-  // One level in: { title, backLabel, onBack, aside, content }; `inside` shows it.
+  // One level in: { title, backLabel, onBack, aside, content, footer }; `inside`
+  // shows it. `footer` is its bottom row, where the home level keeps Settings.
   sub = null,
   inside = false,
   // A phone's drawer: { open, onClose }.
@@ -122,6 +123,7 @@ export default function ProjectNav({
           </div>
           <div className="project-nav__subtitle"><h2>{sub?.title || ''}</h2>{sub?.aside}</div>
           <div className="project-nav__sub">{sub?.content}</div>
+          {sub?.footer && <div className="drawer__group drawer__group--bottom">{sub.footer}</div>}
         </div>
       </div>
       </div>

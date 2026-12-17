@@ -5,6 +5,7 @@ const STATUS_PRESENTATION = {
   conflict: { code: '!', label: 'Conflict' },
   deleted: { code: 'D', label: 'Deleted' },
   modified: { code: 'M', label: 'Modified' },
+  renamed: { code: 'R', label: 'Renamed' },
   untracked: { code: 'A', label: 'Added' },
 }
 
