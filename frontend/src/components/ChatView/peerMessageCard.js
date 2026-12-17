@@ -48,7 +48,10 @@ function cleanNames(value) {
   return names
 }
 
-export function peerMessageCardModel(pm) {
+/** ``records`` are the stored rows the timeline joined to a sent card. Once
+ * they cover every recipient, their names (resolved for this reader now)
+ * replace the ones saved with the receipt. */
+export function peerMessageCardModel(pm, records = []) {
   if (!pm || typeof pm !== 'object' || !PEER_STATUSES.has(pm.status)) return null
   const direction = pm.direction === 'send'
     ? 'send'
@@ -61,7 +64,9 @@ export function peerMessageCardModel(pm) {
       && direction !== 'read') return null
 
   if (pm.status === 'sent') {
-    const peers = cleanNames(pm.peers)
+    const current = !pm.broadcast && records.length >= Math.max(1, pm.count || 0)
+      ? cleanNames(records.map(note => note.recipient_name)) : []
+    const peers = current.length ? current : cleanNames(pm.peers)
     const body = cleanBody(pm.body)
     // The backend counts distinct recipient chats; trust it, bounded to the
     // API page. "truncated" (more than the 8 shown) is derived, not mirrored.

@@ -269,9 +269,10 @@ def bounded_peer_message(value: Any) -> dict | None:
     delivery = _delivery(value.get("delivery"))
     if delivery:
       marker["delivery"] = delivery
-    send_id = _clip(value.get("send_id"), MAX_SEND_ID_CHARS)
-    if send_id:
-      marker["send_id"] = send_id
+    for key in ("send_id", "message_id"):
+      identity = _clip(value.get(key), MAX_SEND_ID_CHARS)
+      if identity:
+        marker[key] = identity
     return marker
 
   if status == STATUS_RECEIVED:
@@ -368,10 +369,13 @@ def settle_peer_message(
   delivery = _delivery(first.get("delivery"))
   if delivery:
     marker["delivery"] = delivery
-  # The send's identity joins this card to its stored rows in the timeline.
-  send_id = _clip(first.get("send_id"), MAX_SEND_ID_CHARS)
-  if send_id:
-    marker["send_id"] = send_id
+  # The send's identity joins this card to its stored rows in the timeline:
+  # its first stored row names the run that sent it, so the join never relies
+  # on a recipient's name, which is resolved for its reader when read.
+  for key, field in (("send_id", "send_id"), ("message_id", "id")):
+    identity = _clip(first.get(field), MAX_SEND_ID_CHARS)
+    if identity:
+      marker[key] = identity
   return marker
 
 

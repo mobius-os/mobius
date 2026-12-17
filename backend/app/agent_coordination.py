@@ -1601,6 +1601,7 @@ def chat_message_history(
   Historical logical runs retain the chat's delegation broadcast affinities.
   Project broadcasts follow the same current-membership visibility as agent
   context; this is accessible mail, not a claim that a model read each note.
+  Note ends are named as this chat's activity names them (``private_names``).
   """
   message = models.AgentCoordinationMessage
   query = chat_message_history_query(db, chat_id)
@@ -1621,7 +1622,7 @@ def chat_message_history(
   rows = with_note_heads(query).order_by(
     message.created_at.desc(), message.id.desc(),
   ).limit(limit + 1).all()
-  messages = serialize_messages(db, rows[:limit])
+  messages = serialize_messages(db, rows[:limit], reader_chat_id=chat_id)
   from app.activity_position import attach_activity_positions
   projected = [{"id": f"peer:{item['id']}"} for item in messages]
   attach_activity_positions(db, chat_id, projected)
@@ -1717,16 +1718,15 @@ def project_activity_snapshot(
   the project, and of the direct notes only those between two of its agents,
   so a note to or from an unrelated chat never appears here. Another
   person's unshared chat is only "an agent of" them (``scope_participants``),
-  and no note it sent or received is shown until it is shared.
+  and no note it sent or received is shown until it is shared, even once
+  it is deleted.
   """
   scope = scope_for_project(db, project_id)
   page = peer_roster(
     db, scope, current_chat_id=None, limit=MAX_PEERS, scope_only=True,
     viewer=viewer,
   )
-  member_list, delegation_by_chat = _scope_membership(db, scope, limit=None)
-  member_ids = set(member_list)
-  hidden = _hidden_from(db, viewer, member_list, delegation_by_chat)
+  member_ids = set(_scope_membership(db, scope, limit=None)[0])
   message = models.AgentCoordinationMessage
   # Only a note sent within this Project: its chats' earlier workspace mail
   # (from before they were filed here) keeps its original audience.
@@ -1745,6 +1745,14 @@ def project_activity_snapshot(
     ),
     within_project,
   ))
+  # Visibility is resolved for every note end, not only the live roster: a
+  # retained note of a deleted (or since moved) unshared chat stays hidden.
+  ends = {
+    str(value)
+    for pair in query.with_entities(message.from_chat_id, message.to_chat_id).distinct()
+    for value in pair if value
+  }
+  hidden = _hidden_from(db, viewer, list(ends), _delegations_above(db, ends))
   if hidden:
     query = query.filter(
       ~message.from_chat_id.in_(hidden),

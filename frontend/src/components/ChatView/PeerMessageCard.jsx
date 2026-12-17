@@ -53,7 +53,7 @@ export default function PeerMessageCard({ t, chatId, disclosureKey, records: sup
   const linkedRecords = usePeerTimelineRecord(t?.tool_use_id)
   const records = suppliedRecords || linkedRecords || []
   const record = records[0]
-  const model = peerMessageCardModel(t?.peer_message)
+  const model = peerMessageCardModel(t?.peer_message, records)
   const [open, setOpen] = useDisclosureState(chatId, disclosureKey)
   const headerRef = useRef(null)
   const detailRef = useRef(null)

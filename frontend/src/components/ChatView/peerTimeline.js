@@ -55,6 +55,7 @@ export function projectPeerTimeline(messages, history, chatId, activeTools = [])
     }
   })
   const ordered = [...records.values()].sort((a, b) => peerTime(a.created_at) - peerTime(b.created_at) || a.id.localeCompare(b.id))
+  const mailbox = new Map(ordered.map(note => [peerNoteMessageId(note), note]))
   const tools = new Map()
   const represented = new Set()
   // Historical tool markers preserve body but not the mailbox ID. Match one
@@ -68,14 +69,20 @@ export function projectPeerTimeline(messages, history, chatId, activeTools = [])
       // A receipt names its send, which joins the card to that send's rows
       // whatever their text; older markers match one exact body. A send id is
       // chosen by the agent and unique only within one run, so either way the
-      // rows must fall in this segment's time range and match its audience.
-      // A card names at most a few recipients, so their names are checked
-      // only when it names them all.
+      // rows must fall in this segment's time range. A current receipt also
+      // names its first stored row, whose run makes the send id exact; it
+      // never compares a recipient's name, which is resolved for the reader
+      // when read and changes once a chat is shared. An older receipt checks
+      // its saved names instead, only when it names them all.
+      const anchor = pm.send_id && pm.message_id ? mailbox.get(pm.message_id) : undefined
       const named = !pm.peers?.length || (pm.send_id && (pm.count || 1) > pm.peers.length)
+      const ofThisSend = pm.send_id && pm.message_id
+        ? note => note.send_id === pm.send_id && (!anchor || note.sender_run_id === anchor.sender_run_id)
+          && Boolean(note.broadcast) === Boolean(pm.broadcast)
+        : note => (pm.send_id ? note.send_id === pm.send_id : note.body === pm.body)
+          && (pm.broadcast ? note.broadcast : !note.broadcast && (named || pm.peers.includes(note.recipient_name)))
       const matches = ordered.filter(note => !represented.has(note.id)
-        && note.sender_chat_id === chatId
-        && (pm.send_id ? note.send_id === pm.send_id : note.body === pm.body)
-        && (pm.broadcast ? note.broadcast : !note.broadcast && (named || pm.peers.includes(note.recipient_name)))
+        && note.sender_chat_id === chatId && ofThisSend(note)
         && peerTime(note.created_at) >= msg.ts && peerTime(note.created_at) <= next).slice(0, pm.count || 1)
       if (!matches.length) continue
       tools.set(block.tool_use_id, matches)
