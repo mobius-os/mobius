@@ -271,7 +271,7 @@ export function ProjectMoveRow({ entry, depth, tree, onDone }) {
   }
   async function submit(event) {
     event.preventDefault()
-    if (!value.trim()) return
+    if (tree.busy || !value.trim()) return
     const folder = typedFolder(value)
     if (folder === parentPath(entry.path)) { onDone(); return }
     if (folder && !folders.includes(folder)) {
@@ -299,7 +299,8 @@ export function ProjectMoveRow({ entry, depth, tree, onDone }) {
         onSubmit={submit}
         onCancel={onDone}
       />
-      <div role="group" aria-label={`Folders to move ${entry.name} to`}>
+      {/* Escape cancels from a folder button too, as from the field. */}
+      <div role="group" aria-label={`Folders to move ${entry.name} to`} onKeyDown={event => { if (event.key === 'Escape' && !tree.busy) { event.stopPropagation(); onDone() } }}>
         {index.isLoading && <p className="project-tree__note" style={choiceIndent} role="status">Finding folders…</p>}
         {moveChoices(folders, entry, value).map(folder => (
           <div key={folder || '/'} className="project-tree__row" style={choiceIndent}>

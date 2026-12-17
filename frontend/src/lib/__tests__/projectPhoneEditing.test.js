@@ -127,6 +127,7 @@ function openMove({ entry, answer = false }) {
     pick: label => elements().filter(element => element.type === 'button')
       .find(button => elementsOf(button.props.children).some(child => child.props.children === label)).props.onClick(),
     type: value => field().props.onChange(value),
+    escapeFromChoices: () => elements().find(element => element.props.role === 'group').props.onKeyDown({ key: 'Escape', stopPropagation() {} }),
     enter: async () => { await field().props.onSubmit({ preventDefault() {} }); await flush() },
   }
 }
@@ -175,4 +176,11 @@ test('Enter on an empty field moves nothing; "/" is the top level', async () => 
   await move.enter()
   assert.deepEqual(globalThis.__confirmations, [])
   assert.deepEqual(move.moves, [['docs/intro.md', '']])
+})
+
+test('Escape from a folder button closes Move… without moving', () => {
+  const move = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' } })
+  move.escapeFromChoices()
+  assert.equal(move.done, 1)
+  assert.deepEqual(move.moves, [])
 })

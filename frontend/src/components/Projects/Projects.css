@@ -1021,8 +1021,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 @container project-finder (max-width: 679px) {
   .project-finder__pane-back { display: grid; }
-  /* Edit and Done at a finger's size (the view switch's: below). */
-  .project-finder__pane-actions button { min-height: 44px; }
 }
 @container project-finder (min-width: 680px) {
   .project-finder__pane-back { display: none; }
@@ -1588,9 +1586,15 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 /* Side by side or inline, at the end of the file's views. */
 .project-finder__diff-layout { display: flex; gap: 2px; margin-left: auto; padding: 2px; border: 1px solid var(--border-light); border-radius: 8px; }
 .project-finder__view-switch .project-finder__diff-layout button { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 9px; }
-@container project-finder (max-width: 679px) {
-  .project-finder__view-switch button,
-  .project-finder__view-switch .project-finder__diff-layout button { min-height: 44px; }
+/* On a phone, Edit and Done and the view switch are a finger's size; a
+   narrow pane under a mouse keeps the compact desktop sizes. After
+   their base rules, so it wins over them. */
+@media (hover: none) {
+  @container project-finder (max-width: 679px) {
+    .project-finder__pane-actions button,
+    .project-finder__view-switch button,
+    .project-finder__view-switch .project-finder__diff-layout button { min-height: 44px; }
+  }
 }
 
 /* Side-by-side diff: the last commit on the left, the file now on the right. */
