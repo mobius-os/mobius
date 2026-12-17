@@ -20,21 +20,34 @@ export function channelName(channel) {
 }
 
 /** The Version row: the channel, then where the running code stands on it.
- *  The short commit and its date are the Code row's. */
+ *  The short commit and its date are the Code row's. A release name never
+ *  hides how far behind the channel the code is. After a saved switch whose
+ *  details were not read again, only the channel is known. */
 export function versionSummary(view) {
   if (!view) return ''
   const name = channelName(view.channel)
   if (!name) return 'Not set'
+  if (view.details_stale) return name
   const running = view.running
   const release = view.stable_release?.version
-  const detail = running?.version
-    || (view.waiting === 'installed_not_in_release' && release ? `newer than ${release}` : '')
-    || (running?.behind > 0 ? `${count(running.behind, 'change')} behind` : '')
+  const detail = [
+    running?.version || (view.waiting === 'installed_not_in_release' && release ? `newer than ${release}` : ''),
+    running?.behind > 0 ? `${count(running.behind, 'change')} behind` : '',
+  ].filter(Boolean).join(', ')
   return detail ? `${name} · ${detail}` : name
+}
+
+/** Said under the rows while the details of a saved switch could not be read
+ *  again; '' otherwise. */
+export function staleDetailsNote(view, readFailed) {
+  return view?.details_stale && readFailed
+    ? `Saved: ${channelName(view.channel)}. The details for it could not be read yet, so the rest of this section may be out of date.`
+    : ''
 }
 
 /** Why the channel offers no update now, in one sentence; '' when it can. */
 export function channelWaitNote(view) {
+  if (view?.details_stale) return ''
   const release = view?.stable_release?.version
   switch (view?.waiting) {
     case 'installed_not_in_release':
@@ -51,13 +64,33 @@ export function channelWaitNote(view) {
   }
 }
 
-/** The Local changes row: how the running code differs from what it follows. */
+/** The Local changes row: how the running code differs from what it follows.
+ *  Nested checkouts with no commit yet cannot be read and are counted apart. */
 export function localChangesSummary(view) {
   const local = view?.local
-  if (!local) return 'Unknown until Möbius checks for updates'
-  if (!local.files) return 'None'
+  if (!local) {
+    return view?.local_unavailable === 'unreadable'
+      ? 'Could not be read. Check for updates to try again.'
+      : 'Unknown until Möbius checks for updates'
+  }
+  const leftOut = local.left_out?.length ? `${count(local.left_out.length, 'folder')} left out` : ''
+  if (!local.files) return leftOut || 'None'
   const files = count(local.files, 'file')
-  return local.commits ? `${count(local.commits, 'change')} in ${files}` : `Edits in ${files}`
+  const changes = local.commits ? `${count(local.commits, 'change')} in ${files}` : `Edits in ${files}`
+  return leftOut ? `${changes}, ${leftOut}` : changes
+}
+
+/** Whether there is anything for the changes view to show. */
+export function hasLocalChanges(view) {
+  return view?.local?.files > 0 || view?.local?.left_out?.length > 0
+}
+
+/** Names the folders the changes view could not read, in one sentence. */
+export function leftOutNote(paths) {
+  if (!paths?.length) return ''
+  const one = paths.length === 1
+  return `Left out: ${paths.join(', ')}. ${one ? 'It is a separate Git checkout' : 'Each is a separate Git checkout'}`
+    + ` with no commit yet, so ${one ? 'its' : 'their'} files cannot be compared.`
 }
 
 /** What the changes view compares with, for its opening sentence. */
@@ -85,18 +118,41 @@ export function localChangesKey(local) {
   return [local?.head_sha, local?.comparison_sha, local?.tree_sha].join(':')
 }
 
-/** Reads the diff of one summary as `{ key, shown }` or `{ key, error }`, so
- *  a view can tell which summary an answer is for. When the server says the
- *  code changed since that summary, `onVersionChanged` asks for a new one. */
-export async function readLocalChanges(local, { fetchDiff, onVersionChanged }) {
+const UNREACHABLE = 'Couldn’t reach Möbius. Try again.'
+
+/** Reads the diff of one summary, so a view can tell which summary an answer
+ *  is for. Resolves to `{ key, shown }`, to `{ key, error, retry: true }`, or
+ *  to `{ key, moved: true }` when `readSummary` returned a different summary,
+ *  which the view then shows and asks about instead.
+ *
+ *  `refreshFirst` reads the summary before the diff, as a retry does. When
+ *  the server says the code changed since the summary, `refreshOnChange`
+ *  reads it again once by itself; a second change, or a summary that could
+ *  not be read, is an error with a retry rather than a loop. */
+export async function readLocalChanges(local, { fetchDiff, readSummary, refreshFirst = false, refreshOnChange = true }) {
   const key = localChangesKey(local)
-  try {
-    const response = await fetchDiff({ head: local.head_sha, comparison: local.comparison_sha, tree: local.tree_sha })
-    if (response.ok) return { key, shown: await response.json() }
-    const body = await response.json().catch(() => null)
-    if (response.status === 409 && body?.detail?.code === 'version_changed') onVersionChanged?.()
-    return { key, error: detailMessage(body, 'Could not show the local changes. Try again.') }
-  } catch (cause) {
-    return { key, error: cause instanceof TypeError ? 'Couldn’t reach Möbius. Try again.' : 'Could not show the local changes. Try again.' }
+  if (refreshFirst) {
+    let fresh
+    try {
+      fresh = await readSummary()
+    } catch (cause) {
+      return { key, error: cause instanceof TypeError ? UNREACHABLE : 'Could not read the local changes again. Try again.', retry: true }
+    }
+    if (localChangesKey(fresh?.local) !== key) return { key, moved: true }
   }
+  let response, body
+  try {
+    response = await fetchDiff({ head: local.head_sha, comparison: local.comparison_sha, tree: local.tree_sha })
+    if (response.ok) return { key, shown: await response.json() }
+    body = await response.json().catch(() => null)
+  } catch (cause) {
+    return { key, error: cause instanceof TypeError ? UNREACHABLE : 'Could not show the local changes. Try again.', retry: true }
+  }
+  if (response.status === 409 && body?.detail?.code === 'version_changed') {
+    if (refreshOnChange && !refreshFirst) {
+      return readLocalChanges(local, { fetchDiff, readSummary, refreshFirst: true, refreshOnChange: false })
+    }
+    return { key, error: 'Möbius changed again while its changes were read. Try again.', retry: true }
+  }
+  return { key, error: detailMessage(body, 'Could not show the local changes. Try again.'), retry: true }
 }

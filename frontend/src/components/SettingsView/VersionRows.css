@@ -3,6 +3,9 @@
    panel reuses the Schedule panel (AutomaticUpdates.css). */
 .platform-updates .release-channel__action { grid-column: 3; }
 .release-channel__note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+/* A failed read: its sentence, then a way to read again. */
+.release-channel__retry { display: grid; gap: 8px; justify-items: start; }
+.release-channel__retry p { margin: 0; }
 
 .release-channel__form { display: grid; gap: 12px; min-width: 0; }
 .release-channel__options { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }

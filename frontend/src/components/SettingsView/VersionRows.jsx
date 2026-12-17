@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import {
   CHANNEL_SWITCH_HINT, RELEASE_CHANNELS, STABLE_NOT_HOSTED,
-  channelWaitNote, localChangesSummary, versionSummary,
+  channelWaitNote, hasLocalChanges, localChangesSummary, versionSummary,
 } from '../../lib/platformVersion.js'
 import useReleaseVersion from './useReleaseVersion.js'
 import LocalChangesModal from './LocalChangesModal.jsx'
@@ -41,7 +41,7 @@ export function ChannelForm({ view, saving, error, onChoose }) {
   )
 }
 
-export function VersionRowsView({ view, loadError, error, saving, choose, clearError }) {
+export function VersionRowsView({ view, loadError, error, saving, choose, clearError, staleNote, retryRead }) {
   const panelId = useId()
   const [opened, setOpened] = useState(0)
   const [open, setOpen] = useState(false)
@@ -65,11 +65,15 @@ export function VersionRowsView({ view, loadError, error, saving, choose, clearE
     <dl className="platform-updates__versions">
       <dt>Local changes</dt><dd>{view ? localChangesSummary(view) : loadError ? 'Unavailable' : 'Checking…'}</dd>
     </dl>
-    {view?.local?.files > 0 && (
+    {hasLocalChanges(view) && (
       <button ref={changesRef} type="button" onClick={() => setShowChanges(true)} aria-label="View local changes"
         className="settings__btn settings__btn--outline settings__btn--sm release-channel__action">View changes</button>
     )}
     {note && <p className="release-channel__note">{note}</p>}
+    {staleNote && <div className="release-channel__note release-channel__retry" role="alert">
+      <p>{staleNote}</p>
+      <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={retryRead}>Try again</button>
+    </div>}
     {open && <span className="auto-update__dim" aria-hidden="true" />}
     <div ref={panelRef} id={panelId} popover="auto" className="auto-update__panel" aria-label="Release channel" onToggle={toggle}>
       {view && <ChannelForm key={opened} view={view} saving={saving} error={error} onChoose={choose} />}

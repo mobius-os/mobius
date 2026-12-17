@@ -683,8 +683,40 @@ function usePlatformVersionQuery({ enabled = true } = {}) {
   return useQuery({ queryKey: platformVersionKey, queryFn: fetchPlatformVersion, enabled, staleTime: 0 })
 }
 
+// Reads the view now and resolves to it, or throws when it could not be read.
+// A read already under way may have started before what the caller knows
+// changed, so it is cancelled rather than joined.
+async function readPlatformVersion(queryClient) {
+  await queryClient.cancelQueries({ queryKey: platformVersionKey })
+  return queryClient.fetchQuery({ queryKey: platformVersionKey, queryFn: fetchPlatformVersion, staleTime: 0 })
+}
+
+// A saved channel shows at once. What depends on it (the version, how far
+// behind, the local changes) is marked stale until it is read again, so a
+// failed read leaves the saved choice on screen rather than the old one.
+// Resolves to whether the new details were read.
+async function platformChannelSaved(queryClient, channel) {
+  await queryClient.cancelQueries({ queryKey: platformVersionKey })
+  queryClient.setQueryData(platformVersionKey, view => view && { ...view, channel, details_stale: true })
+  try {
+    await readPlatformVersion(queryClient)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// An owner's update check reads the local changes again even when no release
+// moved: they change with the files, not with the releases. A read already
+// under way is joined rather than restarted.
+function platformVersionChecked(queryClient) {
+  return queryClient.invalidateQueries({ queryKey: platformVersionKey }, { cancelRefetch: false })
+}
+
 export const platformVersionQueries = {
-  current: { key: platformVersionKey, useQuery: usePlatformVersionQuery },
+  current: { key: platformVersionKey, useQuery: usePlatformVersionQuery, read: readPlatformVersion },
+  channelSaved: platformChannelSaved,
+  checked: platformVersionChecked,
 }
 
 export const platformStatusQueries = {

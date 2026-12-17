@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
-import { platformStatusQueries, versionQueries } from '../../hooks/queries.js'
+import { platformStatusQueries, platformVersionQueries, versionQueries } from '../../hooks/queries.js'
 import { rebuildIsActive, rebuildRequestOutcome } from '../../lib/containerRebuild.js'
 import { observedApplyResult, waitForApplyOutcome } from '../../lib/platformApplyObservation.js'
 import { platformStatusFromApply, platformStatusUnavailable } from '../../lib/platformUpdateState.js'
@@ -213,6 +213,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       })(),
     ])
     if (results[0].status === 'rejected') setPlatform(current => platformStatusUnavailable(current))
+    void platformVersionQueries.checked(queryClient)
     const failure = results.find(result => result.status === 'rejected')
     setCheckResult(failure ? 'Couldn’t finish checking. Try again.' : 'Checked just now')
     await refreshRebuild()
