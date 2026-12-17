@@ -266,6 +266,33 @@ def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   assert {row.txn_id for row in rows} == {txn}
 
 
+def test_a_move_that_cannot_remove_its_source_leaves_no_copy(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  unlink = Path.unlink
+
+  def fail_source(path, *args, **kwargs):
+    if path == root / "old.txt":
+      raise OSError("source still in use")
+    return unlink(path, *args, **kwargs)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(Path, "unlink", fail_source)
+    with pytest.raises(OSError, match="source still in use"):
+      _apply(
+        db, project_id,
+        pm.Change("other.txt", b"another\n", None),
+        pm.Change("new.txt", b"new\n", base, from_path="old.txt"),
+      )
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert not (root / "other.txt").exists()
+  assert not (root / "new.txt").exists()
+  _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert (root / "new.txt").read_bytes() == b"new\n"
+  assert not (root / "old.txt").exists()
+
+
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   _apply(db, project_id, pm.Change(path="a.txt", content=b"a1\n", base_revision=None))

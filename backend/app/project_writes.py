@@ -150,7 +150,13 @@ def _expose(write: Write, target: Path, source: Path) -> None:
     return
   storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
   if write.moves_from:
-    source.unlink(missing_ok=True)
+    try:
+      source.unlink(missing_ok=True)
+    except OSError:
+      # land_many only rolls back completed writes. The source is still
+      # in place; remove the new destination so the move can be retried.
+      target.unlink(missing_ok=True)
+      raise
 
 
 def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None]) -> None:
