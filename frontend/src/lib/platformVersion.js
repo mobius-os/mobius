@@ -69,9 +69,34 @@ export function comparedWith(view) {
   return `How the code this Möbius runs differs from ${target}. Viewing it changes nothing.`
 }
 
-/** The server's sentence for a failed read or a refused switch. */
-export async function responseError(response, fallback) {
-  const body = await response.json().catch(() => null)
+function detailMessage(body, fallback) {
   const detail = body?.detail
   return detail?.message || (typeof detail === 'string' && detail) || fallback
+}
+
+/** The server's sentence for a failed read or a refused switch. */
+export async function responseError(response, fallback) {
+  return detailMessage(await response.json().catch(() => null), fallback)
+}
+
+/** Names the summary a changes view belongs to: the commit, the official
+ *  version it is compared with, and the working tree the counts describe. */
+export function localChangesKey(local) {
+  return [local?.head_sha, local?.comparison_sha, local?.tree_sha].join(':')
+}
+
+/** Reads the diff of one summary as `{ key, shown }` or `{ key, error }`, so
+ *  a view can tell which summary an answer is for. When the server says the
+ *  code changed since that summary, `onVersionChanged` asks for a new one. */
+export async function readLocalChanges(local, { fetchDiff, onVersionChanged }) {
+  const key = localChangesKey(local)
+  try {
+    const response = await fetchDiff({ head: local.head_sha, comparison: local.comparison_sha, tree: local.tree_sha })
+    if (response.ok) return { key, shown: await response.json() }
+    const body = await response.json().catch(() => null)
+    if (response.status === 409 && body?.detail?.code === 'version_changed') onVersionChanged?.()
+    return { key, error: detailMessage(body, 'Could not show the local changes. Try again.') }
+  } catch (cause) {
+    return { key, error: cause instanceof TypeError ? 'Couldn’t reach Möbius. Try again.' : 'Could not show the local changes. Try again.' }
+  }
 }

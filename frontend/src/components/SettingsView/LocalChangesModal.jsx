@@ -1,10 +1,12 @@
 /** Shows, read-only, how the running code differs from the official version it is based on: the files and one bounded diff. */
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { X } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
-import { comparedWith, responseError } from '../../lib/platformVersion.js'
+import { platformVersionQueries } from '../../hooks/queries.js'
+import { comparedWith, localChangesKey, readLocalChanges } from '../../lib/platformVersion.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import './UpdateReviewModal.css'
@@ -21,10 +23,16 @@ export function LocalChangesBody({ view, shown, error }) {
   </>
 }
 
+// Each answer is kept with the summary it was read for, and only the answer
+// for the summary on screen is shown: when the summary is read again (after
+// the server said the code changed, or by any other refresh), the view loads
+// the new one rather than keeping an old patch or error.
 export default function LocalChangesModal({ view, onClose, restoreFocusRef }) {
-  const { head_sha: head, comparison_sha: comparison } = view.local
-  const [shown, setShown] = useState(null)
-  const [error, setError] = useState('')
+  const queryClient = useQueryClient()
+  const { local } = view
+  const key = localChangesKey(local)
+  const [answer, setAnswer] = useState(null)
+  const current = answer?.key === key ? answer : null
   const dialogRef = useRef(null)
   const closeRef = useRef(null)
   const titleId = useId()
@@ -33,18 +41,15 @@ export default function LocalChangesModal({ view, onClose, restoreFocusRef }) {
 
   useEffect(() => {
     let live = true
-    ;(async () => {
-      try {
-        const response = await api.platform.versionDiff({ head, comparison })
-        if (!response.ok) throw new Error(await responseError(response, 'Could not show the local changes. Try again.'))
-        const body = await response.json()
-        if (live) setShown(body)
-      } catch (cause) {
-        if (live) setError(cause instanceof TypeError ? 'Couldn’t reach Möbius. Try again.' : cause.message)
-      }
-    })()
+    readLocalChanges(local, {
+      fetchDiff: api.platform.versionDiff,
+      onVersionChanged: () => queryClient.invalidateQueries({ queryKey: platformVersionQueries.current.key }),
+    }).then(next => { if (live) setAnswer(next) })
     return () => { live = false }
-  }, [head, comparison])
+    // `key` names everything read from `local`; a refetch that returns the
+    // same summary is not a new one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, queryClient])
 
   if (!overlay.host) return null
   return createPortal(
@@ -57,7 +62,7 @@ export default function LocalChangesModal({ view, onClose, restoreFocusRef }) {
             <X width={20} height={20} />
           </button>
         </div>
-        <div className="urm__body"><LocalChangesBody view={view} shown={shown} error={error} /></div>
+        <div className="urm__body"><LocalChangesBody view={view} shown={current?.shown} error={current?.error} /></div>
       </div>
     </div>,
     overlay.host,
