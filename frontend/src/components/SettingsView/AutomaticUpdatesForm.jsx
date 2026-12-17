@@ -31,7 +31,7 @@ function openPicker(event) {
   try { event.currentTarget.showPicker() } catch { /* typing is the fallback */ }
 }
 
-export default function AutomaticUpdatesForm({ schedule, change, save, saving, dirty, error }) {
+export default function AutomaticUpdatesForm({ schedule, change, save, done, saving, dirty, error }) {
   const id = useId()
   // Turning updates off restores the saved time (useAutomaticUpdates), so a
   // valid time is required either way: the server rejects an empty one.
@@ -70,11 +70,15 @@ export default function AutomaticUpdatesForm({ schedule, change, save, saving, d
       <p id={`${id}-timezone`} className="auto-update__hint">Time zone: {schedule.timezone}</p>
     </fieldset>
     <p className="auto-update__summary" role="status">{valid ? scheduleRule(schedule) : 'Choose a valid time before saving.'}</p>
-    {error && <p className="auto-update__error" role="alert">{error} Your changes are kept; try Save schedule again.</p>}
+    {error && <p className="auto-update__error" role="alert">{error}{dirty ? ' Your changes are kept; try Save schedule again.' : ''}</p>}
     <div className="auto-update__footer">
-      <button type="submit" className="settings__btn auto-update__save" disabled={saving || !dirty || !valid}>
-        {saving ? 'Saving schedule…' : 'Save schedule'}
-      </button>
+      {/* A notice with nothing left to save (the schedule elsewhere already has
+          these choices) ends with Done, never a Save button that cannot be pressed. */}
+      {error && !dirty && !saving && done
+        ? <button type="button" className="settings__btn auto-update__save" onClick={done}>Done</button>
+        : <button type="submit" className="settings__btn auto-update__save" disabled={saving || !dirty || !valid}>
+          {saving ? 'Saving schedule…' : 'Save schedule'}
+        </button>}
     </div>
   </form>
 }

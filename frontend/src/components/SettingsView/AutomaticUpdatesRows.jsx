@@ -114,7 +114,7 @@ export default function AutomaticUpdatesRows({ active }) {
         <button ref={closeRef} type="button" className="auto-update__close" aria-label="Close update schedule"
           popoverTarget={panelId} popoverTargetAction="hide"><X width={16} height={16} aria-hidden="true" /></button>
       </div>
-      {shown && <AutomaticUpdatesForm schedule={shown} change={change} save={submit} saving={saving} dirty={dirty} error={error} />}
+      {shown && <AutomaticUpdatesForm schedule={shown} change={change} save={submit} done={close} saving={saving} dirty={dirty} error={error} />}
     </div>
   </section>
 }

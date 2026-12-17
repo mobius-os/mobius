@@ -10,6 +10,12 @@ import { deviceTimeZone, isScheduleTime, scheduleRule } from '../../lib/platform
 const writing = new WeakSet()
 const EDITABLE = ['enabled', 'frequency', 'weekday', 'day_of_month', 'time']
 const CHANGED_ELSEWHERE = 'This schedule changed somewhere else; the sheet now shows the latest one.'
+const ALREADY_INCLUDED = 'This schedule changed somewhere else and already includes your changes.'
+const SAVED_FIELDS = [...EDITABLE, 'timezone']
+
+// The schedule the sheet shows, in the zone this editor will save.
+const intended = draft => ({ ...draft.base, ...draft.patch, timezone: draft.zone })
+const sameSchedule = (a, b) => SAVED_FIELDS.every(field => a[field] === b[field])
 
 // The editor keeps only the fields the owner changed, on top of a base schedule.
 function rebase(base, patch) {
@@ -62,7 +68,7 @@ export default function useAutomaticUpdates({ active }) {
     session.current += 1
     // Times are wall-clock times on this device, as before: saving adopts its zone.
     const zone = deviceTimeZone()
-    const next = { base: { ...current.schedule }, patch: zone === current.schedule.timezone ? {} : { timezone: zone } }
+    const next = { base: { ...current.schedule }, patch: zone === current.schedule.timezone ? {} : { timezone: zone }, zone }
     editorRef.current = next
     setEditor(next)
     setError('')
@@ -97,23 +103,39 @@ export default function useAutomaticUpdates({ active }) {
       // preserving every unknown server field. Never optimistically publish a draft.
       await queryClient.cancelQueries({ queryKey: key, exact: true })
       const current = await readBody(await api.platform.autoUpdate(), 'Could not refresh the schedule. Try saving again.')
+      const wanted = intended(draft)
+      // A save whose reply was lost (or the same choice made elsewhere) is already
+      // done: writing it again would move the server's last-handled mark and can
+      // skip a run that is due now. Treat a fresh copy that matches as success.
+      if (sameSchedule(current.schedule, wanted)) {
+        await queryClient.cancelQueries({ queryKey: key, exact: true })
+        queryClient.setQueryData(key, current)
+        if (mounted.current && started === session.current) {
+          setSavedAt(Date.now())
+          editorRef.current = null
+          setEditor(null)
+        }
+        return mounted.current && started === session.current
+      }
       // Never save a schedule other than the one the sheet showed. When the fresh
       // copy changes what this edit means (another tab switched weekly to monthly,
       // say), show the fresh schedule with the edits on top and let the owner
       // review it before saving again.
-      const fresh = { ...current.schedule, ...draft.patch }
-      if (scheduleRule(fresh) !== scheduleRule({ ...draft.base, ...draft.patch })) {
+      const fresh = { ...current.schedule, ...draft.patch, timezone: draft.zone }
+      if (scheduleRule(fresh) !== scheduleRule(wanted)) {
         await queryClient.cancelQueries({ queryKey: key, exact: true })
         queryClient.setQueryData(key, current)
         if (mounted.current && started === session.current) {
-          const next = { base: { ...current.schedule }, patch: rebase(current.schedule, draft.patch) }
+          // Keep the zone this editor saves in, so the refreshed sheet shows the
+          // same time zone the next Save writes.
+          const next = { base: { ...current.schedule }, patch: rebase(current.schedule, { ...draft.patch, timezone: draft.zone }), zone: draft.zone }
           editorRef.current = next
           setEditor(next)
-          setError(CHANGED_ELSEWHERE)
+          setError(Object.keys(next.patch).length ? CHANGED_ELSEWHERE : ALREADY_INCLUDED)
         }
         return false
       }
-      const schedule = { ...fresh, timezone: deviceTimeZone() }
+      const schedule = fresh
       const body = await readBody(await api.platform.saveAutoUpdate(schedule), 'Möbius could not save the schedule. Try again.')
       // A read begun during the PUT must not land after the saved response.
       await queryClient.cancelQueries({ queryKey: key, exact: true })

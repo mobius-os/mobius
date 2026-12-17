@@ -258,3 +258,59 @@ test('a schedule saved in another zone opens as a draft that adopts this device 
   assert.equal(hook.result.current.dirty, true)
   assert.equal(writes.length, 0)
 })
+
+test('a schedule refreshed from another zone keeps this device zone in the sheet and in the write', async () => {
+  const elsewhere = zone === 'Asia/Tokyo' ? 'UTC' : 'Asia/Tokyo'
+  hook.result.current.beginEdit()
+  hook.result.current.change({ time: '04:15' })
+  server.schedule = { ...server.schedule, frequency: 'monthly', day_of_month: 15, timezone: elsewhere }
+  assert.equal(await hook.result.current.save(), false)
+  assert.equal(writes.length, 0)
+  assert.equal(hook.result.current.draft.timezone, zone, 'the refreshed sheet shows the zone the next Save writes')
+  assert.equal(hook.result.current.draft.time, '04:15')
+  assert.equal(await hook.result.current.save(), true)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].timezone, zone)
+  assert.equal(writes[0].time, '04:15')
+  assert.equal(writes[0].frequency, 'monthly')
+})
+
+test('retry after a lost reply does not write a schedule the server already holds', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ frequency: 'daily' })
+  const persist = env.api.platform.saveAutoUpdate
+  // The server stores the write, but the reply never arrives.
+  env.api.platform.saveAutoUpdate = async schedule => { await persist(schedule); throw new Error('Network lost') }
+  assert.equal(await hook.result.current.save(), false)
+  assert.equal(writes.length, 1)
+  assert.equal(hook.result.current.dirty, true)
+  env.api.platform.saveAutoUpdate = persist
+  assert.equal(await hook.result.current.save(), true, 'the fresh copy already matches, so Retry succeeds')
+  assert.equal(writes.length, 1, 'no second write: it would move the last-handled mark past a due run')
+  assert.equal(hook.result.current.draft, null)
+  assert.equal(env.client.getQueryData(key).schedule.frequency, 'daily')
+  assert.ok(hook.result.current.savedAt > 0)
+})
+
+test('a genuinely failed write stays retryable and writes once on retry', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ frequency: 'daily' })
+  const persist = env.api.platform.saveAutoUpdate
+  env.api.platform.saveAutoUpdate = async () => json({ detail: 'Unavailable' }, 503)
+  assert.equal(await hook.result.current.save(), false)
+  env.api.platform.saveAutoUpdate = persist
+  assert.equal(await hook.result.current.save(), true)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].frequency, 'daily')
+})
+
+test('a schedule changed elsewhere that already has the edits says so and leaves nothing to save', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ time: '04:15' })
+  server.schedule = { ...server.schedule, frequency: 'monthly', day_of_month: 15, time: '04:15' }
+  assert.equal(await hook.result.current.save(), false)
+  assert.equal(writes.length, 0)
+  assert.equal(hook.result.current.dirty, false)
+  assert.match(hook.result.current.error, /already includes your changes/)
+  assert.equal(hook.result.current.draft.frequency, 'monthly')
+})
