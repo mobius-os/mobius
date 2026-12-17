@@ -7,6 +7,8 @@ and a Stable instance at a release is named by that release. Nothing here
 fetches: each view reads what the last check recorded.
 """
 
+from contextlib import contextmanager
+
 import pytest
 
 from app import platform_update as pu, platform_version, source_status
@@ -26,7 +28,7 @@ def _head(platform) -> str:
 def _local(head, comparison, commits=0, files=0, insertions=0, deletions=0) -> dict:
   return {
     "head_sha": head, "comparison_sha": comparison, "commits": commits,
-    "files": files, "insertions": insertions, "deletions": deletions,
+    "files": files, "insertions": insertions, "deletions": deletions, "left_out": [],
   }
 
 
@@ -65,6 +67,7 @@ def test_main_names_the_commit_it_runs_and_no_local_changes(clone_env, published
   assert running["sha"] == head and running["version"] is None and running["behind"] == 0
   assert running["committed_at"] == _git(platform, "show", "-s", "--format=%cI", head).stdout.strip()
   assert _counts(view) == _local(head, head)
+  assert view["local_unavailable"] is None
   # A clean checkout's snapshot is its commit's own tree.
   assert view["local"]["tree_sha"] == _git(platform, "rev-parse", "HEAD^{tree}").stdout.strip()
 
@@ -167,8 +170,27 @@ def test_no_recorded_upstream_names_no_version_and_no_local_changes(tmp_path, pu
 
   assert view["channel"] == "main"
   assert view["running"] is None and view["local"] is None
+  assert view["local_unavailable"] == "no_comparison"
   missing = platform_version.version_view(tmp_path / "absent")
   assert missing["running"] is None and missing["local"] is None
+  assert missing["local_unavailable"] == "no_comparison"
+
+
+def test_an_unreadable_working_tree_is_not_a_missing_comparison(clone_env, published, monkeypatch):
+  # Settings tells "could not read the files" apart from "nothing to compare
+  # with yet", and still names the running version.
+  _origin, platform = clone_env
+
+  @contextmanager
+  def unreadable(_repo):
+    yield None
+
+  monkeypatch.setattr(source_status, "working_tree_snapshot", unreadable)
+
+  view = platform_version.version_view(platform)
+
+  assert view["running"]["sha"] == _head(platform)
+  assert view["local"] is None and view["local_unavailable"] == "unreadable"
 
 
 def test_a_diff_for_code_that_moved_since_the_summary_is_refused(clone_env, published):
@@ -222,14 +244,35 @@ def test_staging_without_editing_keeps_the_summary(clone_env, published):
   assert [item["path"] for item in _diff(platform, summary)["files"]] == ["notes.txt"]
 
 
-def test_one_snapshot_gives_the_same_files_to_the_list_and_the_patch(clone_env, published):
+def _git_dir_files(platform) -> dict[str, bytes]:
+  # Every file Git keeps, but not the objects (count-objects covers them)
+  # or the logs.
+  git_dir = platform / ".git"
+  return {
+    str(path.relative_to(git_dir)): path.read_bytes()
+    for path in sorted(git_dir.rglob("*"))
+    if path.is_file() and path.relative_to(git_dir).parts[0] not in ("objects", "logs")
+  }
+
+
+@pytest.mark.parametrize("split_index", [False, True])
+def test_one_snapshot_gives_the_same_files_to_the_list_and_the_patch(
+  clone_env, published, split_index,
+):
   # Files that change after the snapshot cannot make its file list and patch
-  # disagree, and taking it writes nothing into the repository.
+  # disagree, and taking it writes nothing into the repository: not the
+  # index, not an object, and not a shared index file in a split-index
+  # repository, which Git would otherwise write on every index write.
   _origin, platform = clone_env
   installed = _head(platform)
+  if split_index:
+    _git(platform, "config", "core.splitIndex", "true")
+    _git(platform, "config", "splitIndex.maxPercentChange", "0")
+    _git(platform, "update-index", "--split-index")
+    assert any(name.startswith("sharedindex.") for name in _git_dir_files(platform))
   (platform / "notes.txt").write_text("draft\n")
   objects = _git(platform, "count-objects", "-v").stdout
-  index = (platform / ".git" / "index").read_bytes()
+  git_files = _git_dir_files(platform)
 
   with source_status.working_tree_snapshot(platform) as snapshot:
     (platform / "notes.txt").unlink()
@@ -240,4 +283,37 @@ def test_one_snapshot_gives_the_same_files_to_the_list_and_the_patch(clone_env, 
   assert listed == ["notes.txt"]
   assert "+draft" in patch and "late.txt" not in patch and not truncated
   assert _git(platform, "count-objects", "-v").stdout == objects
-  assert (platform / ".git" / "index").read_bytes() == index
+  assert _git_dir_files(platform) == git_files
+
+
+def test_a_nested_checkout_without_a_commit_is_left_out_and_named(clone_env, published):
+  # Git stages a nested checkout only as a link to its commit, so one with no
+  # commit yet cannot be read; the rest of the working tree still is.
+  _origin, platform = clone_env
+  installed = _head(platform)
+  (platform / "notes.txt").write_text("draft\n")
+  for path in ("child", "drafts/inner"):
+    (platform / path).mkdir(parents=True)
+    _git(platform / path, "init", "-q")
+    (platform / path / "scratch.txt").write_text("not read\n")
+
+  view = platform_version.version_view(platform)
+
+  assert view["local_unavailable"] is None
+  assert _counts(view) == {
+    **_local(installed, installed, files=1, insertions=1), "left_out": ["child/", "drafts/inner/"],
+  }
+  shown = _diff(platform, view)
+  assert [item["path"] for item in shown["files"]] == ["notes.txt"]
+  assert shown["left_out"] == ["child/", "drafts/inner/"]
+  assert "+draft" in shown["diff"] and "not read" not in shown["diff"]
+
+  # Its first commit makes it readable, as a link to that commit, and moves
+  # the snapshot on.
+  _git(platform / "child", "add", "scratch.txt")
+  _git(platform / "child", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+       "commit", "-q", "-m", "first")
+  with pytest.raises(platform_version.VersionSnapshotChanged):
+    _diff(platform, view)
+  committed = platform_version.version_view(platform)["local"]
+  assert committed["files"] == 2 and committed["left_out"] == ["drafts/inner/"]

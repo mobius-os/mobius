@@ -799,7 +799,8 @@ def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
     "stable_release": {"sha": _SHA, "version": "v1.0.0"},
     "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
     "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,
-              "commits": 2, "files": 3, "insertions": 4, "deletions": 1},
+              "commits": 2, "files": 3, "insertions": 4, "deletions": 1, "left_out": ["child/"]},
+    "local_unavailable": None,
   }
   monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
 
@@ -830,7 +831,7 @@ def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch
     if head != _SHA or tree != _TREE:
       raise platform_version.VersionSnapshotChanged
     return {"head_sha": head, "comparison_sha": comparison, "tree_sha": tree, "files": [],
-            "files_truncated": False, "diff": "", "diff_truncated": False}
+            "files_truncated": False, "left_out": [], "diff": "", "diff_truncated": False}
 
   monkeypatch.setattr("app.routes.platform.platform_version.version_diff", diff)
   url = "/api/platform/version/diff"
@@ -847,4 +848,8 @@ def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch
   moved = client.get(url, headers=auth, params={**summary, "tree": "d" * 40})
 
   assert moved.status_code == 409
-  assert moved.json()["detail"]["code"] == "version_changed"
+  # Settings reads the summary again itself, so the sentence asks nothing of
+  # the owner.
+  assert moved.json()["detail"] == {
+    "code": "version_changed", "message": "Möbius changed since these changes were read.",
+  }

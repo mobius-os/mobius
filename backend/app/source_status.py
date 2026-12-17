@@ -561,6 +561,9 @@ class WorkingTreeSnapshot:
   repo: Path
   tree: str
   env: Mapping[str, str]
+  # Nested Git checkouts with no commit yet, which Git cannot stage: the
+  # snapshot leaves them out and names them, rather than failing.
+  left_out: tuple[str, ...] = ()
 
   def inventory(self, left: str) -> dict[str, Any]:
     """``left`` against the snapshot, in ``_diff_inventory``'s bounded shape."""
@@ -583,7 +586,12 @@ def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
   Ignored files stay out by Git's own policy. Git writes the new objects to a
   private store layered over the repository's and removed on exit, and stages
   them in a copy of the index (whose stat cache spares hashing unchanged
-  files), so reading never writes into the repository.
+  files), so reading never writes into the repository: the private index is
+  written whole, never split into a shared index in the Git directory, and
+  no file system monitor is started for it.
+
+  A nested checkout with no commit yet cannot be staged; it is left out and
+  named in ``left_out`` so the rest of the tree is still read.
   """
   located = _git(repo, "rev-parse", "--git-path", "index", "--git-path", "objects")
   paths = located.stdout.splitlines()
@@ -602,13 +610,35 @@ def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
       "GIT_OBJECT_DIRECTORY": str(store),
       "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects.resolve()),
     }
-    staged = _git(repo, "add", "--all", "--", ".", env=env)
-    written = _git(repo, "write-tree", env=env) if staged.returncode == 0 else staged
+    private = ("-c", "core.splitIndex=false", "-c", "core.fsmonitor=false")
+    left_out: tuple[str, ...] = ()
+    staged = _git(repo, *private, "add", "--all", "--", ".", env=env)
+    if staged.returncode != 0:
+      left_out = _nested_without_commit(repo, env)
+      if left_out:
+        excluded = [f":(exclude,literal){path}" for path in left_out]
+        staged = _git(repo, *private, "add", "--all", "--", ".", *excluded, env=env)
+    written = _git(repo, *private, "write-tree", env=env) if staged.returncode == 0 else staged
     tree = written.stdout.strip()
     yield (
-      WorkingTreeSnapshot(repo, tree, env)
+      WorkingTreeSnapshot(repo, tree, env, left_out)
       if written.returncode == 0 and _COMMIT_SHA.fullmatch(tree) else None
     )
+
+
+def _nested_without_commit(repo: Path, env: Mapping[str, str]) -> tuple[str, ...]:
+  """Untracked nested Git checkouts whose HEAD names no commit yet.
+
+  Git lists an untracked nested checkout as its directory, with a trailing
+  slash, and stages one only as a link to its current commit."""
+  proc = _git(repo, "ls-files", "--others", "--exclude-standard", "-z", "--", env=env)
+  if proc.returncode != 0:
+    return ()
+  nested = (path for path in proc.stdout.split("\0") if path.endswith("/"))
+  return tuple(
+    path for path in nested
+    if _git(repo / path, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").returncode != 0
+  )
 
 
 def _untracked_paths(repo: Path) -> list[str]:

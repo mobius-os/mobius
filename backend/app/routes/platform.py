@@ -617,7 +617,7 @@ async def get_platform_version_diff(
   except platform_version.VersionSnapshotChanged as exc:
     raise HTTPException(status_code=409, detail={
       "code": "version_changed",
-      "message": "Möbius changed since this was shown. Close this view and open it again.",
+      "message": "Möbius changed since these changes were read.",
     }) from exc
   except Exception as exc:
     log.warning("platform version diff failed: %r", exc)

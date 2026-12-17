@@ -17,7 +17,7 @@ list, the patch and the counts the owner read always describe the same files.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from app import app_git, platform_activation, platform_update, source_status
 
@@ -43,6 +43,9 @@ class LocalChanges(TypedDict):
   files: int
   insertions: int
   deletions: int
+  # Nested Git checkouts with no commit yet: left out of the counts and the
+  # diff, and named here so the owner knows they were not read.
+  left_out: list[str]
 
 
 class StableRelease(TypedDict):
@@ -57,6 +60,10 @@ class VersionView(TypedDict):
   stable_release: StableRelease | None
   running: RunningVersion | None
   local: LocalChanges | None
+  # Why ``local`` is None: no official commit to compare with yet
+  # (``no_comparison``), or the working tree could not be read
+  # (``unreadable``).
+  local_unavailable: Literal["no_comparison", "unreadable"] | None
 
 
 class VersionDiff(TypedDict):
@@ -65,6 +72,7 @@ class VersionDiff(TypedDict):
   tree_sha: str
   files: list[dict]
   files_truncated: bool
+  left_out: list[str]
   diff: str
   diff_truncated: bool
 
@@ -100,10 +108,12 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
       ),
     )
   local = None
+  unavailable = "no_comparison" if not installed else "unreadable"
   if head and installed:
     with source_status.working_tree_snapshot(repo) as snapshot:
       changed = snapshot.inventory(installed) if snapshot else None
     if snapshot and changed["available"]:
+      unavailable = None
       # Official commits beyond the installed one (a newer release merged by
       # hand, or Stable's own merges) are not the owner's changes.
       official = [f"^{tip}" for tip in app_git.official_history(repo)]
@@ -115,6 +125,7 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
         files=changed["files"],
         insertions=changed["insertions"],
         deletions=changed["deletions"],
+        left_out=list(snapshot.left_out),
       )
   return VersionView(
     channel=baseline.channel,
@@ -128,6 +139,7 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
     ),
     running=running,
     local=local,
+    local_unavailable=unavailable,
   )
 
 
@@ -157,6 +169,7 @@ def version_diff(
     tree_sha=tree,
     files=changed["paths"],
     files_truncated=changed["truncated"],
+    left_out=list(snapshot.left_out),
     diff=diff,
     diff_truncated=truncated,
   )
