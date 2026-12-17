@@ -841,6 +841,7 @@ def test_full_access_gate_sits_on_exactly_these_routes():
     ("POST", "/api/chats/{chat_id}/compact-stop"),
     ("POST", "/api/platform/apply"),
     ("PUT", "/api/platform/auto-update"),
+    ("PUT", "/api/platform/channel"),
     ("DELETE", "/api/platform/unfinished-update"),
     ("POST", "/api/platform/restart"),
     ("DELETE", "/api/projects/{project_id}"),

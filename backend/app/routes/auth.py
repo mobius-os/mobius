@@ -36,7 +36,9 @@ from slowapi import Limiter
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import app_consent, auth, models, runtime_identity, schemas, setup_code
+from app import (
+  app_consent, auth, models, owner_provision, runtime_identity, schemas, setup_code,
+)
 from app.broadcast import get_system_broadcast
 from app.config import _validated_origin, get_settings
 from app.database import get_db
@@ -312,32 +314,10 @@ def setup(
         "the setup-code file in the data folder."
       ),
     )
-  owner = models.Owner(
-    username=body.username,
-    hashed_password=auth.hash_password(body.password),
-  )
-  db.add(owner)
   try:
-    # The emptiness check above and this insert are separate statements, so
-    # two concurrent first-boot requests with different usernames could both
-    # pass it and leave two owners — a silent second account with full owner
-    # authority. Flushing takes SQLite's single write lock for the rest of
-    # this transaction, so the count below sees any owner committed before
-    # it, and a concurrent setup waits and then sees this one.
-    db.flush()
-    if db.query(models.Owner).count() != 1:
-      db.rollback()
-      raise HTTPException(status_code=400, detail="Already configured.")
-    db.commit()
-  except IntegrityError:
-    db.rollback()
+    owner = owner_provision.provision_owner(db, body.username, body.password)
+  except owner_provision.OwnerAlreadyConfigured:
     raise HTTPException(status_code=400, detail="Already configured.")
-  setup_code.retire()
-  db.refresh(owner)
-  try:
-    auth.write_service_token(owner.username, owner.token_epoch)
-  except OSError as exc:
-    log.warning("Could not write service token: %s", exc)
   token = auth.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch
   )
@@ -522,12 +502,17 @@ def login(
   )
   # Constant-time: always run bcrypt so a missing username can't be told from a
   # wrong password by response timing. Verifying against a dummy hash when the
-  # owner is absent keeps the cost identical; the boolean is then discarded.
+  # owner is absent keeps the cost identical; the boolean is then discarded. A
+  # desktop-bootstrapped owner with no browser password yet carries an unusable
+  # marker that bcrypt would reject without any work, so it goes through the
+  # dummy too: that login is always rejected (a no-password owner can never sign
+  # in with a password) and the no-password state stays invisible to timing.
   equalizer_hash = _login_timing_equalizer_hash()
+  owner_has_password = owner is not None and auth.password_is_set(owner.hashed_password)
   password_ok = auth.verify_password(
-    form.password, owner.hashed_password if owner else equalizer_hash
+    form.password, owner.hashed_password if owner_has_password else equalizer_hash
   )
-  if not owner or not password_ok:
+  if not owner_has_password or not password_ok:
     _record_login_failure(login_key)
     raise HTTPException(
       status_code=401,

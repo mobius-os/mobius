@@ -799,14 +799,14 @@ def test_run_timeout_never_guesses_the_replacement_outcome(
     monkeypatch.setattr(host, "app_container", lambda _c: ("c" * 64, "sha256:old"))
     monkeypatch.setattr(host, "require_pull_space", lambda _image: None)
     def pull_timeout(args, **kwargs):
-      deadlines.append((args[1:3], kwargs["timeout"]))
+      deadlines.append((args[1:], kwargs["timeout"]))
       raise subprocess.TimeoutExpired(args, kwargs["timeout"])
     monkeypatch.setattr(host, "docker_command", pull_timeout)
     assert host.run() == 1
     assert host.read_json(host.STATUS)["state"] == "failed"
     assert host.read_json(host.STATUS)["code"] == "observation_timed_out"
     assert not host.TRANSACTION.exists()
-    assert deadlines == [(["pull", f"{host.IMAGE}:sha-{expected}"], 3600)]
+    assert deadlines == [(["pull", "--platform", "linux/amd64", f"{host.IMAGE}:sha-{expected}"], 3600)]
     return
 
   c = admitted_incident
@@ -916,19 +916,87 @@ def test_no_change_provenance_failure_never_drains_or_rolls_back(
   assert host.read_transaction() is None
 
 
-def test_the_helper_accepts_both_request_versions_and_echoes_only_the_nonce():
-  assert host.parse_request({"version": 1, "expected_sha": "a" * 40}) == ("a" * 40, None)
+def test_the_helper_accepts_every_request_version_and_echoes_only_the_nonce():
+  pinned = "sha256:" + "c" * 64
+  assert host.parse_request({"version": 1, "expected_sha": "a" * 40}) == ("a" * 40, None, None)
   assert host.parse_request({
     "version": 2, "expected_sha": "a" * 40, "nonce": "b" * 32,
-  }) == ("a" * 40, "b" * 32)
+  }) == ("a" * 40, "b" * 32, None)
+  assert host.parse_request({
+    "version": 3, "expected_sha": "a" * 40, "nonce": "b" * 32, "image_digest": pinned,
+  }) == ("a" * 40, "b" * 32, pinned)
   for invalid in (
     {"version": 1, "expected_sha": "a" * 40, "nonce": "b" * 32},
     {"version": 2, "expected_sha": "a" * 40},
     {"version": 2, "expected_sha": "a" * 40, "nonce": "not-a-nonce"},
+    {"version": 2, "expected_sha": "a" * 40, "nonce": "b" * 32, "image_digest": pinned},
     {"version": 3, "expected_sha": "a" * 40},
+    {"version": 3, "expected_sha": "a" * 40, "nonce": "b" * 32},
+    {"version": 3, "expected_sha": "a" * 40, "nonce": "b" * 32, "image_digest": "latest"},
+    {"version": 3, "expected_sha": "a" * 40, "nonce": "b" * 32, "image_digest": "sha256:abc"},
+    {"version": 4, "expected_sha": "a" * 40},
   ):
     with pytest.raises(ValueError):
       host.parse_request(invalid)
+
+
+def _pinned_run(tmp_path, monkeypatch, *, repo_digests):
+  """One pinned request through the worker up to its image checks. Returns the
+  Docker commands it ran; a drain, which only a checked image reaches, fails."""
+  _config, inbox = _worker_paths(tmp_path, monkeypatch)
+  expected, pinned = "a" * 40, "sha256:" + "c" * 64
+  (inbox / "request.json").write_text(json.dumps({
+    "version": 3, "expected_sha": expected, "nonce": "b" * 32, "image_digest": pinned,
+  }), encoding="utf-8")
+  commands = []
+  monkeypatch.setattr(host, "app_container", lambda _c: ("same", "sha256:new"))
+  monkeypatch.setattr(host, "require_pull_space", lambda _image: None)
+  monkeypatch.setattr(host, "inspect_image", lambda _image, template: (
+    expected if "revision" in template else host.IMAGE_SOURCE if "source" in template
+    else "amd64" if "Architecture" in template
+    else json.dumps(repo_digests) if "RepoDigests" in template else "sha256:new"
+  ))
+  monkeypatch.setattr(host, "docker_command", lambda args, **_kw: (
+    commands.append(args[1:]) or subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+  ))
+  monkeypatch.setattr(host, "verify_served_generation", lambda *_a: None)
+  monkeypatch.setattr(host, "request_drain", lambda *_a: pytest.fail("drained"))
+  return commands, expected, pinned
+
+
+def test_a_pinned_request_pulls_its_digest_not_the_commit_tag(tmp_path, monkeypatch):
+  proven = "sha256:" + "c" * 64
+  commands, expected, pinned = _pinned_run(
+    tmp_path, monkeypatch, repo_digests=[f"{host.IMAGE}@{proven}"],
+  )
+
+  assert host.run() == 0
+
+  assert commands[:2] == [
+    ["pull", "--platform", "linux/amd64", f"{host.IMAGE}@{pinned}"],
+    ["tag", f"{host.IMAGE}@{pinned}", f"{host.IMAGE}:sha-{expected}"],
+  ]
+  # The commit's tag is never pulled: it can name another image.
+  assert not any(c[0] == "pull" and c[-1] == f"{host.IMAGE}:sha-{expected}" for c in commands)
+  assert host.read_json(host.STATUS)["state"] == "no_change"
+
+
+def test_a_pinned_request_refuses_an_image_that_does_not_carry_its_digest(
+  tmp_path, monkeypatch,
+):
+  other = "sha256:" + "d" * 64
+  commands, expected, _pinned = _pinned_run(
+    tmp_path, monkeypatch, repo_digests=[f"{host.IMAGE}@{other}"],
+  )
+
+  assert host.run() == 1
+
+  status = host.read_json(host.STATUS)
+  assert status["state"] == "failed" and status["code"] == "replacement_failed"
+  assert "proven image" in status["message"]
+  # The tag that was made for it is removed again.
+  assert ["image", "rm", f"{host.IMAGE}:sha-{expected}"] in commands
+  assert host.read_transaction() is None
 
 
 def test_the_helper_advertises_the_request_versions_it_accepts(tmp_path, monkeypatch):
@@ -939,7 +1007,7 @@ def test_the_helper_advertises_the_request_versions_it_accepts(tmp_path, monkeyp
 
   status = host.write_status({"control_dir": control}, state="idle")
 
-  assert status["request_versions"] == [1, 2]
+  assert status["request_versions"] == [1, 2, 3]
 
 
 def test_the_helper_names_a_request_in_its_status_before_claiming_it(

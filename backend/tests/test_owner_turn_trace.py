@@ -13,6 +13,7 @@ Re-record after changing a turn end, an answer or the owner projection:
     scripts/wt-pytest.sh backend/tests/test_owner_turn_trace.py
 then run the owner mounted suites (ownerBlock*.test.js) against it.
 """
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from app import chat as chat_mod, models
-from app.broadcast import ChatBroadcast, SystemBroadcast
+from app.broadcast import ChatBroadcast, get_system_broadcast
 from app.database import SessionLocal
 from app.run_end_times import run_ended_ts
 from app.transcript_rows import history
@@ -71,18 +72,25 @@ def recorder(monkeypatch):
                                 else "earlier run")
     steps.append(step)
 
-  chat_publish, system_publish = ChatBroadcast.publish, SystemBroadcast.publish
+  chat_publish = ChatBroadcast.publish
+  # Record on the singleton every system event goes through, not on the
+  # class: an earlier test in the same worker that monkeypatched the
+  # singleton's own `publish` leaves a bound method on the instance when it
+  # is undone, and that instance attribute hides any class-level patch, so
+  # the whole system channel would silently go unrecorded.
+  system = get_system_broadcast()
+  system_publish = system.publish
 
   def on_chat(self, event):
     record("chat", event)
     return chat_publish(self, event)
 
-  def on_system(self, event):
+  def on_system(event):
     record("system", event)
-    return system_publish(self, event)
+    return system_publish(event)
 
   monkeypatch.setattr(ChatBroadcast, "publish", on_chat)
-  monkeypatch.setattr(SystemBroadcast, "publish", on_system)
+  monkeypatch.setattr(system, "publish", on_system)
   return steps, context
 
 
@@ -98,6 +106,12 @@ async def _complete(chat_id, run_id, monkeypatch, text="The notes are ready."):
   try:
     await chat_mod._complete_turn(bc=broadcast, sink=sink, db=SessionLocal(), chat_id=chat_id,
                                   run_gen=None, provider_id="codex", cost_usd=0, close_browser=False)
+    # The turn-end notifications (run-finished, wait and owner-input changes)
+    # are published by in-turn side tasks, so wait for them before the caller
+    # snapshots the recorded order. Otherwise a busy event loop — most reliably
+    # a parallel CI shard — lets the snapshot run first and drops them, exactly
+    # as the shared complete_turn helper's `side_tasks` option guards against.
+    await asyncio.gather(*list(sink._side_tasks))
   finally:
     remove_broadcast(chat_id)
 

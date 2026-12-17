@@ -1883,8 +1883,18 @@ const reply = await fetch(`/api/apps/${appId}/badge`, {
   headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ count: unreadTotal, revision }),
 })
-// -> { count, revision, applied }: the stored badge and whether this report won
+// -> { count, revision, kind, applied }: the stored badge and whether this report won
 ```
+
+**Kind.** A count that is not unread items, such as updates waiting to be
+installed, sends `kind: 'updates'` with every report (a report without it is
+an unread count). The sidebar then announces it as "3 updates available"
+instead of "3 unread" and keeps the new-activity dot beside the pill, since
+the count says nothing about other new activity. The default `kind` is
+`'unread'`; any other value is refused with 422. A Möbius from before kinds
+ignores the field and shows the count as unread, and its answer has no
+`kind`, so an app can send `kind` without checking the version. A report's
+kind applies with its count: a stale report changes neither.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not
