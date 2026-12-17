@@ -82,6 +82,9 @@ public_storage_router = _load("public_storage")
 live_rooms_router = _load("live_rooms")
 local_services_router = _load("local_services")
 location_router = _load("location")
+widgets_router = _load("widgets")
+widget_sources_router = _load("widgets", "sources_router")
+widget_data_router = _load("widgets", "data_router")
 notify_router = _load("notify")
 screen_control_router = _load("screen_control")
 shared_folders_router = _load("shared_folders")
@@ -173,6 +176,9 @@ __all__ = [
   "live_rooms_router",
   "local_services_router",
   "location_router",
+  "widgets_router",
+  "widget_sources_router",
+  "widget_data_router",
   "notify_router",
   "screen_control_router",
   "shared_folders_router",

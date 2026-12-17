@@ -1,0 +1,356 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!--
+  The chat preview of a home-screen widget, served by GET /api/widgets/frame.html
+  with the shared runtime inlined where the marker below stands. Its own response
+  policy (response_policy.WIDGET_FRAME_CSP) sandboxes it into an opaque origin with
+  no network; the widget's script runs in a Worker so a runaway script is cut off
+  and replaced without freezing the chat. It draws the render tree the runtime
+  returns, with the runtime's own palette, spacing and text styles: the same tree
+  a phone draws.
+
+  Messages, parent -> frame:
+    { type: 'init', spec, size, box, dark, data, dataAt }   load and draw a fresh widget
+    { type: 'size', size, box } / { type: 'theme', dark } / { type: 'reset' }
+    { type: 'data', data, dataAt }            newer live data: draw again, keeping state
+  data is the widget's live data (GET /api/widgets/<id>/data), fetched by the
+  parent because this frame has no network; null before it arrives.
+  frame -> parent:
+    { type: 'ready' }                         listening for init
+    { type: 'rendered', size, ok, errors }    after every draw
+    { type: 'open', path }                    an open action was tapped
+  box is the widget's { width, height } in CSS pixels.
+-->
+<style>
+html, body { margin: 0; background: transparent; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body { display: flex; flex-direction: column; align-items: center; padding: 4px; box-sizing: border-box; }
+#widget { display: flex; flex-direction: column; overflow: hidden; border-radius: 22px; box-sizing: border-box;
+  box-shadow: 0 1px 3px rgba(0,0,0,.18), 0 6px 18px rgba(0,0,0,.10); }
+#widget[aria-busy] { cursor: progress; }
+.btn { font: inherit; font-size: 13px; font-weight: 600; border: 0; border-radius: 999px; padding: 6px 12px;
+  cursor: pointer; white-space: nowrap; min-height: 32px; }
+.btn--plain { padding: 6px 8px; }
+.btn--cell { border-radius: 6px; padding: 0; min-height: 0; min-width: 0; font-size: 15px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.btn:not(:disabled):active { filter: brightness(.9); }
+.bar { height: 6px; border-radius: 3px; overflow: hidden; min-width: 40px; }
+.bar > div { height: 100%; border-radius: 3px; }
+.status { font-size: 11px; line-height: 1.3; min-height: 14px; margin-top: 6px; max-width: 338px; text-align: center; color: #8a8d93; }
+.status--error { color: #d93025; }
+</style></head>
+<body><div id="widget" role="group" aria-label="Widget preview"></div><div id="status" class="status" role="status"></div>
+<script id="runtime">/*MOBIUS_WIDGET_RUNTIME*/</script>
+<script>
+(function () {
+  'use strict'
+  const STEP_MILLIS = 1000
+  const rt = window.MobiusWidgetRuntime
+  const runtimeSource = document.getElementById('runtime').textContent
+  const root = document.getElementById('widget')
+  const status = document.getElementById('status')
+  let spec = null
+  let size = 'medium'
+  let box = { width: 338, height: 158 }
+  let dark = false
+  let state = null
+  let live = { data: null, dataAt: null }
+  let tree = null
+  let worker = null
+  let busy = false
+  let pending = false   // a redraw asked for mid-step, run when the step ends
+  let generation = 0    // bumped when state is thrown away, so an older step's result is dropped
+  let cancelStep = null
+  let seq = 0
+  const tickers = new Set()
+
+  const post = message => window.parent.postMessage(message, '*')
+
+  const GLUE = `
+self.onmessage = function (e) {
+  var d = e.data, out
+  try { out = MobiusWidgetRuntime.step(d.spec, d.state, d.action, d.ctx) }
+  catch (err) { out = { ok: false, state: d.state, tree: null, errors: [{ path: 'script', message: String(err && err.message || err) }] } }
+  self.postMessage({ id: d.id, out: JSON.parse(JSON.stringify(out)) })
+}`
+
+  function startWorker() {
+    if (worker) worker.terminate()
+    const url = URL.createObjectURL(new Blob([runtimeSource, '\n', GLUE], { type: 'text/javascript' }))
+    worker = new Worker(url)
+    URL.revokeObjectURL(url)
+  }
+
+  function seed() {
+    const a = new Uint32Array(1)
+    crypto.getRandomValues(a)
+    return a[0]
+  }
+
+  function runStep(action) {
+    return new Promise(resolve => {
+      const id = ++seq
+      const done = out => { clearTimeout(timer); cancelStep = null; resolve(out) }
+      const timer = setTimeout(() => {
+        startWorker()
+        done({ ok: false, state, tree: null, errors: [{ path: 'script', message: 'The script took over a second, so it was stopped.' }] })
+      }, STEP_MILLIS)
+      cancelStep = () => done(null)
+      worker.onmessage = event => {
+        if (event.data.id === id) done(event.data.out)
+      }
+      worker.postMessage({
+        id, spec, state, action,
+        ctx: { now: Date.now(), tzOffset: -new Date().getTimezoneOffset(), size, seed: seed(), platform: 'web', ...live },
+      })
+    })
+  }
+
+  // A tap during a step is dropped; a redraw (action null) waits for it.
+  async function advance(action) {
+    if (!spec) return
+    if (busy) { if (action === null) pending = true; return }
+    busy = true
+    const started = generation
+    root.setAttribute('aria-busy', 'true')
+    const out = await runStep(action)
+    busy = false
+    root.removeAttribute('aria-busy')
+    if (out && started === generation) show(out)
+    if (pending) { pending = false; advance(null) }
+  }
+
+  function show(out) {
+    if (out.state !== null && out.state !== undefined) state = out.state
+    if (out.tree) tree = out.tree
+    draw()
+    const errors = out.errors || []
+    status.textContent = errors.length ? errors.map(e => `${e.path}: ${e.message}`).join(' · ') : ''
+    status.className = errors.length ? 'status status--error' : 'status'
+    post({ type: 'rendered', size, ok: out.ok !== false, errors })
+  }
+
+  // ------------------------------------------------------------------ drawing
+
+  const colors = () => {
+    const base = rt.PALETTE[dark ? 'dark' : 'light']
+    const accent = spec && spec.theme && spec.theme.accent
+    return accent ? { ...base, accent } : base
+  }
+  const color = token => colors()[token] || 'transparent'
+  const space = token => `${rt.SPACING[token] ?? 0}px`
+  const flexAlign = value => ({ start: 'flex-start', center: 'center', end: 'flex-end' })[value] || 'flex-start'
+
+  function textStyle(el, style) {
+    const [px, weight, mono] = rt.TEXT[style] || rt.TEXT.body
+    el.style.fontSize = `${px}px`
+    el.style.fontWeight = String(weight)
+    el.style.lineHeight = '1.2'
+    if (mono) el.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace'
+  }
+
+  function common(el, node, axis) {
+    if (node.padding) el.style.padding = space(node.padding)
+    if (node.background) el.style.background = color(node.background)
+    if (node.shape === 'rounded') el.style.borderRadius = '12px'
+    if (node.shape === 'circle') el.style.borderRadius = '50%'
+    // fill: an equal share of the parent's main axis.
+    if (node.fill) {
+      el.style.flex = '1 1 0'
+      el.style.minWidth = '0'
+      el.style.minHeight = '0'
+      if (!axis) { el.style.width = '100%'; el.style.height = '100%' }
+    }
+  }
+
+  function formatTimer(node) {
+    const diff = node.direction === 'up' ? Date.now() - node.target : node.target - Date.now()
+    const total = Math.max(0, Math.floor(diff / 1000))
+    const h = Math.floor(total / 3600)
+    const m = Math.floor(total / 60) % 60
+    const s = total % 60
+    const two = n => String(n).padStart(2, '0')
+    return h ? `${h}:${two(m)}:${two(s)}` : `${two(m)}:${two(s)}`
+  }
+
+  function boxPlace(align) {
+    const v = /^top/.test(align) ? 'start' : /^bottom/.test(align) ? 'end' : 'center'
+    const h = /Start$|^start$/.test(align) ? 'start' : /End$|^end$/.test(align) ? 'end' : 'center'
+    return align ? [v, h] : ['center', 'center']
+  }
+
+  function render(node, axis) {
+    let el
+    switch (node.type) {
+      case 'column':
+      case 'row': {
+        el = document.createElement('div')
+        el.style.display = 'flex'
+        el.style.flexDirection = node.type
+        el.style.alignItems = node.grid ? 'stretch' : flexAlign(node.align)
+        el.style.justifyContent = flexAlign(node.justify)
+        if (node.gap) el.style.gap = space(node.gap)
+        // A grid spans its parent's cross axis; its rows and cells share it equally.
+        if (node.grid) el.style.alignSelf = 'stretch'
+        node.children.forEach((child, i) => {
+          const c = render(child, node.type)
+          // Containers span the cross axis; text, buttons and the rest follow align.
+          if (['row', 'column', 'box'].includes(child.type)) c.style.alignSelf = 'stretch'
+          if (node.grid && node.type === 'row' && child.type === 'button') {
+            c.setAttribute('aria-label', `${child.label || 'Empty'}, column ${i + 1}`)
+          }
+          el.appendChild(c)
+        })
+        break
+      }
+      case 'box': {
+        el = document.createElement('div')
+        el.style.display = 'grid'
+        const [v, h] = boxPlace(node.align)
+        for (const child of node.children) {
+          const c = render(child, null)
+          c.style.gridArea = '1 / 1'
+          c.style.alignSelf = v
+          c.style.justifySelf = h
+          el.appendChild(c)
+        }
+        break
+      }
+      case 'text': {
+        el = document.createElement('div')
+        el.textContent = node.text
+        textStyle(el, node.style)
+        el.style.color = color(node.color)
+        el.style.textAlign = node.align
+        el.style.overflowWrap = 'anywhere'
+        if (node.maxLines) {
+          el.style.display = '-webkit-box'
+          el.style.webkitBoxOrient = 'vertical'
+          el.style.webkitLineClamp = String(node.maxLines)
+          el.style.overflow = 'hidden'
+        }
+        break
+      }
+      case 'timer': {
+        el = document.createElement('div')
+        textStyle(el, node.style)
+        el.style.color = color(node.color)
+        el.style.textAlign = node.align
+        el.style.fontVariantNumeric = 'tabular-nums'
+        const tick = () => { el.textContent = formatTimer(node) }
+        tick()
+        tickers.add(setInterval(tick, 1000))
+        break
+      }
+      case 'button': {
+        el = document.createElement('button')
+        el.type = 'button'
+        el.textContent = node.label
+        el.className = `btn btn--${node.style}`
+        el.style.background = node.style === 'outline' ? 'transparent' : color(node.color)
+        el.style.color = color(node.textColor)
+        if (node.style === 'outline') el.style.border = `1px solid ${color('outline')}`
+        if (!node.action) {
+          el.disabled = true
+          if (node.style !== 'cell') el.style.opacity = '0.5'
+        } else if (node.action.open) {
+          el.addEventListener('click', () => post({ type: 'open', path: node.action.open }))
+        } else {
+          el.addEventListener('click', () => advance(node.action))
+        }
+        break
+      }
+      case 'progress': {
+        el = document.createElement('div')
+        if (node.kind === 'circular') {
+          el.innerHTML = '<svg viewBox="0 0 36 36" width="32" height="32"><circle cx="18" cy="18" r="15" fill="none" stroke-width="4"/><circle cx="18" cy="18" r="15" fill="none" stroke-width="4" stroke-linecap="round" transform="rotate(-90 18 18)"/></svg>'
+          const [track, bar] = el.querySelectorAll('circle')
+          track.setAttribute('stroke', color('surfaceVariant'))
+          bar.setAttribute('stroke', color(node.color))
+          bar.setAttribute('stroke-dasharray', `${(node.value * 94.25).toFixed(2)} 94.25`)
+        } else {
+          el.className = 'bar'
+          el.style.background = color('surfaceVariant')
+          const fillBar = document.createElement('div')
+          fillBar.style.width = `${node.value * 100}%`
+          fillBar.style.background = color(node.color)
+          el.appendChild(fillBar)
+          if (axis === 'column' && !node.fill) el.style.alignSelf = 'stretch'
+        }
+        el.setAttribute('role', 'progressbar')
+        el.setAttribute('aria-valuenow', String(Math.round(node.value * 100)))
+        break
+      }
+      case 'spacer':
+      default: {
+        el = document.createElement('div')
+        if (node.size) { el.style.width = space(node.size); el.style.height = space(node.size); el.style.flex = 'none' }
+        break
+      }
+    }
+    common(el, node, axis)
+    return el
+  }
+
+  function draw() {
+    for (const t of tickers) clearInterval(t)
+    tickers.clear()
+    root.style.width = `${box.width}px`
+    root.style.height = `${box.height}px`
+    root.style.background = color('surface')
+    root.style.color = color('text')
+    root.replaceChildren()
+    if (!tree) return
+    const content = render(tree, null)
+    content.style.flex = '1 1 auto'
+    content.style.minHeight = '0'
+    content.style.minWidth = '0'
+    root.appendChild(content)
+  }
+
+  const liveOf = m => (m.data === undefined || m.data === null
+    ? { data: null, dataAt: null }
+    : { data: m.data, dataAt: Number.isFinite(m.dataAt) ? m.dataAt : null })
+
+  const validBox = b => b && Number.isFinite(b.width) && Number.isFinite(b.height) && b.width > 0 && b.height > 0
+
+  window.addEventListener('message', event => {
+    if (event.source !== window.parent) return
+    const m = event.data || {}
+    if (m.type === 'init') {
+      spec = m.spec
+      size = m.size
+      if (validBox(m.box)) box = m.box
+      dark = Boolean(m.dark)
+      live = liveOf(m)
+      state = null
+      tree = null
+      generation++
+      if (cancelStep) cancelStep()
+      startWorker()
+      advance(null)
+    } else if (m.type === 'size' && validBox(m.box)) {
+      size = m.size
+      box = m.box
+      tree = null
+      advance(null)
+    } else if (m.type === 'theme') {
+      dark = Boolean(m.dark)
+      draw()
+    } else if (m.type === 'data') {
+      live = liveOf(m)
+      advance(null)
+    } else if (m.type === 'reset') {
+      state = null
+      tree = null
+      generation++
+      advance(null)
+    }
+  })
+  if (!rt) {
+    status.textContent = 'The widget runtime did not load.'
+    status.className = 'status status--error'
+  } else {
+    post({ type: 'ready' })
+  }
+})()
+</script></body></html>

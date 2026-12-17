@@ -1,0 +1,111 @@
+{
+  "spec": "mobius-widget/1",
+  "id": "habit-streak",
+  "title": "Habit streak",
+  "description": "Tap once a day to keep the streak going.",
+  "refresh": "daily",
+  "layouts": {
+    "small": {
+      "type": "column",
+      "padding": "md",
+      "align": "center",
+      "justify": "center",
+      "children": [
+        {
+          "type": "text",
+          "text": "🔥 {{streak}}",
+          "style": "display",
+          "align": "center"
+        },
+        {
+          "type": "text",
+          "text": "{{unit}} in a row",
+          "style": "caption",
+          "color": "muted",
+          "align": "center"
+        },
+        {
+          "type": "spacer",
+          "size": "sm"
+        },
+        {
+          "type": "button",
+          "if": "{{doneToday}}",
+          "label": "Done ✓",
+          "style": "tonal",
+          "action": {
+            "name": "undo"
+          }
+        },
+        {
+          "type": "button",
+          "if": "{{notDone}}",
+          "label": "Done today",
+          "style": "filled",
+          "action": {
+            "name": "done"
+          }
+        }
+      ]
+    },
+    "medium": {
+      "type": "row",
+      "padding": "md",
+      "align": "center",
+      "gap": "md",
+      "children": [
+        {
+          "type": "column",
+          "fill": true,
+          "children": [
+            {
+              "type": "text",
+              "text": "🔥 {{streak}} {{unit}}",
+              "style": "title"
+            },
+            {
+              "type": "text",
+              "text": "Best {{best}}",
+              "style": "caption",
+              "color": "muted"
+            },
+            {
+              "type": "spacer",
+              "size": "xs"
+            },
+            {
+              "type": "row",
+              "gap": "xs",
+              "each": "{{week}}",
+              "template": {
+                "type": "text",
+                "text": "{{item.mark}}",
+                "color": "{{item.color}}",
+                "style": "title"
+              }
+            }
+          ]
+        },
+        {
+          "type": "button",
+          "if": "{{doneToday}}",
+          "label": "Done ✓",
+          "style": "tonal",
+          "action": {
+            "name": "undo"
+          }
+        },
+        {
+          "type": "button",
+          "if": "{{notDone}}",
+          "label": "Done today",
+          "style": "filled",
+          "action": {
+            "name": "done"
+          }
+        }
+      ]
+    }
+  },
+  "script": "var DAY = 86400000\n\nfunction dayNumber(iso) {\n  var p = iso.split('-')\n  return Math.floor(Date.UTC(+p[0], +p[1] - 1, +p[2]) / DAY)\n}\n\nfunction init() { return { days: [] } }\n\nfunction reduce(state, action, ctx) {\n  var days = state.days.slice()\n  var at = days.indexOf(ctx.today)\n  if (action.name === 'done' && at < 0) days.push(ctx.today)\n  if (action.name === 'undo' && at >= 0) days.splice(at, 1)\n  // Keep the last 400 days: enough for a year-long streak, well inside the state limit.\n  days.sort()\n  return { days: days.slice(-400) }\n}\n\nfunction view(state, ctx) {\n  var today = dayNumber(ctx.today)\n  var done = {}\n  state.days.forEach(function (d) { done[dayNumber(d)] = true })\n  var streak = 0\n  for (var d = done[today] ? today : today - 1; done[d]; d--) streak++\n  var week = []\n  for (var i = 6; i >= 0; i--) {\n    var n = today - i\n    week.push({ mark: done[n] ? '●' : '○', color: done[n] ? 'success' : 'muted' })\n  }\n  return {\n    streak: streak,\n    unit: streak === 1 ? 'day' : 'days',\n    doneToday: !!done[today],\n    notDone: !done[today],\n    week: week,\n    best: best(Object.keys(done).map(Number).sort(function (a, b) { return a - b }))\n  }\n}\n\nfunction best(sorted) {\n  var top = 0, run = 0\n  for (var i = 0; i < sorted.length; i++) {\n    run = i && sorted[i] === sorted[i - 1] + 1 ? run + 1 : 1\n    if (run > top) top = run\n  }\n  return top\n}\n"
+}

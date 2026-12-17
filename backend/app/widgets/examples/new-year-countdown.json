@@ -1,0 +1,55 @@
+{
+  "spec": "mobius-widget/1",
+  "id": "new-year-countdown",
+  "title": "New Year countdown",
+  "description": "Days, then a live clock, until the next 1 January.",
+  "refresh": "hourly",
+  "layouts": {
+    "small": {
+      "type": "column",
+      "padding": "md",
+      "align": "center",
+      "justify": "center",
+      "children": [
+        {
+          "type": "text",
+          "text": "🎆 New Year",
+          "style": "label",
+          "color": "muted",
+          "align": "center"
+        },
+        {
+          "type": "text",
+          "if": "{{counting}}",
+          "text": "{{days}}",
+          "style": "display",
+          "align": "center"
+        },
+        {
+          "type": "text",
+          "if": "{{counting}}",
+          "text": "{{unit}} to go",
+          "style": "caption",
+          "color": "muted",
+          "align": "center"
+        },
+        {
+          "type": "timer",
+          "if": "{{lastDay}}",
+          "target": "{{target}}",
+          "direction": "down",
+          "style": "title",
+          "align": "center"
+        },
+        {
+          "type": "text",
+          "if": "{{arrived}}",
+          "text": "Happy New Year!",
+          "style": "title",
+          "align": "center"
+        }
+      ]
+    }
+  },
+  "script": "var DAY = 86400000\n\nfunction view(state, ctx) {\n  // The phone's local date, and midnight on the next 1 January in its zone.\n  var local = new Date(ctx.now + ctx.tzOffset * 60000)\n  var newYearsDay = local.getUTCMonth() === 0 && local.getUTCDate() === 1\n  var target = Date.UTC(local.getUTCFullYear() + 1, 0, 1) - ctx.tzOffset * 60000\n  var left = target - ctx.now\n  var days = Math.max(1, Math.ceil(left / DAY))\n  return {\n    target: target,\n    days: days,\n    unit: days === 1 ? 'day' : 'days',\n    arrived: newYearsDay,\n    counting: !newYearsDay && left > DAY,\n    lastDay: !newYearsDay && left <= DAY\n  }\n}\n"
+}

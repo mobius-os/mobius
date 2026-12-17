@@ -3108,3 +3108,50 @@ class LocationTrackingDevice(Base):
   # Milliseconds since the epoch on the phone when it made this change.
   reported_at_ms = Column(Integer, nullable=False)
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class Widget(Base):
+  """One home-screen widget spec (widgets/spec-v1.schema.json) the owner keeps.
+
+  A widget is data: the phone app's one generic renderer draws any spec, so
+  creating a widget never needs an app update. The spec is stored whole and
+  only after the shared runtime's test run passes (routes/widgets.py).
+  ``revision`` rises on every save, so a phone holding an older copy can tell
+  it changed. Widget state (a game in progress, a streak) lives on the phone
+  that shows it, not here.
+
+  This is a new table, so ``create_all`` adds it to existing installations.
+  """
+
+  __tablename__ = "widgets"
+
+  owner_id = Column(Integer, ForeignKey("owner.id"), primary_key=True)
+  widget_id = Column(String(48), primary_key=True)
+  title = Column(String(60), nullable=False)
+  spec_json = Column(JSON, nullable=False)
+  revision = Column(Integer, nullable=False, default=1)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
+class WidgetDataKey(Base):
+  """A read-only key for one widget's live data, held by a phone that shows it.
+
+  A home-screen widget refreshes with no page open, so it can't use the
+  owner's sign-in. When the owner adds a widget with a data source to a phone,
+  the shell mints one of these and hands it to the phone, which reads that
+  widget's data with it (``GET /api/widget-data/<id>``) and nothing else.
+  Only the key's SHA-256 is kept. Deleting the widget, or
+  ``DELETE /api/widgets/<id>/data-keys``, revokes its keys.
+
+  This is a new table, so ``create_all`` adds it to existing installations.
+  """
+
+  __tablename__ = "widget_data_keys"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False)
+  widget_id = Column(String(48), nullable=False, index=True)
+  key_hash = Column(String(64), nullable=False, unique=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  last_used_at = Column(DateTime, nullable=True)

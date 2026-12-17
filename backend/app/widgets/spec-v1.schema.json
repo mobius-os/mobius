@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mobius.you/schemas/widget-spec-v1.json",
+  "title": "Möbius widget spec v1",
+  "description": "One home-screen widget as data. A phone app ships one generic renderer and one widget slot; every widget is a document of this shape. Layout nodes carry {{bindings}} that read the values the script's view() returns. The shared runtime (runtime.js, next to this file) runs the script and expands bindings, `each` and `grid` into a render tree; renderers draw only that tree. Limits the schema cannot express (children after expansion, tappable elements, grid size per widget size, script time and memory) are enforced by the runtime and listed in its LIMITS.",
+  "type": "object",
+  "required": ["spec", "id", "title", "layouts"],
+  "additionalProperties": false,
+  "if": { "required": ["data"] },
+  "then": { "required": ["refresh"], "properties": { "refresh": { "enum": ["hourly", "daily"] } } },
+  "properties": {
+    "spec": { "const": "mobius-widget/1" },
+    "id": {
+      "description": "Stable identity within one workspace. Saving a spec with an existing id replaces that widget everywhere it is placed; its state is kept.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,47}$"
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 60 },
+    "description": { "type": "string", "maxLength": 200 },
+    "layouts": {
+      "description": "One layout per size class the widget supports. The renderer uses the layout for the placed size, else the nearest smaller one, else the nearest larger one. Nominal sizes: small 2x2 cells (about 150x150 dp), medium 4x2 (about 320x150 dp), large 4x4 (about 320x320 dp).",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "small": { "$ref": "#/$defs/node" },
+        "medium": { "$ref": "#/$defs/node" },
+        "large": { "$ref": "#/$defs/node" }
+      }
+    },
+    "script": {
+      "description": "Plain JavaScript (ES2020, a script, not a module) that may define three top-level functions: init(ctx) returns the first state; reduce(state, action, ctx) returns the next state after a tap; view(state, ctx) returns the values bindings read (state itself when absent). All three are synchronous and pure: no network, storage, timers or host objects exist, Date and Math.random are deterministic for one call (Date is ctx.now, Math.random is seeded by ctx.seed), and top-level variables do not survive between calls, so everything to remember goes in state. State must be JSON. Without a script the state is {} and bindings read nothing. ctx is {now, today, tzOffset, size, seed, platform, data, dataAt}; data is the widget's live data (see data) or null.",
+      "type": "string",
+      "maxLength": 32768
+    },
+    "refresh": {
+      "description": "How often the renderer calls view() again without a tap, for widgets whose view depends on ctx.now, ctx.today or live data; a widget with data fetches it again at each refresh. A timer node ticks by itself and needs no refresh.",
+      "enum": ["none", "hourly", "daily"],
+      "default": "none"
+    },
+    "data": {
+      "description": "Live data from a source the Möbius server computes (GET /api/widget-sources lists them). Hosts fetch the saved widget's data at each refresh (GET /api/widgets/<id>/data, or GET /api/widget-data/<id> with the widget's data key on a phone) and pass it to the script as ctx.data, with ctx.dataAt the epoch ms it was computed; both are null before the first fetch, and the last value stays while offline. The script never reaches the network itself. Requires refresh hourly or daily.",
+      "type": "object",
+      "required": ["source"],
+      "additionalProperties": false,
+      "properties": {
+        "source": { "description": "A data source name, e.g. agent-usage.", "type": "string", "pattern": "^[a-z][a-z0-9-]{0,47}$" },
+        "params": {
+          "description": "The source's parameters.",
+          "type": "object",
+          "maxProperties": 8,
+          "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
+          "additionalProperties": { "oneOf": [{ "type": "string", "maxLength": 100 }, { "type": "number" }, { "type": "boolean" }] }
+        }
+      }
+    },
+    "open": {
+      "description": "Workspace path opened by a tap outside any button, e.g. /shell/?app=12.",
+      "$ref": "#/$defs/path"
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accent": { "description": "Replaces the accent colour in light and dark.", "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
+      }
+    }
+  },
+  "$defs": {
+    "binding": {
+      "description": "A whole-value binding: exactly one {{path}}. path is a name from view() or the template scope (item, index in each; cell, row, col in grid), followed by .name or .number steps.",
+      "type": "string",
+      "pattern": "^\\{\\{\\s*[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*\\s*\\}\\}$"
+    },
+    "text": {
+      "description": "Text with optional {{path}} interpolations. Missing values and null read as empty text. At most 200 characters after expansion; longer text is cut.",
+      "type": "string",
+      "maxLength": 400
+    },
+    "path": { "type": "string", "pattern": "^/(?!/)[^\\s\\\\]{0,199}$" },
+    "flag": {
+      "description": "A boolean or a binding read as true unless it is false, null, 0, empty text or missing.",
+      "oneOf": [{ "type": "boolean" }, { "$ref": "#/$defs/binding" }]
+    },
+    "color": {
+      "description": "A colour token, or a binding that yields one. The renderer maps tokens to the system's light or dark palette. An unknown token falls back to the node's default.",
+      "oneOf": [
+        { "enum": ["text", "muted", "accent", "onAccent", "surface", "surfaceVariant", "outline", "danger", "success", "warning", "transparent"] },
+        { "$ref": "#/$defs/binding" }
+      ]
+    },
+    "space": { "enum": ["none", "xs", "sm", "md", "lg"] },
+    "textStyle": { "enum": ["display", "title", "body", "label", "caption", "mono"] },
+    "action": {
+      "description": "What a tap does: call reduce() with {name, args}, or open a workspace path. Taps are the only input: no long press, swipes or typing, and each tap is one turn.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["name"],
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$" },
+            "args": {
+              "type": "object",
+              "maxProperties": 8,
+              "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
+              "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["open"],
+          "additionalProperties": false,
+          "properties": { "open": { "oneOf": [{ "$ref": "#/$defs/path" }, { "$ref": "#/$defs/binding" }] } }
+        }
+      ]
+    },
+    "common": {
+      "type": "object",
+      "properties": {
+        "if": { "$ref": "#/$defs/flag", "description": "The node (with its children) is left out when this reads false." },
+        "padding": { "$ref": "#/$defs/space" },
+        "background": { "$ref": "#/$defs/color" },
+        "shape": { "enum": ["square", "rounded", "circle"] },
+        "fill": { "type": "boolean", "description": "Take the remaining space along the parent row or column, shared equally with its other fill children. Grid cells always fill their slot." }
+      }
+    },
+    "children": {
+      "type": "array",
+      "maxItems": 10,
+      "items": { "$ref": "#/$defs/node" }
+    },
+    "node": {
+      "type": "object",
+      "required": ["type"],
+      "properties": { "type": { "enum": ["column", "row", "box", "text", "button", "progress", "timer", "spacer", "grid"] } },
+      "allOf": [
+        { "$ref": "#/$defs/common" },
+        {
+          "if": { "properties": { "type": { "enum": ["column", "row"] } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "children": { "$ref": "#/$defs/children" },
+              "each": { "$ref": "#/$defs/binding", "description": "Repeat template once per element of this array (at most 10); the template sees item and index." },
+              "template": { "$ref": "#/$defs/node" },
+              "gap": { "$ref": "#/$defs/space" },
+              "align": { "enum": ["start", "center", "end"], "description": "Cross-axis placement of text, buttons, progress, timers and spacers. Child rows, columns, boxes and grids always span the cross axis." },
+              "justify": { "enum": ["start", "center", "end"], "description": "Main-axis placement of the children." }
+            },
+            "oneOf": [{ "required": ["children"] }, { "required": ["each", "template"] }]
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "box" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["children"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "children": { "$ref": "#/$defs/children" },
+              "align": { "enum": ["topStart", "top", "topEnd", "start", "center", "end", "bottomStart", "bottom", "bottomEnd"] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "text" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["text"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "text": { "$ref": "#/$defs/text" },
+              "style": { "$ref": "#/$defs/textStyle" },
+              "color": { "$ref": "#/$defs/color" },
+              "align": { "enum": ["start", "center", "end"] },
+              "maxLines": { "type": "integer", "minimum": 1, "maximum": 6 }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "button" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["label", "action"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "label": { "$ref": "#/$defs/text" },
+              "action": { "$ref": "#/$defs/action" },
+              "style": { "enum": ["filled", "tonal", "outline", "plain", "cell"], "description": "cell is a square grid tile that fills its slot; its colour comes from color." },
+              "color": { "$ref": "#/$defs/color" },
+              "textColor": { "$ref": "#/$defs/color" },
+              "enabled": { "$ref": "#/$defs/flag" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "progress" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["value"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "value": { "oneOf": [{ "type": "number", "minimum": 0, "maximum": 1 }, { "$ref": "#/$defs/binding" }] },
+              "kind": { "enum": ["linear", "circular"] },
+              "color": { "$ref": "#/$defs/color" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "timer" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["target"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "target": { "description": "Epoch milliseconds counted to (down) or from (up).", "oneOf": [{ "type": "number" }, { "$ref": "#/$defs/binding" }] },
+              "direction": { "enum": ["down", "up"] },
+              "style": { "$ref": "#/$defs/textStyle" },
+              "color": { "$ref": "#/$defs/color" },
+              "align": { "enum": ["start", "center", "end"] }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "spacer" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "size": { "$ref": "#/$defs/space" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "type": { "const": "grid" } } },
+          "then": {
+            "additionalProperties": false,
+            "required": ["cells", "cell"],
+            "properties": {
+              "type": true, "if": true, "padding": true, "background": true, "shape": true, "fill": true,
+              "cells": { "$ref": "#/$defs/binding", "description": "An array of rows, each an array of cell values: at most 8x8 on large, 4 rows x 8 columns on medium, 4x4 on small." },
+              "cell": { "$ref": "#/$defs/node", "description": "Template drawn per cell; it sees cell, row and col. The grid spans its parent's width (its height inside a row) and its cells share that space equally." },
+              "gap": { "$ref": "#/$defs/space" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
