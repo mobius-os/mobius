@@ -56,8 +56,8 @@ RUN useradd -m -s /bin/bash mobius
 # turns at it. amd64 browsers come from the pinned layer that follows.
 # Discard npm's download cache in each layer: installed packages are the
 # runtime artifact; registry tarballs only make the production image larger.
-ARG CODEX_VERSION=0.177.4
-ARG CODEX_SDK_VERSION=0.177.4
+ARG CODEX_VERSION=0.178.0
+ARG CODEX_SDK_VERSION=0.178.0
 ARG AGENT_BROWSER_VERSION=0.38.1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     age ca-certificates cron curl git iproute2 jq libseccomp2 poppler-utils procps ripgrep sudo tini unzip util-linux xxd \
@@ -90,9 +90,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # discovery never selects it implicitly. Both live in /opt/agent-browser so
 # root and the mobius user share one copy via the symlinks below. A separate
 # layer after apt/npm, so a Chrome bump does not reinstall system packages.
-ARG CHROME_VERSION=158.0.8127.107
-ARG CHROME_SHA256=6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7
-ARG CHROME_HEADLESS_SHELL_SHA256=a471489f6d63a8bf235009d2a74f4465e9adff3c79eb8620602775a284b999af
+ARG CHROME_VERSION=159.0.8154.107
+ARG CHROME_SHA256=76051ef38b0273029d6593f9a6667e626dc7b7ae1651d036c62986782777bc6c
+ARG CHROME_HEADLESS_SHELL_SHA256=1d9dc38e80e56bf5e2924cb884b0a28323657c10def0a600649c95b48a245fad
 RUN set -eu; \
     browsers=/opt/agent-browser/browsers; \
     mkdir -p "$browsers"; \
