@@ -299,6 +299,22 @@ def test_github_remote_flow_reviews_pushes_and_fast_forward_pulls(
   assert (root / "README.md").read_text() == "from GitHub\n"
 
 
+@pytest.mark.parametrize("branch", ["main", "heads/main"])
+def test_branch_identity_preserves_tracking_when_a_tag_has_the_same_name(tmp_path, branch):
+  _git(tmp_path, "init", "-b", branch)
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/release", "HEAD")
+  _git(tmp_path, "config", f"branch.{branch}.remote", "origin")
+  _git(tmp_path, "config", f"branch.{branch}.merge", "refs/heads/release")
+  _git(tmp_path, "tag", branch)
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["branch"] == project_git.project_status(tmp_path)["branch"] == branch
+  assert status["upstream"] == "origin/release"
+  assert status["push_branch"] == "release"
+
+
 def test_project_push_uses_the_branch_reviewed_in_remote_status(tmp_path, monkeypatch):
   _git(tmp_path, "init", "-b", "main")
   _git(tmp_path, "commit", "--allow-empty", "-m", "Remote base")
