@@ -421,6 +421,51 @@ def test_the_script_and_backend_name_the_same_official_branches():
   assert upgrade.OFFICIAL_HISTORY_REFS == app_git.OFFICIAL_HISTORY_REFS
 
 
+_CHANNEL_RECORDS = (
+  None, '{"channel": "main"}', '{"channel": "stable"}',
+  "not json", "[]", '{"channel": "beta"}', "{}",
+)
+
+
+def test_the_script_and_backend_read_the_same_channel_record_alike(tmp_path, monkeypatch):
+  from app import platform_channel
+
+  # conftest points the backend's record into the test directory, so the
+  # path it ships with is read from a fresh copy of the module.
+  spec = importlib.util.spec_from_file_location("shipped_channel", platform_channel.__file__)
+  shipped = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(shipped)
+  assert Path("/data") / upgrade.CHANNEL_RECORD == shipped.STATE_PATH
+
+  monkeypatch.setattr(upgrade, "DATA", tmp_path)
+  record = tmp_path / upgrade.CHANNEL_RECORD
+  for content in _CHANNEL_RECORDS:
+    if content is not None:
+      record.write_text(content)
+    assert upgrade.follows_main() == (platform_channel.read_channel(record) == "main"), content
+
+
+@pytest.mark.parametrize("record", ['{"channel": "stable"}', "not json"])
+def test_refuses_an_installation_that_does_not_follow_main(install, capsys, record):
+  """Settings installs another release next there, or none: a container moved
+  to a release of main could lack that release's packages."""
+  (install["data"] / upgrade.CHANNEL_RECORD).write_text(record)
+
+  assert upgrade.main(["--check"]) == 1
+  assert upgrade.main([]) == 1
+  assert upgrade.main(["--target", install["new"], "--allow-package-loss"]) == 1
+
+  assert "does not follow the Main release channel" in capsys.readouterr().err
+  assert not _request(install).exists()
+
+
+def test_an_installation_that_chose_main_is_upgraded_as_one_that_never_chose(install):
+  (install["data"] / upgrade.CHANNEL_RECORD).write_text('{"channel": "main"}')
+
+  assert upgrade.main([]) == 0
+  assert json.loads(_request(install).read_text())["expected_sha"] == install["new"]
+
+
 def _stable_release(install) -> str:
   """A stable release shipping ``new`` over the installed release, with main
   already on other packages; not yet fetched as ``origin/stable``."""

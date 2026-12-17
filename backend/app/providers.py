@@ -1046,27 +1046,20 @@ CODEX_NATIVE_HELPERS_OFF = (
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.173.0 on 2026-12-03 with the same MCP-isolation,
-# native-helper and tool-off overrides used by fork and compaction, against a
-# local fake Responses endpoint (no paid request). A known model, gpt-5.6-sol,
-# leaves the `tools` field empty and sends its tools as an `additional_tools`
-# input item instead: one `functions` namespace holding `exec`, `wait` and
-# `request_user_input`, the same set 0.167.2 sends (the 0.167.2 note read
-# only the empty `tools` field). An unknown fallback model offered only
-# `request_user_input`. A scripted `exec` call was refused with "code-mode
-# host is disabled" and wrote nothing; with only code_mode_host left on, the
-# same call ran and reached apply_patch and the MCP resource readers, so
-# code_mode_host=false is what keeps them unreachable. `wait` serves exec cells
-# only, and request_user_input only asks the user. A model without code mode
-# (gpt-5.5) gets a direct apply_patch instead, and the read-only sandbox
-# rejects its writes. `codex features list` also reported every switch below
-# known and false.
+# Traced on Codex 0.177.4 with the fork's MCP-isolation, native-helper and
+# tool-off overrides against a local fake Responses endpoint. Code-mode
+# models (gpt-5.6-sol, gpt-6-sol and gpt-6.2-sol) send their functions via
+# additional_tools; exec still fails with "code-mode host is disabled".
+# A non-code-mode model (gpt-5.5) advertises apply_patch and tool_search
+# for deferred user messaging; the read-only sandbox rejects patch writes.
+# No shell, browser, web search, image, helper-agent or MCP tools were
+# advertised in the trace. All switches below were known and off.
 #
 # Re-trace the same way before changing CODEX_TOOLS_OFF_VERIFIED_FOR, reading
 # both `tools` and any `additional_tools` input item. A test fails while it
 # differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
 # unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.173.0"
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.177.4"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",

@@ -8,10 +8,12 @@ import shlex
 import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 
+from app import cron_activation
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -57,7 +59,7 @@ def cron_mutation_blocked_in_test_runtime() -> bool:
 # trusts these files, so they stay outside the app's data tree
 # (/data/apps/<id>), which its storage token, its Edit-role agents and Clear
 # data all reach.
-SCHEDULES_DIRNAME = "app-schedules"
+SCHEDULES_DIRNAME = cron_activation.SCHEDULES_DIRNAME
 
 
 def schedule_state_dir(app_id: int) -> Path:
@@ -125,7 +127,9 @@ def schedule_choice_rollback(app_id: int):
   a failed snapshot must refuse the save before either durable file changes.
   """
   snapshots = []
-  for name in (_SCHEDULE_CHOICE_FILE, "init-cron.sh"):
+  for name in (
+    _SCHEDULE_CHOICE_FILE, "init-cron.sh", cron_activation.ACTIVATION_FILE,
+  ):
     path = schedule_state_dir(app_id) / name
     try:
       try:
@@ -280,11 +284,48 @@ def register_cron(
       f"Cron registration failed: {result.stderr.strip()[:400]}",
     )
   if app_id is not None:
+    state_dir = schedule_state_dir(app_id)
+    record = state_dir / cron_activation.ACTIVATION_FILE
+    # Written before the live entry replaces the old one, so a failure here
+    # leaves the previous schedule running. A failure of the live write undoes
+    # it: a schedule that never went live was never active, and a retry later
+    # must not claim an occurrence from before it did.
+    # The record is this app's own state: when it cannot be read or written,
+    # only this schedule is rejected (reconciliation disables its entry) and
+    # the other apps' cron carries on. A paused schedule is not active: its
+    # record is cleared, so resuming starts a new interval and never catches
+    # up an occurrence that fell inside the pause.
     choice = read_schedule_choice(app_id)
-    _install_declared_entry(
-      schedule_state_dir(app_id) / "init-cron.sh",
-      paused=choice is not None and choice.paused,
-    )
+    paused = choice is not None and choice.paused
+    try:
+      before = record.read_bytes()
+      mode = record.stat().st_mode & 0o7777
+    except FileNotFoundError:
+      before, mode = None, None
+    except OSError as exc:
+      raise CronDeclarationError(
+        500, f"Could not read this schedule's activation record: {exc}",
+      ) from exc
+    try:
+      try:
+        if timezone is None or paused:
+          cron_activation.clear_activation(state_dir)
+        else:
+          cron_activation.ensure_activation(
+            state_dir, job_path.name, timezone, zone_cron,
+            datetime.now(dt_timezone.utc),
+          )
+      except OSError as exc:
+        raise CronDeclarationError(
+          500, f"Could not write this schedule's activation record: {exc}",
+        ) from exc
+      _install_declared_entry(state_dir / "init-cron.sh", paused=paused)
+    except BaseException:
+      try:
+        _restore_schedule_file(record, before, mode)
+      except OSError:
+        log.exception("Could not undo the schedule activation for app %s", app_id)
+      raise
 
 
 def _install_declared_entry(init_path: Path, *, paused: bool = False) -> None:

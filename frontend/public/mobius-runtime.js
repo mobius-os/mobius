@@ -116,6 +116,9 @@ function conflictContextItems(context) {
 	if (context && context.kind === CONFLICT_CONTEXT_BATCH_KIND && context.version === 1 && Array.isArray(context.items)) return context.items.flatMap((item) => conflictContextItems(item));
 	return context == null ? [] : [context];
 }
+function fitsConflictContext(encoded) {
+	return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES && new Blob([encoded]).size <= MAX_CONFLICT_CONTEXT_BYTES;
+}
 function combineConflictContexts(ops, next) {
 	if (next == null) return next;
 	const previous = ops.flatMap((op) => conflictContextItems(op.conflictContext));
@@ -126,7 +129,7 @@ function combineConflictContexts(ops, next) {
 		version: 1,
 		items
 	};
-	return JSON.stringify(combined).length <= MAX_CONFLICT_CONTEXT_BYTES ? combined : null;
+	return fitsConflictContext(JSON.stringify(combined)) ? combined : null;
 }
 var DurableWriteError = class extends Error {
 	constructor(message, fields = {}) {
@@ -1509,10 +1512,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			} catch {
 				throw new TypeError("mobius.storage: conflictContext must be JSON-serializable");
 			}
-			if (encoded === void 0 || encoded.length > MAX_CONFLICT_CONTEXT_BYTES) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
+			if (encoded === void 0 || !fitsConflictContext(encoded)) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
 			conflictContext = JSON.parse(encoded);
 		}
 		const prev = await cacheGet(path);
+		throwIfAborted(opts.signal);
 		const ver = nextVer();
 		await cachePut(path, data, kind, contentType, ver);
 		let queued;
@@ -1625,7 +1629,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			contentType = opts.contentType || value.type || "application/octet-stream";
 		}
 		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return {
+			const hasIdb = await hasIndexedDb();
+			throwIfAborted(opts.signal);
+			if (!hasIdb) return {
 				direct: true,
 				sent: await writeDirect(path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
@@ -1634,6 +1640,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				})
 			};
 			return writeLocal(path, value, kind, contentType, {
+				signal: opts.signal,
 				ifMatch: opts.ifMatch,
 				ifNoneMatch: opts.ifNoneMatch,
 				conflictContext: opts.conflictContext

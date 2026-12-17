@@ -425,6 +425,17 @@ class ChatRun(Base):
   """
 
   __tablename__ = "chat_runs"
+  # Boot's agent-lifecycle reconcile compares exactly these columns for every
+  # run. They sit after the large usage_json in each row, so without this
+  # covering index SQLite reads every row and its overflow pages from a cold
+  # disk on each restart (migration 0122 adds it to existing databases,
+  # create_all to fresh ones).
+  __table_args__ = (
+    Index(
+      "ix_chat_runs_lifecycle_snapshot",
+      "id", "chat_id", "provider", "status", "started_at", "ended_at",
+    ).ddl_if(dialect="sqlite"),
+  )
 
   # The run_token, verbatim — one durable identity for the turn.
   id = Column(String(64), primary_key=True)
@@ -2317,6 +2328,8 @@ class AppBadgeState(Base):
   count = Column(Integer, nullable=False)
   # The app's state revision for this count; NULL after an unrevisioned report.
   revision = Column(Integer, nullable=True)
+  # What the count means: "unread" or "updates" (app_badge.BadgeKind).
+  kind = Column(String, nullable=False, default="unread", server_default="unread")
 
 
 class AppRecencyState(Base):

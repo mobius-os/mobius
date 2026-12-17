@@ -140,6 +140,12 @@ from app import platform_boot as _platform_boot
 _platform_boot.UNREADY_BOOTS = Path(_tmp) / ".platform-unready-boots.json"
 _platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
 
+# The saved release channel decides which release every updater test follows;
+# never the host's own choice.
+from app import platform_channel as _platform_channel
+
+_platform_channel.STATE_PATH = Path(_tmp) / ".platform-channel.json"
+
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
 auth_limiter.enabled = False

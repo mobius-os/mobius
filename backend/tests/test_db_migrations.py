@@ -518,6 +518,23 @@ def test_chat_wait_condition_owner_migration_is_additive_and_idempotent(tmp_path
   assert "condition_owner" in columns
 
 
+def test_app_badge_kind_migration_keeps_existing_counts_unread(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'badge-kind.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE app_badge_state (app_id INTEGER PRIMARY KEY, "
+      "count INTEGER NOT NULL, revision INTEGER)"
+    ))
+    conn.execute(text("INSERT INTO app_badge_state VALUES (7, 3, 12)"))
+
+  migrations._add_app_badge_kind(eng)
+  migrations._add_app_badge_kind(eng)
+
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT count, revision, kind FROM app_badge_state WHERE app_id = 7"
+    )).one() == (3, 12, "unread")
+
 def test_chat_wait_condition_owner_migration_adds_nullable_column(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'wait-condition-owner.db'}")
   _create_schema_with_historical_goal_snapshots(eng)
@@ -1964,6 +1981,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0132_owner_input_muted_revision",
     "0133_owner_block_site",
     "0134_close_legacy_owner_cards",
+    "0122_chat_run_lifecycle_snapshot_index",
+    "0135_app_badge_kind",
   ]
   assert second == first
 

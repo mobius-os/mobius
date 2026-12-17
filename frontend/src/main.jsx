@@ -13,6 +13,7 @@ import {
   redeemInstalledShellSession,
   startShellInstallSessionLifecycle,
 } from './lib/shellInstallSessionRuntime.js'
+import { redeemDesktopSignIn } from './lib/desktopSignIn.js'
 import './index.css'
 
 // Capture errors React's ErrorBoundary can't see (async/event-handler throws,
@@ -26,10 +27,14 @@ installGlobalErrorHandlers()
 console.info(`Mobius shell build: ${SHELL_BUILD}`)
 
 async function mount() {
-  // iOS copies cookies but not localStorage into a new Home Screen shell.
-  // Settle that bounded one-use exchange before App chooses setup or login.
-  // index.html's boot check counts it as network time, not as a stalled mount.
-  await window.__mobiusBootSessionExchange(redeemInstalledShellSession())
+  // iOS copies cookies but not localStorage into a new Home Screen shell, and
+  // the desktop app opens a locally hosted workspace in a fresh window with no
+  // stored session. Settle either bounded one-use exchange before App chooses
+  // setup or login. index.html's boot check counts it as network time, not as
+  // a stalled mount.
+  await window.__mobiusBootSessionExchange(
+    Promise.all([redeemInstalledShellSession(), redeemDesktopSignIn()]),
+  )
   startShellInstallSessionLifecycle()
   ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>

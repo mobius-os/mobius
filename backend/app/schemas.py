@@ -11,6 +11,7 @@ from pydantic import (
   field_validator, model_validator,
 )
 
+from app.app_badge import BadgeKind
 from app.manifest_contract import (
   MAX_STORE_SCREENSHOTS,
   STORE_CATEGORY,
@@ -88,6 +89,13 @@ class InstallPassResponse(BaseModel):
 class InstallPassRedeemRequest(BaseModel):
   install_pass: str = Field(min_length=1, max_length=512)
   slug: str = Field(min_length=1, max_length=128)
+
+
+class DesktopSignInRedeemRequest(BaseModel):
+  # The opaque one-use pass the desktop app carries into the workspace window.
+  # ``pass`` is a Python keyword, so the field is ``pass_`` behind that alias.
+  model_config = ConfigDict(populate_by_name=True)
+  pass_: str = Field(min_length=1, max_length=512, alias="pass")
 
 
 # Declared storage-access level. Used on two sides of the same coin:
@@ -265,8 +273,9 @@ class AppOut(BaseModel):
   # opened. The shell renders the same quiet activity dot used for chats.
   has_unseen_activity: bool = False
   unseen_activity_version: int | None = None
-  # Unread count the app itself reports for its sidebar row; 0 shows nothing.
+  # Count the app itself reports for its sidebar row; 0 shows nothing.
   badge_count: int = 0
+  badge_kind: BadgeKind = "unread"
   cross_app_access: ShareLevel = "none"
   share_with_apps: ShareLevel = "none"
   offline_capable: bool = False
