@@ -1042,7 +1042,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
       ):
         _write_log(log_path, f"Source file is missing: {source or '(none)'}\n")
       else:
-        if confined and not await asyncio.to_thread(_disk_has_room):
+        if confined and not await asyncio.to_thread(_disk_has_room):  # unsettled: read-only (free disk space)
           raise RuntimeError(LOW_DISK_BUILD)
         build_dir = _new_build_dir()
         staged = build_dir / "output"
@@ -1091,7 +1091,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
         if entry is None or not (moved / entry).is_file():
           raise RuntimeError("builder finished without its declared output")
         # Its output is already on the volume: kept only while there is room.
-        if confined and not await asyncio.to_thread(_disk_has_room):
+        if confined and not await asyncio.to_thread(_disk_has_room):  # unsettled: read-only (free disk space)
           raise RuntimeError(LOW_DISK_BUILD)
         _publish_build_output(moved, artifact_fd)
         status = "ok"
