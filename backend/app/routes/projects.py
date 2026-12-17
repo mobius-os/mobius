@@ -54,7 +54,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.deps import (
   ProjectPrincipal, get_current_owner, get_current_owner_for_lifecycle_control,
-  get_current_owner_for_full_access_control,
+  get_current_owner_for_full_access_control, get_current_owner_for_owner_input,
   get_project_principal, reject_cross_site, require_account_owner_control,
   resolve_project_principal,
 )
@@ -3104,10 +3104,13 @@ def get_project_knowledge(
 )
 def review_project_knowledge(
   project_id: str,
-  _: models.Owner = Depends(get_current_owner),
+  _: models.Owner = Depends(get_current_owner_for_owner_input),
   db: Session = Depends(get_db),
 ):
-  """The owner turns on an outside project's instructions and skills."""
+  """The owner turns on an outside project's instructions and skills.
+
+  Only the owner's own input counts: an agent's owner-scoped token must not
+  approve instructions that would then steer that same agent."""
   from app import project_knowledge
   project = _live_project(db, project_id)
   project_knowledge.mark_reviewed(Path(get_settings().data_dir), project.id)
