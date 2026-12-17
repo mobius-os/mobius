@@ -29,6 +29,7 @@ import os
 import uuid
 import select
 import signal
+import shutil
 import subprocess
 import stat
 import sys
@@ -11839,6 +11840,33 @@ def test_a_detached_checkout_can_still_review_an_update(clone_env):
   preview = pu.platform_update_preview(platform)
 
   assert preview["available"] is True and preview["actionable"] is True
+
+
+def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clone_env):
+  """Git refuses to reattach main here while another worktree has it, even
+  one whose folder is gone but not yet pruned: refuse before anything moves."""
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / "main-elsewhere"
+  _git(platform, "worktree", "add", "-q", str(elsewhere), "main")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "rev-parse", "HEAD").stdout.strip() == current
+
+  shutil.rmtree(elsewhere)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.platform_update_preview(platform)
+
+  _git(platform, "worktree", "prune")
+  assert pu.platform_update_preview(platform)["actionable"] is True
 
 
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():

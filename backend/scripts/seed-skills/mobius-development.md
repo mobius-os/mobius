@@ -46,7 +46,9 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   experiments) in a separate worktree (`git -C /data/platform worktree add
   <dir> <branch>`) or the checkouts `scripts/upstream-prep.sh` and Contribute
   create, and remove it when done. Never `git checkout` or `git switch`
-  another branch in the served clone itself.
+  another branch in the served clone itself, and never check `main` out in
+  another worktree: the updater can then no longer put the served clone back
+  on it.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner

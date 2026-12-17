@@ -976,9 +976,9 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
 # What the owner reads wherever an update refuses for that reason: Settings'
 # review and Apply, and the rebuild confirmation.
 SOURCE_OFF_MAIN_MESSAGE = (
-  "Möbius's own source is on a work branch instead of main, so this update "
-  "can't install safely. Ask an agent in chat to switch it back to main "
-  "(your work on that branch is kept), then review the update again."
+  "Möbius's own source isn't on its main branch, so this update can't "
+  "install safely. Ask an agent in chat to switch it back to main (your work "
+  "is kept), then review the update again."
 )
 
 
@@ -992,17 +992,31 @@ def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
   the new image then refuses until someone checks the branch out again. Refuse
   while nothing has changed instead. A detached HEAD at a commit is accepted
   because the updater reattaches it to ``LOCAL_BRANCH`` itself
-  (``_reattach_detached_head``). The attached branch is read with
-  ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  (``_reattach_detached_head``), unless another worktree has that branch
+  checked out: Git then refuses the reattachment. The attached branch is read
+  with ``symbolic-ref``: an unborn (orphan) branch is attached too, although
   ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
   """
   proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
   if proc.returncode == 0:
     if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
       return
-  elif proc.returncode == 1 and _rev(repo, "HEAD"):
-    return  # detached at a commit
+  elif (
+    proc.returncode == 1 and _rev(repo, "HEAD")
+    and not _branch_held_by_a_worktree(repo, LOCAL_BRANCH)
+  ):
+    return  # detached at a commit that can be reattached
   raise PlatformUpdateError("platform_source_off_main")
+
+
+def _branch_held_by_a_worktree(repo: Path, branch: str) -> bool:
+  """Whether a worktree of ``repo`` has ``branch`` checked out, which makes Git
+  refuse to check it out anywhere else. A worktree whose folder is gone holds
+  it too until it is pruned. An unreadable list counts as held."""
+  proc = _git("worktree", "list", "--porcelain", repo=repo, check=False)
+  return proc.returncode != 0 or (
+    f"branch refs/heads/{branch}" in proc.stdout.splitlines()
+  )
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:
