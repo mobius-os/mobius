@@ -10,6 +10,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
+import { settingsQueries } from '../../hooks/queries.js'
 import { writeProjectFile } from '../../api/projectFiles.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
@@ -367,6 +368,9 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
     queryClient.setQueryData(knowledgeKey(projectId), value)
     void queryClient.invalidateQueries({ queryKey: ['projects', 'knowledge-file', String(projectId)] })
   }
+  // Claude's own skill loading (an owner setting, off by default) reads skills straight from the files,
+  // so the owner is told only while it is on. Members can't read the owner's settings and get the plain line.
+  const claudeLoadsSkills = settingsQueries.owner.useQuery({ enabled: isOwner && Boolean(knowledge?.review_pending) }).data?.skills_enabled === true
   const [reviewBusy, setReviewBusy] = useState(false)
   const [reviewError, setReviewError] = useState('')
   const skills = knowledge?.skills
@@ -410,7 +414,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
           <span>
             <strong>This project came from someone else, with its own instructions, memory or skills.</strong>
             <small>{isOwner
-              ? 'Möbius doesn’t give them to agents until you turn them on, because someone else wrote them. You can read them in Files first. If Claude’s own skill loading is on, Claude can still find them in the files.'
+              ? `Möbius doesn’t give them to agents until you turn them on, because someone else wrote them. You can read them in Files first.${claudeLoadsSkills ? ' Claude’s own skill loading is on, so Claude can still find them in the files.' : ''}`
               : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</small>
           </span>
           {isOwner && <button type="button" className="knowledge__primary" disabled={reviewBusy} onClick={async () => {

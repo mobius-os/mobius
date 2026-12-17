@@ -117,3 +117,20 @@ test('copy selection is empty while loading and never carries choices into a dif
   assert.deepEqual(selectedCopyPaths({digest:'new', paths:[]}, preview), [])
   assert.deepEqual(selectedCopyPaths({digest:'new', paths:['other.bin']}, preview), ['other.bin'])
 })
+
+test('the save dialog says Claude can still find a copy’s skills only while Claude’s own skill loading is on', async () => {
+  const { CopyBoundary } = await import('../../components/Projects/ProjectCopyImport.jsx')
+  const boundary = settings => {
+    const client = new QueryClient()
+    if (settings !== undefined) client.setQueryData(['settings'], settings)
+    try { return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(CopyBoundary))) } finally { client.clear() }
+  }
+  const promise = /Möbius won’t give agents any instructions or skills it has until you turn them on in its Settings\./
+  const onNote = /Claude’s own skill loading is on, so Claude can still find them in the files\. Read them before chatting\./
+  assert.match(boundary({ skills_enabled: true }), new RegExp(`${promise.source} ${onNote.source}</p>`))
+  for (const settings of [{ skills_enabled: false }, {}, undefined]) {
+    const plain = boundary(settings)
+    assert.match(plain, new RegExp(`${promise.source}</p>`))
+    assert.doesNotMatch(plain, onNote)
+  }
+})
