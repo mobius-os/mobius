@@ -1983,6 +1983,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0134_close_legacy_owner_cards",
     "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_badge_kind",
+    "0136_retire_saved_copy_sessions",
   ]
   assert second == first
 

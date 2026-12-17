@@ -8356,6 +8356,56 @@ def _add_app_badge_kind(eng) -> None:
       ))
 
 
+def _retire_saved_copy_sessions(eng) -> None:
+  """Never resume a provider session that may hold a saved copy's knowledge.
+
+  Before this release a project saved from someone else's shared copy handed
+  its AGENTS.md / CLAUDE.md and skills to every project chat as always-follow
+  instructions, inside the turn text. They are now withheld until the owner
+  reviews them (project_knowledge.from_outside), but a resumed session keeps
+  the earlier block in its own history. Every session a chat in such a project
+  has run is retired, including each chat's current session (a missing link is
+  added already retired), so its next turn starts fresh, reseeded from the
+  chat's transcript. The files are not visible here, so a copy that shipped
+  none is included too; that costs one fresh start. Helpers never received
+  the block. Idempotent; chat history is untouched.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chat_session_links", "chats", "chat_runs", "projects"} <= tables:
+    return
+  copy_chats = """
+    SELECT c.id FROM chats c JOIN projects p ON p.id = c.project_id
+    WHERE json_type(p.template_snapshot_json, '$.source_copy') IS NOT NULL
+  """
+  now = datetime.now(UTC).replace(tzinfo=None)
+  with eng.begin() as conn:
+    conn.execute(text(f"""
+      UPDATE chat_session_links SET resume_retired_at = :now
+      WHERE resume_retired_at IS NULL AND (
+        session_id IN (
+          SELECT provider_session_id FROM chat_runs
+          WHERE provider_session_id IS NOT NULL AND chat_id IN ({copy_chats})
+        )
+        OR session_id IN (
+          SELECT session_id FROM chats
+          WHERE session_id IS NOT NULL AND id IN ({copy_chats})
+        )
+      )
+    """), {"now": now})
+    conn.execute(text(f"""
+      INSERT INTO chat_session_links
+        (provider, session_id, chat_id, first_seen_at, last_seen_at, resume_retired_at)
+      SELECT c.provider, c.session_id, MIN(c.id), :now, :now, :now FROM chats c
+      WHERE c.session_id IS NOT NULL AND c.provider IS NOT NULL AND c.provider <> ''
+        AND length(c.session_id) <= 128 AND c.id IN ({copy_chats})
+        AND NOT EXISTS (
+          SELECT 1 FROM chat_session_links l WHERE l.session_id = c.session_id
+        )
+      GROUP BY c.provider, c.session_id
+    """), {"now": now})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8517,6 +8567,7 @@ _SCHEMA_MIGRATIONS = (
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
   ("0135_app_badge_kind", _add_app_badge_kind),
+  ("0136_retire_saved_copy_sessions", _retire_saved_copy_sessions),
 )
 
 
