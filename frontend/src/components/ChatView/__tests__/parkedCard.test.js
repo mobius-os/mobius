@@ -196,7 +196,8 @@ test('the rendered limit card explains automatic and early recovery states', () 
     autoResume: true,
   }))
   assert.match(automatic, /Queued to retry/)
-  assert.match(automatic, /Your work is saved\. Möbius continues on its own once the limit resets\./)
+  assert.match(automatic, /Your work is saved\. Möbius will retry automatically; the provider may still be limited\./)
+  assert.doesNotMatch(automatic, /continues on its own/, 'a retry is not a guaranteed continuation')
   assert.doesNotMatch(automatic, /Added credits|check again|Next retry check/)
   // Legacy resets_at is the check time, so the reset is unknown: one note says so.
   assert.match(automatic, /Provider reset time unknown\./)

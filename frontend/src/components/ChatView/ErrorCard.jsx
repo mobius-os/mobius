@@ -125,7 +125,9 @@ export default function ErrorCard({
       : 'Automatic model recovery is unavailable. Choose another model and Resume your saved work.'
     : vm.parked
     ? autoResume
-      ? 'Your work is saved. Möbius continues on its own once the limit resets.'
+      // The scheduler retries at a check time, which can come before the provider
+      // has reset (or with no known reset at all), so promise a retry, not a result.
+      ? 'Your work is saved. Möbius will retry automatically; the provider may still be limited.'
       : resetElapsed
         ? 'Your work is safe. You can retry now; the provider may still be limited.'
         : recoveryCredit?.label
