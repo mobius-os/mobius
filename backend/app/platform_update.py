@@ -4745,6 +4745,8 @@ def _settle_update_record(repo: Path, image: str | None) -> str:
   on_image = not record["requires_image"] or image == record["target"]
   if record["state"] == "prepared":
     if record["requires_image"] and on_image:
+      if _work_branch_holds_the_swap(repo):
+        return "waiting"
       return activate_prepared_update_for_this_image(repo, record)
     return "waiting"
   if not on_image:
@@ -5169,6 +5171,28 @@ def _refresh_trusted_hooks(repo: Path) -> str | None:
   if error == "":
     return "refreshed"
   return f"error:{error}" if error else None
+
+
+def _work_branch_holds_the_swap(repo: Path) -> bool:
+  """Whether this boot must leave a prepared update for a later restart
+  because a work branch is checked out.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``). Restart
+  admission refuses while the branch is off it, but the branch can change
+  after admission: during the drain, or before a host-replaced container
+  boots. Refusing here would refuse every boot of this image, so the boot
+  serves the source as it is and the update stays prepared. Settings then
+  offers to finish it by restarting, and admission names the branch.
+  """
+  try:
+    require_update_branch(repo)
+  except PlatformUpdateError:
+    log.warning(
+      "platform boot: a work branch is checked out, so the prepared update "
+      "waits for a restart from %s", LOCAL_BRANCH,
+    )
+    return True
+  return False
 
 
 def activate_prepared_update_for_this_image(

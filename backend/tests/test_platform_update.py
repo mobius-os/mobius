@@ -6808,19 +6808,39 @@ def _prepare_package_update(platform: Path, origin: Path) -> dict:
 
 def test_a_restart_installs_a_prepared_image_update_once_its_image_runs(clone_env):
   """Until its image runs, a replacement is owed and a restart installs
-  nothing. Once it runs, the next boot swaps the update in, and on a work
-  branch that boot refuses (every boot, as restart admission must foresee)."""
+  nothing. Once it runs, the next boot swaps the update in."""
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
 
   assert not pu.restart_swaps_prepared_update()
   _boot_image(record["target"])
   assert pu.restart_swaps_prepared_update()
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
 
+
+def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
+  clone_env,
+):
+  """The branch can change after restart admission (during the drain, or
+  before a replaced container boots). The image's boot then serves the source
+  as it is and keeps the update prepared, instead of refusing every boot; back
+  on main, the next restart installs it with the late work."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
   _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
-  with pytest.raises(pu.BootTransactionError):
-    pu.settle_prepared_update_for_this_image(platform)
+  before = _served_sha(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert _served_sha(platform) == before
   assert pu.read_prepared_update()["state"] == "prepared"
+  assert pu.unfinished_update(platform)["action"] == "restart"
+  assert pu.restart_swaps_prepared_update()
+
+  _git(platform, "checkout", "-q", pu.LOCAL_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
 
 
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:

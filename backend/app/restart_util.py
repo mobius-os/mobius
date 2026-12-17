@@ -178,9 +178,11 @@ def _refuse_a_prepared_swap_off_main() -> None:
   """A restart that installs a prepared update needs the live source on main.
 
   The swap carries working edits through ``app_git.commit_local``, which
-  refuses any other branch: at shutdown the update would silently stay behind,
-  and in the update image's own boot every boot would refuse. A plain restart
-  installs nothing and is not affected by the branch.
+  refuses any other branch, so the restart would leave the update behind
+  without saying why: at shutdown the swap fails, and the update image's own
+  boot leaves it prepared (``_work_branch_holds_the_swap``). Refusing here
+  says why while nothing has stopped. A plain restart installs nothing and is
+  not affected by the branch.
   """
   from app import platform_update
 
