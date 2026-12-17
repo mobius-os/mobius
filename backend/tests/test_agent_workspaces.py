@@ -125,6 +125,17 @@ def test_a_change_whose_base_is_not_held_asks_for_it(client, auth, db):
     )
 
 
+def test_a_save_over_a_folder_is_refused_with_its_reason_and_changes_nothing(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  (root / "site").mkdir()
+  (root / "site/index.html").write_text("<p/>\n")
+  response = client.put(f"/api/projects/{project}/file?path=site&force=true", headers=auth,
+                        json={"content": "a file\n"})
+  assert response.status_code == 409 and response.json()["detail"]["code"] == "path_blocked"
+  assert (root / "site/index.html").read_text() == "<p/>\n"
+
+
 def test_a_multi_file_publication_that_fails_part_way_changes_nothing(client, auth, db, monkeypatch):
   project, _mo = _project(client, auth)
   root = _root(db, project)
@@ -748,7 +759,8 @@ def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
   idle, busy = _ws(db, project, "agent-idle"), _ws(db, project, "agent-busy")
   past = time.time() - 3600
   for ws in (idle, busy):
-    (ws.meta / "clean").touch()  # their last runs ended with everything published
+    # Their last runs ended with everything published, judged under this rule.
+    (ws.meta / "clean").write_text(str(agent_workspaces.SHARING_RULE))
     os.utime(ws.meta / "workspace.json", (past, past))
   agent_workspaces._in_use[busy.chat_id] = 1
   try:
@@ -801,6 +813,133 @@ def test_a_large_project_file_the_agent_never_touched_does_not_pin_its_copy(clie
   # Once the agent changes it, the copy holds work that cannot publish.
   (ws.folder / "data/big.csv").write_text("a,b\n" + "3,4\n" * 40)
   assert agent_workspaces._holds_unpublished(ws)
+
+
+def test_a_large_file_changed_without_a_new_size_or_time_still_pins_its_copy(client, auth, db, monkeypatch):
+  # Neither a mode change nor a same-length rewrite that keeps the old time
+  # shows in size and modification time; the file's change time shows both.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigmeta")
+  copy = ws.folder / "data/big.csv"
+  assert not agent_workspaces._holds_unpublished(ws)
+  copy.chmod(0o755)
+  assert agent_workspaces._holds_unpublished(ws)
+  copy.chmod(0o644)
+  assert agent_workspaces._holds_unpublished(ws)  # back to the same mode, still not provably untouched
+  ws = _ws(db, project, "agent-bigsame")
+  copy = ws.folder / "data/big.csv"
+  before = copy.stat()
+  copy.write_text("a,b\n" + "9,9\n" * 40)
+  os.utime(copy, ns=(before.st_atime_ns, before.st_mtime_ns))
+  assert (copy.stat().st_size, copy.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+  assert agent_workspaces._holds_unpublished(ws)
+
+
+def test_a_project_file_too_large_to_keep_is_never_replaced_by_a_smaller_one(client, auth, db, monkeypatch):
+  # Its old version could not be brought back, so the agent's filtered copy
+  # stays in the agent's copy instead of replacing it.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  ws = _ws(db, project, "agent-filter")
+  (ws.folder / "data/big.csv").write_text("a,b\n1,2\n")
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.BLOCKED)]
+  assert "data/big.csv" in report.note() and "could not be brought back" in report.note()
+  assert (root / "data/big.csv").read_text() == big
+  assert (ws.folder / "data/big.csv").read_text() == "a,b\n1,2\n"
+  assert agent_workspaces._holds_unpublished(ws)
+
+
+def test_a_file_where_the_project_has_a_folder_is_reported_and_the_rest_still_publishes(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-shape")
+  (root / "build/out").mkdir(parents=True)
+  (root / "build/out/page.html").write_text("<p>theirs</p>\n")
+  (root / "notes.txt").write_text("theirs\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/out").write_text("mine\n")
+  (ws.folder / "notes.txt/a.md").parent.mkdir()
+  (ws.folder / "notes.txt/a.md").write_text("mine\n")
+  (ws.folder / "app.py").write_text("edited\n")
+  for _ in range(2):  # every later step goes on too: the conflict never blocks a turn
+    report = _step(ws)
+    results = {o.path: o.result for o in report.published}
+    assert results["build/out"] == pm.BLOCKED and results["notes.txt/a.md"] == pm.BLOCKED
+    assert "a folder where the file goes" in report.note()
+  assert (root / "app.py").read_text() == "edited\n"
+  assert (root / "build/out/page.html").read_text() == "<p>theirs</p>\n"
+  assert (root / "notes.txt").read_text() == "theirs\n"
+  assert (ws.folder / "build/out").read_text() == "mine\n"
+
+
+def _made_under_the_earlier_rule(ws) -> None:
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id}))
+
+
+def test_a_copy_from_before_data_folders_were_shared_keeps_their_files_private_until_changed(client, auth, db):
+  # Its data and build files were private to the chat: the upgrade must not
+  # publish them, least of all over a different file of the project's.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/same.csv": "1\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy")
+  (ws.folder / "data/mine.csv").write_text("private\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/out.txt").write_text("mine\n")
+  (root / "build").mkdir()
+  (root / "build/out.txt").write_text("theirs\n")
+  (ws.folder / "notes.md").write_text("shared before too\n")  # the earlier rule published this
+  _made_under_the_earlier_rule(ws)
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  report = _step(ws)
+  assert {o.path for o in report.published} == {"notes.md"}
+  assert not (root / "data/mine.csv").exists() and (root / "build/out.txt").read_text() == "theirs\n"
+  assert (ws.folder / "build/out.txt").read_text() == "mine\n"  # the project's is not taken over it
+  assert report.kept_private == ["build/out.txt", "data/mine.csv"] and report.shadowing == ["build/out.txt"]
+  assert "Kept in your copy only" in report.note() and "different file of its own" in report.note()
+  assert agent_workspaces._holds_unpublished(ws)
+  # A new change publishes one; removing the other lets it go.
+  (ws.folder / "data/mine.csv").write_text("private, now shared\n")
+  (ws.folder / "build/out.txt").unlink()
+  report = _step(ws)
+  assert {o.path for o in report.published} == {"data/mine.csv"} and report.kept_private == []
+  assert (root / "data/mine.csv").read_text() == "private, now shared\n"
+  assert (root / "build/out.txt").read_text() == "theirs\n"
+
+
+def test_an_idle_copy_judged_clean_under_the_earlier_sharing_rule_is_not_reclaimed(client, auth, db):
+  # Its last run counted its private data files as nothing to publish.
+  project, _mo = _project(client, auth)
+  ws = _ws(db, project, "agent-oldclean")
+  (ws.folder / "data").mkdir()
+  (ws.folder / "data/only-here.csv").write_text("work\n")
+  _made_under_the_earlier_rule(ws)
+  (ws.meta / "clean").touch()  # as the earlier rule's run left it
+  past = time.time() - 3600
+  os.utime(ws.meta / "workspace.json", (past, past))
+  asyncio.run(agent_workspaces.reclaim_idle(60))
+  assert (ws.folder / "data/only-here.csv").read_text() == "work\n"
+
+
+def test_a_large_project_file_a_copy_lacks_is_reported_rather_than_silently_missing(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-bignew")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  (root / "data").mkdir()
+  (root / "data/new.csv").write_text("a,b\n" + "1,2\n" * 40)
+  report = _step(ws)
+  assert report.large_behind == ["data/new.csv"]
+  assert "not brought into your copy" in report.note()
 
 
 def test_a_run_that_ends_with_everything_published_leaves_its_copy_reclaimable(client, auth, db):

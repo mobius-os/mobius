@@ -750,6 +750,11 @@ async def _save_project_file(
       }) from None
   if outcome.result == project_mutations.REFUSED:
     raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+  if outcome.result == project_mutations.BLOCKED:
+    raise HTTPException(status_code=409, detail={
+      "code": "path_blocked", "path": path,
+      "message": "A folder, or a file too large to keep a copy of, is in the way. Nothing was changed.",
+    })
   _publish_landed(db, project.id, [outcome])
   saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
   if outcome.content is not None:

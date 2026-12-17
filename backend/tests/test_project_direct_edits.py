@@ -367,7 +367,7 @@ def test_direct_edits_in_data_and_build_folders_are_followed_and_credentials_are
     "build/main.pdf", "data/survey.csv", "results.db", "uploads/photo.txt"]
 
 
-def test_a_partial_scan_records_nothing_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
+def test_a_partial_scan_records_no_removal_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
   from app import project_scan
   root = _root(db, shared["project"])
   watch = _watched(db, shared["project"])
@@ -391,3 +391,25 @@ def test_a_direct_edit_reaches_the_owners_open_views_at_once(client, auth, db, s
   assert [(event["type"], event["change"]["path"]) for event in published] == [
     ("project_file_changed", "story.md"),
   ]
+
+
+def test_past_the_file_cap_edits_to_followed_files_still_reach_members(client, auth, db, shared, monkeypatch):
+  # Build output that pushes a project past the cap must not stop its source
+  # edits from syncing. Removals, and files the cap may have hidden all
+  # along, wait for a complete scan, which takes the hidden ones as there.
+  from app import project_scan
+  root = _root(db, shared["project"])
+  (root / "build").mkdir()
+  for index in range(10):
+    (root / f"build/page{index}.html").write_text("<p/>\n")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 4)
+  watch = _watched(db, shared["project"])
+  assert watch.baseline and not watch.whole and "notes.txt" in watch.known
+  (root / "notes.txt").write_text("edited directly\n")
+  (root / "src/app.js").unlink()
+  assert _scan(watch) == 1
+  assert _direct_changes(db, shared["project"]) == ["notes.txt"]
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 2000)
+  assert _scan(watch) == 1
+  assert _direct_changes(db, shared["project"]) == ["notes.txt", "src/app.js"]
+  assert watch.whole

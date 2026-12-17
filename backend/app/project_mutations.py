@@ -16,7 +16,11 @@ source lock, by one rule:
   as the newer edit, both versions stay kept, and the person whose edit it
   replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
-  an edit of a file someone removed brings it back (``applied``).
+  an edit of a file someone removed brings it back (``applied``);
+- a write that would lose what stands at its path is not made (``blocked``):
+  a folder where the file goes, a file where one of its folders goes, or a
+  file too large for its version to be kept, which could never be brought
+  back.
 
 A change goes to its own path, unless the file it was made on was moved
 since: then it follows the file (``project_files.follow``), even when a new
@@ -44,8 +48,8 @@ from pathlib import Path
 
 from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
 
-APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
-  "applied", "merged", "clash", "unchanged", "kept", "refused",
+APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED = (
+  "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked",
 )
 
 
@@ -198,6 +202,9 @@ def apply_changes(
     if len(change.content) > project_versions.MAX_VERSION_BYTES:
       plans.append((change, REFUSED, None))
       continue
+    if _would_lose(root, change.path, target if current is not None else None):
+      plans.append((change, BLOCKED, None))
+      continue
     revision = project_versions.revision_of(change.content)
     landed, result, clash = change.content, APPLIED, None
     if current == revision and not moving and executable == current_executable:
@@ -238,7 +245,7 @@ def apply_changes(
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
-    if result in (UNCHANGED, KEPT, REFUSED):
+    if result in (UNCHANGED, KEPT, REFUSED, BLOCKED):
       target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
       outcomes.append(Outcome(change.path, result, workspace_files.file_revision(target), moved_from=moved.get(id(change))))
       continue
@@ -250,6 +257,19 @@ def apply_changes(
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
+
+
+def _would_lose(root: Path, path: str, replaced: Path | None) -> bool:
+  """Whether writing a file at ``path`` would lose what stands there (see
+  ``BLOCKED``). ``replaced`` is the file the write replaces, if any."""
+  if replaced is not None and os.lstat(replaced).st_size > project_versions.MAX_VERSION_BYTES:
+    return True
+  folder = root.resolve()
+  for name in path.split("/")[:-1]:
+    folder = folder / name
+    if os.path.lexists(folder) and not folder.is_dir():
+      return True
+  return (folder / path.split("/")[-1]).is_dir()
 
 
 def _exists(root: Path, path: str) -> bool:
