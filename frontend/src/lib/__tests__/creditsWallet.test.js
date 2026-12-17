@@ -6,9 +6,8 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
-import ActivityWindow, {
-  ACTIVITY_KEY, RecentActivity, activityHistory, restartHistory,
-} from '../../components/SettingsView/ActivityWindow.jsx'
+import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { ACTIVITY_KEY, activityHistory, restartHistory } from '../creditsActivity.js'
 import {
   activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
   earningsMoney, openStripeWindow, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
@@ -415,8 +414,9 @@ test('a paired service that is not mobius.you is named by its host, with no sign
 test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
   const html = withEarnings({
     ...EARNINGS, connected: true, transfers_active: true, destination: '…a1b2',
-    withdraw_available: true, withdraw_unavailable_reason: null,
-  })
+    withdraw_available: true, withdrawable_micro: 8_000_000, withdraw_unavailable_reason: null,
+    destination_ref: 'account-a',
+  }, { earnings: { pairing: 'p-old' } })
   assert.match(html, /Linked to your Stripe account \(…a1b2\)\./)
   // Managing the account sits under the Stripe row, opened like Railway's.
   assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-stripe"/)

@@ -506,14 +506,20 @@ def purchase_terms() -> dict:
   return {**_call("GET", "purchase-terms", credentials), "pairing": credentials["pairing"]}
 
 
-def transactions(limit: int = 50, before: str | None = None) -> dict:
+def transactions(limit: int = 50, before: str | None = None,
+                 pairing: str | None = None) -> dict:
   """One page of the wallet's history, newest first. ``before`` is the
   ``next_cursor`` of the previous page (a ledger entry id); the service
   answers ``next_cursor`` only while older entries remain."""
   path = f"transactions?limit={max(1, min(int(limit), 200))}"
   if before is not None:
     path += f"&before={_path_piece(before, _UUID)}"
-  return _call("GET", path, _paired())
+  credentials = _paired()
+  if pairing is not None and pairing != credentials["pairing"]:
+    raise CreditsUnavailable(
+      "The credits connection changed. Refresh your wallet to see its activity.",
+      status=409, code="pairing_changed")
+  return _call("GET", path, credentials)
 
 
 def fund_models(amount_micro: int, idempotency_key: str) -> dict:
@@ -616,27 +622,32 @@ def app_scoped_key(payer: str, idempotency_key: str) -> str:
 # --- Earnings -----------------------------------------------------------------
 
 
-def payout_action(action: str, pairing: str | None = None,
-                  amount_micro: int | None = None, destination: str | None = None) -> dict:
-  """``convert`` cleared earnings to credits, or ``withdraw`` them.
+def _confirmed_payout(pairing: str, action: str, terms: dict) -> dict:
+  """Send only to the terms-checking operation. Older routes ignore the body.
 
-  The arguments are what the owner confirmed: the ``pairing`` the amounts
-  were read under, refused here like a top-up's when this Möbius has been
-  paired again since, and the ``amount_micro`` (and, for a withdrawal, the
-  ``destination``) the service then checks under its lock before moving
-  any money. A service that predates the check ignores them.
-
-  Connecting, changing or disconnecting the payout account is not here: the
-  credits service refuses those to every installation key, so whoever holds
-  a key cannot send the owner's earnings elsewhere. The owner does it on
-  Möbius's own signed-in page, ``payouts_url`` in :func:`summary`.
+  Payout account changes still require signing in to the credits service;
+  this installation can only confirm the account that service showed.
   """
   credentials = _paired()
-  if pairing is not None and pairing != credentials["pairing"]:
+  if pairing != credentials["pairing"]:
     raise CreditsUnavailable(
       "This Möbius was connected to a different credits service after these "
       "earnings were shown. Check them and try again.",
       status=409, code="pairing_changed")
-  terms = {"amount_micro": amount_micro, "destination": destination}
-  return _call("POST", f"payouts/{action}", credentials,
-               {name: value for name, value in terms.items() if value is not None})
+  try:
+    return _call("POST", f"v2/payouts/{action}", credentials, terms)
+  except CreditsUnavailable as error:
+    if error.code == "not_found":
+      raise CreditsUnavailable(
+        "This credits service does not support confirmed payouts yet.",
+        code="payouts_unsupported") from error
+    raise
+
+
+def convert_earnings(pairing: str, amount_micro: int) -> dict:
+  return _confirmed_payout(pairing, "convert", {"amount_micro": amount_micro})
+
+
+def withdraw_earnings(pairing: str, amount_micro: int, destination_ref: str) -> dict:
+  return _confirmed_payout(pairing, "withdraw", {
+    "amount_micro": amount_micro, "destination_ref": destination_ref})

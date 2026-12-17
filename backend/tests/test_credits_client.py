@@ -15,6 +15,10 @@ from app.config import get_settings
 from tests.browser_access_fixtures import link_grant
 
 
+WITHDRAWAL = {"pairing": "previous", "amount_micro": 8_000_000, "destination_ref": "account-a"}
+CONVERSION = {"pairing": "previous", "amount_micro": 8_004_000}
+
+
 class FakeService:
   """Records calls and answers like the mobius.you credits service."""
 
@@ -479,7 +483,7 @@ def test_a_credentials_file_this_installation_did_not_seal_reads_as_unpaired(
   paired.calls.clear()
   assert credits_client.load_credentials() is None
   assert client.get("/api/identity/credits", headers=auth).json()["mode"] == "unpaired"
-  assert client.post("/api/identity/credits/withdraw", headers=auth).status_code == 409
+  assert client.post("/api/identity/credits/withdraw", headers=auth, json=WITHDRAWAL).status_code == 409
   assert not paired.calls
 
 
@@ -552,7 +556,8 @@ def test_an_address_the_http_client_cannot_use_is_refused_not_a_crash(
 def test_summary_passes_the_service_payout_fields_through(client, auth, paired, country_fields):
   payouts = {"earned_micro": 2_000_000, "withdrawable_micro": 1_000_000,
              "keepable_micro": 1_500_000, "withdrawal_status": "pending",
-             "destination": "…ab12", "cooldown_ends_at": "2026-11-05T00:00:00+00:00"}
+             "destination": "…ab12", "destination_ref": "account-a",
+             "cooldown_ends_at": "2026-11-05T00:00:00+00:00"}
   payouts.update(country_fields)
   paired.answers["payouts"] = (200, payouts)
   body = client.get("/api/identity/credits", headers=auth).json()
@@ -599,17 +604,14 @@ def test_owner_actions_reach_the_service_routes(client, auth, paired):
      "GET", "prices/ana?app_slug=prompts"),
     ("put", "/api/identity/credits/prices/prompts/run", {"price_micro": 250_000},
      "PUT", "priced-actions/prompts/run"),
-    ("post", "/api/identity/credits/convert", None, "POST", "payouts/convert"),
-    ("post", "/api/identity/credits/withdraw", None, "POST", "payouts/withdraw"),
   ]
   for verb, route, body, method, path in requests:
     answer = getattr(client, verb)(route, headers=auth, **({"json": body} if body else {}))
     assert answer.status_code == 200, (route, answer.text)
     call = paired.calls[-1]
     assert (call["method"], call["url"].split("/api/billing/", 1)[1]) == (method, path)
-  assert paired.calls[-3]["json"] == {
+  assert paired.calls[-1]["json"] == {
     "price_micro": 250_000, "description": None, "enabled": True}
-  assert paired.calls[-2]["json"] == {}
 
 
 @pytest.mark.parametrize("page", [
@@ -670,44 +672,72 @@ def test_a_managed_mobius_trusts_its_launchers_payouts_page(client, auth, servic
   assert body["payouts_url"] == "https://www.mobius.you/account/payouts"
 
 
-@pytest.mark.parametrize("route", ["convert", "withdraw"])
-def test_moving_earnings_shown_under_another_pairing_moves_nothing(client, auth, paired, route):
-  # Paired again while the confirmation was open: the old wallet's terms.
+def test_history_never_reads_another_pairing_into_the_current_window(client, auth, paired):
+  pairing = credits_client.load_credentials()["pairing"]
+  path = "/api/identity/credits/transactions"
+  assert client.get(path, headers=auth, params={"pairing": pairing}).status_code == 200
+  assert paired.calls[-1]["url"].endswith("/api/billing/transactions?limit=50")
   paired.calls.clear()
-  refused = client.post(f"/api/identity/credits/{route}", headers=auth, json={
-    "pairing": "0000000000000000", "amount_micro": 8_000_000})
-  assert refused.status_code == 409, refused.text
-  assert refused.json()["detail"]["code"] == "pairing_changed"
-  assert paired.calls == []
+  refused = client.get(path, headers=auth, params={"pairing": "previous"})
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "pairing_changed"
+  assert not paired.calls
 
 
-def test_the_confirmed_amount_and_account_go_to_the_service_to_check(client, auth, paired):
-  pairing = client.get("/api/identity/credits", headers=auth).json()["pairing"]
-  paired.answers["payouts/withdraw"] = (200, {"status": "done", "amount": "8.00"})
-  paired.answers["payouts/convert"] = (200, {"status": "done", "amount": "8.004"})
-  withdrawn = client.post("/api/identity/credits/withdraw", headers=auth, json={
-    "pairing": pairing, "amount_micro": 8_000_000, "destination": "…ab12"})
-  assert withdrawn.status_code == 200, withdrawn.text
-  assert paired.calls[-1]["json"] == {"amount_micro": 8_000_000, "destination": "…ab12"}
-  # Keeping earnings as credits has no payout account to check.
-  kept = client.post("/api/identity/credits/convert", headers=auth, json={
-    "pairing": pairing, "amount_micro": 8_004_000, "destination": "…ab12"})
-  assert kept.status_code == 200, kept.text
-  assert paired.calls[-1]["json"] == {"amount_micro": 8_004_000}
+@pytest.mark.parametrize("route,body", [("convert", CONVERSION), ("withdraw", WITHDRAWAL)])
+@pytest.mark.parametrize("prefix", ["", "v2/payouts/"])
+def test_moving_earnings_requires_the_confirmed_pairing_and_exact_terms(
+  client, auth, paired, route, body, prefix,
+):
+  path = f"/api/identity/credits/{prefix}{route}"
+  paired.calls.clear()
+  refused = client.post(path, headers=auth, json=body)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "pairing_changed"
+  confirmed = {**body, "pairing": credits_client.load_credentials()["pairing"]}
+  for missing in body:
+    incomplete = {name: value for name, value in confirmed.items() if name != missing}
+    assert client.post(path, headers=auth, json={**incomplete, "destination": "…ab12"}).status_code == 422
+  for invalid in [None, False, 0, -1, 1.5, "1"]:
+    bad = {**confirmed, "amount_micro": invalid}
+    assert client.post(path, headers=auth, json=bad).status_code == 422
+  assert client.post(path, headers=auth).status_code == 422
+  if route == "withdraw":
+    for invalid in [None, "", " ", 123]:
+      bad = {**confirmed, "destination_ref": invalid}
+      assert client.post(path, headers=auth, json=bad).status_code == 422
+  assert not paired.calls
+
+  # No display suffix or local pairing reaches the service.
+  accepted = client.post(path, headers=auth, json={**confirmed, "destination": "…ab12"})
+  assert accepted.status_code == 200, accepted.text
+  call, = paired.calls
+  assert call["method"] == "POST" and call["url"].endswith(f"/api/billing/v2/payouts/{route}")
+  assert call["json"] == {key: value for key, value in body.items() if key != "pairing"}
+
+
+@pytest.mark.parametrize("route,body", [("convert", CONVERSION), ("withdraw", WITHDRAWAL)])
+def test_no_fallback_to_a_service_that_would_ignore_the_terms(client, auth, paired, route, body):
+  paired.answers[f"v2/payouts/{route}"] = (404, {"detail": "Not Found"})
+  paired.answers[f"payouts/{route}"] = (200, {"status": "done", "amount": "10.00"})
+  paired.calls.clear()
+  refused = client.post(f"/api/identity/credits/v2/payouts/{route}", headers=auth, json={
+    **body, "pairing": credits_client.load_credentials()["pairing"]})
+  assert refused.status_code == 502 and refused.json()["detail"]["code"] == "payouts_unsupported"
+  call, = paired.calls
+  assert call["url"].endswith(f"/api/billing/v2/payouts/{route}")
 
 
 def test_a_service_refusing_changed_payout_terms_is_passed_on(client, auth, paired):
-  paired.answers["payouts/withdraw"] = (409, {"detail": {
+  paired.answers["v2/payouts/withdraw"] = (409, {"detail": {
     "code": "payout_terms_changed",
     "message": "the amount or payout account changed since it was shown; check it and try again"}})
-  refused = client.post("/api/identity/credits/withdraw", headers=auth, json={
-    "amount_micro": 8_000_000, "destination": "…ab12"})
+  refused = client.post("/api/identity/credits/v2/payouts/withdraw", headers=auth, json={
+    **WITHDRAWAL, "pairing": credits_client.load_credentials()["pairing"]})
   assert refused.status_code == 409, refused.text
   assert refused.json()["detail"]["code"] == "payout_terms_changed"
 
 
 def test_owner_actions_before_pairing_say_so(client, auth, service):
-  refused = client.post("/api/identity/credits/withdraw", headers=auth)
+  refused = client.post("/api/identity/credits/withdraw", headers=auth, json=WITHDRAWAL)
   assert refused.status_code == 409
   assert refused.json()["detail"]["code"] == "not_paired"
   assert not service.calls
@@ -1085,8 +1115,10 @@ OWNER_CREDIT_ROUTES = [
   ("POST", "/api/identity/credits/model-funding",
    {"amount_micro": 1_000_000, "idempotency_key": "fund-0001"}),
   ("PUT", "/api/identity/credits/prices/prompts/run", {"price_micro": 250_000}),
-  ("POST", "/api/identity/credits/convert", None),
-  ("POST", "/api/identity/credits/withdraw", None),
+  ("POST", "/api/identity/credits/convert", CONVERSION),
+  ("POST", "/api/identity/credits/withdraw", WITHDRAWAL),
+  ("POST", "/api/identity/credits/v2/payouts/convert", CONVERSION),
+  ("POST", "/api/identity/credits/v2/payouts/withdraw", WITHDRAWAL),
   ("POST", "/api/identity/credits/pair/account", None),
   ("POST", "/api/identity/credits/unpair", None),
 ]
@@ -1170,6 +1202,8 @@ def test_an_app_approved_to_manage_credits_reaches_them(
   for method, path, body in OWNER_CREDIT_ROUTES:
     if path.endswith(("/pair", "/pair/account", "/unpair", "/topup", "/connect")):
       continue  # Their answers depend on the service's page; covered above.
+    if path.endswith(("/convert", "/withdraw")):
+      body = {**body, "pairing": read.json()["pairing"]}
     answer = client.request(method, path, json=body, headers=headers)
     assert answer.status_code == 200, (path, answer.text)
 

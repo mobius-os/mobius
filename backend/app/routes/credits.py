@@ -62,11 +62,13 @@ class _TopupRequest(BaseModel):
 
 
 class _PayoutRequest(BaseModel):
-  # What the owner confirmed: the pairing the earnings were read under, and
-  # the amount (and withdrawal account, as shown) the service must still find.
-  pairing: str | None = Field(default=None, max_length=64)
-  amount_micro: int | None = Field(default=None, ge=0)
-  destination: str | None = Field(default=None, max_length=40)
+  pairing: str = Field(min_length=1, max_length=64)
+  amount_micro: int = Field(strict=True, gt=0)
+
+
+class _WithdrawalRequest(_PayoutRequest):
+  # The masked destination is for display, not an account identifier.
+  destination_ref: str = Field(pattern=r"\S")
 
 
 class _FundingRequest(BaseModel):
@@ -152,10 +154,11 @@ def read_credits_topup(
 def read_credits_transactions(
   limit: int = 50,
   before: str | None = None,
+  pairing: str | None = None,
   _owner: models.Owner = Depends(get_credits_reader),
 ):
   """One page of wallet history; pass the previous page's ``next_cursor`` as ``before``."""
-  return _credits(credits_client.transactions, limit, before)
+  return _credits(credits_client.transactions, limit, before, pairing)
 
 
 @router.post("/model-funding")
@@ -292,22 +295,25 @@ def read_credits_charge_receipt(
   return _credits(credits_client.own_sale_receipt, charge_id, credits_charge_apps(app))
 
 
+# Settings uses distinct paths too: a newer shell can run before the local
+# backend restarts, and an older one would call the unchecked service routes.
+# App callers on the original paths must supply the same complete terms.
+@router.post("/v2/payouts/convert")
 @router.post("/convert")
 def convert_credits_earnings(
-  body: _PayoutRequest | None = None,
+  body: _PayoutRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Keep cleared earnings as credits."""
-  body = body or _PayoutRequest()
-  return _credits(credits_client.payout_action, "convert", body.pairing, body.amount_micro)
+  return _credits(credits_client.convert_earnings, body.pairing, body.amount_micro)
 
 
+@router.post("/v2/payouts/withdraw")
 @router.post("/withdraw")
 def withdraw_credits_earnings(
-  body: _PayoutRequest | None = None,
+  body: _WithdrawalRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
   """Withdraw cleared earnings to the connected Stripe account."""
-  body = body or _PayoutRequest()
   return _credits(
-    credits_client.payout_action, "withdraw", body.pairing, body.amount_micro, body.destination)
+    credits_client.withdraw_earnings, body.pairing, body.amount_micro, body.destination_ref)

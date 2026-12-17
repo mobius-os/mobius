@@ -1,6 +1,7 @@
 // Settings → Credits across a re-pairing: purchase terms belong to one service.
 import { afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { QueryClient } from '@tanstack/query-core'
 import { __setRerender, renderHook as renderTestHook } from '../../ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { useWallet } from '../useWallet.js'
 
@@ -8,8 +9,9 @@ const GBP = { currency: 'gbp', amounts_cents: [500], waiver_required: true }
 const USD = { currency: 'usd', amounts_cents: [1000, 2500], waiver_required: false }
 
 const mountedHooks = []
-function renderHook(...args) {
-  const hook = renderTestHook(...args)
+function renderHook(hookFn, initial) {
+  const queryClient = new QueryClient()
+  const hook = renderTestHook(options => hookFn({ queryClient, ...options }), initial)
   mountedHooks.push(hook)
   return hook
 }
@@ -46,11 +48,11 @@ function stubServer() {
     const body = init.body ? JSON.parse(init.body) : null
     server.calls.push({ path, body, signal: init.signal })
     if (path === '/identity/credits') {
-      if (server.summaryDown) return json({ detail: 'unavailable' }, 503)
+      if (server.holdSummary) await server.holdSummary
       return json({ mode: 'customer', pairing: server.pairing, balance: { available: '1.00' },
         ...(server.earnings ? { earnings: server.earnings } : {}) })
     }
-    if (path === '/identity/credits/withdraw' || path === '/identity/credits/convert') {
+    if (path === '/identity/credits/v2/payouts/withdraw' || path === '/identity/credits/v2/payouts/convert') {
       return json(server.payout || { status: 'done', amount: '8.00' })
     }
     if (path.startsWith('/identity/credits/transactions')) return json({ transactions: [] })
@@ -383,7 +385,7 @@ const PENDING = {
   withdrawal_unresolved: true, withdrawal_status: 'pending',
 }
 const READY = {
-  withdrawable_micro: 5_000_000, destination: '…ab12', withdraw_available: true,
+  withdrawable_micro: 5_000_000, destination: '…ab12', destination_ref: 'account-a', withdraw_available: true,
   withdrawal_unresolved: false, withdrawal_status: null,
 }
 const payoutCalls = server => server.calls.filter(c => /\/(withdraw|convert)$/.test(c.path))
@@ -397,13 +399,11 @@ test('checking_a_withdrawal_that_settled_meanwhile_only_reads_and_never_withdraw
 
   // It settled after the screen was read, and newer earnings could now be withdrawn.
   server.earnings = READY
-  const revision = result.current.activityRevision
   await result.current.checkWithdrawal()
   await tick()
   assert.deepEqual(payoutCalls(server), [])
   assert.equal(result.current.summary.earnings.withdrawal_unresolved, false)
   assert.equal(result.current.earningsBusy, '')
-  assert.ok(result.current.activityRevision > revision)
 })
 
 test('a_withdrawal_sends_the_pairing_amount_and_account_the_owner_confirmed', async () => {
@@ -411,10 +411,12 @@ test('a_withdrawal_sends_the_pairing_amount_and_account_the_owner_confirmed', as
   server.earnings = READY
   const { result } = renderHook(useWallet, { active: true })
   await tick()
-  await result.current.withdraw({ action: 'withdraw', pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
+  await result.current.withdraw({ action: 'withdraw', pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
   await result.current.keepAsCredits({ action: 'convert', pairing: 'p-old', amount_micro: 5_004_000 })
   const [withdraw, convert] = payoutCalls(server)
-  assert.deepEqual(withdraw.body, { pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
+  assert.equal(withdraw.path, '/identity/credits/v2/payouts/withdraw')
+  assert.equal(convert.path, '/identity/credits/v2/payouts/convert')
+  assert.deepEqual(withdraw.body, { pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
   assert.deepEqual(convert.body, { pairing: 'p-old', amount_micro: 5_004_000 })
 })
 
@@ -425,40 +427,18 @@ test('a_fresh_wallet_read_replaces_what_was_said_about_a_pending_withdrawal', as
   const { result } = renderHook(useWallet, { active: true })
   await tick()
   // The read right after the withdrawal finds it already settled.
-  const withdrawal = result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
-  await withdrawal
-  assert.match(result.current.earningsNotice, /check again/)
+  let release
+  server.holdSummary = new Promise(resolve => { release = resolve })
+  const withdrawal = result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
   await tick()
+  assert.match(result.current.earningsNotice, /check again/)
+  release()
+  await withdrawal
   assert.equal(result.current.earningsNotice, null)
 
   // A settled outcome is not provisional and stays.
   server.payout = { status: 'done', amount: '5.00' }
-  await result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
+  await result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination_ref: 'account-a' })
   await tick()
   assert.match(result.current.earningsNotice, /5 is on its way to your Stripe account\./)
-})
-
-test('a_withdrawal_reads_the_history_again_even_when_the_spendable_balance_is_unchanged', async () => {
-  const server = stubServer()
-  server.earnings = READY
-  const { result } = renderHook(useWallet, { active: true })
-  await tick()
-  const before = result.current.activityRevision
-  await result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
-  await tick()
-  assert.equal(result.current.summary.balance.available, '1.00')
-  assert.ok(result.current.activityRevision > before)
-})
-
-test('a_committed_withdrawal_followed_by_a_failed_wallet_read_still_reads_the_history_again', async () => {
-  const server = stubServer()
-  server.earnings = READY
-  const { result } = renderHook(useWallet, { active: true })
-  await tick()
-  const before = result.current.activityRevision
-  server.summaryDown = true
-  await result.current.withdraw({ pairing: 'p-old', amount_micro: 5_000_000, destination: '…ab12' })
-  await tick()
-  assert.equal(result.current.summary.mode, 'unknown')
-  assert.ok(result.current.activityRevision > before)
 })

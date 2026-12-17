@@ -14,16 +14,24 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
-import { earningsMoney, sentence } from '../../lib/creditsWallet.js'
+import { creditsMoney, earningsMoney, sentence } from '../../lib/creditsWallet.js'
 
 const CONFIRM = {
-  withdraw: amount => `Send ${amount} to your Stripe account? Stripe then pays it out to your bank on your schedule.`,
+  withdraw: (amount, account) => `Send ${amount} to your Stripe account${account ? ` (${account})` : ''}? Stripe then pays it out to your bank on your schedule.`,
   // The service pays any credits owed out of a conversion first, so the
   // amount converted is not necessarily what becomes spendable.
   convert: amount => `Turn ${amount} of earnings into credits? Any credits you owe are paid from it first, and the rest is added to what you can spend. This cannot be turned back into money.`,
 }
 
 const CONFIRM_LABEL = { withdraw: 'Send to Stripe', convert: 'Keep as credits' }
+
+// A conversion can include fractions of a cent. Show exactly what will be
+// sent, even when the ordinary earnings display rounds to the nearest cent.
+export function confirmedMoney(micro, currency) {
+  const whole = Math.floor(micro / 1_000_000)
+  const fraction = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '')
+  return creditsMoney(fraction ? `${whole}.${fraction.padEnd(2, '0')}` : whole, currency)
+}
 
 /** A button-styled link to the payouts page on mobius.you, in a new tab. */
 function PayoutsLink({ url, outline = false, onOpen, children }) {
@@ -40,11 +48,13 @@ function PayoutsLink({ url, outline = false, onOpen, children }) {
  * confirmed allows only a check of it, never a new one.
  */
 export function allowedActions(earnings, busy = '') {
-  const idle = !busy
+  const available = amount => !busy && Number.isSafeInteger(amount) && amount > 0
   return {
-    withdraw: idle && earnings.payouts_available !== false && Boolean(earnings.withdraw_available)
+    withdraw: available(earnings.withdrawable_micro)
+      && typeof earnings.destination_ref === 'string' && Boolean(earnings.destination_ref.trim())
+      && earnings.payouts_available !== false && Boolean(earnings.withdraw_available)
       && !earnings.withdrawal_unresolved,
-    convert: idle && Boolean(earnings.convert_available),
+    convert: available(earnings.keepable_micro) && Boolean(earnings.convert_available),
   }
 }
 
@@ -55,7 +65,8 @@ export function allowedActions(earnings, busy = '') {
  */
 export function confirmationTerms(action, earnings, pairing) {
   return action === 'withdraw'
-    ? { action, pairing, amount_micro: earnings.withdrawable_micro, destination: earnings.destination ?? null }
+    ? { action, pairing, amount_micro: earnings.withdrawable_micro,
+      destination: earnings.destination ?? null, destination_ref: earnings.destination_ref }
     : { action, pairing, amount_micro: earnings.keepable_micro }
 }
 
@@ -64,7 +75,7 @@ export function confirmationTerms(action, earnings, pairing) {
  * still allowed and a refreshed wallet shows exactly what it showed.
  */
 export function confirmationHolds(confirmation, earnings, pairing, busy = '') {
-  if (!confirmation || !allowedActions(earnings, busy)[confirmation.action]) return false
+  if (!pairing || !confirmation || !allowedActions(earnings, busy)[confirmation.action]) return false
   const now = confirmationTerms(confirmation.action, earnings, pairing)
   return Object.keys(now).every(field => now[field] === confirmation[field])
 }
@@ -88,13 +99,14 @@ function stripeStatus(earnings) {
 }
 
 export default function EarningsPanel({
-  earnings, currency, pairing = null, busy = '', notice = null, refusal = null,
+  earnings, currency, pairing = null, busy = '',
   payoutsUrl = '', serviceHost = '', onOpenPayouts = () => {},
   onWithdraw = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
   const [confirming, setConfirming] = useState(null)
   const [stripeOpen, setStripeOpen] = useState(false)
   const payoutsComing = earnings.payouts_available === false
+  const allowed = allowedActions(earnings, busy)
   const amount = earningsMoney(earnings.withdrawable, currency)
   // Keeping takes everything cleared; a withdrawal sends whole cents only.
   const keepable = Number.isFinite(earnings.keepable_micro)
@@ -133,6 +145,8 @@ export default function EarningsPanel({
       ? 'A withdrawal is still being confirmed with Stripe. Checking it reads where it stands and never starts another.'
       : `Withdrawing: ${sentence(earnings.withdraw_unavailable_reason
         || 'a withdrawal is still open, so nothing more can be withdrawn until it is settled')}`
+  } else if (!busy && !payoutsComing && earnings.withdraw_available && !allowed.withdraw) {
+    status = 'Your credits service could not provide the details needed to confirm a withdrawal.'
   } else if (!earnings.convert_available) {
     status = 'Nothing has cleared the hold yet, so there is nothing to withdraw or keep.'
   } else if (!payoutsComing && !earnings.withdraw_available && earnings.withdraw_unavailable_reason) {
@@ -147,7 +161,7 @@ export default function EarningsPanel({
           <p className="settings-group__desc">
             What people pay when they use your priced apps.
             {holdDays > 0
-              ? ` Each payment is held for ${holdDays} days in case a card payment is disputed, then it is ready to withdraw.`
+              ? ` Each payment is held for ${holdDays} days in case a card payment is disputed.`
               : ''}
           </p>
         </div>
@@ -158,15 +172,15 @@ export default function EarningsPanel({
           <span className="settings-item__value">{earningsMoney(earnings.earned, currency)}</span>
         </div>
         <div className="settings-item">
-          <span className="settings-item__body"><span className="settings-item__title">Ready to withdraw</span></span>
-          <span className="settings-item__value">{amount}</span>
+          <span className="settings-item__body"><span className="settings-item__title">{payoutsComing ? 'Cleared earnings' : 'Ready to withdraw'}</span></span>
+          <span className="settings-item__value">{payoutsComing ? keepable : amount}</span>
         </div>
         {payoutsComing ? (
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title">Payouts</span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                {`Payouts to ${countryName(earnings.country)} are coming — your earnings are safe; you can keep them as credits now.`}
+                {`Payouts to ${countryName(earnings.country)} are coming — your earnings are safe${earnings.convert_available ? '; you can keep them as credits now' : ''}.`}
               </span>
             </span>
             {payoutsUrl && (
@@ -218,7 +232,7 @@ export default function EarningsPanel({
         <div className="settings-item settings-item--block" role={active ? 'group' : undefined} aria-label={active ? 'Confirm' : undefined}>
           {active ? (
             <>
-              <p className="settings-item-panel__text">{CONFIRM[active](active === 'convert' ? keepable : amount)}</p>
+              <p className="settings-item-panel__text">{CONFIRM[active](confirmedMoney(confirming.amount_micro, currency), confirming.destination)}</p>
               <div className="settings-actions">
                 <button type="button" className="settings__btn settings__btn--sm" onClick={confirm}>
                   {CONFIRM_LABEL[active]}
@@ -235,7 +249,7 @@ export default function EarningsPanel({
                 {!payoutsComing && <button
                   type="button"
                   className="settings__btn settings__btn--sm"
-                  disabled={Boolean(busy) || !earnings.withdraw_available}
+                  disabled={checking ? Boolean(busy) || !earnings.withdraw_available : !pairing || !allowed.withdraw}
                   aria-busy={busy === 'withdraw' || busy === 'check'}
                   onClick={() => (checking ? onCheck() : ask('withdraw'))}
                 >
@@ -245,7 +259,7 @@ export default function EarningsPanel({
                 <button
                   type="button"
                   className="settings__btn settings__btn--outline settings__btn--sm"
-                  disabled={Boolean(busy) || !earnings.convert_available}
+                  disabled={!pairing || !allowed.convert}
                   aria-busy={busy === 'convert'}
                   onClick={() => ask('convert')}
                 >
@@ -256,8 +270,6 @@ export default function EarningsPanel({
           )}
         </div>
       </div>
-      {notice && <p className="settings-message" role="status">{notice}</p>}
-      {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
     </section>
   )
 }

@@ -94,7 +94,7 @@ export default function WalletSection({
       {summary?.earnings ? (
         <EarningsPanel
           earnings={summary.earnings}
-          currency={balance?.currency || terms?.currency}
+          currency={balance?.currency || summary.activityCurrency || terms?.currency}
           {...earnings}
         />
       ) : null}

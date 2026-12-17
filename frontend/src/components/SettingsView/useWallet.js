@@ -18,6 +18,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
+import { restartHistory } from '../../lib/creditsActivity.js'
 import {
   checkoutPage, openStripeWindow, payoutOutcome, settleTopup, termsFor,
 } from '../../lib/creditsWallet.js'
@@ -44,18 +45,13 @@ function watchPopup(popup, signal) {
   })
 }
 
-export function useWallet({ active }) {
+export function useWallet({ queryClient, active }) {
   const [summary, setSummary] = useState(null)
   const [readTerms, setReadTerms] = useState(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
   const [refusal, setRefusal] = useState(null)
-  const [earningsBusy, setEarningsBusy] = useState('')
-  const [earningsNotice, setEarningsNotice] = useState(null)
-  const [earningsRefusal, setEarningsRefusal] = useState(null)
-  // Bumped whenever a payout may have written the ledger, so Recent activity
-  // reads its history again even when the spendable balance did not move.
-  const [activityRevision, setActivityRevision] = useState(0)
+  const [earningsResult, setEarningsResult] = useState(null)
   const generation = useRef(0)
   const pairing = useRef(null)
   const mounted = useRef(false)
@@ -74,23 +70,36 @@ export function useWallet({ active }) {
 
   const load = useCallback(async () => {
     const mine = (generation.current += 1)
+    const previous = pairing.current
     let next
     try {
       next = await read('/identity/credits')
     } catch {
-      // Unreadable: the Credits page says so (showsCreditsRow keeps its row).
-      next = { mode: 'unknown' }
+      next = null
     }
-    if (!mounted.current || mine !== generation.current) return
-    const nextPairing = next?.mode === 'customer' ? next.pairing ?? null : null
-    // History is keyed by pairing (ActivityWindow), so another service's never sits under this balance.
+    if (!next?.mode || next.mode === 'unknown') {
+      // Keep only the identity for the last receipt and pinned history,
+      // never stale amounts, controls or a payout destination.
+      next = { mode: 'unknown', pairing: previous }
+    }
+    if (!mounted.current) return
+    const nextPairing = next?.pairing ?? null
+    // Any summary read, even a superseded one, can settle or reverse a
+    // payment without moving the spendable balance. Read history AFTER it.
+    if (nextPairing) void restartHistory(queryClient, nextPairing)
+    if (mine !== generation.current) return
     pairing.current = nextPairing
-    setSummary(next)
-    // A fresh earnings read states where a withdrawal stands, so it replaces
-    // anything said provisionally about one. Its absence there does not show
-    // that the withdrawal went through, so nothing is said in its place.
-    if (next?.earnings) setEarningsNotice(said => (said?.provisional ? null : said))
-  }, [])
+    setSummary(last => ({
+      ...next,
+      activityCurrency: next.balance?.currency
+        || (last?.pairing === nextPairing ? last.activityCurrency : null),
+    }))
+    // A fresh earnings read supersedes a provisional outcome, not a receipt.
+    setEarningsResult(result => {
+      if (!result || result.pairing !== nextPairing || (next.earnings && result.provisional)) return null
+      return result
+    })
+  }, [queryClient])
 
   useEffect(() => {
     if (!active) return undefined
@@ -197,30 +206,7 @@ export function useWallet({ active }) {
     }
   }, [terms, load])
 
-  const currency = summary?.balance?.currency || terms?.currency
-
-  /**
-   * Run one earnings action, then read the wallet and its history again
-   * whatever happened: a refused or interrupted request may still have
-   * moved money.
-   */
-  const earningsAction = useCallback(async (action, run) => {
-    if (!mounted.current) return
-    setEarningsBusy(action)
-    setEarningsNotice(null)
-    setEarningsRefusal(null)
-    try {
-      await run()
-    } catch (error) {
-      if (mounted.current) setEarningsRefusal(error?.message || 'That could not be done just now.')
-    } finally {
-      if (mounted.current) {
-        setEarningsBusy('')
-        setActivityRevision(revision => revision + 1)
-        void load()
-      }
-    }
-  }, [load])
+  const currency = summary?.activityCurrency || terms?.currency
 
   // The payout account is connected, changed or disconnected only on the
   // credits service's own signed-in page, which opens in a new tab: a key in
@@ -237,30 +223,46 @@ export function useWallet({ active }) {
     window.addEventListener('focus', back)
   }, [load])
 
+  // Don't unlock another wallet's action if its request started meanwhile.
+  const refreshAfterAction = useCallback(async request => {
+    await load()
+    if (mounted.current) {
+      setEarningsResult(current => current === request ? { ...current, busy: '' } : current)
+    }
+  }, [load])
+
   // `terms` are what the owner confirmed (EarningsPanel's confirmationTerms):
   // this Möbius refuses them under another pairing, and the service refuses
   // an amount or payout account that changed since, before moving money.
-  const movePayout = useCallback((action, terms = {}) => earningsAction(action, async () => {
-    const { pairing: shownUnder, amount_micro, destination } = terms
-    const outcome = payoutOutcome(action, await post(`/identity/credits/${action}`,
-      { pairing: shownUnder, amount_micro, destination }), currency)
-    if (mounted.current) setEarningsNotice(outcome)
-  }), [earningsAction, currency])
+  const movePayout = useCallback(async (action, terms) => {
+    const { pairing: shownUnder, amount_micro, destination_ref } = terms
+    if (!mounted.current || !shownUnder || pairing.current !== shownUnder) return
+    const request = { pairing: shownUnder, busy: action }
+    setEarningsResult(request)
+    let outcome
+    try {
+      const result = await post(`/identity/credits/v2/payouts/${action}`,
+        { pairing: shownUnder, amount_micro, destination_ref })
+      outcome = payoutOutcome(action, result, currency)
+    } catch (error) {
+      outcome = { refusal: error?.message || 'That could not be done just now.' }
+    }
+    if (!mounted.current || pairing.current !== shownUnder) return
+    const receipt = { ...request, ...outcome }
+    setEarningsResult(current => current === request ? receipt : current)
+    // Even an interrupted request may have moved money.
+    await refreshAfterAction(receipt)
+  }, [refreshAfterAction, currency])
 
   // Checking a withdrawal still being confirmed only reads the wallet: the
   // service settles a pending withdrawal while reading, and never starts a
   // new one from a read, even when the old one settled meanwhile.
   const checkWithdrawal = useCallback(async () => {
-    if (!mounted.current) return
-    setEarningsBusy('check')
-    setEarningsNotice(null)
-    setEarningsRefusal(null)
-    await load()
-    if (mounted.current) {
-      setEarningsBusy('')
-      setActivityRevision(revision => revision + 1)
-    }
-  }, [load])
+    if (!mounted.current || !currentPairing || pairing.current !== currentPairing) return
+    const request = { pairing: currentPairing, busy: 'check' }
+    setEarningsResult(request)
+    await refreshAfterAction(request)
+  }, [currentPairing, refreshAfterAction])
 
   // A Möbius launched from mobius.you connects to its owner's own wallet: the
   // server asks the launcher for this installation's key, so nobody copies one.
@@ -281,9 +283,10 @@ export function useWallet({ active }) {
     }
   }, [load])
 
+  const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
   return {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
-    earningsBusy, earningsNotice: earningsNotice?.text ?? null, earningsRefusal, activityRevision,
+    earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     payoutsOpened, checkWithdrawal,
     withdraw: terms => movePayout('withdraw', terms),
     keepAsCredits: terms => movePayout('convert', terms),
