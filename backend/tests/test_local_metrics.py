@@ -67,6 +67,21 @@ def test_cgroup_v1_with_the_whole_hierarchy_mounted_reads_the_nested_group(syste
   assert local_metrics._mem_current(groups) == 256 * 1024 ** 2
 
 
+@pytest.mark.parametrize("membership,mount", [
+  ("cpu,cpuacct", "cpuacct,cpu"),
+  ("cpuacct,cpu", "cpu,cpuacct"),
+])
+def test_combined_v1_cpu_mount_can_name_the_controllers_in_either_order(system, membership, mount):
+  proc, cgroup = system
+  _write(proc, "self/cgroup", f"4:{membership}:/container\n")
+  _write(cgroup, f"{mount}/container/cpuacct.usage", "45000000\n")
+  _write(cgroup, f"{mount}/cpu.cfs_quota_us", "75000\n")
+  _write(cgroup, f"{mount}/cpu.cfs_period_us", "100000\n")
+  groups = local_metrics._container_cgroups()
+  assert local_metrics._cpu_usage_usec(groups) == 45000
+  assert local_metrics._cpu_quota_cores(groups) == 0.75
+
+
 def test_nested_cgroup_v2_reads_the_container_not_its_ancestor(system):
   proc, cgroup = system
   _write(cgroup, "cgroup.controllers", "cpu memory\n")
