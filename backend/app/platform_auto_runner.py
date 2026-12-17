@@ -68,7 +68,8 @@ async def tick(session_factory) -> None:
     if slot is None:
       await _catch_up_finished(state)
       return
-    await asyncio.to_thread(claim_slot, slot)
+    if not await asyncio.to_thread(claim_slot, slot, state):
+      return  # A save or another tick won the race. Re-evaluate next minute.
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
   await _settle(session_factory, state, result)
 
