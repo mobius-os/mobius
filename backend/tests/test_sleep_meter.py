@@ -478,3 +478,33 @@ def test_the_status_payload_is_plain_json_even_with_nothing_due(quiet_instance):
 
   assert json.loads(json.dumps(payload))["due"][0]["in_seconds"] == 0
   assert payload["recording"]["last_look_at"] is None
+
+
+def test_restart_closes_a_sleepable_stretch_after_a_broken_tail(data_dir):
+  SleepMeter(STARTED).observe(SleepSignals(), QUIET_FOR_LONG)
+  sleep_history.record_transition(data_dir, {"ts": "not a time"})
+  restart = QUIET_FOR_LONG + timedelta(hours=1)
+  SleepMeter(restart).observe(busy("build"), restart)
+  summary = sleep_history.summarize(
+    lines(data_dir), restart + timedelta(hours=1), UTC, days=1,
+  )
+  assert summary["totals"]["could_sleep"]["minutes"] == 60
+  assert summary["longest_stretches"]["could_sleep"][0]["ongoing"] is False
+
+
+@pytest.mark.parametrize("broken", [
+  {},
+  {"could_sleep": "false", "could_sleep_ignoring_schedules": False},
+  {"could_sleep": True},
+])
+def test_bad_verdict_pairs_do_not_invent_transitions(data_dir, broken):
+  SleepMeter(STARTED).observe(SleepSignals(), QUIET_FOR_LONG)
+  sleep_history.record_transition(data_dir, {
+    "ts": (QUIET_FOR_LONG + timedelta(minutes=5)).timestamp(), **broken,
+  })
+  now = QUIET_FOR_LONG + timedelta(hours=1)
+  summary = sleep_history.summarize(lines(data_dir), now, UTC, days=1)
+  assert summary["transitions"] == 1
+  assert sleep_history.last_recorded_state(data_dir) == (True, True)
+  for key in sleep_history.VERDICTS:
+    assert summary["totals"][key]["minutes"] == 60

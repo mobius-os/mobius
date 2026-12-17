@@ -67,12 +67,21 @@ def read_transitions(data_dir: str | Path) -> list[dict[str, Any]]:
   return read_jsonl_records(transitions_path(data_dir))
 
 
+def _valid_transition(record: dict[str, Any]) -> bool:
+  return (
+    isinstance(record, dict)
+    and all(isinstance(record.get(key), bool) for key in VERDICTS)
+    and not isinstance(record.get("ts"), bool)
+    and _record_time(record) is not None
+  )
+
+
 def last_recorded_state(data_dir: str | Path) -> tuple[bool, bool] | None:
-  """The state the newest record holds, or None when nothing is recorded."""
-  records = read_jsonl_records(transitions_path(data_dir), limit=1)
-  if not records:
-    return None
-  return tuple(bool(records[-1].get(key)) for key in VERDICTS)
+  """Resume from the newest transition the summary can actually count."""
+  for record in reversed(read_transitions(data_dir)):
+    if _valid_transition(record):
+      return record["could_sleep"], record["could_sleep_ignoring_schedules"]
+  return None
 
 
 # --- the summary ---
@@ -88,7 +97,7 @@ def summarize(
 ) -> dict[str, Any]:
   """Minutes per local day that each verdict held, and its longest stretches."""
   ordered = sorted(
-    (record for record in records if _record_time(record) is not None),
+    filter(_valid_transition, records),
     key=_record_time,
   )
   summary: dict[str, Any] = {
