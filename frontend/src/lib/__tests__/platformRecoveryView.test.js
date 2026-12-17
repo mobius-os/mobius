@@ -158,3 +158,19 @@ test('the Updates view reads no saved repair attempt while nothing needs repair'
     globalThis.sessionStorage = previous
   }
 })
+
+test('a restart refused for a work branch shows the refusal beside Ask Möbius', () => {
+  const refusal = 'Restart stopped: Möbius\'s own source is on a work branch instead of main, so the prepared update can\'t be installed at this restart. Ask an agent in chat to switch it back to main (your work on that branch is kept), then restart again.'
+  const update = {
+    platform: { state: 'ready', contained_upstream_sha: target,
+      unfinished_update: { stage: 'finish', action: 'restart', cancellable: true, target_sha: target } },
+    cachedPlatform: null, rebuild: null, version: null, phase: 'idle', busy: false,
+    reconnecting: false, error: refusal, errorCode: 'platform_source_off_main', checkResult: '',
+  }
+  const html = renderToStaticMarkup(createElement(PlatformUpdatesView, { update, onOpenChat: () => {} }))
+  const actions = html.match(/platform-updates__actions">([\s\S]*?)<\/span><\/div>/)?.[1] || ''
+  const notes = html.match(/platform-updates__notes">([\s\S]*?)<\/div>/)?.[1] || ''
+  assert.match(actions, />Ask Möbius<\/button>/)
+  assert.match(notes, /switch it back to main \(your work on that branch is kept\), then restart again\./)
+  assert.doesNotMatch(html, /The update needs attention before you try again/)
+})
