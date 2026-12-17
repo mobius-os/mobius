@@ -15,14 +15,12 @@
 @keyframes sas-fade { from { opacity: 0; } to { opacity: 1; } }
 
 .sas__card {
+  --own-dialog-radius: 12px;
+  --own-dialog-shadow: 0 16px 42px rgba(0, 0, 0, 0.36);
   width: 100%;
   max-width: 420px;
   padding: 20px;
-  border: 1px solid var(--m-dialog-line, var(--border));
-  border-radius: var(--m-radius-dialog, 12px);
-  background: var(--m-dialog-fill, var(--surface));
   color: var(--text);
-  box-shadow: var(--m-dialog-shadow, 0 16px 42px rgba(0, 0, 0, 0.36));
   animation: sas-pop 0.18s cubic-bezier(0.2, 0.7, 0.2, 1);
   max-height: min(760px, calc(100dvh - 32px));
   overflow-y: auto;

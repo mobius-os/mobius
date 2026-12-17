@@ -20,6 +20,8 @@
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-components.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/tailwind-utilities.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
+@import "./components/ui/Menu.css";
+@import "./components/ui/Dialog.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.

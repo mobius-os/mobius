@@ -26,6 +26,9 @@
 }
 
 .project-create-menu__popover {
+  --own-menu-row-radius: 9px;
+  --own-menu-radius: 13px;
+  --own-menu-shadow: 0 12px 32px rgba(0, 0, 0, .28);
   position: absolute;
   z-index: 80;
   top: calc(100% + 8px);
@@ -35,13 +38,7 @@
   display: grid;
   gap: 2px;
   padding: 6px;
-  border: 1px solid var(--m-menu-line, var(--border-light));
-  border-radius: var(--m-radius-menu, 13px);
   color: var(--text);
-  background: var(--m-menu-fill, var(--surface));
-  box-shadow: var(--m-menu-shadow, 0 12px 32px rgba(0, 0, 0, .28));
-  -webkit-backdrop-filter: var(--m-menu-blur, none);
-  backdrop-filter: var(--m-menu-blur, none);
 }
 
 .project-create-menu__popover--start { left: 0; }
@@ -60,7 +57,6 @@
   gap: 10px;
   padding: 7px 9px;
   border: 0;
-  border-radius: var(--m-radius-menu-row, 9px);
   color: inherit;
   background: transparent;
   text-align: left;

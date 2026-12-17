@@ -216,6 +216,10 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
 }
 
 .workspace__menu {
+  --own-menu-row-radius: 6px;
+  --own-menu-fill: var(--bg);
+  --own-menu-radius: 10px;
+  --own-menu-shadow: 0 4px 8px color-mix(in srgb, #000 28%, transparent);
   position: fixed;
   left: var(--workspace-menu-x);
   top: var(--workspace-menu-y);
@@ -224,14 +228,8 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   overflow-y: auto;
   visibility: hidden;
   padding: 6px;
-  border: 1px solid var(--m-menu-line, var(--border-light));
-  border-radius: var(--m-radius-menu, 10px);
-  background: var(--m-menu-fill, var(--bg));
-  box-shadow: var(--m-menu-shadow, 0 4px 8px color-mix(in srgb, #000 28%, transparent));
   pointer-events: auto;
   scrollbar-width: none;
-  -webkit-backdrop-filter: var(--m-menu-blur, none);
-  backdrop-filter: var(--m-menu-blur, none);
 }
 .workspace__menu[data-positioned="true"] { visibility: visible; }
 .workspace__menu::-webkit-scrollbar { width: 0; height: 0; }
@@ -241,7 +239,6 @@ html[data-mode-view-transition="exit"]::view-transition-old(mode-navigation-draw
   width: 100%;
   padding: 9px 12px;
   border: 0;
-  border-radius: var(--m-radius-menu-row, 6px);
   background: none;
   color: var(--text);
   font-size: 13px;
