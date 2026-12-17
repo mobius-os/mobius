@@ -894,6 +894,8 @@ def project_status(
       "counts": {},
       "truncated": truncated,
     }
+  # Tracked totals come from numstat, but new files require a status entry.
+  incomplete_untracked = truncated
   changes = []
   counts: dict[str, int] = {}
   records = output.split(b"\0")
@@ -917,9 +919,13 @@ def project_status(
       })
     else:
       truncated = True
+      if status == "untracked":
+        incomplete_untracked = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
   line_stats = _status_line_stats(context, changes, visibility=visibility)
+  if incomplete_untracked:
+    line_stats["truncated"] = True
   return {
     "line_stats": line_stats,
     "available": True,
