@@ -572,3 +572,31 @@ def test_debug_capacity_endpoint(client, auth):
   assert body["domains_status"]["state"] == "measured"
   # Operator-scoped: unauthenticated is rejected.
   assert client.get("/api/debug/capacity").status_code == 401
+
+
+@pytest.mark.parametrize("missing", ["data", "system"])
+@pytest.mark.parametrize("other_escalates", [False, True])
+def test_unreadable_volume_does_not_rearm_a_delivered_warning(
+  tmp_path, missing, other_escalates,
+):
+  from app import capacity_monitor
+
+  def tick(watched, other, day):
+    free, system = (watched, other) if missing == "data" else (other, watched)
+    result = capacity_monitor.run_capacity_tick(
+      str(tmp_path),
+      snapshot_fn=lambda _: _snap(free, system),
+      domains_reader=_folders,
+      day=day,
+    )
+    if result["alerted"]:
+      capacity_monitor.record_alert_delivery(str(tmp_path), result["tiers"])
+    return result["alerted"]
+
+  low, healthy = 3 * GIB, 20 * GIB
+  other = low if other_escalates else healthy
+  assert tick(low, healthy, "20261201")
+  assert tick(None, other, "20261202") is other_escalates
+  assert not tick(low, other, "20261203")
+  assert not tick(healthy, other, "20261203")
+  assert tick(low, other, "20261204")

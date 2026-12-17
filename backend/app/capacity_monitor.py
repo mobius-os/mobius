@@ -88,6 +88,14 @@ def run_capacity_tick(
   tier = snapshot.get("alert_tier")
   tiers = alert_tiers(snapshot)
   previous = load_alert_state(data_dir)
+  # A failed reading is not a recovery. Carry the delivered baseline through
+  # both silent ticks and acknowledgements for the other volume, without
+  # inventing a reading in the snapshot or notification.
+  root = (snapshot.get("mounts") or {}).get("host_root") or {}
+  if tier is None and snapshot.get("data_free_bytes") is None:
+    tiers["tier"] = previous.get("tier")
+  if tiers["system_tier"] is None and root.get("free_bytes") is None:
+    tiers["system_tier"] = previous.get("system_tier")
   previous_tier = previous.get("tier")
   escalated = escalated_tiers(tiers, previous)
   alerted = bool(escalated)
@@ -141,7 +149,7 @@ def run_capacity_tick(
 def record_alert_delivery(data_dir: str, tiers: dict[str, str | None]) -> None:
   """Acknowledge a durably persisted alert so later ticks may suppress it.
 
-  ``tiers`` is the tick's :func:`alert_tiers`; every watched volume's tier
-  becomes the new baseline, since the alert described each one that was low.
+  Use the tick's returned ``tiers``, which retain the previous baseline
+  for any volume that couldn't be read.
   """
   save_alert_state(data_dir, dict(tiers))
