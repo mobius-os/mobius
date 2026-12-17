@@ -287,7 +287,7 @@
   gap: 10px;
   width: 100%;
   min-height: 54px;
-  padding: 11px 14px;
+  padding: var(--row-pad-block, 11px) 14px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -297,6 +297,11 @@
 
 .notifications__row-shell {
   --dismiss-clearance: 34px;
+  --row-pad-block: 11px;
+  /* The title line sets how far down the timestamp reaches. The dismiss
+     button uses the same size and line height to start below it, so larger
+     text moves both together. */
+  --row-head-size: 14px;
   display: grid;
 }
 
@@ -323,7 +328,11 @@
   place-items: center;
   width: 40px;
   height: 40px;
-  margin-block-start: 32px;
+  /* Start below one title line (the timestamp is never taller) plus a small
+     gap, so sub-pixel rounding cannot put its edge over the timestamp. */
+  font-size: var(--row-head-size);
+  line-height: inherit;
+  margin-block-start: calc(var(--row-pad-block) + 1lh + 2px);
   margin-inline-end: 8px;
   padding: 0;
   border: 0;
@@ -411,7 +420,7 @@
 
 .notifications__row-title {
   overflow-wrap: anywhere;
-  font-size: 14px;
+  font-size: var(--row-head-size, 14px);
   font-weight: 600;
 }
 
