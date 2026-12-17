@@ -69,6 +69,7 @@ _PLAN_ERROR_MESSAGES = {
   "finish_update_first": (
     "Another update is not finished yet. Finish it in Settings before starting a new one."
   ),
+  "platform_source_off_main": platform_update.SOURCE_OFF_MAIN_MESSAGE,
   "update_plan_stale": (
     "Möbius changed since this preview. Refresh and review the update again."
   ),

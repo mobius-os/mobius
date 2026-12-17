@@ -882,6 +882,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
+  require_update_branch(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -970,6 +971,38 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
     "rev-parse", "--abbrev-ref", "HEAD", repo=repo, check=False,
   ).stdout.strip()
   return name == "HEAD"
+
+
+# What the owner reads wherever an update refuses for that reason: Settings'
+# review and Apply, and the rebuild confirmation.
+SOURCE_OFF_MAIN_MESSAGE = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "can't install safely. Ask an agent in chat to switch it back to main "
+  "(your work on that branch is kept), then review the update again."
+)
+
+
+def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse to start an update while another branch is checked out.
+
+  The served source has one writable branch, ``LOCAL_BRANCH``. The swap that
+  installs a prepared update carries working edits through
+  ``app_git.commit_local``, which refuses any other branch, and for an image
+  update that swap runs only after the container was replaced: every boot of
+  the new image then refuses until someone checks the branch out again. Refuse
+  while nothing has changed instead. A detached HEAD at a commit is accepted
+  because the updater reattaches it to ``LOCAL_BRANCH`` itself
+  (``_reattach_detached_head``). The attached branch is read with
+  ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
+  """
+  proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
+  if proc.returncode == 0:
+    if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
+      return
+  elif proc.returncode == 1 and _rev(repo, "HEAD"):
+    return  # detached at a commit
+  raise PlatformUpdateError("platform_source_off_main")
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:
@@ -4566,6 +4599,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
+    # The swap this replacement leads to needs main; a work branch checked
+    # out since the update was prepared would refuse it on every boot.
+    require_update_branch(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -6941,6 +6977,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
+  # Finish leads to the swap, which needs main: say so before the owner confirms.
+  require_update_branch(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -7088,6 +7126,10 @@ def platform_update_preview(
       target_sha=target_sha,
       image_digest=image_digest,
     )
+    # Say so at review rather than letting Apply refuse a plan the owner
+    # already approved. Nothing to do leaves a work branch alone.
+    if preview["actionable"]:
+      require_update_branch(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(

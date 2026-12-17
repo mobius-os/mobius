@@ -394,6 +394,14 @@ function modelRegistryQueryOptions({ enabled = true } = {}) {
   }
 }
 
+function invalidateModelRegistry(queryClient) {
+  // Invalidation alone joins a pending first read. Its pre-change catalogue
+  // would then count as fresh for the full picker TTL.
+  const registry = { queryKey: modelRegistryKey }
+  void queryClient.cancelQueries(registry)
+  return queryClient.invalidateQueries(registry)
+}
+
 function useModelRegistryQuery(options) {
   return useQuery(modelRegistryQueryOptions(options))
 }
@@ -943,7 +951,7 @@ export const modelQueries = {
     key: modelRegistryKey,
     options: modelRegistryQueryOptions,
     useQuery: useModelRegistryQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    invalidate: invalidateModelRegistry,
   },
   prefs: {
     key: modelPrefsKey,
@@ -959,7 +967,7 @@ export const modelQueries = {
   // A reconnect may select a different account, so that provider's allowance
   // is cleared rather than shown while the new reading is in flight.
   providersChanged: (queryClient, provider) => Promise.all([
-    queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    invalidateModelRegistry(queryClient),
     authQueries.provider.statuses.invalidate(queryClient),
     queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
     settingsQueries.providerUsage.reset(queryClient, provider),

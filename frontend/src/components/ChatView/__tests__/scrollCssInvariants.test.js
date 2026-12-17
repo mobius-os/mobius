@@ -212,6 +212,24 @@ test('every error card keeps its icon on the title line', () => {
     'opening Technical details must never move the icon')
 })
 
+test('the error card glyph sits 1px low so it reads level with a lowercase title', () => {
+  assert.match(css, /\n\.chat__text--error > \.chat__lifecycle-icon svg \{ translate: 0 1px; \}/)
+  assert.doesNotMatch(css, /\.chat__text--error > \.chat__lifecycle-icon svg \{[^}]*(margin|padding|height)/,
+    'the nudge is paint-only and never changes the card height')
+})
+
+test('an event row keeps its context line beside the title and wraps it under when it does not fit', () => {
+  const label = css.match(/\n\.chat__marker-label \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(label, /flex-wrap: wrap;/)
+  assert.match(label, /align-items: baseline;/)
+  assert.doesNotMatch(label, /flex-direction: column/)
+})
+
+test('Goal and Wait cards draw their flag and clock at 14px inside the 28px slot', () => {
+  assert.match(css, /\n\.chat__goal-history > \.chat__lifecycle-icon svg,\n\.chat__goal-history-summary > \.chat__lifecycle-icon svg \{\n  width: 14px;\n  height: 14px;\n\}/)
+  assert.match(css, /\n\.chat__lifecycle-icon \{[^}]*flex: 0 0 28px;[^}]*width: 28px;/)
+})
+
 test('a plain error icon box matches its 24px head row', () => {
   assert.match(css, /\.chat__text--error:has\(\.chat__error-head \.chat__msg-copy\) > \.chat__lifecycle-icon \{ height: 24px; \}/)
   const copy = css.match(/\n\.chat__msg-copy,\n\.chat__msg-branch \{[\s\S]*?\n\}/)?.[0] || ''
@@ -260,4 +278,12 @@ test('every blurred surface keeps the standard backdrop-filter after minificatio
     return standard === prefixed ? [] : [`${relative(src, path)}: ${standard} standard, ${prefixed} prefixed`]
   })
   assert.deepEqual(lost, [], 'write only backdrop-filter; the build adds the -webkit- form')
+})
+
+test('jump to latest keeps its coarse-pointer target after the desktop-sized base rule', () => {
+  const base = css.indexOf('\n.chat__jump-latest {')
+  const touch = css.match(/@media \(pointer: coarse\)\s*\{\s*\.chat__jump-latest \{\s*width: 44px;\s*height: 44px;/)
+  assert.ok(base >= 0)
+  assert.ok(touch, 'touch target must be 44 by 44')
+  assert.ok(touch.index > base, 'the touch rule must win the cascade')
 })

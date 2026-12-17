@@ -131,7 +131,7 @@
   align-items: center;
   min-height: 64px;
   padding: 0;
-  background: var(--surface);
+  background: var(--settings-list-fill, var(--surface));
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -232,7 +232,7 @@
   border-radius: 8px;
 }
 @media (hover: hover) and (pointer: fine) {
-  .settings-bg-row:not(.settings-bg-row--dragging):hover { background: color-mix(in srgb, var(--text) 3%, var(--surface)); }
+  .settings-bg-row:not(.settings-bg-row--dragging):hover { background: color-mix(in srgb, var(--text) 3%, var(--settings-list-fill, var(--surface))); }
 }
 
 .settings-provider-summary__icon {
@@ -308,7 +308,7 @@
   height: 8px;
   border-radius: 50%;
   border: 1px solid var(--accent);
-  background: var(--surface);
+  background: var(--settings-list-fill, var(--surface));
 }
 
 .settings-bg-row__effort-dot--filled {
