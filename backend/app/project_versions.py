@@ -162,19 +162,12 @@ def read(project_id: str, revision: str | None) -> bytes | None:
   return content if revision_of(content) == revision else None
 
 
-def size(project_id: str, revision: str | None) -> int | None:
-  """How many bytes a kept version holds, or None when it is not kept.
-  Inflated piece by piece, so listing many versions never holds one whole."""
-  if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
-    return None
-  inflate, total = zlib.decompressobj(), 0
-  try:
-    with _blob_path(project_id, revision).open("rb") as blob:
-      while chunk := blob.read(1 << 16):
-        total += len(inflate.decompress(chunk))
-  except (OSError, zlib.error):
-    return None
-  return total if inflate.eof else None
+def holds(project_id: str, revision: str | None) -> bool:
+  """Whether the store holds a version, without reading it (``read`` still
+  checks it is intact before serving it)."""
+  return bool(revision and workspace_files.REVISION_RE.fullmatch(revision)) and (
+    _blob_path(project_id, revision).is_file()
+  )
 
 
 @dataclass(frozen=True)

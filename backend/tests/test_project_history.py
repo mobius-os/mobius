@@ -84,20 +84,20 @@ def _edited_by_two(client, auth, db):
 
 # -- listing a file's versions -------------------------------------------------------
 
-def test_a_files_versions_say_who_made_each_when_its_size_and_how_it_ended(client, auth, db):
+def test_a_files_versions_say_who_made_each_when_and_how_it_ended(client, auth, db):
   project_id, _mo, _root_dir = _edited_by_two(client, auth, db)
   listed = _versions(client, auth, project_id, "notes.txt")
   assert listed["current_revision"] == _rev("v3\n")
   assert listed["truncated"] is False
   summary = [
-    (v["revision"], v["display_name"], v["ended"], v["ended_by"], v["current"], v["kept"], v["size"])
+    (v["revision"], v["display_name"], v["ended"], v["ended_by"], v["current"], v["kept"])
     for v in listed["versions"]
   ]
   owner = summary[0][1]
   assert summary == [
-    (_rev("v3\n"), owner, None, None, True, True, 3),
-    (_rev("v2 from Mo\n"), "Mo", "edited", owner, False, True, 11),
-    (_rev("v1\n"), owner, "edited", "Mo", False, True, 3),
+    (_rev("v3\n"), owner, None, None, True, True),
+    (_rev("v2 from Mo\n"), "Mo", "edited", owner, False, True),
+    (_rev("v1\n"), owner, "edited", "Mo", False, True),
   ]
   newest, middle, _oldest = listed["versions"]
   assert middle["actor_key"].startswith("member:") and newest["actor_key"] == "owner"
@@ -162,16 +162,18 @@ def test_a_version_no_longer_kept_is_listed_as_such_and_cannot_be_read_or_restor
   blob = project_versions._blob_path(project_id, _rev("v1\n"))
   blob.unlink()
   oldest = _versions(client, auth, project_id, "notes.txt")["versions"][-1]
-  assert (oldest["revision"], oldest["kept"], oldest["size"]) == (_rev("v1\n"), False, None)
+  assert (oldest["revision"], oldest["kept"]) == (_rev("v1\n"), False)
   read = client.get(f"/api/projects/{project_id}/file/versions/{V1}", headers=auth, params={"path": "notes.txt"})
   assert read.status_code == 410
   assert _restore(client, auth, project_id, "notes.txt", _rev("v1\n"), _rev("v3\n")).status_code == 410
 
 
-def test_the_list_is_bounded_and_says_when_it_was_cut(client, auth, db):
+def test_the_list_is_bounded_says_when_it_was_cut_and_goes_on_from_an_offset(client, auth, db):
   project_id, _mo, _root_dir = _edited_by_two(client, auth, db)
   listed = _versions(client, auth, project_id, "notes.txt", limit=2)
   assert len(listed["versions"]) == 2 and listed["truncated"] is True
+  rest = _versions(client, auth, project_id, "notes.txt", limit=2, offset=2)
+  assert [v["revision"] for v in rest["versions"]] == [_rev("v1\n")] and rest["truncated"] is False
 
 
 # -- reading one version -------------------------------------------------------------
@@ -251,6 +253,31 @@ def test_only_people_who_may_edit_can_restore_but_readers_can_look(client, auth,
   assert (root / "notes.txt").read_text() == "v3\n"
 
 
+def test_a_member_never_sees_what_was_removed_before_they_joined(client, auth, db):
+  project_id = _project(client, auth)
+  _save(client, auth, project_id, "notes.txt", "secret draft\n", None)
+  _save(client, auth, project_id, "notes.txt", "clean\n", _rev("secret draft\n"))
+  _save(client, auth, project_id, "private.txt", "mine\n", None)
+  assert client.delete(f"/api/projects/{project_id}/file?path=private.txt", headers=auth).status_code == 200
+  mo = _member(client, auth, project_id)
+  _save(client, auth, project_id, "notes.txt", "after\n", _rev("clean\n"))
+
+  # The version the file held when Mo joined, and every one since, are his to see.
+  assert [v["revision"] for v in _versions(client, mo, project_id, "notes.txt")["versions"]] == [
+    _rev("after\n"), _rev("clean\n"),
+  ]
+  assert _deleted(client, mo, project_id) == []
+  hidden = _rev("secret draft\n")
+  read = client.get(f"/api/projects/{project_id}/file/versions/{hidden}", headers=mo, params={"path": "notes.txt"})
+  assert read.status_code == 404
+  assert _restore(client, mo, project_id, "notes.txt", hidden, _rev("after\n")).status_code == 404
+  assert _restore(client, mo, project_id, "private.txt", _rev("mine\n"), None).status_code == 404
+  assert not (_root(db, project_id) / "private.txt").exists()
+  # The owner still sees all of it.
+  assert hidden in {v["revision"] for v in _versions(client, auth, project_id, "notes.txt")["versions"]}
+  assert [f["path"] for f in _deleted(client, auth, project_id)] == ["private.txt"]
+
+
 def test_another_projects_member_learns_nothing_of_this_projects_history(client, auth, db):
   project_id, _mo, _root_dir = _edited_by_two(client, auth, db)
   elsewhere = _project(client, auth, "Elsewhere")
@@ -271,8 +298,8 @@ def test_a_deleted_file_is_listed_with_what_it_held_and_comes_back_by_restoring_
   _save(client, auth, project_id, "notes.txt", "keep me\n", None)
   assert client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo).status_code == 200
   [deleted] = _deleted(client, auth, project_id)
-  assert (deleted["path"], deleted["revision"], deleted["deleted_by"], deleted["kept"], deleted["size"]) == (
-    "notes.txt", _rev("keep me\n"), "Mo", True, 8,
+  assert (deleted["path"], deleted["revision"], deleted["deleted_by"], deleted["kept"]) == (
+    "notes.txt", _rev("keep me\n"), "Mo", True,
   )
   [gone] = _versions(client, auth, project_id, "notes.txt")["versions"]
   assert (gone["ended"], gone["ended_by"], gone["current"]) == ("deleted", "Mo", False)

@@ -21,6 +21,11 @@ What is listed, and for how long:
   one kept before the store existed) is listed as not kept.
 - A deleted file is listed while the change log still holds its deletion,
   or, for a file removed with its folder, its last save.
+
+A project member sees only what was in the project while they were a member
+(``since``, when they joined): a version the file still held then or made
+since, and a file deleted since. What was removed before the project was
+shared with them stays out of their reach, as it was before.
 """
 
 from __future__ import annotations
@@ -96,9 +101,12 @@ def _end(versions: list[Version], how: str, by: str | None, at: datetime | None)
     versions[-1] = replace(versions[-1], ended=how, ended_by=by, ended_at=at)
 
 
-def file_versions(db: Session, project_id: str, path: str, current: str | None) -> list[Version]:
+def file_versions(
+  db: Session, project_id: str, path: str, current: str | None, since: datetime | None = None,
+) -> list[Version]:
   """Every version of the file at ``path`` that a record still names,
-  newest first. ``current`` is the file's revision now (None: no file)."""
+  newest first. ``current`` is the file's revision now (None: no file).
+  With ``since``, only versions the file held at or after that time."""
   versions: list[Version] = []
   names = {path}
   for row, name in _file_rows(db, project_id, path):
@@ -123,7 +131,17 @@ def file_versions(db: Session, project_id: str, path: str, current: str | None) 
     _end(versions, DELETED if current is None else EDITED, None, None)
   # Newest first. Reversed before the (stable) sort, so a version known
   # only as what a change replaced stays below that change's own version.
-  return sorted(reversed(_with_clashes(db, project_id, names, versions, current)), key=_when, reverse=True)
+  listed = sorted(reversed(_with_clashes(db, project_id, names, versions, current)), key=_when, reverse=True)
+  return [version for version in listed if _held_since(version, since)]
+
+
+def _held_since(version: Version, since: datetime | None) -> bool:
+  """Whether the file held this version at or after ``since``: it holds it
+  still, or it was made or replaced since. A version whose end was not
+  recorded counts only by when it was made."""
+  if since is None or version.ended is None:
+    return True
+  return any(at is not None and at >= since for at in (version.at, version.ended_at))
 
 
 def _with_clashes(
@@ -157,11 +175,12 @@ def _when(version: Version) -> datetime:
   return version.at or version.ended_at or datetime.min
 
 
-def deleted_files(db: Session, project_id: str, root: Path, limit: int) -> list[DeletedFile]:
+def deleted_files(db: Session, project_id: str, root: Path, since: datetime | None = None) -> list[DeletedFile]:
   """Files deleted from the project and not back since, newest first, each
   with the version it held. A file removed with its folder is listed with
   its last recorded save. A file moved away is not deleted, and neither is
-  one at a name that holds a file again."""
+  one at a name that holds a file again. With ``since``, only files
+  deleted at or after that time."""
   found: list[DeletedFile] = []
   seen: set[str] = set()  # names whose latest change was read already
   removed_folders: list[models.ProjectChange] = []
@@ -181,8 +200,8 @@ def deleted_files(db: Session, project_id: str, root: Path, limit: int) -> list[
       removed_folders.append(row)  # a folder, or a file whose last version is unknown
     elif row.revision and (folder := next((f for f in removed_folders if _within(path, f.path)), None)):
       found.append(DeletedFile(path, row.revision, folder.actor_key, folder.display_name, folder.created_at))
-  gone = [entry for entry in found if not _exists(root, entry.path)]
-  return sorted(gone, key=lambda entry: entry.at, reverse=True)[:limit]
+  gone = [entry for entry in found if (since is None or entry.at >= since) and not _exists(root, entry.path)]
+  return sorted(gone, key=lambda entry: entry.at, reverse=True)
 
 
 def _exists(root: Path, path: str) -> bool:
@@ -193,7 +212,9 @@ def _exists(root: Path, path: str) -> bool:
   return target.exists() or target.is_symlink()
 
 
-def is_version_of(db: Session, project_id: str, path: str, revision: str, current: str | None) -> bool:
-  """Whether ``revision`` is listed among the file's versions: only those
-  are served or brought back for ``path``."""
-  return any(version.revision == revision for version in file_versions(db, project_id, path, current))
+def is_version_of(
+  db: Session, project_id: str, path: str, revision: str, current: str | None, since: datetime | None = None,
+) -> bool:
+  """Whether ``revision`` is listed among the file's versions (for whoever
+  ``since`` stands for): only those are served or brought back for ``path``."""
+  return any(version.revision == revision for version in file_versions(db, project_id, path, current, since))
