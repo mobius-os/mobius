@@ -254,6 +254,28 @@ def test_a_repeated_change_is_harmless(client, auth, db):
 
 # -- a changeset lands whole or not at all -------------------------------------------
 
+@pytest.mark.parametrize("limit", [7, 8])
+def test_the_combined_file_must_fit_the_version_limit(client, auth, db, monkeypatch, limit):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "a.txt", "a\nb\n", None)
+  current = _save(client, auth, project_id, "a.txt", "aaa\nb\n", base)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", limit)
+  _, (first, second) = _apply(
+    db, project_id,
+    pm.Change("a.txt", b"a\nbbb\n", base),
+    pm.Change("b.txt", b"ok\n", None),
+  )
+  if limit == 7:
+    assert (first.result, first.revision) == (pm.REFUSED, current)
+    assert (root / "a.txt").read_bytes() == b"aaa\nb\n"
+  else:
+    assert first.result == pm.MERGED
+    assert (root / "a.txt").read_bytes() == b"aaa\nbbb\n"
+  assert second.result == pm.APPLIED
+  assert (root / "b.txt").read_bytes() == b"ok\n"
+
+
 def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   project_id = _project(client, auth)
   txn, outcomes = _apply(
