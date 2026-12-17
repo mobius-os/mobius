@@ -292,6 +292,35 @@ def test_codex_impossible_final_total_uses_latest_call_fallback():
   assert usage["total_tokens"] == 240
 
 
+def test_codex_turn_must_contain_the_latest_call_even_when_totals_increase():
+  first = {"total": {"input_tokens": 1000}, "last": {"input_tokens": 100}}
+  final = {"total": {"input_tokens": 1050}, "last": {"input_tokens": 200}}
+
+  usage = normalize_codex_usage(first, final)
+
+  assert usage["input_tokens"] == 200
+  assert usage["calculation"] == "last_call_fallback"
+  assert run_usage_quality(usage, "completed") == "partial"
+
+
+def test_codex_inconsistent_cache_delta_falls_back_as_one_call():
+  first = {
+    "total": {"input_tokens": 1000, "cached_input_tokens": 800},
+    "last": {"input_tokens": 100, "cached_input_tokens": 50},
+  }
+  final = {
+    "total": {"input_tokens": 1300, "cached_input_tokens": 820},
+    "last": {"input_tokens": 300, "cached_input_tokens": 120},
+  }
+
+  usage = normalize_codex_usage(first, final)
+
+  assert usage["calculation"] == "last_call_fallback"
+  assert usage["input_tokens"] == 300
+  assert usage["cache_read_input_tokens"] == 120
+  assert usage["uncached_input_tokens"] == 180
+
+
 def test_codex_cost_usd_prices_known_models():
   from app.usage_metrics import codex_cost_usd
 
