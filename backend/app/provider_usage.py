@@ -1251,6 +1251,11 @@ def _held_usage(key: tuple[str, str]) -> dict[str, Any] | None:
   now = time.monotonic()
   if cached is None or now >= cached.next_check_at:
     return None
+  if not cached.stale and cached.snapshot.get("state") == "ready":
+    # A reset can fall inside the fresh hold. Let the first reader after
+    # it refresh under the usual lock, without shortening refusal backoff.
+    if not _snapshot_resets_are_current(cached.snapshot):
+      return None
   if cached.stale and not _stale_reading_is_servable(cached, now):
     # Still inside a refusal backoff, but the old reading has expired.
     return {**_unavailable(cached.snapshot.get("plan_label")), "stale": False}
@@ -1389,6 +1394,10 @@ async def read_provider_usage(
       return _unavailable(_configured_plan_label(provider_id, data_dir))
 
     now = time.monotonic()
+    if snapshot.get("state") == "ready" and not _snapshot_resets_are_current(snapshot):
+      # A lagging provider may still return the old window. Hold a miss
+      # rather than immediately triggering another request on every poll.
+      snapshot = _unavailable(snapshot.get("plan_label"))
     if snapshot.get("state") == "ready":
       ready = copy.deepcopy(snapshot)
       ready["observed_at"] = datetime.now(UTC).isoformat()
