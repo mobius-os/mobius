@@ -981,11 +981,19 @@ def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
   ``app_git.commit_local``, which refuses any other branch, and for an image
   update that swap runs only after the container was replaced: every boot of
   the new image then refuses until someone checks the branch out again. Refuse
-  while nothing has changed instead. A detached HEAD is accepted because the
-  updater reattaches it to ``LOCAL_BRANCH`` itself (``_reattach_detached_head``).
+  while nothing has changed instead. A detached HEAD at a commit is accepted
+  because the updater reattaches it to ``LOCAL_BRANCH`` itself
+  (``_reattach_detached_head``). The attached branch is read with
+  ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
   """
-  if not _head_detached(repo) and _local_branch(repo) != LOCAL_BRANCH:
-    raise PlatformUpdateError("platform_source_off_main")
+  proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
+  if proc.returncode == 0:
+    if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
+      return
+  elif proc.returncode == 1 and _rev(repo, "HEAD"):
+    return  # detached at a commit
+  raise PlatformUpdateError("platform_source_off_main")
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:

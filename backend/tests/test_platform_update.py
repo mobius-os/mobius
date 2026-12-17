@@ -11775,6 +11775,26 @@ def test_starting_an_update_on_a_work_branch_refuses_with_nothing_changed(clone_
   assert _git(platform, "rev-parse", "main").stdout.strip() == current
 
 
+def test_starting_an_update_on_an_unborn_work_branch_refuses(clone_env):
+  """An orphan branch has no commit, so ``rev-parse --abbrev-ref HEAD`` prints
+  ``HEAD`` for it just as for a detached checkout. It is still a work branch."""
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--orphan", "feat/fresh-start")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "symbolic-ref", "HEAD").stdout.strip() == "refs/heads/feat/fresh-start"
+  assert _git(platform, "rev-parse", "main").stdout.strip() == current
+
+
 def test_a_work_branch_does_not_block_review_when_nothing_is_offered(clone_env):
   _origin, platform = clone_env
   _git(platform, "fetch", "origin")
