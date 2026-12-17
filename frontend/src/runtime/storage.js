@@ -1883,6 +1883,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       conflictContext = JSON.parse(encoded)
     }
     const prev = await cacheGet(path)
+    // The last cancellable wait before updating the mirror. Once started,
+    // the mirror and outbox must finish together even if the caller leaves.
+    throwIfAborted(opts.signal)
     const ver = nextVer()                 // same nonce on the mirror + the op, for the reconcile CAS
     await cachePut(path, data, kind, contentType, ver)
     let queued
@@ -1982,7 +1985,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       contentType = opts.contentType || value.type || 'application/octet-stream'
     }
     const op = await withPathLock(path, async () => {
-      if (!await hasIndexedDb()) {
+      const hasIdb = await hasIndexedDb()
+      // The path lock and storage probe may both have waited since entry.
+      throwIfAborted(opts.signal)
+      if (!hasIdb) {
         const sent = await writeDirect(path, value, kind, contentType, {
           ifMatch: opts.ifMatch,
           ifNoneMatch: opts.ifNoneMatch,
@@ -1991,6 +1997,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         return { direct: true, sent }
       }
       return writeLocal(path, value, kind, contentType, {
+        signal: opts.signal,
         ifMatch: opts.ifMatch,
         ifNoneMatch: opts.ifNoneMatch,
         conflictContext: opts.conflictContext,
