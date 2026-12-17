@@ -195,6 +195,22 @@ def test_restart_is_judged_only_after_the_new_boot(world, monkeypatch):
   assert _advance(pending).outcome == "updated"
 
 
+@pytest.mark.parametrize("stage", ["agent", "container", "restarting"])
+def test_failed_status_reads_cannot_keep_a_step_pending_forever(world, monkeypatch, stage):
+  def unavailable():
+    raise OSError("status unavailable")
+
+  monkeypatch.setattr(runner.platform_update, "platform_status", unavailable)
+  pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
+  assert _advance(pending).pending == pending
+
+  pending["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+  result = _advance(pending)
+  assert result.outcome == "needs_help"
+  assert result.pending is None
+  assert result.target_sha == PLAN["target_sha"] and result.chat_id == "update-chat"
+
+
 def test_agent_prepared_update_then_restarts_when_quiet(world):
   state, _ = world
   state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})

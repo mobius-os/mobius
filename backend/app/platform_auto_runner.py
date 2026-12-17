@@ -284,7 +284,7 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
-    return RunResult(None, pending=pending)
+    return _until_limit(pending)
   stage = pending["stage"]
   if stage == "restart":
     return await _await_quiet(session_factory, state["schedule"], pending, status)
