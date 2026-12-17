@@ -133,6 +133,54 @@ def test_data_domains_includes_large_operational_trees(tmp_path):
     assert domains[domain]["bytes"] >= payload.stat().st_blocks * 512
 
 
+def test_incomplete_du_totals_are_not_ranked(tmp_path, monkeypatch):
+  class IncompleteDu:
+    returncode = 1
+
+    def communicate(self, timeout):
+      return f"4096\t{tmp_path}\n", None
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", lambda *a, **kw: IncompleteDu())
+  sizes = capacity._du_domain_sizes({"logs": tmp_path})
+  assert sizes["logs"]["bytes"] == 4096
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+  assert sizes["logs"]["truncated"]
+
+
+def test_absent_domains_do_not_start_du_without_operands(tmp_path, monkeypatch):
+  def unexpected(*args, **kwargs):
+    pytest.fail("No roots to measure")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  sizes = capacity._du_domain_sizes({"logs": tmp_path / "absent"})
+  assert not sizes["logs"]["truncated"]
+  assert not sizes["logs"]["exists"]
+
+
+def test_unreadable_subtree_is_not_a_complete_empty_total(tmp_path, monkeypatch):
+  def fail(path):
+    raise OSError("read failed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "scandir", fail)
+    result = capacity._dir_size(tmp_path)
+  assert result["truncated"]
+
+
+def test_unreadable_database_is_not_a_missing_sidecar(tmp_path, monkeypatch):
+  db = tmp_path / "db"
+  real_stat = type(db).stat
+
+  def read(path, *args, **kwargs):
+    if path == db:
+      raise OSError("stat failed")
+    return real_stat(path, *args, **kwargs)
+
+  monkeypatch.setattr(type(db), "stat", read)
+  assert capacity._files_size([db])["truncated"]
+  assert not capacity._files_size([tmp_path / "db-wal"])["truncated"]
+
+
 def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   tmp_path, monkeypatch,
 ):
