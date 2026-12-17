@@ -104,19 +104,6 @@ export default function useAutomaticUpdates({ active }) {
       await queryClient.cancelQueries({ queryKey: key, exact: true })
       const current = await readBody(await api.platform.autoUpdate(), 'Could not refresh the schedule. Try saving again.')
       const wanted = intended(draft)
-      // A save whose reply was lost (or the same choice made elsewhere) is already
-      // done: writing it again would move the server's last-handled mark and can
-      // skip a run that is due now. Treat a fresh copy that matches as success.
-      if (sameSchedule(current.schedule, wanted)) {
-        await queryClient.cancelQueries({ queryKey: key, exact: true })
-        queryClient.setQueryData(key, current)
-        if (mounted.current && started === session.current) {
-          setSavedAt(Date.now())
-          editorRef.current = null
-          setEditor(null)
-        }
-        return mounted.current && started === session.current
-      }
       // Never save a schedule other than the one the sheet showed. When the fresh
       // copy changes what this edit means (another tab switched weekly to monthly,
       // say), show the fresh schedule with the edits on top and let the owner
@@ -134,6 +121,21 @@ export default function useAutomaticUpdates({ active }) {
           setError(Object.keys(next.patch).length ? CHANGED_ELSEWHERE : ALREADY_INCLUDED)
         }
         return false
+      }
+      // A save whose reply was lost (or the same choice made elsewhere) is already
+      // done: writing it again would move the server's last-handled mark and can
+      // skip a run that is due now. Compare with the schedule this Save would
+      // write (the fresh copy with the edits on top), not with the opening draft:
+      // a field changed in another tab is part of what the first Save wrote.
+      if (sameSchedule(current.schedule, fresh)) {
+        await queryClient.cancelQueries({ queryKey: key, exact: true })
+        queryClient.setQueryData(key, current)
+        if (mounted.current && started === session.current) {
+          setSavedAt(Date.now())
+          editorRef.current = null
+          setEditor(null)
+        }
+        return mounted.current && started === session.current
       }
       const schedule = fresh
       const body = await readBody(await api.platform.saveAutoUpdate(schedule), 'Möbius could not save the schedule. Try again.')

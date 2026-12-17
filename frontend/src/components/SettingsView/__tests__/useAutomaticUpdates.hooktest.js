@@ -314,3 +314,19 @@ test('a schedule changed elsewhere that already has the edits says so and leaves
   assert.match(hook.result.current.error, /already includes your changes/)
   assert.equal(hook.result.current.draft.frequency, 'monthly')
 })
+
+test('retry after a lost reply does not rewrite a save that took in another tab\'s edit', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ frequency: 'daily' })
+  // Another tab changes the weekday (unused while daily) before this Save.
+  server.schedule = { ...server.schedule, weekday: 2 }
+  const persist = env.api.platform.saveAutoUpdate
+  env.api.platform.saveAutoUpdate = async schedule => { await persist(schedule); throw new Error('Network lost') }
+  assert.equal(await hook.result.current.save(), false)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].weekday, 2, 'the first Save keeps the newer weekday')
+  env.api.platform.saveAutoUpdate = persist
+  assert.equal(await hook.result.current.save(), true)
+  assert.equal(writes.length, 1, 'Retry reads back exactly what the first Save wrote, so it writes nothing')
+  assert.equal(hook.result.current.draft, null)
+})
