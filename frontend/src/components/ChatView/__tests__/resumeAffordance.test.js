@@ -236,7 +236,7 @@ test('viewport-derived nudges never participate in footer geometry', () => {
   const layerCss = css.match(/\.chat__offscreen-nudges\s*\{[\s\S]*?\}/)?.[0] ?? ''
   assert.doesNotMatch(layerCss, /position:\s*absolute|bottom:/,
     'the cue uses the shared floating stack instead of overlapping sibling cards')
-  assert.match(layerCss, /width:\s*min\(100%,\s*720px\)/,
+  assert.match(layerCss, /width:\s*min\(100%,\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)\)/,
     'the cue stays inside the composer column')
   assert.match(layerCss, /pointer-events:\s*none/,
     'the overlay lane itself must not block transcript interaction')

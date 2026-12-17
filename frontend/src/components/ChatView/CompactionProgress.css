@@ -1,7 +1,7 @@
 /* Compact, calm recovery controls in the existing chat-foot vocabulary. */
 .chat__compaction-progress {
   pointer-events: auto;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto 8px;
   padding: 10px 12px;
   display: flex;

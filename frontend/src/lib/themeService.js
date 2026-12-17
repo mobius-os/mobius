@@ -1,5 +1,6 @@
 import { themeQueries } from '../hooks/queries.js'
 import { applyTheme, cascadeBg, inferMode } from './applyTheme.js'
+import { syncCustomizationPrefs } from './customizationPrefs.js'
 import { captureLayoutSpace, clientPointToLayout } from './layoutSpace.js'
 
 /**
@@ -205,6 +206,8 @@ export function applyThemeToDom(css, bg, mode, options = {}) {
   const signature = signatureForTheme(css, bg, mode)
   const mutateDom = () => {
     applyTheme({ css, bg, mode })
+    // Sidebar and density choices ride in the theme (customizationPrefs.js).
+    syncCustomizationPrefs()
     lastThemeSignature = signature
     lastThemeBg = bg || null
     themeAppliedOnce = true

@@ -88,7 +88,8 @@ const NotificationCenter = forwardRef(function NotificationCenter(
     openSearch,
     toggleShortcuts,
     addNotice,
-  }), [addNotice, onCreated, openSearch, reconcile, toggleShortcuts])
+    close,
+  }), [addNotice, close, onCreated, openSearch, reconcile, toggleShortcuts])
 
   const toggleSearch = useCallback(() => {
     close()

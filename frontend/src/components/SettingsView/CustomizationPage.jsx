@@ -1,5 +1,6 @@
-/* Settings → Customization: light or dark, the accent and the corners, laid over
-   whatever theme Möbius wears (backend theme_custom.py).
+/* Settings → Customization: light or dark, the accent, corners, text size,
+   chat width, sidebar and density, laid over whatever theme Möbius wears
+   (backend theme_custom.py).
 
    Edit mode: every pick paints at once from the server's preview, and a bar
    offers Cancel or Save; leaving the page without saving puts the saved theme
@@ -11,9 +12,25 @@ import { api } from '../../api/client.js'
 import * as themeService from '../../lib/themeService.js'
 import './CustomizationPage.css'
 
-const CORNER_LABELS = { sharp: 'Sharp', default: 'Default', round: 'Round' }
+// Each choice is a segmented row; the first value is the default and is
+// never saved (backend theme_custom.py keeps the same lists).
+const GROUPS = [
+  { key: 'corners', title: 'Corners', desc: 'Menus, windows and switches.',
+    values: ['sharp', 'default', 'round'], defaultValue: 'default',
+    labels: { sharp: 'Sharp', default: 'Default', round: 'Round' } },
+  { key: 'text', title: 'Text size', desc: 'Chat messages and the message field.',
+    values: ['default', 'large'], labels: { default: 'Default', large: 'Large' } },
+  { key: 'chat_width', title: 'Chat width', desc: 'How wide a conversation reads on a large screen.',
+    values: ['normal', 'wide'], labels: { normal: 'Normal', wide: 'Wide' } },
+  { key: 'sidebar', title: 'Sidebar', desc: 'On a computer. Icons keeps a narrow strip, Hidden leaves a handle on the left edge, Auto opens it while the pointer is at that edge.',
+    values: ['shown', 'icons', 'hidden', 'auto'], labels: { shown: 'Shown', icons: 'Icons', hidden: 'Hidden', auto: 'Auto' } },
+  { key: 'density', title: 'Density', desc: 'Sidebar rows with a mouse or trackpad. Touch keeps its larger rows.',
+    values: ['comfortable', 'compact'], labels: { comfortable: 'Comfortable', compact: 'Compact' } },
+]
+const groupDefault = (group) => group.defaultValue || group.values[0]
 
-const same = (a, b) => (a.accent || '') === (b.accent || '') && (a.corners || 'default') === (b.corners || 'default')
+const same = (a, b) => (a.accent || '') === (b.accent || '')
+  && GROUPS.every((group) => (a[group.key] || groupDefault(group)) === (b[group.key] || groupDefault(group)))
 
 // apiFetch answers with the Response; a refusal carries the server's reason.
 async function body(request) {
@@ -44,7 +61,7 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
     let live = true
     body(api.theme.customization()).then((res) => {
       if (!live) return
-      setChoices({ accents: res.accents || [], corners: res.corners || [] })
+      setChoices({ accents: res.accents || [], ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
       setSaved(res.customization || {})
       setDraft(res.customization || {})
     }).catch(() => live && setError('Could not load Customization. Check your connection and try again.'))
@@ -124,7 +141,6 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   }
 
   const accent = draft.accent || ''
-  const corners = draft.corners || 'default'
   const hasSaved = !same(saved, {})
 
   return (
@@ -178,36 +194,42 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
         </div>
       </section>
 
-      <section className="settings-group" aria-labelledby="customize-corners-title">
-        <div className="settings-group__head">
-          <div className="settings-group__heading">
-            <h2 className="settings-group__title" id="customize-corners-title">Corners</h2>
-            <p className="settings-group__desc">Menus, windows and switches.</p>
-          </div>
-        </div>
-        <div className="customize__seg" role="radiogroup" aria-labelledby="customize-corners-title">
-          {(choices?.corners || ['sharp', 'default', 'round']).map((value) => (
-            <button
-              key={value}
-              type="button"
-              role="radio"
-              aria-checked={corners === value}
-              className={`customize__seg-option${corners === value ? ' customize__seg-option--active' : ''}`}
-              onClick={() => pick({ corners: value })}
-              disabled={!choices}
-            >
-              {CORNER_LABELS[value] || value}
-            </button>
-          ))}
-        </div>
-      </section>
+      {GROUPS.map((group) => {
+        const current = draft[group.key] || groupDefault(group)
+        const titleId = `customize-${group.key}-title`
+        return (
+          <section key={group.key} className="settings-group" aria-labelledby={titleId}>
+            <div className="settings-group__head">
+              <div className="settings-group__heading">
+                <h2 className="settings-group__title" id={titleId}>{group.title}</h2>
+                <p className="settings-group__desc">{group.desc}</p>
+              </div>
+            </div>
+            <div className="customize__seg" role="radiogroup" aria-labelledby={titleId}>
+              {(choices?.[group.key] || group.values).map((value) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={current === value}
+                  className={`customize__seg-option${current === value ? ' customize__seg-option--active' : ''}`}
+                  onClick={() => pick({ [group.key]: value })}
+                  disabled={!choices}
+                >
+                  {group.labels[value] || value}
+                </button>
+              ))}
+            </div>
+          </section>
+        )
+      })}
 
       <section className="settings-group" aria-labelledby="customize-reset-title">
         <div className="settings-list">
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title" id="customize-reset-title">Reset to default</span>
-              <span className="settings-item__sub settings-item__sub--wrap">Accent and corners go back to the theme’s own. Your theme stays.</span>
+              <span className="settings-item__sub settings-item__sub--wrap">Everything on this page goes back to default. Your theme stays.</span>
             </span>
             <button
               type="button"

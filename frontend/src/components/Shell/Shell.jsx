@@ -223,7 +223,10 @@ import {
   PaneTab, panePanelDomId, paneTabDomId, scrollStripWheel, stripKeyDown,
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
+import { useCustomizationPref } from '../../lib/customizationPrefs.js'
+import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
 import useDesktopSidebar, {
+  DESKTOP_RAIL_WIDTH,
   DesktopSidebarContext,
   desktopContentWidthAfterSidebarToggle,
 } from './useDesktopSidebar.js'
@@ -427,7 +430,16 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // only once it closes does the desktop layout become interactive.
   const persistentDrawer = desktopSidebarMode && !drawerOpen
   const drawerModeTransitioning = desktopSidebarMode && drawerOpen
-  const navigationOpen = persistentDrawer ? desktopSidebarOpen : drawerOpen
+  // Settings → Customization sidebar choice (customizationPrefs.js). "hidden"
+  // drops the closed rail for a slim edge handle; "auto" also slides the
+  // sidebar over the content while the pointer is at the left edge (a peek:
+  // nothing is reserved, so panes never reflow).
+  const sidebarPref = useCustomizationPref('sidebar')
+  const railless = sidebarPref === 'hidden' || sidebarPref === 'auto'
+  const [sidebarPeek, setSidebarPeek] = useState(false)
+  const railHidden = persistentDrawer && !desktopSidebarOpen && railless
+  const peekActive = railHidden && sidebarPref === 'auto' && sidebarPeek
+  const navigationOpen = persistentDrawer ? (desktopSidebarOpen || peekActive) : drawerOpen
   const modalDrawerOpen = !persistentDrawer && drawerOpen
   const [appsDirectoryHost, setAppsDirectoryHost] = useState(null)
   // A project in front is its own workspace: it covers the content area and
@@ -456,10 +468,40 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       currentReserved: desktopSidebarReserved,
       nextReserved,
       sidebarWidth: desktopSidebarWidth,
+      railWidth: railless ? 0 : DESKTOP_RAIL_WIDTH,
     })
     const h = Math.round(el.clientHeight)
     primeContentRect({ w, h })
-  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect])
+  }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect, railless])
+  // A new sidebar choice other than "shown" folds the sidebar away now.
+  const sidebarPrefRef = useRef(sidebarPref)
+  useEffect(() => {
+    if (sidebarPrefRef.current === sidebarPref) return
+    sidebarPrefRef.current = sidebarPref
+    setSidebarPeek(false)
+    if (sidebarPref !== 'shown' && desktopSidebarOpen) setDesktopSidebarOpen(false)
+  }, [sidebarPref, desktopSidebarOpen, setDesktopSidebarOpen])
+  // The peek closes when the pointer leaves it, on a press outside it, or Escape.
+  useEffect(() => {
+    if (!peekActive) return undefined
+    let timer = 0
+    const inside = (target) => target?.closest?.('.drawer, .shell__bar, .shell__sidebar-handle')
+    const onMove = (event) => {
+      clearTimeout(timer)
+      if (!inside(event.target)) timer = setTimeout(() => setSidebarPeek(false), 250)
+    }
+    const onDown = (event) => { if (!inside(event.target)) setSidebarPeek(false) }
+    const onKey = (event) => { if (event.key === 'Escape') setSidebarPeek(false) }
+    document.addEventListener('pointermove', onMove)
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('pointermove', onMove)
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [peekActive])
   const closeDrawerRef = useRef(closeDrawer)
   closeDrawerRef.current = closeDrawer
   useEffect(() => {
@@ -2471,6 +2513,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       const nextOpen = !desktopSidebarOpen
       // A project in front keeps the sidebar's space either way.
       primeDesktopSidebarContentRect(nextOpen && !projectFocus)
+      // The logo on a peeking sidebar pins it open.
+      setSidebarPeek(false)
       setDesktopSidebarOpen(nextOpen)
       return
     }
@@ -3179,6 +3223,31 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     setSettingsFocusTarget(settingsFocusRequest(section, { page }))
     if (activeViewRef.current !== 'settings') navToRef.current('settings')
   }, [activeViewRef])
+  // What's new after an update (lib/whatsNew.js): one bell notice per entry,
+  // until the owner has seen it there or used its action.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      for (const entry of unseenWhatsNew()) {
+        const seen = () => markWhatsNewSeen(entry.id)
+        notifyShell(entry.title, {
+          noticeKey: `whats-new:${entry.id}`,
+          body: entry.body,
+          onSeen: seen,
+          action: entry.settingsPage ? {
+            label: entry.actionLabel,
+            doneStatus: 'Opened',
+            onAction: () => {
+              seen()
+              notificationCenterActionsRef.current?.close?.()
+              openSettingsSection(null, { page: entry.settingsPage })
+              return true
+            },
+          } : undefined,
+        })
+      }
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [notifyShell, openSettingsSection])
   // The chat picker only offers built-in providers here (providerSetupTarget).
   const openProviderSettings = useCallback((providerId) => {
     openSettingsSection(null, { page: providerId })
@@ -5293,7 +5362,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       data-mode-phase={modeView.active?.phase || modeState.transition?.phase || 'idle'}
       data-mode-epoch={modeView.active?.id || modeState.transition?.id || undefined}
       data-workspace-visual-state={workspaceVisualState}
-      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
+      className={`shell${immersiveActive ? ` shell--barhidden ${immersiveMode === 'full' ? 'shell--immersive' : 'shell--barcollapsed'}` : ''}${immersiveMenuActive ? ' shell--compact-menu' : ''}${immersiveMenuActive && navigationOpen ? ' shell--compact-menu-open' : ''}${projectFocus ? ' shell--project-focus' : desktopSidebarReserved ? ' shell--drawer-docked' : peekActive ? ' shell--drawer-docked shell--drawer-peek' : railHidden ? ' shell--rail-hidden' : ''}${projectOpen ? ' shell--project-open' : ''}${projectPhone ? ' shell--project-phone' : ''}`}>
       <a
         className="shell__skip-link"
         href="#main-content"
@@ -5344,6 +5413,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           mobile drawer is modal. Keep the workspace inert below, but do not inert
           the header: doing so lets the scrim intercept the toggle and strands the
           drawer without the close path its label and aria-expanded state promise. */}
+      {railHidden && !peekActive && !projectFocus && !immersiveActive && (
+        // Customization "hidden" / "auto": the only trace of the closed
+        // sidebar is this edge handle. Hidden opens it in place; auto slides
+        // it over the content as soon as the pointer reaches the edge.
+        <button
+          type="button"
+          className="shell__sidebar-handle"
+          aria-label="Open sidebar"
+          title="Open sidebar"
+          onPointerEnter={sidebarPref === 'auto' ? (event) => { if (event.pointerType === 'mouse') setSidebarPeek(true) } : undefined}
+          onClick={() => (sidebarPref === 'auto' ? setSidebarPeek(true) : handleToggleNavigation())}
+        />
+      )}
       <header
         className="shell__bar"
         style={brandBeatStyle || undefined}

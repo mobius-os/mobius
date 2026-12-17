@@ -92,6 +92,10 @@ def reset_theme(
 class CustomizationBody(BaseModel):
   accent: str | None = Field(default=None, max_length=16)
   corners: Literal["sharp", "default", "round"] | None = None
+  sidebar: Literal["shown", "icons", "hidden", "auto"] | None = None
+  text: Literal["default", "large"] | None = None
+  density: Literal["comfortable", "compact"] | None = None
+  chat_width: Literal["normal", "wide"] | None = None
 
 
 def _with_customization(settings: Settings) -> dict:

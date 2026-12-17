@@ -59,7 +59,10 @@
 .customize__seg {
   box-sizing: border-box;
   display: inline-grid;
-  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  /* One column per choice (two to four), each at least 64px, so four still fit a 320px phone. */
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(64px, 1fr);
+  max-width: 100%;
   align-self: flex-start;
   height: 44px;
   padding: var(--m-seg-pad, 3px);

@@ -8,7 +8,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  width: min(100%, 720px);
+  width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   margin: 8px 0;
   color: var(--muted);
   font-size: 11px;

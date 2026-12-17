@@ -1295,16 +1295,16 @@ export default function SettingsView({
           <div className="settings-group__head">
             <div className="settings-group__heading">
               <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
-              <p className="settings-group__desc">Light or dark, accent and corners for all of Möbius.</p>
+              <p className="settings-group__desc">Colors, text size and layout for all of Möbius.</p>
             </div>
           </div>
           <div className="settings-list">
             {/* Opens its own page, so no arrow: arrows in Settings mean "expands here". */}
-            <button type="button" className="settings-item" onClick={() => openDetailPage(CUSTOMIZATION_PAGE)} aria-label="Customization: light or dark, accent and corners">
+            <button type="button" className="settings-item" onClick={() => openDetailPage(CUSTOMIZATION_PAGE)} aria-label="Customization: colors, text size and layout">
               <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
               <span className="settings-item__body">
-                <span className="settings-item__title">Colors and corners</span>
-                <span className="settings-item__sub">Preview changes, then save or reset</span>
+                <span className="settings-item__title">Colors and layout</span>
+                <span className="settings-item__sub">Accent, corners, text, chat width, sidebar</span>
               </span>
             </button>
           </div>

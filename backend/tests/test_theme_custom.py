@@ -89,3 +89,22 @@ def test_default_choices_remove_the_file(client, auth, shared):
 def test_offered_accents_come_from_existing_themes():
   assert list(theme_custom.ACCENTS)[0] == "#8b6cf7"
   assert set(theme_custom.choices()["corners"]) == {"sharp", "default", "round"}
+  assert theme_custom.choices()["sidebar"] == ["shown", "icons", "hidden", "auto"]
+
+
+def test_layout_choices_become_scales_and_shell_preferences(client, auth, shared):
+  res = client.put("/api/theme/customization", headers=auth, json={
+    "sidebar": "auto", "text": "large", "density": "compact", "chat_width": "wide"})
+  assert res.status_code == 200, res.text
+  assert res.json()["customization"] == {
+    "sidebar": "auto", "text": "large", "density": "compact", "chat_width": "wide"}
+  css = res.json()["css"]
+  for line in ("--m-chat-text-scale: 1.15", "--m-chat-width-scale: 1.3",
+               "--m-pref-sidebar: auto", "--m-pref-density: compact"):
+    assert line in css
+  # Defaults write nothing, so a default-only save removes the file.
+  client.put("/api/theme/customization", headers=auth, json={
+    "sidebar": "shown", "text": "default", "density": "comfortable", "chat_width": "normal"})
+  assert not (shared / "customization.json").exists()
+  assert client.put("/api/theme/customization", headers=auth,
+                    json={"sidebar": "floating"}).status_code == 422

@@ -1,7 +1,7 @@
 /* The big-upload decision box reuses the question card; it lives in the chat foot above the chat box. */
 .chat__foot .upload-folder-prompt {
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap, 6px);
   padding: 12px 14px 14px;
   animation: chat-foot-rise 0.22s var(--ease-out-soft, ease-out);

@@ -1,5 +1,6 @@
 import { DESKTOP_DENSITY, DESKTOP_DENSITY_MEDIA } from '../../lib/desktopDensity.js'
 import { createContext, useCallback, useEffect, useState } from 'react'
+import { customizationPrefs } from '../../lib/customizationPrefs.js'
 
 // The one shared desktop sidebar width, for sidebars drawn inside the shell's
 // content (a project's), so they resize together with the Möbius sidebar.
@@ -39,12 +40,14 @@ export function desktopContentWidthAfterSidebarToggle(currentContentWidth, {
   currentReserved = false,
   nextReserved = false,
   sidebarWidth = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
+  railWidth = DESKTOP_RAIL_WIDTH,
 } = {}) {
   const measured = Number(currentContentWidth)
   const contentWidth = Number.isFinite(measured) ? Math.max(0, measured) : 0
   const width = clampDesktopSidebarWidth(sidebarWidth)
-  const currentReservation = currentReserved ? width : DESKTOP_RAIL_WIDTH
-  const nextReservation = nextReserved ? width : DESKTOP_RAIL_WIDTH
+  // The closed sidebar keeps the rail, or nothing when Customization hides it.
+  const currentReservation = currentReserved ? width : railWidth
+  const nextReservation = nextReserved ? width : railWidth
   const shellWidth = contentWidth
     + currentReservation
   const projected = shellWidth
@@ -107,7 +110,10 @@ function desktopQueryMatches() {
  */
 export default function useDesktopSidebar(storage = globalThis.localStorage) {
   const [desktop, setDesktop] = useState(desktopQueryMatches)
-  const [open, setOpenState] = useState(() => readDesktopSidebarOpen(storage))
+  // Settings → Customization: any sidebar choice but "shown" starts closed
+  // (as icons, hidden or auto-hide); the owner can still open it.
+  const [open, setOpenState] = useState(() => readDesktopSidebarOpen(storage)
+    && customizationPrefs().sidebar === 'shown')
   const [width, setWidthState] = useState(() => readDesktopSidebarWidth(storage))
 
   useEffect(() => {
