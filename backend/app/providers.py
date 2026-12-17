@@ -3116,19 +3116,44 @@ def _served_model_entries(
   if cached is None:
     return None
   if time.monotonic() - cached[0] >= _MODEL_CACHE_TTL_SECONDS:
-    running = _model_refresh_tasks.get(provider_id)
-    # A task whose loop closed never reports done(); it must not block refreshes.
-    idle = running is None or running.done() or running.get_loop().is_closed()
-    if idle and provider_id in _model_registry_locks:
-      task = asyncio.create_task(
-        _fetch_model_entries(data_dir, provider_id),
-        name=f"model-catalog-refresh:{provider_id}",
-      )
-      _model_refresh_tasks[provider_id] = task
-      task.add_done_callback(
-        lambda done, pid=provider_id: _model_refresh_finished(pid, done)
-      )
+    _start_model_refresh(data_dir, provider_id)
   return cached[1]
+
+
+def _start_model_refresh(data_dir: str, provider_id: str) -> None:
+  """Start one background catalog refresh unless one is already running."""
+  running = _model_refresh_tasks.get(provider_id)
+  # A task whose loop closed never reports done(); it must not block refreshes.
+  idle = running is None or running.done() or running.get_loop().is_closed()
+  if idle and provider_id in _model_registry_locks:
+    task = asyncio.create_task(
+      _fetch_model_entries(data_dir, provider_id),
+      name=f"model-catalog-refresh:{provider_id}",
+    )
+    _model_refresh_tasks[provider_id] = task
+    task.add_done_callback(
+      lambda done, pid=provider_id: _model_refresh_finished(pid, done)
+    )
+
+
+def prefetch_model_catalog(data_dir: str, provider_id: str | None) -> None:
+  """Start refreshing a catalog a starting turn will check, without waiting.
+
+  `model_supports_effort` never answers from an expired catalog: it waits for
+  a refresh (a remote call, about 0.2-0.5 s for Claude) right before the CLI
+  starts. Starting that refresh when the turn is admitted overlaps it with the
+  turn's own setup. The check itself is unchanged and still decides: it takes
+  the same registry lock, so it waits for this refresh and reuses its result,
+  or refreshes again itself if this one was cancelled. A fresh catalog, an
+  app provider (which answers from its declaration) or a refresh already in
+  flight starts nothing.
+  """
+  if provider_id not in _model_registry_locks:
+    return
+  if isinstance(PROVIDERS.get(provider_id), AppModelProvider):
+    return
+  if _fresh_model_entries(provider_id) is None:
+    _start_model_refresh(data_dir, provider_id)
 
 
 def _model_refresh_finished(provider_id: str, task: asyncio.Task) -> None:
