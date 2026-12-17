@@ -46,17 +46,38 @@ export function adoptTabSession(projectId) {
   }
 }
 
-// Both act only while this browser still holds `token` for the project, so
-// an answer about an older pass, from this tab or another, never replaces or
-// drops a newer one.
-export function replaceGuestToken(projectId, token, next) {
+// The pass a tab goes on with once it renewed `token` into `fresh`. Only
+// while this browser still holds `token` is it replaced, so an answer about
+// an older pass never overwrites a newer one. The kept pass is the one every
+// tab follows: when another tab has already renewed or replaced it, this tab
+// takes that one rather than its own answer, so the pass kept for the next
+// visit is always one an open tab goes on renewing. With nothing kept
+// (blocked storage, or the pass was forgotten meanwhile), the tab goes on
+// with its own.
+export function adoptRenewedToken(projectId, token, fresh) {
   const session = guestSession(projectId)
-  if (token && next && session?.token === token) keepGuestSession(projectId, { ...session, token: next })
+  if (!session) return fresh
+  if (session.token !== token) return session.token
+  keepGuestSession(projectId, { ...session, token: fresh })
+  return fresh
 }
 
+// Only while this browser still holds `token`: an answer about an older
+// pass, from this tab or another, never drops a newer one.
 export function forgetGuestSession(projectId, token) {
   if (!token || guestSession(projectId)?.token !== token) return
   try { storage()?.removeItem(PREFIX + projectId) } catch { /* nothing kept */ }
+}
+
+// When a tab renews its pass again: a day after its last renewal, and after
+// a failed attempt at most every few minutes, so an unreachable owner's
+// Möbius neither waits a whole day nor is asked on every return to the tab.
+export const RENEW_AFTER_MS = 24 * 60 * 60 * 1000
+export const RENEW_CHECK_MS = 60 * 60 * 1000
+export const RENEW_RETRY_MS = 5 * 60 * 1000
+
+export function renewalDue({ token, renewedAt = 0, triedAt = 0 }, now) {
+  return !!token && now - renewedAt >= RENEW_AFTER_MS && now - triedAt >= RENEW_RETRY_MS
 }
 
 // The invitation's secret is spent once redeemed; only its digest is kept,

@@ -593,6 +593,9 @@ export async function apiFetch(requestPath, options = {}) {
   // confirmed and cleared against THAT credential, not whatever is stored by the
   // time the response lands.
   const ownerTokenAtSend = ephemeralAuthEnabled ? null : getToken()
+  // Likewise the scoped session: a refusal of a pass this document has since
+  // replaced (a renewed project pass) says nothing about the current one.
+  const ephemeralGenerationAtSend = ephemeralSessionGeneration
 
   // Opt-in timeout: callers that must not hang forever (e.g. the background
   // reconcile poll and message fetches — see ChatView) pass `timeoutMs`.
@@ -647,6 +650,9 @@ export async function apiFetch(requestPath, options = {}) {
 
   if (res.status === 401 && sentCredential && !setupSession.isInProgress()) {
     if (ephemeralAuthEnabled) {
+      // Handed back like any other error status: it neither ends the live
+      // session nor is replayed with it.
+      if (ephemeralGenerationAtSend !== ephemeralSessionGeneration) return res
       clearEphemeralAuthSession()
       window.dispatchEvent(new CustomEvent('mobius:ephemeral-auth-expired'))
       window.dispatchEvent(new CustomEvent('mobius:chat-embed-auth-expired'))
@@ -1471,13 +1477,15 @@ export const api = {
       method: 'POST', body: JSON.stringify(payload),
     }),
     // A member's own pass (routes/project_member_access). The shared page
-    // waits for a renewal before it opens, so an unanswered one gives up.
+    // waits for a renewal before it opens, so an unanswered one gives up:
+    // the deadline covers reading the new pass too, not only the headers.
     renewMemberAccess: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/member-access/renew`,
-      { method: 'POST', timeoutMs: 10_000 },
+      { method: 'POST', signal: AbortSignal.timeout(10_000) },
     ),
     leaveProject: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/member-access/leave`, { method: 'POST' },
+      `/projects/${encodeURIComponent(projectId)}/member-access/leave`,
+      { method: 'POST', timeoutMs: 15_000 },
     ),
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,

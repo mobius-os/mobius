@@ -92,12 +92,15 @@ export default function MemberProject({ projectId, projectName = '', ownerName =
   const retry = () => { void detail.refetch(); void membership.query.refetch() }
   // Only a project that never opened shows the error instead of itself. A
   // failed background check (the owner's Möbius briefly unreachable) keeps
-  // the open project, its settings and any unsaved text, and says so.
+  // the open project, its settings and any unsaved text, and says so. The
+  // way out stays offered: a link member can still leave a project that is
+  // deleted (and so never opens), so recovering it does not bring them back.
   if (!detail.data || !membership.query.data) {
     return (
       <div className="projects-empty" role="alert">
         <p>{detail.error?.message || membership.query.error?.message || `Couldn’t open ${name}.`}</p>
         <button type="button" onClick={retry}>Try again</button>
+        {workspace.onBack && <button type="button" onClick={workspace.onBack}>{workspace.backLabel || 'All projects'}</button>}
       </div>
     )
   }

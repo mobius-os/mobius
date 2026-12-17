@@ -238,7 +238,7 @@ async function settle(done) {
   for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
 }
 
-function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {} } = {}) {
+function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {}, storageFails = false } = {}) {
   const values = new Map(Object.entries(stored).map(([key, value]) => [key, JSON.stringify(value)]))
   const listeners = new Map()
   const addresses = []
@@ -257,9 +257,17 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
   }
   globalThis.__shareSession = share
   globalThis.__sharePage = page
+  const location = { pathname: path, hash, search: '' }
   globalThis.window = {
-    location: { pathname: path, hash, search: '' },
-    history: { replaceState: (_state, _title, url) => addresses.push(url) },
+    location,
+    // As a browser does: the page's own address changes with it.
+    history: {
+      replaceState: (_state, _title, url) => {
+        addresses.push(url)
+        const next = new URL(url, 'https://owner.example')
+        Object.assign(location, { pathname: next.pathname, search: next.search, hash: next.hash })
+      },
+    },
     addEventListener: (type, fn) => listeners.set(type, fn),
     removeEventListener: type => listeners.delete(type),
     setTimeout() {},
@@ -270,7 +278,10 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     get length() { return values.size },
     key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, value),
+    setItem: (key, value) => {
+      if (storageFails) throw new Error('QuotaExceededError')
+      values.set(key, value)
+    },
     removeItem: key => values.delete(key),
   } })
   globalThis.document = {
@@ -285,6 +296,7 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     all: () => elementsOf(view.result.current),
     workspace: () => elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace'),
     endedScreen: () => elementsOf(view.result.current).some(element => element.props.children === 'This session has ended'),
+    leftScreen: () => elementsOf(view.result.current).some(element => element.props.children === 'You left this project'),
     kept: () => (values.has(SESSION_KEY) ? JSON.parse(values.get(SESSION_KEY)) : null),
     close() {
       view.unmount()
@@ -474,13 +486,13 @@ test('leaving asks first, then ends the membership on the server and forgets the
     assert.equal(page.kept(), null)
     assert.equal(page.share.cleared, 1)
     assert.equal(page.workspace(), undefined)
-    assert.ok(page.endedScreen())
+    assert.ok(page.leftScreen())
   } finally {
     page.close()
   }
 })
 
-test('when leaving can’t reach the owner’s Möbius, the guest stays and may try again', async () => {
+test('when leaving gets no answer, the guest stays signed in and may try again', async () => {
   let reachable = false
   const page = openSharePage({
     stored: { [SESSION_KEY]: { token: 'member-pass' } },
@@ -497,7 +509,7 @@ test('when leaving can’t reach the owner’s Möbius, the guest stays and may 
     // Leave, then decline to try again: still a member, pass kept.
     page.share.answers.push(true, false)
     await page.workspace().props.exit.onClick()
-    assert.equal(page.share.asked[1].title, 'Couldn’t leave the project')
+    assert.equal(page.share.asked[1].title, 'Couldn’t confirm you left')
     assert.ok(page.workspace())
     assert.deepEqual(page.kept(), { token: 'fresh-pass' })
     assert.equal(page.share.cleared, 0)
@@ -505,13 +517,13 @@ test('when leaving can’t reach the owner’s Möbius, the guest stays and may 
     // Leave, it fails, try again once it's back.
     page.share.confirm = async options => {
       page.share.asked.push(options)
-      if (options.title === 'Couldn’t leave the project') reachable = true
+      if (options.title === 'Couldn’t confirm you left') reachable = true
       return true
     }
     await page.workspace().props.exit.onClick()
     assert.deepEqual(page.share.left, ['project-9'])
     assert.equal(page.kept(), null)
-    assert.ok(page.endedScreen())
+    assert.ok(page.leftScreen())
   } finally {
     page.close()
   }
@@ -532,6 +544,178 @@ test('leaving a session that already ended just shows that it ended', async () =
   } finally {
     page.close()
   }
+})
+
+test('a guest whose browser can’t keep the pass stays signed in, in the tab that joined', async () => {
+  const secret = 'invitation-secret-0123456789abcdef'
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${secret}`, storageFails: true,
+    session: { redeem: async () => ok({ access_token: 'member-pass', project: { id: 'project-9' } }) },
+  })
+  try {
+    await settle(() => page.all().some(element => element.type === 'input'))
+    page.all().find(element => element.type === 'input').props.onChange({ target: { value: 'Sam' } })
+    await page.all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    // The page's own address change does not open the project over again.
+    for (let turn = 0; turn < 20; turn += 1) await flush()
+    assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+    assert.ok(page.workspace())
+    assert.equal(page.endedScreen(), false)
+    assert.deepEqual(page.share.passes, ['member-pass'])
+    assert.deepEqual(page.share.renewed, [])
+    assert.equal(page.kept(), null)
+  } finally {
+    page.close()
+  }
+})
+
+test('a pass handed over by the member’s own Möbius works in this tab even when the browser can’t keep it', async () => {
+  const handed = 'handed-pass-0123456789abcdef'
+  const page = openSharePage({ hash: `#access=${handed}`, storageFails: true })
+  try {
+    await settle(() => page.workspace())
+    assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+    assert.deepEqual(page.share.renewed, ['project-9'])
+    assert.deepEqual(page.share.passes, [handed, 'fresh-pass'])
+  } finally {
+    page.close()
+  }
+})
+
+test('a tab that loses a renewal race to another tab follows the browser’s pass, and goes on renewing it', async () => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  let issued = 0
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass', invite: 'digest' } },
+    session: {
+      renew: async id => {
+        globalThis.__shareSession.renewed.push(id)
+        issued += 1
+        // Another tab renewed the same pass first and kept its answer.
+        if (issued === 1) globalThis.__sharePage.values.set(SESSION_KEY, JSON.stringify({ token: 'sibling-pass', invite: 'digest' }))
+        return ok({ access_token: `pass-${issued}` })
+      },
+    },
+  })
+  try {
+    await flush()
+    assert.deepEqual(page.share.passes, ['member-pass', 'sibling-pass'])
+    assert.deepEqual(page.kept(), { token: 'sibling-pass', invite: 'digest' })
+
+    // A day on, this tab renews the pass the browser keeps, and keeps the answer.
+    now += 25 * 60 * 60 * 1000
+    const [{ fn: hourly }] = [...page.timers.values()]
+    await hourly()
+    assert.deepEqual(page.share.passes, ['member-pass', 'sibling-pass', 'pass-2'])
+    assert.deepEqual(page.kept(), { token: 'pass-2', invite: 'digest' })
+  } finally {
+    Date.now = realNow
+    page.close()
+  }
+})
+
+test('a renewal that got no answer is tried again on a later check, not a day later', async () => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  let reachable = false
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: {
+      renew: async id => {
+        globalThis.__shareSession.renewed.push(id)
+        if (!reachable) throw new DOMException('signal timed out', 'TimeoutError')
+        return ok({ access_token: 'fresh-pass' })
+      },
+    },
+  })
+  try {
+    await flush()
+    assert.ok(page.workspace())
+    assert.deepEqual(page.share.passes, ['member-pass'])
+    const [{ fn: hourly }] = [...page.timers.values()]
+
+    // Coming straight back to the tab does not ask again at once.
+    now += 60 * 1000
+    await page.documentListeners.get('visibilitychange')()
+    assert.equal(page.share.renewed.length, 1)
+
+    // The next hourly check does, and the renewed pass then lasts the day.
+    reachable = true
+    now += 60 * 60 * 1000
+    await hourly()
+    assert.equal(page.share.renewed.length, 2)
+    assert.deepEqual(page.kept(), { token: 'fresh-pass' })
+    now += 60 * 60 * 1000
+    await hourly()
+    assert.equal(page.share.renewed.length, 2)
+  } finally {
+    Date.now = realNow
+    page.close()
+  }
+})
+
+test('one Leave runs at a time', async () => {
+  let answer
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: {
+      leave: id => {
+        page.share.left.push(id)
+        return new Promise(resolve => { answer = resolve })
+      },
+    },
+  })
+  try {
+    await flush()
+    page.share.answers.push(true, true)
+    const exit = page.workspace().props.exit
+    const first = exit.onClick()
+    await flush()
+    await exit.onClick()
+    assert.equal(page.share.asked.length, 1)
+    assert.deepEqual(page.share.left, ['project-9'])
+    answer({ ok: true, status: 204 })
+    await first
+    await flush()
+    assert.ok(page.leftScreen())
+  } finally {
+    page.close()
+  }
+})
+
+test('a guest can leave a project that was deleted, from the screen that cannot open it', async () => {
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: { renew: async () => ({ ok: false, status: 404, json: async () => ({ detail: 'Project not found.' }) }) },
+  })
+  try {
+    await flush()
+    // No fresh pass for a deleted project: the page still opens with the kept one.
+    assert.deepEqual(page.share.passes, ['member-pass'])
+    page.share.answers.push(true)
+    await page.workspace().props.exit.onClick()
+    await flush()
+    assert.deepEqual(page.share.left, ['project-9'])
+    assert.ok(page.leftScreen())
+  } finally {
+    page.close()
+  }
+
+  // The project screen that cannot open it offers the same way out.
+  const projectId = 'project-13'
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false } } })
+  for (const queryKey of [['projects', 'detail', projectId], ['projects', 'collaboration', projectId]]) {
+    client.getQueryCache().build(client, { queryKey })
+      .setState({ status: 'error', error: Object.assign(new Error('Project not found.'), { status: 404 }) })
+  }
+  const leave = () => {}
+  const screen = props => renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
+    React.createElement(MemberProject, { projectId, ...props })))
+  assert.match(screen({ onBack: leave, backLabel: 'Leave' }), /Try again<\/button><button type="button">Leave<\/button>/)
+  assert.doesNotMatch(screen({}), /Leave/)
 })
 
 test('unsaved Knowledge text is held by file, replaced on each report, and forgotten with []', () => {

@@ -3,8 +3,8 @@
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  adoptTabSession, forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite,
-  replaceGuestToken,
+  adoptRenewedToken, adoptTabSession, forgetGuestSession, guestSession, inviteDigest, keepGuestSession,
+  projectForInvite, RENEW_AFTER_MS, RENEW_RETRY_MS, renewalDue,
 } from '../projectGuestSession.js'
 
 function memoryStorage(entries = []) {
@@ -68,22 +68,36 @@ test('a damaged or empty entry reads as no pass', () => {
 test('a renewal or ending touches only the pass this tab holds', () => {
   const storage = useStorage(memoryStorage())
   keepGuestSession('project-9', { token: 'old-pass', invite: 'digest-a' })
-  replaceGuestToken('project-9', 'old-pass', 'fresh-pass')
+  assert.equal(adoptRenewedToken('project-9', 'old-pass', 'fresh-pass'), 'fresh-pass')
   assert.deepEqual(guestSession('project-9'), { token: 'fresh-pass', invite: 'digest-a' })
 
-  // Another tab joined again meanwhile: this tab's late answers leave it alone.
+  // Another tab renewed or joined again meanwhile: this tab's late answers
+  // leave the browser's pass alone, and the tab goes on with that pass.
   keepGuestSession('project-9', { token: 'other-tab-pass', invite: 'digest-b' })
-  replaceGuestToken('project-9', 'fresh-pass', 'late-renewal')
+  assert.equal(adoptRenewedToken('project-9', 'fresh-pass', 'late-renewal'), 'other-tab-pass')
   forgetGuestSession('project-9', 'fresh-pass')
   assert.deepEqual(guestSession('project-9'), { token: 'other-tab-pass', invite: 'digest-b' })
 
   forgetGuestSession('project-9', 'other-tab-pass')
   assert.equal(guestSession('project-9'), null)
   assert.equal(storage.values.size, 0)
-  // Nothing held: nothing to forget, nothing created.
+  // Nothing held: nothing to forget, nothing created; the tab keeps its answer.
   forgetGuestSession('', '')
-  replaceGuestToken('project-9', '', 'fresh')
+  assert.equal(adoptRenewedToken('project-9', 'pass', 'fresh'), 'fresh')
   assert.equal(storage.values.size, 0)
+})
+
+test('a pass is renewed a day after its last renewal, and a failed attempt is retried within the hour', () => {
+  const now = 10 * RENEW_AFTER_MS
+  assert.equal(renewalDue({ token: '' }, now), false)
+  // Never renewed in this tab (opened with a kept pass): due at once.
+  assert.equal(renewalDue({ token: 'pass' }, now), true)
+  assert.equal(renewalDue({ token: 'pass', renewedAt: now - RENEW_AFTER_MS + 1 }, now), false)
+  assert.equal(renewalDue({ token: 'pass', renewedAt: now - RENEW_AFTER_MS }, now), true)
+  // A failed attempt is not repeated on every return to the tab.
+  assert.equal(renewalDue({ token: 'pass', triedAt: now - RENEW_RETRY_MS + 1 }, now), false)
+  assert.equal(renewalDue({ token: 'pass', triedAt: now - RENEW_RETRY_MS }, now), true)
+  assert.ok(RENEW_RETRY_MS < 60 * 60 * 1000)
 })
 
 test('a spent invitation is recognised by its digest, never by the secret itself', async () => {
@@ -106,6 +120,6 @@ test('blocked browser storage leaves the tab working with nothing kept', () => {
   keepGuestSession('project-9', { token: 'pass' })
   assert.equal(guestSession('project-9'), null)
   assert.equal(projectForInvite('digest'), '')
-  replaceGuestToken('project-9', 'pass', 'fresh')
+  assert.equal(adoptRenewedToken('project-9', 'pass', 'fresh'), 'fresh')
   forgetGuestSession('project-9', 'pass')
 })
