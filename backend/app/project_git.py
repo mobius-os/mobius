@@ -27,6 +27,7 @@ process outside a room reads those settings:
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import contextvars
 import functools
@@ -950,7 +951,8 @@ def _untracked_diff(
   truncated = read_failed or len(content) > limit
   content = content[:limit]
   try:
-    text = content.decode("utf-8")
+    # A byte budget may end mid-character. Only defer an incomplete suffix.
+    text, _ = codecs.utf_8_decode(content, "strict", not truncated)
   except UnicodeDecodeError:
     text = None
   if text is None or b"\0" in content:
