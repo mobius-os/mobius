@@ -585,7 +585,11 @@ export default function ChatSettingsPanel({
 
   const currentProviderConfigured = availability.configuredProviders.has(draftProvider)
   const needsChoice = dataReady && (recoveryOnly ? currentProviderConfigured : !selectedModel)
-  const emptyRecovery = needsChoice && recoveryOnly && orderedRows.length === 0
+  const recoveryModelCount = catalogProviders(registry)?.[provider]?.length ?? 0
+  // A restored failed choice stays visible for retry, even if it is hidden.
+  const showRecoveryHelp = needsChoice && recoveryOnly && (
+    orderedRows.length === 0 || (holdingFailedSave && orderedRows.length < recoveryModelCount)
+  )
   const currentProviderLabel = providerInfoFor(draftProvider, providerStatusQuery.data).label
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
@@ -693,11 +697,11 @@ export default function ChatSettingsPanel({
             </span>
           </div>
       )}
-      {emptyRecovery && (
+      {showRecoveryHelp && (
         <div className="csp__availability-warning" role="status">
-          {catalogProviders(registry)?.[provider]?.length > 0 ? (
+          {recoveryModelCount > 0 ? (
             <>
-              <span>All models are hidden. Your settings won’t change.</span>
+              <span>Revealing models won’t change your settings.</span>
               <button type="button" onClick={() => setRevealedProvider(provider)}>
                 Show hidden models
               </button>
@@ -707,7 +711,7 @@ export default function ChatSettingsPanel({
           )}
         </div>
       )}
-      {needsChoice && !emptyRecovery && (
+      {needsChoice && !showRecoveryHelp && (
         <div className="csp__selection-required" role="status" aria-live="polite">
           Choose a model before sending your message.
         </div>

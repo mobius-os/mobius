@@ -9,11 +9,13 @@ const model = { id: 'ft-base', label: 'Base', model_installation: 'current' }
 
 async function openChat(t, {
   savedModel = model.id, models = [model], hiddenIds = [], held = false, allowSettings = true,
+  picker = false, locked = true,
 } = {}) {
   const page = await shell.browser.newPage()
   t.after(() => page.close())
   const chat = {
-    id: 'retained', provider, agent_settings_json: { model: savedModel },
+    id: 'retained', provider, provider_switch_locked: locked,
+    agent_settings_json: { model: savedModel },
     effective_agent_settings: { model: null }, has_assistant_turns: true,
     messages: [{ id: 'reply', role: 'assistant', ts: Date.now(), blocks: [{ type: 'text', content: 'Ready to continue.' }] }],
     runtime_revision: 1, offset: 0, total: 1, running: false,
@@ -47,7 +49,7 @@ async function openChat(t, {
     if (path === '/api/chats/retained' && req.method() === 'PATCH') {
       if (state.refuseSave) return reply({ detail: 'Save failed' }, 503)
       state.choice = req.postDataJSON()
-      return reply({ ...state.choice, effective: { model: model.id } })
+      return reply({ ...state.choice, effective: { model: state.choice.agent_settings_json.model } })
     }
     if (path === '/api/chats/retained/messages') {
       const body = req.postDataJSON()
@@ -71,14 +73,16 @@ async function openChat(t, {
     if (path === '/api/chats/retained' || path.endsWith('/runtime')) return reply(chat)
     return reply({})
   })
-  await page.goto(shell.origin + '/shell/')
+  await page.goto(shell.origin + '/shell/' + (picker ? '?picker' : ''))
   const plus = page.locator('.chat__plus')
   const rows = page.locator('.csp-row__model-button')
   const input = page.locator('.cm-content[contenteditable=true]')
   const send = page.locator('.chat__send')
   await page.getByText('Ready to continue.').waitFor()
   const menu = page.locator('.composer-popover')
-  return { page, menu, plus, rows, input, send, sends, state }
+  const reveal = menu.getByRole('button', { name: 'Show hidden models' })
+  const sendHeld = page.getByRole('button', { name: 'Send queued messages' })
+  return { page, menu, plus, rows, input, send, sends, state, reveal, sendHeld }
 }
 
 test('a retained chat with picker off can confirm its provider model and retry', { skip: shell.skip }, async t => {
@@ -124,10 +128,9 @@ test('a retained chat with picker off can confirm its provider model and retry',
 })
 
 test('a removed model can be replaced without unhiding models in settings', { skip: shell.skip }, async t => {
-  const { page, menu, rows, input, send, sends, state } = await openChat(t, {
+  const { page, menu, rows, input, send, sends, state, reveal } = await openChat(t, {
     savedModel: 'retired', hiddenIds: [model.id],
   })
-  const reveal = menu.getByRole('button', { name: 'Show hidden models' })
   const draft = 'Continue the example.'
   await input.fill(draft)
   await send.click()
@@ -166,29 +169,92 @@ test('an empty provider offers guidance instead of a dead reveal button', { skip
   assert.equal(await menu.getByRole('button', { name: 'Show hidden models' }).count(), 0)
 })
 
-test('confirming a model leaves stopped messages held until an explicit retry', { skip: shell.skip }, async t => {
-  const { page, menu, rows, sends, state } = await openChat(t, { held: true })
-  const sendHeld = page.getByRole('button', { name: 'Send queued messages' })
-  await sendHeld.click()
-  await rows.click()
-  await menu.getByText('Could not save. Try again.').waitFor()
-  assert.equal(await sendHeld.isVisible(), true)
-  assert.deepEqual(sends, ['queue'])
+async function confirmThenResend({ menu, rows, sendHeld, sends, state }, choice, attempts) {
   state.refuseSave = false
-  await rows.click()
+  await rows.filter({ hasText: choice.label }).click()
   await menu.waitFor({ state: 'hidden' })
-  assert.equal(state.choice.expected_model_installation, model.model_installation)
-  assert.deepEqual(sends, ['queue'])
+  assert.equal(state.choice.provider, provider)
+  assert.equal(state.choice.agent_settings_json.model, choice.id)
+  assert.equal(state.choice.expected_model_installation, choice.model_installation)
+  assert.equal(state.prefWrites, 0)
+  assert.deepEqual(sends, attempts)
   assert.equal(await sendHeld.isVisible(), true)
   await sendHeld.click()
   await sendHeld.waitFor({ state: 'hidden' })
-  assert.deepEqual(sends, ['queue', 'queue'])
+  assert.deepEqual(sends, [...attempts, 'queue'])
+}
+
+test('confirming a model leaves stopped messages held until an explicit retry', { skip: shell.skip }, async t => {
+  const chat = await openChat(t, { held: true })
+  await chat.sendHeld.click()
+  await chat.rows.click()
+  await chat.menu.getByText('Could not save. Try again.').waitFor()
+  assert.equal(await chat.sendHeld.isVisible(), true)
+  assert.equal(await chat.reveal.count(), 0)
+  assert.deepEqual(chat.sends, ['queue'])
+  await confirmThenResend(chat, model, ['queue'])
 })
 
-test('held sends cannot open recovery without settings permission', { skip: shell.skip }, async t => {
-  const { page, menu, sends } = await openChat(t, { held: true, allowSettings: false })
-  await page.getByRole('button', { name: 'Send queued messages' }).click()
-  await page.getByText(/Your queued messages are unchanged/).first().waitFor()
-  assert.equal(await menu.isVisible(), false)
-  assert.deepEqual(sends, ['queue'])
+test('a locked embed recovers held sends with the picker on without changing the manual menu', { skip: shell.skip }, async t => {
+  const chat = await openChat(t, {
+    picker: true, held: true, savedModel: 'retired', hiddenIds: [model.id],
+  })
+  const { page, menu, plus, rows, sendHeld, reveal } = chat
+  await sendHeld.click()
+  await reveal.click()
+  assert.match(await rows.innerText(), /Base/)
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'hidden' })
+
+  await plus.click()
+  await rows.filter({ hasText: 'Other model' }).waitFor()
+  assert.equal(await rows.isDisabled(), true)
+  assert.equal(await reveal.count(), 0)
+  await page.keyboard.press('Escape')
+  await menu.waitFor({ state: 'hidden' })
+
+  await sendHeld.click()
+  await reveal.click()
+  await confirmThenResend(chat, model, ['queue', 'queue'])
+})
+
+for (const picker of [false, true]) {
+  test(`held sends need settings permission for recovery (picker: ${picker})`, { skip: shell.skip }, async t => {
+    const { page, menu, sends, sendHeld } = await openChat(t, { held: true, picker, allowSettings: false })
+    await sendHeld.click()
+    await page.getByText(/Your queued messages are unchanged/).first().waitFor()
+    assert.equal(await menu.isVisible(), false)
+    assert.deepEqual(sends, ['queue'])
+  })
+
+  test(`a failed choice does not hide other replacements on reopen (picker: ${picker})`, { skip: shell.skip }, async t => {
+    const other = { ...model, id: 'ft-next', label: 'Next' }
+    const chat = await openChat(t, {
+      picker, held: true, savedModel: 'retired', models: [model, other], hiddenIds: [model.id, other.id],
+    })
+    const { page, menu, rows, sendHeld, reveal } = chat
+    await sendHeld.click()
+    await reveal.click()
+    await rows.filter({ hasText: 'Base' }).click()
+    await menu.getByText('Could not save. Try again.').waitFor()
+    assert.equal(await reveal.count(), 0)
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+
+    await sendHeld.click()
+    await menu.getByText('Could not save. Try again.').waitFor()
+    assert.match(await rows.innerText(), /Base/)
+    assert.equal(await rows.isEnabled(), true)
+    assert.equal(await reveal.isVisible(), true)
+    await reveal.click()
+    await confirmThenResend(chat, other, ['queue', 'queue'])
+  })
+}
+
+test('a switchable embed still offers other providers after a held send refusal', { skip: shell.skip }, async t => {
+  const { sendHeld, rows } = await openChat(t, { picker: true, locked: false, held: true })
+  await sendHeld.click()
+  const other = rows.filter({ hasText: 'Other model' })
+  await other.waitFor()
+  assert.equal(await other.isEnabled(), true)
 })

@@ -2057,12 +2057,12 @@ export default function ChatView({
     request: apiFetch,
   })
 
-  // An embed can hide its picker but still need to confirm an app model
-  // after an upgrade. Only the server's selection refusal opens recovery.
-  const canRecoverModel = showPicker || (
-    embedded && !readOnly && chatInfo?.provider?.startsWith('app-')
-    && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
-  )
+  // The ordinary menu's visibility doesn't grant permission to save a choice.
+  // An embed that hides the menu may still need to reconfirm an app model.
+  const canRecoverModel = embedded
+    ? !readOnly && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
+      && (showPicker || chatInfo?.provider?.startsWith('app-'))
+    : showPicker
 
   const requestModelRecovery = useCallback(err => {
     if (!canRecoverModel || !isModelSelectionRequiredFailure(err)) return false
@@ -7384,7 +7384,7 @@ export default function ChatView({
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
                 showPicker={showPicker}
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
