@@ -31,6 +31,21 @@ export function keepGuestSession(projectId, session) {
   try { storage()?.setItem(PREFIX + projectId, JSON.stringify(session)) } catch { /* the tab stays usable */ }
 }
 
+// A tab opened before passes were kept for the browser holds its pass in
+// its own sessionStorage, as a bare token under the same key: keep that one
+// for the browser now, or null when the tab holds none.
+export function adoptTabSession(projectId) {
+  try {
+    const token = globalThis.sessionStorage?.getItem(PREFIX + projectId)
+    if (!token) return null
+    globalThis.sessionStorage.removeItem(PREFIX + projectId)
+    keepGuestSession(projectId, { token })
+    return { token }
+  } catch {
+    return null
+  }
+}
+
 // Both act only while this browser still holds `token` for the project, so
 // an answer about an older pass, from this tab or another, never replaces or
 // drops a newer one.

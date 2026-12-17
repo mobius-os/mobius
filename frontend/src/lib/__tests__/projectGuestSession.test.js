@@ -3,7 +3,8 @@
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite, replaceGuestToken,
+  adoptTabSession, forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite,
+  replaceGuestToken,
 } from '../projectGuestSession.js'
 
 function memoryStorage(entries = []) {
@@ -37,6 +38,22 @@ test('a pass is kept per project and survives in browser storage, not the tab', 
   assert.deepEqual(guestSession('project-10'), { token: 'pass-b' })
   assert.equal(guestSession('project-11'), null)
   assert.deepEqual([...storage.values.keys()].sort(), ['mobius:project-session:project-10', 'mobius:project-session:project-9'])
+})
+
+test('a tab opened before passes were kept for the browser hands its pass over once', () => {
+  const storage = useStorage(memoryStorage())
+  const tab = memoryStorage([['mobius:project-session:project-9', 'tab-pass']])
+  Object.defineProperty(globalThis, 'sessionStorage', { value: tab, configurable: true, writable: true })
+  try {
+    assert.deepEqual(adoptTabSession('project-9'), { token: 'tab-pass' })
+    assert.deepEqual(guestSession('project-9'), { token: 'tab-pass' })
+    assert.equal(tab.values.size, 0)
+    assert.equal(adoptTabSession('project-9'), null)
+    assert.equal(adoptTabSession('project-10'), null)
+    assert.equal(storage.values.size, 1)
+  } finally {
+    delete globalThis.sessionStorage
+  }
 })
 
 test('a damaged or empty entry reads as no pass', () => {

@@ -6,7 +6,8 @@ import {
 } from '../../api/client.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import {
-  forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite, replaceGuestToken,
+  adoptTabSession, forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite,
+  replaceGuestToken,
 } from '../../lib/projectGuestSession.js'
 import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
@@ -120,7 +121,7 @@ export default function ProjectShare() {
         window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(id)}`)
         setProjectId(id)
       }
-      const kept = guestSession(id)
+      const kept = guestSession(id) || adoptTabSession(id)
       if (!kept) { setPhase('expired'); return }
       begin(id, kept.token)
       const token = await renewedPass(id, kept.token)
