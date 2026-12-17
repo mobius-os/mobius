@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import models, project_autobuild, project_builders
@@ -80,6 +81,15 @@ def test_a_tree_too_large_to_fingerprint_still_rebuilds_a_result_built_before(cl
   monkeypatch.setattr(project_builders, "source_fingerprint", lambda _root: None)
   assert asyncio.run(project_autobuild.rebuild_stale(project_id)) == ["site"]
   assert started == ["site"]
+
+
+@pytest.mark.parametrize("source", ["broken\x00file.jsx", "x" * 300 + ".jsx"])
+def test_a_bad_source_does_not_block_other_results(client, auth, db, source):
+  project_id, _ = _project(client, auth, db, [
+    _entry("broken", source=source),
+    _entry("site", status="idle"),
+  ])
+  assert project_autobuild._results(project_id) == ([("site", True)], set())
 
 
 def test_a_change_is_rebuilt_once_the_project_is_quiet(monkeypatch):
