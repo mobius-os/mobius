@@ -1,0 +1,128 @@
+/* A project on a phone (narrower than its compact width) has no tab strip:
+   its drawer lists what is open, each with Close, and a closed result stops
+   running. Mounted with react-dom so the drawer and its rows really change. */
+import test, { after, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { act } from 'react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { click, h, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
+import { createSsrRenderServer } from './ssrRenderServer.mjs'
+
+// The workspace measures itself; every fake element is 0 px wide, so it is a phone.
+globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+// Nothing here needs the server; requests simply never answer.
+globalThis.fetch = () => new Promise(() => {})
+const windowListeners = new Map()
+window.addEventListener = (type, listener) => {
+  if (!windowListeners.has(type)) windowListeners.set(type, new Set())
+  windowListeners.get(type).add(listener)
+}
+window.removeEventListener = (type, listener) => windowListeners.get(type)?.delete(listener)
+// The first paint is measured as wide (its tab strip reads `dataset`).
+Object.defineProperty(document.createElement('div').constructor.prototype, 'dataset', {
+  get() { this._dataset ||= {}; return this._dataset },
+})
+function keyOnWindow(event) {
+  act(() => { for (const listener of [...(windowListeners.get('keydown') || [])]) listener(event) })
+}
+
+const vite = await createSsrRenderServer()
+const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
+const { default: ProjectNav } = await vite.ssrLoadModule('/src/components/Projects/ProjectNav.jsx')
+const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+afterEach(unmountAll)
+after(() => vite.close())
+
+const PROJECT = { id: 'project-1', name: 'Research notes', project_type: 'blank', chats: [] }
+
+function openOnPhone(requestedTab) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [
+    { id: 'site', name: 'Site', builder: 'website', status: 'built' },
+  ])
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  return mount(h(ProjectWorkspace, {
+    project: PROJECT,
+    inFront: true,
+    requestedTab,
+    renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+    onBack() {},
+  }), { wrap: node => h(QueryClientProvider, { client }, node) })
+}
+
+function openGroup(container) {
+  return container.querySelectorAll('section').find(section => section.getAttribute('aria-label') === 'Open') || null
+}
+
+function button(container, label) {
+  return container.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label) || null
+}
+
+test('a phone’s drawer lists the open items, and Close on a result unmounts it', () => {
+  const view = openOnPhone({ tab: 'artifact:site', key: 1 })
+  const { container } = view
+  assert.equal(container.querySelector('.project-tabs__strip'), null, 'a phone has no tab strip')
+  assert.equal(container.querySelectorAll('.project-tabs__panel').length, 1, 'the result is open')
+  const rows = openGroup(container)
+  assert.ok(rows, 'the drawer has an Open list')
+  assert.match(rows.textContent, /Site/)
+  click(button(container, 'Close Site'))
+  assert.equal(openGroup(container), null, 'nothing is left open')
+  assert.equal(container.querySelectorAll('.project-tabs__panel').length, 0, 'the closed result is no longer mounted')
+})
+
+test('a reload reopens what the project had open instead of starting a new chat', () => {
+  const saved = new Map([['mobius:project-open:project-1', JSON.stringify({ tabs: ['results', 'artifact:site', 'chat:7'], activeTab: 'chat:7', files: null })]])
+  globalThis.sessionStorage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key),
+  }
+  try {
+    let started = 0
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
+    client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [{ id: 'site', name: 'Site', builder: 'website', status: 'built' }])
+    const { container } = mount(h(ProjectWorkspace, {
+      project: PROJECT,
+      inFront: true,
+      onStartChat: () => { started += 1 },
+      chatActions: {},
+      renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+    }), { wrap: node => h(QueryClientProvider, { client }, node) })
+    assert.match(openGroup(container).textContent, /Artifacts.*Site.*Plan the launch/)
+    assert.equal(container.querySelector('.test-chat')?.textContent, '7', 'the chat in front comes back in front')
+    assert.equal(started, 0)
+    const panels = () => container.querySelectorAll('.project-tabs__panel').length
+    assert.equal(panels(), 1, 'a restored result behind the chat does not start running')
+    click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
+    assert.equal(panels(), 2, 'it starts when shown')
+  } finally {
+    delete globalThis.sessionStorage
+  }
+})
+
+test('Settings opens over a phone’s drawer, so closing it returns there', () => {
+  const { container } = openOnPhone({ tab: 'results', key: 1 })
+  click(button(container, 'Project menu'))
+  const overlay = container.querySelector('.project-nav-overlay')
+  assert.match(overlay.className, /is-open/)
+  click(button(container, 'Project settings'))
+  assert.match(container.querySelector('.project-nav-overlay').className, /is-open/, 'the drawer stays beneath Settings')
+})
+
+test('Escape that something in front of the drawer already used leaves the drawer open', () => {
+  let closed = 0
+  const nav = open => h(ProjectNav, {
+    project: PROJECT,
+    title: PROJECT.name,
+    items: [],
+    overlay: { open, onClose: () => { closed += 1 } },
+  })
+  mount(nav(true))
+  keyOnWindow({ key: 'Escape', defaultPrevented: true })
+  assert.equal(closed, 0, 'the finder’s own Escape closes only the finder')
+  keyOnWindow({ key: 'Escape', defaultPrevented: false })
+  assert.equal(closed, 1)
+})
+

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
 // the shared Icon chunk every first paint downloads.
@@ -17,6 +17,7 @@ import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
+import { projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
 import { ChangesCount } from './ProjectChangeDiff.jsx'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
@@ -30,6 +31,7 @@ import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
 import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -101,8 +103,11 @@ export default function ProjectWorkspace({
   // The settings window's open section (general, people, version-control,
   // activity), or null.
   const [settingsSection, setSettingsSection] = useState(null)
-  // The project finder (Ctrl+P): file names and text inside files.
+  // The project finder (Ctrl+P): file names and text inside files. Back
+  // closes it.
   const [quickOpen, setQuickOpen] = useState(false)
+  const { open: openQuickOpenHistory, close: closeQuickOpen } = useHistoryDismiss(() => setQuickOpen(false))
+  const openQuickOpen = useCallback(() => { openQuickOpenHistory(); setQuickOpen(true) }, [openQuickOpenHistory])
   // Filing one of the owner's existing chats under this project.
   const [linkingChat, setLinkingChat] = useState(false)
   // Back closes the settings window, but never past unsaved Knowledge text:
@@ -115,24 +120,42 @@ export default function ProjectWorkspace({
   }))
   const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const [requestedFile, setRequestedFile] = useState(null)
-  // The project's own tabs, in strip order, and the one in front.
-  // A project the shell opens for a chat, result or file starts on that tab.
+  // The project's own tabs, in strip order, and the one in front. A reload
+  // brings back what was open (projectOpenTabs); a project the shell opens
+  // for a chat, result or file starts on that tab.
+  const openTabsKey = projectOpenTabsKey(project.id, { member })
+  const [restored] = useState(() => readProjectOpenTabs(openTabsKey))
   const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
-  const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
-  const [activeTab, setActiveTab] = useState(firstTab)
+  const [tabs, setTabs] = useState(() => (firstTab && !restored.tabs.includes(firstTab) ? [...restored.tabs, firstTab] : restored.tabs))
+  const [activeTab, setActiveTab] = useState(firstTab || restored.activeTab)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
+  // Results that have been in front. A reload restores the others as tabs
+  // only, so they start running (an iframe, a PDF) when first shown.
+  const [shownResults, setShownResults] = useState(() => new Set())
+  useEffect(() => {
+    if (activeTab.startsWith('artifact:')) setShownResults(current => (current.has(activeTab) ? current : new Set(current).add(activeTab)))
+  }, [activeTab])
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
-  const [filesIn, setFilesIn] = useState(false)
+  const [filesIn, setFilesIn] = useState(restored.files != null)
   // Which level of Files: the tree, or (from its count) the project's changes.
-  const [filesView, setFilesView] = useState('files')
+  const [filesView, setFilesView] = useState(restored.files || 'files')
   const [filesNode, setFilesNode] = useState(null)
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const unsavedRef = useRef(unsavedFiles)
   unsavedRef.current = unsavedFiles
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
+  const backSteps = useProjectBackSteps({
+    phone: compact && inFront,
+    drawerOpen,
+    setDrawerOpen,
+    filesIn,
+    setFilesIn,
+    filesView,
+    setFilesView,
+  })
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
 
@@ -170,11 +193,11 @@ export default function ProjectWorkspace({
     const onKey = event => {
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'p') return
       event.preventDefault()
-      setQuickOpen(true)
+      openQuickOpen()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [visible])
+  }, [openQuickOpen, visible])
   // The same status the Finder reads (one shared query): its changed files.
   const gitStatusQuery = useQuery({
     queryKey: ['projects', 'git', project.id, 'status'],
@@ -200,15 +223,19 @@ export default function ProjectWorkspace({
     setFilesIn(false)
   }, [project.id])
   // A file the shell asks to open (a project opened on its main file) opens as
-  // its tab, and so does a chat or result it asks for.
+  // its tab, and so does a chat or result it asks for, in front of a phone's
+  // drawer.
   useEffect(() => {
     if (!entryFile?.path) return
-    openTab(`file:${entryFile.path}`)
+    showTab(`file:${entryFile.path}`)
     onEntryFileHandled?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entryFile?.key, entryFile?.path])
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
+  useEffect(() => { if (requestedTab?.tab) showTab(requestedTab.tab) }, [requestedTab?.key])
+  useEffect(() => {
+    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null })
+  }, [openTabsKey, tabs, activeTab, filesIn, filesView])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -275,6 +302,10 @@ export default function ProjectWorkspace({
   function openTab(id) {
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
+  }
+  function showTab(id) {
+    setDrawerOpen(false)
+    openTab(id)
   }
   // Typing saves itself a moment after each pause, so a file closed mid-edit
   // waits briefly for that save; only one that still can't save asks.
@@ -387,9 +418,21 @@ export default function ProjectWorkspace({
     if (failed) throw failed.reason
   }
 
-  // A row that opens something leaves a phone's drawer.
+  // A row that opens something here leaves a phone's drawer. One that leaves
+  // the project (All projects, the linked app) keeps it, so a phone's Back
+  // returns to the drawer and nothing is pushed over the next screen.
   const fromDrawer = action => (...args) => { setDrawerOpen(false); return action(...args) }
   const openFromDrawer = fromDrawer(openTab)
+  // A phone has no tab strip: its drawer lists what is open, each with Close.
+  const openItems = compact ? tabs.map(id => ({
+    id: `open:${id}`,
+    label: tabTitle(id),
+    // A file's last edit not saved yet, as its tab marks it.
+    end: id.startsWith('file:') && unsavedFiles.has(id.slice(5)) ? '•' : null,
+    current: id === activeTab,
+    onClick: () => openFromDrawer(id),
+    onClose: () => void closeTab(id),
+  })) : []
   const renameForm = (
     <form className="project-workspace__rename" onSubmit={event => { event.preventDefault(); renameInputRef.current?.blur() }}>
       <input
@@ -544,11 +587,12 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
-      onAllProjects={onBack ? fromDrawer(onBack) : null}
+      onAllProjects={onBack || null}
       allProjectsLabel={backLabel}
-      // Settings sits where the Möbius sidebar keeps it: the bottom row.
+      // Settings sits where the Möbius sidebar keeps it: the bottom row. It
+      // opens over a phone's drawer, so closing it returns there.
       footer={(
-        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog" onClick={fromDrawer(() => openSettings(member ? 'knowledge' : 'general'))}>
+        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog" onClick={() => openSettings(member ? 'knowledge' : 'general')}>
           <span className="drawer__item-icon" aria-hidden="true"><SettingsNavIcon /></span>
           <span className="drawer__item-text">Settings</span>
         </button>
@@ -563,12 +607,13 @@ export default function ProjectWorkspace({
         <ProjectArtifactRows
           artifacts={linkedApp ? [{ id: LINKED_APP_ROW, name: linkedApp.name, builder: 'app', app: linkedApp }, ...artifacts] : artifacts}
           activeId={activeTab.startsWith('artifact:') ? activeTab.slice(9) : ''}
-          onOpen={fromDrawer(artifactId => (artifactId === LINKED_APP_ROW ? onOpenApp?.() : openTab(`artifact:${artifactId}`)))}
+          onOpen={artifactId => (artifactId === LINKED_APP_ROW ? onOpenApp?.() : openFromDrawer(`artifact:${artifactId}`))}
           pageOpen={activeTab === 'results'}
           onOpenAll={() => openFromDrawer('results')}
         />
       )}
       groups={[
+        { id: 'open', title: 'Open', items: openItems },
         {
           id: 'starters',
           title: 'Start a chat',
@@ -584,13 +629,13 @@ export default function ProjectWorkspace({
       sub={filesView === 'changes' ? {
         title: 'Changes',
         backLabel: 'Files',
-        onBack: () => setFilesView('files'),
+        onBack: backSteps.leaveChanges,
         content: <div ref={setFilesNode} className="project-nav__files" />,
       } : {
         title: 'Files',
         // Files names its changes beside the title; they open Changes.
         aside: <ChangesCount count={changedFiles} onClick={() => setFilesView('changes')} />,
-        onBack: () => setFilesIn(false),
+        onBack: backSteps.leaveFiles,
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}
       inside={filesIn}
@@ -602,7 +647,7 @@ export default function ProjectWorkspace({
     <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
       {compact && (
         <div className="project-workspace__bar">
-          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
+          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={backSteps.openDrawer}>
             <Menu width={20} height={20} aria-hidden="true" />
           </button>
           <div className="project-workspace__identity">
@@ -677,7 +722,7 @@ export default function ProjectWorkspace({
                     onFilesMoved={moveFileTabs}
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
-                    onSearch={() => setQuickOpen(true)}
+                    onSearch={openQuickOpen}
                     explorerView={filesView}
                   />
                 </div>
@@ -699,7 +744,7 @@ export default function ProjectWorkspace({
                 {renderChat?.(id.slice(5), { active: id === activeTab })}
               </div>
             ))}
-            {tabs.filter(id => id.startsWith('artifact:')).map(id => (
+            {tabs.filter(id => id.startsWith('artifact:') && (id === activeTab || shownResults.has(id))).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
                 {visible && (
                   <ArtifactWorkspace
@@ -717,7 +762,9 @@ export default function ProjectWorkspace({
         </div>
       </div>
       {compact && projectNav}
-      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { setDrawerOpen(false); openTab(`file:${path}`) }} onClose={() => setQuickOpen(false)} />}
+      {/* The finder's history entry goes first, so the file's screen takes
+          its place rather than sitting above it. */}
+      {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
       {settingsSection && <ProjectSettings
         project={project}
         section={settingsSection}
