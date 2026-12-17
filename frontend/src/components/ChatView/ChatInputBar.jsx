@@ -1011,6 +1011,8 @@ export default function ChatInputBar({
             {historyKeyHint && (
               <span id={historyKeyHintId} className="chat__sr-only">{historyKeyHint}</span>
             )}
+            {/* Two levels on the right: Brain above the primary action. */}
+            <div className="chat__actions">
             {rightButtons}
             <PrimaryAction
               sending={sending}
@@ -1029,6 +1031,7 @@ export default function ChatInputBar({
               onSteer={onSteer}
               onToggleVoice={onToggleVoice}
             />
+            </div>
           </div>
         </div>
       </div>
