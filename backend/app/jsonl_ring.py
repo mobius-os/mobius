@@ -31,8 +31,15 @@ def append_capped_jsonl(
   line = json.dumps(record, separators=(",", ":"), default=str)
   try:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as handle:
-      handle.write(line + "\n")
+    with open(path, "a+b") as handle:
+      # An interrupted append may leave a partial line. Separate it without
+      # discarding a complete record that merely lacks its final newline.
+      separator = b""
+      if handle.tell():
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) != b"\n":
+          separator = b"\n"
+      handle.write(separator + line.encode("utf-8") + b"\n")
   except OSError:
     return False
   try:
@@ -47,29 +54,31 @@ def read_jsonl_records(path: Path, *, limit: int | None = None) -> list[dict[str
   """Newest ``limit`` readable records, oldest first; empty on any read error."""
   records: list[dict[str, Any]] = []
   try:
-    with open(path, encoding="utf-8") as handle:
+    with open(path, "rb") as handle:
       for line in handle:
         line = line.strip()
         if not line:
           continue
         try:
-          records.append(json.loads(line))
+          record = json.loads(line.decode("utf-8"))
         except ValueError:
           continue
+        if isinstance(record, dict):
+          records.append(record)
   except OSError:
     return []
   return records[-limit:] if limit else records
 
 
 def _line_count(path: Path) -> int:
-  with open(path, encoding="utf-8") as handle:
+  with open(path, "rb") as handle:
     return sum(1 for _ in handle)
 
 
 def _trim(path: Path, keep: int) -> None:
-  with open(path, encoding="utf-8") as handle:
+  with open(path, "rb") as handle:
     retained = deque(handle, maxlen=keep)
   staging = path.with_name(f".{path.name}.tmp")
-  with open(staging, "w", encoding="utf-8") as handle:
+  with open(staging, "wb") as handle:
     handle.writelines(retained)
   os.replace(staging, path)
