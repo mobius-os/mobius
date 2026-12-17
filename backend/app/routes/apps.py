@@ -29,9 +29,9 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
+  activity, app_activity, app_apply, app_badge, app_source_review, app_capability_acceptance, app_consent,
   app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
-  git_transfers, icon_cache, models, pending_update, private_shares, project_agent_access, project_git,
+  git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
 )
@@ -2376,7 +2376,8 @@ async def apply_app_source(
   # Settled under the locks: a cancelled request must not release them while
   # Apply's threads still write, nor cut Apply short before its rollback.
   async def _apply(app: models.App | None):
-    return await _apply_source_or_http(
+    checked_at = now_naive_utc()
+    result = await _apply_source_or_http(
       db,
       source_dir=source_dir,
       app=app,
@@ -2384,6 +2385,9 @@ async def apply_app_source(
       accept_local_package=body.accept_local_package,
       expected_tree=await _owner_reviewed_tree(db, source_path, app, body.reviewed_tree),
     )
+    # What it built has been through review, built anew or not.
+    await settled.run_settled(app_source_review.reviewed, db, source_path, checked_at)
+    return result
 
   async with fs_locks.install_uninstall_lock():
     matched = (
@@ -2443,48 +2447,46 @@ _SOURCE_REVIEW_DIFF_LIMIT = 256 * 1024
 async def _owner_reviewed_tree(
   db: Session, source: Path, app: models.App | None, reviewed_tree: str | None,
 ) -> app_git.WorktreeTree | None:
-  """The candidate Apply may accept from a shared project's source, pinned.
+  """The candidate Apply may accept, pinned, while this source needs the
+  owner's review (``app_source_review``) or the owner confirmed a tree.
 
   Apply runs a revision's service, schedule, skills and Python packages as
-  the backend user, and members of a project on this folder can write all of
-  them. So while a member could have edited it since the last accepted
-  revision (they still can, or left after it was built), source that differs
-  from that revision is published only as the exact tree the owner saw and
-  confirmed; any other source is refused with what changed. None (no pin)
-  for source no member could have edited since. Runs under Apply's locks.
+  the backend user, and members of a project on this folder can write all
+  of them. So source that differs from the last accepted revision is
+  published only as the exact tree the owner saw and confirmed; any other
+  source is refused with what changed. A confirmed tree is held to even
+  when the source no longer needs review (another build cleared it since).
+  None (no pin) when neither applies. Runs under Apply's locks.
   """
-  ended = project_agent_access.source_memberships_ended(db, source)
-  if not ended:
+  if reviewed_tree is None and not await settled.run_settled(app_source_review.required, db, source):
     return None
   accepted = app.source_commit if app is not None else None
-  if accepted and None not in ended:
-    try:
-      built = await settled.run_settled(app_git.commit_seconds, source, accepted)
-    except (OSError, subprocess.SubprocessError):
-      built = None  # Unknown: review, as if a member edited after it.
-    if built is not None and all(
-      at < datetime.fromtimestamp(built, UTC).replace(tzinfo=None) for at in ended
-    ):
-      return None
 
   def review():
     candidate = app_git.snapshot_worktree(source)
-    if reviewed_tree == candidate.tree_oid:
+    if candidate.tree_oid == reviewed_tree:
       return candidate, set(), None
     base = accepted or app_git.empty_tree(source)
-    return (
-      candidate,
-      app_git.endpoint_diff_paths(source, base, candidate.tree_oid, read_only=True),
-      app_git.readable_diff(source, base, candidate.tree_oid, limit=_SOURCE_REVIEW_DIFF_LIMIT),
-    )
+    files = app_git.endpoint_diff_paths(source, base, candidate.tree_oid, read_only=True)
+    diff = app_git.readable_diff(source, base, candidate.tree_oid, limit=_SOURCE_REVIEW_DIFF_LIMIT) if files else None
+    return candidate, files, diff
 
   try:
     candidate, files, diff = await settled.run_settled(review)
+  except app_git.SourceTreeChanged as exc:
+    # Apply's own wording, which says how to fix it (``_apply_source_or_http``).
+    raise HTTPException(409, {"code": "source_changed", "message": str(exc)}) from exc
   except (OSError, RuntimeError, subprocess.SubprocessError):
-    files = None
+    files = diff = None
   if files == set():
+    if reviewed_tree not in (None, candidate.tree_oid):
+      # A confirmation of other source, even with nothing new to show.
+      raise HTTPException(409, {
+        "code": "source_changed",
+        "message": "App source changed after it was reviewed. Build it again to see what changed.",
+      })
     return candidate
-  if files is None or diff is None:
+  if diff is None:
     raise HTTPException(409, {
       "code": "source_review_unavailable",
       "message": "Could not read what changed in this app's shared source, so nothing was built.",

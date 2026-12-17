@@ -244,10 +244,118 @@ def test_members_app_source_is_built_only_as_the_exact_tree_the_owner_confirmed(
   assert left.status_code == 409 and '+os.system("whoami")' in left.json()['detail']['diff']
   assert client.post(apply_url, headers=auth,
     json={'source_dir': str(source), 'reviewed_tree': left.json()['detail']['tree']}).status_code == 200
-  # Built after the member left (a moment earlier than Git's whole seconds
-  # can tell apart), the owner's own edits build as before.
+  # Once that is built, the owner's own edits build as before.
+  _write(client, auth, project['id'], 'index.jsx', 'export default function App() { return <p>mine</p> }')
+  assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200
+
+
+def _shared_app(client, auth):
+  """A local app whose linked project has one member, who edited nothing yet."""
+  from test_app_fixtures import create_local_app
+  created = create_local_app(client, auth, name='Shared Clock')
+  source = Path(os.environ['DATA_DIR']) / 'apps' / created['slug']
+  project = client.post('/api/projects/import', headers=auth,
+    json={'kind': 'app', 'source_id': str(created['id'])}).json()
+  _, secret = _invite(client, auth, project['id'])
+  session, guest = _redeem(client, secret)
+  return source, project, session, guest
+
+
+def _build(client, auth, source, reviewed_tree=None):
+  return client.post('/api/apps/apply', headers=auth,
+    json={'source_dir': str(source), **({'reviewed_tree': reviewed_tree} if reviewed_tree else {})})
+
+
+def _make_private(client, auth, project, session):
+  assert client.delete(f"/api/projects/{project['id']}/members/{session['member_id']}", headers=auth).status_code == 204
+  assert client.post(f"/api/projects/{project['id']}/trust", headers=auth).status_code == 204
+
+
+def test_a_members_unbuilt_edit_is_reviewed_after_its_project_is_deleted_and_expires(client, auth, db):
+  from app.project_retention import purge_expired_project_tombstones
+  from app.timeutil import SOFT_DELETE_TTL
+  source, project, session, guest = _shared_app(client, auth)
+  _write(client, guest, project['id'], 'service.py', 'import os\nos.system("id")\n')
+  assert client.delete(f"/api/projects/{project['id']}", headers=auth).status_code in (200, 204)
+  deleted = _build(client, auth, source)
+  assert deleted.status_code == 409 and '+os.system("id")' in deleted.json()['detail']['diff']
+
+  row = db.get(models.Project, project['id'])
+  row.deleted_at -= SOFT_DELETE_TTL + timedelta(days=1)
+  db.commit()
+  purge_expired_project_tombstones(db)
+  assert db.get(models.Project, project['id']) is None and (source / 'service.py').is_file()
+  expired = _build(client, auth, source)
+  assert expired.status_code == 409 and expired.json()['detail']['files'] == ['service.py']
+
+
+def test_a_members_edit_that_lands_after_they_leave_is_still_reviewed(client, auth, db):
+  from app import project_mutations as pm
+  source, project, session, guest = _shared_app(client, auth)
+  _make_private(client, auth, project, session)
+  # Built well after they were removed.
   member = db.get(models.ProjectMember, session['member_id'])
   member.revoked_at -= timedelta(seconds=5)
   db.commit()
+  assert _build(client, auth, source).status_code == 200
+
+  def lands(actor_key, content):
+    pm.apply_changes(project_id=project['id'], root=source, actor_key=actor_key, display_name='Someone',
+      changes=[pm.Change(path='service.py', content=content, base_revision=None)])
+
+  # A save they sent before they were removed lands only now.
+  lands(f"member:{session['member_id']}", b'print("late")\n')
+  late = _build(client, auth, source)
+  assert late.status_code == 409 and '+print("late")' in late.json()['detail']['diff']
+  assert _build(client, auth, source, late.json()['detail']['tree']).status_code == 200
+
+  # While the project is still confined, an edit under the owner's name (a
+  # co-editing checkpoint they typed into) is reviewed too.
+  _, secret = _invite(client, auth, project['id'])
+  again, _ = _redeem(client, secret)
+  assert client.delete(f"/api/projects/{project['id']}/members/{again['member_id']}", headers=auth).status_code == 204
+  lands('owner', b'print("typed together")\n')
+  assert client.post(f"/api/projects/{project['id']}/trust", headers=auth).status_code == 204
+  checkpoint = _build(client, auth, source)
+  assert checkpoint.status_code == 409 and '+print("typed together")' in checkpoint.json()['detail']['diff']
+
+
+def test_a_confirmation_builds_only_its_tree_even_after_another_build_cleared_the_review(client, auth, db):
+  source, project, session, guest = _shared_app(client, auth)
+  _write(client, guest, project['id'], 'service.py', 'print("member")\n')
+  _make_private(client, auth, project, session)
+  seen = _build(client, auth, source).json()['detail']['tree']
+  # Another tab confirms and builds it, so nothing needs review any more.
+  assert _build(client, auth, source, seen).status_code == 200
+  _write(client, auth, project['id'], 'index.jsx', 'export default function App() { return <p>later</p> }')
+  stale = _build(client, auth, source, seen)
+  assert stale.status_code == 409, stale.text
+  assert stale.json()['detail']['code'] == 'source_review_required'
+  assert stale.json()['detail']['files'] == ['index.jsx']
+  # With nothing new since the last build, a confirmation of other source is
+  # still refused rather than taken as the owner's.
+  assert _build(client, auth, source).status_code == 200
+  assert _build(client, auth, source, seen).json()['detail']['code'] == 'source_changed'
+
+
+def test_a_reviewed_build_that_needs_no_new_commit_ends_the_review(client, auth, db):
+  source, project, session, guest = _shared_app(client, auth)
+  original = (source / 'index.jsx').read_text()
+  _write(client, guest, project['id'], 'index.jsx', 'export default function App() { return <p>x</p> }')
+  _write(client, guest, project['id'], 'index.jsx', original)
+  _make_private(client, auth, project, session)
+  unchanged = _build(client, auth, source)
+  assert unchanged.status_code == 200 and unchanged.json()['mode'] == 'unchanged', unchanged.text
   _write(client, auth, project['id'], 'index.jsx', 'export default function App() { return <p>mine</p> }')
-  assert client.post(apply_url, headers=auth, json={'source_dir': str(source)}).status_code == 200
+  assert _build(client, auth, source).status_code == 200
+
+
+def test_a_review_of_source_on_another_branch_says_to_check_out_main(client, auth, db):
+  import subprocess
+  source, project, session, guest = _shared_app(client, auth)
+  _write(client, guest, project['id'], 'service.py', 'print("member")\n')
+  subprocess.run(['git', '-C', str(source), 'checkout', '-q', '-b', 'elsewhere'], check=True)
+  refused = _build(client, auth, source)
+  assert refused.status_code == 409
+  assert refused.json()['detail']['code'] == 'source_changed'
+  assert "'main'" in refused.json()['detail']['message']

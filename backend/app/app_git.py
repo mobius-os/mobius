@@ -1224,17 +1224,6 @@ def empty_tree(source_dir: str | Path) -> str:
   return _run(Path(source_dir), "hash-object", "-t", "tree", "--stdin", input="", read_only=True).stdout.strip()
 
 
-def commit_seconds(source_dir: str | Path, rev: str) -> int | None:
-  """When ``rev`` was committed, in Unix seconds; ``None`` when Git cannot
-  answer."""
-  proc = _run(
-    Path(source_dir), "show", "-s", "--format=%ct", rev,
-    check=False, read_only=True,
-  )
-  value = proc.stdout.strip()
-  return int(value) if proc.returncode == 0 and value.isdecimal() else None
-
-
 def readable_diff(
   source_dir: str | Path, left: str, right: str, *, limit: int,
 ) -> tuple[str, bool] | None:

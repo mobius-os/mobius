@@ -58,6 +58,10 @@ def append_project_change(
   # Every recorded change wakes the project's followers once this session
   # commits.
   project_feed.note_appended(db, project_id, rebuild=builds)
+  # A change that may be a member's makes the next build of the app source
+  # it is in wait for the owner's review, from this same commit.
+  from app import app_source_review
+  app_source_review.note_change(db, project_id, actor_key)
   return row
 
 
