@@ -80,6 +80,7 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.storage_io import ParentIsFile, atomic_write
+from app.project_writes import TooLargeToKeep
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -489,6 +490,16 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(TooLargeToKeep)
+async def _too_large_to_keep_handler(_request: Request, exc: TooLargeToKeep):
+  # Every route that lets a member change project files can meet it, at the
+  # decision or at the write itself (``project_writes``): one answer.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "too_large_to_keep", "message": str(exc), "path": exc.path}},
   )
 
 

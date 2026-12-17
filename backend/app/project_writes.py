@@ -5,11 +5,15 @@ back) changes a file *and* records a change row, a clash, and the clash's
 history. ``land_many`` does it in this order, under the caller's source lock:
 
 1. Keep every version involved (``project_versions``): the one each file
-   holds now, the one written, and a clash's base. Nothing has changed yet;
-   a failure here changes nothing.
+   holds now, the one written, and a clash's base. A file too large to keep
+   is linked aside instead (``project_versions.set_aside``), and a member's
+   write may not replace one at all (``TooLargeToKeep``): this is checked on
+   the version the write replaces, whatever the caller saw. Nothing has
+   changed yet; a failure here changes nothing.
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. If a write or the commit
-   fails, every file already written gets its kept version back.
+   fails, every file already written gets its old version back, with the
+   mode it had.
 3. For a clash, tell the person whose edit was replaced.
 
 A crash during step 2 can leave a file newer than the change log says.
@@ -24,6 +28,8 @@ while it writes and records.
 from __future__ import annotations
 
 import logging
+import os
+import stat
 import threading
 import uuid
 from dataclasses import dataclass
@@ -87,6 +93,27 @@ class ChangedMeanwhile(RuntimeError):
   and its edit is never written over unchecked."""
 
 
+class TooLargeToKeep(Exception):
+  """A member's write would replace or remove a file too large to keep a
+  version of (``project_versions.MAX_VERSION_BYTES``; only a direct write
+  makes one): nothing of it lands, since nothing a member does may be
+  unrecoverable."""
+
+  def __init__(self, path: str):
+    super().__init__(
+      f"{path} is too large to keep a copy of, so only the project owner can replace or delete it. "
+      "Nothing was changed.",
+    )
+    self.path = path
+
+
+def keeps_what_it_replaces(actor_key: str) -> bool:
+  """Whether this author's writes may replace only versions that are kept: a
+  member's. The owner and her agents may replace a file too large to keep,
+  as from her own terminal."""
+  return actor_key.startswith("member:")
+
+
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -123,25 +150,46 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
   sources = [_target(write.root, write.moves_from) if write.moves_from else target
              for write, target in zip(writes, targets)]
   replaced = [workspace_files.file_revision(source) for source in sources]
-  for write, source, before in zip(writes, sources, replaced):
-    if project_versions.keep_file(write.project_id, source) != before:
-      raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-    if not write.deletes:
-      project_versions.keep(write.project_id, write.content)
-  at = now_naive_utc()
-  with _lock(project_id):
-    written = 0
-    try:
-      for write, target, source in zip(writes, targets, sources):
-        _expose(write, target, source)
-        written += 1
-      with SessionLocal() as db:
-        recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
-        db.commit()
-    except BaseException:
-      _put_back(writes[:written], targets, sources, replaced)
-      raise
+  modes = [_mode(source) for source in sources]
+  asides: list[Path | None] = []
+  try:
+    for index, (write, source, before) in enumerate(zip(writes, sources, replaced)):
+      if project_versions.keep_file(write.project_id, source) != before:
+        raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+      aside = None
+      if before is not None and not project_versions.holds(write.project_id, before):
+        if keeps_what_it_replaces(write.actor_key):
+          raise TooLargeToKeep(write.path)
+        aside = project_versions.set_aside(write.project_id, source, txn_id, index)
+      asides.append(aside)
+      if not write.deletes:
+        project_versions.keep(write.project_id, write.content)
+    at = now_naive_utc()
+    with _lock(project_id):
+      written = 0
+      try:
+        for write, target, source in zip(writes, targets, sources):
+          _expose(write, target, source)
+          written += 1
+        with SessionLocal() as db:
+          recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
+          db.commit()
+      except BaseException:
+        _put_back(writes[:written], targets, sources, replaced, modes, asides)
+        raise
+  finally:
+    if any(asides):
+      project_versions.drop_aside(project_id, txn_id)
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
+
+
+def _mode(source: Path) -> int:
+  """The permission bits of the regular file at ``source`` (0o644 when there is none)."""
+  try:
+    found = os.lstat(source)
+  except OSError:
+    return 0o644
+  return stat.S_IMODE(found.st_mode) if stat.S_ISREG(found.st_mode) else 0o644
 
 
 def _expose(write: Write, target: Path, source: Path) -> None:
@@ -153,19 +201,25 @@ def _expose(write: Write, target: Path, source: Path) -> None:
     source.unlink(missing_ok=True)
 
 
-def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None]) -> None:
-  """A changeset failed part way: every file it wrote gets its kept
-  version back (and a moved file its old path)."""
-  for write, target, source, before in zip(writes, targets, sources, replaced):
+def _put_back(
+  writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None],
+  modes: list[int], asides: list[Path | None],
+) -> None:
+  """A changeset failed part way: every file it wrote gets its old version
+  back, from the store or from where it was set aside, with its old mode
+  (and a moved file its old path)."""
+  for write, target, source, before, mode, aside in zip(writes, targets, sources, replaced, modes, asides):
     try:
       if write.moves_from or before is None:
         target.unlink(missing_ok=True)
-      if before is not None:
+      if aside is not None:
+        os.replace(aside, source)
+      elif before is not None:
         content = project_versions.read(write.project_id, before)
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue
-        storage_io.atomic_write(source, content, mode=0o755 if write.executable else 0o644)
+        storage_io.atomic_write(source, content, mode=mode)
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
 

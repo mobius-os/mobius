@@ -276,8 +276,50 @@ def test_a_member_may_not_bring_back_an_edit_over_a_file_too_large_to_keep(clien
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
   response = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
   assert response.status_code == 409, response.text
-  assert "too large to keep" in response.json()["detail"]
+  assert response.json()["detail"]["code"] == "too_large_to_keep"
   assert (root / "notes.txt").read_bytes() == b"x" * 64
+
+
+def test_a_member_write_is_refused_at_the_write_when_the_file_grew_too_large_to_keep_after_the_check(
+  client, auth, db, monkeypatch,
+):
+  """The keep rule holds for the version a write actually replaces, not only
+  for the one its decision saw: a file grown past what can be kept in between
+  (only a direct write can) is refused whole, and nothing changes."""
+  project_id, mo, root = _shared_file(client, auth, db, "small\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  monkeypatch.setattr(pm, "may_replace", lambda _actor, _target: True)  # the decision saw it small
+  (root / "notes.txt").write_bytes(b"x" * 64)
+  for response in (
+    client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo),
+    client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+               json={"content": "mine\n", "expected_revision": hashlib.sha256(b"x" * 64).hexdigest()}),
+  ):
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "too_large_to_keep"
+    assert (root / "notes.txt").read_bytes() == b"x" * 64
+
+
+def test_a_failed_owner_delete_puts_back_a_file_too_large_to_keep_with_its_mode(client, auth, db, monkeypatch):
+  """A file too large to keep has no version to put back from, so it is set
+  aside until the changeset settles; every file put back keeps its mode."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  (root / "media" / "run.sh").write_text("echo hi\n")
+  (root / "media" / "run.sh").chmod(0o755)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert (root / "media" / "run.sh").read_text() == "echo hi\n"
+  assert (root / "media" / "run.sh").stat().st_mode & 0o777 == 0o755
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
 
 
 def test_a_member_may_not_delete_a_folder_of_more_files_than_the_log_can_name(client, auth, db, monkeypatch):
@@ -296,6 +338,64 @@ def test_a_member_may_not_delete_a_folder_of_more_files_than_the_log_can_name(cl
   assert client.delete(f"/api/projects/{project_id}/file?path=notes", headers=auth).status_code == 200
   assert not (root / "notes").exists()
   assert project_versions.read(project_id, _rev("c.md\n")) == b"c.md\n"
+
+
+def test_a_folder_delete_keeps_a_file_named_like_a_dependency_folder(client, auth, db):
+  """The dependency exception is for folders: a regular file called
+  ``node_modules`` or ``venv`` is kept and recorded like any other."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "docs").mkdir()
+  (root / "docs" / "venv").write_text("how to set up a venv\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=docs", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "docs").exists()
+  deleted = {row.path: row.base_revision for row in _rows(db, project_id) if row.kind == "path_deleted"}
+  assert deleted["docs/venv"] == _rev("how to set up a venv\n")
+  assert project_versions.read(project_id, _rev("how to set up a venv\n")) == b"how to set up a venv\n"
+
+
+def test_a_file_added_while_a_folder_is_deleted_stays_and_the_answer_says_so(client, auth, db, monkeypatch):
+  """Only what the scan sorted is removed: a file that appears after it
+  (only a direct write can) stays with its folder, and the answer names it
+  instead of reporting the folder deleted."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm.apply_changes
+
+  def apply_then_add(**kwargs):
+    landed = real(**kwargs)
+    (root / "web" / "new.md").write_text("written meanwhile\n")
+    return landed
+
+  monkeypatch.setattr(pm, "apply_changes", apply_then_add)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/new.md"], 1)
+  assert "web/new.md" in detail["message"]
+  assert (root / "web" / "new.md").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_dependency_folder_selected_itself_is_removed_without_copies_or_a_count(
+  client, auth, db, monkeypatch, selected,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  dep = root / "web" / "node_modules" / "dep"
+  dep.mkdir(parents=True)
+  for name in ("a.js", "b.js", "c.js"):
+    (dep / name).write_text(f"// {name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / selected).exists()
+  assert project_versions.read(project_id, _rev("// a.js\n")) is None
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == [selected]
 
 
 # -- the gate's rule for edits made from an older version ----------------------------

@@ -321,6 +321,12 @@ export function openLiveDocument({
           }
         }
         break
+      case 'held':
+        // The server will not write this file's typing as it stands
+        // (`message` says why): it stays here as unsaved typing on the text
+        // the file last took, and the ordinary save answers for it.
+        if (enabled) finish('held', { base: message.base, text: currentText(), message: message.message })
+        return
       case 'unavailable':
         finish('unavailable')
         return

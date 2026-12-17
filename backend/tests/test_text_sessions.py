@@ -234,6 +234,53 @@ def test_typing_of_a_session_that_failed_reaches_the_file_on_the_versions_pass(l
   assert client.portal.call(text_sessions.recover_unsaved) == 0  # once
 
 
+def test_typing_over_a_file_grown_too_large_to_keep_is_held_and_never_lost(live, auth, db, monkeypatch):
+  """A member's checkpoint the write path refuses leaves the typing pending:
+  the editors are told (``held``, with the text the file last took), new
+  typing is not stored, recovery does not mark it written, and it lands once
+  the file can take it."""
+  from app import project_versions
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  root = _project_root(db.get(models.Project, project))
+  db.rollback()
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    # The file grows past what can be kept, written directly.
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+    (root / "n.txt").write_bytes(b"x" * 64)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    held = _until(mo, "held")
+    assert (held["code"], held["base"]) == ("too_large_to_keep", "one\ntwo\n")
+    _push(mo, 1, [4, [3, "Two"], 1], "mo-1")
+    assert _until(mo, "push-result")["refused"] == "held"
+    with client.websocket_connect(f"/api/projects/{project}/document") as owner:
+      _open(owner, _token(auth))
+      assert _until(owner, "held")["code"] == "too_large_to_keep"
+
+  async def _crash():
+    for session in list(text_sessions._sessions.values()):
+      session.task.cancel()
+    text_sessions._sessions.clear()
+
+  client.portal.call(_crash)
+  assert client.portal.call(text_sessions.recover_unsaved) == 0
+  assert (root / "n.txt").read_bytes() == b"x" * 64
+  checkpoint = db.get(models.TextSessionCheckpoint, (project, "n.txt"))
+  assert checkpoint.version == 0
+  db.rollback()
+  # Once the file is back to what can be kept, the typing lands.
+  (root / "n.txt").write_text("one\ntwo\n")
+  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  assert _file(client, auth, project) == "one\nTWO\n"
+
+
 def test_a_save_from_elsewhere_reaches_open_editors(live, auth):
   client = live
   project, _member, mo_token = _shared(client, auth)

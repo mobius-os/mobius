@@ -20,7 +20,9 @@ source lock, by one rule:
 - a member's change that would replace or remove a file too large to keep a
   version of (``project_versions.MAX_VERSION_BYTES``; only a direct write
   makes one) is ``refused``: nothing a member does is unrecoverable. The
-  owner and her agents may, as from her own terminal.
+  owner and her agents may, as from her own terminal. Should the file grow
+  that large after this decision, the write path refuses the changeset
+  (``project_writes.TooLargeToKeep``).
 
 A folder delete (``remove_folder``) is a changeset of its files' removals,
 so each is kept and recorded like a single delete.
@@ -114,15 +116,6 @@ class AuthorMayNotWrite(Exception):
     self.actor_key = actor_key
 
 
-class TooLargeToKeep(Exception):
-  """A member's folder delete would remove a file too large to keep a
-  version of: nothing of the folder is removed."""
-
-  def __init__(self, path: str):
-    super().__init__(f"{path} is too large to keep a version of")
-    self.path = path
-
-
 class TooManyToKeep(Exception):
   """A member's folder delete holds more files than the change log can name
   (``MEMBER_FOLDER_DELETE_MAX``): nothing of the folder is removed."""
@@ -135,8 +128,12 @@ class TooManyToKeep(Exception):
 def may_replace(actor_key: str, target: Path) -> bool:
   """Whether this author may replace or remove ``target`` (an existing
   regular file). Any author may when its version can be kept; only the
-  owner and her agents when it is too large to keep."""
-  return not actor_key.startswith("member:") or os.lstat(target).st_size <= project_versions.MAX_VERSION_BYTES
+  owner and her agents when it is too large to keep. ``project_writes``
+  checks the same again on the version a write actually replaces."""
+  return (
+    not project_writes.keeps_what_it_replaces(actor_key)
+    or os.lstat(target).st_size <= project_versions.MAX_VERSION_BYTES
+  )
 
 
 def _may_still_write(project_id: str, actor_key: str) -> bool:
@@ -289,48 +286,111 @@ def apply_changes(
 
 
 # Dependency folders a package manager reinstalls: a folder delete removes
-# them without keeping a version of every file in them.
+# them, and a folder inside one, without keeping a version of every file.
 REINSTALLED_DIRS = frozenset({"node_modules", "__pycache__", ".venv", "venv"})
 # The most files a member's folder delete removes. Each removal's change row
 # names its kept version; past the change log's length (``project_activity``)
 # the oldest rows, the folder's own among them, would be forgotten.
 MEMBER_FOLDER_DELETE_MAX = project_activity.PROJECT_CHANGE_LIMIT // 2
+# How many of the files a folder delete left its answer names.
+REMAINING_SHOWN = 5
+
+
+@dataclass(frozen=True)
+class FolderRemoval:
+  outcomes: list[Outcome]  # one per file removed through the write path (or kept)
+  # What the folder still holds, at most ``REMAINING_SHOWN`` paths; empty
+  # when the folder is gone.
+  remaining: list[str]
+
+
+@dataclass
+class _FolderScan:
+  files: list[Path]  # regular files: each removed through the write path
+  disposable: list[Path]  # removed as they are: dependency and Git folders, links
+  folders: list[Path]  # every other folder, parents first: removed once empty
+
+
+def _scan_folder(root: Path, folder: Path) -> _FolderScan:
+  """Sort what a folder holds by how its delete treats it. A folder named as
+  a reinstalled dependency folder, or inside one, is disposable whole."""
+  scan = _FolderScan([], [], [])
+  if REINSTALLED_DIRS.intersection(folder.relative_to(root).parts):
+    scan.disposable.append(folder)
+    return scan
+  for at, dirs, files in os.walk(folder):
+    scan.folders.append(Path(at))
+    walked = []
+    for name in dirs:
+      entry = Path(at) / name
+      if entry.is_symlink() or name in REINSTALLED_DIRS or name in workspace_files.GIT_METADATA_NAMES:
+        scan.disposable.append(entry)
+      else:
+        walked.append(name)
+    dirs[:] = walked
+    for name in files:
+      entry = Path(at) / name
+      if not entry.is_symlink() and entry.is_file() and name not in workspace_files.GIT_METADATA_NAMES:
+        scan.files.append(entry)
+      else:
+        # A link, Git's metadata file, or a socket or pipe: no content of its own.
+        scan.disposable.append(entry)
+  return scan
 
 
 def remove_folder(
   *, project_id: str, root: Path, path: str, actor_key: str, display_name: str,
-) -> list[Outcome]:
+) -> FolderRemoval:
   """Delete a folder: every file in it removed as one changeset, so each is
-  kept and recorded as a single delete is, then what remains removed
-  (reinstalled dependency folders, Git metadata, links, empty folders).
-  Should a file in it change meanwhile (only a direct write can), its edit
-  is ``kept`` and the folder stays, holding it. A member's delete of a
-  folder holding a file too large to keep (``TooLargeToKeep``) or more than
+  kept and recorded as a single delete is; then the disposable entries the
+  scan found (``_FolderScan``) and the folders left empty. Anything else
+  stays, and so does the folder holding it (``FolderRemoval.remaining``): a
+  file edited since the scan (its edit is ``kept``), one added since, or
+  an entry that could not be removed. A member's delete of a folder holding
+  a file too large to keep (``project_writes.TooLargeToKeep``) or more than
   ``MEMBER_FOLDER_DELETE_MAX`` files (``TooManyToKeep``) removes nothing.
   The caller holds the project's source lock."""
   folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-  skipped = REINSTALLED_DIRS | workspace_files.GIT_METADATA_NAMES
-  targets: list[Path] = []
-  for at, dirs, files in os.walk(folder):
-    dirs[:] = [name for name in dirs if name not in skipped]
-    for name in files:
-      target = Path(at) / name
-      if name not in skipped and not target.is_symlink() and target.is_file():
-        targets.append(target)
-  if actor_key.startswith("member:") and len(targets) > MEMBER_FOLDER_DELETE_MAX:
-    raise TooManyToKeep(path, len(targets))
+  scan = _scan_folder(root, folder)
+  if project_writes.keeps_what_it_replaces(actor_key) and len(scan.files) > MEMBER_FOLDER_DELETE_MAX:
+    raise TooManyToKeep(path, len(scan.files))
   changes: list[Change] = []
-  for target in targets:
+  for target in scan.files:
     file_path = target.relative_to(root).as_posix()
     if not may_replace(actor_key, target):
-      raise TooLargeToKeep(file_path)
+      raise project_writes.TooLargeToKeep(file_path)
     changes.append(Change(path=file_path, content=None, base_revision=workspace_files.file_revision(target)))
   _txn, outcomes = apply_changes(
     project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
   )
-  if all(outcome.result in (APPLIED, UNCHANGED) for outcome in outcomes):
-    shutil.rmtree(folder)
-  return outcomes
+  for entry in scan.disposable:
+    try:
+      if entry.is_dir() and not entry.is_symlink():
+        shutil.rmtree(entry)
+      else:
+        entry.unlink(missing_ok=True)
+    except OSError:
+      pass  # reported below as what remains
+  for empty in reversed(scan.folders):
+    try:
+      empty.rmdir()
+    except OSError:
+      pass  # not empty: it stays, holding what it holds
+  return FolderRemoval(outcomes, _remaining(root, folder))
+
+
+def _remaining(root: Path, folder: Path) -> list[str]:
+  """Up to ``REMAINING_SHOWN`` files a folder still holds (else the folder
+  itself); empty when it is gone."""
+  if not folder.exists():
+    return []
+  found: list[str] = []
+  for at, dirs, files in os.walk(folder):
+    dirs.sort()
+    found += [(Path(at) / name).relative_to(root).as_posix() for name in sorted(files)]
+    if len(found) >= REMAINING_SHOWN:
+      break
+  return found[:REMAINING_SHOWN] or [folder.relative_to(root).as_posix()]
 
 
 def _exists(root: Path, path: str) -> bool:

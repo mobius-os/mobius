@@ -703,15 +703,6 @@ def _require_save_precondition(
     raise workspace_files.revision_required(path)
 
 
-def _too_large_to_keep(path: str) -> HTTPException:
-  return HTTPException(status_code=409, detail={
-    "code": "too_large_to_keep",
-    "message": f"{path} is too large to keep a copy of, so only the project owner can replace or delete it. "
-               "Nothing was changed.",
-    "path": path,
-  })
-
-
 async def _save_project_file(
   db: Session,
   project: models.Project,
@@ -762,7 +753,7 @@ async def _save_project_file(
     # too large to keep a copy of (``project_mutations``).
     if len(content) > project_versions.MAX_VERSION_BYTES:
       raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
-    raise _too_large_to_keep(path)
+    raise project_writes.TooLargeToKeep(path)
   _publish_landed(db, project.id, [outcome])
   saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
   if outcome.content is not None:
@@ -3378,7 +3369,7 @@ async def delete_project_file(
           **({"current_path": exc.moved_to} if exc.moved_to else {}),
         }) from None
       if outcomes[0].result == project_mutations.REFUSED:
-        raise _too_large_to_keep(path)
+        raise project_writes.TooLargeToKeep(path)
       _publish_landed(db, project.id, outcomes)
       return {"ok": True}
     if not target.is_dir():
@@ -3387,12 +3378,10 @@ async def delete_project_file(
     # in a worker thread: a large folder must not stall the event loop.
     actor, by = _change_actor(principal)
     try:
-      outcomes = await settled.run_settled(
+      removal = await settled.run_settled(
         project_mutations.remove_folder, project_id=str(project.id), root=root, path=path,
         actor_key=actor, display_name=by,
       )
-    except project_mutations.TooLargeToKeep as exc:
-      raise _too_large_to_keep(exc.path) from None
     except project_mutations.TooManyToKeep as exc:
       raise HTTPException(status_code=409, detail={
         "code": "too_many_to_keep",
@@ -3401,10 +3390,19 @@ async def delete_project_file(
                    "Delete smaller folders inside it, or ask the project owner to delete it. Nothing was changed.",
         "path": exc.path,
       }) from None
-    if target.exists():
-      # A file in it changed meanwhile: that edit stays, and so does the folder.
-      _publish_landed(db, project.id, outcomes)
-      return {"ok": True}
+    if removal.remaining:
+      # Something in it changed or was added meanwhile, or could not be
+      # removed: that stays, and so does the folder. Only the files removed
+      # are published as removed.
+      _publish_landed(db, project.id, removal.outcomes)
+      removed = sum(outcome.result == project_mutations.APPLIED for outcome in removal.outcomes)
+      raise HTTPException(status_code=409, detail={
+        "code": "folder_partly_deleted",
+        "message": f"{path} was only partly deleted: {removed} {'file' if removed == 1 else 'files'} in it "
+                   f"{'was' if removed == 1 else 'were'} deleted, but it still holds "
+                   f"{', '.join(removal.remaining)}, which changed or appeared meanwhile or could not be removed.",
+        "path": path, "remaining": removal.remaining, "removed": removed,
+      })
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded. The
     # broadcast names the folder once rather than every file in it.

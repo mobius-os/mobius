@@ -59,6 +59,7 @@ log = logging.getLogger(__name__)
 
 STORE_DIRNAME = "project-versions"
 LOCK_NAME = ".lock"
+ASIDE_DIRNAME = "aside"
 # Long enough that a version replaced without a record naming it (a direct
 # write, a file that predates this store) is no longer the base of any edit
 # still on its way.
@@ -150,6 +151,29 @@ def keep_file(project_id: str, target: Path) -> str | None:
   return keep(project_id, content)
 
 
+def holds(project_id: str, revision: str) -> bool:
+  """Whether this version is kept (a file too large to keep never is)."""
+  return workspace_files.REVISION_RE.fullmatch(revision) is not None and _blob_path(project_id, revision).is_file()
+
+
+def set_aside(project_id: str, target: Path, txn_id: str, index: int) -> Path:
+  """Link a file too large to keep beside the store (``ASIDE_DIRNAME``):
+  while a changeset replacing it lands, this is the copy put back should the
+  changeset fail. A hard link copies nothing, and the original keeps its
+  bytes and mode. Raises ``OSError`` before anything changes when it cannot
+  be linked. The changeset removes its folder once settled; ``sweep``
+  removes one a crash left behind."""
+  folder = _project_dir(project_id) / ASIDE_DIRNAME / txn_id
+  folder.mkdir(parents=True, exist_ok=True)
+  aside = folder / str(index)
+  os.link(target, aside)
+  return aside
+
+
+def drop_aside(project_id: str, txn_id: str) -> None:
+  shutil.rmtree(_project_dir(project_id) / ASIDE_DIRNAME / txn_id, ignore_errors=True)
+
+
 def read(project_id: str, revision: str | None) -> bytes | None:
   """One kept version, or None when it was never kept (or no longer is)."""
   if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
@@ -222,7 +246,12 @@ def sweep(*, now: float | None = None) -> SweepResult:
           shutil.rmtree(project_dir, ignore_errors=True)
           removed_projects += 1
         continue
+      for aside in (project_dir / ASIDE_DIRNAME).glob("*"):
+        if aside.stat().st_mtime < cutoff:
+          shutil.rmtree(aside, ignore_errors=True)
       for blob in project_dir.glob("*/*"):
+        if blob.parent.name == ASIDE_DIRNAME:
+          continue
         name = blob.name
         # An interrupted keep leaves only its temp file; it names nothing.
         temp = storage_io.is_atomic_write_temp_name(name)
