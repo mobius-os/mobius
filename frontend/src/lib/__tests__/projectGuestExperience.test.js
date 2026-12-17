@@ -242,7 +242,9 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
   const values = new Map(Object.entries(stored).map(([key, value]) => [key, JSON.stringify(value)]))
   const listeners = new Map()
   const addresses = []
-  const page = { values, listeners, addresses }
+  const timers = new Map()
+  const documentListeners = new Map()
+  const page = { values, listeners, addresses, timers, documentListeners }
   const saved = Object.fromEntries(['window', 'document', '__shareSession', '__sharePage'].map(name => [name, globalThis[name]]))
   const savedStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const share = {
@@ -261,6 +263,8 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     addEventListener: (type, fn) => listeners.set(type, fn),
     removeEventListener: type => listeners.delete(type),
     setTimeout() {},
+    setInterval: (fn, ms) => { const handle = timers.size + 1; timers.set(handle, { fn, ms }); return handle },
+    clearInterval: handle => timers.delete(handle),
   }
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: {
     get length() { return values.size },
@@ -269,7 +273,12 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key),
   } })
-  globalThis.document = { getElementById: () => null }
+  globalThis.document = {
+    getElementById: () => null,
+    visibilityState: 'visible',
+    addEventListener: (type, fn) => documentListeners.set(type, fn),
+    removeEventListener: type => documentListeners.delete(type),
+  }
   const view = renderHook(() => ProjectShare())
   return {
     ...page, share, view,
@@ -314,6 +323,49 @@ test('while the owner’s Möbius can’t renew the pass, the guest works on wit
     assert.deepEqual(page.kept(), { token: 'member-pass' })
     assert.deepEqual(page.share.passes, ['member-pass'])
   } finally {
+    page.close()
+  }
+})
+
+test('a tab left open for days renews its pass a day after the last renewal', async () => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
+  let issued = 0
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass', invite: 'digest' } },
+    session: { renew: async id => { globalThis.__shareSession.renewed.push(id); issued += 1; return ok({ access_token: `pass-${issued}` }) } },
+  })
+  try {
+    await flush()
+    assert.deepEqual(page.share.passes, ['member-pass', 'pass-1'])
+    const [{ fn: hourly, ms }] = [...page.timers.values()]
+    assert.equal(ms, 60 * 60 * 1000)
+
+    // Within the day, neither the hourly check nor coming back renews.
+    now += 23 * 60 * 60 * 1000
+    await hourly()
+    await page.documentListeners.get('visibilitychange')()
+    assert.equal(page.share.renewed.length, 1)
+
+    // A day on, a hidden tab waits; coming back to it renews.
+    now += 2 * 60 * 60 * 1000
+    globalThis.document.visibilityState = 'hidden'
+    await hourly()
+    assert.equal(page.share.renewed.length, 1)
+    globalThis.document.visibilityState = 'visible'
+    await page.documentListeners.get('visibilitychange')()
+    assert.equal(page.share.renewed.length, 2)
+    assert.deepEqual(page.share.passes, ['member-pass', 'pass-1', 'pass-2'])
+    assert.deepEqual(page.kept(), { token: 'pass-2', invite: 'digest' })
+
+    // Once the session ends, nothing is renewed any more.
+    page.listeners.get('mobius:ephemeral-auth-expired')()
+    await flush()
+    assert.equal(page.timers.size, 0)
+    assert.equal(page.documentListeners.size, 0)
+  } finally {
+    Date.now = realNow
     page.close()
   }
 })
@@ -405,7 +457,7 @@ test('leaving asks first, then ends the membership on the server and forgets the
     await exit.onClick()
     assert.deepEqual(page.share.asked, [{
       title: 'Leave this project?',
-      message: 'You’ll need a new invitation to come back.',
+      message: 'You’ll need a new invitation to come back. Chats you haven’t shared are deleted.',
       confirmLabel: 'Leave',
       tone: 'danger',
     }])

@@ -74,6 +74,14 @@ def leave_project(
   db: Session = Depends(get_db),
 ):
   """The member leaves: their membership ends here exactly as if the owner
-  removed them, on every device they used."""
-  end_project_membership(db, project_id, project_member(db, project_id, principal, "viewer"))
+  removed them, on every device they used. That holds while the project is
+  deleted too, so recovering it does not bring them back."""
+  member = db.get(models.ProjectMember, principal.member_id) if principal.member_id else None
+  if member is None:
+    raise HTTPException(403, "Only a project member can do this.")
+  # The session names one project (``get_project_principal`` checked the
+  # membership is live there); another stays as unknown as it is elsewhere.
+  if principal.project_id != project_id:
+    raise HTTPException(404, "Project not found.")
+  end_project_membership(db, project_id, member)
   return Response(status_code=204)

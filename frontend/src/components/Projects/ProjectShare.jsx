@@ -36,6 +36,11 @@ function adoptHandedAccess(projectId) {
   } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
 
+// A tab left open for days renews its pass too: a day after the last
+// renewal, checked hourly and whenever the guest comes back to the tab.
+const RENEW_AFTER_MS = 24 * 60 * 60 * 1000
+const RENEW_CHECK_MS = 60 * 60 * 1000
+
 // The pass for this visit: a fresh one while the membership lasts, the same
 // one while the owner's Möbius can't renew it, or '' once the session has
 // ended (the request layer has then reported it).
@@ -95,7 +100,7 @@ export default function ProjectShare() {
   const pass = useRef({ projectId: '', token: '' })
 
   function begin(id, token) {
-    pass.current = { projectId: id, token }
+    pass.current = { projectId: id, token, since: Date.now() }
     setEphemeralAuthSession(token, null)
   }
 
@@ -130,6 +135,27 @@ export default function ProjectShare() {
     releaseSplash()
     return () => { cancelled = true }
   }, [initialProjectId])
+
+  useEffect(() => {
+    if (phase !== 'workspace') return undefined
+    let renewing = false
+    async function refresh() {
+      const { projectId: id, token, since } = pass.current
+      if (renewing || !token || document.visibilityState === 'hidden' || Date.now() - since < RENEW_AFTER_MS) return
+      renewing = true
+      const fresh = await renewedPass(id, token)
+      renewing = false
+      if (!fresh || pass.current.token !== token) return
+      replaceGuestToken(id, token, fresh)
+      begin(id, fresh)
+    }
+    const timer = window.setInterval(refresh, RENEW_CHECK_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [phase])
 
   useEffect(() => {
     const expired = () => {
@@ -179,16 +205,14 @@ export default function ProjectShare() {
   async function leave() {
     if (!(await confirmDialog({
       title: 'Leave this project?',
-      message: 'You’ll need a new invitation to come back.',
+      message: 'You’ll need a new invitation to come back. Chats you haven’t shared are deleted.',
       confirmLabel: 'Leave',
       tone: 'danger',
     }))) return
     const { projectId: id, token } = pass.current
     for (;;) {
       try {
-        const response = await api.projects.leaveProject(id)
-        // 404: the project itself is gone, so there is nothing left to leave.
-        if (response.ok || response.status === 404) break
+        if ((await api.projects.leaveProject(id)).ok) break
       } catch (cause) {
         // Already ended; the request layer has shown that.
         if (cause?.message === 'EMBED_AUTH_EXPIRED') return

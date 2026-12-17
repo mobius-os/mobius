@@ -367,3 +367,21 @@ def test_leaving_refuses_a_cross_site_request(client, auth):
   refused = _leave(client, project["id"], {**guest, "Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})
   assert refused.status_code == 403
   assert client.get(f"/api/projects/{project['id']}", headers=guest).status_code == 200
+
+
+def test_a_deleted_project_renews_no_session_but_its_guest_can_still_leave(client, auth, db):
+  project = _project(client, auth)
+  _row, secret = _invite(client, auth, project["id"])
+  session, guest = _redeem(client, secret)
+  db.get(models.Project, project["id"]).deleted_at = now_naive_utc()
+  db.commit()
+
+  # No fresh session for a deleted project, so a kept one runs out.
+  assert _renew(client, project["id"], guest).status_code == 404
+  assert _leave(client, project["id"], guest).status_code == 204
+  # Recovering the project does not bring back someone who left.
+  db.get(models.Project, project["id"]).deleted_at = None
+  db.commit()
+  db.expire_all()
+  assert db.get(models.ProjectMember, session["member_id"]).revoked_at is not None
+  assert client.get(f"/api/projects/{project['id']}", headers=guest).status_code == 401
