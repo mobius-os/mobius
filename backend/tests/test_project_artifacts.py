@@ -820,6 +820,38 @@ def test_legacy_filename_does_not_block_project_build_or_results(client, auth, d
   )
 
 
+@pytest.mark.parametrize("failure", ["folder", "file"])
+def test_a_partial_source_tree_has_no_fingerprint(tmp_path, monkeypatch, failure):
+  folder = tmp_path / "styles"
+  folder.mkdir()
+  source = folder / "base.css"
+  source.write_text("body {}")
+  before = project_builders.source_fingerprint(tmp_path)
+  assert before is not None
+
+  with monkeypatch.context() as patch:
+    if failure == "folder":
+      scandir = os.scandir
+
+      def list_folder(path):
+        if Path(path) == folder:
+          raise PermissionError
+        return scandir(path)
+
+      patch.setattr(os, "scandir", list_folder)
+    else:
+      lstat = Path.lstat
+
+      def stat_file(path):
+        if path == source:
+          raise PermissionError
+        return lstat(path)
+
+      patch.setattr(Path, "lstat", stat_file)
+    assert project_builders.source_fingerprint(tmp_path) is None
+  assert project_builders.source_fingerprint(tmp_path) == before
+
+
 def test_source_fingerprint_ignores_build_outputs_and_git(tmp_path):
   (tmp_path / "main.tex").write_text("x")
   before = project_builders.source_fingerprint(tmp_path)

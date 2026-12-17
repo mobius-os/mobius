@@ -339,7 +339,13 @@ def source_fingerprint(root: Path) -> str | None:
   """
   digest = hashlib.sha256()
   count = 0
-  for dirpath, dirnames, filenames in os.walk(root):
+  complete = True
+
+  def unreadable(_error: OSError) -> None:
+    nonlocal complete
+    complete = False
+
+  for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
     base = Path(dirpath)
     dirnames[:] = sorted(
       name for name in dirnames
@@ -351,7 +357,7 @@ def source_fingerprint(root: Path) -> str | None:
       try:
         info = path.lstat()
       except OSError:
-        continue
+        return None
       if not stat.S_ISREG(info.st_mode):
         continue
       count += 1
@@ -362,7 +368,7 @@ def source_fingerprint(root: Path) -> str | None:
       # surrogate escapes. Hash those original bytes, just like UTF-8 names.
       digest.update(os.fsencode(rel))
       digest.update(f"\0{info.st_size}\0{info.st_mtime_ns}\n".encode())
-  return digest.hexdigest()
+  return digest.hexdigest() if complete else None
 
 
 def is_out_of_date(entry: dict[str, Any], current: str | None) -> bool:
