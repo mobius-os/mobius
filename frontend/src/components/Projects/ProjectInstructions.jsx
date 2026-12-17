@@ -410,8 +410,8 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
           <span>
             <strong>This project came from someone else, with its own instructions, memory or skills.</strong>
             <small>{isOwner
-              ? 'Agents don’t use them until you turn them on, because someone else wrote them. You can read them in Files first.'
-              : 'Agents don’t use them until the project owner turns them on.'}</small>
+              ? 'Möbius doesn’t give them to agents until you turn them on, because someone else wrote them. You can read them in Files first. If Claude’s own skill loading is on, Claude can still find them in the files.'
+              : 'Möbius doesn’t give them to agents until the project owner turns them on.'}</small>
           </span>
           {isOwner && <button type="button" className="knowledge__primary" disabled={reviewBusy} onClick={async () => {
             setReviewBusy(true); setReviewError('')
