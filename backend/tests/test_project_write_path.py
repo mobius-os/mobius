@@ -373,6 +373,12 @@ def _disk_room(monkeypatch, room: bool):
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: room)
 
 
+def _member_id(db, project_id) -> str:
+  member = db.query(models.ProjectMember).filter_by(project_id=project_id).one()
+  db.rollback()
+  return member.id
+
+
 def _counted(project_id) -> dict:
   from app.config import get_settings
   path = Path(get_settings().data_dir) / "project-knowledge" / project_id / "member-bytes.json"
@@ -519,6 +525,8 @@ def test_a_members_typing_refused_for_room_stays_in_the_session(client, auth, db
   asyncio.run(text_sessions._write_checkpoint(session))
   assert (root / "notes.txt").read_text() == "one\n"
   assert session.checkpoint_revision == _rev("one\n")
+  assert session.held["code"] == "storage_low"
+  assert session.authors  # still pending
 
 
 def test_a_full_disk_answers_with_a_clear_error_and_puts_the_file_back(client, auth, db, monkeypatch):
@@ -538,6 +546,43 @@ def test_a_full_disk_answers_with_a_clear_error_and_puts_the_file_back(client, a
     assert refused.json()["detail"]["code"] == "disk_full"
     assert "out of disk space" in refused.json()["detail"]["message"]
   assert (root / "notes.txt").read_text() == "one\n"
+
+
+def test_a_full_database_answers_as_a_full_disk_and_promises_nothing_it_cannot_confirm(client, auth, db, monkeypatch):
+  """SQLite refusing the change row (``SQLITE_FULL``) is a full disk too. The
+  answer does not claim nothing was saved: putting the file back can itself
+  fail for room."""
+  import sqlite3
+  from sqlalchemy.exc import OperationalError
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def database_full(*_args, **_kwargs):
+    error = sqlite3.OperationalError("database or disk is full")
+    error.sqlite_errorcode = sqlite3.SQLITE_FULL
+    raise OperationalError("INSERT INTO project_changes", {}, error)
+
+  def no_room_to_put_back(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", database_full)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 507, refused.text
+  assert refused.json()["detail"]["code"] == "disk_full"
+  assert "nothing was saved" not in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "one\n"
+  # Put back cannot allocate either: still the same honest answer, not a 500.
+  monkeypatch.setattr(project_writes.storage_io, "atomic_write", no_room_to_put_back)
+  monkeypatch.setattr(project_writes, "_expose", lambda write, target, source: target.write_bytes(write.content))
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 507, refused.text
+  assert "could not be saved" in refused.json()["detail"]["message"]
 
 
 def test_a_changeset_cannot_wipe_what_members_added_by_rewriting_a_file_within_it(client, auth, db, monkeypatch):
@@ -584,3 +629,65 @@ def test_a_members_edit_brought_back_after_a_clash_is_counted(client, auth, db, 
   assert restored.status_code == 200, restored.text
   assert (root / "notes.txt").read_text() == mine
   assert sum(_counted(project_id).values()) >= 100
+
+
+def test_a_failed_change_leaves_every_members_count_as_it_was(client, auth, db, monkeypatch):
+  """The count moves with the change: what a change adds is charged before
+  it lands and what it frees only once it has, so a removal, growth or move
+  that fails gives no member's bytes away."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  assert _counted(project_id) == {"a.txt": 200}
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  stores = []
+  real_store = project_member_storage._store
+  monkeypatch.setattr(project_member_storage, "_store", lambda *args: (stores.append(args[1]), real_store(*args)))
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="a.txt", content=None, base_revision=_rev("y" * 200)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  # A removal stores nothing before it lands.
+  assert stores == []
+  assert (root / "a.txt").exists() and _counted(project_id) == {"a.txt": 200}
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert _counted(project_id) == {"a.txt": 200}
+  monkeypatch.undo()
+  _disk_room(monkeypatch, True)
+  # A move whose record fails after the file moved: the count is where the file is.
+  from app.routes import projects as project_routes
+  monkeypatch.setattr(project_routes, "_record_project_change", fail)
+  with pytest.raises(RuntimeError):
+    client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "b.txt"})
+  assert (root / "b.txt").exists()
+  assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"b.txt": 200}
+
+
+def test_member_writes_landing_together_share_one_free_space_budget(client, auth, db, monkeypatch):
+  """Admission holds what a write puts on the volume (the file and its kept
+  versions) until it has landed, across every project: two writes cannot
+  each pass on the same free space."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  free_above_reserve = 1000
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
+  # A new 400-byte file needs room for itself and its kept version.
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
+    json={"content": "y" * 600, "expected_revision": None},
+  ).status_code == 413
+  _save(client, mo, project_id, "new.txt", "y" * 400, None)
+  with project_member_storage.reserved("member:other", 600):
+    with pytest.raises(project_member_storage.StorageRefused):
+      with project_member_storage.reserved("member:another", 500):
+        pass
+    with project_member_storage.reserved("owner", 10_000):
+      pass  # the owner is not held to it
+  with project_member_storage.reserved("member:another", 500):
+    pass
+  assert project_member_storage._reserved == 0
+

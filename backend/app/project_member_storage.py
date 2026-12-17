@@ -5,9 +5,11 @@ assistants) write onto her Möbius's disk. Two limits hold what they add; the
 owner and her agents are held to neither:
 
 - ``MEMBER_DISK_RESERVE_BYTES``: nothing a member adds may leave the data
-  volume with less than this free (``has_room_for``). A shared project's
-  builds are held to it too (``project_builders``): a member may have written
-  what they build.
+  volume with less than this free (``reserved``). What a write needs is held
+  from admission until it has landed, together with every other member write
+  still landing, in any project, so concurrent writes cannot each pass on the
+  same free space. A shared project's builds are held to the reserve too
+  (``project_builders``): a member may have written what they build.
 - ``MEMBER_PROJECT_MAX_BYTES``: what members have added to one project.
 
 What members added is counted per file, beside the project's other private
@@ -18,7 +20,10 @@ counts for more than its size now: whoever removes or shrinks a file, by any
 route, gives that room back. A move takes the count along. The write path
 (``project_mutations.apply_changes``), "bring mine back"
 (``edit_clashes.bring_back``) and the move route (``routes.projects``) keep
-the count, under the project's source lock.
+the count around the change itself (``counted``, ``moving``), under the
+project's source lock: what a change adds is charged before it lands and
+what it frees is given back once it has, so a change that fails part way
+never leaves a member's bytes uncounted.
 
 Not counted: build output, which every build replaces and members' results
 bound (``project_builders.MEMBER_RESULTS_MAX``), and versions kept outside the
@@ -28,12 +33,14 @@ to the free-space reserve.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import shutil
 import stat
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,27 +67,53 @@ class StorageRefused(Exception):
     self.code, self.message = code, message
 
 
-def has_room_for(needed: int, *, disk_usage: Callable[[str | Path], Any] = shutil.disk_usage) -> bool:
-  """Whether ``needed`` more bytes still leave ``MEMBER_DISK_RESERVE_BYTES``
-  free on the data volume. A volume that cannot be measured counts as room:
-  nothing is refused on a guess, and a write that truly does not fit still
-  fails on its own."""
+def room_above_reserve(*, disk_usage: Callable[[str | Path], Any] = shutil.disk_usage) -> int | None:
+  """How many bytes may still be written before less than
+  ``MEMBER_DISK_RESERVE_BYTES`` is free on the data volume (below zero when
+  less already is); None when the volume cannot be measured."""
   try:
     free = disk_usage(get_settings().data_dir).free
   except OSError:
-    return True
-  return free - needed >= MEMBER_DISK_RESERVE_BYTES
+    return None
+  return free - MEMBER_DISK_RESERVE_BYTES
 
 
-def refuse_without_room(actor_key: str, needed: int) -> None:
-  """Raise ``StorageRefused`` when a member's ``needed`` new bytes would
-  leave less than the reserve free."""
-  if actor_key.startswith("member:") and needed > 0 and not has_room_for(needed):
-    raise StorageRefused(
-      "storage_low",
-      "This Möbius is low on disk space, so it is not taking new content from collaborators. "
-      "Ask the project owner to free some space, then try again.",
-    )
+def has_room_for(needed: int, *, disk_usage: Callable[[str | Path], Any] = shutil.disk_usage) -> bool:
+  """Whether ``needed`` more bytes still leave the reserve free. A volume
+  that cannot be measured counts as room: nothing is refused on a guess, and
+  a write that truly does not fit still fails on its own."""
+  room = room_above_reserve(disk_usage=disk_usage)
+  return room is None or needed <= room
+
+
+# Bytes admitted members' writes may still be putting on the volume (one
+# server process writes every project).
+_reserved = 0
+_reserving = threading.Lock()
+
+
+@contextlib.contextmanager
+def reserved(actor_key: str, needed: int) -> Iterator[None]:
+  """Hold ``needed`` bytes of the volume for a member's write while it
+  lands. Refused (``StorageRefused``) when they, with every member write
+  still landing, would leave less than the reserve free."""
+  global _reserved
+  if not actor_key.startswith("member:") or needed <= 0:
+    yield
+    return
+  with _reserving:
+    if not has_room_for(_reserved + needed):
+      raise StorageRefused(
+        "storage_low",
+        "This Möbius is low on disk space, so it is not taking new content from collaborators. "
+        "Ask the project owner to free some space, then try again.",
+      )
+    _reserved += needed
+  try:
+    yield
+  finally:
+    with _reserving:
+      _reserved -= needed
 
 
 def _counts_path(project_id: str) -> Path:
@@ -104,6 +137,16 @@ def _store(project_id: str, counts: dict[str, int]) -> None:
   storage_io.atomic_write(_counts_path(project_id), json.dumps(counts, sort_keys=True), mode=0o600)
 
 
+def _give_back(project_id: str, counts: dict[str, int]) -> None:
+  """Store counts no higher than the stored ones. A failure only leaves
+  more counted than members hold, which removing files repairs (no file
+  counts for more than its size), so it does not fail the change."""
+  try:
+    _store(project_id, counts)
+  except OSError:
+    log.warning("could not store what members added to project %s", project_id)
+
+
 def _size(root: Path, path: str) -> int:
   """The bytes of the regular file at ``path`` now; nothing else holds any."""
   try:
@@ -118,17 +161,22 @@ def _as_files_stand(root: Path, stored: dict[str, int]) -> dict[str, int]:
   return {path: count for path, count in counts.items() if count > 0}
 
 
-def count_changeset(project_id: str, root: Path, actor_key: str, writes: Sequence[project_writes.Write]) -> None:
-  """Count one changeset just before it lands, under the project's source
-  lock. A member's is refused (``StorageRefused``) when it would leave less
-  than the reserve free or take what members added to the project past
-  ``MEMBER_PROJECT_MAX_BYTES``. A removal always passes, so members can make
-  room, and past the limit so does an edit that adds nothing. Should the
-  changeset then fail to land, still no file counts for more than it holds."""
+def _landing_bytes(root: Path, writes: Sequence[project_writes.Write]) -> int:
+  """At most what landing ``writes`` puts on the volume before it frees
+  anything: for each write, its version kept and the file written, and the
+  version it replaces kept (``project_writes.land_many``). Removals free
+  room, so members can always make some."""
+  return sum(
+    2 * len(write.content) + _size(root, write.moves_from or write.path)
+    for write in writes if not write.deletes
+  )
+
+
+def _counts_after(
+  root: Path, actor_key: str, writes: Sequence[project_writes.Write], before: dict[str, int],
+) -> dict[str, int]:
+  """What members will have added to each file once ``writes`` land."""
   by_member = actor_key.startswith("member:")
-  refuse_without_room(actor_key, sum(len(write.content) for write in writes if not write.deletes))
-  stored = _stored(project_id)
-  before = _as_files_stand(root, stored)
   after = dict(before)
   # Sizes as the changeset leaves them, write by write: a later write to a
   # path this changeset already removed, moved or wrote replaces that, not
@@ -147,31 +195,58 @@ def count_changeset(project_id: str, root: Path, actor_key: str, writes: Sequenc
     now = max(0, min(had + (size - replaced if by_member else 0), size))
     if now:
       after[write.path] = now
-  total = sum(after.values())
-  if by_member and total > MEMBER_PROJECT_MAX_BYTES and total > sum(before.values()):
-    limit = MEMBER_PROJECT_MAX_BYTES
-    amount = f"{limit / GIB:g} GB" if limit >= GIB else f"{max(limit // MIB, 1)} MB"
-    raise StorageRefused(
-      "project_storage_limit",
-      f"Collaborators have added {amount} to this project, the most they can. "
-      "Remove files you no longer need, or ask the project owner to make room.",
-    )
-  if after != stored:
-    _store(project_id, after)
+  return after
 
 
-def follow_move(project_id: str, source: str, dest: str) -> None:
-  """A file or folder moved from ``source`` to ``dest``: what members added
-  to it moves along."""
+@contextlib.contextmanager
+def counted(project_id: str, root: Path, actor_key: str, writes: Sequence[project_writes.Write]) -> Iterator[None]:
+  """Admit and count one changeset around its landing, under the project's
+  source lock. A member's is refused (``StorageRefused``) when it would
+  leave less than the reserve free (``reserved``) or take what members
+  added to the project past ``MEMBER_PROJECT_MAX_BYTES``. A removal always
+  passes, so members can make room, and past the limit so does an edit that
+  adds nothing. What it adds is stored before it lands, and what it frees
+  only once it has: should it fail, every count stands as it was."""
+  with reserved(actor_key, _landing_bytes(root, writes)):
+    stored = _stored(project_id)
+    before = _as_files_stand(root, stored)
+    after = _counts_after(root, actor_key, writes, before)
+    total = sum(after.values())
+    if actor_key.startswith("member:") and total > MEMBER_PROJECT_MAX_BYTES and total > sum(before.values()):
+      limit = MEMBER_PROJECT_MAX_BYTES
+      amount = f"{limit / GIB:g} GB" if limit >= GIB else f"{max(limit // MIB, 1)} MB"
+      raise StorageRefused(
+        "project_storage_limit",
+        f"Collaborators have added {amount} to this project, the most they can. "
+        "Remove files you no longer need, or ask the project owner to make room.",
+      )
+    charged = {path: max(after.get(path, 0), stored.get(path, 0)) for path in after.keys() | stored.keys()}
+    if charged != stored:
+      _store(project_id, charged)
+    try:
+      yield
+    except BaseException:
+      if charged != stored:
+        _give_back(project_id, stored)
+      raise
+    if after != charged:
+      _give_back(project_id, after)
+
+
+@contextlib.contextmanager
+def moving(project_id: str, source: str, dest: str) -> Iterator[None]:
+  """Around moving a file or folder from ``source`` to ``dest``: what
+  members added to it is counted under both paths while it moves, then
+  under ``dest`` only. Should the move fail part way, both stay: whichever
+  path then holds the file keeps its count, and the other counts nothing."""
   stored = _stored(project_id)
   moved = {
     (dest + path[len(source):] if path == source or path.startswith(source + "/") else path): count
     for path, count in stored.items()
   }
   if moved == stored:
+    yield
     return
-  try:
-    _store(project_id, moved)
-  except OSError:
-    # The move stands; what members added to it no longer counts.
-    log.warning("could not move what members added along with %s in project %s", source, project_id)
+  _store(project_id, {**stored, **moved})
+  yield
+  _give_back(project_id, moved)

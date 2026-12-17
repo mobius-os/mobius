@@ -474,6 +474,21 @@ test('a push refused for good hands its typing to the ordinary save', () => {
   assert.deepEqual([handoff.reason, handoff.pending, handoff.base, handoff.text], ['refused', true, 'one\ntwo\n', 'xone\ntwo\n'])
 })
 
+test('a session whose typing the server holds hands it back as unsaved, on the text the file last took', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  assert.equal(server.text.toString(), 'xone\ntwo\n') // confirmed, but the file never took it
+  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.', base: 'one\ntwo\n' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.deepEqual(
+    [handoff.reason, handoff.pending, handoff.base, handoff.text, handoff.message],
+    ['held', true, 'one\ntwo\n', 'xone\ntwo\n', 'No room.'],
+  )
+})
+
 test('a deleted file ends co-editing, handing back its typing', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)

@@ -45,9 +45,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import (
-  file_checks, fs_locks, project_member_storage, project_versions, project_writes, settled, workspace_files,
-)
+from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -149,7 +147,7 @@ def apply_changes(
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order. ``builds=False``: an agent's step mid-turn,
   whose results rebuild only when its turn ends (``project_writes.land_many``)."""
-  from app import edit_clashes
+  from app import edit_clashes, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
@@ -239,8 +237,8 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
-  project_member_storage.count_changeset(project_id, root, actor_key, writes)
-  landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  with project_member_storage.counted(project_id, root, actor_key, writes):
+    landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:

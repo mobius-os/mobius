@@ -1239,7 +1239,7 @@ def _website_build(client, auth, project, monkeypatch, room):
   whether the data volume has room each time it is asked."""
   ran = []
 
-  async def builder(*, root, source, output_dir, log_path):
+  async def builder(*, root, source, output_dir, log_path, room=None):
     ran.append(source)
     (output_dir / source).write_text((root / source).read_text())
 
@@ -1310,3 +1310,17 @@ def test_a_shared_build_is_stopped_when_the_disk_runs_low(monkeypatch, tmp_path)
     ))
 
   assert time.monotonic() - begun < 10
+
+
+def test_a_shared_app_builds_copy_of_the_project_stops_at_the_room_it_has(tmp_path):
+  """The in-process builder's copy is bounded before it writes, not only
+  checked after: a file that would take it past the room above the reserve
+  is never copied."""
+  root, out = tmp_path / "project", tmp_path / "out"
+  (root / "src").mkdir(parents=True)
+  (root / "a.txt").write_bytes(b"a" * 100)
+  (root / "src" / "big.bin").write_bytes(b"b" * 1000)
+  with pytest.raises(RuntimeError, match="low on disk space"):
+    project_builders._copy_project_sources(root, out, room=500)
+  assert not (out / "src" / "big.bin").exists()
+  assert project_builders._copy_project_sources(root, tmp_path / "all", room=2000) == 2

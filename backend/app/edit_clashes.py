@@ -308,7 +308,7 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
       return []
     # The write, the settled note and any clash or note it causes are one
     # recoverable operation (see project_writes).
-    from app import project_member_storage, project_writes
+    from app import project_writes
     older = (replaced_actor, replaced_by, replaced_at)
     if lands_as_clash:
       # A clash of its own: the version it replaces, then this one.
@@ -321,11 +321,16 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
       display_name=by, clash=spec, restores_clash_id=clash_id,
     )
-    # A member's edit brought back is held to the room members are given,
-    # as any of their writes is (``project_member_storage.StorageRefused``).
-    await settled.run_settled(project_member_storage.count_changeset, project_id, root, actor, [write])
-    landed = await settled.run_settled(project_writes.land, write)
+    landed = await settled.run_settled(_land_counted, write)
   return [change_id for change_id in (landed.move_change_id, landed.change_id) if change_id is not None]
+
+
+def _land_counted(write):
+  """Land a brought-back edit. A member's is held to the room members are
+  given, as any of their writes is (``project_member_storage.counted``)."""
+  from app import project_member_storage, project_writes
+  with project_member_storage.counted(write.project_id, write.root, write.actor_key, [write]):
+    return project_writes.land(write)
 
 
 def _revision(content: bytes | None) -> str | None:

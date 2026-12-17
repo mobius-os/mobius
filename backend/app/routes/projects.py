@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 import subprocess
 import uuid
@@ -23,7 +24,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -703,21 +704,27 @@ def _require_save_precondition(
     raise workspace_files.revision_required(path)
 
 
-DISK_FULL = "This Möbius is out of disk space, so nothing was saved. Free some space, then try again."
+# It promises nothing about what the files now hold: putting back what a
+# failed write had written can itself need room (``project_writes._put_back``).
+DISK_FULL = "This Möbius is out of disk space, so this could not be saved. Once some space is free, try again."
 
 
 @contextlib.contextmanager
 def _storage_refusals():
   """A write refused for room says why: a member's write past the room
   members are given (413, ``project_member_storage.StorageRefused``), or any write
-  the full data volume refused (507), rather than an opaque server error.
-  The write path puts back whatever it had written (``project_writes``)."""
+  the full data volume refused, its files or the database (507), rather than
+  an opaque server error."""
   try:
     yield
   except project_member_storage.StorageRefused as exc:
     raise HTTPException(413, {"code": exc.code, "message": exc.message}) from None
   except OSError as exc:
     if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+      raise
+    raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+  except OperationalError as exc:
+    if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
       raise
     raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
 
@@ -3339,9 +3346,8 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  with _storage_refusals():
-    # Kept outside the folder: held to the free-space reserve, not counted.
-    project_member_storage.refuse_without_room(_change_actor(principal)[0], len(content))
+  # Kept outside the folder: held to the free-space reserve, not counted.
+  with _storage_refusals(), project_member_storage.reserved(_change_actor(principal)[0], len(content)):
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
@@ -3437,28 +3443,28 @@ async def move_project_path(
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(dest)
-    try:
-      os.replace(source, dest)
-    except OSError as exc:
-      raise HTTPException(409, "Could not move the path.") from exc
-    try:
-      revision = workspace_files.file_revision(dest)
-    except OSError:
-      revision = None  # moved, but unreadable: recorded with no known revision
-    # Recorded under the lock, so the direct-edit watcher
-    # (``project_direct_edits``) never sees the move unrecorded.
-    project.updated_at = now_naive_utc()
-    change = _record_project_change(
-      db, project, principal, kind="path_moved",
-      path=dest.relative_to(root).as_posix(),
-      prior_path=source.relative_to(root).as_posix(),
-      revision=revision,
-    )
-    db.commit()
-    project_member_storage.follow_move(
+    with _storage_refusals(), project_member_storage.moving(
       str(project.id), source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
-    )
+    ):
+      make_parent_folders(dest)
+      try:
+        os.replace(source, dest)
+      except OSError as exc:
+        raise HTTPException(409, "Could not move the path.") from exc
+      try:
+        revision = workspace_files.file_revision(dest)
+      except OSError:
+        revision = None  # moved, but unreadable: recorded with no known revision
+      # Recorded under the lock, so the direct-edit watcher
+      # (``project_direct_edits``) never sees the move unrecorded.
+      project.updated_at = now_naive_utc()
+      change = _record_project_change(
+        db, project, principal, kind="path_moved",
+        path=dest.relative_to(root).as_posix(),
+        prior_path=source.relative_to(root).as_posix(),
+        revision=revision,
+      )
+      db.commit()
   _publish_project_change(project.id, change)
   return {
     "ok": True,

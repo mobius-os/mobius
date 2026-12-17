@@ -33,6 +33,13 @@ Line breaks: editors hold lines joined by "\\n". A file using one other style
 ("\\r\\n" or "\\r") is held that way and written back in its own style; a file
 mixing styles is held exactly as it is (``to_session``).
 
+A checkpoint the write path refuses (a member's typing it will not take
+as it stands; its routes say why) leaves the session held (``_hold``): the
+typing stays stored and pending, never marked as written, and is tried again
+every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
+editing together, keeping the text as unsaved typing, and no new typing is
+stored until a checkpoint lands.
+
 After a restart a session is rebuilt from its last checkpoint and the
 changes stored after it, then checkpointed again. Stored changes are kept
 (``UPDATE_LOG_KEEP``) so an editor that was disconnected can catch up; one
@@ -214,6 +221,9 @@ class Session:
   closed: bool = False  # unloaded or failed: open editors must reconnect
   client_actors: dict = field(default_factory=dict)  # editor label -> its person
   task: asyncio.Task | None = None
+  # The ``held`` message while the write path refuses the session's text
+  # (``_hold``); None once a checkpoint lands.
+  held: dict | None = None
 
   @property
   def key(self) -> tuple[str, str]:
@@ -458,8 +468,8 @@ def _end_all(session: Session, code: int) -> None:
 class PushResult:
   accepted: bool
   version: int
-  # "client" or "too_large" when refused as such: the editor stops editing
-  # together and saves its typing the ordinary way.
+  # "client", "too_large" or "held" when refused as such: the editor stops
+  # editing together and saves its typing the ordinary way.
   refused: str | None = None
 
 
@@ -484,6 +494,8 @@ async def push(session: Session, version: int, updates: list, actor_key: str, di
   async with session.lock:
     if session.closed:
       raise SessionClosed()
+    if session.held is not None:
+      return PushResult(False, session.version, refused="held")
     if version != session.version:
       return PushResult(False, session.version)
     for update in updates:
@@ -597,10 +609,10 @@ async def _write_checkpoint(session: Session) -> None:
       changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision)],
       check_author=False,
     )
-  except project_member_storage.StorageRefused:
-    # A member's typing past the room members are given stays in the
-    # session, as text too large for the file does; a later checkpoint
-    # writes it once there is room.
+  except project_member_storage.StorageRefused as exc:
+    # A member's typing past the room members are given: held, for a later
+    # checkpoint once there is room.
+    await _hold(session, exc.code, exc.message)
     return
   if outcome.result == pm.REFUSED:
     return
@@ -619,12 +631,30 @@ async def _write_checkpoint(session: Session) -> None:
     return
   landed, session.line_break = to_session(landed_bytes.decode("utf-8"))
   session.checkpoint_revision = landed_revision
-  session.authors, session.dirty_since = {}, None
+  session.authors, session.dirty_since, session.held = {}, None, None
   if outcome.change_id is not None:
     session.own_changes.add(outcome.change_id)
   if landed != session.text:
     await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
+
+
+async def _hold(session: Session, code: str, message: str) -> None:
+  """The write path refused the session's text (``code``, ``message``, as
+  its routes word it). Nothing of the typing is marked as written: it stays
+  stored after the last checkpoint, for the next try (``_tend`` waits
+  ``CHECKPOINT_MAX_S``) and for recovery. Every open editor, and any that
+  joins, is sent ``held`` with the text the file last took (``base``): it
+  stops editing together and keeps its text as unsaved typing on that base,
+  which its ordinary save then answers for. ``push`` stores no new typing
+  meanwhile, so the pending history stays bounded."""
+  base = await asyncio.to_thread(project_versions.read, session.project_id, session.checkpoint_revision)
+  session.held = {
+    "type": "held", "code": code, "message": message,
+    "base": to_session(base.decode("utf-8", errors="replace"))[0] if base is not None else "",
+  }
+  session.dirty_since = time.monotonic()
+  _broadcast(session, session.held)
 
 
 def _publish(project_id: str, outcome) -> None:
@@ -769,7 +799,7 @@ async def _tend(session: Session) -> None:
           return
         now = time.monotonic()
         if session.authors and (
-          now - session.last_change >= CHECKPOINT_QUIET_S
+          (session.held is None and now - session.last_change >= CHECKPOINT_QUIET_S)
           or (session.dirty_since is not None and now - session.dirty_since >= CHECKPOINT_MAX_S)
         ):
           async with session.lock:
@@ -923,7 +953,8 @@ async def recover_unsaved() -> int:
 
 async def _recover_file(project_id: str, root: Path, path: str) -> bool:
   """Write one file's accepted typing that no session holds, unless a
-  session is open on it now (that session writes it). True when it wrote."""
+  session is open on it now (that session writes it). True when it wrote;
+  typing the write path refused (``_hold``) stays pending for a later pass."""
   key = (project_id, path)
   async with _key_lock(key):
     if key in _sessions:
@@ -931,8 +962,8 @@ async def _recover_file(project_id: str, root: Path, path: str) -> bool:
     session = await settled.run_settled(_load, project_id, root, path)
     async with session.lock:
       await _checkpoint(session)
-    if session.checkpoint_version < session.version:
+    if session.held is None and session.checkpoint_version < session.version:
       # Only outside changes taken in (already in the file): note them as held.
       await settled.run_settled(_save_checkpoint, session)
   _drop_key_lock(key)
-  return True
+  return session.held is None

@@ -794,18 +794,31 @@ def _provider_script_env(
 
 
 def _copy_project_sources(
-  root: Path, output_dir: Path, *, excluded_dirs: frozenset[str] = frozenset(),
+  root: Path, output_dir: Path, *, excluded_dirs: frozenset[str] = frozenset(), room: int | None = None,
 ) -> int:
   """Copy preview assets without repository metadata, prior outputs, symlink
   targets or anything the project's ``.gitignore`` leaves out.
 
   The output is served to everyone who may open the result, members
   included, so a git-ignored folder (a project's held-back answers, local
-  secrets) must never ride along into it.
+  secrets) must never ride along into it. With ``room``, a file that would
+  take the copy past that many bytes stops it before it is written.
   """
   from app.project_scan import IgnoreRules
 
   rules = IgnoreRules.for_root(root)
+  left = room
+
+  def take(source) -> None:
+    nonlocal left
+    if left is not None:
+      left -= os.lstat(source).st_size
+      if left < 0:
+        raise RuntimeError(LOW_DISK_BUILD)
+
+  def copy(source, dest, *, follow_symlinks=True):
+    take(source)
+    return shutil.copy2(source, dest, follow_symlinks=follow_symlinks)
 
   def ignored(path: Path) -> bool:
     rel = path.relative_to(root).as_posix()
@@ -832,6 +845,7 @@ def _copy_project_sources(
         child,
         dest,
         symlinks=True,
+        copy_function=copy,
         ignore=lambda directory, names: [
           name for name in names
           if (
@@ -843,18 +857,21 @@ def _copy_project_sources(
         ],
       )
     else:
+      take(child)
       shutil.copyfile(child, dest, follow_symlinks=False)
     copied += 1
   return copied
 
 
 async def build_app(
-  *, root: Path, source: str, output_dir: Path, log_path: Path,
+  *, root: Path, source: str, output_dir: Path, log_path: Path, room: int | None = None,
 ) -> None:
-  """Build an inert app-source preview with the same compiler as installed apps."""
+  """Build an inert app-source preview with the same compiler as installed
+  apps. ``room``: the bytes its copy of the project may take (a shared
+  project's build, held to the free-space reserve)."""
   from app.compiler import CompileError, compile_jsx
 
-  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}))
+  copied = _copy_project_sources(root, output_dir, excluded_dirs=frozenset({"node_modules"}), room=room)
   _write_log(log_path, f"Building App: copied {copied} source entries for preview.\n")
   # Compile from the confined copy, never from a symlink back into owner data.
   fd, entry_name = tempfile.mkstemp(prefix="mobius-preview-", suffix=".jsx", dir=output_dir)
@@ -1073,8 +1090,14 @@ async def run_build(project_id: str, artifact_id: str) -> None:
           builder = BUILDERS.get(builder_name)
           if builder is None:
             raise RuntimeError(f"unknown builder: {builder_name}")
+          # A shared project's in-process build writes no more than the room
+          # above the reserve (``project_member_storage``); the checks
+          # around it stay as a second line.
+          bounded = {}
+          if confined:
+            bounded["room"] = await asyncio.to_thread(project_member_storage.room_above_reserve)  # unsettled: read-only (free disk space)
           await builder(
-            root=root, source=source, output_dir=staged, log_path=log_path,
+            root=root, source=source, output_dir=staged, log_path=log_path, **bounded,
           )
         # A process the build left running keeps its write grant on the
         # wrapper, so it could swap ``output`` for a link after any check made

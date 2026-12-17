@@ -295,6 +295,43 @@ def test_a_save_from_elsewhere_combines_with_typing_not_yet_written(live, auth, 
   assert _file(client, auth, project) == "ONE\nmiddle\nLAST\n"
 
 
+def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_room(live, auth, db, monkeypatch):
+  """A member's checkpoint refused for room holds the session: its editors
+  are told, no new typing is stored, and recovery while the disk is low
+  neither writes the typing nor marks it written; once there is room, it
+  lands."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    held = _until(mo, "held")
+    assert (held["code"], held["base"]) == ("storage_low", "one\ntwo\n")
+    _push(mo, 1, [4, [3, "Two"], 1], "mo-1")
+    assert _until(mo, "push-result")["refused"] == "held"
+
+  async def _crash():
+    for session in list(text_sessions._sessions.values()):
+      session.task.cancel()
+    text_sessions._sessions.clear()
+
+  client.portal.call(_crash)
+  assert client.portal.call(text_sessions.recover_unsaved) == 0
+  assert _file(client, auth, project) == "one\ntwo\n"
+  assert db.get(models.TextSessionCheckpoint, (project, "n.txt")).version == 0
+  db.rollback()
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
+  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  assert _file(client, auth, project) == "one\nTWO\n"
+
+
 def test_people_taking_turns_are_credited_one_checkpoint_each(live, auth, monkeypatch):
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 3)  # Mo's turn comes before it
   monkeypatch.setattr(text_sessions, "TURN_GAP_S", 0.2)
