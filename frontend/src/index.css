@@ -365,6 +365,12 @@ textarea:focus-visible {
 
 :root {
   --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Motion durations: micro for a press, hover, toggle or icon swap; ui for a
+     sheet, dialog, tab or expand; reveal for a first screen, once. New motion
+     reads these instead of typing a number. */
+  --m-dur-micro: 160ms;
+  --m-dur-ui: 320ms;
+  --m-dur-reveal: 700ms;
 }
 
 /* A card's action button, sized like the question block's Submit: drawn

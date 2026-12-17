@@ -106,13 +106,8 @@
   border: 0; border-radius: 9px; color: var(--muted); background: transparent; font: inherit; font-size: 12.5px; cursor: pointer;
 }
 .project-new__imports > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
-.project-new__primary {
-  min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 18px;
-  border: 0; border-radius: 11px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; margin-left: auto;
-}
-.project-new__primary:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
-.project-new__primary:disabled { opacity: .5; cursor: default; }
+/* The dialog's main action is ui/Button (lg), pushed to the trailing edge. */
+.project-new__primary { margin-left: auto; }
 .project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-new__summary { display: grid; gap: 10px; justify-items: start; }

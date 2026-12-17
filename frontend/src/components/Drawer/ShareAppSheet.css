@@ -160,53 +160,16 @@
   margin-top: 18px;
 }
 
-.sas__btn {
-  min-height: 44px;
-  flex: 1;
-  padding: 10px 14px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  font: inherit;
-  font-size: 13px;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-.sas__btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.sas__btn--primary {
-  border-color: var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  background: var(--btn-fill, var(--surface-2));
-  color: var(--text);
-}
-
-.sas__btn--secondary {
-  border-color: var(--border);
-  background: transparent;
-  color: var(--text);
-  font-weight: 500;
-}
+/* Buttons are ui/Button; the sheet shares the row between them and lets the
+   quiet Stop keep its own width. A busy button waits instead of refusing. */
+.sas__btn { flex: 1; }
 
 .sas__btn--quiet {
   flex: 0 0 auto;
-  border-color: transparent;
-  background: transparent;
   color: var(--muted);
 }
 
-.sas__btn--danger {
-  border-color: var(--danger-fill);
-  background: var(--danger-fill);
-  color: var(--accent-fg);
-}
-
-.sas__btn:disabled {
-  cursor: wait;
-  opacity: 0.65;
-}
+.sas__btn:disabled { cursor: wait; }
 
 .sas__status {
   margin: 12px 0 0;
