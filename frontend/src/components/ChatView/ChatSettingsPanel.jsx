@@ -541,7 +541,9 @@ export default function ChatSettingsPanel({
     && draftModel !== effective?.model
   )
 
-  const hiddenIds = useMemo(() => prefs?.hidden_ids || [], [prefs?.hidden_ids])
+  // Closing the popover unmounts this panel. Revealing choices never edits preferences.
+  const [revealedProvider, setRevealedProvider] = useState(null)
+  const hiddenIds = recoveryOnly && revealedProvider === provider ? null : prefs?.hidden_ids
   const providerOrder = useMemo(
     () => recoveryOnly ? [provider] : providerOrderFor(registry),
     [recoveryOnly, provider, registry],
@@ -582,6 +584,8 @@ export default function ChatSettingsPanel({
   ), [providerOrder, displayedByProvider, availability.configuredProviders, draftProvider, draftModel, prefs?.recent_ids])
 
   const currentProviderConfigured = availability.configuredProviders.has(draftProvider)
+  const needsChoice = dataReady && (recoveryOnly ? currentProviderConfigured : !selectedModel)
+  const emptyRecovery = needsChoice && recoveryOnly && orderedRows.length === 0
   const currentProviderLabel = providerInfoFor(draftProvider, providerStatusQuery.data).label
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
@@ -689,7 +693,21 @@ export default function ChatSettingsPanel({
             </span>
           </div>
       )}
-      {dataReady && (recoveryOnly ? currentProviderConfigured : !selectedModel) && (
+      {emptyRecovery && (
+        <div className="csp__availability-warning" role="status">
+          {catalogProviders(registry)?.[provider]?.length > 0 ? (
+            <>
+              <span>All models are hidden. Your settings won’t change.</span>
+              <button type="button" onClick={() => setRevealedProvider(provider)}>
+                Show hidden models
+              </button>
+            </>
+          ) : (
+            <span>No models available. Open {currentProviderLabel} to add a model.</span>
+          )}
+        </div>
+      )}
+      {needsChoice && !emptyRecovery && (
         <div className="csp__selection-required" role="status" aria-live="polite">
           Choose a model before sending your message.
         </div>
