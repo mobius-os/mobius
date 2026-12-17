@@ -1513,6 +1513,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			conflictContext = JSON.parse(encoded);
 		}
 		const prev = await cacheGet(path);
+		throwIfAborted(opts.signal);
 		const ver = nextVer();
 		await cachePut(path, data, kind, contentType, ver);
 		let queued;
@@ -1625,7 +1626,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			contentType = opts.contentType || value.type || "application/octet-stream";
 		}
 		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return {
+			const hasIdb = await hasIndexedDb();
+			throwIfAborted(opts.signal);
+			if (!hasIdb) return {
 				direct: true,
 				sent: await writeDirect(path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
@@ -1634,6 +1637,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				})
 			};
 			return writeLocal(path, value, kind, contentType, {
+				signal: opts.signal,
 				ifMatch: opts.ifMatch,
 				ifNoneMatch: opts.ifNoneMatch,
 				conflictContext: opts.conflictContext

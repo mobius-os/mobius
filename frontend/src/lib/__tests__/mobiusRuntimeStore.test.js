@@ -1217,6 +1217,37 @@ test('legacy set() keeps an exact {synced}/{queued} shape over a dead-lettered w
   assert.equal(await s.pendingCount(), 0)
 })
 
+test('a cancelled save waiting behind another edit cannot supersede the queued value', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  const controller = new AbortController()
+  const first = s.durableWrite('note.json', { n: 1 })
+  const second = s.durableWrite('note.json', { n: 2 }, { signal: controller.signal })
+  controller.abort()
+  await assert.rejects(second, { name: 'AbortError' })
+  assert.equal((await first).durability, 'queued')
+  assert.deepEqual(await s.get('note.json'), { n: 1 })
+  server.setOnline(true)
+  await s._drain()
+  assert.deepEqual(server.serverValue('note.json'), { n: 1 })
+})
+
+test('a cancelled save does not dispatch after waiting for storage availability', async () => {
+  const { server } = freshEnv()
+  const controller = new AbortController()
+  globalThis.indexedDB = {
+    open() {
+      controller.abort()
+      throw new DOMException('unavailable', 'InvalidStateError')
+    },
+  }
+  const s = await newStorage()
+  const write = s.durableWrite('cancelled.json', { n: 1 }, { signal: controller.signal })
+  await assert.rejects(write, { name: 'AbortError' })
+  assert.equal(server.serverHas('cancelled.json'), false)
+})
+
 test('durableWrite resolves synced only after an accepted server write', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
