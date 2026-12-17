@@ -124,14 +124,14 @@ def _read_all_records() -> list[dict[str, Any]]:
   path = _store_path()
   records: list[dict[str, Any]] = []
   try:
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("rb") as f:
       for line in f:
         line = line.strip()
         if not line:
           continue
         try:
-          rec = json.loads(line)
-        except json.JSONDecodeError:
+          rec = json.loads(line.decode("utf-8"))
+        except ValueError:  # Invalid UTF-8 or JSON on this line only.
           continue
         if isinstance(rec, dict) and isinstance(rec.get("id"), str):
           records.append(rec)
@@ -169,8 +169,13 @@ def _append(record: dict[str, Any]) -> None:
   line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
   with _write_lock:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-      f.write(line + "\n")
+    with path.open("a+b") as f:
+      # Preserve the tail, but never let a torn write consume the next record.
+      if f.tell():
+        f.seek(-1, 2)
+        if f.read(1) != b"\n":
+          line = "\n" + line
+      f.write((line + "\n").encode("utf-8"))
       f.flush()
 
 

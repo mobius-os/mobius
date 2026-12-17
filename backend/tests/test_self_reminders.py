@@ -144,6 +144,28 @@ def test_cancel_unknown_id_raises():
     self_reminders.cancel("does-not-exist")
 
 
+@pytest.mark.parametrize("tail", [b'{"id":', b'{"note":"\xe2\x82', b''])
+def test_append_after_interrupted_line_preserves_both_reminders(tail):
+  first = self_reminders.enqueue("a", "first", due_at=2, now=0)
+  path = self_reminders._store_path()
+  original = path.read_bytes()
+  interrupted = original + tail if tail else original.rstrip(b"\n")
+  path.write_bytes(interrupted)
+
+  second = self_reminders.enqueue("a", "second", due_at=3, now=0)
+
+  assert path.read_bytes().startswith(interrupted)
+  assert self_reminders.list_due(now=3) == [first, second]
+
+
+def test_cancel_after_interrupted_line_stays_cancelled():
+  reminder = self_reminders.enqueue("a", "later", due_at=3, now=0)
+  with self_reminders._store_path().open("ab") as f:
+    f.write(b'{"unfinished":')
+  self_reminders.cancel(reminder["id"])
+  assert self_reminders.list_pending() == []
+
+
 def test_store_is_append_only():
   rec = self_reminders.enqueue("c", "n", due_at=1100, now=1000)
   self_reminders.mark_done(rec["id"])
