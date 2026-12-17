@@ -1,6 +1,6 @@
 /* A project member's way in: they land in a ready chat that greets them as a
-   new Möbius chat does, untouched blanks stay off their list, and leaving
-   asks first. */
+   new Möbius chat does, untouched blanks stay off their list, their pass
+   outlives the tab, and leaving asks first and ends the membership. */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
@@ -43,9 +43,13 @@ const hooks = shimHooksFor({
   },
   '/components/Projects/ProjectShare.jsx': {
     '../../api/client.js': `export const BASE = ''
-      export const api = {}
-      export async function jsonOrThrow() {}
-      export function setEphemeralAuthSession() {}
+      export const api = { projects: {
+        renewMemberAccess: id => globalThis.__shareSession.renew(id),
+        leaveProject: id => globalThis.__shareSession.leave(id),
+        redeemInvite: payload => globalThis.__shareSession.redeem(payload),
+      } }
+      export async function jsonOrThrow(response) { return response.json() }
+      export function setEphemeralAuthSession(token) { globalThis.__shareSession.passes.push(token) }
       export function clearEphemeralAuthSession() { globalThis.__shareSession.cleared += 1 }`,
     '../../lib/confirmDialog.js': 'export function confirmDialog(options) { return globalThis.__shareSession.confirm(options) }',
     './SharedProjectWorkspace.jsx': 'export default function SharedProjectWorkspace() { return null }',
@@ -60,6 +64,7 @@ const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDens
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
 const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { inviteDigest } = await vite.ssrLoadModule('/src/lib/projectGuestSession.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 const openChatEmbed = await chatEmbedDriver(vite)
@@ -218,59 +223,262 @@ test('a project’s chat opens as a project’s, so its frame greets and reads a
   }
 })
 
-test('leaving a link-shared project asks first: the invitation opened once', async () => {
-  const stored = new Map([['mobius:project-session:project-9', 'member-pass']])
-  const session = { cleared: 0, asked: [], answer: false }
-  session.confirm = async options => { session.asked.push(options); return session.answer }
-  const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, __shareSession: undefined }
-  globalThis.__shareSession = session
+// The shared project page in a browser: its storage, listeners and the
+// owner's Möbius answers are stand-ins each test sets.
+const SESSION_KEY = 'mobius:project-session:project-9'
+const ok = body => ({ ok: true, status: 200, json: async () => body })
+const ended = async () => {
+  // As the request layer does when the owner's Möbius refuses the pass.
+  await null
+  globalThis.__sharePage.listeners.get('mobius:ephemeral-auth-expired')?.()
+  throw new Error('EMBED_AUTH_EXPIRED')
+}
+// Until the page's asynchronous steps (a digest, a request) have settled.
+async function settle(done) {
+  for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
+}
+
+function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {} } = {}) {
+  const values = new Map(Object.entries(stored).map(([key, value]) => [key, JSON.stringify(value)]))
+  const listeners = new Map()
+  const addresses = []
+  const page = { values, listeners, addresses }
+  const saved = Object.fromEntries(['window', 'document', '__shareSession', '__sharePage'].map(name => [name, globalThis[name]]))
+  const savedStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const share = {
+    cleared: 0, passes: [], asked: [], answers: [], renewed: [], left: [],
+    confirm: async options => { share.asked.push(options); return share.answers.shift() ?? false },
+    renew: async id => { share.renewed.push(id); return ok({ access_token: 'fresh-pass' }) },
+    leave: async id => { share.left.push(id); return { ok: true, status: 204 } },
+    redeem: async () => { throw new Error('no invitation') },
+    ...session,
+  }
+  globalThis.__shareSession = share
+  globalThis.__sharePage = page
   globalThis.window = {
-    location: { pathname: '/shared/project/project-9', hash: '', search: '' },
-    history: { replaceState() {} },
-    addEventListener() {},
-    removeEventListener() {},
+    location: { pathname: path, hash, search: '' },
+    history: { replaceState: (_state, _title, url) => addresses.push(url) },
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: type => listeners.delete(type),
     setTimeout() {},
   }
-  globalThis.sessionStorage = {
-    getItem: key => stored.get(key) ?? null,
-    setItem: (key, value) => stored.set(key, value),
-    removeItem: key => stored.delete(key),
-  }
-  const document = globalThis.document
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: {
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } })
   globalThis.document = { getElementById: () => null }
   const view = renderHook(() => ProjectShare())
+  return {
+    ...page, share, view,
+    all: () => elementsOf(view.result.current),
+    workspace: () => elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace'),
+    endedScreen: () => elementsOf(view.result.current).some(element => element.props.children === 'This session has ended'),
+    kept: () => (values.has(SESSION_KEY) ? JSON.parse(values.get(SESSION_KEY)) : null),
+    close() {
+      view.unmount()
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete globalThis[name]
+        else globalThis[name] = value
+      }
+      if (savedStorage) Object.defineProperty(globalThis, 'localStorage', savedStorage)
+      else delete globalThis.localStorage
+    },
+  }
+}
+
+test('a link guest’s pass outlives the tab: reopening the page renews it for this browser', async () => {
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass', invite: 'digest' } } })
   try {
-    const workspace = () => elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace')
-    const exit = workspace().props.exit
+    await flush()
+    assert.deepEqual(page.share.renewed, ['project-9'])
+    assert.ok(page.workspace())
+    assert.deepEqual(page.kept(), { token: 'fresh-pass', invite: 'digest' })
+    // Requests go out with the kept pass, then with the fresh one.
+    assert.deepEqual(page.share.passes, ['member-pass', 'fresh-pass'])
+  } finally {
+    page.close()
+  }
+})
+
+test('while the owner’s Möbius can’t renew the pass, the guest works on with the one they have', async () => {
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: { renew: async () => { throw new TypeError('Failed to fetch') } },
+  })
+  try {
+    await flush()
+    assert.ok(page.workspace())
+    assert.deepEqual(page.kept(), { token: 'member-pass' })
+    assert.deepEqual(page.share.passes, ['member-pass'])
+  } finally {
+    page.close()
+  }
+})
+
+test('a pass that was revoked or ran out ends the session and is forgotten', async () => {
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: { renew: async () => ended() },
+  })
+  try {
+    await flush()
+    assert.equal(page.workspace(), undefined)
+    assert.ok(page.endedScreen())
+    assert.equal(page.kept(), null)
+  } finally {
+    page.close()
+  }
+})
+
+test('with no pass kept for the project, the page says the session has ended', async () => {
+  const page = openSharePage({ stored: { 'mobius:project-session:project-10': { token: 'another-projects-pass' } } })
+  try {
+    await flush()
+    assert.ok(page.endedScreen())
+    assert.deepEqual(page.share.renewed, [])
+    assert.deepEqual(page.share.passes, [])
+  } finally {
+    page.close()
+  }
+})
+
+test('joining keeps the pass for this browser, with only a digest of the spent invitation', async () => {
+  const secret = 'invitation-secret-0123456789abcdef'
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${secret}`,
+    session: { redeem: async payload => ok({ access_token: 'member-pass', project: { id: 'project-9' }, echoed: payload }) },
+  })
+  try {
+    await settle(() => page.all().some(element => element.type === 'input'))
+    const input = page.all().find(element => element.type === 'input')
+    input.props.onChange({ target: { value: 'Sam' } })
+    await page.all().find(element => element.type === 'form').props.onSubmit({ preventDefault() {} })
+    await flush()
+    assert.ok(page.workspace())
+    assert.deepEqual(page.kept(), { token: 'member-pass', invite: await inviteDigest(secret) })
+    assert.equal(page.values.get(SESSION_KEY).includes(secret), false)
+    assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+  } finally {
+    page.close()
+  }
+})
+
+test('opening the spent invitation again in the same browser returns to its project', async () => {
+  const secret = 'invitation-secret-0123456789abcdef'
+  const page = openSharePage({
+    path: '/project-invite', hash: `#${secret}`,
+    stored: { [SESSION_KEY]: { token: 'member-pass', invite: await inviteDigest(secret) } },
+  })
+  try {
+    await settle(() => page.workspace())
+    assert.deepEqual(page.addresses, ['/shared/project/project-9'])
+    assert.deepEqual(page.share.renewed, ['project-9'])
+    assert.equal(page.workspace().props.projectId, 'project-9')
+  } finally {
+    page.close()
+  }
+  // Another invitation is not mistaken for it.
+  const other = openSharePage({
+    path: '/project-invite', hash: '#a-different-invitation-0123456789',
+    stored: { [SESSION_KEY]: { token: 'member-pass', invite: await inviteDigest(secret) } },
+  })
+  try {
+    await settle(() => other.all().some(element => element.type === 'form'))
+    assert.ok(other.all().some(element => element.type === 'form'))
+    assert.deepEqual(other.share.renewed, [])
+  } finally {
+    other.close()
+  }
+})
+
+test('leaving asks first, then ends the membership on the server and forgets the pass', async () => {
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
+  try {
+    await flush()
+    const exit = page.workspace().props.exit
     assert.equal(exit.label, 'Leave')
 
     // Kept: nothing is let go.
     await exit.onClick()
-    assert.deepEqual(session.asked, [{
+    assert.deepEqual(page.share.asked, [{
       title: 'Leave this project?',
       message: 'You’ll need a new invitation to come back.',
       confirmLabel: 'Leave',
       tone: 'danger',
     }])
-    assert.ok(workspace())
-    assert.equal(stored.has('mobius:project-session:project-9'), true)
-    assert.equal(session.cleared, 0)
+    assert.deepEqual(page.share.left, [])
+    assert.ok(page.workspace())
+    assert.ok(page.kept())
+    assert.equal(page.share.cleared, 0)
 
-    // Confirmed: the pass is dropped and the session ends.
-    session.answer = true
+    // Confirmed: the owner's Möbius ends the membership, then the pass goes.
+    page.share.answers.push(true)
     await exit.onClick()
     await flush()
-    assert.equal(session.asked.length, 2)
-    assert.equal(stored.has('mobius:project-session:project-9'), false)
-    assert.equal(session.cleared, 1)
-    assert.equal(workspace(), undefined)
-    assert.ok(elementsOf(view.result.current).some(element => element.props.children === 'This session has ended'))
+    assert.deepEqual(page.share.left, ['project-9'])
+    assert.equal(page.kept(), null)
+    assert.equal(page.share.cleared, 1)
+    assert.equal(page.workspace(), undefined)
+    assert.ok(page.endedScreen())
   } finally {
-    view.unmount()
-    for (const [name, value] of Object.entries({ ...saved, document })) {
-      if (value === undefined) delete globalThis[name]
-      else globalThis[name] = value
+    page.close()
+  }
+})
+
+test('when leaving can’t reach the owner’s Möbius, the guest stays and may try again', async () => {
+  let reachable = false
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: {
+      leave: async id => {
+        if (!reachable) throw new TypeError('Failed to fetch')
+        page.share.left.push(id)
+        return { ok: true, status: 204 }
+      },
+    },
+  })
+  try {
+    await flush()
+    // Leave, then decline to try again: still a member, pass kept.
+    page.share.answers.push(true, false)
+    await page.workspace().props.exit.onClick()
+    assert.equal(page.share.asked[1].title, 'Couldn’t leave the project')
+    assert.ok(page.workspace())
+    assert.deepEqual(page.kept(), { token: 'fresh-pass' })
+    assert.equal(page.share.cleared, 0)
+
+    // Leave, it fails, try again once it's back.
+    page.share.confirm = async options => {
+      page.share.asked.push(options)
+      if (options.title === 'Couldn’t leave the project') reachable = true
+      return true
     }
+    await page.workspace().props.exit.onClick()
+    assert.deepEqual(page.share.left, ['project-9'])
+    assert.equal(page.kept(), null)
+    assert.ok(page.endedScreen())
+  } finally {
+    page.close()
+  }
+})
+
+test('leaving a session that already ended just shows that it ended', async () => {
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: { leave: async () => ended() },
+  })
+  try {
+    await flush()
+    page.share.answers.push(true)
+    await page.workspace().props.exit.onClick()
+    assert.equal(page.share.asked.length, 1)
+    assert.equal(page.kept(), null)
+    assert.ok(page.endedScreen())
+  } finally {
+    page.close()
   }
 })
 
@@ -285,31 +493,20 @@ test('unsaved Knowledge text is held by file, replaced on each report, and forgo
 })
 
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
-  const stored = new Map([['mobius:project-session:project-9', 'member-pass']])
-  const listeners = new Map()
-  const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
-  globalThis.__shareSession = { cleared: 0, confirm: async () => false }
-  globalThis.window = {
-    location: { pathname: '/shared/project/project-9', hash: '', search: '' },
-    history: { replaceState() {} },
-    addEventListener: (type, fn) => listeners.set(type, fn),
-    removeEventListener: type => listeners.delete(type),
-    setTimeout() {},
-  }
-  globalThis.sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) }
-  globalThis.document = { getElementById: () => null }
-  // The guest's Knowledge editor holds an unsaved draft when access is revoked.
-  reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
-  const view = renderHook(() => ProjectShare())
+  const page = openSharePage({ stored: { [SESSION_KEY]: { token: 'member-pass' } } })
   try {
-    const all = () => elementsOf(view.result.current)
-    assert.ok(all().some(element => element.type?.name === 'SharedProjectWorkspace'))
+    await flush()
+    // The guest's Knowledge editor holds an unsaved draft when access is revoked.
+    reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+    const { all, listeners, view } = page
+    assert.ok(page.workspace())
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
     // The workspace goes, and with it the editor's report.
     reportUnsavedKnowledge('guest-editor', [])
     view.rerender()
-    assert.equal(all().some(element => element.type?.name === 'SharedProjectWorkspace'), false)
+    assert.equal(page.workspace(), undefined)
+    assert.equal(page.kept(), null)
     const rescue = all().find(element => element.type === UnsavedTextToCopy)
     assert.deepEqual(rescue.props.drafts, [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
     // Every request that meets the ended session reports it; a later report,
@@ -325,7 +522,6 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     assert.match(markup, /This session has ended|Your unsaved text/)
     assert.match(markup, /<textarea[^>]*readOnly=""[^>]*>my unsaved rules<\/textarea>|readonly/i)
   } finally {
-    view.unmount()
-    Object.assign(globalThis, saved)
+    page.close()
   }
 })

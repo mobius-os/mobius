@@ -1,0 +1,94 @@
+/* A project member's pass is kept per project in this browser, and only the
+   pass a tab holds is ever renewed or forgotten by it. */
+import test, { afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  forgetGuestSession, guestSession, inviteDigest, keepGuestSession, projectForInvite, replaceGuestToken,
+} from '../projectGuestSession.js'
+
+function memoryStorage(entries = []) {
+  const values = new Map(entries)
+  return {
+    values,
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  }
+}
+
+const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+afterEach(() => {
+  if (saved) Object.defineProperty(globalThis, 'localStorage', saved)
+  else delete globalThis.localStorage
+})
+
+function useStorage(storage) {
+  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+  return storage
+}
+
+test('a pass is kept per project and survives in browser storage, not the tab', () => {
+  const storage = useStorage(memoryStorage())
+  keepGuestSession('project-9', { token: 'pass-a', invite: 'digest-a' })
+  keepGuestSession('project-10', { token: 'pass-b' })
+  assert.deepEqual(guestSession('project-9'), { token: 'pass-a', invite: 'digest-a' })
+  assert.deepEqual(guestSession('project-10'), { token: 'pass-b' })
+  assert.equal(guestSession('project-11'), null)
+  assert.deepEqual([...storage.values.keys()].sort(), ['mobius:project-session:project-10', 'mobius:project-session:project-9'])
+})
+
+test('a damaged or empty entry reads as no pass', () => {
+  useStorage(memoryStorage([
+    ['mobius:project-session:bad-json', '{not json'],
+    ['mobius:project-session:no-token', '{"invite":"x"}'],
+    ['mobius:project-session:legacy-string', 'a-bare-token'],
+  ]))
+  for (const projectId of ['bad-json', 'no-token', 'legacy-string']) assert.equal(guestSession(projectId), null)
+})
+
+test('a renewal or ending touches only the pass this tab holds', () => {
+  const storage = useStorage(memoryStorage())
+  keepGuestSession('project-9', { token: 'old-pass', invite: 'digest-a' })
+  replaceGuestToken('project-9', 'old-pass', 'fresh-pass')
+  assert.deepEqual(guestSession('project-9'), { token: 'fresh-pass', invite: 'digest-a' })
+
+  // Another tab joined again meanwhile: this tab's late answers leave it alone.
+  keepGuestSession('project-9', { token: 'other-tab-pass', invite: 'digest-b' })
+  replaceGuestToken('project-9', 'fresh-pass', 'late-renewal')
+  forgetGuestSession('project-9', 'fresh-pass')
+  assert.deepEqual(guestSession('project-9'), { token: 'other-tab-pass', invite: 'digest-b' })
+
+  forgetGuestSession('project-9', 'other-tab-pass')
+  assert.equal(guestSession('project-9'), null)
+  assert.equal(storage.values.size, 0)
+  // Nothing held: nothing to forget, nothing created.
+  forgetGuestSession('', '')
+  replaceGuestToken('project-9', '', 'fresh')
+  assert.equal(storage.values.size, 0)
+})
+
+test('a spent invitation is recognised by its digest, never by the secret itself', async () => {
+  const storage = useStorage(memoryStorage([['unrelated', 'x']]))
+  const secret = 'spent-invitation-secret-0123456789'
+  const digest = await inviteDigest(secret)
+  assert.match(digest, /^[0-9a-f]{64}$/)
+  assert.notEqual(digest, await inviteDigest(`${secret}x`))
+  keepGuestSession('project-9', { token: 'pass', invite: digest })
+  assert.equal([...storage.values.values()].some(value => value.includes(secret)), false)
+  assert.equal(projectForInvite(digest), 'project-9')
+  assert.equal(projectForInvite(await inviteDigest('another-invitation-secret-000')), '')
+  assert.equal(projectForInvite(''), '')
+})
+
+test('blocked browser storage leaves the tab working with nothing kept', () => {
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true, get() { throw new Error('SecurityError') },
+  })
+  keepGuestSession('project-9', { token: 'pass' })
+  assert.equal(guestSession('project-9'), null)
+  assert.equal(projectForInvite('digest'), '')
+  replaceGuestToken('project-9', 'pass', 'fresh')
+  forgetGuestSession('project-9', 'pass')
+})

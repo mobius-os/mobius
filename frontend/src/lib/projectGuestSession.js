@@ -1,0 +1,70 @@
+/* A project member's pass in this browser (`ProjectShare.jsx`), kept per
+   project so that closing or reloading the tab, or the phone discarding it,
+   does not lock them out of a link that works only once.
+
+   It lives in localStorage, like the owner's own sign-in (`api/client.js`):
+   readable by this origin only, and sent only as a Bearer header, never as
+   an ambient cookie. The server confines it to one project and one
+   membership, renews it while they keep coming back, and voids every copy
+   at once when they leave or the owner removes them
+   (`routes/project_member_access.py`). */
+
+const PREFIX = 'mobius:project-session:'
+
+function storage() {
+  // Blocked storage (some private modes) throws on access: the tab then
+  // works as long as it stays open.
+  try { return globalThis.localStorage || null } catch { return null }
+}
+
+// `{ token, invite? }`, or null when this browser holds no pass for it.
+export function guestSession(projectId) {
+  try {
+    const session = JSON.parse(storage()?.getItem(PREFIX + projectId) || 'null')
+    return typeof session?.token === 'string' && session.token ? session : null
+  } catch {
+    return null
+  }
+}
+
+export function keepGuestSession(projectId, session) {
+  try { storage()?.setItem(PREFIX + projectId, JSON.stringify(session)) } catch { /* the tab stays usable */ }
+}
+
+// Both act only while this browser still holds `token` for the project, so
+// an answer about an older pass, from this tab or another, never replaces or
+// drops a newer one.
+export function replaceGuestToken(projectId, token, next) {
+  const session = guestSession(projectId)
+  if (token && next && session?.token === token) keepGuestSession(projectId, { ...session, token: next })
+}
+
+export function forgetGuestSession(projectId, token) {
+  if (!token || guestSession(projectId)?.token !== token) return
+  try { storage()?.removeItem(PREFIX + projectId) } catch { /* nothing kept */ }
+}
+
+// The invitation's secret is spent once redeemed; only its digest is kept,
+// to recognise the same link when it is opened again.
+export async function inviteDigest(secret) {
+  try {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret))
+    return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return ''
+  }
+}
+
+// The project an invitation already opened in this browser, or ''.
+export function projectForInvite(digest) {
+  const store = storage()
+  if (!digest || !store) return ''
+  try {
+    for (let index = 0; index < store.length; index += 1) {
+      const key = store.key(index)
+      const projectId = key?.startsWith(PREFIX) ? key.slice(PREFIX.length) : ''
+      if (projectId && guestSession(projectId)?.invite === digest) return projectId
+    }
+  } catch { /* nothing to find */ }
+  return ''
+}

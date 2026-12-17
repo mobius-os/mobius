@@ -2029,7 +2029,16 @@ def revoke_project_member(
   ).first()
   if member is None:
     raise HTTPException(404, "Project member not found.")
+  end_project_membership(db, project_id, member)
+  return Response(status_code=204)
+
+
+def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> None:
+  """End one membership, whether the owner removed the person or they left
+  (``project_member_access``). From a synchronous route."""
   member.revoked_at = now_naive_utc()
+  # Every token the membership was ever given, renewals included, stops
+  # working at once (``deps.resolve_project_principal``).
   member.token_epoch += 1
   db.commit()
   # Their open change streams check access when woken, and close now; so
@@ -2040,12 +2049,11 @@ def revoke_project_member(
   from app.routes.project_documents import recheck_access
   recheck_access(project_id)
   # Their open chats end with their membership (deps.chat_embed_embedder_live).
-  _retire_member_chats(member_id, removed=True)
+  _retire_member_chats(str(member.id), removed=True)
   # The project may have just become private. It stays confined until the
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
-  return Response(status_code=204)
 
 
 @router.post(

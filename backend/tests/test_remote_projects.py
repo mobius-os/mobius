@@ -128,7 +128,7 @@ def test_any_member_who_joined_by_handle_can_renew_their_access(client, auth, db
   assert client.get(f"/api/projects/{joined['project']}", headers=fresh).status_code == 200
 
 
-def test_a_link_guest_a_removed_member_and_an_expired_token_cannot_renew(client, auth, db, joined):
+def test_a_removed_member_and_an_expired_token_cannot_renew(client, auth, db, joined):
   renew = f"/api/projects/{joined['project']}/member-access/renew"
   owner = db.query(models.Owner).first()
   expired = auth_tokens.create_project_collaborator_token(
@@ -136,14 +136,6 @@ def test_a_link_guest_a_removed_member_and_an_expired_token_cannot_renew(client,
     member_id=joined["member"], member_epoch=0, expires_delta=timedelta(seconds=-5),
   )
   assert client.post(renew, headers={"Authorization": f"Bearer {expired}"}).status_code == 401
-  link = client.post(f"/api/projects/{joined['project']}/invites", headers=auth, json={"invitee_name": "Sam"})
-  assert link.status_code == 200, link.text
-  redeemed = client.post("/api/projects/invites/redeem", json={
-    "invite": urlsplit(link.json()["join_url"]).fragment, "display_name": "Sam",
-  })
-  assert redeemed.status_code == 200, redeemed.text
-  sam = {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
-  assert client.post(renew, headers=sam).status_code == 403
   bob = {"Authorization": f"Bearer {_token(db, joined['invite'])}"}
   client.delete(f"/api/projects/{joined['project']}/members/{joined['member']}", headers=auth)
   assert client.post(renew, headers=bob).status_code == 401

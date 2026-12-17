@@ -1470,6 +1470,15 @@ export const api = {
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
+    // A member's own pass (routes/project_member_access). The shared page
+    // waits for a renewal before it opens, so an unanswered one gives up.
+    renewMemberAccess: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/renew`,
+      { method: 'POST', timeoutMs: 10_000 },
+    ),
+    leaveProject: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/leave`, { method: 'POST' },
+    ),
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),

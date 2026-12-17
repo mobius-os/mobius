@@ -211,6 +211,23 @@ def test_removing_a_member_ends_their_sessions_and_private_chats(client, auth, d
   assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=kim).json()] == [shared["id"]]
 
 
+def test_leaving_ends_a_members_sessions_and_private_chats_as_removal_does(client, auth, db):
+  project, sam_id, sam = _member(client, auth, name="Sam")
+  _project, _kim_id, kim = _member(client, auth, name="Kim", project=project)
+  private = _start(client, project, sam)
+  _used(db, private["id"])
+  shared = _start(client, project, sam)
+  _share(client, project, shared["id"], sam)
+  _session, headers = _open(client, project, private["id"], sam)
+
+  assert client.post(f"/api/projects/{project}/member-access/leave", headers=sam).status_code == 204
+  assert client.get(f"/api/chats/{private['id']}", headers=headers).status_code in (403, 404)
+  db.expire_all()
+  assert db.get(models.ProjectMember, sam_id).revoked_at is not None
+  assert db.get(models.Chat, private["id"]).deleted_at is not None
+  assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=kim).json()] == [shared["id"]]
+
+
 def test_a_members_chat_runs_only_while_they_may_edit_and_the_project_is_confined(client, auth, db):
   from app import project_guest_chats
   project, sam_id, sam = _member(client, auth)
