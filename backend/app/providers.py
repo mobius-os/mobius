@@ -332,7 +332,10 @@ def _load_agent_settings(data_dir: str) -> dict:
 
 def provider_enabled(data_dir: str, provider_id: str) -> bool:
   """One default-on owner switch for any app-provided model connection."""
-  settings = _load_agent_settings(data_dir)
+  return _provider_enabled(_load_agent_settings(data_dir), provider_id)
+
+
+def _provider_enabled(settings: dict, provider_id: str) -> bool:
   enabled = settings.get("model_providers_enabled")
   if isinstance(enabled, dict) and isinstance(enabled.get(provider_id), bool):
     return enabled[provider_id]
@@ -577,13 +580,13 @@ def effective_agent_settings(
         continue
       merged[k] = v
   adapter = PROVIDERS.get(prov)
-  if adapter is not None:
+  if prov.startswith("app-") and (adapter is None or not _provider_enabled(file_layer, prov)):
+    # Unlike a cold native catalogue, a missing or disabled app cannot accept any id.
+    merged["model"], merged["effort"] = None, None
+  elif adapter is not None:
     merged["model"], merged["effort"] = adapter.resolve_selection(
       merged["model"], merged["effort"],
     )
-  elif prov.startswith("app-"):
-    # Unlike a cold native catalogue, a missing app cannot accept any id.
-    merged["model"], merged["effort"] = None, None
   return merged
 
 
@@ -634,9 +637,13 @@ def snapshot_chat_agent_settings(
   if _model_belongs_to_other_provider(chosen_model, provider):
     raise ValueError("The selected model does not belong to that provider.")
 
-  snapshot = {"model": chosen_model}
+  return _chat_settings_snapshot(chosen_model, effective)
+
+
+def _chat_settings_snapshot(model: str, settings: dict) -> dict:
+  snapshot = {"model": model}
   for key in ("effort", "effort_by_provider"):
-    value = effective.get(key)
+    value = settings.get(key)
     if value is not None:
       snapshot[key] = value
   return snapshot
@@ -660,6 +667,13 @@ def snapshot_owner_chat_choice(
   sync_app_model_providers(data_dir)
   settings = _load_agent_settings(data_dir)
   provider = owner_default_provider(data_dir, configured_provider, settings=settings)
+  model = settings.get("model")
+  if isinstance(model, str) and model.strip() and settings.get("provider") == provider:
+    # Freeze the actual pick, not a fallback. As on an existing chat, display
+    # and send check whether this pair is still available.
+    effective = effective_agent_settings(data_dir, provider=provider, file_layer=settings)
+    snapshot = effective if effective["model"] else settings
+    return provider, _chat_settings_snapshot(model.strip(), snapshot)
   return provider, snapshot_chat_agent_settings(
     data_dir, provider,
     fallback_model=None if allow_unselected else DEFAULT_MODELS.get(provider),
@@ -2211,49 +2225,25 @@ def owner_default_provider(
   *,
   settings: dict | None = None,
 ) -> str:
-  """The provider from the owner's latest atomic picker choice.
+  """Resolve the same saved pair for a new chat, the picker and a first send.
 
-  There is no separate provider selection in the UI: the owner picks a model,
-  and the provider is implied by it. `Owner.provider` and the global default
-  `model` are two independent last-writer-wins cells, so when several chats run
-  at once they drift apart (one chat's provider write + another chat's model
-  write). Anything that reads `Owner.provider` as "the default provider" can then
-  disagree with the model — most visibly, a new chat born on a provider whose
-  remembered model belongs to the OTHER family resolves to no model at all.
-
-  The picker mirrors its model and provider together in one atomic shared-file
-  update. Known catalog models remain self-identifying, which lets this reader
-  repair an older or contradictory mirror. For a live-discovered model outside
-  the static failure-fallback catalog, the provider stored alongside that model
-  is authoritative instead of guessing from a model naming convention.
-
-  `Owner.provider` is demoted to a fallback used only on the genuine first run,
-  when no picker choice has been remembered yet. Every "default provider" reader
-  routes through here so no code path can produce a provider that disagrees with
-  the latest complete picker choice.
-
-  With no remembered model, this delegates to `resolve_default_provider`, which
-  keeps the fresh-owner contract (fall forward to a connected provider instead of
-  surfacing a disconnected default, so a codex-only setup never dead-ends on
-  Claude). The picker still prompts because no model resolves.
-
-  Background agents are deliberately NOT routed here: they carry their own
-  configured provider/model block, a separate selection from the interactive
-  last-used model. ``settings`` lets a caller reuse one file read.
+  The picker writes provider and model together. Owner.provider is a separate
+  write and can drift, so use it only as a fallback. Legacy model-only choices
+  still use catalogue lookup; a remembered app is never a request to switch
+  endpoints, even if the app is gone.
   """
   settings = settings if settings is not None else _load_agent_settings(data_dir)
   model = settings.get("model")
-  prov = provider_of_model(model, preferred=settings.get("provider"))
-  if prov is not None and provider_selectable(data_dir, prov):
-    return prov
-  mirrored_provider = settings.get("provider")
-  if (
-    isinstance(model, str)
-    and model.strip()
-    and provider_selectable(data_dir, mirrored_provider)
-    and not _model_belongs_to_other_provider(model, mirrored_provider)
-  ):
-    return mirrored_provider
+  if isinstance(model, str) and model.strip():
+    mirrored = settings.get("provider")
+    if isinstance(mirrored, str) and mirrored:
+      provider = saved_chat_provider(model, mirrored)
+      if provider.startswith("app-"):
+        return provider
+    else:
+      provider = provider_of_model(model)
+    if provider and provider_selectable(data_dir, provider):
+      return provider
   return resolve_default_provider(data_dir, configured_provider)
 
 

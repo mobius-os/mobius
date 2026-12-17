@@ -166,9 +166,10 @@ ones, declared models first, then added ones.
   back). Added rows claim ids only after every declaration, the Möbius
   catalogue included, so a row whose id another provider later claims is
   skipped alone and never evicts that provider. A removed model behaves like
-  one an update dropped: chats that chose it keep the choice and ask for a
-  current model before their next turn, even if a different provider now
-  offers the same id.
+  one an update dropped: existing chats and new chats that inherit the last
+  picker choice keep the original provider and model together. They ask for
+  a current model before sending, even if another provider now offers the
+  same id. A change supersedes any pending first read of the picker list.
 
 The Möbius subscription models are not an app declaration. The built-in
 `mobius` provider reads `GET /v1/models` through the local identity broker;

@@ -459,6 +459,66 @@ def test_saved_chat_cannot_follow_a_reused_id(client, auth, db, chat, lab, sourc
   assert not db.query(models.ChatRun).filter_by(chat_id=chat.id).count()
 
 
+@pytest.mark.parametrize("change", [
+  "removed", "reused", "uninstalled", "disabled", "native-id-reused",
+])
+def test_new_chat_keeps_an_unavailable_picker_pair_until_an_explicit_pick(
+  client, auth, db, chat, lab, change,
+):
+  app = lab(stored=[_row("ft-last")]) if change != "native-id-reused" else None
+  original = f"app-{app.id}" if app else "codex"
+  chat.provider = original
+  db.commit()
+  picked = client.patch(f"/api/chats/{chat.id}", headers=auth, json={
+    "provider": original, "agent_settings_json": {"model": "ft-last", "effort": "high"},
+  })
+  assert picked.status_code == 200, picked.text
+  assert picked.json()["effective"]["model"] == "ft-last"
+
+  if change == "uninstalled":
+    app.deleted_at = datetime.now(UTC)
+    db.commit()
+    providers.sync_app_model_providers("", force=True)
+  elif change == "disabled":
+    disabled = client.patch(
+      f"/api/auth/providers/{original}/enabled", headers=auth, json={"enabled": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+  elif app:
+    removed = client.patch(URL.format(app.id), headers=auth, json={"remove": ["ft-last"]})
+    assert removed.status_code == 200, removed.text
+  if change in {"reused", "native-id-reused"}:
+    other = lab(_manifest(slug="other", default="other-base"))
+    added = client.put(URL.format(other.id), headers=auth, json={"models": [_row("ft-last")]})
+    assert added.status_code == 200, added.text
+    assert providers.provider_of_model("ft-last") == f"app-{other.id}"
+
+  created = client.post("/api/chats", headers=auth, json={"title": "New"})
+  assert created.status_code == 200, created.text
+  detail = created.json()["detail"]
+  assert detail["provider"] == original
+  assert detail["agent_settings_json"]["model"] == "ft-last"
+  assert detail["effective_agent_settings"]["model"] is None
+  assert client.get("/api/owner/model-prefs", headers=auth).json()["selected_agent"] is None
+
+  # A later pick in another chat cannot silently make this chat sendable.
+  assert providers.update_agent_settings(get_settings().data_dir, lambda current: {
+    **current, "provider": "claude", "model": providers.KNOWN_MODELS["claude"][0],
+  })
+  chat_id = created.json()["id"]
+  sent = client.post(f"/api/chats/{chat_id}/messages", headers=auth, json={"content": "hello"})
+  assert sent.status_code == 409, sent.text
+  assert sent.json()["detail"]["code"] == "model_selection_required"
+  assert not db.query(models.ChatRun).filter_by(chat_id=chat_id).count()
+
+  if change == "reused":
+    repicked = client.patch(f"/api/chats/{chat_id}", headers=auth, json={
+      "provider": original, "agent_settings_json": {"model": "ft-base"},
+    })
+    assert repicked.status_code == 200, repicked.text
+    assert repicked.json()["effective"]["model"] == "ft-base"
+
+
 def test_a_missing_app_cannot_supply_a_saved_model(client, auth, db, chat, lab):
   app = lab(stored=[_row("ft-gone")])
   chat.provider = f"app-{app.id}"
