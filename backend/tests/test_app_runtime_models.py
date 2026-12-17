@@ -98,6 +98,27 @@ def test_added_rows_pass_the_same_row_rules_as_declared_models(client, auth, db,
   assert app.runtime_models is None
 
 
+@pytest.mark.parametrize("bad", [None, {"label": "Missing id"}, _row(["not", "an", "id"])])
+def test_mixed_patch_rejects_bad_rows_without_changing_models(client, auth, db, lab, bad):
+  app = lab(stored=[_row("ft-old")])
+  refused = client.patch(URL.format(app.id), headers=auth, json={
+    "remove": ["ft-old"], "upsert": [_row("ft-first"), bad, _row("ft-last")],
+  })
+  assert refused.status_code == 422, refused.text
+  db.refresh(app)
+  assert app.runtime_models == [_row("ft-old")]
+
+
+def test_patch_keeps_replacements_in_place_and_appends_new_ids(client, auth, lab):
+  app = lab(stored=[_row("ft-a"), _row("ft-b"), _row("ft-c")])
+  result = client.patch(URL.format(app.id), headers=auth, json={
+    "remove": ["ft-b"],
+    "upsert": [_row("ft-new"), _row("ft-a", "Renamed"), _row("ft-new", "Final")],
+  })
+  assert result.status_code == 200, result.text
+  assert result.json()["models"] == [_row("ft-a", "Renamed"), _row("ft-c"), _row("ft-new", "Final")]
+
+
 def test_manifest_runtime_models_field_is_an_opt_in_flag_for_key_providers_only():
   for value in ("yes", 1, None):
     manifest = _manifest(runtime_models=None)
@@ -640,6 +661,43 @@ def test_unbound_legacy_app_choice_requires_a_new_pick(client, auth, db, chat, l
   assert detail["effective_agent_settings"]["model"] is None
   created = client.post("/api/chats", headers=auth, json={"title": "New"})
   assert created.json()["detail"]["effective_agent_settings"]["model"] is None
+
+
+def test_embed_can_reselect_an_unbound_app_model_before_resending(
+  client, owner_token, db, lab, offline_picker, monkeypatch,
+):
+  from app.routes import chats_stream
+  from tests.test_chat_embed_capability import _embed_headers, _session
+
+  async def no_paid_turn(*args, **kwargs):
+    pass
+
+  monkeypatch.setattr(chats_stream, "run_chat", no_paid_turn)
+  app = lab(_manifest(runtime_models=None))
+  _, _, chat_id, _, session = _session(client, owner_token)
+  headers = _embed_headers(session)
+  assert {"chat:settings", "models:read", "chat:send"} <= set(session["operations"])
+  chat = db.get(models.Chat, chat_id)
+  provider = f"app-{app.id}"
+  chat.provider = provider
+  chat.agent_settings_json = {"model": "ft-base"}
+  db.commit()
+
+  path = f"/api/chats/{chat_id}"
+  message = {"content": "Continue"}
+  refused = client.post(path + "/messages", headers=headers, json=message)
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "model_selection_required"
+  assert client.get("/api/owner/model-prefs", headers=headers).status_code == 200
+  row = client.get("/api/models", headers=headers).json()["providers"][provider][0]
+  picked = client.patch(path, headers=headers, json={
+    "provider": provider, "agent_settings_json": {"model": row["id"]},
+    "expected_model_installation": row["model_installation"],
+  })
+  assert picked.status_code == 200, picked.text
+  assert picked.json()["effective"]["model"] == "ft-base"
+  sent = client.post(path + "/messages", headers=headers, json=message)
+  assert sent.status_code == 202, sent.text
 
 
 def test_a_missing_app_cannot_supply_a_saved_model(client, auth, db, chat, lab):

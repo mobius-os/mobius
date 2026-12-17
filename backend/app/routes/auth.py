@@ -801,16 +801,13 @@ def patch_runtime_models(
   added row with its id in place. Removing an id the app did not add is a
   no-op: declared models change only with an update."""
   def apply(current: list[dict]) -> list:
+    # The merge needs a key before the resulting rows reach manifest validation.
+    if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in body.upsert):
+      raise HTTPException(422, "Each model update must be an object with a string id.")
     gone = set(body.remove)
-    rows = [row for row in current if row["id"] not in gone]
-    for row in body.upsert:
-      at = next((i for i, kept in enumerate(rows)
-                 if isinstance(row, dict) and kept["id"] == row.get("id")), None)
-      if at is None:
-        rows.append(row)
-      else:
-        rows[at] = row
-    return rows
+    rows = {row["id"]: row for row in current if row["id"] not in gone}
+    rows.update((row["id"], row) for row in body.upsert)
+    return list(rows.values())
   return _change_runtime_models(provider_id, principal, db, apply)
 
 

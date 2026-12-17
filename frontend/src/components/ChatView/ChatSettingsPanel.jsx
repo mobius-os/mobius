@@ -138,6 +138,7 @@ export default function ChatSettingsPanel({
   chat,
   provider,
   effective,
+  recoveryOnly = false,
   hasAssistantTurns,
   autoResumeEnabled = false,
   autoResumeSaving = false,
@@ -541,7 +542,10 @@ export default function ChatSettingsPanel({
   )
 
   const hiddenIds = useMemo(() => prefs?.hidden_ids || [], [prefs?.hidden_ids])
-  const providerOrder = useMemo(() => providerOrderFor(registry), [registry])
+  const providerOrder = useMemo(
+    () => recoveryOnly ? [provider] : providerOrderFor(registry),
+    [recoveryOnly, provider, registry],
+  )
   const selectedProvider = pendingSwitch?.provider ?? draftProvider
   const selectedModel = pendingSwitch?.model ?? draftModel
   const selectedInstallation = (pendingSwitch || draftChoice).installation
@@ -679,13 +683,13 @@ export default function ChatSettingsPanel({
         && !currentProviderConfigured && (
           <div className="csp__availability-warning" role="status">
             <span>
-              {availability.configuredProviders.size > 0
+              {!recoveryOnly && availability.configuredProviders.size > 0
                 ? `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it, or choose a connected provider.' : 'Choose a connected provider or reconnect it in Settings.'}`
                 : `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it.' : 'Connect a provider in Settings.'}`}
             </span>
           </div>
       )}
-      {dataReady && !selectedModel && (
+      {dataReady && (recoveryOnly ? currentProviderConfigured : !selectedModel) && (
         <div className="csp__selection-required" role="status" aria-live="polite">
           Choose a model before sending your message.
         </div>
@@ -700,7 +704,7 @@ export default function ChatSettingsPanel({
         )
         const rowEfforts = modelEfforts(info.efforts, m)
         const isPendingRow = pendingSwitch?.model === m.id && pendingSwitch?.provider === pid
-        const isSelected = selectedProvider === pid
+        const isSelected = !recoveryOnly && selectedProvider === pid
           && selectedCatalogModel(registry, pid, selectedModel) === m.id
           && (!pid.startsWith('app-') || (m.model_installation && m.model_installation === selectedInstallation))
         return (
