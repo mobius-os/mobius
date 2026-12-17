@@ -64,7 +64,10 @@ def create_ticket(
       db, grant, run=body.run, provider=body.provider, chat=body.chat,
     )
   except agent_relay.NotOwnersRun as exc:
-    raise HTTPException(403, "This Möbius's owner has not acted there lately.") from exc
+    raise HTTPException(403, {
+      "code": agent_relay.OWNER_INACTIVE,
+      "message": "This Möbius's owner has not asked for work there lately.",
+    }) from exc
   except agent_relay.TooManyTickets as exc:
     raise HTTPException(429, "Too many runs were started for that host recently.") from exc
   db.commit()

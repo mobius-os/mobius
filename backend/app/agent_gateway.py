@@ -335,17 +335,33 @@ RELAY_BUSY = (
   "Too many of your runs started here recently, so your own Möbius is "
   "pausing new ones. Try again shortly."
 )
-RELAY_REFUSED = (
+RELAY_IDLE = (
   "Your own Möbius did not let this run use your AI login. It allows that "
-  "only within 12 hours of your last message in this chat, and only while "
-  "you have this project: send a message here to continue."
+  "only within 12 hours of your last message in this chat: send a message "
+  "here to continue."
 )
+RELAY_REFUSED = (
+  "Your own Möbius did not let this run use your AI login: it no longer "
+  "has current access to this project."
+)
+
+
+def _refused_as_idle(response: httpx.Response) -> bool:
+  from app.agent_relay import OWNER_INACTIVE
+
+  try:
+    detail = response.json().get("detail")
+  except (ValueError, AttributeError):
+    return False
+  return isinstance(detail, dict) and detail.get("code") == OWNER_INACTIVE
 
 
 async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: str) -> str | None:
   """This run's ticket on the guest's Möbius, asked for once per run of the
   guest's ``chat``. Passes the guest's limit on how fast runs start through
-  as a 429 of its own, and its refusal as a 403 that says what reopens it."""
+  as a 429 of its own, and its refusal as a 403: one the guest lifts by
+  sending in the chat (``RELAY_IDLE``) when the guest's Möbius says so, any
+  other (an unknown or ended grant, or an older guest) as no access."""
   cache_key = f"{url}|{run}"
   async with _relay_tickets_lock:
     cached = _relay_tickets.get(cache_key)
@@ -364,7 +380,7 @@ async def _relay_ticket(url: str, secret: str, run: str, provider: str, chat: st
   if response.status_code == 429:
     raise GatewayError(429, RELAY_BUSY)
   if response.status_code == 403:
-    raise GatewayError(403, RELAY_REFUSED)
+    raise GatewayError(403, RELAY_IDLE if _refused_as_idle(response) else RELAY_REFUSED)
   if response.status_code != 200:
     return None
   try:

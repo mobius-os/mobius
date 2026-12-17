@@ -737,6 +737,8 @@ async def accept_received_invite(
   row.access_expires_at = remote_project_access.access_until(_naive_utc(access.expires_at), now)
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
+  # A new membership: nothing the host's relay was allowed before carries over.
+  agent_relay.drop_grant(db, row.from_host, str(access.project.id))
   db.commit()
   if row.remote_project:
     # The guest's agent there runs on their own subscription, through this

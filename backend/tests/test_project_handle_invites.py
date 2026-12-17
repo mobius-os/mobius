@@ -413,6 +413,39 @@ def test_a_host_cannot_make_access_last_longer_than_a_month_here(client, auth, d
   assert row.access_expires_at <= now_naive_utc() + timedelta(days=31)
 
 
+def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, auth, db, peers):
+  """A host's relay belongs to one membership. After a removal (whether or
+  not this Möbius saw it), a new invitation to the same project starts with
+  no grant, no tickets and no recent chats: the host relays again only once
+  registered anew, and only after the owner asks for work again."""
+  old = agent_relay.set_grant_secret(db, HOST, "proj-1", "o" * 40)
+  db.commit()
+  agent_relay.record_owner_action(HOST, "proj-1", "chat-1")
+  ticket = agent_relay.create_ticket(db, old, run="run-1", provider="claude", chat="chat-1")
+  db.commit()
+  old_id, ticket_id = old.id, ticket.id
+
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  peers["me"] = "bob"
+  peers["redeem_answer"] = {
+    "access_token": "t" * 40, "project": {"id": "proj-1"},
+    "expires_at": (now_naive_utc() + timedelta(days=30)).isoformat() + "Z",
+  }
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+  db.expire_all()
+  assert agent_relay.grant_for_secret(db, "o" * 40) is None
+  assert db.get(models.AgentRelayTicket, ticket_id) is None
+  assert db.query(models.AgentRelayChat).filter_by(grant_id=old_id).count() == 0
+
+  # Registered anew, the host still runs nothing until the owner acts.
+  grant = agent_relay.set_grant_secret(db, HOST, "proj-1", "n" * 40)
+  db.commit()
+  with pytest.raises(agent_relay.NotOwnersRun):
+    agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat="chat-1")
+
+
 def test_the_inbox_is_rate_limited(client, peers):
   url = f"https://{HOST}/project-invite#short"
   codes = [deliver(client, url).status_code for _ in range(31)]

@@ -70,6 +70,12 @@ class NotOwnersRun(Exception):
   """The host asked for a run where the owner has not acted lately."""
 
 
+# The ticket route's ``detail.code`` for ``NotOwnersRun``: unlike a grant that
+# is unknown or no longer current, the owner lifts it by sending in the chat,
+# so the host says so (``agent_gateway._relay_ticket``).
+OWNER_INACTIVE = "owner_inactive"
+
+
 def _unseal(value: str | None) -> str | None:
   from app.routes.project_handle_invites import _unseal as unseal
 
@@ -95,11 +101,10 @@ def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
   run out. Checked at every use, so removing the project here or losing its
   access stops the host's runs at once, including those in progress.
 
-  Access with no end, or one further off than ``MAX_ACCESS``, is not current:
-  only the host said so, and access kept here is always clamped
-  (``remote_project_access.access_until``)."""
-  from app.remote_project_access import MAX_ACCESS
-
+  Access with no end is not current: only the host said so. Access kept
+  here is clamped to ``MAX_ACCESS`` when it is stored
+  (``remote_project_access.access_until``), and access stored before then
+  was clamped once on upgrade (``schema_migrations``)."""
   now = now_naive_utc()
   invites = models.ReceivedProjectInvite
   return db.query(invites.id).filter(
@@ -109,7 +114,6 @@ def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
     invites.remote_project_id == grant.remote_project_id,
     invites.access_token_sealed.isnot(None),
     invites.access_expires_at > now,
-    invites.access_expires_at <= now + MAX_ACCESS,
   ).first() is not None
 
 
@@ -123,6 +127,15 @@ def forget_grant(db: Session, host: str, remote_project_id: str) -> None:
     invites.remote_project_id == remote_project_id,
   ).first() is not None:
     return
+  drop_grant(db, host, remote_project_id)
+
+
+def drop_grant(db: Session, host: str, remote_project_id: str) -> None:
+  """Drop a host's grant for one of its projects, with its tickets and the
+  chats the owner acted in. Accepting a new invitation to that project does
+  this: nothing the host could do under an earlier membership, which may have
+  ended without this Möbius seeing it, carries over. The host relays again
+  only once registered with a fresh secret, and only after the owner acts."""
   for grant in db.query(models.AgentRelayGrant).filter(
     models.AgentRelayGrant.host == host,
     models.AgentRelayGrant.remote_project_id == remote_project_id,

@@ -223,15 +223,54 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
   assert len(sent) == 1
 
 
-@pytest.mark.parametrize("expires_in", [None, "far"])
-def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db, expires_in):
-  from datetime import datetime
-
+def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db):
   _grant_row, secret = _grant(db)
   invite = _accepted_invite(db)
-  invite.access_expires_at = None if expires_in is None else datetime(9999, 12, 31)
+  invite.access_expires_at = None
   db.commit()
   assert _ask_ticket(client, secret).status_code == 403
+
+
+def test_access_stored_before_the_bound_is_bounded_once_on_upgrade(db):
+  """Access a host stretched before stored access was bounded is bounded
+  once, from the upgrade, as if just stored: not by a cutoff that moves with
+  the clock, under which a refused expiry turns valid by itself."""
+  from datetime import datetime, timedelta
+
+  from app import schema_migrations
+  from app.database import engine
+  from app.timeutil import now_naive_utc
+
+  stretched = {
+    "never": None, "year 9999": datetime(9999, 12, 31), "32 days": now_naive_utc() + timedelta(days=32),
+  }
+  rows = {name: _accepted_invite(db, remote_project_id=name) for name in [*stretched, "honest"]}
+  for name, expires_at in stretched.items():
+    rows[name].access_expires_at = expires_at
+  honest = rows["honest"].access_expires_at
+  db.commit()
+
+  def bound():
+    schema_migrations._bound_remote_project_access(engine)
+    db.expire_all()
+    return {name: db.get(models.ReceivedProjectInvite, row.id).access_expires_at for name, row in rows.items()}
+
+  bounded = bound()
+  assert bounded.pop("honest") == honest
+  assert all(now_naive_utc() < at <= now_naive_utc() + timedelta(days=31) for at in bounded.values())
+  # Running again (a retry after a crash) moves nothing.
+  assert bound() == {**bounded, "honest": honest}
+
+
+def test_routine_renewal_keeps_the_relay_and_the_owners_recent_chats(client, db):
+  from app import remote_project_access
+
+  grant, secret = _grant(db)
+  invite = _accepted_invite(db)
+  remote_project_access.store_token(invite.id, "renewed-token-" + "x" * 20)
+  db.expire_all()
+  assert agent_relay.grant_for_secret(db, secret).id == grant.id
+  assert _ask_ticket(client, secret).status_code == 200
 
 
 @pytest.mark.parametrize("exp", [253402300799, 10**30])
@@ -757,19 +796,35 @@ def test_the_host_passes_the_guests_run_limit_on(monkeypatch):
   assert refused.value.message == agent_gateway.RELAY_BUSY
 
 
-def test_the_host_says_what_reopens_a_refused_relay(monkeypatch):
+def test_the_guest_says_which_refusal_a_message_lifts(client, db):
+  _grant_row, secret = _grant(db)
+  _accepted_invite(db)
+  idle = _ask_ticket(client, secret, chat="another-chat")
+  assert idle.status_code == 403
+  assert idle.json()["detail"]["code"] == agent_relay.OWNER_INACTIVE
+  unknown = _ask_ticket(client, "not-the-secret")
+  assert unknown.status_code == 403
+  assert not isinstance(unknown.json()["detail"], dict)
+
+
+@pytest.mark.parametrize("run, detail, message", [
+  ("run-idle", {"code": agent_relay.OWNER_INACTIVE, "message": "not lately"}, agent_gateway.RELAY_IDLE),
+  # An unknown or ended grant, and every refusal from an older guest.
+  ("run-refused", "This Möbius does not relay for that host.", agent_gateway.RELAY_REFUSED),
+])
+def test_the_host_says_to_send_a_message_only_when_that_reopens_the_relay(monkeypatch, run, detail, message):
   import asyncio
 
   import httpx
 
   async def refused(method, url, **_):
-    return httpx.Response(403, json={"detail": "not lately"})
+    return httpx.Response(403, json={"detail": detail})
 
   monkeypatch.setattr("app.federation_transport.federation_request", refused)
   with pytest.raises(agent_gateway.GatewayError) as error:
-    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, "run-idle", "claude", "chat-1"))
+    asyncio.run(agent_gateway._relay_ticket("https://guest.example", "s" * 40, run, "claude", "chat-1"))
   assert error.value.status == 403
-  assert error.value.message == agent_gateway.RELAY_REFUSED
+  assert error.value.message == message
 
 
 def test_the_host_names_the_guests_chat_when_it_asks_for_a_ticket(monkeypatch):

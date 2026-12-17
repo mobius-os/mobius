@@ -8356,6 +8356,29 @@ def _add_app_badge_kind(eng) -> None:
       ))
 
 
+def _bound_remote_project_access(eng) -> None:
+  """Access to a remote project is kept here for at most 31 days from when
+  it is stored, whatever its host says (``remote_project_access``). Access
+  stored before that may say longer, or never end: bound it once, from now,
+  as if just stored. A model relay grant needs current access
+  (``agent_relay.grant_current``), so a row the host stretched keeps one open
+  no longer than any other, without a check that moves with the clock.
+  Idempotent: a bounded row stays within a later bound."""
+  from datetime import timedelta
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "received_project_invites" not in set(sa_inspect(eng).get_table_names()):
+    return
+  limit = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=31)
+  with eng.begin() as conn:
+    conn.execute(text(
+      "UPDATE received_project_invites SET access_expires_at = :limit "
+      "WHERE status = 'accepted' AND remote_project = :remote "
+      "AND (access_expires_at IS NULL OR access_expires_at > :limit)"
+    ), {"limit": limit, "remote": True})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8517,6 +8540,7 @@ _SCHEMA_MIGRATIONS = (
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
   ("0135_app_badge_kind", _add_app_badge_kind),
+  ("0136_bound_remote_project_access", _bound_remote_project_access),
 )
 
 

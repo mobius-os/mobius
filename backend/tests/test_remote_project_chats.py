@@ -198,6 +198,36 @@ def test_only_a_chat_the_owner_acts_in_can_run_on_their_subscription(client, aut
   assert ticket(other) == 403
 
 
+def test_pausing_a_chats_work_neither_opens_nor_extends_its_relay(client, auth, db, peers, joined):
+  from datetime import timedelta
+
+  from app import agent_relay
+
+  grant = agent_relay.set_grant_secret(db, HOST, joined["project"], "r" * 40)
+  db.commit()
+  chat_id, root, _session, headers = _open_chat(client, auth, joined)
+
+  def acted():
+    db.expire_all()
+    return db.query(models.AgentRelayChat).filter_by(grant_id=grant.id).all()
+
+  # Stopping work is not asking for it: nothing opens.
+  client.post(f"{root}/chats/{chat_id}/compact-stop", headers=headers)
+  assert acted() == []
+  client.post(f"{root}/chats/{chat_id}/messages", headers=headers, json={"content": "hi"})
+  [row] = acted()
+  row.acted_at -= agent_relay.ACTION_WINDOW + timedelta(minutes=1)
+  db.commit()
+  expired_at = row.acted_at
+  # Nor does pausing a lapsed window renew it.
+  client.post(f"{root}/chats/{chat_id}/compact-stop", headers=headers)
+  assert [r.acted_at for r in acted()] == [expired_at]
+  assert client.post(
+    "/api/agent-relay/ticket", json={"run": "run-1", "provider": "claude", "chat": chat_id},
+    headers={"X-Mobius-Relay": "r" * 40},
+  ).status_code == 403
+
+
 def test_a_reply_is_passed_on_as_it_arrives(client, auth, peers, joined):
   root = _root(client, auth, joined["invite"])
   peers["chunks"] = [b"event: delta\ndata: {\"text\": \"Hel\"}\n\n", b"event: delta\ndata: {\"text\": \"lo\"}\n\n"]

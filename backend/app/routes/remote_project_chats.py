@@ -30,10 +30,12 @@ the screen around it. And the model picker's three reads (the model list,
 which providers are signed in, and the owner's picker preferences) are
 answered here, never forwarded: the member's runs are paid for by this
 Möbius's own subscription (``agent_relay``), so these are the models they can
-use. For the same reason, every action the frame posts to one of the owner's
-chats (a message, an answer, a condense) is noted before it is passed on
-(``agent_relay.record_owner_action``): the host may start runs on this
-Möbius's subscription only in a chat its owner acted in lately.
+use. For the same reason, an action in the frame that asks for AI work in one
+of the owner's chats (a message, an answer, a condense: ``RUN_ACTIONS``) is
+noted before it is passed on (``agent_relay.record_owner_action``): the host
+may start runs on this Möbius's subscription only in a chat its owner asked
+for one in lately. Anything else, such as reading a chat or pausing its work,
+opens nothing.
 """
 
 from __future__ import annotations
@@ -130,10 +132,18 @@ async def _own_answer(suffix: str, request: Request, db: Session) -> dict | None
   return None
 
 
+# The chat calls, after ``/chats/<id>/``, by which the owner asks for AI work
+# there. Each one ends in a run or a summary on this Möbius's subscription.
+RUN_ACTIONS = frozenset({"messages", "input-requests/answers", "question-answers", "compact"})
+
+
 def _acted_in(method: str, suffix: str) -> str | None:
-  """The chat an owner's action in the frame is about, or None."""
+  """The chat a call from the frame asks for AI work in, or None."""
   segments = suffix.split("/")
-  if method == "POST" and len(segments) > 3 and segments[1] == "chats" and len(segments[2]) <= 64:
+  if (
+    method == "POST" and len(segments) > 3 and segments[1] == "chats"
+    and len(segments[2]) <= 64 and "/".join(segments[3:]) in RUN_ACTIONS
+  ):
     return segments[2]
   return None
 
