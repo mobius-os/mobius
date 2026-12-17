@@ -86,10 +86,10 @@ def _match_spans(
 ) -> list[tuple[int, int]]:
   spans: list[tuple[int, int]] = []
   for pattern in patterns:
-    matches = list(pattern.finditer(text))
-    if not matches:
+    before = len(spans)
+    spans.extend(match.span() for match in pattern.finditer(text))
+    if len(spans) == before:
       return []
-    spans.extend(match.span() for match in matches)
   return sorted(set(spans))
 
 
@@ -103,11 +103,12 @@ def _snippet(
   start = max(0, first_start - width // 3)
   end = min(len(text), start + width)
   start = max(0, end - width)
-  visible = [span for span in spans if span[0] >= start and span[1] <= end]
   pieces = ["…"] if start else []
   cursor = start
-  for span_start, span_end in visible:
-    if span_start < cursor:
+  for span_start, span_end in spans:
+    if span_start >= end:
+      break
+    if span_start < cursor or span_end > end:
       continue
     pieces.extend((
       text[cursor:span_start],
@@ -153,19 +154,22 @@ def _in_owner_drawer(settings: str | None, app_id: int | None) -> bool:
 
 def _visible_rows(rows):
   """Only chats in the owner's drawer; hidden app and helper chats never match."""
-  visible = {}
+  # _candidate_rows orders by chat and sequence. A finished chat will
+  # never be revisited, even when the query matches the entire drawer.
+  previous_id = None
+  visible = False
   for row in rows:
-    chat_id, *_rest, settings, app_id = row
-    if chat_id not in visible:
-      visible[chat_id] = _in_owner_drawer(settings, app_id)
-    if visible[chat_id]:
-      chat_id, seq, ts, role, raw, *rest = row[:8]
+    chat_id, seq, ts, role, raw, title, active, archived, settings, app_id = row
+    if chat_id != previous_id:
+      previous_id = chat_id
+      visible = _in_owner_drawer(settings, app_id)
+    if visible:
       text = bytes(raw).decode("utf-8", "replace")
       if role == "user":
         # The index still holds the hidden upload manifest; never match or
         # show it. A chat matched only there gets no spans and is dropped.
         text = strip_upload_augmentation(text)
-      yield (chat_id, seq, ts, role, text, *rest)
+      yield (chat_id, seq, ts, role, text, title, active, archived)
 
 
 def _iso_timestamp(stored: str) -> str | None:
@@ -198,7 +202,30 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
     if result is None or result["match_count"] == 0:
       return
     rank = (result["last_active"], result["id"])
-    heapq.heappush(top_results, (rank, result))
+    if len(top_results) == limit and rank <= top_results[0][0]:
+      return
+    # Keep only the excerpt and jump target in the heap, not the winning
+    # message body and every matching word position for each retained chat.
+    best = result["best_prose"]
+    if best is None:
+      snippet = None
+      anchor_key = None
+    else:
+      _count, negative_index, timestamp, role, doc_text, spans = best
+      msg_idx = -negative_index
+      snippet = _snippet(doc_text, spans)
+      anchor_key = (
+        f"{role}-{timestamp}" if timestamp is not None else f"{role}-{msg_idx}"
+      )
+    heapq.heappush(top_results, (rank, {
+      "id": result["id"],
+      "title": result["title"],
+      "snippet": snippet,
+      "anchor_key": anchor_key,
+      "last_active": _iso_timestamp(result["last_active"]),
+      # Archived chats stay findable; the shell labels them.
+      "archived": result["archived"],
+    }))
     if len(top_results) > limit:
       heapq.heappop(top_results)
 
@@ -233,29 +260,7 @@ def _rank_results(rows, tokens: list[str], limit: int) -> list[dict]:
       current["best_prose"] = candidate
   finish(current)
 
-  output = []
-  for _rank, result in sorted(top_results, reverse=True):
-    best = result["best_prose"]
-    if best is None:
-      snippet = None
-      anchor_key = None
-    else:
-      _count, negative_index, timestamp, role, doc_text, spans = best
-      msg_idx = -negative_index
-      snippet = _snippet(doc_text, spans)
-      anchor_key = (
-        f"{role}-{timestamp}" if timestamp is not None else f"{role}-{msg_idx}"
-      )
-    output.append({
-      "id": result["id"],
-      "title": result["title"],
-      "snippet": snippet,
-      "anchor_key": anchor_key,
-      "last_active": _iso_timestamp(result["last_active"]),
-      # Archived chats stay findable; the shell labels them.
-      "archived": result["archived"],
-    })
-  return output
+  return [hit for _, hit in sorted(top_results, reverse=True)]
 
 
 def search(db: Session, raw_query: str, limit: int = 20) -> list[dict]:
