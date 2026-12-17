@@ -34,7 +34,7 @@ function NavRow({ item }) {
   )
   if (!onClose) return row
   return (
-    <div className="project-nav__closable">
+    <div className="drawer__row">
       {row}
       <button type="button" className="project-nav__close" aria-label={`Close ${label}`} title="Close" onClick={onClose}>
         <X width={16} height={16} aria-hidden="true" />

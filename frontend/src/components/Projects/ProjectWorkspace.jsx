@@ -130,12 +130,14 @@ export default function ProjectWorkspace({
   const [activeTab, setActiveTab] = useState(firstTab || restored.activeTab)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
-  // Results that have been in front. A reload restores the others as tabs
-  // only, so they start running (an iframe, a PDF) when first shown.
-  const [shownResults, setShownResults] = useState(() => new Set())
+  // Tabs that have been in front. A reload restores the others as tabs only,
+  // so a chat loads, and a result starts running (an iframe, a PDF), when
+  // first shown.
+  const [shownTabs, setShownTabs] = useState(() => new Set())
   useEffect(() => {
-    if (activeTab.startsWith('artifact:')) setShownResults(current => (current.has(activeTab) ? current : new Set(current).add(activeTab)))
+    if (activeTab) setShownTabs(current => (current.has(activeTab) ? current : new Set(current).add(activeTab)))
   }, [activeTab])
+  const wasShown = id => id === activeTab || shownTabs.has(id)
   const [drawerOpen, setDrawerOpen] = useState(false)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
   const [filesIn, setFilesIn] = useState(restored.files != null)
@@ -214,7 +216,12 @@ export default function ProjectWorkspace({
   })
   const projectChatActions = projectChatActionsFor(chatActions, collaborationQuery.data)
 
+  // Another project in this screen starts fresh; the first one keeps the
+  // Files level a reload restored.
+  const shownProjectIdRef = useRef(project.id)
   useEffect(() => {
+    if (shownProjectIdRef.current === project.id) return
+    shownProjectIdRef.current = project.id
     setError('')
     setRenaming(false)
     setLinkingChat(false)
@@ -731,7 +738,7 @@ export default function ProjectWorkspace({
             {/* Chats and results keep their state across tab switches; an
                 off-screen project releases a running result. */}
             {/* A chat a member shared: the owner reads it, never writes in it. */}
-            {tabs.filter(id => id.startsWith('shared:')).map(id => {
+            {tabs.filter(id => id.startsWith('shared:') && wasShown(id)).map(id => {
               const chat = memberShared.find(row => String(row.id) === id.slice(7))
               return (
                 <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
@@ -739,12 +746,12 @@ export default function ProjectWorkspace({
                 </div>
               )
             })}
-            {tabs.filter(id => id.startsWith('chat:')).map(id => (
+            {tabs.filter(id => id.startsWith('chat:') && wasShown(id)).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
                 {renderChat?.(id.slice(5), { active: id === activeTab })}
               </div>
             ))}
-            {tabs.filter(id => id.startsWith('artifact:') && (id === activeTab || shownResults.has(id))).map(id => (
+            {tabs.filter(id => id.startsWith('artifact:') && wasShown(id)).map(id => (
               <div key={id} className="project-tabs__panel" hidden={id !== activeTab}>
                 {visible && (
                   <ArtifactWorkspace

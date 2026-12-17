@@ -12,6 +12,8 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 globalThis.ResizeObserver = class { observe() {} disconnect() {} }
 // Nothing here needs the server; requests simply never answer.
 globalThis.fetch = () => new Promise(() => {})
+// Files, once restored, mounts the finder, which keeps timers on `window`.
+for (const name of ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout']) window[name] ||= globalThis[name].bind(globalThis)
 const windowListeners = new Map()
 window.addEventListener = (type, listener) => {
   if (!windowListeners.has(type)) windowListeners.set(type, new Set())
@@ -72,7 +74,7 @@ test('a phone’s drawer lists the open items, and Close on a result unmounts it
 })
 
 test('a reload reopens what the project had open instead of starting a new chat', () => {
-  const saved = new Map([['mobius:project-open:project-1', JSON.stringify({ tabs: ['results', 'artifact:site', 'chat:7'], activeTab: 'chat:7', files: null })]])
+  const saved = new Map([['mobius:project-open:project-1', JSON.stringify({ tabs: ['results', 'artifact:site', 'chat:8', 'chat:7'], activeTab: 'chat:7', files: null })]])
   globalThis.sessionStorage = {
     getItem: key => saved.get(key) ?? null,
     setItem: (key, value) => saved.set(key, value),
@@ -81,7 +83,7 @@ test('a reload reopens what the project had open instead of starting a new chat'
   try {
     let started = 0
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
+    client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }, { id: 8, title: 'Notes', has_messages: true }])
     client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [{ id: 'site', name: 'Site', builder: 'website', status: 'built' }])
     const { container } = mount(h(ProjectWorkspace, {
       project: PROJECT,
@@ -90,13 +92,38 @@ test('a reload reopens what the project had open instead of starting a new chat'
       chatActions: {},
       renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
     }), { wrap: node => h(QueryClientProvider, { client }, node) })
-    assert.match(openGroup(container).textContent, /Artifacts.*Site.*Plan the launch/)
-    assert.equal(container.querySelector('.test-chat')?.textContent, '7', 'the chat in front comes back in front')
+    assert.match(openGroup(container).textContent, /Artifacts.*Site.*Notes.*Plan the launch/)
+    assert.deepEqual(container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'], 'only the chat in front loads')
     assert.equal(started, 0)
     const panels = () => container.querySelectorAll('.project-tabs__panel').length
     assert.equal(panels(), 1, 'a restored result behind the chat does not start running')
     click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
     assert.equal(panels(), 2, 'it starts when shown')
+  } finally {
+    delete globalThis.sessionStorage
+  }
+})
+
+test('a reload brings the sidebar back at Changes', () => {
+  const saved = new Map([['mobius:project-open:project-1', JSON.stringify({ tabs: ['chat:7'], activeTab: 'chat:7', files: 'changes' })]])
+  globalThis.sessionStorage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key),
+  }
+  try {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
+    client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+    const { container } = mount(h(ProjectWorkspace, {
+      project: PROJECT,
+      inFront: true,
+      chatActions: {},
+      renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+    }), { wrap: node => h(QueryClientProvider, { client }, node) })
+    assert.match(container.querySelector('.project-nav').className, /is-in/, 'the sidebar is stepped into Files')
+    assert.match(container.querySelector('.project-nav__subtitle')?.textContent || '', /^Changes/)
+    assert.equal(JSON.parse(saved.get('mobius:project-open:project-1')).files, 'changes', 'and keeps that for the next reload')
   } finally {
     delete globalThis.sessionStorage
   }
