@@ -42,15 +42,21 @@ const SIGNAL_EVENT_BYTES_MAX = 4000
 
 // Match Python json.dumps(..., ensure_ascii=True) byte-for-byte for the signal
 // shapes we permit. JSON.stringify has already escaped ASCII controls/quotes;
-// every remaining non-ASCII UTF-16 code unit becomes one six-byte \uXXXX
+// every remaining code unit outside printable ASCII becomes one six-byte \uXXXX
 // escape server-side (a supplementary character is two code units / 12 bytes).
 function _signalServerBytes(value) {
   const json = JSON.stringify(value)
   let bytes = 0
   for (let index = 0; index < json.length; index += 1) {
-    bytes += json.charCodeAt(index) <= 0x7f ? 1 : 6
+    bytes += json.charCodeAt(index) < 0x7f ? 1 : 6
   }
   return bytes
+}
+
+// Keep the existing code-unit caps, but never split a surrogate pair. A
+// dangling high surrogate can make the server reject the whole event.
+function signalText(text, limit) {
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
 }
 
 export function makeSignal(appId, storage, appInstanceId = null) {
@@ -75,7 +81,7 @@ export function makeSignal(appId, storage, appInstanceId = null) {
     const entry = {
       id: _signalId(),
       occurred_at: new Date().toISOString(),
-      name: name.trim().slice(0, SIGNAL_NAME_MAX),
+      name: signalText(name.trim(), SIGNAL_NAME_MAX),
       payload: {},
     }
     if (typeof appInstanceId === 'string' && appInstanceId) {
@@ -83,10 +89,10 @@ export function makeSignal(appId, storage, appInstanceId = null) {
     }
     if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
       for (const [rawKey, rawValue] of Object.entries(payload).slice(0, SIGNAL_PAYLOAD_KEYS_MAX)) {
-        const key = String(rawKey).slice(0, SIGNAL_PAYLOAD_KEY_MAX)
+        const key = signalText(rawKey, SIGNAL_PAYLOAD_KEY_MAX)
         if (!key) continue
         let value = rawValue
-        if (typeof value === 'string') value = value.slice(0, SIGNAL_PAYLOAD_STRING_MAX)
+        if (typeof value === 'string') value = signalText(value, SIGNAL_PAYLOAD_STRING_MAX)
         const t = typeof value
         if (t === 'string' || t === 'boolean' || (t === 'number' && Number.isFinite(value))) {
           entry.payload[key] = value
