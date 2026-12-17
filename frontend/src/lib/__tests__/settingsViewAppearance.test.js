@@ -350,7 +350,10 @@ test('external update instructions come from the activation owner, not a second 
 test('provider actions and Updates share the one Button corner; neither is a pill', () => {
   const providerCss = readFileSync(new URL('../../components/ProviderAuth/ProviderAuth.css', import.meta.url), 'utf8')
   const buttonCss = readFileSync(new URL('../../components/ui/Button.css', import.meta.url), 'utf8')
-  assert.match(buttonCss, /\.m-btn,\s*\.settings__btn\s*\{[^}]*border-radius:\s*8px;/s)
+  // The corner is the shared control token; 8px is its default and its fallback.
+  assert.match(buttonCss, /\.m-btn,\s*\.settings__btn\s*\{[^}]*border-radius:\s*var\(--m-radius-control,\s*8px\);/s)
+  const indexCss = readFileSync(new URL('../../index.css', import.meta.url), 'utf8')
+  assert.match(indexCss, /--m-radius-control:\s*8px;/)
   assert.doesNotMatch(updateCss, /border-radius:\s*999px/)
   assert.doesNotMatch(providerCss, /\.provider-row__action\s*\{[^}]*border-radius/s)
 })

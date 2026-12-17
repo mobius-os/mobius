@@ -103,6 +103,37 @@ body,
   }
 }
 
+/* Shape and spacing tokens: the shared numbers a screen reads instead of
+   typing its own. They sit in the same weakest layer as the font, so a theme
+   or a project's own look changes them without a stronger selector.
+   Every reader also carries today's value as its fallback, so the shell looks
+   the same before and after a component starts reading one.
+
+   --m-radius-control  corner of a button, field or row action (8px)
+   --m-radius-card     corner of a card or panel (12px)
+   --m-control-h       height of a main control and a phone tap target (44px)
+   --m-pad-page        a page's edge padding (16px)
+   --m-gap             space between controls in a row (8px)
+   --m-icon            an icon in a control (20px)
+
+   Menus and dialogs have their own, read in ui/Menu.css and ui/Dialog.css:
+   --m-radius-menu, --m-radius-menu-row, --m-menu-fill, --m-menu-line,
+   --m-menu-shadow, --m-menu-blur, --m-radius-dialog, --m-radius-sheet,
+   --m-dialog-fill, --m-dialog-line, --m-dialog-shadow. A surface that differs
+   on purpose says so with --own-menu-* / --own-dialog-*, never by restyling.
+   (Plain --menu-* / --dialog-* / --radius-* / --spacing names belong to the
+   SDK and Tailwind, so ours always start with --m- or --own-.) */
+@layer mobius-defaults {
+  :where(:root) {
+    --m-radius-control: 8px;
+    --m-radius-card: 12px;
+    --m-control-h: 44px;
+    --m-pad-page: 16px;
+    --m-gap: 8px;
+    --m-icon: 20px;
+  }
+}
+
 :root {
   /* Default to dark. Light-mode override below keeps native UA
      widgets (scrollbars, date picker, autofill background) in

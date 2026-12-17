@@ -33,12 +33,12 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: var(--m-gap, 8px);
   box-sizing: border-box;
   min-height: 36px;
   padding: 6px 16px;
   border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  border-radius: 8px;
+  border-radius: var(--m-radius-control, 8px);
   background: var(--btn-fill, var(--surface-2));
   color: var(--btn-ink, var(--text));
   font: inherit;
@@ -86,7 +86,7 @@
 
 .m-btn:where([data-size="lg"]),
 .settings__btn:where(:not(.settings__btn--sm)) {
-  min-height: 44px;
+  min-height: var(--m-control-h, 44px);
   padding: 10px 18px;
 }
 
