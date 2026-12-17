@@ -553,6 +553,50 @@ def test_runtime_models_migration_starts_empty_and_preserves_rows_on_replay(tmp_
     assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() == stored
 
 
+@pytest.mark.parametrize("start", ["fresh", "previous_release"])
+def test_project_history_tables_come_with_the_upgrade_and_a_fresh_install(tmp_path, monkeypatch, start):
+  """0137 gives the previous release's database (its ledger through 0136,
+  no History tables) both tables as the ORM maps them, empty; on a fresh
+  install create_all made them and the migration changes nothing."""
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = create_engine(f"sqlite:///{tmp_path / 'history.db'}")
+  models.Base.metadata.create_all(bind=eng)
+  versions = [version for version, _migration in migrations._SCHEMA_MIGRATIONS]
+  if start == "previous_release":
+    models.Base.metadata.drop_all(bind=eng, tables=[
+      models.ProjectHistoryFile.__table__, models.ProjectHistoryEntry.__table__,
+    ])
+    monkeypatch.setattr(
+      migrations, "_SCHEMA_MIGRATIONS", migrations._SCHEMA_MIGRATIONS[:versions.index("0137_project_history")],
+    )
+    run_migrations(eng)  # The previous release's ledger.
+    monkeypatch.undo()
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    assert "project_history_entries" not in inspect(eng).get_table_names()
+
+  run_migrations(eng)  # This release's migrations alone, without create_all.
+  run_migrations(eng)
+
+  assert [row["version"] for row in schema_migration_history(eng)] == versions
+  assert migrations.mapped_schema_gaps(eng) == []
+  indexes = {index["name"] for index in inspect(eng).get_indexes("project_history_files")}
+  assert {"ix_project_history_files_entry_id", "ix_project_history_files_project_id"} <= indexes
+  with Session(eng) as db:
+    assert db.query(models.ProjectHistoryEntry).count() == 0
+    at = datetime(2026, 12, 1)
+    entry = models.ProjectHistoryEntry(
+      project_id="p", actor_key="owner", display_name="Lea", first_at=at, last_at=at,
+    )
+    db.add(entry)
+    db.flush()
+    db.add(models.ProjectHistoryFile(
+      entry_id=entry.id, project_id="p", path="a.md", status="added", after_revision="b" * 64, change_id=1,
+    ))
+    db.commit()
+    [row] = db.query(models.ProjectHistoryFile).all()
+    assert (row.entry_id, row.folder, row.before_revision) == (entry.id, False, None)
+
+
 def test_chat_wait_condition_owner_migration_adds_nullable_column(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'wait-condition-owner.db'}")
   _create_schema_with_historical_goal_snapshots(eng)
@@ -2002,6 +2046,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_badge_kind",
     "0136_app_runtime_models",
+    "0137_project_history",
   ]
   assert second == first
 

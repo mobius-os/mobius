@@ -31,7 +31,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_history, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -573,6 +573,15 @@ def _record_project_change(
     revision=revision,
     actor_key=actor_key,
     display_name=display_name,
+  )
+
+
+def _record_history(
+  db: Session, project: models.Project, principal: ProjectPrincipal, changes: list[project_history.FileChange],
+) -> None:
+  actor_key, display_name = _change_actor(principal)
+  project_history.record(
+    db, str(project.id), changes, actor_key=actor_key, display_name=display_name, at=now_naive_utc(),
   )
 
 
@@ -3273,10 +3282,13 @@ async def apply_project_changeset(
       from_path=from_path,
     ))
   actor, by = _change_actor(principal)
+  assistant = _reported_author(request, principal)
   try:
     txn_id, outcomes = await project_mutations.apply_changeset(
       project_id=str(project.id), root=root, changes=changes, actor_key=actor,
-      display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+      display_name=assistant or by, txn_id=body.txn_id,
+      # History tells the member's assistant from the member.
+      origin=project_history.Origin(agent_of=actor if assistant else None),
     )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
@@ -3368,14 +3380,20 @@ async def delete_project_file(
       return {"ok": True}
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
-    # A folder is removed whole, as before: nothing reads kept versions of
-    # files that no longer exist, and a dependency tree would only cost time
-    # under the lock and disk.
+    # A folder is removed whole, as before: a dependency tree would only
+    # cost time under the lock and disk. The files History knew in it are
+    # kept already and recorded with the delete, so undoing it brings them back.
+    known = project_history.files_in(db, str(project.id), root, path)
     shutil.rmtree(target)
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded.
     project.updated_at = now_naive_utc()
     change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
+    _record_history(db, project, principal, [
+      *(project_history.FileChange(path=name, before=revision, after=None, change_id=change.id)
+        for name, revision in known),
+      project_history.FileChange(path=path, before=None, after=None, change_id=change.id, folder=True),
+    ])
     db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}
@@ -3430,6 +3448,10 @@ async def move_project_path(
       prior_path=source.relative_to(root).as_posix(),
       revision=revision,
     )
+    _record_history(db, project, principal, [project_history.FileChange(
+      path=change.path, prior_path=change.prior_path, before=revision, after=revision,
+      change_id=change.id, folder=dest.is_dir(),
+    )])
     db.commit()
   _publish_project_change(project.id, change)
   return {

@@ -135,6 +135,7 @@ from app.routes import (
   project_copies_router,
   project_handle_invites_router,
   project_clashes_router,
+  project_history_router,
   project_agent_router,
   project_agent_relay_router,
   project_member_access_router,
@@ -1213,6 +1214,7 @@ app.include_router(projects_router)
 app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
+app.include_router(project_history_router)
 app.include_router(project_agent_router)
 app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)

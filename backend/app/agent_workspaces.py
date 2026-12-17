@@ -59,11 +59,14 @@ import logging
 import os
 import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import AsyncIterator
 
-from app import line_merge, project_autobuild, project_scan, project_versions, project_writes, settled, storage_io
+from app import (
+  line_merge, project_autobuild, project_history, project_scan, project_versions, project_writes, settled, storage_io,
+)
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -101,10 +104,20 @@ class Workspace:
   unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
+  # This run: a workspace is prepared afresh for each one (``session``).
+  run_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
   @property
   def actor_key(self) -> str:
     return self.author_key or f"agent:{self.chat_id}"
+
+  @property
+  def origin(self) -> project_history.Origin:
+    """In History, the edits are the agent's, for the member whose chat it is
+    or else the owner, and the run's changesets are one change."""
+    return project_history.Origin(
+      agent_of=self.author_key or "owner", group_key=f"run:{self.chat_id}:{self.run_id}",
+    )
 
 
 @dataclass(frozen=True)
@@ -724,7 +737,7 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
   try:
     _txn, outcomes = await pm.apply_changeset(
       project_id=ws.project_id, root=ws.root, changes=changes,
-      actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds,
+      actor_key=ws.actor_key, display_name=ws.agent_name, builds=builds, origin=ws.origin,
     )
   except pm.AuthorMayNotWrite:
     # A member's chat whose member may no longer edit (demoted or removed

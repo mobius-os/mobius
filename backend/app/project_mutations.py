@@ -42,7 +42,7 @@ import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
+from app import file_checks, fs_locks, project_history, project_versions, project_writes, settled, workspace_files
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -138,12 +138,13 @@ class Outcome:
 
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
-  txn_id: str | None = None, builds: bool = True,
+  txn_id: str | None = None, builds: bool = True, origin: project_history.Origin = project_history.Origin(),
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order. ``builds=False``: an agent's step mid-turn,
-  whose results rebuild only when its turn ends (``project_writes.land_many``)."""
+  whose results rebuild only when its turn ends; ``origin``: what it is in
+  History (both ``project_writes.land_many``)."""
   from app import edit_clashes
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
@@ -234,7 +235,7 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
-  landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  landed_list = project_writes.land_many(writes, txn_id, builds=builds, origin=origin) if writes else []
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
@@ -276,6 +277,7 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
+  origin: project_history.Origin = project_history.Origin(),
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -286,5 +288,5 @@ async def apply_changeset(
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
-      actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
+      actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds, origin=origin,
     )

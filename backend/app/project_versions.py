@@ -162,6 +162,29 @@ def read(project_id: str, revision: str | None) -> bytes | None:
   return content if revision_of(content) == revision else None
 
 
+def read_at_most(project_id: str, revision: str | None, limit: int) -> bytes | None:
+  """``read``, for a version of at most ``limit`` bytes: a larger one is None
+  too, found without inflating more than ``limit + 1`` bytes of it."""
+  if limit < 0 or not revision or not workspace_files.REVISION_RE.fullmatch(revision):
+    return None
+  try:
+    inflater = zlib.decompressobj()
+    content = inflater.decompress(_blob_path(project_id, revision).read_bytes(), limit + 1)
+  except (OSError, zlib.error):
+    return None
+  if len(content) > limit or not inflater.eof:
+    return None
+  return content if revision_of(content) == revision else None
+
+
+def holds(project_id: str, revision: str | None) -> bool:
+  """Whether the store holds a version, without reading it (``read`` still
+  checks it is intact before serving it)."""
+  return bool(revision and workspace_files.REVISION_RE.fullmatch(revision)) and (
+    _blob_path(project_id, revision).is_file()
+  )
+
+
 @dataclass(frozen=True)
 class SweepResult:
   removed: int
@@ -171,15 +194,20 @@ class SweepResult:
 
 def referenced_revisions(db, project_id: str) -> set[str]:
   """Every revision a retained record of this project names: change rows
-  (saved, replaced and typed-on revisions), clashes (all their versions,
-  whatever their state), and co-editing sessions' checkpoints (a session is
-  rebuilt from its last one)."""
+  (saved, replaced and typed-on revisions), History entries (what each file
+  held before and after), clashes (all their versions, whatever their
+  state), and co-editing sessions' checkpoints (a session is rebuilt from its
+  last one)."""
   from app import models
   found: set[str | None] = set()
   for row in db.query(
     models.ProjectChange.revision, models.ProjectChange.base_revision,
     models.ProjectChange.opened_revision,
   ).filter(models.ProjectChange.project_id == project_id):
+    found.update(row)
+  for row in db.query(
+    models.ProjectHistoryFile.before_revision, models.ProjectHistoryFile.after_revision,
+  ).filter(models.ProjectHistoryFile.project_id == project_id):
     found.update(row)
   clash = models.ProjectEditClash
   for row in db.query(clash.base_revision, clash.kept_revision, clash.replaced_revision).filter(

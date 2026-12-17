@@ -8370,6 +8370,39 @@ def _add_app_runtime_models(eng) -> None:
     conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
 
 
+def _add_project_history(eng) -> None:
+  """A project's History: its changes, each with the files it changed
+  (``project_history``). Starts empty. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "projects" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS project_history_entries ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "actor_key VARCHAR(72) NOT NULL, display_name VARCHAR(256) NOT NULL, "
+      "agent_of VARCHAR(72), group_key VARCHAR(128), undo_of INTEGER, "
+      "first_at DATETIME NOT NULL, last_at DATETIME NOT NULL)"
+    ))
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS project_history_files ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "entry_id INTEGER NOT NULL REFERENCES project_history_entries(id) ON DELETE CASCADE, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, prior_path VARCHAR(2048), status VARCHAR(16) NOT NULL, "
+      "before_revision VARCHAR(64), after_revision VARCHAR(64), "
+      "folder BOOLEAN NOT NULL DEFAULT FALSE, change_id INTEGER NOT NULL)"
+    ))
+    for table, column in (
+      ("project_history_entries", "project_id"),
+      ("project_history_files", "entry_id"),
+      ("project_history_files", "project_id"),
+    ):
+      conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8532,6 +8565,7 @@ _SCHEMA_MIGRATIONS = (
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
   ("0135_app_badge_kind", _add_app_badge_kind),
   ("0136_app_runtime_models", _add_app_runtime_models),
+  ("0137_project_history", _add_project_history),
 )
 
 

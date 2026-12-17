@@ -8,8 +8,9 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    holds now, the one written, and a clash's base. Nothing has changed yet;
    a failure here changes nothing.
 2. Write every file atomically (or remove or move it), then record every
-   change row and clash in one database commit. If a write or the commit
-   fails, every file already written gets its kept version back.
+   change row, clash and the change's History entry (``project_history``)
+   in one database commit. If a write or the commit fails, every file
+   already written gets its kept version back.
 3. For a clash, tell the person whose edit was replaced.
 
 A crash during step 2 can leave a file newer than the change log says.
@@ -31,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, TypeVar
 
-from app import models, project_versions, storage_io, workspace_files
+from app import models, project_history, project_versions, storage_io, workspace_files
 from app.database import SessionLocal
 from app.timeutil import now_naive_utc
 
@@ -110,11 +111,16 @@ def land(write: Write) -> Landed:
   return land_many([write])[0]
 
 
-def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
+def land_many(
+  writes: list[Write], txn_id: str | None = None, *, builds: bool = True,
+  origin: project_history.Origin = project_history.Origin(),
+) -> list[Landed]:
   """One changeset of writes (and removals and moves) to one project's
-  files (see the module docstring). All writes share one project and root.
-  ``builds=False``: an agent's step mid-turn, which refreshes screens but
-  leaves rebuilding results to the turn's end (``append_project_change``)."""
+  files (see the module docstring). All writes share one project, root and
+  author. ``builds=False``: an agent's step mid-turn, which refreshes
+  screens but leaves rebuilding results to the turn's end
+  (``append_project_change``). ``origin``: what the change is in History
+  beyond its author."""
   if not writes:
     return []
   txn_id = txn_id or str(uuid.uuid4())
@@ -137,6 +143,12 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
         written += 1
       with SessionLocal() as db:
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
+        project_history.record(db, project_id, [
+          project_history.FileChange(
+            path=write.path, prior_path=write.moves_from, before=before, after=landed.revision,
+            change_id=landed.change_id,
+          ) for write, before, landed in zip(writes, replaced, recorded)
+        ], actor_key=writes[0].actor_key, display_name=writes[0].display_name, at=at, origin=origin)
         db.commit()
     except BaseException:
       _put_back(writes[:written], targets, sources, replaced)

@@ -51,9 +51,10 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from app import edit_clashes, fs_locks, line_merge, models, project_scan, project_versions, settled
+from app import edit_clashes, fs_locks, line_merge, models, project_history, project_scan, project_versions, settled
 from app.database import SessionLocal
 from app.project_files import MOVED_OR_DELETED as _MOVED_OR_DELETED
+from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
 
@@ -210,12 +211,14 @@ def _record(
   keeping each version, and any edit of someone else's they replaced.
   Returns the recorded change ids and every change now accounted for (at the
   revision it was accounted at), for the caller to remember once this
-  returns. The caller holds the project's source lock."""
+  returns. The edits of one scan are one change in History. The caller
+  holds the project's source lock."""
   from app.project_activity import append_project_change
   clashes: list[dict] = []
   handled: dict[str, str | None] = {}
   with SessionLocal() as db:
     rows = []
+    history: list[project_history.FileChange] = []
     for path, revision in sorted(changes.items()):
       if _accounted(db, watch, path, revision):
         handled[path] = revision
@@ -235,9 +238,15 @@ def _record(
         actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
       )
       rows.append(row)
+      history.append(project_history.FileChange(
+        path=path, before=watch.known.get(path), after=revision, change_id=row.id,
+      ))
       clash = _replaced_edit(db, watch, path, previous, revision) if revision is not None else None
       if clash is not None:
         clashes.append(clash)
+    project_history.record(
+      db, watch.project_id, history, actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME, at=now_naive_utc(),
+    )
     db.commit()
     ids = [row.id for row in rows]
   for clash in clashes:

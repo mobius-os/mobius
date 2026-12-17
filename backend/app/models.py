@@ -2224,6 +2224,62 @@ class ProjectChange(Base):
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 
 
+class ProjectHistoryEntry(Base):
+  """One change in a project's History (``project_history``): who made it and
+  when, with the files it changed (``ProjectHistoryFile``). One agent run, one
+  person's typing in one file over a few minutes, or one multi-file save is
+  one entry. Kept apart from the bounded change log, which serves live
+  refresh."""
+
+  __tablename__ = "project_history_entries"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  # As in ProjectChange: who wrote it ("owner", "member:<id>", "agent:<chat>").
+  actor_key = Column(String(72), nullable=False)
+  display_name = Column(String(256), nullable=False)
+  # The person whose agent made it ("owner" or "member:<id>"); None for a
+  # person's own edit.
+  agent_of = Column(String(72), nullable=True)
+  # The agent run it belongs to: a run's changesets add to one entry.
+  group_key = Column(String(128), nullable=True)
+  # The entry this one undid.
+  undo_of = Column(Integer, nullable=True)
+  first_at = Column(DateTime, nullable=False)
+  last_at = Column(DateTime, nullable=False)
+
+
+class ProjectHistoryFile(Base):
+  """One file a History entry changed, from the version it held before the
+  entry to the one after (None: absent). Both are held by
+  ``project_versions`` while the entry is kept."""
+
+  __tablename__ = "project_history_files"
+
+  id = Column(Integer, primary_key=True, autoincrement=True)
+  entry_id = Column(
+    Integer, ForeignKey("project_history_entries.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  project_id = Column(
+    String(64), ForeignKey("projects.id", ondelete="CASCADE"),
+    nullable=False, index=True,
+  )
+  path = Column(String(2048), nullable=False)
+  # Its name before the entry, when the entry renamed it.
+  prior_path = Column(String(2048), nullable=True)
+  status = Column(String(16), nullable=False)  # added, modified, deleted, renamed
+  before_revision = Column(String(64), nullable=True)
+  after_revision = Column(String(64), nullable=True)
+  # A whole folder renamed or deleted (no revisions).
+  folder = Column(Boolean, nullable=False, default=False)
+  # The latest change-log row it reflects: orders changes to one file.
+  change_id = Column(Integer, nullable=False)
+
+
 class ProjectEditClash(Base):
   """Two people changed the same lines of one file (``edit_clashes``).
 
