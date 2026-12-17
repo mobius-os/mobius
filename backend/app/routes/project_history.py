@@ -14,7 +14,8 @@ without it.
 
 A member sees only changes begun since they joined (``project_history``): the
 owner may have removed something before sharing the project, and sharing it
-does not bring that back within reach.
+does not bring that back within reach. Nor does it name the owner's agents:
+a chat of hers she has not shared is "an agent of the owner" to a member.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app import models, project_git, project_history, project_mutations, project_versions
+from app import models, project_git, project_guest_chats, project_history, project_mutations, project_versions
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
 from app.routes.projects import (
@@ -42,6 +43,11 @@ DIFF_SIDE_MAX = project_git._DIFF_OUTPUT_MAX
 DIFF_BUDGET = 8 * DIFF_SIDE_MAX
 
 Entry = models.ProjectHistoryEntry
+
+# The owner's agent goes by its chat's name, which a member learns only once
+# she shares that chat (``project_guest_chats``); until then it is this, as
+# on the project's agent screen.
+HIDDEN_AGENT = "an agent of the owner"
 
 
 class Undo(BaseModel):
@@ -74,11 +80,26 @@ def _visible_entry(db: Session, project_id: str, entry_id: int, since: datetime 
   return entry
 
 
-def _who(entry: models.ProjectHistoryEntry) -> dict:
-  return {"actor_key": entry.actor_key, "display_name": entry.display_name, "agent_of": entry.agent_of}
+def _hidden_chats(db: Session, principal: ProjectPrincipal, entries) -> set[str]:
+  """The owner's chats among those that made ``entries`` whose names the
+  caller may not see: for a member, those she did not share."""
+  if principal.is_owner:
+    return set()
+  chats = {entry.actor_key.removeprefix("agent:") for entry in entries if entry.actor_key.startswith("agent:")}
+  return chats - project_guest_chats.owner_shared_ids(db, chats)
 
 
-def _entry_view(entry: models.ProjectHistoryEntry, files: list, undid: models.ProjectHistoryEntry | None) -> dict:
+def _who(entry: models.ProjectHistoryEntry, hidden: set[str]) -> dict:
+  hide = entry.actor_key.startswith("agent:") and entry.actor_key.removeprefix("agent:") in hidden
+  return {
+    "actor_key": entry.actor_key, "display_name": HIDDEN_AGENT if hide else entry.display_name,
+    "agent_of": entry.agent_of,
+  }
+
+
+def _entry_view(
+  entry: models.ProjectHistoryEntry, files: list, undid: models.ProjectHistoryEntry | None, hidden: set[str],
+) -> dict:
   """Who, when and what: a folder renamed or deleted, else the first file
   (``status`` when it is the only one) and how many."""
   folder = next((row for row in files if row.folder), None)
@@ -86,11 +107,11 @@ def _entry_view(entry: models.ProjectHistoryEntry, files: list, undid: models.Pr
   count = sum(1 for row in files if not row.folder)
   return {
     "id": entry.id,
-    **_who(entry),
+    **_who(entry, hidden),
     "first_at": _iso(entry.first_at),
     "last_at": _iso(entry.last_at),
     "undo_of": entry.undo_of,
-    "undid": _who(undid) if undid is not None else None,
+    "undid": _who(undid, hidden) if undid is not None else None,
     "file_count": count,
     "path": first.path if first else None,
     "prior_path": first.prior_path if first else None,
@@ -155,8 +176,9 @@ def list_history(
   shown = entries[:limit]
   files = project_history.files_of(db, [entry.id for entry in shown])
   undone = _undone(db, project.id, shown, since)
+  hidden = _hidden_chats(db, principal, [*shown, *undone.values()])
   return {
-    "entries": [_entry_view(entry, files.get(entry.id, []), undone.get(entry.undo_of)) for entry in shown],
+    "entries": [_entry_view(entry, files.get(entry.id, []), undone.get(entry.undo_of), hidden) for entry in shown],
     "truncated": len(entries) > limit,
   }
 
@@ -178,6 +200,8 @@ def read_history_entry(
   entry = _visible_entry(db, project.id, entry_id, since)
   files = project_history.files_of(db, [entry.id]).get(entry.id, [])
   later = project_history.changed_since(db, entry, files)
+  undid = _undone(db, project.id, [entry], since).get(entry.undo_of)
+  hidden = _hidden_chats(db, principal, [entry, *later.values(), *([undid] if undid else [])])
   views, budget = [], DIFF_BUDGET
   for row in files:
     patch, used = _patch(project.id, row, budget)
@@ -191,11 +215,11 @@ def read_history_entry(
       "before_revision": row.before_revision,
       "after_revision": row.after_revision,
       "kept": kept,
-      "changed_since": {**_who(then), "entry_id": then.id, "at": _iso(then.last_at)} if then else None,
+      "changed_since": {**_who(then, hidden), "entry_id": then.id, "at": _iso(then.last_at)} if then else None,
       "undoable": not row.folder and kept and then is None,
       **patch,
     })
-  return {**_entry_view(entry, files, _undone(db, project.id, [entry], since).get(entry.undo_of)), "files": views}
+  return {**_entry_view(entry, files, undid, hidden), "files": views}
 
 
 def _undo_change(row: models.ProjectHistoryFile, before: bytes | None) -> project_mutations.Change:
@@ -244,21 +268,24 @@ async def undo_history_entry(
       if row.folder or row.id in later or body.expected[row.path] != row.after_revision or not _kept(project.id, row)
     ]
     contents: dict[str, bytes | None] = {}
-    if not blocked:
-      contents = {
-        row.path: None if row.before_revision is None else project_versions.read(project.id, row.before_revision)
-        for row in rows
-      }
-      # Held, but damaged: as good as gone.
-      blocked = [row.path for row in rows if row.before_revision is not None and contents[row.path] is None]
+    size = 0
+    for row in [] if blocked else rows:
+      content = None
+      if row.before_revision is not None:
+        content = project_versions.read_at_most(project.id, row.before_revision, project_versions.MAX_VERSION_BYTES)
+        if content is None:  # held, but damaged: as good as gone
+          blocked.append(row.path)
+          continue
+        size += len(content)
+        if size > CHANGESET_MAX_BYTES:  # before reading more of them
+          raise HTTPException(413, "That is too much to undo at once. Undo fewer files at a time.")
+      contents[row.path] = content
     if blocked:
       raise HTTPException(status_code=409, detail={
         "code": "changed_since",
         "message": f"{', '.join(blocked)} changed since, or what it held before is no longer kept. Nothing was undone.",
         "paths": blocked,
       })
-    if sum(len(content or b"") for content in contents.values()) > CHANGESET_MAX_BYTES:
-      raise HTTPException(413, "That is too much to undo at once. Undo fewer files at a time.")
     return project, _project_root(project), [_undo_change(row, contents[row.path]) for row in rows]
 
   # Off the event loop: it reads History and inflates the earlier versions.

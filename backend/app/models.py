@@ -2258,6 +2258,8 @@ class ProjectHistoryFile(Base):
   ``project_versions`` while the entry is kept."""
 
   __tablename__ = "project_history_files"
+  # A file's latest change, looked up on every save (``project_history``).
+  __table_args__ = (Index("ix_project_history_files_project_path", "project_id", "path"),)
 
   id = Column(Integer, primary_key=True, autoincrement=True)
   entry_id = Column(

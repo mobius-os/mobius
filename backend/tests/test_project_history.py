@@ -280,6 +280,30 @@ def test_an_edit_an_assistant_forwarded_for_a_member_is_their_agents(client, aut
   assert (entry["actor_key"], entry["agent_of"]) == (f"member:{member_id}", f"member:{member_id}")
 
 
+def test_a_member_knows_the_owners_agent_by_its_chats_name_only_once_she_shares_it(client, auth, db):
+  project_id = _project(client, auth)
+  mo, _member_id = _member(client, auth, project_id)
+  v1 = _save(client, mo, project_id, "a.md", "one\n", None)
+  chat_id = _agent_chat(db, project_id, "Plan the surprise party")
+  ws = _run(chat_id)
+  (ws.folder / "a.md").write_text("one\nagent\n")
+  _step(ws)
+  assert _history(client, auth, project_id)[0]["display_name"] == "Plan the surprise party"
+  [agent, by_mo] = _history(client, mo, project_id)
+  assert (agent["display_name"], agent["agent_of"]) == ("an agent of the owner", "owner")
+  assert _change(client, mo, project_id, agent["id"])["display_name"] == "an agent of the owner"
+  [file] = _change(client, mo, project_id, by_mo["id"])["files"]
+  assert file["before_revision"] is None and file["after_revision"] == v1
+  assert file["changed_since"]["display_name"] == "an agent of the owner"
+  undone = _undo(client, auth, project_id, _change(client, auth, project_id, agent["id"]))
+  assert undone.status_code == 200, undone.text
+  assert _history(client, mo, project_id)[0]["undid"]["display_name"] == "an agent of the owner"
+
+  db.add(models.ProjectSharedChat(chat_id=chat_id))
+  db.commit()
+  assert _history(client, mo, project_id)[1]["display_name"] == "Plan the surprise party"
+
+
 # -- direct edits, renames, folders ---------------------------------------------------
 
 def test_the_direct_edits_of_one_scan_are_one_change(client, auth, db):
@@ -297,6 +321,69 @@ def test_the_direct_edits_of_one_scan_are_one_change(client, auth, db):
   files = {f["path"]: f for f in _change(client, auth, project_id, direct["id"])["files"]}
   assert (files["a.md"]["status"], files["a.md"]["before_revision"]) == ("modified", v1)
   assert files["b.md"]["status"] == "added"
+
+
+def test_the_owners_direct_edits_of_a_file_are_apart_from_her_typing_in_the_browser(client, auth, db):
+  project_id = _project(client, auth)
+  _member(client, auth, project_id)
+  _save(client, auth, project_id, "a.md", "one\n", None)
+  root = _root(db, project_id)
+  watch = project_direct_edits._Watch(project_id, root)
+  project_direct_edits.take_baseline(watch)
+  for text in ("one\ntwo\n", "one\ntwo\nthree\n"):
+    (root / "a.md").write_text(text)
+    assert asyncio.run(project_direct_edits.scan_once(watch, quiet=True)) == 1
+  direct, typed = _history(client, auth, project_id)
+  assert direct["display_name"] == project_direct_edits.DIRECT_NAME
+  assert project_direct_edits.DIRECT_NAME not in typed["display_name"]
+  [file] = _change(client, auth, project_id, direct["id"])["files"]
+  assert (file["before_revision"], file["after_revision"]) == (_rev("one\n"), _rev("one\ntwo\nthree\n"))
+
+
+def test_a_direct_edit_starts_from_a_save_that_landed_since_the_last_scan(client, auth, db):
+  project_id = _project(client, auth)
+  mo, _member_id = _member(client, auth, project_id)
+  v1 = _save(client, auth, project_id, "a.md", "one\n", None)
+  root = _root(db, project_id)
+  watch = project_direct_edits._Watch(project_id, root)
+  project_direct_edits.take_baseline(watch)
+  v2 = _save(client, mo, project_id, "a.md", "one\nMo\n", v1)  # not scanned yet
+  (root / "a.md").write_text("one\nMo\ndirect\n")
+  assert asyncio.run(project_direct_edits.scan_once(watch, quiet=True)) == 1
+  direct = _change(client, auth, project_id, _history(client, auth, project_id)[0]["id"])
+  [file] = direct["files"]
+  assert (direct["display_name"], file["before_revision"]) == (project_direct_edits.DIRECT_NAME, v2)
+  # Undoing the direct edit leaves Mo's save in place.
+  assert _undo(client, auth, project_id, direct).status_code == 200
+  assert (root / "a.md").read_text() == "one\nMo\n"
+
+
+def test_a_run_moving_a_file_onto_a_name_it_removed_keeps_one_row_per_name(client, auth, db):
+  project_id = _project(client, auth)
+  x, y = _rev("x\n"), _rev("y\n")
+  run, other_run = (project_history.Origin(agent_of="owner", group_key=f"run:c:{n}") for n in (1, 2))
+
+  def record(*changes, origin=run):
+    entry = project_history.record(
+      db, project_id, list(changes), actor_key="agent:c", display_name="Agent", at=now_naive_utc(), origin=origin,
+    )
+    db.commit()
+    return entry
+
+  first = record(project_history.FileChange(path="x.md", before=x, after=None, change_id=1))
+  assert record(project_history.FileChange(path="x.md", prior_path="y.md", before=y, after=y, change_id=2)) == first
+  rows = db.query(models.ProjectHistoryFile).filter_by(entry_id=first)
+  assert {(r.path, r.status, r.before_revision, r.after_revision) for r in rows} == {
+    ("x.md", "modified", x, y), ("y.md", "deleted", y, None)}
+
+  # Onto a name someone else filled after the run left it: a new change.
+  second = record(project_history.FileChange(path="z.md", before=None, after=x, change_id=3), origin=other_run)
+  record(project_history.FileChange(path="z.md", before=x, after=None, change_id=4), origin=project_history.Origin())
+  record(project_history.FileChange(path="z.md", before=None, after=y, change_id=5), origin=project_history.Origin())
+  moved = record(project_history.FileChange(path="z.md", prior_path="w.md", before=y, after=y, change_id=6),
+                 origin=other_run)
+  assert moved != second
+  db.rollback()
 
 
 def test_a_renamed_files_history_follows_it_and_undo_moves_it_back(client, auth, db):
@@ -507,6 +594,15 @@ def test_undoing_a_delete_brings_the_file_back_and_never_over_a_new_one(client, 
   latest = _change(client, auth, project_id, _history(client, auth, project_id)[0]["id"])
   assert _undo(client, auth, project_id, latest).status_code == 200
   assert (_root(db, project_id) / "a.md").read_text() == "new file\n"
+
+
+def test_undo_past_what_one_changeset_may_carry_is_refused_whole(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  change = _three_file_change(client, auth, project_id)
+  monkeypatch.setattr(history_routes, "CHANGESET_MAX_BYTES", 3)
+  assert _undo(client, auth, project_id, change).status_code == 413
+  root = _root(db, project_id)
+  assert (root / "a.md").read_text() == "a2\n" and (root / "b.md").exists() and not (root / "c.md").exists()
 
 
 def test_undo_says_what_each_file_held_and_names_only_the_changes_files(client, auth, db):

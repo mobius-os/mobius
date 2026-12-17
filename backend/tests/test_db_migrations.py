@@ -580,7 +580,10 @@ def test_project_history_tables_come_with_the_upgrade_and_a_fresh_install(tmp_pa
   assert [row["version"] for row in schema_migration_history(eng)] == versions
   assert migrations.mapped_schema_gaps(eng) == []
   indexes = {index["name"] for index in inspect(eng).get_indexes("project_history_files")}
-  assert {"ix_project_history_files_entry_id", "ix_project_history_files_project_id"} <= indexes
+  assert {
+    "ix_project_history_files_entry_id", "ix_project_history_files_project_id",
+    "ix_project_history_files_project_path",
+  } <= indexes
   with Session(eng) as db:
     assert db.query(models.ProjectHistoryEntry).count() == 0
     at = datetime(2026, 12, 1)

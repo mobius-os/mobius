@@ -8401,6 +8401,10 @@ def _add_project_history(eng) -> None:
       ("project_history_files", "project_id"),
     ):
       conn.execute(text(f"CREATE INDEX IF NOT EXISTS ix_{table}_{column} ON {table} ({column})"))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_project_history_files_project_path "
+      "ON project_history_files (project_id, path)"
+    ))
 
 
 _SCHEMA_MIGRATIONS = (

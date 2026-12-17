@@ -3383,7 +3383,8 @@ async def delete_project_file(
     # A folder is removed whole, as before: a dependency tree would only
     # cost time under the lock and disk. The files History knew in it are
     # kept already and recorded with the delete, so undoing it brings them back.
-    known = project_history.files_in(db, str(project.id), root, path)
+    # Off the event loop: it reads each known file to check what it holds.
+    known = await settled.run_settled(project_history.files_in, db, str(project.id), root, path)
     shutil.rmtree(target)
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded.

@@ -79,7 +79,7 @@ def record(
   Returns its entry's id, or None when it leaves every file as it was."""
   if not changes:
     return None
-  entry = _open_entry(db, project_id, changes, actor_key, origin, at)
+  entry = _open_entry(db, project_id, changes, actor_key, display_name, origin, at)
   if entry is None:
     entry = Entry(
       project_id=project_id, actor_key=actor_key, display_name=display_name[:256],
@@ -94,10 +94,21 @@ def record(
     entry.display_name = _names(entry.display_name, display_name)
   rows = {row.path: row for row in db.query(File).filter(File.entry_id == entry.id)}
   for change in changes:
-    row = rows.pop(change.prior_path or change.path, None) or File(
-      entry_id=entry.id, project_id=project_id, prior_path=change.prior_path,
-      before_revision=change.before, folder=change.folder,
-    )
+    source = change.prior_path or change.path
+    row = rows.pop(source, None)
+    # Moved onto a name whose file this entry removed: in the entry, that
+    # name's file changed and the moved file is gone (one row per name).
+    taken = rows.get(change.path) if change.prior_path else None
+    if row is None:
+      row = File(
+        entry_id=entry.id, project_id=project_id, prior_path=None if taken else change.prior_path,
+        before_revision=change.before, folder=change.folder,
+      )
+    if taken is not None:
+      row.path, row.after_revision, row.change_id = source, None, change.change_id
+      taken.after_revision, taken.change_id = change.after, change.change_id
+      rows[source] = row
+      continue
     row.path, row.after_revision, row.change_id = change.path, change.after, change.change_id
     rows[row.path] = row
   kept = False
@@ -146,7 +157,8 @@ def _names(recorded: str, more: str) -> str:
 
 
 def _open_entry(
-  db: Session, project_id: str, changes: list[FileChange], actor_key: str, origin: Origin, at: datetime,
+  db: Session, project_id: str, changes: list[FileChange], actor_key: str, display_name: str, origin: Origin,
+  at: datetime,
 ) -> models.ProjectHistoryEntry | None:
   """The entry this changeset continues, if any (see the module docstring)."""
   if origin.undo_of is not None:
@@ -156,7 +168,7 @@ def _open_entry(
       Entry.project_id == project_id, Entry.group_key == origin.group_key,
     ).order_by(Entry.id.desc()).first()
   elif len(changes) == 1 and not changes[0].folder and not changes[0].prior_path and changes[0].after:
-    entry = _typing_entry(db, project_id, changes[0].path, actor_key, origin, at)
+    entry = _typing_entry(db, project_id, changes[0].path, actor_key, display_name, origin, at)
   else:
     return None
   if entry is None or not _continues(db, entry, changes):
@@ -168,10 +180,11 @@ def _open_entry(
 
 
 def _typing_entry(
-  db: Session, project_id: str, path: str, actor_key: str, origin: Origin, at: datetime,
+  db: Session, project_id: str, path: str, actor_key: str, display_name: str, origin: Origin, at: datetime,
 ) -> models.ProjectHistoryEntry | None:
   """The same person's recent entry for this one file, when it is still the
-  latest change to it."""
+  latest change to it. A save that names nobody the entry names (the
+  owner's direct edit after her typing in the browser) is not hers there."""
   latest = db.query(File).filter(File.project_id == project_id, File.path == path).order_by(
     File.change_id.desc(),
   ).first()
@@ -184,15 +197,23 @@ def _typing_entry(
     return None
   if at - entry.last_at > TYPING_GAP or at - entry.first_at > TYPING_SPAN:
     return None
+  if not set(entry.display_name.split(", ")) & set(display_name.split(", ")):
+    return None
   return entry if db.query(File.id).filter(File.entry_id == entry.id).count() == 1 else None
 
 
 def _continues(db: Session, entry: models.ProjectHistoryEntry, changes: list[FileChange]) -> bool:
+  """Whether every file the changeset shares with the entry starts where
+  the entry left it: a file it changes from the version the entry ended
+  on, and a name it moves a file onto absent as the entry left it."""
   ended = dict(db.query(File.path, File.after_revision).filter(File.entry_id == entry.id))
-  return all(
-    ended[change.prior_path or change.path] == change.before
-    for change in changes if (change.prior_path or change.path) in ended
-  )
+  for change in changes:
+    source = change.prior_path or change.path
+    if source in ended and ended[source] != change.before:
+      return False
+    if change.prior_path and ended.get(change.path) is not None:
+      return False
+  return True
 
 
 def _retain(db: Session, project_id: str) -> None:

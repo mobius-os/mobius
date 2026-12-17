@@ -51,6 +51,8 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from sqlalchemy import func
+
 from app import edit_clashes, fs_locks, line_merge, models, project_history, project_scan, project_versions, settled
 from app.database import SessionLocal
 from app.project_files import MOVED_OR_DELETED as _MOVED_OR_DELETED
@@ -97,6 +99,10 @@ class _Watch:
   # Whether ``known`` holds a usable scan yet. Until then the first usable
   # scan is the starting point: the files already there are nobody's edit.
   baseline: bool = False
+  # The change log's latest row when that scan was taken. A row after it was
+  # written since, so it may say more recently than ``known`` (which follows
+  # the write paths only as scans account for them) what a file held.
+  recorded_through: int = 0
   task: asyncio.Task | None = None
 
 
@@ -174,6 +180,26 @@ def _recorded(db, project_id: str, path: str) -> models.ProjectChange | None:
   return None
 
 
+def _last_change_id(project_id: str) -> int:
+  with SessionLocal() as db:
+    return db.query(func.max(models.ProjectChange.id)).filter(
+      models.ProjectChange.project_id == project_id,
+    ).scalar() or 0
+
+
+def _held_before(watch: _Watch, path: str, previous: models.ProjectChange | None) -> str | None:
+  """What ``path`` held just before the direct edit found now: as the
+  last scan saw it, unless a write path changed it since the baseline (and
+  maybe since that scan): then as that write left it. History's entry
+  starts there, so undoing the edit never takes back someone's save that
+  landed in between."""
+  if previous is None or previous.id <= watch.recorded_through:
+    return watch.known.get(path)
+  if previous.kind == "file_saved":
+    return previous.revision
+  return None if previous.kind in _MOVED_OR_DELETED else watch.known.get(path)
+
+
 def _accounted(db, watch: _Watch, path: str, revision: str | None) -> bool:
   """Whether the change log already holds this change to ``path`` (now at
   ``revision``, or gone when None), including a move or a folder delete
@@ -239,7 +265,7 @@ def _record(
       )
       rows.append(row)
       history.append(project_history.FileChange(
-        path=path, before=watch.known.get(path), after=revision, change_id=row.id,
+        path=path, before=_held_before(watch, path, previous), after=revision, change_id=row.id,
       ))
       clash = _replaced_edit(db, watch, path, previous, revision) if revision is not None else None
       if clash is not None:
@@ -326,6 +352,8 @@ async def scan_once(watch: _Watch, *, quiet: bool = False) -> int:
       return 0  # nothing is known, so nothing is recorded (least of all a deletion)
     files = observed.files
     if not watch.baseline:
+      # Under the source lock: no write lands between the scan and this.
+      watch.recorded_through = await settled.run_settled(_last_change_id, watch.project_id)
       watch.known, watch.baseline = dict(files), True
       watch.behind = False
       return 0
@@ -422,9 +450,11 @@ async def _keep_scanning(watch: _Watch) -> None:
 def take_baseline(watch: _Watch) -> None:
   """Start from the files there now, when a usable scan shows them; else
   the first usable scan does."""
+  # Before the scan: a write landing between the two is then in both.
+  through = _last_change_id(watch.project_id)
   observed = _scan(watch)
   if observed is not None:
-    watch.known, watch.baseline = dict(observed.files), True
+    watch.known, watch.baseline, watch.recorded_through = dict(observed.files), True, through
 
 
 async def watch_project(project_id: str, root: Path) -> _Watch:
