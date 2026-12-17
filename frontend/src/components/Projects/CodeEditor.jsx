@@ -3,9 +3,18 @@ import { lineBreakOf, toEditorText, toFileText } from '../../lib/lineBreaks.js'
 import { languageFor } from './codeEditorLanguages.js'
 import './CodeEditor.css'
 
+// Prose is paragraphs, so its lines always wrap. Code keeps its lines, except
+// in a narrow editor (a phone), where a long line would hide where it starts.
+const PROSE_EXTS = new Set(['md', 'markdown', 'txt', 'tex'])
+
+export function wrapsLines(ext, narrow) {
+  return narrow || PROSE_EXTS.has(ext)
+}
+
 /* The Projects source editor: CodeMirror with syntax colors, line numbers,
-   bracket matching, search (Mod-F) and save (Mod-S). CodeMirror loads on
-   first use; until then a plain textarea keeps the file editable. `value`
+   bracket matching, search (Mod-F) and save (Mod-S), and long lines wrapped
+   as wrapsLines says. CodeMirror loads on first use; until then a plain
+   textarea keeps the file editable. `value`
    stays the source of truth owned by the caller, as with a textarea, and is
    always in the file's own line-break style.
 
@@ -13,7 +22,7 @@ import './CodeEditor.css'
    onDetach, onEnd }) the editor joins the file's co-editing session
    (lib/liveDocument.js): everyone's typing meets in one text, and the
    session, not `value`, owns the text until `onEnd`. */
-export default function CodeEditor({ value, onChange, onSave, ext, label, spellCheck = false, className = '', live = null }) {
+export default function CodeEditor({ value, onChange, onSave, ext, label, spellCheck = false, narrow = false, className = '', live = null }) {
   const hostRef = useRef(null)
   const editorRef = useRef(null)
   const liveRef = useRef(null)
@@ -22,8 +31,9 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
   // Latest callbacks without remounting the editor on every render.
   const callbacks = useRef({ onChange, onSave, live })
   callbacks.current = { onChange, onSave, live }
-  const initial = useRef({ value, ext, label, spellCheck, live })
-  initial.current = { value, ext, label, spellCheck, live }
+  const wrap = wrapsLines(ext, narrow)
+  const initial = useRef({ value, ext, label, spellCheck, wrap, live })
+  initial.current = { value, ext, label, spellCheck, wrap, live }
 
   useEffect(() => {
     let cancelled = false
@@ -41,6 +51,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
         ext: start.ext,
         label: start.label,
         spellCheck: start.spellCheck,
+        wrap: start.wrap,
         onChange: next => callbacks.current.onChange?.(next),
         onSave: () => callbacks.current.onSave?.(),
         onUpdate: update => liveRef.current?.changed(update),
@@ -88,6 +99,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
   // While the session owns the text, outside values do not replace it.
   useEffect(() => { if (!liveUpRef.current) editorRef.current?.setDoc(value) }, [value, ready])
   useEffect(() => { if (ready) void editorRef.current?.setLanguage(ext) }, [ext, ready])
+  useEffect(() => { if (ready) editorRef.current?.setWrap(wrap) }, [wrap, ready])
 
   const saveKey = event => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); onSave?.() }
@@ -98,7 +110,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
       {!ready && (
         // A textarea gives "\n" lines back: they return in the file's style,
         // and a file mixing styles waits for the editor rather than lose its "\r".
-        <textarea className="project-code-editor__fallback" aria-label={label} value={value} spellCheck={spellCheck ? 'true' : 'false'}
+        <textarea className="project-code-editor__fallback" aria-label={label} value={value} spellCheck={spellCheck ? 'true' : 'false'} wrap={wrap ? 'soft' : 'off'}
           readOnly={lineBreakOf(value) === 'mixed'}
           onChange={event => onChange?.(toFileText(event.target.value, lineBreakOf(value)))} onKeyDown={saveKey} />
       )}

@@ -1,6 +1,6 @@
 /* The Finder's file tree: folders expand in place and load on first open; each row carries the file actions menu
-   (its ⋯ button, a right-click, or on a touch screen a long press). */
-import { useCallback, useRef, useState } from 'react'
+   (its ⋯ button, a right-click, or on a touch screen a long press), and Move… picks from the project's folders. */
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
@@ -20,8 +20,10 @@ import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { jsonOrThrow } from '../../api/client.js'
 import { artifactTypeForFile } from '../../lib/projectArtifacts.js'
-import { filterEntries, parentPath } from '../../lib/projectFinderNav.js'
+import { confirmDialog } from '../../lib/confirmDialog.js'
+import { filterEntries, foldersOfFiles, moveChoices, parentPath, typedFolder } from '../../lib/projectFinderNav.js'
 import { gitAnnotationForEntry } from '../../lib/projectGit.js'
+import { useProjectFileIndex } from './ProjectSearch.jsx'
 import usePopoverDismiss from './usePopoverDismiss.js'
 
 export const CODE_EXTS = new Set([
@@ -137,8 +139,8 @@ function TreeRow({ entry, depth, open, tree }) {
 
   usePopoverDismiss(!!menu, menuRef, useCallback(() => setMenu(null), []))
 
-  // A long press opens the menu on touch screens, where the ⋯ button stays
-  // hidden; iOS never sends the contextmenu event that does it on Android.
+  // On a touch screen a long press opens the menu too, beside the ⋯ button;
+  // iOS never sends the contextmenu event that does it on Android.
   // The tap that ends a long press is swallowed so it does not open the file.
   const pressRef = useRef(null)
   const pressedRef = useRef(false)
@@ -167,35 +169,28 @@ function TreeRow({ entry, depth, open, tree }) {
   function begin(next) {
     setMenu(null)
     setMode(next)
-    // A move starts from the folder the item is in now.
-    setValue(next === 'rename' ? entry.name : parentPath(entry.path))
+    setValue(next === 'rename' ? entry.name : '')
   }
   async function submit(event) {
     event.preventDefault()
     const trimmed = value.trim()
-    if (mode === 'move') {
-      // Empty or "/" is the project's top level.
-      const ok = await tree.onMove(entry, trimmed.replace(/^\/+|\/+$/g, ''))
-      if (ok !== false) setMode(null)
-      return
-    }
     if (!trimmed) { setMode(null); return }
     const ok = await tree.onRename(entry, trimmed)
     if (ok !== false) setMode(null)
   }
   const indent = { '--tree-depth': depth }
 
+  if (!tree.readOnly && mode === 'move') return <ProjectMoveRow entry={entry} depth={depth} tree={tree} onDone={() => setMode(null)} />
   if (!tree.readOnly && mode) {
     return (
       <ProjectNameRow
         depth={depth}
-        icon={mode === 'rename' ? entryIcon(entry, 15) : <FolderInput size={15} />}
-        label={mode === 'rename' ? `Rename ${entry.name}` : `Move ${entry.name} to folder (empty or / is the top level)`}
+        icon={entryIcon(entry, 15)}
+        label={`Rename ${entry.name}`}
         value={value}
-        placeholder={mode === 'move' ? 'the top level' : entry.name}
+        placeholder={entry.name}
         busy={tree.busy}
-        prefix={mode === 'move' ? `${entry.name} to` : null}
-        selectStem={mode === 'rename'}
+        selectStem
         onChange={setValue}
         onSubmit={submit}
         onCancel={() => setMode(null)}
@@ -259,6 +254,66 @@ function TreeRow({ entry, depth, open, tree }) {
   )
 }
 
+
+/* Move…: the folders the item can go to, narrowed by what is typed, one tap
+   each. Enter moves to the typed folder; one that holds no files yet is
+   confirmed first, because moving there creates it and a typo would
+   otherwise make a new folder without a word. */
+export function ProjectMoveRow({ entry, depth, tree, onDone }) {
+  const [value, setValue] = useState('')
+  const index = useProjectFileIndex(tree.source, true)
+  const folders = useMemo(() => foldersOfFiles(index.data?.files), [index.data])
+  const choiceIndent = { '--tree-depth': depth + 1 }
+
+  async function moveTo(folder) {
+    const ok = await tree.onMove(entry, folder)
+    if (ok !== false) onDone()
+  }
+  async function submit(event) {
+    event.preventDefault()
+    if (!value.trim()) return
+    const folder = typedFolder(value)
+    if (folder === parentPath(entry.path)) { onDone(); return }
+    if (folder && !folders.includes(folder)) {
+      const create = await confirmDialog({
+        title: `Move to a new folder “${folder}”?`,
+        message: `No folder by that name holds files yet. Moving “${entry.name}” there creates the folder if it does not exist.`,
+        confirmLabel: 'Move',
+      })
+      if (!create) return
+    }
+    await moveTo(folder)
+  }
+
+  return (
+    <>
+      <ProjectNameRow
+        depth={depth}
+        icon={<FolderInput size={15} />}
+        label={`Move ${entry.name} to folder`}
+        value={value}
+        placeholder="Find a folder"
+        busy={tree.busy}
+        prefix={`${entry.name} to`}
+        onChange={setValue}
+        onSubmit={submit}
+        onCancel={onDone}
+      />
+      <div role="group" aria-label={`Folders to move ${entry.name} to`}>
+        {index.isLoading && <p className="project-tree__note" style={choiceIndent} role="status">Finding folders…</p>}
+        {moveChoices(folders, entry, value).map(folder => (
+          <div key={folder || '/'} className="project-tree__row" style={choiceIndent}>
+            <button type="button" className="project-tree__main" disabled={tree.busy} onClick={() => void moveTo(folder)}>
+              <span className="project-tree__chevron" aria-hidden="true" />
+              <span className="project-tree__icon" aria-hidden="true"><Folder size={15} /></span>
+              <span className="project-tree__name">{folder || 'Top level'}</span>
+            </button>
+          </div>
+        ))}
+      </div>
+    </>
+  )
+}
 
 /* Naming a file or folder in place (new file, new folder, rename, move): a
    row shaped like the tree's own rows, so editing a name looks like the row it
