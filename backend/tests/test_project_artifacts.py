@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy.orm.attributes import flag_modified
 
 from app import models, project_builders
+from app.main import _INERT_CONTENT_CSP
 from tests._member_roles import set_member_role
 
 
@@ -406,14 +407,13 @@ def test_app_contributed_builder_runs_reviewed_script_and_serves_output(
   assert output.text == "<h1>Project-owned</h1>"
 
 
-def test_built_page_opened_directly_runs_at_an_opaque_origin_and_is_not_reused(
+def test_built_page_opened_directly_runs_no_scripts_and_is_not_reused(
   client, auth, db,
 ):
   # A project member can author this page. The shell only fetches it with the
   # owner's Bearer header, but a browser can still open the URL top-level
-  # (a link, a cached copy), so the response itself must keep its scripts
-  # away from the shell origin's storage and must never be reused without
-  # an authenticated revalidation.
+  # (a link, a cached copy), so the response itself must never run the page's
+  # scripts and must never be reused without an authenticated revalidation.
   project = _make_project(client, auth)
   _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
   client.post(
@@ -432,11 +432,7 @@ def test_built_page_opened_directly_runs_at_an_opaque_origin_and_is_not_reused(
   )
 
   assert served.status_code == 200, served.text
-  directives = [
-    d.strip() for d in served.headers["content-security-policy"].split(";")
-  ]
-  assert "sandbox allow-scripts" in directives
-  assert "allow-same-origin" not in served.headers["content-security-policy"]
+  assert served.headers["content-security-policy"] == _INERT_CONTENT_CSP
   cache = {d.strip() for d in served.headers["cache-control"].split(",")}
   assert {"private", "no-cache"} <= cache
 

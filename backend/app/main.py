@@ -576,9 +576,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -690,24 +687,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# Built artifact output is project-member-authored. The shell never navigates
-# to it: it fetches the bytes with the owner's Bearer header (pdfjs for a PDF,
-# a sandboxed srcDoc for a website), so this policy never constrains the in-app
-# preview. It governs the URL opened as a document (the route authenticates by
-# header only, so in practice a stored copy of a Bearer read), where the
-# `sandbox` directive (WITHOUT allow-same-origin) keeps the
-# page's scripts at an opaque origin, away from the shell origin's
-# localStorage/cookies/owner token. It is set HERE rather than on the route
-# because this middleware is authoritative for CSP — it strips any route-set
-# value — so the only place a route's intended policy can reach the wire is
-# this namespace table. Must be enforcing, never Report-Only.
-_ARTIFACT_OUTPUT_CSP = (
-  "sandbox allow-scripts; "
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -754,7 +733,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -775,8 +753,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {

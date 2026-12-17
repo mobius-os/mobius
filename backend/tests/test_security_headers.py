@@ -506,6 +506,7 @@ def test_app_agent_chat_and_third_party_bytes_never_run_as_the_shell():
     "/api/apps/7/module",
     "/api/apps/7/source/file?path=x.html",
     "/api/shared-apps/1/output/index.html",
+    "/api/projects/p1/artifacts/site/output/index.html",
     "/api/projects/p1/file?path=x.html",
   ):
     assert _headers(path).get("content-security-policy") == _INERT_CONTENT_CSP, path
@@ -544,13 +545,3 @@ def test_app_service_documents_run_only_at_an_opaque_origin():
     "/api/app-services/svc/page", "/api/services/svc/page", "/api/apps/7/service/page",
   ):
     assert _headers(path).get("content-security-policy") == _PUBLISHED_SITE_CSP
-
-
-def test_artifact_output_sandbox_rides_every_response_on_its_path():
-  # The output route authenticates by header only, so an unauthenticated
-  # direct open gets an error; that response must still carry the sandbox.
-  csp = _headers("/api/projects/p1/artifacts/site/output/index.html").get(
-    "content-security-policy",
-  )
-  assert csp.startswith("sandbox allow-scripts;")
-  assert "allow-same-origin" not in csp
