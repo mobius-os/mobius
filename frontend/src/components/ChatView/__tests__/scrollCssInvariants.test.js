@@ -287,3 +287,20 @@ test('jump to latest keeps its coarse-pointer target after the desktop-sized bas
   assert.ok(touch, 'touch target must be 44 by 44')
   assert.ok(touch.index > base, 'the touch rule must win the cascade')
 })
+
+// Above the composer, an open long Goal or an open wait must never cover the
+// transcript: the Goal label scrolls inside itself, and an open wait keeps its
+// line (chevron, Stop) pinned while its details scroll (Armin, 17 Dec 2026).
+test('an open Goal label in the foot has a height limit and scrolls inside itself', () => {
+  const body = ruleBody('.chat__foot .chat__progress-step--expanded .chat__progress-step-label')
+  assert.match(body, /max-height:\s*min\(/)
+  assert.match(body, /overflow-y:\s*auto/)
+})
+
+test('an open wait in the foot keeps its line on top while the details scroll', () => {
+  assert.match(ruleBody('.chat__foot .chat__wait-card--expanded'), /overflow:\s*clip/)
+  const line = ruleBody('.chat__foot .chat__wait-card--expanded > .chat__wait-line')
+  assert.match(line, /position:\s*sticky/)
+  assert.match(line, /top:\s*0/)
+  assert.match(line, /background:\s*var\(--surface\)/)
+})

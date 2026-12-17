@@ -4366,6 +4366,15 @@
   overflow-wrap: anywhere;
 }
 
+/* A long Goal (a pasted brief, say) opens to about eight lines and scrolls
+   inside itself, so the open label never covers the transcript up to the top. */
+.chat__foot .chat__progress-step--expanded .chat__progress-step-label {
+  max-height: min(10.4em, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 /* Milestones separate with a small neutral "›" (text-first — the dots were
    retired 2026-07-17, owner spec); the most recent phase carries the eye with
    full-contrast ink. */
@@ -4706,6 +4715,20 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 /* Cards keep their own height; the stack scrolls rather than squashing them. */
 .chat__foot .chat__waits > * {
   flex-shrink: 0;
+}
+
+/* An open wait taller than the stack keeps its own line (what it waits for, the
+   chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
+   hidden, so the card does not become the scroller the line sticks to. */
+.chat__foot .chat__wait-card--expanded {
+  overflow: clip;
+}
+
+.chat__foot .chat__wait-card--expanded > .chat__wait-line {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
 }
 
 /* The handoff stack sits over the scrolling transcript beside the composer,
