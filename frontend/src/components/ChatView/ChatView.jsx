@@ -4677,6 +4677,7 @@ export default function ChatView({
       settings: chatInfo?.provider && settings.model
         ? {
           provider: chatInfo.provider,
+          installation: settings.model_installation,
           agentSettings: {
             model: settings.model,
             ...(settings.effort ? { effort: settings.effort } : {}),

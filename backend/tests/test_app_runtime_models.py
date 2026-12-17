@@ -519,6 +519,129 @@ def test_new_chat_keeps_an_unavailable_picker_pair_until_an_explicit_pick(
     assert repicked.json()["effective"]["model"] == "ft-base"
 
 
+def test_only_the_chosen_installation_can_resume_a_saved_app_choice(client, auth, db, chat, lab):
+  app = lab(stored=[_row("ft-last")])
+  pid = f"app-{app.id}"
+  chat.provider = pid
+  db.commit()
+  pick = {"provider": pid, "agent_settings_json": {"model": "ft-last"}}
+  picked = client.patch(f"/api/chats/{chat.id}", headers=auth, json=pick)
+  assert picked.status_code == 200 and picked.json()["effective"]["model"] == "ft-last"
+
+  def new_chat():
+    created = client.post("/api/chats", headers=auth, json={"title": "New"})
+    assert created.status_code == 200, created.text
+    return created.json()["id"]
+
+  def selected(chat_id):
+    detail = client.get(f"/api/chats/{chat_id}", headers=auth).json()
+    assert detail["provider"] == pid
+    assert detail["agent_settings_json"]["model"] == "ft-last"
+    return detail["effective_agent_settings"]["model"]
+
+  before = new_chat()
+  assert selected(before) == "ft-last"
+  app.deleted_at = datetime.now(UTC)
+  db.commit()
+  providers.sync_app_model_providers("", force=True)
+  during = new_chat()
+  assert selected(during) is None
+  app.deleted_at = None
+  db.commit()
+  providers.sync_app_model_providers("", force=True)
+  assert selected(during) == "ft-last"
+
+  # Purge and reinstall the same catalogue. Only the installation has changed.
+  old_id, old_install = app.id, app.install_id
+  db.delete(app)
+  db.commit()
+  replacement = lab(stored=[_row("ft-last")])
+  assert replacement.id == old_id and replacement.install_id != old_install
+  assert client.get("/api/owner/model-prefs", headers=auth).json()["selected_agent"] is None
+  after = new_chat()
+  for chat_id in (chat.id, before, during, after):
+    assert selected(chat_id) is None
+    sent = client.post(f"/api/chats/{chat_id}/messages", headers=auth, json={"content": "hello"})
+    assert sent.status_code == 409, sent.text
+    assert sent.json()["detail"]["code"] == "model_selection_required"
+    assert not db.query(models.ChatRun).filter_by(chat_id=chat_id).count()
+
+  # An effort edit does not pick a provider. Re-picking does, only for this
+  # chat and its future descendants, not another chat with the same model.
+  edited = client.patch(f"/api/chats/{during}", headers=auth, json={
+    "agent_settings_json": {"effort": "high"},
+  })
+  assert edited.status_code == 200 and edited.json()["effective"]["model"] is None
+  assert selected(new_chat()) is None
+  assert client.patch(f"/api/chats/{during}", headers=auth, json=pick).status_code == 200
+  assert selected(during) == selected(new_chat()) == "ft-last"
+  assert selected(before) is None
+  reset = client.patch(f"/api/chats/{before}", headers=auth, json={"clear_agent_settings": True})
+  assert reset.status_code == 409 and selected(before) is None
+
+
+def test_picker_copy_and_switch_reject_a_recycled_installation(
+  client, auth, db, chat, lab, offline_picker, monkeypatch,
+):
+  app = lab()
+  pid = f"app-{app.id}"
+  monkeypatch.setattr("app.agent_relay.sign_in_error", lambda *_: None)
+
+  def installation():
+    listing = client.get("/api/models", headers=auth).json()["providers"]
+    return listing[pid][0]["model_installation"]
+
+  original = installation()
+  assert original and original != app.install_id
+  choice = {
+    "provider": pid, "agent_settings_json": {"model": "ft-base", "effort": "high"},
+    "expected_model_installation": original,
+  }
+  path = f"/api/chats/{chat.id}"
+  history = client.put(path, headers=auth, json={"messages": [
+    {"role": "user", "content": "Start"}, {"role": "assistant", "content": "Ready"},
+  ]})
+  assert history.status_code == 200
+  switch = {**choice, "switch_id": "first"}
+  saved = client.post(path + "/provider-switch", headers=auth, json=switch)
+  assert saved.status_code == 200, saved.text
+  assert saved.json()["agent_settings_json"]["model_installation"] == original
+  # The same declaration and runtime rows must not mask a replacement.
+  app.install_id = "another-installation"
+  db.commit()
+  # Reset can refresh an out-of-date registry while resolving the default.
+  monkeypatch.setattr(providers, "_app_provider_sync_at", 0.0)
+  reset = client.patch(path, headers=auth, json={"clear_agent_settings": True})
+  assert reset.status_code == 409
+  replacement = installation()
+  assert replacement != original
+  replay = client.post(path + "/provider-switch", headers=auth, json=switch)
+  assert replay.status_code == 200 and replay.json()["effective"]["model"] is None
+  changed = {**switch, "expected_model_installation": replacement}
+  assert client.post(path + "/provider-switch", headers=auth, json=changed).status_code == 409
+  assert client.get("/api/owner/model-prefs", headers=auth).json()["selected_agent"] is None
+  for expected in (original, None):
+    stale = {**choice, "expected_model_installation": expected}
+    assert client.patch(path, headers=auth, json=stale).status_code == 409
+  current = {**choice, "expected_model_installation": replacement}
+  picked = client.patch(path, headers=auth, json=current)
+  assert picked.status_code == 200 and picked.json()["effective"]["model"] == "ft-base"
+
+
+def test_unbound_legacy_app_choice_requires_a_new_pick(client, auth, db, chat, lab):
+  app = lab()
+  chat.provider = f"app-{app.id}"
+  chat.agent_settings_json = {"model": "ft-base"}
+  db.commit()
+  assert providers.update_agent_settings(get_settings().data_dir, lambda current: {
+    **current, "provider": chat.provider, "model": "ft-base",
+  })
+  detail = client.get(f"/api/chats/{chat.id}", headers=auth).json()
+  assert detail["effective_agent_settings"]["model"] is None
+  created = client.post("/api/chats", headers=auth, json={"title": "New"})
+  assert created.json()["detail"]["effective_agent_settings"]["model"] is None
+
+
 def test_a_missing_app_cannot_supply_a_saved_model(client, auth, db, chat, lab):
   app = lab(stored=[_row("ft-gone")])
   chat.provider = f"app-{app.id}"

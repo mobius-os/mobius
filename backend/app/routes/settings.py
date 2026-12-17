@@ -493,6 +493,11 @@ def update_settings(
           # Legacy owner settings still submit provider + model together. Keep
           # that picker choice atomic for live model ids outside KNOWN_MODELS.
           current["provider"] = body.provider
+        if "model" in body.agent_settings.model_fields_set:
+          current.pop("model_installation", None)
+          installation = providers.model_installation(current.get("provider"))
+          if current.get("model") and installation:
+            current["model_installation"] = installation
       if body.background_agents is not None:
         current["background_agents"] = _keep_unselectable_background_rows(
           data_dir,

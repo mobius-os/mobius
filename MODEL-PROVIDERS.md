@@ -107,6 +107,16 @@ installed providers. The provider identity is the stable local app row ID
 change labels, efforts, context limits, and models, but the accepted declaration
 changes only after the normal reviewed update/Apply boundary.
 
+A numeric app ID can be reused after a purge. App model entries in
+`GET /api/models` include an opaque `model_installation` value. The picker
+sends it as `expected_model_installation` on a chat settings PATCH or
+provider switch; a stale selection gets 409. Clients without the field still
+make an explicit pick of the current installation. The server saves the
+installation with the provider and model, including in the last-used choice
+inherited by new chats. Restoring the same installation keeps that choice.
+A different installation, or a legacy app choice with no installation,
+requires a fresh pick before sending. Neither changes the saved conversation.
+
 ### Models an app adds at runtime
 
 A declaration with `"runtime_models": true` (vault-key providers only) lets

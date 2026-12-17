@@ -62,6 +62,7 @@ from app.chat_steering import (
 )
 from app.chat_visibility import coerce_agent_settings
 from app.providers import (
+  CHAT_MODEL_KEYS,
   PROVIDERS,
   _fetch_model_entries,
   _load_agent_settings,
@@ -1917,7 +1918,7 @@ async def _send_message_locked(
     if not manual_resume and not _coerce_chat_settings(chat).get("model"):
       initial_agent_settings = {
         key: selected_settings[key]
-        for key in ("model", "effort", "effort_by_provider")
+        for key in CHAT_MODEL_KEYS
         if key in selected_settings
       }
 
