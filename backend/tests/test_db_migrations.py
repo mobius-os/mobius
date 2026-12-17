@@ -535,6 +535,24 @@ def test_app_badge_kind_migration_keeps_existing_counts_unread(tmp_path):
       "SELECT count, revision, kind FROM app_badge_state WHERE app_id = 7"
     )).one() == (3, 12, "unread")
 
+
+def test_runtime_models_migration_starts_empty_and_preserves_rows_on_replay(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'runtime-models.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO apps (id) VALUES (7)"))
+
+  migrations._add_app_runtime_models(eng)
+  stored = '[{"id": "ft-existing", "label": "Existing"}]'
+  with eng.begin() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() is None
+    conn.execute(text("UPDATE apps SET runtime_models = :rows WHERE id = 7"), {"rows": stored})
+
+  migrations._add_app_runtime_models(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() == stored
+
+
 def test_chat_wait_condition_owner_migration_adds_nullable_column(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'wait-condition-owner.db'}")
   _create_schema_with_historical_goal_snapshots(eng)
@@ -1983,7 +2001,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0134_close_legacy_owner_cards",
     "0122_chat_run_lifecycle_snapshot_index",
     "0135_app_badge_kind",
-    "0136_bound_remote_project_access",
+    "0136_app_runtime_models",
+    "0137_bound_remote_project_access",
   ]
   assert second == first
 

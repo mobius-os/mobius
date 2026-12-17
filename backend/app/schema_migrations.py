@@ -8356,6 +8356,20 @@ def _add_app_badge_kind(eng) -> None:
       ))
 
 
+def _add_app_runtime_models(eng) -> None:
+  """Model rows an app adds to its accepted model provider while installed
+  (app_runtime_models.py). Existing apps start with none. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "apps" not in set(inspector.get_table_names()):
+    return
+  if "runtime_models" in {c["name"] for c in inspector.get_columns("apps")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
+
+
 def _bound_remote_project_access(eng) -> None:
   """Access to a remote project is kept here for at most 31 days from when
   it is stored, whatever its host says (``remote_project_access``). Access
@@ -8540,7 +8554,8 @@ _SCHEMA_MIGRATIONS = (
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
   ("0135_app_badge_kind", _add_app_badge_kind),
-  ("0136_bound_remote_project_access", _bound_remote_project_access),
+  ("0136_app_runtime_models", _add_app_runtime_models),
+  ("0137_bound_remote_project_access", _bound_remote_project_access),
 )
 
 

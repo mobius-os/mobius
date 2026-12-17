@@ -23,6 +23,7 @@ import threading
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -712,6 +713,102 @@ def set_model_connection_enabled(
     raise HTTPException(500, "Could not save model connection preference.")
   get_system_broadcast().publish({"type": "model_providers_changed"})
   return {"enabled": body.enabled}
+
+
+class RuntimeModelsReplace(BaseModel):
+  # Rows are checked by the manifest's own row rules, not by this schema.
+  models: list[Any]
+
+
+class RuntimeModelsChange(BaseModel):
+  upsert: list[Any] = []
+  remove: list[str] = []
+
+
+def _runtime_models_app(provider_id: str, principal: Principal) -> int:
+  """The app whose added models this caller may read and change.
+
+  Only that app's own credentials (frame, service or job) and the owner's own
+  session: never another app, an app's confined agent, a guest, or an agent
+  or helper, including through an app token it minted (``via_agent_chat``)
+  or one carrying its delegation.
+  """
+  from app.deps import is_owner_input_principal, refuse_app_agent
+  app_id = provider_id.removeprefix("app-")
+  if not provider_id.startswith("app-") or not app_id.isdigit() or app_id.startswith("0"):
+    raise HTTPException(404, "This app model connection is not installed.")
+  refuse_app_agent(principal, "change an app's models")
+  require_installation_owner_control(principal)
+  own_app = principal.app_id == int(app_id) and principal.via_agent_chat is None
+  owner = principal.scope == "owner" and is_owner_input_principal(principal)
+  if not (own_app or owner):
+    raise HTTPException(403, "Only the declaring app or the owner can change its models.")
+  return int(app_id)
+
+
+def _runtime_models_response(provider_id: str, rows: list[dict]) -> dict:
+  from app.app_runtime_models import RUNTIME_MODELS_MAX
+  return {"provider": provider_id, "models": rows, "limit": RUNTIME_MODELS_MAX}
+
+
+@router.get("/providers/{provider_id}/runtime-models")
+def list_runtime_models(
+  provider_id: str,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """The models the app added to its provider, as stored (declared ones not
+  included); see ``app_runtime_models.read_runtime_models``."""
+  from app.app_runtime_models import RuntimeModelsRefused, read_runtime_models
+  app_id = _runtime_models_app(provider_id, principal)
+  try:
+    return _runtime_models_response(provider_id, read_runtime_models(db, app_id))
+  except RuntimeModelsRefused as refused:
+    raise HTTPException(refused.status, refused.message) from refused
+
+
+def _change_runtime_models(provider_id: str, principal: Principal, db: Session, change) -> dict:
+  from app.app_runtime_models import RuntimeModelsRefused, change_runtime_models
+  app_id = _runtime_models_app(provider_id, principal)
+  try:
+    rows = change_runtime_models(db, app_id, change, principal)
+  except RuntimeModelsRefused as refused:
+    raise HTTPException(refused.status, refused.message) from refused
+  # Without a provider id: the connection's sign-in and allowance are unchanged.
+  get_system_broadcast().publish({"type": "model_providers_changed"})
+  return _runtime_models_response(provider_id, rows)
+
+
+@router.put("/providers/{provider_id}/runtime-models")
+def replace_runtime_models(
+  provider_id: str,
+  body: RuntimeModelsReplace,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Make the app's added models exactly ``models`` (``[]`` removes them all)."""
+  return _change_runtime_models(provider_id, principal, db, lambda _current: body.models)
+
+
+@router.patch("/providers/{provider_id}/runtime-models")
+def patch_runtime_models(
+  provider_id: str,
+  body: RuntimeModelsChange,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Remove the ``remove`` ids, then add each ``upsert`` row or replace the
+  added row with its id in place. Removing an id the app did not add is a
+  no-op: declared models change only with an update."""
+  def apply(current: list[dict]) -> list:
+    # The merge needs a key before the resulting rows reach manifest validation.
+    if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in body.upsert):
+      raise HTTPException(422, "Each model update must be an object with a string id.")
+    gone = set(body.remove)
+    rows = {row["id"]: row for row in current if row["id"] not in gone}
+    rows.update((row["id"], row) for row in body.upsert)
+    return list(rows.values())
+  return _change_runtime_models(provider_id, principal, db, apply)
 
 
 # -- Provider auth (self-managed PKCE OAuth) -------------------------------

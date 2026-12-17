@@ -456,11 +456,16 @@ textarea:focus-visible {
   --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
   --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+  /* The pigment of a lifted surface's soft exterior shadow. A shadow is
+     darker than the page: on a dark page a light pigment reads as a
+     white-grey glow, so dark mode casts black, like --lift above. */
+  --lift-shadow-tone: rgb(0 0 0);
 }
 [data-theme="light"] {
   --surface-rim: var(--surface-rim-light);
   --lift-edge: inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
+  --lift-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
 }
 
 /* Your own message bubble: a raised --surface-2 bubble with --text, clearly

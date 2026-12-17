@@ -228,7 +228,7 @@
   border-radius: 999px;
   background: var(--accent-dim);
   color: var(--text);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -366,10 +366,24 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .notifications__dismiss { opacity: 0; }
+  /* The hidden dismiss button sits over the time slot instead of taking its own
+     column, so titles use the full width; on hover or focus it replaces the time. */
+  .notifications__row-shell { position: relative; }
+  .notifications__dismiss {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    opacity: 0;
+  }
   .notifications__row-shell:hover .notifications__dismiss,
   .notifications__row-shell:focus-within .notifications__dismiss {
     opacity: 1;
+  }
+  .notifications__row-shell:is(:hover, :focus-within) .notifications__row-time {
+    visibility: hidden;
   }
 }
 
@@ -485,8 +499,10 @@
   min-width: 0;
 }
 
+/* Pinned to the end of the title line, so every row's time lines up. */
 .notifications__row-time {
   flex: none;
+  margin-left: auto;
   color: var(--muted);
   font-size: 11px;
   white-space: nowrap;
