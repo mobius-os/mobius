@@ -9,7 +9,7 @@ fetches: each view reads what the last check recorded.
 
 import pytest
 
-from app import platform_update as pu, platform_version
+from app import platform_update as pu, platform_version, source_status
 from app.platform_channel import FinishedRelease
 from .test_platform_channel import (  # noqa: F401 (fixtures)
   DIGEST, _follow_stable, _release_on_stable, published,
@@ -28,6 +28,18 @@ def _local(head, comparison, commits=0, files=0, insertions=0, deletions=0) -> d
     "head_sha": head, "comparison_sha": comparison, "commits": commits,
     "files": files, "insertions": insertions, "deletions": deletions,
   }
+
+
+def _counts(view) -> dict:
+  """The local summary without its working-tree id, which tests check apart."""
+  return {key: value for key, value in view["local"].items() if key != "tree_sha"}
+
+
+def _diff(platform, view):
+  local = view["local"]
+  return platform_version.version_diff(
+    platform, head=local["head_sha"], comparison=local["comparison_sha"], tree=local["tree_sha"],
+  )
 
 
 def _install_stable_release(origin, platform, published) -> str:
@@ -52,7 +64,9 @@ def test_main_names_the_commit_it_runs_and_no_local_changes(clone_env, published
   running = view["running"]
   assert running["sha"] == head and running["version"] is None and running["behind"] == 0
   assert running["committed_at"] == _git(platform, "show", "-s", "--format=%cI", head).stdout.strip()
-  assert view["local"] == _local(head, head)
+  assert _counts(view) == _local(head, head)
+  # A clean checkout's snapshot is its commit's own tree.
+  assert view["local"]["tree_sha"] == _git(platform, "rev-parse", "HEAD^{tree}").stdout.strip()
 
 
 def test_an_available_update_is_behind_not_a_local_change(clone_env, published):
@@ -68,10 +82,11 @@ def test_an_available_update_is_behind_not_a_local_change(clone_env, published):
   assert view["running"]["sha"] == installed
   assert view["running"]["behind"] == 1
   # The uncommitted file counts as a changed file, not as a change.
-  assert view["local"] == _local(local, installed, commits=1, files=2, insertions=1)
+  assert _counts(view) == _local(local, installed, commits=1, files=2, insertions=2)
 
-  shown = platform_version.version_diff(platform, head=local, comparison=installed)
+  shown = _diff(platform, view)
 
+  assert shown["tree_sha"] == view["local"]["tree_sha"]
   assert [item["path"] for item in shown["files"]] == ["backend/app/local.py", "notes.txt"]
   assert shown["files_truncated"] is False and shown["diff_truncated"] is False
   assert "+LOCAL = 1" in shown["diff"] and "+draft" in shown["diff"]
@@ -92,7 +107,7 @@ def test_stable_at_a_release_is_named_by_its_version(clone_env, published):
   assert view["running"]["version"] == "v1.0.0"
   # Main moved on, but Stable has nothing newer.
   assert view["running"]["behind"] == 0
-  assert view["local"] == _local(release, release)
+  assert _counts(view) == _local(release, release)
 
 
 def test_stable_with_local_commits_keeps_its_version_and_counts_them(clone_env, published):
@@ -106,8 +121,8 @@ def test_stable_with_local_commits_keeps_its_version_and_counts_them(clone_env, 
   view = platform_version.version_view(platform)
 
   assert view["running"]["version"] == "v1.0.0"
-  assert view["local"] == _local(head, release, commits=2, files=1, insertions=2)
-  shown = platform_version.version_diff(platform, head=head, comparison=release)
+  assert _counts(view) == _local(head, release, commits=2, files=1, insertions=2)
+  shown = _diff(platform, view)
   assert [item["path"] for item in shown["files"]] == ["backend/app/local.py"]
   assert "+MORE = 1" in shown["diff"]
 
@@ -128,7 +143,7 @@ def test_stable_newer_than_its_release_waits_and_is_not_behind(clone_env, publis
   assert view["stable_release"] == {"sha": older, "version": "v1.0.0"}
   assert view["running"]["sha"] == ahead
   assert view["running"]["version"] is None and view["running"]["behind"] is None
-  assert view["local"] == _local(ahead, ahead)
+  assert _counts(view) == _local(ahead, ahead)
 
 
 def test_a_hosted_instance_cannot_offer_stable(clone_env, published, monkeypatch):
@@ -159,9 +174,70 @@ def test_no_recorded_upstream_names_no_version_and_no_local_changes(tmp_path, pu
 def test_a_diff_for_code_that_moved_since_the_summary_is_refused(clone_env, published):
   _origin, platform = clone_env
   installed = _head(platform)
+  before = platform_version.version_view(platform)
   _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"})
 
   with pytest.raises(platform_version.VersionSnapshotChanged):
-    platform_version.version_diff(platform, head=installed, comparison=installed)
+    _diff(platform, before)
+  moved = platform_version.version_view(platform)["local"]
   with pytest.raises(platform_version.VersionSnapshotChanged):
-    platform_version.version_diff(platform, head=_head(platform), comparison="0" * 40)
+    platform_version.version_diff(
+      platform, head=moved["head_sha"], comparison="0" * 40, tree=moved["tree_sha"],
+    )
+  assert installed == before["local"]["head_sha"]
+
+
+@pytest.mark.parametrize("edit", ["add untracked", "edit unstaged", "stage", "delete"])
+def test_a_diff_after_an_uncommitted_edit_is_refused(clone_env, published, edit):
+  # The commits stay the same, so only the working tree tells the summary apart.
+  _origin, platform = clone_env
+  (platform / "notes.txt").write_text("draft\n")
+  summary = platform_version.version_view(platform)
+  assert summary["local"]["files"] == 1
+
+  if edit == "add untracked":
+    (platform / "more.txt").write_text("more\n")
+  elif edit == "edit unstaged":
+    (platform / "notes.txt").write_text("draft\nsecond line\n")
+  elif edit == "stage":
+    (platform / "staged.txt").write_text("staged\n")
+    _git(platform, "add", "staged.txt")
+  else:
+    (platform / "notes.txt").unlink()
+
+  with pytest.raises(platform_version.VersionSnapshotChanged):
+    _diff(platform, summary)
+  fresh = platform_version.version_view(platform)
+  assert fresh["local"]["tree_sha"] != summary["local"]["tree_sha"]
+  shown = _diff(platform, fresh)
+  assert len(shown["files"]) == fresh["local"]["files"]
+
+
+def test_staging_without_editing_keeps_the_summary(clone_env, published):
+  _origin, platform = clone_env
+  (platform / "notes.txt").write_text("draft\n")
+  summary = platform_version.version_view(platform)
+  _git(platform, "add", "notes.txt")
+
+  assert [item["path"] for item in _diff(platform, summary)["files"]] == ["notes.txt"]
+
+
+def test_one_snapshot_gives_the_same_files_to_the_list_and_the_patch(clone_env, published):
+  # Files that change after the snapshot cannot make its file list and patch
+  # disagree, and taking it writes nothing into the repository.
+  _origin, platform = clone_env
+  installed = _head(platform)
+  (platform / "notes.txt").write_text("draft\n")
+  objects = _git(platform, "count-objects", "-v").stdout
+  index = (platform / ".git" / "index").read_bytes()
+
+  with source_status.working_tree_snapshot(platform) as snapshot:
+    (platform / "notes.txt").unlink()
+    (platform / "late.txt").write_text("late\n")
+    listed = [item["path"] for item in snapshot.inventory(installed)["paths"]]
+    patch, truncated = snapshot.diff(installed)
+
+  assert listed == ["notes.txt"]
+  assert "+draft" in patch and "late.txt" not in patch and not truncated
+  assert _git(platform, "count-objects", "-v").stdout == objects
+  assert (platform / ".git" / "index").read_bytes() == index

@@ -18,8 +18,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
-from collections.abc import Collection
+import tempfile
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,8 +54,11 @@ _RAW_GITHUB = re.compile(
 )
 
 
-def _git_env(repo: Path) -> dict[str, str]:
-  """Scrub inherited git pointers and stop discovery above this repository."""
+def _git_env(repo: Path, overlay: Mapping[str, str] | None = None) -> dict[str, str]:
+  """Scrub inherited git pointers and stop discovery above this repository.
+
+  ``overlay`` sets this module's own pointers, such as a snapshot's private
+  index and object store."""
   env = dict(os.environ)
   for name in (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
@@ -62,17 +69,19 @@ def _git_env(repo: Path) -> dict[str, str]:
   # Status is read-only: never refresh the index, so an abandoned or timed-out
   # read cannot leave index.lock behind for the next writer.
   env["GIT_OPTIONAL_LOCKS"] = "0"
+  env.update(overlay or {})
   return env
 
 
 def _git(
   repo: Path, *args: str, stdin: str | None = None,
+  env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
   try:
     return subprocess.run(
       ["git", "-C", str(repo), *args], input=stdin, capture_output=True,
       text=True, errors="replace", timeout=_GIT_TIMEOUT, check=False,
-      env=_git_env(repo),
+      env=_git_env(repo, env),
     )
   except (OSError, subprocess.TimeoutExpired) as exc:
     return subprocess.CompletedProcess(
@@ -155,16 +164,13 @@ def _install_managed_paths(
 def _diff_inventory(
   repo: Path,
   left: str,
-  right: str | None,
+  right: str,
   *,
   classify_install: bool = False,
+  env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], set[str]]:
-  """Count endpoint differences and retain their complete managed path set.
-
-  ``right=None`` compares ``left`` with the working tree."""
-  proc = _git(
-    repo, "diff", "--numstat", "--no-renames", left, *([right] if right else []), "--",
-  )
+  """Count endpoint differences and retain their complete managed path set."""
+  proc = _git(repo, "diff", "--numstat", "--no-renames", left, right, "--", env=env)
   if proc.returncode != 0:
     return {
       "available": False, "files": 0, "insertions": 0, "deletions": 0,
@@ -513,6 +519,7 @@ def _working_summary(repo: Path) -> dict[str, Any]:
 
 def _bounded_diff(
   repo: Path, *args: str, limit: int = _DIFF_PREVIEW_BYTES,
+  env: Mapping[str, str] | None = None,
 ) -> tuple[bytes, bool]:
   """Return bounded Git diff bytes without buffering an unbounded patch."""
   command = [
@@ -525,7 +532,7 @@ def _bounded_diff(
       command,
       stdout=subprocess.PIPE,
       stderr=subprocess.DEVNULL,
-      env=_git_env(repo),
+      env=_git_env(repo, env),
     )
   except OSError:
     return b"", False
@@ -545,6 +552,63 @@ def _bounded_diff(
     return output, truncated
   finally:
     process.stdout.close()
+
+
+@dataclass(frozen=True)
+class WorkingTreeSnapshot:
+  """The working tree frozen as one Git tree; see ``working_tree_snapshot``."""
+
+  repo: Path
+  tree: str
+  env: Mapping[str, str]
+
+  def inventory(self, left: str) -> dict[str, Any]:
+    """``left`` against the snapshot, in ``_diff_inventory``'s bounded shape."""
+    return _diff_inventory(self.repo, left, self.tree, env=self.env)[0]
+
+  def diff(self, left: str) -> tuple[str, bool]:
+    """The bounded unified diff from ``left`` to the snapshot, and whether it
+    was cut short."""
+    patch, truncated = _bounded_diff(self.repo, left, self.tree, env=self.env)
+    return patch.decode("utf-8", errors="replace"), truncated
+
+
+@contextmanager
+def working_tree_snapshot(repo: Path) -> Iterator[WorkingTreeSnapshot | None]:
+  """Freeze the working tree, staged, unstaged and untracked files included, as
+  one Git tree, or None when Git cannot read it.
+
+  A tree never changes, so every count, path and patch read from one snapshot
+  describes the same files, and its id changes whenever any of them does.
+  Ignored files stay out by Git's own policy. Git writes the new objects to a
+  private store layered over the repository's and removed on exit, and stages
+  them in a copy of the index (whose stat cache spares hashing unchanged
+  files), so reading never writes into the repository.
+  """
+  located = _git(repo, "rev-parse", "--git-path", "index", "--git-path", "objects")
+  paths = located.stdout.splitlines()
+  if located.returncode != 0 or len(paths) != 2:
+    yield None
+    return
+  index, objects = (repo / path for path in paths)
+  with tempfile.TemporaryDirectory(prefix="mobius-tree-") as scratch:
+    store = Path(scratch, "objects")
+    store.mkdir()
+    private_index = Path(scratch, "index")
+    if index.is_file():
+      shutil.copyfile(index, private_index)
+    env = {
+      "GIT_INDEX_FILE": str(private_index),
+      "GIT_OBJECT_DIRECTORY": str(store),
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects.resolve()),
+    }
+    staged = _git(repo, "add", "--all", "--", ".", env=env)
+    written = _git(repo, "write-tree", env=env) if staged.returncode == 0 else staged
+    tree = written.stdout.strip()
+    yield (
+      WorkingTreeSnapshot(repo, tree, env)
+      if written.returncode == 0 and _COMMIT_SHA.fullmatch(tree) else None
+    )
 
 
 def _untracked_paths(repo: Path) -> list[str]:
@@ -590,24 +654,8 @@ def build_project_diff(
       repo, left, "HEAD", classify_install=True,
     )
     managed_paths.add(".gitignore")
-  diff, truncated = working_tree_diff(repo, left, excluded=managed_paths)
-  return {
-    "schema": 1,
-    "project": project.get("key"),
-    "head_sha": head,
-    "comparison_sha": comparison_sha,
-    "diff": diff,
-    "diff_truncated": truncated,
-  }
-
-
-def working_tree_diff(
-  repo: Path, left: str, *, excluded: Collection[str] = (),
-) -> tuple[str, bool]:
-  """The bounded unified diff from ``left`` to the working tree, untracked
-  files included as additions, and whether it was cut short."""
   pathspec = ["."] + [
-    f":(exclude,literal){path}" for path in sorted(excluded)
+    f":(exclude,literal){path}" for path in sorted(managed_paths)
   ]
 
   patch, truncated = _bounded_diff(
@@ -615,7 +663,7 @@ def working_tree_diff(
   )
   remaining = max(0, _DIFF_PREVIEW_BYTES - len(patch))
   for path in _untracked_paths(repo):
-    if path in excluded:
+    if path in managed_paths:
       continue
     if remaining <= 0:
       truncated = True
@@ -631,28 +679,15 @@ def working_tree_diff(
     truncated = truncated or addition_truncated
     if addition_truncated:
       break
-  return patch.decode("utf-8", errors="replace"), truncated
 
-
-def working_tree_inventory(repo: Path, left: str) -> dict[str, Any]:
-  """``left`` against the working tree, untracked files included, in the
-  bounded shape of ``_diff_inventory``. An untracked file's line counts are
-  not read (None)."""
-  summary, _managed = _diff_inventory(repo, left, None)
-  untracked = _untracked_paths(repo) if summary["available"] else []
-  files = summary["files"] + len(untracked)
-  paths = summary["paths"] + [
-    {"path": path, "insertions": None, "deletions": None, "binary": False,
-     "group": "authored"}
-    for path in untracked[:max(0, _PATH_PREVIEW - len(summary["paths"]))]
-  ]
-  summary.update({
-    "files": files,
-    "authored_files": summary["authored_files"] + len(untracked),
-    "paths": paths,
-    "truncated": files > len(paths),
-  })
-  return summary
+  return {
+    "schema": 1,
+    "project": project.get("key"),
+    "head_sha": head,
+    "comparison_sha": comparison_sha,
+    "diff": patch.decode("utf-8", errors="replace"),
+    "diff_truncated": truncated,
+  }
 
 
 def _project_status(

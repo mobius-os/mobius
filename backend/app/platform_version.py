@@ -8,6 +8,10 @@ committed or not: measuring from the installed commit rather than the newest
 release keeps an update that is only available from reading as a local
 change. Like ``source_status`` this returns metadata, plus one bounded diff
 when the owner asks for it, and never fetches.
+
+Both answers read one ``source_status.working_tree_snapshot``: the summary
+names its tree, and the diff is shown only for that same tree, so the file
+list, the patch and the counts the owner read always describe the same files.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ class RunningVersion(TypedDict):
 class LocalChanges(TypedDict):
   head_sha: str
   comparison_sha: str
+  # The working tree the counts describe, untracked files included.
+  tree_sha: str
   # Local commits (not merges); None when Git could not count them.
   commits: int | None
   files: int
@@ -56,6 +62,7 @@ class VersionView(TypedDict):
 class VersionDiff(TypedDict):
   head_sha: str
   comparison_sha: str
+  tree_sha: str
   files: list[dict]
   files_truncated: bool
   diff: str
@@ -94,18 +101,20 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
     )
   local = None
   if head and installed:
-    tree = source_status.working_tree_inventory(repo, installed)
-    if tree["available"]:
+    with source_status.working_tree_snapshot(repo) as snapshot:
+      changed = snapshot.inventory(installed) if snapshot else None
+    if snapshot and changed["available"]:
       # Official commits beyond the installed one (a newer release merged by
       # hand, or Stable's own merges) are not the owner's changes.
       official = [f"^{tip}" for tip in app_git.official_history(repo)]
       local = LocalChanges(
         head_sha=head,
         comparison_sha=installed,
-        commits=_count(repo, "HEAD", f"^{installed}", *official),
-        files=tree["files"],
-        insertions=tree["insertions"],
-        deletions=tree["deletions"],
+        tree_sha=snapshot.tree,
+        commits=_count(repo, head, f"^{installed}", *official),
+        files=changed["files"],
+        insertions=changed["insertions"],
+        deletions=changed["deletions"],
       )
   return VersionView(
     channel=baseline.channel,
@@ -123,24 +132,31 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
 
 
 def version_diff(
-  repo: Path = platform_update.PLATFORM_REPO, *, head: str, comparison: str,
+  repo: Path = platform_update.PLATFORM_REPO, *, head: str, comparison: str, tree: str,
 ) -> VersionDiff:
   """The local changes as a file list and one bounded unified diff.
 
-  ``head`` and ``comparison`` are the summary the owner read; a checkout or
-  baseline that moved since raises ``VersionSnapshotChanged`` rather than
-  showing a diff the summary did not describe.
+  ``head``, ``comparison`` and ``tree`` are the summary the owner read. A
+  commit, baseline or working-tree file that changed since raises
+  ``VersionSnapshotChanged`` rather than showing a diff the summary did not
+  describe; otherwise the file list and the patch both come from that tree.
   """
   baseline, current = _snapshot(repo)
-  if current != head or baseline.installed_sha != comparison:
-    raise VersionSnapshotChanged
-  tree = source_status.working_tree_inventory(repo, comparison)
-  diff, truncated = source_status.working_tree_diff(repo, comparison)
+  with source_status.working_tree_snapshot(repo) as snapshot:
+    if snapshot is None:
+      raise RuntimeError("the working tree could not be read")
+    if current != head or baseline.installed_sha != comparison or snapshot.tree != tree:
+      raise VersionSnapshotChanged
+    changed = snapshot.inventory(comparison)
+    if not changed["available"]:
+      raise RuntimeError("the local changes could not be listed")
+    diff, truncated = snapshot.diff(comparison)
   return VersionDiff(
     head_sha=head,
     comparison_sha=comparison,
-    files=tree["paths"],
-    files_truncated=tree["truncated"],
+    tree_sha=tree,
+    files=changed["paths"],
+    files_truncated=changed["truncated"],
     diff=diff,
     diff_truncated=truncated,
   )

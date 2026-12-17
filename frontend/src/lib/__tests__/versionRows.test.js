@@ -13,10 +13,10 @@ after(() => vite.close())
 const sha = 'a'.repeat(40)
 const main = { channel: 'main', stable_available: true, waiting: null, stable_release: null,
   running: { sha, committed_at: null, version: null, behind: 0 },
-  local: { head_sha: sha, comparison_sha: sha, commits: 0, files: 0, insertions: 0, deletions: 0 } }
+  local: { head_sha: sha, comparison_sha: sha, tree_sha: 'c'.repeat(40), commits: 0, files: 0, insertions: 0, deletions: 0 } }
 const stable = { ...main, channel: 'stable', stable_release: { sha, version: 'v0.0.2' },
   running: { ...main.running, version: 'v0.0.2' },
-  local: { head_sha: 'b'.repeat(40), comparison_sha: sha, commits: 3, files: 5, insertions: 9, deletions: 2 } }
+  local: { head_sha: 'b'.repeat(40), comparison_sha: sha, tree_sha: 'd'.repeat(40), commits: 3, files: 5, insertions: 9, deletions: 2 } }
 
 const rows = props => renderToStaticMarkup(createElement(VersionRowsView, { choose: async () => true, ...props }))
 const text = html => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')

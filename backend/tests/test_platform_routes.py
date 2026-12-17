@@ -798,8 +798,8 @@ def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
     "channel": "stable", "stable_available": True, "waiting": None,
     "stable_release": {"sha": _SHA, "version": "v1.0.0"},
     "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
-    "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "commits": 2,
-              "files": 3, "insertions": 4, "deletions": 1},
+    "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,
+              "commits": 2, "files": 3, "insertions": 4, "deletions": 1},
   }
   monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
 
@@ -825,23 +825,26 @@ def test_an_unreadable_version_is_an_explicit_failure(client, auth, monkeypatch)
 def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch):
   asked = []
 
-  def diff(*, head, comparison):
-    asked.append((head, comparison))
-    if head != _SHA:
+  def diff(*, head, comparison, tree):
+    asked.append((head, comparison, tree))
+    if head != _SHA or tree != _TREE:
       raise platform_version.VersionSnapshotChanged
-    return {"head_sha": head, "comparison_sha": comparison, "files": [],
+    return {"head_sha": head, "comparison_sha": comparison, "tree_sha": tree, "files": [],
             "files_truncated": False, "diff": "", "diff_truncated": False}
 
   monkeypatch.setattr("app.routes.platform.platform_version.version_diff", diff)
   url = "/api/platform/version/diff"
+  _TREE = "c" * 40
+  summary = {"head": _SHA, "comparison": _SHA, "tree": _TREE}
 
-  assert client.get(url, params={"head": _SHA, "comparison": _SHA}).status_code == 401
-  assert client.get(url, headers=auth, params={"head": "main", "comparison": _SHA}).status_code == 422
+  assert client.get(url, params=summary).status_code == 401
+  assert client.get(url, headers=auth, params={**summary, "head": "main"}).status_code == 422
+  assert client.get(url, headers=auth, params={"head": _SHA, "comparison": _SHA}).status_code == 422
   assert asked == []
-  shown = client.get(url, headers=auth, params={"head": _SHA, "comparison": _SHA})
-  assert shown.status_code == 200 and shown.json()["head_sha"] == _SHA
+  shown = client.get(url, headers=auth, params=summary)
+  assert shown.status_code == 200 and shown.json()["tree_sha"] == _TREE
 
-  moved = client.get(url, headers=auth, params={"head": "b" * 40, "comparison": _SHA})
+  moved = client.get(url, headers=auth, params={**summary, "tree": "d" * 40})
 
   assert moved.status_code == 409
   assert moved.json()["detail"]["code"] == "version_changed"

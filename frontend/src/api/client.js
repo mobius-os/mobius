@@ -2068,8 +2068,8 @@ export const api = {
     }),
     // The release channel, the running version and its local changes.
     version: () => apiFetch('/platform/version'),
-    versionDiff: ({ head, comparison }) => apiFetch(
-      `/platform/version/diff?head=${encodeURIComponent(head)}&comparison=${encodeURIComponent(comparison)}`,
+    versionDiff: ({ head, comparison, tree }) => apiFetch(
+      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
     ),
     chooseChannel: (channel) => apiFetch('/platform/channel', {
       method: 'PUT',

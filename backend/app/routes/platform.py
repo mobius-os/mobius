@@ -604,13 +604,15 @@ async def get_platform_version(
 async def get_platform_version_diff(
   head: str = Query(pattern=r"^[0-9a-f]{40}$"),
   comparison: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  tree: str = Query(pattern=r"^[0-9a-f]{40}$"),
   _: str = Depends(authorize_current_owner_detached),
 ) -> platform_version.VersionDiff:
   """The local changes ``GET /version`` summarized, as a file list and one
-  bounded unified diff. Refused when the code moved since that summary."""
+  bounded unified diff. Refused when the code moved since that summary,
+  uncommitted files included."""
   try:
     return await asyncio.to_thread(
-      platform_version.version_diff, head=head, comparison=comparison,
+      platform_version.version_diff, head=head, comparison=comparison, tree=tree,
     )
   except platform_version.VersionSnapshotChanged as exc:
     raise HTTPException(status_code=409, detail={
