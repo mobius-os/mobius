@@ -379,17 +379,23 @@ export default function ProjectFinder({
   const [existsError, setExistsError] = useState('')
   // Typing kept from before (lib/projectFileDrafts.js) reopened this file.
   const [reopenedDraft, setReopenedDraft] = useState(false)
+  // Text a member who can no longer edit copied (Copy shows "Copied" for it).
+  const [copiedText, setCopiedText] = useState(null)
   useEffect(() => { setExistsError(''); setReopenedDraft(false) }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline, reopened: !!remoteChange?.reopened }
+  // The file whose text the editor holds: just after a switch, `selected`
+  // already names the next one while the text is still the last one's.
+  const loadedFileRef = useRef(null)
   // Typing not saved yet, by file, kept outside the screen until it saves
   // (hooks/useKeptFileDrafts.js). Until a new file source has reset this
   // editor (firstSourceRef), what it shows still belongs to the previous one.
   const unsavedText = useMemo(() => {
     if (firstSourceRef.current !== source.id) return {}
     const kept = Object.fromEntries([...draftPaths].map(path => [path, draftsRef.current[path]]))
-    return dirty ? { ...kept, [selected]: { content, baseline, revision } } : kept
-  }, [baseline, content, dirty, draftPaths, revision, selected, source.id])
+    const shown = loadedFileRef.current
+    return dirty && shown ? { ...kept, [shown]: { content, baseline, revision } } : kept
+  }, [baseline, content, dirty, draftPaths, revision, source.id])
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
   const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
@@ -493,7 +499,6 @@ export default function ProjectFinder({
   const unconfirmed = livePending && liveUpRef.current === selected
 
   const pendingEditRef = useRef(null)
-  const loadedFileRef = useRef(null)
 
   // An artifact request enters the editor in a kept tab; a draft in the shown
   // tab stays with its own tab.
@@ -608,9 +613,12 @@ export default function ProjectFinder({
     }
     if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
       && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
-      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision }
+      // A reopened draft still waiting for its choice keeps waiting: a save
+      // now would combine it unasked.
+      const { waiting } = previous
+      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision, waiting }
       setDrafts(current => ({ ...current, [previous.selected]: draft }))
-      saveDraftInBackground(previous.selected, draft)
+      if (!waiting) saveDraftInBackground(previous.selected, draft)
     }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
@@ -625,7 +633,7 @@ export default function ProjectFinder({
     if (draft) {
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
-      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.waiting || null)
       setPdfData(null); replaceObjectUrl(null)
       loadedFileRef.current = selected
       // A restored draft is already being edited: no later plain load may
@@ -707,7 +715,9 @@ export default function ProjectFinder({
   }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, keptDrafts])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
-  useEffect(() => { shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision } })
+  useEffect(() => {
+    shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision, waiting: remoteChange?.reopened ? remoteChange : null }
+  })
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
@@ -1017,7 +1027,8 @@ export default function ProjectFinder({
   // Writes this editor's typing into the file. Typing that continued while it
   // saved, and edits that arrived from others, are folded together.
   async function saveFile({ finish = false } = {}) {
-    if (fileKind !== 'text' || readOnly || savingRef.current) return
+    // A reopened draft saves only once its choice is made.
+    if (fileKind !== 'text' || readOnly || remoteChange?.reopened || savingRef.current) return
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
@@ -1441,7 +1452,7 @@ export default function ProjectFinder({
                         </span>
                       )}
                       <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : readOnly && dirty ? 'Not saved' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
-                      {!readOnly && <button type="button" disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</button>}
+                      {!readOnly && <button type="button" disabled={saving || !!remoteChange?.reopened} onClick={() => void saveFile({ finish: true })}>Done</button>}
                     </>
                   )}
                 </div>
@@ -1470,6 +1481,14 @@ export default function ProjectFinder({
                     <span>This text can’t be saved here. Copy it if you need it, then discard it.</span>
                   </div>
                   <div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try { await navigator.clipboard.writeText(content); setCopiedText(content) } catch { /* still selectable in the editor */ }
+                      }}
+                    >
+                      {copiedText === content ? 'Copied' : 'Copy'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

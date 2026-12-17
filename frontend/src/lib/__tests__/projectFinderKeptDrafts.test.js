@@ -176,6 +176,11 @@ test('a member’s new role keeps the open file’s typing; one who can no longe
     assert.deepEqual(server.writes, [])
     await settle()
     assert.equal(keptFileDraft('member:project-1', 'notes.txt', globalThis.localStorage)?.content, 'one\ntwo\nmine, more\n')
+    const copied = []
+    Object.defineProperty(globalThis.navigator, 'clipboard', { value: { writeText: async text => { copied.push(text) } }, configurable: true })
+    await finder.button('Copy').props.onClick()
+    assert.deepEqual(copied, ['one\ntwo\nmine, more\n'])
+    assert.ok(finder.button('Copied'))
     finder.button('Discard').props.onClick()
     await settle()
     assert.equal(finder.editor(), undefined)
@@ -197,5 +202,40 @@ test('a reopened draft waiting for its choice keeps waiting when someone saves a
     finder.button('Combine').props.onClick()
     assert.equal(finder.editor().props.value, 'one\nmine\nthree\nfour\n')
     assert.deepEqual(server.writes, [])
+  } finally { finder.view.unmount() }
+})
+
+test('switching from a file with typing to one with kept typing leaves the other file’s kept typing alone', async () => {
+  server.files['b.txt'] = { content: 'bee\n', revision: 'rb' }
+  const earlier = fileDraftKeeper('project-1', { storage: () => globalThis.localStorage })
+  earlier.note({
+    'notes.txt': { content: 'one\ntwo\nmine\n', baseline: 'one\ntwo\n', revision: 'r1' },
+    'b.txt': { content: 'bee\nkept\n', baseline: 'bee\n', revision: 'rb' },
+  })
+  earlier.flush()
+  const finder = openFinder()
+  try {
+    finder.rerender({ openFiles: ['notes.txt', 'b.txt'] })
+    await settle()
+    finder.editor().props.onChange('one\ntwo\nmine, more\n')
+    finder.rerender({ openFiles: ['notes.txt', 'b.txt'], file: 'b.txt' })
+    await settle()
+    const editorB = finder.all().find(element => element.props.label === 'Edit b.txt')
+    assert.equal(editorB?.props.value, 'bee\nkept\n', 'b.txt comes back with its own kept typing')
+    assert.equal(keptFileDraft('project-1', 'b.txt', globalThis.localStorage)?.content, 'bee\nkept\n')
+  } finally { finder.view.unmount() }
+})
+
+test('Done and Save leave a reopened draft waiting for its choice', async () => {
+  keepEarlierTyping('one\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  const finder = openFinder()
+  try {
+    await settle()
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    await settle()
+    assert.deepEqual(server.writes, [], 'not combined unasked')
+    assert.ok(finder.button('Combine'))
   } finally { finder.view.unmount() }
 })
