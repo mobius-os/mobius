@@ -160,14 +160,14 @@
   }
 }
 /* A chosen answer reads bolder without moving: ink, never width (as
-   QuestionCard.css inks a picked chip's label); the owner's own reply reads
-   the same when its text is the answer. A quiet tag after the label
-   ("Recommended") keeps its weight, picked or pointed at. */
+   QuestionCard.css inks a picked chip's label). */
 .qcard.owner-requests .owner-requests__opt--on .qcard__opt-label {
   color: var(--text);
   -webkit-text-stroke: 0.38px currentColor;
 }
-.qcard.owner-requests .owner-requests__own--on .qcard__input {
+/* Spellcheck can leave marked words unstroked. Emphasize the reply only
+   once it is read-only, not while the owner is typing. */
+.qcard.owner-requests .owner-requests__own--on .qcard__input[readonly] {
   -webkit-text-stroke: 0.38px currentColor;
 }
 .qcard.owner-requests .owner-requests__opt .qcard__opt-tag {
@@ -307,7 +307,7 @@
   font-weight: 400;
   opacity: 1;
 }
-/* Sent, the reply keeps its row and its weight, read-only. */
+/* Keep sent replies at full contrast, including in Safari. */
 .qcard.owner-requests .qcard__input[readonly] {
   color: var(--text);
   -webkit-text-fill-color: var(--text);
