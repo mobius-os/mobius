@@ -488,6 +488,28 @@ def test_a_newer_installed_release_finishes_a_run_that_waited_for_review(world):
   assert (last["outcome"], last["at"]) == ("updated", stopped["at"])
 
 
+@pytest.mark.parametrize("installed", [PLAN["target_sha"], "3" * 40])
+def test_finished_postponed_restart_does_not_restart_later_local_edits(world, monkeypatch, installed):
+  state, calls = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["contained"].add((target, installed))
+  state["status"] = _status(installed_release_sha=installed)
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated"
+  state["status"] = _status(needs_restart=True, installed_release_sha=installed)
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["pending"] is None
+  assert calls == []
+  assert saved["owed_restart"] is None
+
+
 def test_a_newer_release_that_does_not_carry_the_target_keeps_the_line(world):
   state, _ = world
   state["status"] = _status(installed_release_sha="3" * 40)
