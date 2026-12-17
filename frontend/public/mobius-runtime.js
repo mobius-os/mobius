@@ -2114,7 +2114,7 @@ function _signalServerBytes(value) {
 	return bytes;
 }
 function signalText(text, limit) {
-	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
 }
 function makeSignal(appId, storage, appInstanceId = null) {
 	if (!storage || !appId || typeof storage._queueSignals !== "function") return () => {};
@@ -2140,7 +2140,7 @@ function makeSignal(appId, storage, appInstanceId = null) {
 		if (typeof appInstanceId === "string" && appInstanceId) entry.app_instance_id = appInstanceId.slice(0, 64);
 		if (payload && typeof payload === "object" && !Array.isArray(payload)) for (const [rawKey, rawValue] of Object.entries(payload).slice(0, SIGNAL_PAYLOAD_KEYS_MAX)) {
 			const key = signalText(rawKey, SIGNAL_PAYLOAD_KEY_MAX);
-			if (!key) continue;
+			if (!key || Object.prototype.hasOwnProperty.call(entry.payload, key)) continue;
 			let value = rawValue;
 			if (typeof value === "string") value = signalText(value, SIGNAL_PAYLOAD_STRING_MAX);
 			const t = typeof value;

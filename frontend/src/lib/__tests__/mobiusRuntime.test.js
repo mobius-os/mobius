@@ -1195,6 +1195,24 @@ test('signal field limits never leave half a Unicode character at the boundary',
   assert.ok(event.payload[key].startsWith('a'.repeat(499)))
 })
 
+test('signal keeps the first field when another key truncates to the same spelling', () => {
+  const key = 'a'.repeat(79)
+  const fitting = queuedSignal('sample', { [key]: 'kept', [key + '🌍']: 'other' })
+  assert.deepEqual(fitting.payload, { [key]: 'kept' })
+
+  const filler = 'é'.repeat(500)
+  const padding = 'x'.repeat(400)
+  const oversized = queuedSignal('sample', { filler, padding, [key]: 'kept', [key + '🌍']: 'b'.repeat(500) })
+  assert.deepEqual(oversized.payload, { filler, padding, [key]: 'kept' })
+})
+
+test('signal text from the caller with half a Unicode character stays valid', () => {
+  const half = '🌍'.slice(0, 1)
+  const event = queuedSignal(`clip-${half}-done`, { [`key-${half}-x`]: `${half}value` })
+  assert.equal(event.name, 'clip-\uFFFD-done')
+  assert.deepEqual(event.payload, { 'key-\uFFFD-x': '\uFFFDvalue' })
+})
+
 test('signal size includes the six-byte server escape for ASCII DEL', () => {
   const text = '\x7f'.repeat(500)
   const { payload } = queuedSignal('sample', { first: text, second: text, last: 1 })
