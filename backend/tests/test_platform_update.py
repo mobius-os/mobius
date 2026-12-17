@@ -11869,6 +11869,19 @@ def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clon
   assert pu.platform_update_preview(platform)["actionable"] is True
 
 
+def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone_env):
+  """Worktree paths are raw bytes: an unrelated worktree in a folder whose name
+  is not valid UTF-8 must neither break the check nor count as holding main."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / os.fsdecode(b"not-text-\xff")
+  _git(platform, "worktree", "add", "-q", "--detach", str(elsewhere))
+
+  assert pu.platform_update_preview(platform)["actionable"] is True
+
+
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
   from app.routes.platform import _plan_error_detail
 

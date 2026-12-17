@@ -1012,10 +1012,16 @@ def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
 def _branch_held_by_a_worktree(repo: Path, branch: str) -> bool:
   """Whether a worktree of ``repo`` has ``branch`` checked out, which makes Git
   refuse to check it out anywhere else. A worktree whose folder is gone holds
-  it too until it is pruned. An unreadable list counts as held."""
-  proc = _git("worktree", "list", "--porcelain", repo=repo, check=False)
+  it too until it is pruned. An unreadable list counts as held. The list is
+  read as NUL-separated bytes: worktree paths are raw filesystem bytes, which
+  need not decode as text."""
+  proc = subprocess.run(
+    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+    capture_output=True, check=False, timeout=_GIT_TIMEOUT,
+    env=_scrubbed_git_env(repo),
+  )
   return proc.returncode != 0 or (
-    f"branch refs/heads/{branch}" in proc.stdout.splitlines()
+    b"branch refs/heads/" + os.fsencode(branch) in proc.stdout.split(b"\0")
   )
 
 
