@@ -20,7 +20,7 @@ PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "i
 
 
 def _status(**fields) -> dict:
-  return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
+  return {"state": "up_to_date", "available": False, "needs_restart": False, "unfinished_update": None,
           "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
           "rollback_error": None, **fields}
 
@@ -320,6 +320,36 @@ def test_a_postponed_in_place_restart_is_retried_at_the_next_run(world):
   result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
 
   assert result.pending["stage"] == "restart"
+
+
+def test_an_owed_restart_is_retried_while_a_work_branch_is_checked_out(world, monkeypatch):
+  """The review refuses a work branch, but a restart swaps no source: the
+  retry of a restart owed for an installed release must not depend on it."""
+  state, _ = world
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_an_offered_release_is_still_reviewed_before_an_owed_restart(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(state="update_available", available=True, needs_restart=True)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.outcome == "failed" and result.detail == "platform_source_off_main"
 
 
 def test_settings_reads_each_outcome_in_words(world):
