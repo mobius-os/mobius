@@ -298,10 +298,10 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /platform-updates__heading[\s\S]*role="status"/)
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
-  assert.match(updates, /className={`settings__btn settings__btn--sm/)
+  assert.match(updates, /className="settings__btn settings__btn--sm settings__btn--outline"/)
   // The same list and row classes as the other Settings sections, two rows.
   assert.match(updates, /className="settings-list platform-updates"/)
-  assert.equal((updates.match(/className="settings-item platform-updates__row"/g) || []).length, 2)
+  assert.equal((updates.match(/className="settings-item settings-item--icon-row platform-updates__row"/g) || []).length, 2)
   // Both versions describe the update, not the Restart action.
   assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
@@ -313,6 +313,24 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
 })
 
+
+test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+  // The accent dot marks a waiting update; green and red mark the schedule.
+  const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
+  for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
+  const iconRows = [
+    [updates, /<DownloadCircle /], [updates, /<Reload /],
+    [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
+    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
+    [view, /<Desktop /],
+  ]
+  for (const [src, icon] of iconRows) {
+    assert.match(src, /settings-item settings-item--icon-row/)
+    assert.match(src, /<span className=[^>]*settings-item__icon[^>]*aria-hidden="true">/)
+    assert.match(src, icon)
+  }
+  assert.match(pageCss, /\.settings-item--icon-row\s*\{\s*min-height:\s*66px;/)
+})
 
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second
@@ -402,4 +420,20 @@ test('the Updates row keeps its status readable on a phone: actions wrap and sta
   assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
   assert.match(updateCss, /\.platform-updates \.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
   assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
+})
+
+test('effort stops on touch: 44 px tall areas that meet halfway and do not grow with the selected dot', () => {
+  const stepperCss = readFileSync(new URL('../../components/ui/EffortStepper.css', import.meta.url), 'utf8')
+  const stepper = readFileSync(new URL('../../components/ui/EffortStepper.jsx', import.meta.url), 'utf8')
+  const touch = stepperCss.match(/@media \(pointer: coarse\) \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(touch, /\.effort-stepper__track \{ container-type: inline-size; \}/)
+  assert.match(touch, /--effort-reach: min\(22px, \(100cqi - 13px\) \/ \(2 \* max\(1, var\(--effort-stops, 2\) - 1\)\)\)/,
+    'each area reaches halfway to its neighbour, so two areas never overlap')
+  assert.match(touch, /top: -17px;\s*bottom: -17px;/)
+  assert.doesNotMatch(touch, /inset: -15px/, 'a square area overlaps the next stop')
+  assert.match(touch, /\.effort-stepper__stop--on::after \{ transform: scale\(calc\(1 \/ 1\.3\)\); \}/,
+    'the selected dot grows, its touch area does not')
+  assert.match(touch, /\.effort-stepper__stop \{ transition: background 0\.15s, border-color 0\.15s; \}/,
+    'on touch the scale does not animate, so the area never moves under a quick second tap')
+  assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
 })

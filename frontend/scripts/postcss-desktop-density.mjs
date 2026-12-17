@@ -41,6 +41,10 @@ const EVEN_PROPS = new Set([
   'min-inline-size', 'min-block-size', 'flex-basis', 'flex',
 ])
 const GATE = `:where(html.${DESKTOP_DENSITY_CLASS})`
+// Text never drops below the smallest step of the type scale (11px):
+// 11px stays 11px and 12px becomes 11px, instead of 10px and 11px.
+const TEXT_PROPS = new Set(['font-size', 'font'])
+export const TEXT_FLOOR_PX = 11
 
 function trim(n) {
   return String(Number(n.toFixed(4)))
@@ -56,7 +60,7 @@ export function scalePx(value, factor = DESKTOP_DENSITY, options = {}) {
     : scaleLengths(part, factor, options))).join('')
 }
 
-function scaleLengths(value, factor, { even = false, custom = false } = {}) {
+function scaleLengths(value, factor, { even = false, custom = false, floor = 0 } = {}) {
   return value.replace(LENGTH, (whole, raw, unit) => {
     const n = Number(raw)
     if (!Number.isFinite(n) || n === 0) return whole
@@ -71,7 +75,9 @@ function scaleLengths(value, factor, { even = false, custom = false } = {}) {
       return `round(${trim(n * factor)}rem, ${step})`
     }
     if (Math.abs(n) < 1) return whole
-    return `${densityRound(n, factor, { even })}px`
+    const scaled = densityRound(n, factor, { even })
+    if (floor && n >= floor && scaled < floor) return `${floor}px`
+    return `${scaled}px`
   })
 }
 
@@ -148,6 +154,7 @@ export default function desktopDensity({ factor = DESKTOP_DENSITY } = {}) {
             : scalePx(decl.value, factor, {
               even: EVEN_PROPS.has(decl.prop),
               custom: decl.prop.startsWith('--'),
+              floor: TEXT_PROPS.has(decl.prop) ? TEXT_FLOOR_PX : 0,
             })
           copy.append(decl.clone({ value }))
         }

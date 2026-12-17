@@ -11,7 +11,7 @@ after(() => vite.close())
 
 test('Recents row labels its switch so its title, description and empty space activate the same control', () => {
   const html = renderToStaticMarkup(createElement(SidebarSettings))
-  assert.match(html, /<label[^>]*class="settings-item settings-item--toggle"[^>]*for="settings-group-recents"/)
+  assert.match(html, /<label[^>]*class="settings-item settings-item--icon-row settings-item--toggle"[^>]*for="settings-group-recents"/)
   assert.match(html, /<button[^>]*id="settings-group-recents"/)
   assert.match(html, /<button[^>]*aria-labelledby="settings-group-recents-title"/)
   assert.match(html, /id="settings-group-recents-title">Group recents by date</)

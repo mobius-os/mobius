@@ -62,12 +62,13 @@ from app.chat_steering import (
 )
 from app.chat_visibility import coerce_agent_settings
 from app.providers import (
+  CHAT_MODEL_KEYS,
   PROVIDERS,
   _fetch_model_entries,
   _load_agent_settings,
   effective_agent_settings,
   owner_default_provider,
-  provider_of_model,
+  saved_chat_provider,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -496,7 +497,7 @@ def _next_execution_provider(db: Session, chat: models.Chat) -> str:
   chat_settings = coerce_agent_settings(chat.agent_settings_json) or {}
   model = chat_settings.get("model")
   if isinstance(model, str) and model.strip():
-    return provider_of_model(model, preferred=provider) or provider
+    return saved_chat_provider(model, provider)
   # StartTurn alone re-reads the owner's latest provider for a pristine owner
   # chat. Queued, draining, app-owned, and already-started chats keep their
   # durable provider, so the model check must evaluate against that same value.
@@ -1917,7 +1918,7 @@ async def _send_message_locked(
     if not manual_resume and not _coerce_chat_settings(chat).get("model"):
       initial_agent_settings = {
         key: selected_settings[key]
-        for key in ("model", "effort", "effort_by_provider")
+        for key in CHAT_MODEL_KEYS
         if key in selected_settings
       }
 

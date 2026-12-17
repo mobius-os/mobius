@@ -46,6 +46,10 @@ test('desktop density comes from whole-pixel build output, never a document zoom
   // Even box sizes stay even so a centred glyph never lands on a half pixel.
   assert.equal(scalePx('28px', 0.9, { even: true }), '26px')
   assert.equal(scalePx('40px', 0.9, { even: true }), '36px')
+  // Text keeps the smallest type-scale step on desktop instead of shrinking to 10px.
+  assert.equal(scalePx('11px', 0.9, { floor: 11 }), '11px')
+  assert.equal(scalePx('12px', 0.9, { floor: 11 }), '11px')
+  assert.equal(scalePx('9.5px', 0.9, { floor: 11 }), '9px')
   assert.equal(scalePx('15px', 0.9, { even: true }), '14px')
 })
 
