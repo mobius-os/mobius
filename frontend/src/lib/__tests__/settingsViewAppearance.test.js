@@ -431,5 +431,7 @@ test('effort stops on touch: 44 px tall areas that meet halfway and do not grow 
   assert.doesNotMatch(touch, /inset: -15px/, 'a square area overlaps the next stop')
   assert.match(touch, /\.effort-stepper__stop--on::after \{ transform: scale\(calc\(1 \/ 1\.3\)\); \}/,
     'the selected dot grows, its touch area does not')
+  assert.match(touch, /\.effort-stepper__stop \{ transition: background 0\.15s, border-color 0\.15s; \}/,
+    'on touch the scale does not animate, so the area never moves under a quick second tap')
   assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
 })
