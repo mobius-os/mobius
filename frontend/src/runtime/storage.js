@@ -88,6 +88,12 @@ export function conflictContextItems(context) {
   return context == null ? [] : [context]
 }
 
+function fitsConflictContext(encoded) {
+  // JSON string length counts UTF-16 code units, not the queued UTF-8 bytes.
+  return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES
+    && new Blob([encoded]).size <= MAX_CONFLICT_CONTEXT_BYTES
+}
+
 function combineConflictContexts(ops, next) {
   if (next == null) return next
   const previous = ops.flatMap((op) => conflictContextItems(op.conflictContext))
@@ -95,7 +101,7 @@ function combineConflictContexts(ops, next) {
   const items = [...previous, ...conflictContextItems(next)]
   const combined = { kind: CONFLICT_CONTEXT_BATCH_KIND, version: 1, items }
   const encoded = JSON.stringify(combined)
-  return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES ? combined : null
+  return fitsConflictContext(encoded) ? combined : null
 }
 
 // Bound a fetch so a stalled offline request (Android: navigator.onLine reads a
@@ -1869,7 +1875,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       try { encoded = JSON.stringify(opts.conflictContext) } catch {
         throw new TypeError('mobius.storage: conflictContext must be JSON-serializable')
       }
-      if (encoded === undefined || encoded.length > MAX_CONFLICT_CONTEXT_BYTES) {
+      if (encoded === undefined || !fitsConflictContext(encoded)) {
         throw new TypeError('mobius.storage: conflictContext exceeds the 64 KiB limit')
       }
       // Store the exact JSON value that was validated, not a caller-owned
