@@ -80,13 +80,45 @@ test('editing every schedule choice and dismissing never writes or mutates persi
 test('only explicit save writes; it refreshes unknown server fields and saves this device time zone, as before', async () => {
   hook.result.current.beginEdit()
   hook.result.current.change({ time: '04:15', timezone: 'UTC', future_policy: null })
-  server.schedule = { ...server.schedule, timezone: 'Asia/Tokyo', future_policy: { keep: 'new' }, future_field: 42, weekday: 2 }
+  server.schedule = { ...server.schedule, timezone: 'Asia/Tokyo', future_policy: { keep: 'new' }, future_field: 42 }
   assert.equal(await hook.result.current.save(), true)
   assert.equal(reads, 1)
   assert.deepEqual(writes, [{ ...server.schedule, time: '04:15', timezone: zone }])
   assert.equal(env.client.getQueryData(key).next_run, '2026-12-20T15:00:00Z')
   assert.equal(hook.result.current.draft, null)
   assert.ok(hook.result.current.savedAt > 0)
+})
+
+test('turning updates off after clearing the time keeps the saved time, so Off can be saved', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ time: '' })
+  assert.equal(hook.result.current.draft.time, '')
+  hook.result.current.change({ enabled: false })
+  assert.equal(hook.result.current.draft.time, '03:00')
+  assert.equal(hook.result.current.draft.enabled, false)
+  assert.equal(hook.result.current.dirty, true)
+  assert.equal(await hook.result.current.save(), true)
+  assert.equal(writes[0].enabled, false)
+  assert.equal(writes[0].time, '03:00')
+})
+
+test('a schedule changed elsewhere is shown for review instead of saving one the sheet never showed', async () => {
+  hook.result.current.beginEdit()
+  hook.result.current.change({ weekday: 0 })
+  server.schedule = { ...server.schedule, frequency: 'monthly', day_of_month: 15 }
+  assert.equal(await hook.result.current.save(), false)
+  assert.equal(writes.length, 0)
+  assert.match(hook.result.current.error, /changed somewhere else/)
+  assert.equal(hook.result.current.draft.frequency, 'monthly')
+  assert.equal(hook.result.current.draft.day_of_month, 15)
+  assert.equal(hook.result.current.draft.weekday, 0, 'the edit is kept for review')
+  assert.equal(env.client.getQueryData(key).schedule.frequency, 'monthly')
+  assert.equal(hook.result.current.saving, false)
+  // Saving again writes exactly what the sheet now shows.
+  assert.equal(await hook.result.current.save(), true)
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].frequency, 'monthly')
+  assert.equal(writes[0].day_of_month, 15)
 })
 
 test('background refetch cannot overwrite an open draft or be mistaken for an implicit save', async () => {

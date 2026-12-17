@@ -120,6 +120,9 @@ test('disabled schedules can be saved while invalid enabled times explain why Sa
   assert.match(invalid, /aria-invalid="true"/)
   assert.match(invalid, /Choose a valid time before saving/)
   assert.match(invalid, /type="submit"[^>]*disabled=""/)
+  // The server needs HH:mm even while updates are off, so an off schedule with an
+  // empty time never reaches Save (the editor restores the saved time first).
+  assert.match(form({ schedule: { ...schedule, enabled: false, time: '' } }), /type="submit"[^>]*disabled=""/)
 })
 
 test('save errors are announced beside retained choices and an explicit retry action', () => {

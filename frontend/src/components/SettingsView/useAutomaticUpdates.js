@@ -3,12 +3,24 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { platformAutoUpdateQueries } from '../../hooks/queries.js'
-import { deviceTimeZone } from '../../lib/platformAutoUpdate.js'
+import { deviceTimeZone, isScheduleTime, scheduleRule } from '../../lib/platformAutoUpdate.js'
 
 // A dismissed/unmounted editor may still have an explicitly requested write in
 // flight. Do not let a second editor race that write on this query client.
 const writing = new WeakSet()
 const EDITABLE = ['enabled', 'frequency', 'weekday', 'day_of_month', 'time']
+const CHANGED_ELSEWHERE = 'This schedule changed somewhere else; the sheet now shows the latest one.'
+
+// The editor keeps only the fields the owner changed, on top of a base schedule.
+function rebase(base, patch) {
+  const next = {}
+  for (const [field, value] of Object.entries(patch)) if (value !== base[field]) next[field] = value
+  // Updates that are off keep their saved time: the time field is disabled then,
+  // and the server needs a full HH:mm even for a schedule that is off.
+  const shown = { ...base, ...next }
+  if (!shown.enabled && !isScheduleTime(shown.time)) delete next.time
+  return next
+}
 
 async function readBody(response, fallback) {
   const body = await response.json().catch(() => null)
@@ -59,13 +71,9 @@ export default function useAutomaticUpdates({ active }) {
   const change = useCallback(patch => {
     if (!editorRef.current || busy.current) return
     const current = editorRef.current
-    const nextPatch = { ...current.patch }
-    for (const field of EDITABLE) {
-      if (!Object.hasOwn(patch, field)) continue
-      if (patch[field] === current.base[field]) delete nextPatch[field]
-      else nextPatch[field] = patch[field]
-    }
-    const next = { ...current, patch: nextPatch }
+    const edits = {}
+    for (const field of EDITABLE) if (Object.hasOwn(patch, field)) edits[field] = patch[field]
+    const next = { ...current, patch: rebase(current.base, { ...current.patch, ...edits }) }
     editorRef.current = next
     setEditor(next)
     setError('')
@@ -89,7 +97,23 @@ export default function useAutomaticUpdates({ active }) {
       // preserving every unknown server field. Never optimistically publish a draft.
       await queryClient.cancelQueries({ queryKey: key, exact: true })
       const current = await readBody(await api.platform.autoUpdate(), 'Could not refresh the schedule. Try saving again.')
-      const schedule = { ...current.schedule, ...draft.patch, timezone: deviceTimeZone() }
+      // Never save a schedule other than the one the sheet showed. When the fresh
+      // copy changes what this edit means (another tab switched weekly to monthly,
+      // say), show the fresh schedule with the edits on top and let the owner
+      // review it before saving again.
+      const fresh = { ...current.schedule, ...draft.patch }
+      if (scheduleRule(fresh) !== scheduleRule({ ...draft.base, ...draft.patch })) {
+        await queryClient.cancelQueries({ queryKey: key, exact: true })
+        queryClient.setQueryData(key, current)
+        if (mounted.current && started === session.current) {
+          const next = { base: { ...current.schedule }, patch: rebase(current.schedule, draft.patch) }
+          editorRef.current = next
+          setEditor(next)
+          setError(CHANGED_ELSEWHERE)
+        }
+        return false
+      }
+      const schedule = { ...fresh, timezone: deviceTimeZone() }
       const body = await readBody(await api.platform.saveAutoUpdate(schedule), 'Möbius could not save the schedule. Try again.')
       // A read begun during the PUT must not land after the saved response.
       await queryClient.cancelQueries({ queryKey: key, exact: true })

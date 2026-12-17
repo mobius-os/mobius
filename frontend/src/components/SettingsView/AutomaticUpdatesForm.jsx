@@ -3,7 +3,7 @@ import { useId } from 'react'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import '../ui/Switch.css'
 import { ordinal } from '../../lib/dateTimeFormat.js'
-import { DAY_NAMES, scheduleRule } from '../../lib/platformAutoUpdate.js'
+import { DAY_NAMES, isScheduleTime, scheduleRule } from '../../lib/platformAutoUpdate.js'
 
 const FREQUENCIES = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
 
@@ -33,8 +33,10 @@ function openPicker(event) {
 
 export default function AutomaticUpdatesForm({ schedule, change, save, saving, dirty, error }) {
   const id = useId()
-  const validTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schedule.time)
-  const valid = !schedule.enabled || validTime
+  // Turning updates off restores the saved time (useAutomaticUpdates), so a
+  // valid time is required either way: the server rejects an empty one.
+  const validTime = isScheduleTime(schedule.time)
+  const valid = validTime
   return <form className="auto-update__form" aria-busy={saving} onSubmit={event => {
     event.preventDefault()
     if (!saving && dirty && valid) save()

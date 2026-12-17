@@ -3,6 +3,11 @@ import { ordinal } from './dateTimeFormat.js'
 
 export const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
+/** The server stores only a full HH:mm time, even while updates are off. */
+export function isScheduleTime(time) {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time || '')
+}
+
 /** "Every Sunday at 03:00", "Every day at 03:00", "On the 1st of each month at 03:00"; "Off" while turned off. */
 export function scheduleRule(schedule) {
   if (!schedule?.enabled) return 'Off'
