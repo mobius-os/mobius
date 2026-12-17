@@ -1967,6 +1967,61 @@ async def test_rebuild_confirmation_on_a_work_branch_says_to_return_to_main(
 
 
 @pytest.mark.asyncio
+async def test_finishing_a_prepared_update_checks_the_branch_before_dispatch(
+  monkeypatch,
+):
+  """An update prepared earlier skips the review, but its swap still needs
+  main: the dispatch's final check must not be a no-op."""
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+  record = _prepared_record(target="2" * 40)
+  monkeypatch.setattr(dc.platform_update, "read_prepared_update", lambda: record)
+  monkeypatch.setattr(dc.platform_update, "release_image_digest", lambda *_a: None)
+  monkeypatch.setattr(dc.platform_update, "frozen_image_sha", lambda: "1" * 40)
+
+  def off_main(*_a, **_kw):
+    raise dc.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(dc.platform_update, "require_update_branch", off_main)
+
+  async def dispatch(*, expected_sha, final_check, image_digest):
+    final_check()
+    pytest.fail("a work branch must never reach the host request")
+
+  monkeypatch.setattr(dc, "_request_self_hosted_rebuild", dispatch)
+
+  with pytest.raises(dc.DeploymentControlError) as error:
+    await dc.request_reviewed_rebuild(
+      db=None, plan_id="a" * 64, current_sha="1" * 40, target_sha="2" * 40,
+      image_digest=None,
+    )
+
+  assert error.value.code == "platform_source_off_main"
+  assert error.value.message == dc.platform_update.SOURCE_OFF_MAIN_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_a_bind_refused_for_a_work_branch_says_to_return_to_main(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+
+  def off_main(*_a, **_kw):
+    raise dc.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", off_main)
+
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc._request_self_hosted_rebuild(
+      expected_sha="c" * 40, final_check=lambda: None,
+    )
+
+  assert refused.value.code == "platform_source_off_main"
+  assert refused.value.message == dc.platform_update.SOURCE_OFF_MAIN_MESSAGE
+  assert not (inbox / "request.json").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('deployment,path', [
   ('self_hosted', 'Caddyfile'),
   ('self_hosted', 'deployment/self-hosted-helper.required'),

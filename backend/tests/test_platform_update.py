@@ -11795,6 +11795,30 @@ def test_starting_an_update_on_an_unborn_work_branch_refuses(clone_env):
   assert _git(platform, "rev-parse", "main").stdout.strip() == current
 
 
+def test_a_prepared_image_update_is_not_dispatched_from_a_work_branch(clone_env):
+  """Prepared on main, then a work branch at the same commit is checked out:
+  the replacement is refused before it is bound or published, and Finish says
+  why, with the prepared update left as it was."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  published = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepared_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+
+  _git(platform, "checkout", "-q", "main")
+  assert pu.prepared_update_preview(platform)["operation"] == "finish"
+
+
 def test_a_work_branch_does_not_block_review_when_nothing_is_offered(clone_env):
   _origin, platform = clone_env
   _git(platform, "fetch", "origin")

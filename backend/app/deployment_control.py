@@ -836,10 +836,24 @@ async def _bind_operation(
         "Another request to finish this update is already under way.",
         status_code=409,
       ) from exc
+    if str(exc) == "platform_source_off_main":
+      raise DeploymentControlError(
+        str(exc), platform_update.SOURCE_OFF_MAIN_MESSAGE, status_code=409,
+      ) from exc
     raise DeploymentControlError(
       "update_plan_stale",
       "Möbius changed since this preview. Refresh and review the update again.",
       status_code=409,
+    ) from exc
+
+
+def _require_update_branch() -> None:
+  """Refuse a replacement whose swap would find a work branch checked out."""
+  try:
+    platform_update.require_update_branch()
+  except platform_update.PlatformUpdateError as exc:
+    raise DeploymentControlError(
+      str(exc), platform_update.SOURCE_OFF_MAIN_MESSAGE, status_code=409,
     ) from exc
 
 
@@ -1230,9 +1244,10 @@ async def _request_reviewed_rebuild_transaction(
 
   final_check: Callable[[], None]
   if resolver_prepared:
-    # A resolver already prepared and checked this exact release.
+    # A resolver already prepared and checked this exact release. Only the
+    # checkout can have moved since: its swap still needs main.
     started.set()
-    final_check = lambda: None  # noqa: E731
+    final_check = _require_update_branch
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())

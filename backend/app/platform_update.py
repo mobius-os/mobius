@@ -4565,6 +4565,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
+    # The swap this replacement leads to needs main; a work branch checked
+    # out since the update was prepared would refuse it on every boot.
+    require_update_branch(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -6940,6 +6943,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
+  # Finish leads to the swap, which needs main: say so before the owner confirms.
+  require_update_branch(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
