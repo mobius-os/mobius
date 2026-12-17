@@ -1932,6 +1932,41 @@ async def test_managed_update_refuses_a_stale_final_check_and_stays_prepared(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusing_check", [1, 2])
+async def test_rebuild_confirmation_on_a_work_branch_says_to_return_to_main(
+  monkeypatch, refusing_check,
+):
+  """Refreshing does not move the checkout back, so the refusal says what does,
+  whether the branch moved before the first check or before dispatch."""
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "railway")
+  _install_source_apply(monkeypatch)
+  reviews = []
+
+  def verify(**plan):
+    reviews.append(plan["current_sha"])
+    if len(reviews) == refusing_check:
+      raise dc.platform_update.PlatformUpdateError("platform_source_off_main")
+    return {"activation": {"level": "image_rebuild", "required_actions": ["image_rebuild"]}}
+
+  async def cutover(sha, digest, *, final_check):
+    final_check()
+    pytest.fail("a refused review must never reach the cutover")
+
+  monkeypatch.setattr(dc.platform_update, "reviewed_container_rebuild_plan", verify)
+  monkeypatch.setattr(dc, "_request_managed_rebuild", cutover)
+
+  with pytest.raises(dc.DeploymentControlError) as error:
+    await dc.request_reviewed_rebuild(
+      db=None, plan_id="a" * 64, current_sha="1" * 40, target_sha="2" * 40,
+      image_digest=_TEST_DIGEST,
+    )
+
+  assert error.value.code == "platform_source_off_main"
+  assert error.value.message == dc.platform_update.SOURCE_OFF_MAIN_MESSAGE
+  assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('deployment,path', [
   ('self_hosted', 'Caddyfile'),
   ('self_hosted', 'deployment/self-hosted-helper.required'),

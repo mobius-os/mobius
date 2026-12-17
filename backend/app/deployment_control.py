@@ -1188,6 +1188,7 @@ async def _request_reviewed_rebuild_transaction(
         "finish_update_first": (
           "Another update is not finished yet. Finish it in Settings before starting a new one."
         ),
+        "platform_source_off_main": platform_update.SOURCE_OFF_MAIN_MESSAGE,
       }
       raise DeploymentControlError(
         code,

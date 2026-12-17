@@ -973,6 +973,15 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
   return name == "HEAD"
 
 
+# What the owner reads wherever an update refuses for that reason: Settings'
+# review and Apply, and the rebuild confirmation.
+SOURCE_OFF_MAIN_MESSAGE = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "can't install safely. Ask an agent in chat to switch it back to main "
+  "(your work on that branch is kept), then review the update again."
+)
+
+
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
   """Refuse to start an update while another branch is checked out.
 
