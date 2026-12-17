@@ -1,4 +1,4 @@
-/** The Version rows in the Updates card: the release channel with a Change panel, and the local changes with a read-only view of them. */
+/** The Version and Local changes rows in the Updates list: the release channel with a Change panel, and the local changes with a read-only view of them. */
 import { useEffect, useId, useRef, useState } from 'react'
 import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import {
@@ -56,24 +56,33 @@ export function VersionRowsView({ view, loadError, error, saving, choose, clearE
     if (isOpen) { clearError?.(); setOpened(count => count + 1) }
   }
   return <>
-    <hr className="platform-updates__rule" />
-    <dl className="platform-updates__versions">
-      <dt>Version</dt><dd>{view ? versionSummary(view) : loadError || 'Checking…'}</dd>
-    </dl>
-    <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open} aria-label="Change release channel"
-      className="settings__btn settings__btn--outline settings__btn--sm release-channel__action">Change</button>
-    <dl className="platform-updates__versions">
-      <dt>Local changes</dt><dd>{view ? localChangesSummary(view) : loadError ? 'Unavailable' : 'Checking…'}</dd>
-    </dl>
-    {hasLocalChanges(view) && (
-      <button ref={changesRef} type="button" onClick={() => setShowChanges(true)} aria-label="View local changes"
-        className="settings__btn settings__btn--outline settings__btn--sm release-channel__action">View changes</button>
-    )}
-    {note && <p className="release-channel__note">{note}</p>}
-    {staleNote && <div className="release-channel__note release-channel__retry" role="alert">
-      <p>{staleNote}</p>
-      <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={retryRead}>Try again</button>
-    </div>}
+    <div className="settings-item platform-updates__row">
+      <span className="settings-item__body">
+        <span className="settings-item__title">Version</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{view ? versionSummary(view) : loadError || 'Checking…'}</span>
+      </span>
+      <span className="settings-item__trail">
+        <button type="button" popoverTarget={panelId} disabled={!view} aria-expanded={open} aria-label="Change release channel"
+          className="settings__btn settings__btn--outline settings__btn--sm">Change</button>
+      </span>
+    </div>
+    <div className="settings-item-panel platform-updates__notes">
+      {note && <p className="platform-updates__description">{note}</p>}
+      {staleNote && <div className="platform-updates__description" role="alert">
+        <p>{staleNote}</p>
+        <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={retryRead}>Try again</button>
+      </div>}
+    </div>
+    <div className="settings-item platform-updates__row">
+      <span className="settings-item__body">
+        <span className="settings-item__title">Local changes</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{view ? localChangesSummary(view) : loadError ? 'Unavailable' : 'Checking…'}</span>
+      </span>
+      {hasLocalChanges(view) && <span className="settings-item__trail">
+        <button ref={changesRef} type="button" onClick={() => setShowChanges(true)} aria-label="View local changes"
+          className="settings__btn settings__btn--outline settings__btn--sm">View changes</button>
+      </span>}
+    </div>
     {open && <span className="auto-update__dim" aria-hidden="true" />}
     <div ref={panelRef} id={panelId} popover="auto" className="auto-update__panel" aria-label="Release channel" onToggle={toggle}>
       {view && <ChannelForm key={opened} view={view} saving={saving} error={error} onChoose={choose} />}

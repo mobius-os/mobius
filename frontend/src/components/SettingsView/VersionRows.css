@@ -1,9 +1,7 @@
-/* The Version and Local changes rows share the Updates card's label column;
-   each row's action sits in the third column, like Schedule. The Change
-   panel reuses the Schedule panel (AutomaticUpdates.css). */
-.platform-updates .release-channel__action { grid-column: 3; }
-.release-channel__note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
-/* A failed read: its sentence, then a way to read again. */
+/* The Version and Local changes rows are rows of the Updates list
+   (PlatformUpdates.css). The Change panel reuses the Schedule panel
+   (AutomaticUpdates.css). */
+/* A failed read in the changes view: its sentence, then a way to read again. */
 .release-channel__retry { display: grid; gap: 8px; justify-items: start; }
 .release-channel__retry p { margin: 0; }
 

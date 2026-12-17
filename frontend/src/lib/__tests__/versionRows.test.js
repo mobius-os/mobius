@@ -35,7 +35,8 @@ test('Main with no local changes offers the switch and no changes view', () => {
   assert.match(text(html), /Version Main Change Local changes None/)
   assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Change</)
   assert.doesNotMatch(html, />View changes</)
-  assert.doesNotMatch(html, /release-channel__note/)
+  // Nothing to note: the Version row's notes panel stays empty and collapses.
+  assert.match(html, /platform-updates__notes"><\/div>/)
 })
 
 test('Stable at its release shows the version, the changes and a way to view them', () => {
@@ -47,7 +48,7 @@ test('Stable that is newer than its release explains that it waits', () => {
   const html = rows({ view: { ...stable, waiting: 'installed_not_in_release',
     running: { ...stable.running, version: null, behind: null } } })
   assert.match(text(html), /Stable · newer than v0\.0\.2/)
-  assert.match(html, /<p class="release-channel__note">This Möbius is newer than Stable v0\.0\.2\./)
+  assert.match(html, /platform-updates__notes"><p class="platform-updates__description">This Möbius is newer than Stable v0\.0\.2\./)
 })
 
 test('the channel panel explains a switch and shows a refusal', () => {
