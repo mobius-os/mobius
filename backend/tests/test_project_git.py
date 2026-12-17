@@ -504,6 +504,37 @@ def test_applied_source_status_distinguishes_clean_commits_from_deployment(tmp_p
   assert project_git.applied_source_status(root, 'a' * 40, project_git.project_status(root)) == {'state': 'unknown'}
 
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_applied_source_detects_a_move_out_of_visible_source(tmp_path, committed):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "config", "diff.renames", "true")
+  (tmp_path / "source.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  (tmp_path / "artifacts").mkdir()
+  _git(tmp_path, "mv", "source.js", "artifacts/source.js")
+  if committed:
+    _git(tmp_path, "commit", "-m", "Move out of source")
+
+  status = project_git.project_status(tmp_path)
+  assert all(not row["path"].startswith("artifacts/") for row in status["changes"])
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_applied_source_still_ignores_moves_within_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "artifacts").mkdir()
+  (tmp_path / "artifacts/a").write_text("output")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _git(tmp_path, "mv", "artifacts/a", "artifacts/b")
+
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "current"}
+
+
 def test_nested_artifacts_folders_are_reviewable_source(client, auth, db):
   project = client.post('/api/projects', headers=auth, json={'name': 'Nested', 'template_id': 'blank'}).json()
   root = _project_root(db, project)
