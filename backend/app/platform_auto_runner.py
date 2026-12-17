@@ -162,11 +162,12 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
     return await _finish_prepared(session_factory, schedule, unfinished)
   if unfinished or status["state"] == "conflict":
     return RunResult("skipped_unfinished")
-  # A restart owed for an installed release swaps no source, so it is retried
-  # without a review: a review refuses a work branch, which a restart is not
-  # affected by.
-  if not status["available"] and _owes_restart(status, owed_restart):
-    return RunResult(None, pending=pending_step("restart", owed_restart))
+  # With no release offered there is nothing to review: a review refuses a
+  # work branch, which neither an owed restart nor "no update" is affected by.
+  if not status["available"]:
+    if _owes_restart(status, owed_restart):
+      return RunResult(None, pending=pending_step("restart", owed_restart))
+    return RunResult("no_update")
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=target, image_digest=digest,
   )

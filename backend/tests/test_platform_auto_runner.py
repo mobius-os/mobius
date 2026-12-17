@@ -20,7 +20,7 @@ PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "i
 
 
 def _status(**fields) -> dict:
-  return {"state": "up_to_date", "available": False, "needs_restart": False, "unfinished_update": None,
+  return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
           "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
           "rollback_error": None, **fields}
 
@@ -68,7 +68,12 @@ def world(tmp_path, monkeypatch):
     calls.append(("notify", run["outcome"]))
 
   monkeypatch.setattr(runner.platform_activation, "deployment_kind", lambda: "self_hosted")
-  monkeypatch.setattr(runner.platform_update, "check_for_updates", lambda **_: state["status"])
+  # The check and the review agree on whether a release is offered unless a
+  # test says otherwise.
+  monkeypatch.setattr(
+    runner.platform_update, "check_for_updates",
+    lambda **_: {"available": state["preview"]["available"], **state["status"]},
+  )
   monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
   monkeypatch.setattr(runner.platform_update, "platform_update_preview", lambda **_: state["preview"])
   # Release ancestry: a release carries itself, and the (ancestor, descendant)
@@ -327,6 +332,7 @@ def test_an_owed_restart_is_retried_while_a_work_branch_is_checked_out(world, mo
   retry of a restart owed for an installed release must not depend on it."""
   state, _ = world
   state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
 
   def refuses(**_):
     raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
@@ -336,6 +342,24 @@ def test_an_owed_restart_is_retried_while_a_work_branch_is_checked_out(world, mo
   result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
 
   assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_restart_only_activation_on_a_work_branch_is_still_no_update(world, monkeypatch):
+  """Nothing offered and no restart owed to this schedule: the run reports no
+  update, as it did before the review refused a work branch."""
+  state, calls = world
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = _run()
+
+  assert result.outcome == "no_update" and result.pending is None
+  assert not any(call[0] == "notify" for call in calls)
 
 
 def test_an_offered_release_is_still_reviewed_before_an_owed_restart(world, monkeypatch):
