@@ -309,6 +309,25 @@ async function _saveThemeMode(mode, api) {
 }
 
 /**
+ * Paint a theme the server just saved and returned (`GET /api/theme` shape),
+ * and leave both theme caches holding it.
+ */
+export async function adoptSavedTheme(queryClient, theme) {
+  // The server announced theme_updated before it answered, so this shell may
+  // already be refetching /api/theme and getting the worker's older body (the
+  // pre-tap theme, or the preview without its own `toggle`). Store the answer
+  // in the worker first, so any later refetch gets it, then drop the
+  // refetches already in flight before seeding: one landing after the seed
+  // would repaint the old mode.
+  await _refreshThemeSwCache(theme)
+  await _cancelThemeQueries(queryClient)
+  _seedThemeQueries(queryClient, theme)
+  _paint(theme)
+  themeQueries.invalidate(queryClient, { refetchType: 'none' })
+  themeQueries.mode.invalidate(queryClient, { refetchType: 'none' })
+}
+
+/**
  * Toggle between dark and light. The server builds every theme: the cached
  * `/api/theme` response carries `toggle`, the theme this switch will save, so
  * it is painted on the tap, then `POST /api/theme/mode` rewrites theme.css
@@ -359,17 +378,6 @@ export async function toggleTheme(queryClient, currentMode, api) {
     }
     throw err
   }
-  // The server announced theme_updated before it answered, so this shell may
-  // already be refetching /api/theme and getting the worker's older body (the
-  // pre-tap theme, or the preview without its own `toggle`). Store the answer
-  // in the worker first, so any later refetch gets it, then drop the
-  // refetches already in flight before seeding: one landing after the seed
-  // would repaint the old mode.
-  await _refreshThemeSwCache(theme)
-  await _cancelThemeQueries(queryClient)
-  _seedThemeQueries(queryClient, theme)
-  _paint(theme)
-  themeQueries.invalidate(queryClient, { refetchType: 'none' })
-  themeQueries.mode.invalidate(queryClient, { refetchType: 'none' })
+  await adoptSavedTheme(queryClient, theme)
   return { newMode: theme.mode, newCss: theme.css, newBg: theme.bg }
 }

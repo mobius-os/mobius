@@ -1,0 +1,110 @@
+/* Settings → Customization. Built from Settings' own groups, rows and buttons;
+   the corner track reads the same --m-seg-* tokens as the light/dark switch. */
+.customize {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.customize__swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.customize__swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 14px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.customize__swatch[aria-checked="true"] {
+  border-color: var(--text);
+  color: var(--text);
+}
+
+.customize__swatch:focus-visible,
+.customize__seg-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.customize__dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* "Theme": no colour of its own, the theme's accent stays. */
+.customize__dot--theme {
+  box-sizing: border-box;
+  border: 1.5px dashed var(--muted);
+}
+
+.customize__swatch-label {
+  white-space: nowrap;
+}
+
+.customize__seg {
+  box-sizing: border-box;
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  align-self: flex-start;
+  height: 44px;
+  padding: var(--m-seg-pad, 3px);
+  border: 1px solid var(--m-seg-line, var(--border));
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
+}
+
+.customize__seg-option {
+  height: 100%;
+  border: 0;
+  border-radius: var(--m-radius-seg-thumb, 5px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.customize__seg-option--active {
+  background: var(--m-seg-thumb, var(--surface-2));
+  color: var(--text);
+}
+
+/* Edit mode: the choices show live until Save or Cancel. */
+.customize__bar {
+  position: sticky;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.customize__bar-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.customize__bar .settings__btn {
+  align-self: center;
+}

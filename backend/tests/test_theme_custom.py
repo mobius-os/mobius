@@ -1,0 +1,91 @@
+"""Settings → Customization: accent and corners over any theme, and back."""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from app import theme_custom
+
+LOOK = ":root { --bg: #101010; --text: #fafafa; --accent: #ff0000; }\n"
+
+
+@pytest.fixture
+def shared():
+  path = Path(os.environ["DATA_DIR"]) / "shared"
+  path.mkdir(parents=True, exist_ok=True)
+
+  def clean():
+    for name in ("theme.css", "theme-mode", "customization.json"):
+      (path / name).unlink(missing_ok=True)
+    for extra in path.glob("theme.css.*"):
+      extra.unlink()
+
+  clean()
+  yield path
+  clean()
+
+
+def test_saved_accent_and_corners_are_served_and_theme_css_is_untouched(client, auth, shared):
+  own = ":root { --bg: #0d0f14; --text: #fafafa; }\n"
+  (shared / "theme.css").write_text(own)
+  res = client.put("/api/theme/customization", headers=auth,
+                   json={"accent": "#46A758", "corners": "round"})
+  assert res.status_code == 200, res.text
+  body = res.json()
+  assert body["customization"] == {"accent": "#46a758", "corners": "round"}
+  assert "--accent: #46a758" in body["css"]
+  assert "--m-radius-dialog: 22px" in body["css"]
+  # The light/dark switch preview carries the same choices.
+  assert "--accent: #46a758" in body["toggle"]["css"]
+  assert (shared / "theme.css").read_text() == own
+  assert "--accent: #46a758" in client.get("/api/theme", headers=auth).json()["css"]
+
+
+def test_accent_roles_are_readable_for_a_light_accent(client, auth, shared):
+  css = client.post("/api/theme/customization/preview", headers=auth,
+                    json={"accent": "#ebbcba"}).json()["css"]
+  rule = css[css.index("Möbius customization"):]
+  fill = rule.split("--accent-fill:")[1].split(";")[0].strip()
+  label = rule.split("--accent-fg:")[1].split(";")[0].strip()
+  assert fill.startswith("#") and label.startswith("#")
+  assert fill != "#ebbcba" or label != "#ffffff"
+
+
+def test_preview_saves_nothing(client, auth, shared):
+  client.post("/api/theme/customization/preview", headers=auth, json={"accent": "#0091ff"})
+  assert not (shared / "customization.json").exists()
+  assert "Möbius customization" not in client.get("/api/theme", headers=auth).json()["css"]
+
+
+def test_customization_stays_over_the_owner_theme_and_reset_keeps_it(client, auth, shared):
+  (shared / "theme.css").write_text(LOOK)
+  res = client.put("/api/theme/customization", headers=auth, json={"accent": "#0091ff"})
+  assert res.status_code == 200, res.text
+  css = res.json()["css"]
+  # The customization rule comes after the owner's theme, with a stronger selector.
+  assert css.index("--accent: #ff0000") < css.index("--accent: #0091ff")
+  res = client.delete("/api/theme/customization", headers=auth)
+  assert res.json()["customization"] == {}
+  assert "--accent: #0091ff" not in res.json()["css"]
+  assert (shared / "theme.css").read_text() == LOOK
+
+
+def test_unknown_values_are_refused(client, auth, shared):
+  assert client.put("/api/theme/customization", headers=auth,
+                    json={"accent": "red; } body { display: none"}).status_code == 422
+  assert client.put("/api/theme/customization", headers=auth,
+                    json={"corners": "huge"}).status_code == 422
+  assert not (shared / "customization.json").exists()
+
+
+def test_default_choices_remove_the_file(client, auth, shared):
+  client.put("/api/theme/customization", headers=auth, json={"corners": "sharp"})
+  assert (shared / "customization.json").exists()
+  client.put("/api/theme/customization", headers=auth, json={"corners": "default"})
+  assert not (shared / "customization.json").exists()
+
+
+def test_offered_accents_come_from_existing_themes():
+  assert list(theme_custom.ACCENTS)[0] == "#8b6cf7"
+  assert set(theme_custom.choices()["corners"]) == {"sharp", "default", "round"}
