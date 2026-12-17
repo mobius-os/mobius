@@ -2940,6 +2940,13 @@
   border-color: transparent;
   box-shadow: var(--lift-edge), 0 2px 14px color-mix(in srgb, var(--composer-shadow-color) 21%, transparent);
 }
+/* While the owner types (focus or a draft) the field thickens to 88% of the page
+   colour, so the typed words stand clearly in front of the chat text behind,
+   which still shows faintly. At rest it stays the 60% see-through tint. The
+   Brain button keeps the rest material. */
+.chat__pill:is(:focus-within, :not(:has(.cm-placeholder))) {
+  --composer-fill: color-mix(in srgb, var(--bg) 88%, transparent);
+}
 /* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
    owner found the blur too opaque on desktop, and Chrome painted blurred
    ghost squares around the Brain and send/stop glyphs whenever these carried

@@ -156,7 +156,9 @@ test('the handoff stack respects measured keyboard room and owns the only helper
 test('the field and Brain share one see-through frost and one lift that only its pigment changes on focus', () => {
   const shared = css.match(/\.chat__pill,\n\.chat__plus \{([^}]*)\}/)?.[1] || ''
   const indexCss = readFileSync(join(dir, '..', '..', '..', 'index.css'), 'utf8')
-  assert.doesNotMatch(css, /\.chat__pill:not\(:has\(\.cm-placeholder\)\)/, 'typing keeps the see-through field')
+  // Typing (focus or a draft) thickens the field so the typed words read in
+  // front of the transcript; at rest it stays the see-through tint (owner, 17 Dec).
+  assert.match(css, /\.chat__pill:is\(:focus-within, :not\(:has\(\.cm-placeholder\)\)\) \{\s*--composer-fill: color-mix\(in srgb, var\(--bg\) 88%, transparent\);\s*\}/)
   assert.doesNotMatch(css, /\.chat__pill\[data-composer-tall\]/, 'an expanded multi-line draft keeps the same material')
   assert.doesNotMatch(css, /\.chat__pill::before/, 'the field border and focus line stay on top')
   assert.match(shared, /background-color: var\(--composer-fill\);/)
