@@ -419,3 +419,17 @@ test('the Updates row keeps its status readable on a phone: actions wrap and sta
   assert.match(updateCss, /\.platform-updates \.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
   assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
 })
+
+test('effort stops on touch: 44 px tall areas that meet halfway and do not grow with the selected dot', () => {
+  const stepperCss = readFileSync(new URL('../../components/ui/EffortStepper.css', import.meta.url), 'utf8')
+  const stepper = readFileSync(new URL('../../components/ui/EffortStepper.jsx', import.meta.url), 'utf8')
+  const touch = stepperCss.match(/@media \(pointer: coarse\) \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(touch, /\.effort-stepper__track \{ container-type: inline-size; \}/)
+  assert.match(touch, /--effort-reach: min\(22px, \(100cqi - 13px\) \/ \(2 \* max\(1, var\(--effort-stops, 2\) - 1\)\)\)/,
+    'each area reaches halfway to its neighbour, so two areas never overlap')
+  assert.match(touch, /top: -17px;\s*bottom: -17px;/)
+  assert.doesNotMatch(touch, /inset: -15px/, 'a square area overlaps the next stop')
+  assert.match(touch, /\.effort-stepper__stop--on::after \{ transform: scale\(calc\(1 \/ 1\.3\)\); \}/,
+    'the selected dot grows, its touch area does not')
+  assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
+})
