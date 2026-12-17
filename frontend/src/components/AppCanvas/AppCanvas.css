@@ -531,7 +531,7 @@
     width: 100%;
     max-height: 92%;
     margin: 0;
-    border-radius: 20px 20px 0 0;
+    border-radius: var(--m-radius-sheet, 20px) var(--m-radius-sheet, 20px) 0 0;
     padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px));
   }
 }

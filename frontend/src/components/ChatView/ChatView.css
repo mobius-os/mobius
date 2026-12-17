@@ -3460,20 +3460,22 @@
      environments (jsdom, very old browsers). */
   max-height: min(50dvh, 420px);
   overflow-y: auto;
-  background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  border-radius: 14px;
-  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
+  background: var(--m-menu-fill, var(--surface)); /* CONTRACT: opaque card/panel fill, sits on --bg */
+  border: 1px solid var(--m-menu-line, var(--border-light)); /* CONTRACT: subtle 1px hairline on opaque fill */
+  border-radius: var(--m-radius-menu, 14px);
+  box-shadow: var(--m-menu-shadow, 0 12px 32px -8px rgba(0, 0, 0, 0.35));
   padding: 6px;
   z-index: 50;
   /* Touch-scroll inside the popover should not bubble up and close
      the keyboard or scroll the chat behind it. */
   touch-action: pan-y;
   overscroll-behavior: contain;
+  -webkit-backdrop-filter: var(--m-menu-blur, none);
+  backdrop-filter: var(--m-menu-blur, none);
 }
 
 [data-theme="light"] .composer-popover {
-  box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
+  box-shadow: var(--m-menu-shadow, 0 12px 32px -8px rgba(15, 18, 25, 0.18));
 }
 
 .composer-popover__section {
@@ -3508,7 +3510,7 @@
   padding: 8px 10px;
   border: 0;
   background: none;
-  border-radius: 8px;
+  border-radius: var(--m-radius-menu-row, 8px);
   cursor: pointer;
   font: inherit;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */

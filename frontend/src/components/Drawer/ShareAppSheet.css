@@ -18,11 +18,11 @@
   width: 100%;
   max-width: 420px;
   padding: 20px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
+  border: 1px solid var(--m-dialog-line, var(--border));
+  border-radius: var(--m-radius-dialog, 12px);
+  background: var(--m-dialog-fill, var(--surface));
   color: var(--text);
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.36);
+  box-shadow: var(--m-dialog-shadow, 0 16px 42px rgba(0, 0, 0, 0.36));
   animation: sas-pop 0.18s cubic-bezier(0.2, 0.7, 0.2, 1);
   max-height: min(760px, calc(100dvh - 32px));
   overflow-y: auto;

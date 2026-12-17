@@ -25,10 +25,10 @@
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  background: var(--bg);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--m-dialog-line, var(--border));
+  border-radius: var(--m-radius-dialog, 18px);
+  background: var(--m-dialog-fill, var(--bg));
+  box-shadow: var(--m-dialog-shadow, 0 24px 70px rgba(0, 0, 0, 0.28));
 }
 
 .keyboard-shortcuts__header {

@@ -64,10 +64,10 @@
   grid-template-columns: repeat(2, 34px);
   align-items: center;
   height: 44px;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
+  padding: var(--m-seg-pad, 3px);
+  border: 1px solid var(--m-seg-line, var(--border));
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
   color: var(--muted);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -83,7 +83,7 @@
   place-items: center;
   width: 34px;
   height: 36px;
-  border-radius: 5px;
+  border-radius: var(--m-radius-seg-thumb, 5px);
   color: var(--muted);
   opacity: 0.68;
 }
@@ -94,7 +94,7 @@
 
 .settings__appearance-option--active {
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--m-seg-thumb, var(--surface-2));
   opacity: 1;
 }
 

@@ -791,13 +791,15 @@
   overflow: auto;
   visibility: hidden;
   padding: 6px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--surface);
+  border: 1px solid var(--m-menu-line, var(--border-light));
+  border-radius: var(--m-radius-menu, 12px);
+  background: var(--m-menu-fill, var(--surface));
   color: var(--text);
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.38);
+  box-shadow: var(--m-menu-shadow, 0 14px 38px rgba(0, 0, 0, 0.38));
   scrollbar-width: none;
   pointer-events: auto;
+  -webkit-backdrop-filter: var(--m-menu-blur, none);
+  backdrop-filter: var(--m-menu-blur, none);
 }
 
 .drawer__item-action-menu[data-positioned="true"] {
@@ -816,7 +818,7 @@
   align-items: center;
   padding: 8px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--m-radius-menu-row, 8px);
   background: transparent;
   color: var(--text);
   font: inherit;
