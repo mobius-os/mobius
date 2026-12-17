@@ -2057,6 +2057,13 @@ export default function ChatView({
     request: apiFetch,
   })
 
+  // An embed can hide its picker but still need to confirm an app model
+  // after an upgrade. Only the server's selection refusal opens recovery.
+  const canRecoverModel = showPicker || (
+    embedded && !readOnly && chatInfo?.provider?.startsWith('app-')
+    && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
+  )
+
   useLayoutEffect(() => {
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
     setChatInfo(newChatSession.chatInfo)
@@ -3881,7 +3888,7 @@ export default function ChatView({
         }
       } catch (err) {
         const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-        const modelSelectionBlocked = showPicker
+        const modelSelectionBlocked = canRecoverModel
           && isModelSelectionRequiredFailure(err)
         const keepQueued = !directSteer && shouldKeepQueuedAfterSendFailure(err)
         let failedAttempt = null
@@ -4098,7 +4105,7 @@ export default function ChatView({
       return true
     } catch (err) {
       const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-      const modelSelectionBlocked = showPicker
+      const modelSelectionBlocked = canRecoverModel
         && isModelSelectionRequiredFailure(err)
       if (!pendingQuestionBlocked) {
         setSending(false)
@@ -4170,6 +4177,7 @@ export default function ChatView({
     // stale-closure trap for callers crossing a render boundary).
   }, [
     chatId,
+    canRecoverModel,
     sendAfterSettingsSaved,
     localAnswerIntents,
     liveQuestionId,
@@ -4447,7 +4455,7 @@ export default function ChatView({
       sendingRef.current = wasSending
       setSending(wasSending)
       setServerRunningState(wasServerRunning)
-      if (showPicker && isModelSelectionRequiredFailure(err)) {
+      if (canRecoverModel && isModelSelectionRequiredFailure(err)) {
         setModelSelectionRequest(request => request + 1)
       }
       if (isQuestionStateChangedError(err)) {
@@ -4470,6 +4478,7 @@ export default function ChatView({
     }
   }, [
     streamSend,
+    canRecoverModel,
     cancelQuestionSubmission,
     commitMessages,
     fetchMessages,
@@ -7382,7 +7391,8 @@ export default function ChatView({
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker ? chatInfo : null}
+                chatInfo={canRecoverModel ? chatInfo : null}
+                showPicker={showPicker}
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}

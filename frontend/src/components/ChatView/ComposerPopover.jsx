@@ -79,6 +79,7 @@ const ChatSettingsPanel = lazy(() => import('./ChatSettingsPanel.jsx'))
 
 export default function ComposerPopover({
   chatInfo,
+  showPicker = true,
   chatId,
   chatReady = true,
   onAttachClick,
@@ -133,7 +134,7 @@ export default function ComposerPopover({
   // AFTER React commits — on iOS Safari the focus state can shift
   // between the click handler and the post-commit effect, leaving
   // the ref stale. Sync capture in onClick is reliable.
-  const { open, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
+  const { open, selectingModel, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
     modelSelectionRequest,
     composerInputRef,
   )
@@ -346,7 +347,7 @@ export default function ComposerPopover({
       setIconDropQueue([])
       acknowledgeUnseenAppUpdates(appTouches)
     }
-    setOpen(current => !current)
+    setOpen(!open)
     if (!wasFocused && el) {
       requestAnimationFrame(() => {
         if (document.activeElement === el) el.blur()
@@ -463,7 +464,7 @@ export default function ComposerPopover({
               onOpenArtifact={handleOpenArtifactItem}
             />
           )}
-          {chatReady && chatInfo && chatId && (
+          {chatReady && chatInfo && chatId && (showPicker || selectingModel) && (
             <div className="composer-popover__section composer-popover__section--picker">
               <Suspense fallback={
                 <div className="composer-popover__row" role="status">Loading chat settings…</div>
@@ -478,7 +479,11 @@ export default function ComposerPopover({
                   autoResumeSaving={autoResumeSaving}
                   autoResumeError={autoResumeError}
                   onAutoResumeChange={onAutoResumeChange}
-                  onChange={onChangeChatInfo}
+                  recoveryOnly={!showPicker}
+                  onChange={showPicker ? onChangeChatInfo : change => {
+                    onChangeChatInfo(change)
+                    if (change.effective?.model) setOpen(false)
+                  }}
                   {...providerSetupHandlers({
                     embedded,
                     onOpenProviderSettings,
