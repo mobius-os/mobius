@@ -1368,6 +1368,33 @@ test('more than 200 unhandled conflicts remain durable for replay', async () => 
   assert.equal(replayed.has('many-conflicts/204.json'), true)
 })
 
+test('conflict context size counts JSON bytes, including multibyte values', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  const exact = 'é'.repeat(32_767) // two bytes each, plus the JSON quotes
+  await s.durableWrite('exact.json', { n: 1 }, { conflictContext: exact })
+  await assert.rejects(
+    s.durableWrite('over.json', { n: 2 }, { conflictContext: exact + 'a' }),
+    /64 KiB/,
+  )
+  assert.equal(await s.pendingCount(), 1)
+  assert.equal(await s.get('over.json'), null)
+})
+
+test('coalescing keeps separate writes when only the UTF-8 batch exceeds 64 KiB', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.setOnline(false)
+  for (const n of [1, 2]) {
+    await s.durableWrite('notes.json', { n }, {
+      conflictContext: { n, text: '🌍'.repeat(8_200) },
+    })
+  }
+  assert.equal(await s.pendingCount(), 2)
+  assert.deepEqual(await s.get('notes.json'), { n: 2 })
+})
+
 test('oversized combined conflict context retains separate writes and the newest refusal', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
