@@ -292,6 +292,28 @@ def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, m
 
 # -- the version store ---------------------------------------------------------------
 
+@pytest.mark.parametrize(("mode", "content", "executable"), [
+  (0o755, None, None),
+  (0o755, b"new\n", False),
+  (0o644, b"old\n", True),
+  (0o640, b"new\n", None),
+])
+def test_rollback_restores_the_original_file_mode(client, auth, db, monkeypatch, mode, content, executable):
+  project_id = _project(client, auth)
+  source = _root(db, project_id) / "run.sh"
+  source.write_bytes(b"old\n")
+  source.chmod(mode)
+
+  def fail_record(*args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail_record)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("run.sh", content, _rev("old\n"), executable=executable))
+  assert source.read_bytes() == b"old\n"
+  assert source.stat().st_mode & 0o777 == mode
+
+
 def test_kept_versions_survive_losing_the_repository(client, auth, db):
   project_id, mo, root = _shared_file(client, auth, db, "v1\n")
   _save(client, mo, project_id, "notes.txt", "v2\n", _rev("v1\n"))

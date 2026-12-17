@@ -123,6 +123,10 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
   sources = [_target(write.root, write.moves_from) if write.moves_from else target
              for write, target in zip(writes, targets)]
   replaced = [workspace_files.file_revision(source) for source in sources]
+  # A failed edit or removal must restore the source's mode, not the
+  # executable flag requested for its replacement.
+  modes = [source.stat().st_mode & 0o777 if before is not None else 0
+           for source, before in zip(sources, replaced)]
   for write, source, before in zip(writes, sources, replaced):
     if project_versions.keep_file(write.project_id, source) != before:
       raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
@@ -139,7 +143,7 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
     except BaseException:
-      _put_back(writes[:written], targets, sources, replaced)
+      _put_back(writes[:written], targets, sources, replaced, modes)
       raise
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
 
@@ -153,10 +157,12 @@ def _expose(write: Write, target: Path, source: Path) -> None:
     source.unlink(missing_ok=True)
 
 
-def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None]) -> None:
+def _put_back(
+  writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None], modes: list[int],
+) -> None:
   """A changeset failed part way: every file it wrote gets its kept
   version back (and a moved file its old path)."""
-  for write, target, source, before in zip(writes, targets, sources, replaced):
+  for write, target, source, before, mode in zip(writes, targets, sources, replaced, modes):
     try:
       if write.moves_from or before is None:
         target.unlink(missing_ok=True)
@@ -165,7 +171,7 @@ def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], rep
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue
-        storage_io.atomic_write(source, content, mode=0o755 if write.executable else 0o644)
+        storage_io.atomic_write(source, content, mode=mode)
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
 
