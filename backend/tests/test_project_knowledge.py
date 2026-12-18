@@ -227,12 +227,18 @@ def test_upgrade_retires_sessions_that_already_saw_a_saved_copys_knowledge(
     db.commit()
     if chat_id != "copy-unlinked":
       record_session_link(db, "claude", session, chat_id)
-  db.add(models.ChatRun(
-    id="copy-earlier-run", chat_id="copy-chat", status="completed",
-    provider_session_id="copy-earlier-session",
-  ))
+  # Earlier runs, one whose link was recorded and one whose best-effort link
+  # write was lost: a branch from either reply would fork its session.
+  for run_id, session in (
+    ("copy-earlier-run", "copy-earlier-session"),
+    ("copy-earlier-unlinked-run", "copy-earlier-unlinked-session"),
+  ):
+    db.add(models.ChatRun(
+      id=run_id, chat_id="copy-chat", status="completed", provider_session_id=session,
+    ))
   db.commit()
   record_session_link(db, "claude", "copy-earlier-session", "copy-chat")
+  record_session_link(db, "claude", "copy-link-only-session", "copy-chat")
 
   schema_migrations._retire_saved_copy_sessions(engine)
   schema_migrations._retire_saved_copy_sessions(engine)
@@ -240,16 +246,67 @@ def test_upgrade_retires_sessions_that_already_saw_a_saved_copys_knowledge(
   db.expire_all()
   retired = {
     session: resume_retired(db, session) for session in (
-      "copy-session", "copy-earlier-session", "copy-unlinked-session",
-      "local-session", "plain-session",
+      "copy-session", "copy-earlier-session", "copy-earlier-unlinked-session",
+      "copy-link-only-session", "copy-unlinked-session", "local-session", "plain-session",
     )
   }
   assert retired == {
-    "copy-session": True, "copy-earlier-session": True, "copy-unlinked-session": True,
-    "local-session": False, "plain-session": False,
+    "copy-session": True, "copy-earlier-session": True,
+    "copy-earlier-unlinked-session": True, "copy-link-only-session": True,
+    "copy-unlinked-session": True, "local-session": False, "plain-session": False,
   }
+  added = db.get(models.ChatSessionLink, ("claude", "copy-earlier-unlinked-session"))
+  assert added is not None and added.chat_id == "copy-chat"
   # A top-level chat keeps its pointer; the retired link is what makes it reseed.
   assert db.get(models.Chat, "copy-chat").session_id == "copy-session"
+
+
+def test_a_chat_taken_out_before_the_upgrade_does_not_resume_the_copy_when_filed_back(
+  client, auth, db, monkeypatch,
+):
+  """A chat that ran in a saved copy before the hold, then was taken out,
+  escapes the upgrade's retirement (it is no longer in the copy). Filing it
+  back into the still-pending copy must not resume or fork that history."""
+  from app import schema_migrations
+  from app.chat_writer import create_chat
+  from app.database import engine
+  from app.session_links import record_session_link, resume_retired
+
+  copy_id = _saved_copy(client, auth, monkeypatch)
+  local_id = _project(client, auth, "Made here")["id"]
+  for chat_id, session in (("moved-chat", "moved-session"), ("local-chat", "local-session")):
+    db.add(create_chat(
+      id=chat_id, title=chat_id, provider="claude", session_id=session, project_id=copy_id,
+    ))
+    db.add(models.ChatRun(
+      id=f"{chat_id}-earlier", chat_id=chat_id, status="completed",
+      provider_session_id=f"{session}-earlier",
+    ))
+    db.commit()
+    record_session_link(db, "claude", session, chat_id)
+  for chat_id in ("moved-chat", "local-chat"):
+    out = client.delete(f"/api/projects/{copy_id}/chats/{chat_id}/link", headers=auth)
+    assert out.status_code == 204, out.text
+
+  schema_migrations._retire_saved_copy_sessions(engine)
+  db.expire_all()
+  assert not resume_retired(db, "moved-session")
+
+  # Filed into a project made here, a chat keeps resuming its own history.
+  kept = client.put(f"/api/projects/{local_id}/chats/local-chat/link", headers=auth)
+  assert kept.status_code == 200, kept.text
+  filed = client.put(f"/api/projects/{copy_id}/chats/moved-chat/link", headers=auth)
+  assert filed.status_code == 200, filed.text
+
+  db.expire_all()
+  assert resume_retired(db, "moved-session") and resume_retired(db, "moved-session-earlier")
+  assert not resume_retired(db, "local-session") and not resume_retired(db, "local-session-earlier")
+  # Once the owner turns the copy's knowledge on, filing a chat in is ordinary.
+  assert client.post(f"/api/projects/{copy_id}/knowledge/review", headers=auth).status_code == 200
+  reviewed = client.put(f"/api/projects/{copy_id}/chats/local-chat/link", headers=auth)
+  assert reviewed.status_code == 200, reviewed.text
+  db.expire_all()
+  assert not resume_retired(db, "local-session")
 
 
 def test_project_skill_folder_wins_over_repository_skill_of_same_name(tmp_path):

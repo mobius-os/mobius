@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from sqlalchemy import or_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from app import models
@@ -144,3 +146,43 @@ def record_session_link(
       if existing.last_seen_at is None or existing.last_seen_at < now:
         existing.last_seen_at = now
       db.commit()
+
+
+def retire_chat_sessions(db, chat: models.Chat) -> None:
+  """Retire every provider session ``chat`` has run, so none is resumed or
+  forked again: its next turn starts fresh, reseeded from its transcript, and
+  a branch from an earlier reply is reseeded as text (``chat_branches``).
+
+  The sessions are those its links, its run records and its current pointer
+  name. Recording a link is best-effort, so a session known only from a run
+  or the pointer gets a link added already retired; a concurrent sighting of
+  the same session folds into it. Runs in the caller's transaction.
+  """
+  now = now_naive_utc()
+  sessions: dict[str, str | None] = {}
+  if chat.session_id:
+    sessions[chat.session_id] = chat.provider
+  for session_id, provider in db.query(
+    models.ChatRun.provider_session_id, models.ChatRun.provider,
+  ).filter(
+    models.ChatRun.chat_id == chat.id, models.ChatRun.provider_session_id.isnot(None),
+  ):
+    sessions.setdefault(session_id, provider or chat.provider)
+  links = db.query(models.ChatSessionLink).filter(or_(
+    models.ChatSessionLink.chat_id == chat.id,
+    models.ChatSessionLink.session_id.in_(list(sessions)),
+  )).all()
+  for link in links:
+    if link.resume_retired_at is None:
+      link.resume_retired_at = now
+  linked = {link.session_id for link in links}
+  for session_id, provider in sessions.items():
+    if session_id in linked or not provider:
+      continue
+    db.execute(sqlite_insert(models.ChatSessionLink).values(
+      provider=provider, session_id=session_id, chat_id=chat.id,
+      first_seen_at=now, last_seen_at=now, resume_retired_at=now,
+    ).on_conflict_do_update(
+      index_elements=[models.ChatSessionLink.provider, models.ChatSessionLink.session_id],
+      set_={"resume_retired_at": now},
+    ))

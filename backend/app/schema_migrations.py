@@ -8376,12 +8376,16 @@ def _retire_saved_copy_sessions(eng) -> None:
   Before this release a project saved from someone else's shared copy handed
   its AGENTS.md / CLAUDE.md and skills to every project chat as always-follow
   instructions, inside the turn text. They are now withheld until the owner
-  reviews them (project_knowledge.from_outside), but a resumed session keeps
-  the earlier block in its own history. Every session a chat in such a project
-  has run is retired, including each chat's current session (a missing link is
-  added already retired), so its next turn starts fresh, reseeded from the
-  chat's transcript. The files are not visible here, so a copy that shipped
-  none is included too; that costs one fresh start. Helpers never received
+  reviews them (project_knowledge.from_outside), but a resumed session, or a
+  branch forked from an earlier reply, keeps the earlier block in its own
+  history. Every session a chat in such a project has run is retired: those
+  its links, its run records and its current pointer name. Recording a link
+  is best-effort, so a session known only from a run or the pointer gets a
+  link added already retired. The chat's next turn starts fresh, reseeded
+  from its transcript. The files are not visible here, so a copy that
+  shipped none is included too; that costs one fresh start. A chat taken out
+  of a copy before this upgrade is retired when it is filed into one again
+  (project_knowledge.retire_history_of_filed_chat). Helpers never received
   the block. Idempotent; chat history is untouched.
   """
   from sqlalchemy import inspect as sa_inspect, text
@@ -8392,31 +8396,32 @@ def _retire_saved_copy_sessions(eng) -> None:
     SELECT c.id FROM chats c JOIN projects p ON p.id = c.project_id
     WHERE json_type(p.template_snapshot_json, '$.source_copy') IS NOT NULL
   """
+  sessions = f"""
+    SELECT c.provider AS provider, c.session_id AS session_id, c.id AS chat_id
+    FROM chats c WHERE c.session_id IS NOT NULL AND c.id IN ({copy_chats})
+    UNION
+    SELECT COALESCE(NULLIF(r.provider, ''), c.provider), r.provider_session_id, r.chat_id
+    FROM chat_runs r JOIN chats c ON c.id = r.chat_id
+    WHERE r.provider_session_id IS NOT NULL AND r.chat_id IN ({copy_chats})
+  """
   now = datetime.now(UTC).replace(tzinfo=None)
   with eng.begin() as conn:
     conn.execute(text(f"""
       UPDATE chat_session_links SET resume_retired_at = :now
       WHERE resume_retired_at IS NULL AND (
-        session_id IN (
-          SELECT provider_session_id FROM chat_runs
-          WHERE provider_session_id IS NOT NULL AND chat_id IN ({copy_chats})
-        )
-        OR session_id IN (
-          SELECT session_id FROM chats
-          WHERE session_id IS NOT NULL AND id IN ({copy_chats})
-        )
+        chat_id IN ({copy_chats})
+        OR session_id IN (SELECT session_id FROM ({sessions}))
       )
     """), {"now": now})
     conn.execute(text(f"""
       INSERT INTO chat_session_links
         (provider, session_id, chat_id, first_seen_at, last_seen_at, resume_retired_at)
-      SELECT c.provider, c.session_id, MIN(c.id), :now, :now, :now FROM chats c
-      WHERE c.session_id IS NOT NULL AND c.provider IS NOT NULL AND c.provider <> ''
-        AND length(c.session_id) <= 128 AND c.id IN ({copy_chats})
+      SELECT s.provider, s.session_id, MIN(s.chat_id), :now, :now, :now FROM ({sessions}) s
+      WHERE s.provider IS NOT NULL AND s.provider <> '' AND length(s.session_id) <= 128
         AND NOT EXISTS (
-          SELECT 1 FROM chat_session_links l WHERE l.session_id = c.session_id
+          SELECT 1 FROM chat_session_links l WHERE l.session_id = s.session_id
         )
-      GROUP BY c.provider, c.session_id
+      GROUP BY s.provider, s.session_id
     """), {"now": now})
 
 

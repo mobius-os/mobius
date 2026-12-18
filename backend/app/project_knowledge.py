@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Iterable
 from app.skills import _fallback_description, _parse_frontmatter
 
 if TYPE_CHECKING:
-  from app.models import Project
+  from app.models import Chat, Project
 
 INSTRUCTIONS = "AGENTS.md"
 INSTRUCTIONS_FALLBACK = "CLAUDE.md"
@@ -122,6 +122,19 @@ def from_outside(project: Project) -> bool:
 
 def review_pending(project: Project, state: dict) -> bool:
   return from_outside(project) and not state.get("imported_reviewed")
+
+
+def retire_history_of_filed_chat(db, data_root: Path, project: Project, chat: Chat) -> None:
+  """A chat filed into an outside project whose knowledge is still withheld
+  starts its next turn fresh, from its transcript. Its provider history may
+  already hold that knowledge: before saved copies were held, a chat in one
+  got the copy's instructions every turn, and if it was taken out before the
+  upgrade retired its sessions, filing it back would resume them. Which
+  chats were ever in the project is not recorded, so any filed chat costs
+  one fresh start. Runs in the caller's transaction."""
+  if review_pending(project, load_state(data_root, project.id)):
+    from app.session_links import retire_chat_sessions
+    retire_chat_sessions(db, chat)
 
 
 def mark_reviewed(data_root: Path, project_id: str) -> dict:
