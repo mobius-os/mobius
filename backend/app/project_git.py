@@ -1097,7 +1097,8 @@ def applied_source_status(
   if context is None or context.repo != context.root:
     return unknown
   code, output, truncated = _run_git(
-    root, "diff", "--name-only", "-z", "--no-ext-diff", accepted_commit, "--", ".",
+    # A rename reports only its destination, which can be outside visible source.
+    root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", accepted_commit, "--", ".",
   )
   if code != 0 or truncated:
     return unknown
