@@ -155,6 +155,14 @@ function openMove({ entry, answer = false, index = { data: { files: FILES, trunc
   }
 }
 
+// The confirmation names the destination once, in its message, so a long
+// path is not repeated above where it can be read.
+function namesFolderOnce(question, folder) {
+  const text = `${question.title}\n${question.message}`
+  assert.equal(text.split(`“${folder}”`).length - 1, 1, text)
+  assert.ok(!question.title.includes(folder), question.title)
+}
+
 test('Move… lists the folders to tap, and tapping one moves the file there', async () => {
   const move = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' } })
   // Already at the top level, so that is not offered.
@@ -180,7 +188,7 @@ test('a typed folder that does not exist is confirmed, and Cancel moves nothing'
   move.type('docs/gudies')
   await move.enter()
   assert.equal(globalThis.__confirmations.length, 1)
-  assert.match(globalThis.__confirmations[0].title, /Create the folder “docs\/gudies”/)
+  namesFolderOnce(globalThis.__confirmations[0], 'docs/gudies')
   assert.deepEqual(move.moves, [])
   assert.equal(move.done, 0)
 
@@ -190,6 +198,18 @@ test('a typed folder that does not exist is confirmed, and Cancel moves nothing'
   assert.deepEqual(sure.moves, [['notes.md', 'docs/gudies']])
 })
 
+test('a long new destination is named once in the question, and still needs the confirmation', async () => {
+  const deep = Array.from({ length: 70 }, (_, level) => `folder-${String(level).padStart(2, '0')}-name`).join('/')
+  assert.ok(deep.length > 1000)
+  const move = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' }, answer: false })
+  move.type(deep)
+  await move.enter()
+  assert.equal(globalThis.__confirmations.length, 1)
+  namesFolderOnce(globalThis.__confirmations[0], deep)
+  assert.equal(globalThis.__confirmations[0].confirmLabel, 'Create and move')
+  assert.deepEqual(move.moves, [])
+})
+
 test('a suggested folder renamed since the list was read is confirmed, never silently recreated', async () => {
   // The list still offers docs; the server has only guides now.
   const existing = ['data', 'data/raw', 'guides', 'guides/guides']
@@ -197,7 +217,7 @@ test('a suggested folder renamed since the list was read is confirmed, never sil
   stale.pick('docs')
   await flush()
   assert.equal(globalThis.__confirmations.length, 1)
-  assert.match(globalThis.__confirmations[0].title, /Create the folder “docs”/)
+  namesFolderOnce(globalThis.__confirmations[0], 'docs')
   assert.deepEqual(stale.moves, [])
   assert.equal(stale.done, 0)
   assert.equal(stale.refetched, 1, 'the list is read again')

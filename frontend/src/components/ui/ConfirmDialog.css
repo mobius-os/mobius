@@ -9,7 +9,10 @@
 }
 @keyframes confirm-dialog-fade { from { opacity: 0; } }
 .confirm-dialog {
+  display: flex;
+  flex-direction: column;
   width: min(400px, 100%);
+  max-height: 100%;
   padding: 22px 22px 18px;
   color: var(--text);
   background: var(--surface);
@@ -22,6 +25,7 @@
 }
 @keyframes confirm-dialog-in { from { transform: translateY(8px) scale(.985); opacity: 0; } }
 .confirm-dialog:focus { outline: none; }
+.confirm-dialog__body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .confirm-dialog__title { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
 .confirm-dialog__message { margin: 8px 0 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; }
 .confirm-dialog__actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }

@@ -16,8 +16,13 @@ export default function ConfirmDialog({ title, message, confirmLabel = 'Confirm'
     <div className="confirm-dialog__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onAnswer(false) }}>
       <div ref={cardRef} className="confirm-dialog" role="alertdialog" aria-modal="true"
         aria-labelledby={titleId} aria-describedby={message ? messageId : undefined} tabIndex={-1}>
-        <h2 id={titleId} className="confirm-dialog__title">{title}</h2>
-        {message && <p id={messageId} className="confirm-dialog__message">{message}</p>}
+        {/* The question scrolls inside a card no taller than the screen, so a
+            long one (a deep folder path) is read from its start while the
+            answers stay in view. */}
+        <div className="confirm-dialog__body">
+          <h2 id={titleId} className="confirm-dialog__title">{title}</h2>
+          {message && <p id={messageId} className="confirm-dialog__message">{message}</p>}
+        </div>
         <div className="confirm-dialog__actions">
           <button type="button" ref={cancelRef} className="confirm-dialog__button" onClick={() => onAnswer(false)}>{cancelLabel}</button>
           <button type="button" className={`confirm-dialog__button confirm-dialog__button--primary${tone === 'danger' ? ' is-danger' : ''}`}

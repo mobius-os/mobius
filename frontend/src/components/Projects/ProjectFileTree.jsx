@@ -273,7 +273,7 @@ export function ProjectMoveRow({ entry, depth, tree, onDone }) {
     if (outcome === 'folder-missing') {
       void index.refetch()
       const create = await confirmDialog({
-        title: `Create the folder “${folder}”?`,
+        title: 'Create a new folder?',
         message: `There is no folder “${folder}” in this project now. Moving “${entry.name}” there creates it.`,
         confirmLabel: 'Create and move',
       })
