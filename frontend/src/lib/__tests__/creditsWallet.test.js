@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
-import { ACTIVITY_KEY, activityHistory, restartHistory } from '../creditsActivity.js'
+import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
   earningsMoney, openStripeWindow, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
@@ -133,6 +133,33 @@ test('a changed balance reads the history again from its newest page, however fa
   assert.equal(observer.getCurrentResult().data.pages.length, 1)
   assert.equal(observer.getCurrentResult().hasNextPage, true)
   close()
+})
+
+test('scrolling to older activity cannot cancel the post-payout refresh', async t => {
+  const service = stubHistory(t)
+  const client = quietClient()
+  const { observer, close } = await openHistory(client)
+  t.after(close)
+  const { fetchNextPage } = observer.getCurrentResult()
+  const read = globalThis.fetch
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  globalThis.fetch = async (...args) => {
+    started.resolve()
+    await release.promise
+    return read(...args)
+  }
+  service.name = 'updated'
+  const refresh = restartHistory(client, 'p1')
+  await started.promise
+  // An intersection callback queued before the refresh can arrive during it.
+  const scroll = loadOlderActivity(fetchNextPage)
+  release.resolve()
+  await Promise.all([refresh, scroll])
+  assert.equal(observer.getCurrentResult().data.pages[0].transactions[0].description, 'Bought updated 0')
+  assert.deepEqual(service.reads, [0, 0])
+  await loadOlderActivity(fetchNextPage)
+  assert.deepEqual(service.reads, [0, 0, 1])
 })
 
 test('closing the Credits page drops the history, so reopening reads only the newest page', async t => {

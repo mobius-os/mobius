@@ -16,7 +16,7 @@
  */
 import { useEffect, useRef } from 'react'
 import { useInfiniteQuery } from '@tanstack/react-query'
-import { activityHistory } from '../../lib/creditsActivity.js'
+import { activityHistory, loadOlderActivity } from '../../lib/creditsActivity.js'
 import { activityDays, activityTime } from '../../lib/creditsWallet.js'
 import { ActivityRow } from './WalletSection.jsx'
 import './WalletSection.css'
@@ -39,20 +39,20 @@ export default function ActivityWindow({ pairing, currency = null }) {
   const history = useInfiniteQuery(activityHistory(pairing))
   const frame = useRef(null)
   const sentinel = useRef(null)
-  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = history
+  const { hasNextPage, isFetching, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = history
 
   // Load the next page a little before the window is scrolled to its end.
   // After a failed page the window waits for Try again: a fresh observer would
   // report the still-visible end at once and retry in a loop.
   useEffect(() => {
     const node = sentinel.current
-    if (!node || !hasNextPage || isFetchNextPageError || typeof IntersectionObserver === 'undefined') return undefined
+    if (!node || !hasNextPage || isFetching || isFetchNextPageError || typeof IntersectionObserver === 'undefined') return undefined
     const watcher = new IntersectionObserver(([seen]) => {
-      if (seen.isIntersecting && !isFetchingNextPage) void fetchNextPage()
+      if (seen.isIntersecting) void loadOlderActivity(fetchNextPage)
     }, { root: frame.current, rootMargin: '0px 0px 240px 0px' })
     watcher.observe(node)
     return () => watcher.disconnect()
-  }, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage])
+  }, [hasNextPage, isFetching, isFetchNextPageError, fetchNextPage])
 
   let body
   if (history.isPending) {
@@ -83,7 +83,7 @@ export default function ActivityWindow({ pairing, currency = null }) {
         {isFetchNextPageError && (
           <div className="settings-item wallet-activity__status" role="alert">
             <span>More activity could not be loaded.</span>
-            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => fetchNextPage()}>Try again</button>
+            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled={isFetching} onClick={() => loadOlderActivity(fetchNextPage)}>Try again</button>
           </div>
         )}
       </>

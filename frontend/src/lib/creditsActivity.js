@@ -22,6 +22,11 @@ export function activityHistory(pairing) {
   }
 }
 
+// A queued scroll or retry must not replace a newer first-page read.
+export function loadOlderActivity(fetchNextPage) {
+  return fetchNextPage({ cancelRefetch: false })
+}
+
 /** Read the history again from its newest page, dropping the older pages scrolled in. */
 export async function restartHistory(client, pairing) {
   const { queryKey } = activityHistory(pairing)
