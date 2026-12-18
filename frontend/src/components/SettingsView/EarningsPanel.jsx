@@ -105,7 +105,7 @@ export default function EarningsPanel({
 }) {
   const [confirming, setConfirming] = useState(null)
   const [stripeOpen, setStripeOpen] = useState(false)
-  const payoutsComing = earnings.payouts_available === false
+  const payoutsUnavailable = earnings.payouts_available === false
   const allowed = allowedActions(earnings, busy)
   const amount = earningsMoney(earnings.withdrawable, currency)
   // Keeping takes everything cleared; a withdrawal sends whole cents only.
@@ -145,11 +145,11 @@ export default function EarningsPanel({
       ? 'A withdrawal is still being confirmed with Stripe. Checking it reads where it stands and never starts another.'
       : `Withdrawing: ${sentence(earnings.withdraw_unavailable_reason
         || 'a withdrawal is still open, so nothing more can be withdrawn until it is settled')}`
-  } else if (!busy && !payoutsComing && earnings.withdraw_available && !allowed.withdraw) {
+  } else if (!busy && !payoutsUnavailable && earnings.withdraw_available && !allowed.withdraw) {
     status = 'Your credits service could not provide the details needed to confirm a withdrawal.'
   } else if (!earnings.convert_available) {
     status = 'Nothing has cleared the hold yet, so there is nothing to withdraw or keep.'
-  } else if (!payoutsComing && !earnings.withdraw_available && earnings.withdraw_unavailable_reason) {
+  } else if (!payoutsUnavailable && !earnings.withdraw_available && earnings.withdraw_unavailable_reason) {
     status = `Withdrawing: ${sentence(earnings.withdraw_unavailable_reason)}`
   }
 
@@ -172,15 +172,16 @@ export default function EarningsPanel({
           <span className="settings-item__value">{earningsMoney(earnings.earned, currency)}</span>
         </div>
         <div className="settings-item">
-          <span className="settings-item__body"><span className="settings-item__title">{payoutsComing ? 'Cleared earnings' : 'Ready to withdraw'}</span></span>
-          <span className="settings-item__value">{payoutsComing ? keepable : amount}</span>
+          <span className="settings-item__body"><span className="settings-item__title">{payoutsUnavailable ? 'Cleared earnings' : 'Ready to withdraw'}</span></span>
+          <span className="settings-item__value">{payoutsUnavailable ? keepable : amount}</span>
         </div>
-        {payoutsComing ? (
+        {payoutsUnavailable ? (
           <div className="settings-item">
             <span className="settings-item__body">
               <span className="settings-item__title">Payouts</span>
               <span className="settings-item__sub settings-item__sub--wrap">
-                {`Payouts to ${countryName(earnings.country)} are coming — your earnings are safe${earnings.convert_available ? '; you can keep them as credits now' : ''}.`}
+                {`Payouts to ${countryName(earnings.country)} are unavailable.`}
+                {earnings.convert_available && ' You can keep cleared earnings as credits now.'}
               </span>
             </span>
             {payoutsUrl && (
@@ -217,7 +218,7 @@ export default function EarningsPanel({
             )}
           </div>
         )}
-        {!payoutsComing && earnings.connected && stripeOpen && (
+        {!payoutsUnavailable && earnings.connected && stripeOpen && (
           <div className="settings-item-panel" id="credits-earnings-stripe">
             <p className="settings-item-panel__text">
               {`Withdrawals go to this Stripe account, and Stripe pays them out to your bank on your schedule. Change or disconnect it ${payoutsUrl ? 'on mobius.you' : `with ${elsewhere}`}.`}
@@ -246,7 +247,7 @@ export default function EarningsPanel({
             <>
               {status && <p className="settings-item-panel__text">{status}</p>}
               <div className="settings-actions">
-                {!payoutsComing && <button
+                {!payoutsUnavailable && <button
                   type="button"
                   className="settings__btn settings__btn--sm"
                   disabled={checking ? Boolean(busy) || !earnings.withdraw_available : !pairing || !allowed.withdraw}
