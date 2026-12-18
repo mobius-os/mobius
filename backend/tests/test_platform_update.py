@@ -6825,7 +6825,12 @@ def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
   """The branch can change after restart admission (during the drain, or
   before a replaced container boots). The image's boot then serves the source
   as it is and keeps the update prepared, instead of refusing every boot; back
-  on main, the next restart installs it with the late work."""
+  on main, the next restart installs it with the late work.
+
+  The served source is the previous release, on the new image. It reads only
+  the rollback receipt the boot leaves (target, then the owner's sentence), so
+  it shows the update as needing repair with the switch-back instruction
+  instead of offering Restart to finish forever."""
   origin, platform = clone_env
   record = _prepare_package_update(platform, origin)
   _boot_image(record["target"])
@@ -6837,10 +6842,35 @@ def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
   assert pu.read_prepared_update()["state"] == "prepared"
   assert pu.unfinished_update(platform)["action"] == "restart"
   assert pu.restart_swaps_prepared_update()
+  # The receipt's format is the contract every earlier release reads.
+  assert pu.ROLLED_BACK_FLAG.read_text() == (
+    f"{record['target']}\n{pu._HELD_FOR_WORK_BRANCH}"
+  )
+  status = pu.platform_status(platform)
+  assert status["state"] == "rolled_back"
+  assert status["rollback_error"] == pu._HELD_FOR_WORK_BRANCH
+  assert "switch it back to main" in status["rollback_error"]
+  # Every boot on the branch says the same, once.
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu._read_rolled_back_flag()["error"] == pu._HELD_FOR_WORK_BRANCH
 
   _git(platform, "checkout", "-q", pu.LOCAL_BRANCH)
   assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
   _assert_update_active_with_late_work(platform, record["target"])
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+
+def test_a_boot_clears_only_its_own_work_branch_receipt(clone_env):
+  """Without a held update the boot drops the branch receipt, and never the
+  receipt of an update that failed its startup check."""
+  _origin, platform = clone_env
+  pu._write_rolled_back_flag("a" * 40, pu._HELD_FOR_WORK_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+  pu._write_rolled_back_flag("a" * 40, pu._FAILED_STARTUP_CHECK)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu._read_rolled_back_flag()["error"] == pu._FAILED_STARTUP_CHECK
 
 
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:

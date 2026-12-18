@@ -4716,6 +4716,7 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
   image = frozen_image_sha()
   with _reconcile_flock():
     recovery = boot_guard_clean_served_tree(repo)
+    _release_work_branch_hold()
     outcome = _settle_update_record(repo, image)
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
@@ -4745,7 +4746,7 @@ def _settle_update_record(repo: Path, image: str | None) -> str:
   on_image = not record["requires_image"] or image == record["target"]
   if record["state"] == "prepared":
     if record["requires_image"] and on_image:
-      if _work_branch_holds_the_swap(repo):
+      if _work_branch_holds_the_swap(repo, record):
         return "waiting"
       return activate_prepared_update_for_this_image(repo, record)
     return "waiting"
@@ -5173,7 +5174,17 @@ def _refresh_trusted_hooks(repo: Path) -> str | None:
   return f"error:{error}" if error else None
 
 
-def _work_branch_holds_the_swap(repo: Path) -> bool:
+# What the served source shows while a work branch holds an image update:
+# written as the rollback receipt, which every release's Settings and
+# scheduled runner already read.
+_HELD_FOR_WORK_BRANCH = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "was not installed. Ask an agent in chat to switch it back to main (your "
+  "work on that branch is kept), then restart to finish it."
+)
+
+
+def _work_branch_holds_the_swap(repo: Path, record: PreparedUpdate) -> bool:
   """Whether this boot must leave a prepared update for a later restart
   because a work branch is checked out.
 
@@ -5181,8 +5192,15 @@ def _work_branch_holds_the_swap(repo: Path) -> bool:
   admission refuses while the branch is off it, but the branch can change
   after admission: during the drain, or before a host-replaced container
   boots. Refusing here would refuse every boot of this image, so the boot
-  serves the source as it is and the update stays prepared. Settings then
-  offers to finish it by restarting, and admission names the branch.
+  serves the source as it is and the update stays prepared.
+
+  That source is the previous release, which cannot know why its update did
+  not install, and would offer restarting again and again. So the boot also
+  writes the rollback receipt, as a returned update does (``_settle_reverted``):
+  the previous release then shows the update as needing repair, hands the
+  instruction to Ask Möbius, and its scheduled runner reports it. The next
+  boot clears it (``_release_work_branch_hold``) unless the branch still holds
+  the update, and the swap clears it when it installs (``_finish_swap``).
   """
   try:
     require_update_branch(repo)
@@ -5191,8 +5209,17 @@ def _work_branch_holds_the_swap(repo: Path) -> bool:
       "platform boot: a work branch is checked out, so the prepared update "
       "waits for a restart from %s", LOCAL_BRANCH,
     )
+    _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
     return True
   return False
+
+
+def _release_work_branch_hold() -> None:
+  """Drop a receipt only ``_work_branch_holds_the_swap`` wrote; a returned
+  update's receipt stays until its own owner clears it."""
+  rollback = _read_rolled_back_flag()
+  if rollback and rollback["error"] == _HELD_FOR_WORK_BRANCH:
+    ROLLED_BACK_FLAG.unlink(missing_ok=True)
 
 
 def activate_prepared_update_for_this_image(
