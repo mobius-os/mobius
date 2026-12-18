@@ -14,6 +14,8 @@
 // - Save or Reset still on its way when the page is left and reopened keeps
 //   the reopened page locked, then shows what was saved, and the next Save
 //   starts from it.
+// Round three: a refused Save settles the paint as well as the lock, after
+// Back, after a reopen, and on the same visit.
 // And each choice group moves with the arrow keys, one Tab stop per group.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -286,6 +288,70 @@ test('Save on its way when the page is left and reopened: locked, then the saved
     const next = await take('PUT', '/api/theme/customization')
     assert.deepEqual(JSON.parse(next.request().postData()), { accent: '#22d3ee', text: 'large' })
     await json(next, theme('saved-large', { customization: { accent: '#22d3ee', text: 'large' } }))
+  } finally { await context.close() }
+})
+
+// Round three: a refused write settles the screen as well as the lock.
+const refuse = (route) => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ detail: 'Saving is paused.' }) })
+const reason = (page) => page.getByText('Saving is paused.')
+
+test('Save refused after Back: the saved theme comes back and the next visit says why', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await page.getByRole('button', { name: 'Save' }).click()
+    const write = await take('PUT', '/api/theme/customization')
+    await page.evaluate(() => window.__leave())
+    await page.waitForFunction(() => !document.querySelector('.customize'))
+    await settle(page)
+    assert.equal(await painted(page), 'cyan', 'a write on its way paints its own answer')
+    await refuse(write)
+    await paintedSoon(page, 'saved')
+    await page.evaluate(() => window.__open())
+    await answerChoices(take)
+    await reason(page).waitFor()
+    assert.equal(await painted(page), 'saved')
+    assert.equal(await bar(page).count(), 0)
+    assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'false')
+    assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), false)
+  } finally { await context.close() }
+})
+
+test('Save refused after the page is reopened: the reopened page paints the saved theme and says why', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await page.getByRole('button', { name: 'Save' }).click()
+    const write = await take('PUT', '/api/theme/customization')
+    await reopen(page)
+    await answerChoices(take)
+    await page.getByRole('radio', { name: 'Rose' }).waitFor()
+    await refuse(write)
+    await paintedSoon(page, 'saved')
+    await reason(page).waitFor()
+    assert.equal(await bar(page).count(), 0)
+    assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), false)
+  } finally { await context.close() }
+})
+
+test('Save refused on the same visit: the choices, their preview and the bar stay, with the reason', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await page.getByRole('button', { name: 'Save' }).click()
+    await refuse(await take('PUT', '/api/theme/customization'))
+    await reason(page).waitFor()
+    await settle(page)
+    assert.equal(await painted(page), 'cyan')
+    assert.equal(await bar(page).count(), 1)
+    assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'true')
+    assert.equal(await page.getByRole('button', { name: 'Save' }).isDisabled(), false)
   } finally { await context.close() }
 })
 

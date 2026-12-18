@@ -206,3 +206,73 @@ def test_root_values_weigh_stronger_root_selectors():
     "@media (min-width: 1px) { :root { --d: #666666; } }\n", "light")
   assert values == {"--a": "#333333", "--b": "#222222"}
   assert {"--c", "--d"} <= anywhere
+
+
+# Round three (Review Bot, PR #2683): a theme's status labels declared only
+# under one mode's root. In the other mode they do not apply, so the buttons
+# fall back to --status-fg, the theme's own label, never the new accent's.
+_SCOPED = {
+  # light theme, pale fills, dark labels written only for dark mode
+  "light": (":root { --bg: #ffffff; --surface: #f6f6f6; --surface-2: #eeeeee; --text: #111111;"
+            " --accent-fg: #111111; --danger-fill: #fecaca; --green-fill: #bbf7d0; }\n"
+            ':root[data-theme="{scope}"] { --danger-fg: #1f1f1f; --green-fg: #1f1f1f; }\n'),
+  # dark theme, deep fills, white labels written only for light mode
+  "dark": (":root { --bg: #000000; --surface: #111111; --surface-2: #1a1a1a; --text: #f5f5f5;"
+           " --accent-fg: #ffffff; --danger-fill: #7f1d1d; --green-fill: #14532d; }\n"
+           ':root[data-theme="{scope}"] { --danger-fg: #fafafa; --green-fg: #fafafa; }\n'),
+}
+
+
+def _label_in_page(status, theme_css, mode, rule):
+  """The label a status button gets: the theme's own --x-fg where it applies
+  in `mode`, else the overlay's --x-fg, else the overlay's --status-fg (the
+  fallback chain in SecureInputCard.css and the other status buttons)."""
+  values, _ = theme_custom._root_values(theme_css, mode)
+  overlay = {}
+  for line in rule.split("{", 1)[1].split("}", 1)[0].split(";"):
+    if ":" in line:
+      name, value = line.split(":", 1)
+      overlay[name.strip()] = value.strip()
+  return overlay.get(f"--{status}-fg") or values.get(f"--{status}-fg") or overlay.get("--status-fg")
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("mode", ["light", "dark"])
+@pytest.mark.parametrize("accent", list(theme_custom.ACCENTS))
+def test_status_labels_scoped_to_one_mode_keep_the_theme_label(client, auth, shared, mode, accent, active):
+  """Inactive scope: the labels are for the other mode, the fallback is the
+  theme's own --accent-fg. Active scope: the theme's labels apply and are
+  left alone. Either way the label keeps 4.5:1 on the theme's fill."""
+  from app import theme
+  scope = mode if active else ("dark" if mode == "light" else "light")
+  own = _SCOPED[mode].replace("{scope}", scope)
+  (shared / "theme.css").write_text(own)
+  (shared / "theme-mode").write_text(mode)
+  css = client.post("/api/theme/customization/preview", headers=auth,
+                    json={"accent": accent}).json()["css"]
+  rule = css[css.index("Möbius customization"):]
+  values, _ = theme_custom._root_values(own, mode)
+  assert "--status-fg" in rule
+  for status in ("danger", "green"):
+    assert f"--{status}-fg" not in rule, (status, rule)  # the theme's own label is never overwritten
+    label = theme._parse_css_rgb(_label_in_page(status, own, mode, rule) or "")
+    fill = theme._parse_css_rgb(values[f"--{status}-fill"])
+    assert label and fill, (status, rule)
+    assert theme._rgb_contrast(label, fill) >= 4.5, (status, accent, mode, active, theme._to_hex(label))
+
+
+def test_every_status_button_falls_back_to_the_status_label():
+  """No status button reads the accent's label directly: each goes through
+  --status-fg first, so a customized accent never paints a status fill."""
+  import re
+  from pathlib import Path
+  src = Path(__file__).resolve().parents[2] / "frontend" / "src"
+  uses = []
+  for path in src.rglob("*.css"):
+    if "__tests__" in path.parts:
+      continue
+    for m in re.finditer(r"var\(--(?:danger|green)-fg,\s*([^;]+)", path.read_text()):
+      uses.append((path.name, m.group(1)))
+  assert uses
+  for name, fallback in uses:
+    assert fallback.startswith("var(--status-fg"), (name, fallback)

@@ -203,6 +203,14 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
       f"--accent-dim: color-mix(in srgb, {accent} 14%, transparent)",
     ]
     lines += [f"{name}: {roles[name]}" for name in _ACCENT_ROLES if name in roles]
+    # The status label's own role, apart from the accent: every status
+    # button falls back to it (var(--danger-fg, var(--status-fg, …))), so a
+    # theme label that does not apply in this mode (declared only for the
+    # other mode, under a condition or a layer) never leaves the fill with
+    # the new accent's label.
+    lines.append(f"--status-fg: {status_fg}")
+    # Where no theme label can be in play, or the theme's label is its
+    # --accent-fg, the label is written outright too.
     lines += [f"{name}: {status_fg}" for name in _STATUS_FG
               if name not in declared_anywhere or "--accent-fg" in own.get(name, "")]
   lines += [f"{name}: {value}" for name, value in CORNERS.get(values.get("corners"), {}).items()]
