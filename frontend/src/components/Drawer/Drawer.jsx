@@ -267,7 +267,11 @@ export default function Drawer({
   // group again afterwards is the owner's choice and is kept.
   const openedActiveGroupRef = useRef(null)
   useEffect(() => {
-    if (!groupRecentsByDate || activeChatId == null) return
+    if (activeChatId == null) {
+      openedActiveGroupRef.current = null
+      return
+    }
+    if (!groupRecentsByDate) return
     const chatId = String(activeChatId)
     const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
       kind === 'chat' && String(item.id) === chatId
