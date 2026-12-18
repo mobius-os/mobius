@@ -1213,6 +1213,16 @@ test('signal text from the caller with half a Unicode character stays valid', ()
   assert.deepEqual(event.payload, { 'key-\uFFFD-x': '\uFFFDvalue' })
 })
 
+test('a trailing unmatched surrogate is replaced unless clipping split a pair', () => {
+  const high = '🌍'.slice(0, 1)
+  const event = queuedSignal(high, { [high]: 'tail' + high })
+  assert.equal(event.name, '\uFFFD')
+  assert.deepEqual(event.payload, { '\uFFFD': 'tail\uFFFD' })
+  const prefix = 'a'.repeat(79)
+  assert.equal(queuedSignal(prefix + high + 'x', {}).name, prefix + '\uFFFD')
+  assert.equal(queuedSignal(prefix + '🌍', {}).name, prefix)
+})
+
 test('signal size includes the six-byte server escape for ASCII DEL', () => {
   const text = '\x7f'.repeat(500)
   const { payload } = queuedSignal('sample', { first: text, second: text, last: 1 })

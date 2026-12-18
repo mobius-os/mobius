@@ -53,14 +53,12 @@ function _signalServerBytes(value) {
   return bytes
 }
 
-// Keep the existing code-unit caps without leaving half a character: drop a
-// trailing high surrogate (the cap may have split its pair) and replace any
-// other unpaired surrogate from the caller with U+FFFD. The server's JSON
-// parser rejects the whole event when one string holds half a character.
+// Shorten only if the cap splits a pair. Replace malformed caller input
+// even at the end, so a nonempty name cannot turn into an empty one.
 function signalText(text, limit) {
+  const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(limit - 1, limit + 1))
   return text
-    .slice(0, limit)
-    .replace(/[\uD800-\uDBFF]$/, '')
+    .slice(0, splitsPair ? limit - 1 : limit)
     .replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => (unit.length === 2 ? unit : '\uFFFD'))
 }
 

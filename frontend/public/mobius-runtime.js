@@ -2114,7 +2114,8 @@ function _signalServerBytes(value) {
 	return bytes;
 }
 function signalText(text, limit) {
-	return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
+	const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(limit - 1, limit + 1));
+	return text.slice(0, splitsPair ? limit - 1 : limit).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
 }
 function makeSignal(appId, storage, appInstanceId = null) {
 	if (!storage || !appId || typeof storage._queueSignals !== "function") return () => {};
