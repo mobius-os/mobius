@@ -453,11 +453,12 @@ def normalize_codex_usage(
 
 def _epoch_to_iso(value: Any) -> str | None:
   """Codex reports credit timestamps as Unix seconds; the UI wants ISO-8601."""
-  try:
-    seconds = int(value)
-  except (TypeError, ValueError):
+  if isinstance(value, bool):
     return None
-  return datetime.fromtimestamp(seconds, tz=UTC).isoformat()
+  try:
+    return datetime.fromtimestamp(int(value), tz=UTC).isoformat()
+  except (TypeError, ValueError, OverflowError, OSError):
+    return None
 
 
 def _codex_reset_credits(summary: Any) -> dict[str, Any] | None:
