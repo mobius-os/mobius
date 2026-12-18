@@ -335,15 +335,26 @@ def _replace_directly(path: Path, content: bytes, mode: int = 0o644) -> None:
   os.replace(temp, path)
 
 
+def _edit_in_place(path: Path, content: bytes) -> None:
+  """A direct write into the file itself: the same file (device and inode),
+  new bytes."""
+  with open(path, "r+b") as handle:
+    handle.truncate(0)
+    handle.write(content)
+
+
+@pytest.mark.parametrize("edit", ["replaced", "in_place"])
 @pytest.mark.parametrize("oversized", [True, False])
 def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_keeps_it(
-  client, auth, db, monkeypatch, oversized,
+  client, auth, db, monkeypatch, oversized, edit,
 ):
   """Undo puts back the original only where the file it wrote still
-  stands. A later direct edit there stays, and then the original cannot go
-  back: the changeset fails as ``RollbackIncomplete`` and the original is
-  kept (a file too large to keep a version of, in the attempt's folder;
-  else in the store), never discarded."""
+  stands, unchanged: the same file with the bytes it wrote. A later direct
+  edit there, a new file renamed into place or the same file written in
+  place, stays, and then the original cannot go back: the changeset fails as
+  ``RollbackIncomplete`` and the original is kept (a file too large to keep
+  a version of, in the attempt's folder; else in the store), never
+  discarded."""
   project_id, _mo, root = _shared_file(client, auth, db)
   original = b"x" * 64 if oversized else b"the original\n"
   (root / "clip.bin").write_bytes(original)
@@ -351,7 +362,10 @@ def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_kee
     monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
 
   def edit_directly_and_fail(*_args, **_kwargs):
-    _replace_directly(root / "clip.bin", b"a later edit\n")
+    if edit == "replaced":
+      _replace_directly(root / "clip.bin", b"a later edit\n")
+    else:
+      _edit_in_place(root / "clip.bin", b"a later edit\n")
     raise RuntimeError("recording failed")
 
   monkeypatch.setattr(project_writes, "_record", edit_directly_and_fail)
@@ -708,6 +722,59 @@ def test_a_folder_delete_never_removes_a_file_put_in_place_of_a_dependency_folde
 
   monkeypatch.setattr(pm, "_remove_files", remove_then_swap)
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])
+  assert (root / "web" / "node_modules").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_selected_dependency_folder_a_file_took_the_place_of_before_the_scan_stays(
+  client, auth, db, monkeypatch, selected,
+):
+  """Between the route's check that the path is a folder and the scan, a
+  file takes the selected dependency folder's place: the scan sees a file,
+  not the folder approved for removal, and leaves it, reporting it."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  real = pm._scan_folder
+
+  def swap_then_scan(scan_root, folder):
+    shutil.rmtree(folder)
+    folder.write_text("written meanwhile\n")
+    return real(scan_root, folder)
+
+  monkeypatch.setattr(pm, "_scan_folder", swap_then_scan)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=auth)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", [selected])
+  assert (root / selected).read_text() == "written meanwhile\n"
+
+
+def test_a_listed_dependency_folder_a_file_took_the_place_of_before_its_look_stays(client, auth, db, monkeypatch):
+  """A dependency folder inside the deleted folder, listed as a folder, is a
+  file by the time the scan looks at it: it stays, untouched and reported,
+  while the rest of the folder goes."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real_walk = os.walk
+  swapped = []
+
+  def walk_then_swap(top, *args, **kwargs):
+    for at, dirs, files in real_walk(top, *args, **kwargs):
+      if Path(at) == root / "web" and "node_modules" in dirs and not swapped:
+        shutil.rmtree(root / "web" / "node_modules")
+        (root / "web" / "node_modules").write_text("written meanwhile\n")
+        swapped.append(True)
+      yield at, dirs, files
+
+  monkeypatch.setattr(pm.os, "walk", walk_then_swap)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert swapped
   assert response.status_code == 409, response.text
   detail = response.json()["detail"]
   assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])

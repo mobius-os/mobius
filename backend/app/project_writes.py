@@ -285,8 +285,9 @@ def _unwrite(
   attempt: project_versions.Attempt,
 ) -> bool:
   """Take back the file a failed attempt published at ``target`` (that very
-  file, by device and inode, never another with the same bytes) and put
-  back what it replaced. Anything else there now (a direct edit since) goes
+  file, by device and inode, never another with the same bytes, and still
+  holding the bytes it wrote, never one edited in place since) and put back
+  what it replaced. Anything else there now (a direct edit since) goes
   back and stands. True only when the path is as it was before the attempt:
   its original back, or none to put back. False when the original could not
   go back (something else holds the path, or no copy of it is left); it
@@ -295,8 +296,10 @@ def _unwrite(
   here = attempt.take(target)
   if here is not None:
     found = os.lstat(here)
-    if (found.st_dev, found.st_ino) != published:
-      # A later edit: it stands, and the original cannot go back over it.
+    if (found.st_dev, found.st_ino) != published or not stat.S_ISREG(found.st_mode) or (
+        workspace_files.file_revision(here) != project_versions.revision_of(write.content)):
+      # A later edit (a file put in its place, or this one written in
+      # place): it stands, and the original cannot go back over it.
       back = attempt.put_back(here, target)
       return back and (write.moves_from is not None or write.replaces is None)
   replaced = None if write.moves_from else write.replaces

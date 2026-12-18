@@ -345,34 +345,41 @@ class _FolderScan:
 
 def _scan_folder(root: Path, folder: Path) -> _FolderScan:
   """Sort what a folder holds by how its delete treats it. A folder named as
-  a reinstalled dependency folder, or inside one, is disposable whole."""
+  a reinstalled dependency folder, or inside one, is disposable whole. Each
+  entry is sorted, and its identity taken, from one look at it: what it is
+  then is what the delete was approved to remove. A dependency or Git
+  folder is disposable only while it is a folder, and an entry that is no
+  longer what its folder listed (a file put in a folder's place, or the
+  other way round) stays untouched, so the delete reports it as remaining."""
   scan = _FolderScan([], [], [])
 
-  def disposable(entry: Path) -> None:
-    identity = _identity(entry)
-    if identity is not None:
-      scan.disposable.append((entry, identity))
-
   if REINSTALLED_DIRS.intersection(folder.relative_to(root).parts):
-    disposable(folder)
+    identity = _identity(folder)
+    if identity is not None and identity[2] == stat.S_IFDIR:
+      scan.disposable.append((folder, identity))
     return scan
   for at, dirs, files in os.walk(folder):
     scan.folders.append(Path(at))
     walked = []
     for name in dirs:
       entry = Path(at) / name
-      if entry.is_symlink() or name in REINSTALLED_DIRS or name in workspace_files.GIT_METADATA_NAMES:
-        disposable(entry)
-      else:
+      identity = _identity(entry)
+      kind = identity[2] if identity is not None else None
+      if kind == stat.S_IFLNK or (
+          kind == stat.S_IFDIR and (name in REINSTALLED_DIRS or name in workspace_files.GIT_METADATA_NAMES)):
+        scan.disposable.append((entry, identity))
+      elif kind == stat.S_IFDIR:
         walked.append(name)
     dirs[:] = walked
     for name in files:
       entry = Path(at) / name
-      if not entry.is_symlink() and entry.is_file() and name not in workspace_files.GIT_METADATA_NAMES:
+      identity = _identity(entry)
+      kind = identity[2] if identity is not None else None
+      if kind == stat.S_IFREG and name not in workspace_files.GIT_METADATA_NAMES:
         scan.files.append(entry)
-      else:
+      elif kind is not None and kind != stat.S_IFDIR:
         # A link, Git's metadata file, or a socket or pipe: no content of its own.
-        disposable(entry)
+        scan.disposable.append((entry, identity))
   return scan
 
 
