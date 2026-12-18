@@ -32,6 +32,13 @@ const precedingReply = page => page.evaluate(() => {
   while (previous && !previous.querySelector('.chat__text')) previous = previous.previousElementSibling
   return previous?.querySelector('.chat__text')?.textContent || null
 })
+// The block hears a blur on a zero-delay timer and only then arms its grace.
+// Under the installed clock, run that timer before any jump: a jump that ran
+// it would arm the grace from the jump's far side, so it would never expire.
+const blurBlock = async page => {
+  await page.evaluate(() => document.activeElement.blur())
+  await page.clock.runFor(1)
+}
 // The labels on the question trace lines: every trace carries its own
 // "Asked …" header with the question icon, even at a reply whose own ask
 // step line already shows (bare lines read as stray text), and one question leaves one trace, so one label.
@@ -49,7 +56,7 @@ for (const [device, viewport, mobile] of SIZES) {
       await page.evaluate(() => window.turn.start())
       await page.evaluate(() => window.turn.text('The long check completed. '))
       await page.waitForFunction(() => document.body.textContent.includes('The long check completed.'))
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(30001)
       await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)'))
       await page.evaluate(() => {
@@ -156,14 +163,14 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.deepEqual(await textarea.evaluate(el => [el.selectionStart, el.selectionEnd]), [5, 5], 'the caret is untouched')
       assert.equal(await page.evaluate(el => el.isConnected, row), true)
       await shot(page, `running-pinned-${device}.png`)
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(29000)
       assert.equal(await live(page).count(), 1, 'grace keeps panel available')
       await textarea.focus()
       await page.clock.fastForward(2000)
       assert.equal(await live(page).count(), 1, 'refocus cancels expiry')
       assert.equal(await textarea.inputValue(), 'Plain and friendly')
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(30001)
       await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
       assert.equal(await live(page).count(), 0, 'expired grace hides panel until finish')
@@ -273,7 +280,7 @@ for (const [device, viewport, mobile] of SIZES) {
       await textarea.fill('Keep through grace reload')
       await page.evaluate(() => window.turn.start())
       assert.equal(await live(page).count(), 1)
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(10000)
       assert.equal(await live(page).count(), 1, 'grace had not expired before reload')
       await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
@@ -488,7 +495,7 @@ test('a later question joins a pinned block, then grace moves both to the latest
     assert.equal(await original.evaluate(el => el.isConnected && el.contains(document.activeElement)), true)
     assert.match(await precedingReply(page), /^The notes are drafted/)
     assert.equal(await textarea.inputValue(), 'Keep this draft')
-    await page.evaluate(() => document.activeElement.blur())
+    await blurBlock(page)
     await page.clock.fastForward(30001)
     await page.waitForFunction(() => [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
       .some(row => row.previousElementSibling?.textContent?.includes('Helper finished.')))
