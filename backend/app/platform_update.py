@@ -5209,17 +5209,39 @@ def _work_branch_holds_the_swap(repo: Path, record: PreparedUpdate) -> bool:
       "platform boot: a work branch is checked out, so the prepared update "
       "waits for a restart from %s", LOCAL_BRANCH,
     )
-    _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
+    try:
+      _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
+    except OSError:
+      # The receipt only explains the hold; the boot must not fail over it.
+      log.warning("platform boot: could not write the work-branch receipt", exc_info=True)
     return True
   return False
 
 
+# The receipt is a commit id, a newline and the sentence; anything larger is
+# not one this boot wrote.
+_HOLD_RECEIPT_LIMIT = 64 + 1 + len(_HELD_FOR_WORK_BRANCH.encode("utf-8"))
+
+
 def _release_work_branch_hold() -> None:
   """Drop a receipt only ``_work_branch_holds_the_swap`` wrote; a returned
-  update's receipt stays until its own owner clears it."""
-  rollback = _read_rolled_back_flag()
-  if rollback and rollback["error"] == _HELD_FOR_WORK_BRANCH:
-    ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  update's receipt stays until its own owner clears it.
+
+  Best effort and bounded: this only tidies a notice, and it runs on every
+  boot, so an unreadable, oversized or unknown receipt is left alone and no
+  read, decode or removal error may stop the boot."""
+  try:
+    if not ROLLED_BACK_FLAG.is_file():
+      return
+    with ROLLED_BACK_FLAG.open("rb") as receipt:
+      data = receipt.read(_HOLD_RECEIPT_LIMIT + 1)
+    if len(data) > _HOLD_RECEIPT_LIMIT:
+      return
+    _target, _, error = data.decode("utf-8").partition("\n")
+    if error.strip() == _HELD_FOR_WORK_BRANCH:
+      ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  except (OSError, ValueError):
+    log.warning("platform boot: left the rollback receipt as it is", exc_info=True)
 
 
 def activate_prepared_update_for_this_image(

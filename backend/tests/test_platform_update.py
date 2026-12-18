@@ -6873,6 +6873,31 @@ def test_a_boot_clears_only_its_own_work_branch_receipt(clone_env):
   assert pu._read_rolled_back_flag()["error"] == pu._FAILED_STARTUP_CHECK
 
 
+def test_a_damaged_receipt_never_stops_a_boot(clone_env):
+  """Tidying the receipt is only a notice: a boot with nothing to install
+  starts whatever sits at the receipt's path, and leaves it as it is."""
+  _origin, platform = clone_env
+  for damaged in (b"\xff\xfe not text", b"a" * 40 + b"\n" + b"x" * 4096):
+    pu.ROLLED_BACK_FLAG.write_bytes(damaged)
+    assert pu.settle_prepared_update_for_this_image(platform) == "none"
+    assert pu.ROLLED_BACK_FLAG.read_bytes() == damaged
+  pu.ROLLED_BACK_FLAG.unlink()
+  pu.ROLLED_BACK_FLAG.mkdir()
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu.ROLLED_BACK_FLAG.is_dir()
+
+
+def test_a_held_update_still_boots_when_its_receipt_cannot_be_written(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  pu.ROLLED_BACK_FLAG.mkdir()
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu.read_prepared_update()["state"] == "prepared"
+
+
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:
   assert pu._is_ancestor(platform, target, _served_sha(platform))
   assert (platform / "backend/requirements.lock").read_text() == "new-package==1\n"
