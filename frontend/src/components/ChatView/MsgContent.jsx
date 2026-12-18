@@ -701,6 +701,7 @@ function MsgContentInner({
             resetElapsed={!!limitResetElapsed}
             recoveryCredit={recoveryCredit}
             autoResumeControl={automaticContinuation && autoResumeToggleAvailable ? autoResumeControl : null}
+            waitStartedAt={Number.isFinite(msg?.ts) ? msg.ts : null}
             refusalActions={recoveryOwner && providerRefusal ? {
               switchModel: !!onChooseModel,
               freshSession: !!onRefusalFreshSession,

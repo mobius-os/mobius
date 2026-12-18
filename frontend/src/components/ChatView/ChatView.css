@@ -5877,16 +5877,16 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
    auto-continue policy that acts on it at the other end of the same panel. */
 .chat__retry-next {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
   margin-top: 12px;
   padding: 12px 14px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--text) 5%, transparent);
 }
-.chat__retry-next-when,
-.chat__retry-auto {
+.chat__retry-next-when {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -5906,28 +5906,67 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
 }
-.chat__retry-auto {
-  flex: 0 0 auto;
-  align-items: flex-end;
-  justify-content: center;
-  min-height: 44px;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: right;
-  cursor: pointer;
+.chat__retry-next-clock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
 }
-.chat__retry-auto:disabled { cursor: default; opacity: 0.6; }
-.chat__retry-auto-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+.chat__retry-next-left {
+  color: var(--muted);
   font-size: 14px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
-.chat__retry-auto:hover:not(:disabled) .chat__retry-auto-state { text-decoration: underline; text-underline-offset: 3px; }
-.chat__retry-auto:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+/* Auto-continue is the same switch as the chat menu's "Automatically
+   continue after usage limits", its label beside it; the row is the 44px
+   hit area (the label toggles the switch too). */
+.chat__retry-auto {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+.chat__retry-auto > label { cursor: pointer; font-size: 13px; }
+/* The time already waited, from the parked message to the next retry. */
+.chat__retry-progress {
+  flex: 1 0 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat__retry-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+  transform-origin: left center;
+  transition: transform 600ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat__retry-progress > span { transition: none; }
+}
+/* Try now and Switch provider share one width, the wider label's. */
+.chat__text--parked .chat__recovery-actions--pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chat__text--parked .chat__recovery-actions--pair > * {
+  width: 100%;
+  justify-content: center;
+}
 .chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
 .chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 12px; }
+
+/* A finished wait under a provider-limit card keeps the 12px the card
+   keeps from the reply above it. */
+:root .chat__text--parked + .chat__wait-history { margin-top: 0; }
+
+/* On a phone the retry panel gives back a little padding. */
+@media (max-width: 600px) {
+  :root .chat__text--parked .chat__retry-next { padding: 10px 12px; }
+  :root .chat__text--parked .chat__retry-next-time { font-size: 26px; }
+}

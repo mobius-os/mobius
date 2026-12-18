@@ -10,7 +10,7 @@ import { isProviderLimitPause, pauseTiming } from '../resetTime.js'
 import { isResourcePause, resourcePausePresentation } from '../waitingPresentation.js'
 
 const vite = await createSsrRenderServer()
-const { default: ErrorCard, retryClockLabel } = await vite.ssrLoadModule(
+const { default: ErrorCard, retryClockLabel, retryProgress } = await vite.ssrLoadModule(
   '/src/components/ChatView/ErrorCard.jsx',
 )
 const {
@@ -638,8 +638,8 @@ test('a queued retry shows its next retry time once, with the auto-continue poli
     autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
   }))
   assert.equal(html.match(/class="chat__retry-next"/g)?.length, 1, 'one next-retry panel')
-  assert.match(html, /class="chat__retry-auto" aria-pressed="true" title="Turn off auto-continue"/,
-    'the enabled policy stays reversible from the panel')
+  assert.match(html, /class="chat__retry-auto"><label class="chat__retry-next-label" for="([^"]+)">Auto-continue<\/label>[\s\S]*?role="switch" aria-checked="true"[^>]*id="\1"/,
+    'the enabled policy is the chat menu switch, labelled, and reversible from the panel')
   assert.doesNotMatch(html, /Auto-continue this chat|>Turn off auto-continue</,
     'the action bar does not repeat the policy')
   const status = html.slice(html.indexOf('chat__error-status'), html.indexOf('chat__retry-next'))
@@ -649,6 +649,38 @@ test('a queued retry shows its next retry time once, with the auto-continue poli
   assert.deepEqual([...order].sort((a, b) => a - b), order,
     'keyboard order follows the visual order: policy, retry, switch, details')
   assert.equal(retryClockLabel('2035-03-06T08:45:00Z')?.includes('2035'), true, 'a later day names its date')
+})
+
+test('a queued retry shows the time left and how much of the wait has passed', () => {
+  const now = Date.parse('2035-03-06T08:00:00Z')
+  const checkAt = '2035-03-06T09:12:00Z'
+  assert.deepEqual(retryProgress(now - 48 * 60000, checkAt, now), { remaining: 'in 1h 12m', fraction: 0.4 })
+  assert.equal(retryProgress(null, checkAt, now).fraction, null, 'no start, no bar')
+  assert.equal(retryProgress(now, '2035-03-06T08:20:00Z', now).remaining, 'in 20m')
+  assert.equal(retryProgress(now, '2035-03-06T08:00:30Z', now).remaining, 'in a minute')
+  assert.deepEqual(retryProgress(now - 60000, '2035-03-06T07:00:00Z', now), { remaining: 'now', fraction: null })
+  assert.equal(retryProgress(null, null, now), null)
+  const block = { type: 'error', resumable: true, message: 'raw',
+    pause: { kind: 'usage_limit', check_at: new Date(Date.now() + 3600000).toISOString() } }
+  const html = renderToStaticMarkup(createElement(MsgContent, {
+    msg: { role: 'assistant', content: '', ts: Date.now() - 3600000, blocks: [block] },
+    isLastMsg: true, onResume() {}, onChooseModel() {}, onAutoResumeChange() {},
+    autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
+  }))
+  assert.match(html, /class="chat__retry-next-left">in (59m|1h)</, 'the time left sits beside the clock')
+  assert.match(html, /class="chat__retry-progress" aria-hidden="true"><span style="transform:scaleX\(0\.[45]/,
+    'the bar starts at the parked message and ends at the retry')
+  assert.match(css, /\.chat__retry-auto \{[^}]*min-height: 44px;/,
+    'the auto-continue row is a full touch target')
+  assert.match(html, /class="m-notice chat__text--error chat__text--parked chat__text--limit chat__text--queued" data-tone="warning"/,
+    'a limit card is a warning Notice')
+  const mark = html.slice(html.indexOf('chat__lifecycle-icon'), html.indexOf('chat__error-status'))
+  assert.match(mark, /<svg/, 'it keeps the warning mark')
+  assert.doesNotMatch(html.slice(0, html.indexOf('chat__error-status')), /chat__retry-next/, 'the time lives in the retry panel, not beside the title')
+  assert.match(css, /:root \.chat__text--parked \+ \.chat__wait-history \{ margin-top: 0; \}/,
+    'a finished wait sits as close under the card as the card sits under the reply')
+  assert.match(css, /\.chat__text--parked \.chat__recovery-actions--pair \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/,
+    'Try now and Switch provider share one width')
 })
 
 test('under a provider-limit card the waits it blocks fold into one Activity line', async () => {

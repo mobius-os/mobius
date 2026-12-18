@@ -1,7 +1,9 @@
+import { useEffect, useId, useState } from 'react'
+import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import LifecycleIcon from './LifecycleIcon.jsx'
-import { Check, ChevronRight, Clock, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
+import { ChevronRight, Clock, ExclamationMarkCircle, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { providerInfoFor } from './providerRegistry.jsx'
@@ -107,6 +109,76 @@ export function retryClockLabel(iso) {
   return label
 }
 
+// How far a queued retry has come: the time left in words ("in 1h 12m") and
+// the share of the wait already behind it, from the parked message's own time
+// to the next retry. No start (or a start after the retry) → no fraction.
+export function retryProgress(startedAt, checkAt, now = Date.now()) {
+  const end = checkAt ? new Date(checkAt).getTime() : NaN
+  if (!Number.isFinite(end)) return null
+  const left = Math.max(0, end - now)
+  const minutes = Math.ceil(left / 60000)
+  const remaining = left <= 0 ? 'now'
+    : minutes < 2 ? 'in a minute'
+    : minutes < 60 ? `in ${minutes}m`
+    : `in ${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`
+  const start = Number(startedAt)
+  const fraction = Number.isFinite(start) && start > 0 && start < end
+    ? Math.min(1, Math.max(0, (now - start) / (end - start)))
+    : null
+  return { remaining, fraction }
+}
+
+// Re-reads the clock while a retry is queued, often enough for a minute label.
+function useRetryClock(active) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return undefined
+    setNow(Date.now())
+    const id = setInterval(() => setNow(Date.now()), 30000)
+    return () => clearInterval(id)
+  }, [active])
+  return now
+}
+
+// The next retry of a queued card, with the time left, the share already
+// waited and the auto-continue policy that acts on it. Its own component so
+// the clock that keeps the minutes fresh lives only while a retry is queued.
+function RetryNextPanel({ retryAt, startedAt, autoResumeControl }) {
+  const now = useRetryClock(!!retryAt)
+  const switchId = useId()
+  const progress = retryAt ? retryProgress(startedAt, retryAt, now) : null
+  return (
+    <div className="chat__retry-next">
+      <div className="chat__retry-next-when">
+        <span className="chat__retry-next-label">Next retry</span>
+        <span className="chat__retry-next-clock">
+          <span className="chat__retry-next-time">{retryClockLabel(retryAt) || 'Automatic'}</span>
+          {progress && <span className="chat__retry-next-left">{progress.remaining}</span>}
+        </span>
+      </div>
+      {autoResumeControl && (
+        <div className="chat__retry-auto">
+          <label className="chat__retry-next-label" htmlFor={switchId}>
+            {autoResumeControl.saving ? 'Saving…' : 'Auto-continue'}
+          </label>
+          <Switch
+            className="chat-policy-switch"
+            id={switchId}
+            checked={!!autoResumeControl.enabled}
+            onCheckedChange={() => autoResumeControl.onToggle()}
+            disabled={!!autoResumeControl.saving}
+          />
+        </div>
+      )}
+      {progress?.fraction != null && (
+        <span className="chat__retry-progress" aria-hidden="true">
+          <span style={{ transform: `scaleX(${progress.fraction})` }} />
+        </span>
+      )}
+    </div>
+  )
+}
+
 // `children` is the slot for surface-specific affordances — MsgContent
 // appends its tail-gated Resume button there; the live surface renders none
 // (a terminal error promotes within the same breath, and the button's
@@ -122,6 +194,8 @@ export default function ErrorCard({
   // onToggle }), shown beside the next retry time it governs. Only the owner
   // of the tail card gets it; the action bar then leaves it out.
   autoResumeControl = null,
+  // When the parked message began (epoch ms): the start of the retry bar.
+  waitStartedAt = null,
   cardRef,
   children,
 }) {
@@ -185,12 +259,16 @@ export default function ErrorCard({
   return (
     <Notice
       tone={vm.tone}
-      className={vm.className + (queued ? ' chat__text--queued' : '')}
+      className={vm.className + (vm.parked ? ' chat__text--limit' : '') + (queued ? ' chat__text--queued' : '')}
       noticeRef={cardRef}
-      icon={<LifecycleIcon>{vm.parked || vm.resourceWait
-        ? <Clock width={18} height={18} />
-        : vm.benign ? <Pause width={18} height={18} />
-          : <Warning width={18} height={18} />}</LifecycleIcon>}
+      // A provider-limit card carries the warning mark, not a clock: the
+      // retry panel below is where the time lives.
+      icon={<LifecycleIcon>{vm.parked
+        ? <ExclamationMarkCircle width={18} height={18} />
+        : vm.resourceWait
+          ? <Clock width={18} height={18} />
+          : vm.benign ? <Pause width={18} height={18} />
+            : <Warning width={18} height={18} />}</LifecycleIcon>}
     >
       {/* Keep the announced status body separate from interactive children.
           Otherwise a switch update or nested save alert makes the atomic
@@ -257,30 +335,11 @@ export default function ErrorCard({
       {/* The one time to watch, named once, with the policy that acts on it.
           Outside the status body: its toggle is interactive. */}
       {queued && (
-        <div className="chat__retry-next">
-          <div className="chat__retry-next-when">
-            <span className="chat__retry-next-label">Next retry</span>
-            <span className="chat__retry-next-time">{retryClockLabel(pauseTiming(block.pause).checkAt) || 'Automatic'}</span>
-          </div>
-          {autoResumeControl && (
-            <button
-              type="button"
-              className="chat__retry-auto"
-              aria-pressed={!!autoResumeControl.enabled}
-              title={autoResumeControl.enabled ? 'Turn off auto-continue' : 'Auto-continue this chat'}
-              onClick={autoResumeControl.onToggle}
-              disabled={!!autoResumeControl.saving}
-            >
-              <span className="chat__retry-next-label">Auto-continue</span>
-              <span className="chat__retry-auto-state">
-                {autoResumeControl.saving ? 'Saving…'
-                  : autoResumeControl.enabled
-                    ? <><Check width={14} height={14} aria-hidden="true" />Enabled</>
-                    : 'Off'}
-              </span>
-            </button>
-          )}
-        </div>
+        <RetryNextPanel
+          retryAt={pauseTiming(block.pause).checkAt}
+          startedAt={waitStartedAt}
+          autoResumeControl={autoResumeControl}
+        />
       )}
       {queued && autoResumeControl?.error && (
         <span className="chat__recovery-action-error" role="alert">{autoResumeControl.error}</span>
