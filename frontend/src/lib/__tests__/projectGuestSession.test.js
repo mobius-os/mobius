@@ -30,6 +30,17 @@ function useStorage(storage) {
   return storage
 }
 
+function useTabStorage(storage) {
+  Object.defineProperty(globalThis, 'sessionStorage', { value: storage, configurable: true, writable: true })
+  return storage
+}
+
+// A pass as the owner's Möbius signs it: one membership, running out at `exp`.
+function signedPass(member, exp, projectId = 'project-9') {
+  const claims = Buffer.from(JSON.stringify({ scope: 'project_collaborator', project_id: projectId, project_member: member, exp }))
+  return `header.${claims.toString('base64url')}.signature`
+}
+
 test('a pass is kept per project and survives in browser storage, not the tab', () => {
   const storage = useStorage(memoryStorage())
   keepGuestSession('project-9', { token: 'pass-a', invite: 'digest-a' })
@@ -42,8 +53,7 @@ test('a pass is kept per project and survives in browser storage, not the tab', 
 
 test('a tab opened before passes were kept for the browser hands its pass over once', () => {
   const storage = useStorage(memoryStorage())
-  const tab = memoryStorage([['mobius:project-session:project-9', 'tab-pass']])
-  Object.defineProperty(globalThis, 'sessionStorage', { value: tab, configurable: true, writable: true })
+  const tab = useTabStorage(memoryStorage([['mobius:project-session:project-9', 'tab-pass']]))
   try {
     assert.deepEqual(adoptTabSession('project-9'), { token: 'tab-pass' })
     assert.deepEqual(guestSession('project-9'), { token: 'tab-pass' })
@@ -51,6 +61,26 @@ test('a tab opened before passes were kept for the browser hands its pass over o
     assert.equal(adoptTabSession('project-9'), null)
     assert.equal(adoptTabSession('project-10'), null)
     assert.equal(storage.values.size, 1)
+  } finally {
+    delete globalThis.sessionStorage
+  }
+})
+
+test('a tab’s older pass stays in the tab until the browser keeps it, follows its renewals and goes when the session ends', () => {
+  const storage = useStorage({ ...memoryStorage(), setItem() { throw new Error('QuotaExceededError') } })
+  const tab = useTabStorage(memoryStorage([['mobius:project-session:project-9', 'tab-pass']]))
+  try {
+    assert.deepEqual(adoptTabSession('project-9'), { token: 'tab-pass' })
+    assert.equal(storage.length, 0)
+    // Reloading the tab still finds it.
+    assert.deepEqual(adoptTabSession('project-9'), { token: 'tab-pass' })
+    assert.equal(adoptRenewedToken('project-9', 'tab-pass', 'fresh-pass'), 'fresh-pass')
+    assert.equal(tab.getItem('mobius:project-session:project-9'), 'fresh-pass')
+    // An answer about the pass it no longer holds leaves it alone.
+    forgetGuestSession('project-9', 'tab-pass')
+    assert.equal(tab.getItem('mobius:project-session:project-9'), 'fresh-pass')
+    forgetGuestSession('project-9', 'fresh-pass')
+    assert.equal(tab.values.size, 0)
   } finally {
     delete globalThis.sessionStorage
   }
@@ -71,10 +101,9 @@ test('a renewal or ending touches only the pass this tab holds', () => {
   assert.equal(adoptRenewedToken('project-9', 'old-pass', 'fresh-pass'), 'fresh-pass')
   assert.deepEqual(guestSession('project-9'), { token: 'fresh-pass', invite: 'digest-a' })
 
-  // Another tab renewed or joined again meanwhile: this tab's late answers
-  // leave the browser's pass alone, and the tab goes on with that pass.
+  // Another tab replaced it meanwhile: this tab's answers about its own pass
+  // leave the browser's alone.
   keepGuestSession('project-9', { token: 'other-tab-pass', invite: 'digest-b' })
-  assert.equal(adoptRenewedToken('project-9', 'fresh-pass', 'late-renewal'), 'other-tab-pass')
   forgetGuestSession('project-9', 'fresh-pass')
   assert.deepEqual(guestSession('project-9'), { token: 'other-tab-pass', invite: 'digest-b' })
 
@@ -85,6 +114,44 @@ test('a renewal or ending touches only the pass this tab holds', () => {
   forgetGuestSession('', '')
   assert.equal(adoptRenewedToken('project-9', 'pass', 'fresh'), 'fresh')
   assert.equal(storage.values.size, 0)
+})
+
+test('a tab that lost a renewal race takes the newer pass its sibling kept for the same membership', () => {
+  useStorage(memoryStorage())
+  const opened = signedPass('member-a', 1000)
+  const sibling = signedPass('member-a', 2001)
+  keepGuestSession('project-9', { token: sibling, invite: 'digest-a' })
+  assert.equal(adoptRenewedToken('project-9', opened, signedPass('member-a', 2000)), sibling)
+  assert.deepEqual(guestSession('project-9'), { token: sibling, invite: 'digest-a' })
+  // A late answer newer than what is kept replaces it, for the same member.
+  const later = signedPass('member-a', 3000)
+  assert.equal(adoptRenewedToken('project-9', opened, later), later)
+  assert.deepEqual(guestSession('project-9'), { token: later, invite: 'digest-a' })
+})
+
+test('a renewal never takes on, nor overwrites, another membership’s pass kept for the project', () => {
+  useStorage(memoryStorage())
+  // The same project joined again through another invitation, in another tab.
+  const otherMember = signedPass('member-b', 5000)
+  keepGuestSession('project-9', { token: otherMember, invite: 'digest-b' })
+  const fresh = signedPass('member-a', 9000)
+  assert.equal(adoptRenewedToken('project-9', signedPass('member-a', 1000), fresh), fresh)
+  assert.deepEqual(guestSession('project-9'), { token: otherMember, invite: 'digest-b' })
+  // A pass whose membership can't be read is not taken over either.
+  keepGuestSession('project-9', { token: 'unreadable-pass' })
+  assert.equal(adoptRenewedToken('project-9', signedPass('member-a', 1000), fresh), fresh)
+  assert.deepEqual(guestSession('project-9'), { token: 'unreadable-pass' })
+})
+
+test('when the browser can’t save a renewal, the tab goes on with its newest pass, not the older one kept', () => {
+  const original = signedPass('member-a', 1000)
+  const storage = useStorage(memoryStorage([['mobius:project-session:project-9', JSON.stringify({ token: original })]]))
+  storage.setItem = () => { throw new Error('QuotaExceededError') }
+  const first = signedPass('member-a', 2000)
+  assert.equal(adoptRenewedToken('project-9', original, first), first)
+  const second = signedPass('member-a', 3000)
+  assert.equal(adoptRenewedToken('project-9', first, second), second)
+  assert.deepEqual(guestSession('project-9'), { token: original })
 })
 
 test('a pass is renewed a day after its last renewal, and a failed attempt is retried within the hour', () => {

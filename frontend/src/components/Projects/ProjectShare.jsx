@@ -4,7 +4,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
-import { confirmDialog } from '../../lib/confirmDialog.js'
+import { cancelConfirmDialog, confirmDialog } from '../../lib/confirmDialog.js'
 import {
   adoptRenewedToken, adoptTabSession, forgetGuestSession, guestSession, inviteDigest, keepGuestSession,
   projectForInvite, RENEW_CHECK_MS, renewalDue,
@@ -58,11 +58,15 @@ async function renewal(projectId) {
 // How one attempt to leave ended: 'left' once the owner's Möbius confirms
 // the membership ended; 'ended' when it refused this pass, as it does after
 // an earlier attempt whose answer was lost (the request layer has then
-// reported that the session ended); 'unknown' when no answer came in time,
-// so the membership may or may not have ended.
+// reported that the session ended); 'replaced' when it refused a pass the
+// page renewed while waiting (the request layer hands that refusal back
+// without ending the session), so only the current pass can answer;
+// 'unknown' when no answer came in time, so the membership may or may not
+// have ended.
 async function leaveOutcome(projectId) {
   try {
-    return (await api.projects.leaveProject(projectId)).ok ? 'left' : 'unknown'
+    const response = await api.projects.leaveProject(projectId)
+    return response.ok ? 'left' : response.status === 401 ? 'replaced' : 'unknown'
   } catch (cause) {
     return cause?.message === 'EMBED_AUTH_EXPIRED' ? 'ended' : 'unknown'
   }
@@ -74,6 +78,12 @@ async function leaveOutcome(projectId) {
 function holdPass(pass, projectId, token, renewedAt = 0) {
   pass.current = { projectId, token, renewedAt, triedAt: 0 }
   setEphemeralAuthSession(token, null)
+}
+
+// The session is over (ended, or left): an answer still on its way for the
+// pass, a renewal's or Leave's, finds no pass to go on with.
+function endPass(pass) {
+  pass.current = { ...pass.current, token: '' }
 }
 
 // Renew the pass a tab holds; true once the session has ended.
@@ -182,6 +192,9 @@ export default function ProjectShare() {
   useEffect(() => {
     const expired = () => {
       forgetGuestSession(pass.current.projectId, pass.current.token)
+      endPass(pass)
+      // A Leave still asking has nothing left to ask about.
+      if (leaving.current) cancelConfirmDialog()
       // Taken before the project's screen goes, while its drafts still exist,
       // and only once: every request that meets the ended session reports it,
       // and a later report comes after the screen (and its drafts) are gone.
@@ -238,16 +251,19 @@ export default function ProjectShare() {
       const id = pass.current.projectId
       for (;;) {
         const outcome = await leaveOutcome(id)
-        if (outcome === 'ended') return
         if (outcome === 'left') break
+        // The session ended while leaving waited: the end screen says so.
+        if (outcome === 'ended' || !pass.current.token) return
+        if (outcome === 'replaced') continue
         if (!(await confirmDialog({
           title: 'Couldn’t confirm you left',
           message: 'You’re still signed in here. Check your connection and try again.',
           confirmLabel: 'Try again',
-        }))) return
+        })) || !pass.current.token) return
       }
       // The pass held now: a renewal may have replaced it while leaving.
       forgetGuestSession(id, pass.current.token)
+      endPass(pass)
       clearEphemeralAuthSession()
       setPhase('left')
     } finally {
