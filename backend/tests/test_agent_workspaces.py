@@ -876,7 +876,8 @@ def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_origi
   row = db.query(models.ProjectChange).filter_by(project_id=ws.project_id, path="data/big.csv").order_by(
     models.ProjectChange.id.desc()).first()
   db.rollback()
-  original = project_versions.original_path(ws.project_id, row.base_revision)
+  original = project_versions.original_for(ws.project_id, txn_id=row.txn_id, path=row.path,
+                                          revision=row.base_revision)
   assert original is not None and original.read_text() == big
   project_versions.restore_original(ws.project_id, original, root / "data/big.csv")
   assert (root / "data/big.csv").read_text() == big
@@ -985,11 +986,11 @@ def test_a_large_project_file_replaced_with_the_same_size_and_time_is_reported_a
   assert (ws.folder / "data/big.csv").read_text() == big
 
 
-def test_a_large_file_the_project_shrinks_below_the_limit_is_taken_in_only_where_untouched(
+def test_a_large_file_the_project_shrinks_below_the_limit_never_replaces_the_copys_version(
   client, auth, db, monkeypatch,
 ):
-  # The copy's larger version is the project's old one where the agent never
-  # touched it, so the smaller one replaces it; work of the agent's own stays.
+  # Whether or not the agent touched its larger version, the smaller one is
+  # not written over it: the agent is told, and a new chat starts with it.
   from app import project_scan
   big = "a,b\n" + "1,2\n" * 40
   project, _mo = _project(client, auth, files={"app.py": "x\n", "data/read.csv": big, "data/mine.csv": big})
@@ -1000,10 +1001,38 @@ def test_a_large_file_the_project_shrinks_below_the_limit_is_taken_in_only_where
   (root / "data/read.csv").write_text("a,b\n1,2\n")
   (root / "data/mine.csv").write_text("a,b\n3,4\n")
   report = _step(ws)
-  assert report.incoming == ["data/read.csv"] and report.large_behind == ["data/mine.csv"]
-  assert (ws.folder / "data/read.csv").read_text() == "a,b\n1,2\n"
+  assert report.incoming == [] and report.large_behind == ["data/mine.csv", "data/read.csv"]
+  assert "new chat" in report.note()
+  assert (ws.folder / "data/read.csv").read_text() == big
   assert (ws.folder / "data/mine.csv").read_text() == big + "9,9\n"
+  assert (root / "data/read.csv").read_text() == "a,b\n1,2\n"
   assert (root / "data/mine.csv").read_text() == "a,b\n3,4\n"
+
+
+def test_an_edit_landing_during_a_step_on_a_large_file_the_project_shrank_is_kept(
+  client, auth, db, monkeypatch,
+):
+  # A running tool can finish its write after any check that the copy's
+  # large version is untouched, just before the step would write over it.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigshrink-race")
+  (root / "data/big.csv").write_text("a,b\n1,2\n")
+  real_write = agent_workspaces.write_file
+
+  def edited_just_before(folder, path, content, **kwargs):
+    if path == "data/big.csv":
+      (folder / path).write_text(big + "9,9\n")
+    return real_write(folder, path, content, **kwargs)
+
+  monkeypatch.setattr(agent_workspaces, "write_file", edited_just_before)
+  report = _step(ws)
+  assert report.large_behind == ["data/big.csv"] and "data/big.csv" not in report.incoming
+  assert (ws.folder / "data/big.csv").read_text() != "a,b\n1,2\n"
+  assert (root / "data/big.csv").read_text() == "a,b\n1,2\n"
 
 
 def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_name(client, auth, db):

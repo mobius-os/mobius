@@ -1119,11 +1119,12 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     mine = _file_state(local_seen.files, local_seen.executable, path)
     mine_known = mine is not None or local_seen.gone(path)
     if not mine_known and path in local_seen.oversized and theirs is not None and theirs != base:
-      # The project's file is within the size limit again; this copy's is not.
-      if not _as_copied(ws, path, copied):
-        ws.large_behind.append(path)  # possibly the agent's own work: never overwritten
-        continue
-      mine, mine_known = base, True  # untouched since copied: taken in like any file not changed here
+      # The project's file is within the size limit again; this copy's is
+      # not. A running process can still be writing this copy's file after
+      # any check that it is untouched, so it is never replaced: the agent is
+      # told, and a new chat starts with the project's version.
+      ws.large_behind.append(path)
+      continue
     if (theirs is None and not project_seen.gone(path)) or not mine_known:
       continue  # unknown on one side (too large, unreadable, or past a partial scan): never a removal
     if theirs == base:

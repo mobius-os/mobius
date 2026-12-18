@@ -132,7 +132,7 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
       source = _target(write.root, write.moves_from or write.path)
       before = workspace_files.file_revision(source)
       try:
-        held = project_versions.keep_original(write.project_id, source)
+        held = project_versions.keep_original(write.project_id, source, txn_id=txn_id, path=write.path)
       except project_versions.NoRoomToKeep:
         continue  # decided here, where the space is taken, not by an earlier estimate
       slots.append(index)

@@ -11,11 +11,11 @@ combined from their common base (``project_mutations``).
 
 Contract for writers (callers hold the project's source lock):
 
-- ``keep_original(project_id, target)`` before replacing or deleting a file, and
+- ``keep_original(project_id, target, ...)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
   revision a record names. Every revision a ``ProjectChange`` or clash
   names is therefore readable with ``read``, except a large original (below),
-  which ``original_path`` finds for its grace.
+  which ``original_for`` finds from its change row for its grace.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
@@ -28,8 +28,12 @@ and times are two originals), linked when it can be (the write then renames
 over it or removes it, so the link costs no space the file did not use) and
 copied, mode and all, when it cannot. Such an original is a backup for
 ``UNREFERENCED_GRACE_S`` after it was kept, whatever records name it, not
-history: it can be put back exactly (``restore_original``), and the change
-row of the write names its revision as its ``base_revision``.
+history: it can be put back (``restore_original``). The change row of the
+write names its revision as its ``base_revision``, and its transaction and
+path name this file's own original among others with the same bytes
+(``original_for``). A linked original is the file itself, so a process that
+still holds the file open and writes to it after the change writes into the
+backup; without it those writes would go to a file no name reaches.
 
 Keys are the SHA-256 content revisions the file API already uses
 (``workspace_files.file_revision``). The store lives outside every project
@@ -216,13 +220,20 @@ class Kept:
   original: Path | None = None
 
 
-def keep_original(project_id: str, target: Path) -> Kept | None:
+def _change_key(txn_id: str, path: str) -> str:
+  """What names a large original after the change row of its write: the
+  row's transaction and path."""
+  return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
+
+
+def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> Kept | None:
   """Keep the file a write is about to replace or remove, whatever its
-  size; None when there is no regular file there.
+  size; None when there is no regular file there. ``txn_id`` and ``path``
+  are what the write's change row records.
 
   A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
-  A larger one is kept whole as ``originals/<revision>.<nonce>/file`` (see
-  the module docstring). Raises ``NoRoomToKeep`` when only a copy would do
+  A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
+  (see the module docstring). Raises ``NoRoomToKeep`` when only a copy would do
   and there is no room for it, and ``OSError`` when the store cannot be
   written: the caller has changed nothing yet."""
   try:
@@ -246,7 +257,7 @@ def keep_original(project_id: str, target: Path) -> Kept | None:
       if revision is None:  # something other than a file was swapped in
         shutil.rmtree(staging)
         return None
-      kept = originals / f"{revision}.{os.urandom(8).hex()}"
+      kept = originals / f"{revision}.{_change_key(txn_id, path)}.{os.urandom(8).hex()}"
       os.rename(staging, kept)
     except BaseException:
       shutil.rmtree(staging, ignore_errors=True)
@@ -255,18 +266,21 @@ def keep_original(project_id: str, target: Path) -> Kept | None:
   return Kept(revision, kept / ORIGINAL_NAME)
 
 
-def original_path(project_id: str, revision: str | None) -> Path | None:
-  """The latest large original (``keep_original``) kept with ``revision``,
-  or None when none is kept (any more)."""
-  if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
+def original_for(project_id: str, *, txn_id: str | None, path: str | None, revision: str | None) -> Path | None:
+  """The large original (``keep_original``) a change row names by its
+  ``txn_id``, ``path`` and ``base_revision``, or None when none is kept (any
+  more). Only a retry that reuses a transaction id for the same path and
+  original keeps two; the later one is the one its row names."""
+  if not (txn_id and path and revision and workspace_files.REVISION_RE.fullmatch(revision)):
     return None
-  found = [kept for kept in _originals(project_id).glob(f"{revision}.*/{ORIGINAL_NAME}") if kept.is_file()]
+  pattern = f"{revision}.{_change_key(txn_id, path)}.*/{ORIGINAL_NAME}"
+  found = [kept for kept in _originals(project_id).glob(pattern) if kept.is_file()]
   return max(found, key=lambda kept: kept.parent.stat().st_mtime, default=None)
 
 
 def restore_original(project_id: str, original: Path, target: Path) -> None:
-  """Put a large original (``keep_original``) back at ``target`` exactly:
-  its bytes, mode and times. On the store's volume the original itself
+  """Put a large original (``keep_original``) back at ``target``: its
+  bytes, mode and times. On the store's volume the original itself
   moves back, so no file is left linked to it or to another; on another
   volume it is copied, and the backup stays as it is. Raises
   ``NoRoomToKeep`` when only a copy would do and there is no room for it,
