@@ -371,6 +371,49 @@ test('a nested create updates every previously complete ancestor snapshot', asyn
   assert.deepEqual(parent.entries.map((entry) => [entry.name, entry.type]), [['child', 'directory']])
 })
 
+for (const newerFirst of [true, false]) {
+  test('overlapping listings keep the newer offline snapshot: newer first = ' + newerFirst, async t => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const original = globalThis.fetch
+    const gates = [0, 1].map(() => ({
+      captured: Promise.withResolvers(), release: Promise.withResolvers(),
+    }))
+    let calls = 0
+    globalThis.fetch = async (url, opts) => {
+      const result = await original(url, opts)
+      if (String(url).includes('/apps-list/') && calls < gates.length) {
+        const gate = gates[calls++]
+        gate.captured.resolve()
+        await gate.release.promise
+      }
+      return result
+    }
+    t.after(() => {
+      globalThis.fetch = original
+      for (const gate of gates) gate.release.resolve()
+    })
+
+    const list = () => s.listWithStatus('records', { includeContent: true })
+    server.seed('records/a.json', { n: 1 })
+    const older = list()
+    await gates[0].captured.promise
+    server.seed('records/a.json', { n: 2 })
+    server.seed('records/b.json', { n: 3 })
+    const newer = list()
+    await gates[1].captured.promise
+    const reads = [older, newer]
+    for (const i of newerFirst ? [1, 0] : [0, 1]) {
+      gates[i].release.resolve()
+      await reads[i]
+    }
+    server.setOnline(false)
+    const offline = await list()
+    assert.equal(offline.complete, true)
+    assert.deepEqual(offline.entries.map(e => e.content), [{ n: 2 }, { n: 3 }])
+  })
+}
+
 test('a delayed old listing cannot hide a concurrent confirmed create or restore a delete', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
@@ -1667,6 +1710,45 @@ test('getWithVersion bypasses a plain-read HTTP cache before CAS', async () => {
   )
   assert.equal(saved.durability, 'synced')
   assert.deepEqual(server.serverValue('large-state.json'), { pattern: [1, 1, 1] })
+})
+
+for (const read of ['versioned read', 'background revalidation']) {
+  test(read + ' drops the offline version after a server deletion', async () => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const path = 'gone.json'
+    server.seed(path, { n: 1 })
+    assert.ok((await s.getWithVersion(path)).version)
+    await server.fetch('/api/storage/apps/1/' + path, { method: 'DELETE' })
+    if (read === 'versioned read') {
+      assert.equal((await s.getWithVersion(path)).value, null)
+    } else {
+      assert.deepEqual(await s.get(path), { n: 1 })
+      await waitFor(() => server.log.filter(r => r.method === 'GET' && r.url.endsWith(path)).length === 2)
+    }
+    server.setOnline(false)
+    // The path lock queues this behind any scheduled revalidation.
+    const cached = await s.getWithVersion(path)
+    assert.equal(cached.value, null)
+    assert.equal(cached.version, null)
+  })
+}
+
+test('a changed listing body cannot inherit the prior offline version', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  server.seed('docs/a.json', { n: 1 })
+  server.seed('docs/b.json', { n: 1 })
+  const before = await s.getWithVersion('docs/a.json')
+  const same = await s.getWithVersion('docs/b.json')
+  assert.ok(before.version && same.version)
+  server.seed('docs/a.json', { n: 2 })
+  await s.listWithStatus('docs', { includeContent: true })
+  server.setOnline(false)
+  const updated = await s.getWithVersion('docs/a.json')
+  assert.deepEqual(updated.value, { n: 2 })
+  assert.equal(updated.version, null)
+  assert.equal((await s.getWithVersion('docs/b.json')).version, same.version)
 })
 
 test('getWithVersion retains its ETag for an offline CAS write and reconnect drain', async () => {

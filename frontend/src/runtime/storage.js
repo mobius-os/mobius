@@ -672,6 +672,14 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       const request = store.get(key)
       request.onsuccess = () => {
         const current = request.result
+        // A later walk of the same directory has already committed.
+        // Fall back to its snapshot, without writing the older bodies.
+        if (belongsToInstance(current)
+            && current.walk?.runtimeId === requestMarker.runtimeId
+            && current.walk.seq > requestMarker.seq) {
+          box.value = false
+          return
+        }
         const byName = new Map(snapshot.map((entry) => [entry.name, entry]))
         const retained = []
         if (belongsToInstance(current) && Array.isArray(current.mutations)) {
@@ -690,7 +698,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         const merged = [...byName.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
         store.put({
           key, prefix, appId, appInstanceId,
-          entries: merged, complete: true, mutations: retained, updatedAt: Date.now(),
+          entries: merged, complete: true, mutations: retained, walk: requestMarker, updatedAt: Date.now(),
         })
         box.value = merged
       }
@@ -790,13 +798,15 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // or a native Blob (IndexedDB stores Blobs via structured clone).
   function cachePut(
     path, data, kind = 'json', contentType = null, ver = nextVer(),
-    serverVersion = undefined,
+    // Omitted by optimistic writes to keep their base; an explicit null
+    // means the server supplied no version for the new value.
+    serverVersion = undefined, walk = null,
   ) {
     return withStore(CACHE_STORE, 'readwrite', (store) => {
       const put = (prior) => store.put({
         key: cacheKey(path), path, appId, appInstanceId, data, kind, contentType,
         present: data !== null,
-        ver,
+        ver, walk,
         serverVersion: serverVersion === undefined
           ? (prior?.serverVersion || null)
           : (serverVersion || null),
@@ -1599,29 +1609,27 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // prevents the late response from overwriting that newer local value.
     const requestMarker = {
       runtimeId: listingRuntimeId,
-      seq: listingMutationSeq,
+      seq: ++listingMutationSeq,
       at: Date.now(),
     }
     const cacheVersionsAtStart = new Map(
       (await listCacheRecords()).map((record) => [record.path, record.ver ?? null]),
     )
-    const server = await listServer(norm, options)
+    let server = await listServer(norm, options)
     let complete = false
     let source = 'derived'
     let updatedAt = null
+    const pendingOps = server === null ? [] : await listOps()
+    // false means superseded; null means cache persistence failed and the
+    // app should still receive the successful online result.
+    const stored = server === null ? null
+      : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null)
+    if (stored === false) server = null
     if (server !== null) {
       for (const e of server) byName.set(e.name, e)
       complete = true
       source = 'server'
       updatedAt = Date.now()
-
-      // Store the complete membership before returning. includeContent bodies
-      // also enter the normal value mirror so an offline list can reconstruct
-      // the same records without duplicating value ownership in the snapshot.
-      // Cache persistence must never turn a successful online listing into an
-      // app-visible failure (private browsing/storage pressure can reject IDB).
-      const pendingOps = await listOps()
-      const stored = await listingPut(norm, server, requestMarker, pendingOps).catch(() => null)
       if (stored) {
         const authoritative = new Map(byName)
         byName.clear()
@@ -1645,12 +1653,23 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           await withPathLock(entry.path, async () => {
             if (pendingPaths.has(entry.path)) return
             const current = await cacheGet(entry.path)
-            if ((current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return
+            // An earlier walk can finish memoizing this path after we start.
+            // Only supersede that walk, never an intervening local write,
+            // deletion, versioned read or later walk.
+            const fromOlderWalk = current?.walk?.runtimeId === requestMarker.runtimeId
+              && current.walk.seq < requestMarker.seq
+            if (!fromOlderWalk && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return
             await cachePut(
               entry.path,
               entry.content,
               'json',
               entry.mime_type || 'application/json',
+              nextVer(),
+              // Listings have no per-file version. Keep one only if the
+              // cached JSON still describes this exact value.
+              current?.kind === 'json' && sameJson(current.data, entry.content)
+                ? current.serverVersion ?? null : null,
+              requestMarker,
             )
           }).catch(() => {})
         }))
@@ -1771,7 +1790,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         return
       }
       await cachePut(
-        path, data, kind, prev ? prev.contentType : null, nextVer(), version,
+        path, data, kind, prev ? prev.contentType : null, nextVer(), version ?? null,
       )
       notify(path, data)   // no pending op → effective value === server value
     }).catch(() => {})
@@ -1811,7 +1830,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         const ct = kind === 'blob'
           ? (data instanceof Blob ? data.type : null)
           : (kind === 'text' ? 'text/plain;charset=utf-8' : null)
-        await cachePut(path, data, kind, ct)
+        await cachePut(path, data, kind, ct, nextVer(), null)
         return finalizeRead(await effectiveValue(path, data), kind, ct, path)
       } catch (e) {
         // Network blip with nothing cached — fall through to the empty mirror.
@@ -2101,7 +2120,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       const ct = kind === 'blob'
         ? (value instanceof Blob ? value.type : null)
         : (kind === 'text' ? 'text/plain;charset=utf-8' : null)
-      await cachePut(path, value, kind, ct, nextVer(), version)
+      await cachePut(path, value, kind, ct, nextVer(), version ?? null)
       return {
         // A versioned online read is the compare-and-swap base. Never pair the
         // server's ETag with a queued local overlay: that value was not accepted
