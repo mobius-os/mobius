@@ -201,9 +201,11 @@
   display: inline-block;
   width: 7px;
   height: 7px;
-  margin-right: 7px;
+  margin-right: 10px;
   border-radius: 50%;
+  color: var(--accent);
   background: var(--accent);
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
   vertical-align: 1px;
 }
 

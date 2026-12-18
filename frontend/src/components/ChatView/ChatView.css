@@ -3405,8 +3405,10 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  color: var(--accent);
   background: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 90%, transparent);
+  /* The status-dot ring, mixed into the surface: it sits over the + glyph. */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface));
   pointer-events: none;
 }
 

@@ -78,7 +78,7 @@
   border-left-color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, transparent);
 }
 .app-consent__agents-tools .app-consent__tool--warning span { color: var(--warning-text, var(--warning)); }
-.app-consent__dot { flex: none; width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; background: var(--danger); }
+.app-consent__dot { flex: none; width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; color: var(--danger); background: var(--danger); box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent); }
 .app-consent__meta { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .app-consent__error { margin: 0; color: var(--danger); font-size: 12.5px; }
 .app-consent__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }

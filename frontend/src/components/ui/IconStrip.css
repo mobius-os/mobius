@@ -122,6 +122,8 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  /* The status-dot ring fills the 13px badge, mixed into the badge's fill. */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--icon-strip-base, var(--bg)));
 }
 /* Tile name label above the hovered / keyboard-focused icon. It lives in the
    section, outside the scrolling row, so the row is never clipped around it
