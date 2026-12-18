@@ -290,6 +290,101 @@ def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, m
   assert not (root / "b.txt").exists()
 
 
+# -- files too large for a version: kept whole as a backup -----------------------
+
+def _large_file(db, project_id, monkeypatch, mode=0o644):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  big = b"row,value\n" * 20
+  target = _root(db, project_id) / "data" / "big.csv"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(big)
+  os.chmod(target, mode)
+  return target, big, hashlib.sha256(big).hexdigest()
+
+
+def _on_another_volume(monkeypatch, free_bytes):
+  from app import resource_pressure
+  monkeypatch.setattr(project_versions, "_on_the_store_volume", lambda _info: False)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": free_bytes}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def test_an_owner_upload_over_a_large_file_lands_and_keeps_the_original_to_restore(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  response = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  assert response.status_code == 200, response.text
+  assert target.read_bytes() == b"small\n"
+  [*_, last] = _rows(db, project_id)
+  assert (last.kind, last.path, last.base_revision) == ("file_saved", "data/big.csv", big_revision)
+  original = project_versions.original_path(project_id, big_revision)
+  assert original.read_bytes() == big and original.stat().st_mode & 0o777 == 0o755
+  assert project_versions.restore_original(project_id, big_revision, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+
+
+def test_deleting_a_large_file_keeps_its_original_even_when_it_must_be_copied(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
+  response = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not target.exists()
+  assert project_versions.original_path(project_id, big_revision).read_bytes() == big
+
+
+def test_a_large_file_is_never_replaced_or_removed_without_room_for_its_backup(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=150)
+  saved = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  removed = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  for response in (saved, removed):
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "no_room_for_backup"
+  assert target.read_bytes() == big
+  assert project_versions.original_path(project_id, big_revision) is None
+  assert not [row for row in _rows(db, project_id) if row.path == "data/big.csv"]
+
+
+def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  inode = target.stat().st_ino
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
+  assert target.read_bytes() == big and target.stat().st_ino == inode
+
+
+def test_large_originals_are_swept_after_the_grace_even_when_a_change_names_them(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, _big, old_revision = _large_file(db, project_id, monkeypatch)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=old_revision))
+  target.write_bytes(b"fresh,value\n" * 20)
+  fresh_revision = hashlib.sha256(target.read_bytes()).hexdigest()
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small again\n", base_revision=fresh_revision))
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions.original_path(project_id, old_revision).parent, (long_ago, long_ago))
+  project_versions.sweep()
+  assert project_versions.original_path(project_id, old_revision) is None
+  assert project_versions.original_path(project_id, fresh_revision) is not None
+
+
 # -- the version store ---------------------------------------------------------------
 
 def test_kept_versions_survive_losing_the_repository(client, auth, db):

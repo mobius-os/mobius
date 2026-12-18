@@ -156,6 +156,7 @@ class StepReport:
     kept = [o.path for o in self.published if o.result == pm.KEPT]
     refused = [o.path for o in self.published if o.result == pm.REFUSED]
     in_the_way = [o.path for o in self.published if o.result == pm.BLOCKED]
+    no_room = [o.path for o in self.published if o.result == pm.NO_ROOM]
     if merged:
       parts.append(f"Combined with others' edits: {_names(merged)} (your workspace now has the combined text).")
     if clashed:
@@ -170,9 +171,15 @@ class StepReport:
     if in_the_way:
       parts.append(
         f"Not published, because the project has a folder where the file goes (or a file where one of its "
-        f"folders goes), or a file there over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit that "
-        f"could not be brought back once replaced: {_names(in_the_way)}. Your version stays in your copy; "
+        f"folders goes): {_names(in_the_way)}. Your version stays in your copy; "
         "save it under another name, or ask the owner to clear the path."
+      )
+    if no_room:
+      parts.append(
+        f"Not published yet: {_names(no_room)} in the project is over the "
+        f"{project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, and keeping a backup of it before your "
+        "change replaces or removes it needs more free space than there is. Your change stays in your copy "
+        "and publishes on a later step once there is room."
       )
     if self.kept_newer:
       parts.append(

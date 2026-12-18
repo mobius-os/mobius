@@ -5,8 +5,9 @@ back) changes a file *and* records a change row, a clash, and the clash's
 history. ``land_many`` does it in this order, under the caller's source lock:
 
 1. Keep every version involved (``project_versions``): the one each file
-   holds now, the one written, and a clash's base. Nothing has changed yet;
-   a failure here changes nothing.
+   holds now (whole, when it is too large for a version: ``keep_original``),
+   the one written, and a clash's base. Nothing has changed yet; a failure
+   here changes nothing.
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. If a write or the commit
    fails, every file already written gets its kept version back.
@@ -124,7 +125,7 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
              for write, target in zip(writes, targets)]
   replaced = [workspace_files.file_revision(source) for source in sources]
   for write, source, before in zip(writes, sources, replaced):
-    if project_versions.keep_file(write.project_id, source) != before:
+    if project_versions.keep_original(write.project_id, source) != before:
       raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
     if not write.deletes:
       project_versions.keep(write.project_id, write.content)
@@ -162,6 +163,8 @@ def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], rep
         target.unlink(missing_ok=True)
       if before is not None:
         content = project_versions.read(write.project_id, before)
+        if content is None and project_versions.restore_original(write.project_id, before, source):
+          continue
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue

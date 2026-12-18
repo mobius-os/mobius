@@ -838,10 +838,11 @@ def test_a_large_file_changed_without_a_new_size_or_time_still_pins_its_copy(cli
   assert agent_workspaces._holds_unpublished(ws)
 
 
-def test_a_project_file_too_large_to_keep_is_never_replaced_by_a_smaller_one(client, auth, db, monkeypatch):
-  # Its old version could not be brought back, so the agent's filtered copy
-  # stays in the agent's copy instead of replacing it.
-  from app import project_scan
+def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_original(client, auth, db, monkeypatch):
+  # A file too large for a version is kept whole before the agent's smaller
+  # version replaces it; with no room for that backup, nothing is replaced
+  # and the agent's version waits in its copy.
+  from app import project_scan, resource_pressure
   big = "a,b\n" + "1,2\n" * 40
   project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
   root = _root(db, project)
@@ -849,12 +850,32 @@ def test_a_project_file_too_large_to_keep_is_never_replaced_by_a_smaller_one(cli
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
   ws = _ws(db, project, "agent-filter")
   (ws.folder / "data/big.csv").write_text("a,b\n1,2\n")
+
+  real_status, real_volume = resource_pressure.disk_status, project_versions._on_the_store_volume
+  monkeypatch.setattr(project_versions, "_on_the_store_volume", lambda _info: False)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": 10}, "pressure": {"state": "constrained", "constrained_below_bytes": 100},
+  })
   report = _step(ws)
-  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.BLOCKED)]
-  assert "data/big.csv" in report.note() and "could not be brought back" in report.note()
+  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.NO_ROOM)]
+  assert "data/big.csv" in report.note() and "more free space" in report.note()
   assert (root / "data/big.csv").read_text() == big
   assert (ws.folder / "data/big.csv").read_text() == "a,b\n1,2\n"
   assert agent_workspaces._holds_unpublished(ws)
+
+  # Room again: the file is linked into the store, then replaced.
+  monkeypatch.setattr(resource_pressure, "disk_status", real_status)
+  monkeypatch.setattr(project_versions, "_on_the_store_volume", real_volume)
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.APPLIED)]
+  assert (root / "data/big.csv").read_text() == "a,b\n1,2\n"
+  row = db.query(models.ProjectChange).filter_by(project_id=ws.project_id, path="data/big.csv").order_by(
+    models.ProjectChange.id.desc()).first()
+  db.rollback()
+  original = project_versions.original_path(ws.project_id, row.base_revision)
+  assert original is not None and original.read_text() == big
+  assert project_versions.restore_original(ws.project_id, row.base_revision, root / "data/big.csv")
+  assert (root / "data/big.csv").read_text() == big
 
 
 def test_a_file_where_the_project_has_a_folder_is_reported_and_the_rest_still_publishes(client, auth, db):
