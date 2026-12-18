@@ -2337,6 +2337,7 @@ export function createUseDocument(storage, reactProvider = null) {
         value: initialValue,
         base: null,
         version: null,
+        refreshSeq: 0,
         chain: Promise.resolve(),
       }
       // The path/enable pair deliberately owns controller identity. A changing
@@ -2359,6 +2360,8 @@ export function createUseDocument(storage, reactProvider = null) {
     }))
 
     const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
+      // A subscription or edit also supersedes any older read on this path.
+      owner.refreshSeq += 1
       owner.value = value
       setState((previous) => previous.controller === owner
         ? { controller: owner, value, status, lastError }
@@ -2367,10 +2370,12 @@ export function createUseDocument(storage, reactProvider = null) {
 
     const refresh = React.useCallback(async () => {
       if (!enabled) return controller.value
+      const seq = ++controller.refreshSeq
       try {
         const loaded = storage.getWithVersion
           ? await storage.getWithVersion(path, 'json')
           : { value: await storage.get(path), version: undefined }
+        if (seq !== controller.refreshSeq) return controller.value
         const next = loaded.value == null ? initialValue : loaded.value
         const reconciled = reconcileIdentity(controller.value, next, identity)
         controller.base = reconciled
@@ -2378,6 +2383,7 @@ export function createUseDocument(storage, reactProvider = null) {
         setValue(controller, reconciled, 'ready', null)
         return reconciled
       } catch (e) {
+        if (seq !== controller.refreshSeq) throw e
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
@@ -2407,7 +2413,11 @@ export function createUseDocument(storage, reactProvider = null) {
         controller.base = value
         setValue(controller, value, 'ready', null)
       })
-      return () => { alive = false; if (unsub) unsub() }
+      return () => {
+        alive = false
+        controller.refreshSeq += 1
+        if (unsub) unsub()
+      }
     }, [path, initialValue, identity, controller, enabled, refresh, setValue])
 
     const update = React.useCallback((fn) => {

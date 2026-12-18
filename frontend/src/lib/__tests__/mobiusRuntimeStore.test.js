@@ -1953,6 +1953,66 @@ test('useDocument path changes never seed the new document from the previous pat
   }])
 })
 
+test('useDocument ignores a superseded refresh on the same path', async t => {
+  freshEnv()
+  let reads = 0
+  let release
+  const older = new Promise(resolve => { release = resolve })
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2 ? older : { value: reads, version: String(reads) },
+    subscribe: () => () => {},
+  }, 'same.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  assert.equal(await doc.handle.refresh(), 3)
+  release({ value: 2, version: '2' })
+  await pending
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument keeps a subscription update received while refreshing', async t => {
+  freshEnv()
+  let notify
+  let release
+  let reads = 0
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 1
+      ? { value: 1, version: '1' }
+      : new Promise(resolve => { release = resolve }),
+    subscribe: (_, fn) => { notify = fn },
+  }, 'live.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  notify(7)
+  release({ value: 4, version: '4' })
+  await pending
+  assert.equal(doc.state().value, 7)
+  assert.equal(doc.state().controller.base, 7)
+})
+
+test('useDocument keeps a finished save when an earlier refresh rejects', async t => {
+  freshEnv()
+  let reads = 0
+  let reject
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: () => ++reads === 2
+      ? new Promise((_, fail) => { reject = fail })
+      : { value: 1, version: '1' },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'late.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  const pending = doc.handle.refresh()
+  await doc.handle.set(2)
+  reject(new Error('old read'))
+  await assert.rejects(pending, /old read/)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
+})
+
 test('useDocument ignores a late refresh from the previous path', async () => {
   freshEnv()
   const { createUseDocument } = await runtimeExports()

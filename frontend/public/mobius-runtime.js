@@ -1946,6 +1946,7 @@ function createUseDocument(storage, reactProvider = null) {
 				value: initialValue,
 				base: null,
 				version: null,
+				refreshSeq: 0,
 				chain: Promise.resolve()
 			};
 		}, [path, enabled]);
@@ -1963,6 +1964,7 @@ function createUseDocument(storage, reactProvider = null) {
 			lastError: null
 		}));
 		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+			owner.refreshSeq += 1;
 			owner.value = value;
 			setState((previous) => previous.controller === owner ? {
 				controller: owner,
@@ -1973,11 +1975,13 @@ function createUseDocument(storage, reactProvider = null) {
 		}, []);
 		const refresh = React.useCallback(async () => {
 			if (!enabled) return controller.value;
+			const seq = ++controller.refreshSeq;
 			try {
 				const loaded = storage.getWithVersion ? await storage.getWithVersion(path, "json") : {
 					value: await storage.get(path),
 					version: void 0
 				};
+				if (seq !== controller.refreshSeq) return controller.value;
 				const next = loaded.value == null ? initialValue : loaded.value;
 				const reconciled = reconcileIdentity(controller.value, next, identity);
 				controller.base = reconciled;
@@ -1985,6 +1989,7 @@ function createUseDocument(storage, reactProvider = null) {
 				setValue(controller, reconciled, "ready", null);
 				return reconciled;
 			} catch (e) {
+				if (seq !== controller.refreshSeq) throw e;
 				setState((previous) => previous.controller === controller ? {
 					controller,
 					value: controller.value,
@@ -2025,6 +2030,7 @@ function createUseDocument(storage, reactProvider = null) {
 			});
 			return () => {
 				alive = false;
+				controller.refreshSeq += 1;
 				if (unsub) unsub();
 			};
 		}, [
