@@ -7,7 +7,8 @@
    an ambient cookie. The server confines it to one project and one
    membership, renews it while they keep coming back, and voids every copy
    at once when they leave or the owner removes them
-   (`routes/project_member_access.py`). */
+   (`routes/project_member_access.py`). Each tab also keeps a copy of the
+   pass it works with, so that it reopens as the same member (`settlePass`). */
 
 const PREFIX = 'mobius:project-session:'
 
@@ -32,7 +33,7 @@ export function guestSession(projectId) {
 }
 
 // True once the browser holds it; false when it could not keep it (blocked
-// or full storage), and the tab goes on with the pass in memory.
+// or full storage).
 export function keepGuestSession(projectId, session) {
   const store = storage()
   if (!store) return false
@@ -44,29 +45,17 @@ export function keepGuestSession(projectId, session) {
   }
 }
 
-// A tab opened before passes were kept for the browser holds its pass in
-// its own sessionStorage, as a bare token under the same key: hand that one
-// to the browser now, or null when the tab holds none. The tab's copy goes
-// only once the browser has kept the pass: until then it is the tab's only
-// way back in on reload, so it follows the tab's renewals
-// (`adoptRenewedToken`) and goes when the session ends
-// (`forgetGuestSession`).
-export function adoptTabSession(projectId) {
-  try {
-    const token = tabStorage()?.getItem(PREFIX + projectId)
-    if (!token) return null
-    if (keepGuestSession(projectId, { token })) tabStorage().removeItem(PREFIX + projectId)
-    return { token }
-  } catch {
-    return null
-  }
+// The tab's own copy of the pass it works with, as a bare token under the
+// same key in its sessionStorage (where every tab kept it before passes were
+// kept for the browser). It survives a reload of that tab, so a tab comes
+// back as the member it was, even when the browser keeps another
+// membership's pass for the project or could not keep this one.
+function tabPass(projectId) {
+  try { return tabStorage()?.getItem(PREFIX + projectId) || '' } catch { return '' }
 }
 
-function followTabCopy(projectId, token, next) {
-  try {
-    const tab = tabStorage()
-    if (tab?.getItem(PREFIX + projectId) === token) tab.setItem(PREFIX + projectId, next)
-  } catch { /* the tab goes on with the pass in memory */ }
+function keepTabPass(projectId, token) {
+  try { tabStorage()?.setItem(PREFIX + projectId, token) } catch { /* the tab goes on with the pass in memory */ }
 }
 
 // The membership a pass belongs to and when it runs out, read (not verified)
@@ -86,29 +75,54 @@ function passClaims(token) {
   }
 }
 
-// The pass a tab goes on with once it renewed `token` into `fresh`. The
-// browser keeps one pass per project, and every tab of that membership
-// follows it: of two passes for one membership, the one issued last is kept,
-// so a late answer never replaces a newer pass, and a tab that lost a
-// renewal race takes the pass its sibling kept. A pass kept for another
-// membership (the project joined again through another invitation) is
-// neither taken over nor overwritten: the tab goes on as the member it opened
-// as, with its own pass in memory, and its Leave ends only that membership.
-export function adoptRenewedToken(projectId, token, fresh) {
+// The one rule for the pass a tab goes on with, when it opens and after
+// each renewal: the tab keeps its membership. Of two passes for that
+// membership, the one issued last is kept, by the browser and the tab, so a
+// late answer never replaces a newer pass and a tab that lost a renewal race
+// takes the pass its sibling kept. A pass the browser keeps for another
+// membership (the project joined again through another invitation), or one
+// whose membership can't be read, is neither taken over nor overwritten.
+// `replaced` is the pass `own` renewed: the browser's copy of it is
+// superseded whatever its claims say.
+function settlePass(projectId, own, replaced = '') {
   const saved = guestSession(projectId)
-  let next = fresh
-  if (saved?.token === token) {
-    keepGuestSession(projectId, { ...saved, token: fresh })
-  } else if (saved) {
+  let next = own
+  if (!saved) {
+    keepGuestSession(projectId, { token: own })
+  } else if (saved.token === replaced) {
+    keepGuestSession(projectId, { ...saved, token: own })
+  } else if (saved.token !== own) {
     const kept = passClaims(saved.token)
-    const renewed = passClaims(fresh)
-    if (kept && renewed && kept.member === renewed.member) {
-      if (kept.expires >= renewed.expires) next = saved.token
-      else keepGuestSession(projectId, { ...saved, token: fresh })
+    const mine = passClaims(own)
+    if (kept && mine && kept.member === mine.member) {
+      if (kept.expires >= mine.expires) next = saved.token
+      else keepGuestSession(projectId, { ...saved, token: own })
     }
   }
-  followTabCopy(projectId, token, next)
+  keepTabPass(projectId, next)
   return next
+}
+
+// A pass just given to this browser (an invitation redeemed, or a pass
+// handed over by the member's own Möbius): kept for the browser, and for the
+// tab even when the browser can't keep it, so reloading the tab finds it.
+export function enterGuestSession(projectId, session) {
+  keepGuestSession(projectId, session)
+  keepTabPass(projectId, session.token)
+  return session.token
+}
+
+// The pass a tab opens with, or '' when there is none: `chosen` (a pass
+// just handed over, or the one kept for the invitation opened again), else
+// the one the tab already worked with, else the one the browser keeps.
+export function openGuestSession(projectId, chosen = '') {
+  const own = chosen || tabPass(projectId) || guestSession(projectId)?.token || ''
+  return own && settlePass(projectId, own)
+}
+
+// The pass a tab goes on with once it renewed `token` into `fresh`.
+export function adoptRenewedToken(projectId, token, fresh) {
+  return settlePass(projectId, fresh, token)
 }
 
 // Only while this browser still holds `token`: an answer about an older

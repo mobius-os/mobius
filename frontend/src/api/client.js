@@ -648,7 +648,9 @@ export async function apiFetch(requestPath, options = {}) {
     removeCallerAbort?.()
   }
 
-  if (res.status === 401 && sentCredential && !setupSession.isInProgress()) {
+  // The setup wizard's grace covers only the owner's own sign-in: a scoped
+  // session's refusal always ends it, even in a tab that once ran setup.
+  if (res.status === 401 && sentCredential && (ephemeralAuthEnabled || !setupSession.isInProgress())) {
     if (ephemeralAuthEnabled) {
       // Handed back like any other error status: it neither ends the live
       // session nor is replayed with it.

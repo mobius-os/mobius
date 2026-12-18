@@ -8,6 +8,7 @@ import {
   getToken,
   setEphemeralAuthSession,
 } from '../../api/client.js'
+import * as setupSession from '../setupSession.js'
 
 test('embedded chat exposes only its memory-only scoped session', () => {
   let storageReads = 0
@@ -58,4 +59,26 @@ test('a refusal of a pass this document has since replaced neither ends nor repl
   await assert.rejects(current, /EMBED_AUTH_EXPIRED/)
   assert.equal(getToken(), null)
   assert.ok(expired.includes('mobius:ephemeral-auth-expired'))
+})
+
+test('a refusal of the scoped session in use ends it even in a tab that once ran owner setup', async () => {
+  const expired = []
+  globalThis.window = { dispatchEvent: event => expired.push(event.type) }
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
+  setupSession.setInProgress(true)
+  try {
+    beginEphemeralAuth()
+    setEphemeralAuthSession('pass-1', null)
+    const sent = []
+    globalThis.fetch = async (url, options) => {
+      sent.push(options.headers.Authorization)
+      return new Response('', { status: 401 })
+    }
+    await assert.rejects(apiFetch('/projects/p1/member-access/leave', { method: 'POST' }), /EMBED_AUTH_EXPIRED/)
+    assert.equal(getToken(), null)
+    assert.ok(expired.includes('mobius:ephemeral-auth-expired'))
+    assert.deepEqual(sent, ['Bearer pass-1'])
+  } finally {
+    setupSession.setInProgress(false)
+  }
 })

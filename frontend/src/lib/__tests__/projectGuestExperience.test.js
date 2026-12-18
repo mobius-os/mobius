@@ -291,15 +291,14 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
     },
     removeItem: key => values.delete(key),
   } })
-  // The tab's own storage, as a tab opened before passes were kept for the
-  // browser left it; it outlives a reload of the same tab.
-  if (tab) {
-    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: {
-      getItem: key => tab.get(key) ?? null,
-      setItem: (key, value) => tab.set(key, value),
-      removeItem: key => tab.delete(key),
-    } })
-  }
+  // The tab's own storage: it outlives a reload of the same tab, so a test
+  // reloads a tab by opening the page again with the same map.
+  const tabValues = tab ?? new Map()
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: {
+    getItem: key => tabValues.get(key) ?? null,
+    setItem: (key, value) => tabValues.set(key, value),
+    removeItem: key => tabValues.delete(key),
+  } })
   globalThis.document = {
     getElementById: () => null,
     visibilityState: 'visible',
@@ -308,7 +307,7 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
   }
   const view = renderHook(() => ProjectShare())
   return {
-    ...page, share, view,
+    ...page, share, view, tab: tabValues,
     all: () => elementsOf(view.result.current),
     workspace: () => elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace'),
     endedScreen: () => elementsOf(view.result.current).some(element => element.props.children === 'This session has ended'),
@@ -584,6 +583,14 @@ test('a guest whose browser can’t keep the pass stays signed in, in the tab th
   } finally {
     page.close()
   }
+  // Reloading that tab opens the project again with the same pass.
+  const reloaded = openSharePage({ storageFails: true, tab: page.tab })
+  try {
+    await settle(() => reloaded.workspace())
+    assert.deepEqual(reloaded.share.passes, ['member-pass', 'fresh-pass'])
+  } finally {
+    reloaded.close()
+  }
 })
 
 test('a pass handed over by the member’s own Möbius works in this tab even when the browser can’t keep it', async () => {
@@ -596,6 +603,13 @@ test('a pass handed over by the member’s own Möbius works in this tab even wh
     assert.deepEqual(page.share.passes, [handed, 'fresh-pass'])
   } finally {
     page.close()
+  }
+  const reloaded = openSharePage({ storageFails: true, tab: page.tab })
+  try {
+    await settle(() => reloaded.workspace())
+    assert.deepEqual(reloaded.share.passes, ['fresh-pass', 'fresh-pass'])
+  } finally {
+    reloaded.close()
   }
 })
 
@@ -759,15 +773,27 @@ test('the Try again question closes when the session ends while it is open', asy
 })
 
 test('a Leave refused for a pass renewed while it waited asks again with the current pass, not the guest', async () => {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => now
   let attempts = 0
   const page = openSharePage({
     stored: { [SESSION_KEY]: { token: 'member-pass' } },
     session: {
+      renew: async id => {
+        const { renewed } = globalThis.__shareSession
+        renewed.push(id)
+        return ok({ access_token: `fresh-pass-${renewed.length}` })
+      },
       leave: async id => {
         page.share.left.push(id)
         attempts += 1
-        // As the request layer hands back a refusal of a pass since replaced.
-        return attempts === 1 ? { ok: false, status: 401 } : { ok: true, status: 204 }
+        if (attempts > 1) return { ok: true, status: 204 }
+        // The tab renews its pass while this Leave waits, and the request
+        // layer hands back the refusal of the pass it replaced.
+        now += 25 * 60 * 60 * 1000
+        await [...page.timers.values()][0].fn()
+        return { ok: false, status: 401 }
       },
     },
   })
@@ -776,9 +802,66 @@ test('a Leave refused for a pass renewed while it waited asks again with the cur
     page.share.answers.push(true)
     await page.workspace().props.exit.onClick()
     await flush()
+    assert.deepEqual(page.share.passes, ['member-pass', 'fresh-pass-1', 'fresh-pass-2'])
     assert.deepEqual(page.share.left, ['project-9', 'project-9'])
     assert.equal(page.share.asked.length, 1)
     assert.ok(page.leftScreen())
+  } finally {
+    Date.now = realNow
+    page.close()
+  }
+})
+
+test('a Leave refused for the pass it still holds is not sent again on its own', async () => {
+  const page = openSharePage({
+    stored: { [SESSION_KEY]: { token: 'member-pass' } },
+    session: {
+      leave: async id => {
+        page.share.left.push(id)
+        // A refusal the request layer handed back with the pass unchanged.
+        return { ok: false, status: 401 }
+      },
+    },
+  })
+  try {
+    await flush()
+    page.share.answers.push(true, false)
+    await page.workspace().props.exit.onClick()
+    await flush()
+    assert.deepEqual(page.share.left, ['project-9'])
+    assert.deepEqual(page.share.asked.map(question => question.title), ['Leave this project?', 'Couldn’t confirm you left'])
+    assert.ok(page.workspace())
+  } finally {
+    page.close()
+  }
+})
+
+test('a reloaded tab comes back as the member it was, and its Leave ends only that membership', async () => {
+  const own = signedPass('member-a', 2000)
+  const otherMember = { token: signedPass('member-b', 9000), invite: 'digest-b' }
+  let leftWith = ''
+  const page = openSharePage({
+    // The project was joined again through another invitation in another
+    // tab, whose pass the browser now keeps; this tab worked as member-a.
+    stored: { [SESSION_KEY]: otherMember },
+    tab: new Map([[SESSION_KEY, own]]),
+    session: {
+      renew: async id => { globalThis.__shareSession.renewed.push(id); return ok({ access_token: signedPass('member-a', 3000) }) },
+      leave: async id => { page.share.left.push(id); leftWith = page.share.passes.at(-1); return { ok: true, status: 204 } },
+    },
+  })
+  try {
+    await flush()
+    assert.deepEqual(page.share.passes, [own, signedPass('member-a', 3000)])
+    assert.deepEqual(page.kept(), otherMember)
+    assert.equal(page.tab.get(SESSION_KEY), signedPass('member-a', 3000))
+    page.share.answers.push(true)
+    await page.workspace().props.exit.onClick()
+    await flush()
+    assert.ok(page.leftScreen())
+    assert.equal(leftWith, signedPass('member-a', 3000))
+    assert.deepEqual(page.kept(), otherMember)
+    assert.equal(page.tab.has(SESSION_KEY), false)
   } finally {
     page.close()
   }
