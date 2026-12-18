@@ -41,11 +41,11 @@ import os
 import shutil
 import stat
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from app import project_knowledge, project_versions, project_writes, storage_io, workspace_files
+from app import project_knowledge, project_writes, storage_io
 from app.config import get_settings
 from app.resource_pressure import GIB, MIB
 
@@ -166,48 +166,8 @@ def _as_files_stand(root: Path, stored: dict[str, int]) -> dict[str, int]:
   return {path: count for path, count in counts.items() if count > 0}
 
 
-# Files take whole blocks of the volume.
-_BLOCK_BYTES = 4096
-
-
-def _on_disk(size: int) -> int:
-  return -(-size // _BLOCK_BYTES) * _BLOCK_BYTES
-
-
-def _keeping(project_id: str, revision: str | None, size: int) -> int:
-  """What keeping a version of ``size`` bytes adds to the volume: nothing
-  when it is kept already."""
-  return 0 if project_versions.is_kept(project_id, revision) else _on_disk(project_versions.kept_bytes_at_most(size))
-
-
-def version_bytes(project_id: str, content: bytes) -> int:
-  """What keeping ``content`` as a version adds to the volume."""
-  return _keeping(project_id, project_versions.revision_of(content), len(content))
-
-
-def _landing_bytes(project_id: str, root: Path, writes: Sequence[project_writes.Write]) -> int:
-  """At most what landing ``writes`` puts on the volume before it frees
-  anything (``project_writes.land_many``): the version each file holds now
-  is kept first, a removed one's too, then each written file is kept as a
-  version and written. A removal's only cost is keeping what it removes,
-  which every file saved through the write path already is."""
-  needed = 0
-  for write in writes:
-    source = write.moves_from or write.path
-    held = _size(root, source)
-    if held:
-      try:
-        revision = workspace_files.file_revision(root / source)
-      except OSError:
-        revision = None
-      needed += _keeping(project_id, revision, held)
-    if not write.deletes:
-      needed += version_bytes(project_id, write.content) + _on_disk(len(write.content))
-  return needed
-
-
 def _counts_after(
-  root: Path, actor_key: str, writes: Sequence[project_writes.Write], before: dict[str, int],
+  root: Path, actor_key: str, writes: tuple[project_writes.Write, ...], before: dict[str, int],
 ) -> dict[str, int]:
   """What members will have added to each file once ``writes`` land."""
   by_member = actor_key.startswith("member:")
@@ -247,18 +207,20 @@ def _left_by_failure(
 
 
 @contextlib.contextmanager
-def counted(project_id: str, root: Path, actor_key: str, writes: Sequence[project_writes.Write]) -> Iterator[None]:
-  """Admit and count one changeset around its landing, under the project's
-  source lock. A member's is refused (``StorageRefused``) when it would
-  take what members added to the project past ``MEMBER_PROJECT_MAX_BYTES``,
-  or when what it writes (its files, their kept versions and this count)
-  would leave less than the reserve free (``reserved``). A removal always
+def counted(project_id: str, root: Path, actor_key: str, landing: project_writes.Landing) -> Iterator[None]:
+  """Admit and count one planned changeset around its landing, under the
+  project's source lock. A member's is refused (``StorageRefused``) when it
+  would take what members added to the project past
+  ``MEMBER_PROJECT_MAX_BYTES``, or when what its plan puts on the volume
+  (``Landing.volume_bytes``), with this count, would leave less than the
+  reserve free (``reserved``). A removal always
   passes the limit, so members can make room, and past it so does an edit
   that adds nothing. What it adds is stored before it lands, and what it
   frees only once it has, so a removal stores nothing first. Should it fail,
   every file it left as it was counts as before, and every file it left
   changed keeps the charge (``_left_by_failure``)."""
   by_member = actor_key.startswith("member:")
+  writes = landing.writes
   stored = _stored(project_id)
   before = _as_files_stand(root, stored)
   after = _counts_after(root, actor_key, writes, before)
@@ -275,9 +237,9 @@ def counted(project_id: str, root: Path, actor_key: str, writes: Sequence[projec
   # Every later store of this change holds no more than ``charged`` does.
   needed = 0
   if by_member:
-    needed = _landing_bytes(project_id, root, writes)
+    needed = landing.volume_bytes()
     if charged != stored:
-      needed += _on_disk(len(_serialized(charged)))
+      needed += storage_io.on_volume(len(_serialized(charged)))
   with reserved(actor_key, needed):
     sizes_before = {
       path: _size(root, path) for write in writes for path in (write.path, write.moves_from) if path is not None
@@ -316,3 +278,17 @@ def moving(project_id: str, root: Path, source: str, dest: str) -> Iterator[None
   _store(project_id, {**standing, **moved})
   yield
   _give_back(project_id, moved)
+
+
+def removed(project_id: str, root: Path, path: str) -> None:
+  """After the folder at ``path`` was removed outside the write path (the
+  folder delete route), under the project's source lock: what members
+  added to every file it held is given back, so a file put at one of those
+  paths later starts uncounted. A file the removal left keeps its count."""
+  stored = _stored(project_id)
+  left = {
+    counted_path: count for counted_path, count in stored.items()
+    if not (counted_path == path or counted_path.startswith(path + "/")) or _size(root, counted_path)
+  }
+  if left != stored:
+    _give_back(project_id, left)

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes
+from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
 
 
 def _rev(text: str) -> str:
@@ -673,22 +673,23 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
   versions) until it has landed, across every project: two writes cannot
   each pass on the same free space."""
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
-  block = project_member_storage._BLOCK_BYTES
-  # Room for one block each of a new file, its kept version and the count.
-  free_above_reserve = 3 * block
+  block = storage_io.BLOCK_BYTES
+  # Room for one block each of a new file, its kept version, the count and
+  # the store folder that version may need.
+  free_above_reserve = 4 * block
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
   assert client.put(
     f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
-    json={"content": "y" * (block + 1), "expected_revision": None},
+    json={"content": "y" * (2 * block + 1), "expected_revision": None},
   ).status_code == 413
   _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
   with project_member_storage.reserved("member:other", 600):
     with pytest.raises(project_member_storage.StorageRefused):
-      with project_member_storage.reserved("member:another", 3 * block - 500):
+      with project_member_storage.reserved("member:another", free_above_reserve - 500):
         pass
     with project_member_storage.reserved("owner", 10_000_000):
       pass  # the owner is not held to it
-  with project_member_storage.reserved("member:another", 3 * block - 500):
+  with project_member_storage.reserved("member:another", free_above_reserve - 500):
     pass
   assert project_member_storage._reserved == 0
 
@@ -717,6 +718,50 @@ def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db,
   asked.clear()
   assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
   assert asked == []
+
+
+def _on_volume(project_id: str, root: Path) -> dict[Path, int]:
+  """What each of the project's files, kept versions and folders takes on the volume."""
+  taken: dict[Path, int] = {}
+  for top in (root, project_versions._project_dir(project_id)):
+    for folder, folders, files in os.walk(top):
+      taken.update({Path(folder) / name: storage_io.BLOCK_BYTES for name in folders})
+      taken.update({Path(folder) / name: storage_io.on_volume(os.lstat(Path(folder) / name).st_size) for name in files})
+  return taken
+
+
+def _added(before: dict[Path, int], after: dict[Path, int]) -> int:
+  """What landing added to the volume before freeing anything: every new
+  or grown file and folder."""
+  return sum(size for path, size in after.items() if size > before.get(path, 0))
+
+
+def test_admission_reserves_what_the_landing_plan_puts_on_the_volume(client, auth, db, monkeypatch):
+  """Admission reserves the write path's own plan, not an estimate beside
+  it: every version landing keeps (an empty file's too), each file in whole
+  and each folder it makes. What a member's changeset was admitted for is
+  never less than what landing it adds to the volume."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), True)[1])
+  member = f"member:{_member_id(db, project_id)}"
+  # Written straight into the folder, so never kept: landing keeps both.
+  (root / "empty.txt").write_bytes(b"")
+  (root / "direct.txt").write_bytes(os.urandom(6000))
+  cases = [
+    [pm.Change(path="empty.txt", content=b"filled", base_revision=_rev(""))],
+    [pm.Change(path="direct.txt", content=None, base_revision=project_versions.revision_of((root / "direct.txt").read_bytes()))],
+    [pm.Change(path="a/b/c/new.txt", content=os.urandom(5000), base_revision=None),
+     pm.Change(path="a/b/other.txt", content=b"", base_revision=None)],
+  ]
+  for changes in cases:
+    before = _on_volume(project_id, root)
+    asked.clear()
+    _apply(db, project_id, *changes, actor=member, name="Mo")
+    added = _added(before, _on_volume(project_id, root))
+    assert added > 0 and asked and asked[-1] >= added, changes
+  # The empty file's version is part of the plan.
+  assert project_versions.read(project_id, _rev("")) == b""
 
 
 def test_a_change_whose_put_back_fails_keeps_the_charge_for_what_the_file_holds(client, auth, db, monkeypatch):
@@ -778,3 +823,18 @@ def test_a_move_the_full_disk_refuses_says_so(client, auth, db, monkeypatch):
   assert refused.status_code == 507, refused.text
   assert refused.json()["detail"]["code"] == "disk_full"
   assert (root / "notes.txt").exists()
+
+
+
+def test_removing_a_folder_gives_back_what_members_added_in_it(client, auth, db, monkeypatch):
+  """A folder removed whole retires the counts of the files in it, so a
+  file the owner later puts at one of those paths starts uncounted."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "d/x.txt", "y" * 100, None)
+  _save(client, mo, project_id, "keep.txt", "z" * 10, None)
+  assert client.delete(f"/api/projects/{project_id}/file?path=d", headers=auth).status_code == 200
+  assert _counted(project_id) == {"keep.txt": 10}
+  (root / "d").mkdir()
+  (root / "d" / "x.txt").write_text("the owner's own file\n")
+  assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"keep.txt": 10}

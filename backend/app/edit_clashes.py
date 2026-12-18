@@ -329,8 +329,9 @@ def _land_counted(write):
   """Land a brought-back edit. A member's is held to the room members are
   given, as any of their writes is (``project_member_storage.counted``)."""
   from app import project_member_storage, project_writes
-  with project_member_storage.counted(write.project_id, write.root, write.actor_key, [write]):
-    return project_writes.land(write)
+  landing = project_writes.plan([write])
+  with project_member_storage.counted(write.project_id, write.root, write.actor_key, landing):
+    return project_writes.land_many(landing)[0]
 
 
 def _revision(content: bytes | None) -> str | None:

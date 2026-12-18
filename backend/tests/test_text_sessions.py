@@ -369,7 +369,8 @@ def test_a_push_whose_turn_checkpoint_is_refused_for_room_is_not_stored(live, au
 def test_a_session_reopened_on_refused_typing_is_held_before_anyone_types(live, auth, db, monkeypatch):
   """The hold lives in memory: a session rebuilt from stored typing (after a
   restart) tries it first, so while it is still refused a joining editor is
-  told at once and cannot store more on top."""
+  told before it gets the text (it does not join a held session) and cannot
+  store more on top."""
   from app import project_member_storage
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
   client = live
@@ -387,11 +388,14 @@ def test_a_session_reopened_on_refused_typing_is_held_before_anyone_types(live, 
   client.portal.call(_crash)
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
   with client.websocket_connect(f"/api/projects/{project}/document") as mo:
-    doc = _open(mo, mo_token)
-    assert doc["text"] == "one\nTWO\n"
-    assert json.loads(mo.receive_text())["type"] == "held"
+    mo.send_text(json.dumps({"type": "hello", "token": mo_token, "path": "n.txt"}))
+    held = json.loads(mo.receive_text())
+    assert (held["type"], held["code"]) == ("held", "storage_low")
+    doc = json.loads(mo.receive_text())
+    assert (doc["type"], doc["text"]) == ("doc", "one\nTWO\n")
     _push(mo, doc["version"], [[0, "x"], 8], "mo-2")
-    assert _until(mo, "push-result")["refused"] == "held"
+    refused = _until(mo, "push-result")
+    assert (refused["refused"], refused["message"]) == ("held", held["message"])
   assert _stored_versions(db, project) == [1]
   assert _file(client, auth, project) == "one\ntwo\n"
 

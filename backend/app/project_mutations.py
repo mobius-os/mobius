@@ -237,8 +237,9 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
-  with project_member_storage.counted(project_id, root, actor_key, writes):
-    landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  landing = project_writes.plan(writes)
+  with project_member_storage.counted(project_id, root, actor_key, landing):
+    landed_list = project_writes.land_many(landing, txn_id, builds=builds)
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:

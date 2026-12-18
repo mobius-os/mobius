@@ -502,6 +502,36 @@ test('a held session with nothing unsent leaves this editor nothing of its own t
   assert.equal(handoff.text, handoff.base)
 })
 
+test('a push refused because the session is held ends as held, never as an ordinary refusal', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  a.type(0, 'y')
+  // The push-result can arrive before the session's own notice.
+  server.sockets[0].receive({ type: 'push-result', ok: false, version: server.version, refused: 'held', message: 'No room.' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.deepEqual(
+    [handoff.reason, handoff.base, handoff.text, handoff.message],
+    ['held', 'xone\ntwo\n', 'yxone\ntwo\n', 'No room.'],
+  )
+})
+
+test('an editor told the session is held before its text does not join it', () => {
+  const { server, FakeSocket } = fakeServer()
+  server.handle = (socket, message) => {
+    if (message.type === 'hello') server.deliver(socket, { type: 'held', code: 'storage_low', message: 'No room.' })
+  }
+  const a = editor(server, FakeSocket, { opened: 'one\ntwo\n' })
+  a.type(0, 'x')
+  server.flush()
+  assert.equal(a.events.some(([kind]) => kind === 'up'), false)
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  // What it opened with is the base: only its own typing is on top.
+  assert.deepEqual([handoff.reason, handoff.base, handoff.text], ['held', 'one\ntwo\n', 'xone\ntwo\n'])
+})
+
 test('a deleted file ends co-editing, handing back its typing', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)

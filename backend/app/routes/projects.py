@@ -3348,7 +3348,7 @@ async def keep_project_version(
     raise HTTPException(400, "The body is not that version.")
   # Kept outside the folder: held to the free-space reserve, not counted.
   with _storage_refusals(), project_member_storage.reserved(
-    _change_actor(principal)[0], project_member_storage.version_bytes(str(project.id), content),
+    _change_actor(principal)[0], project_versions.keeping_bytes(str(project.id), {revision: len(content)}),
   ):
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
@@ -3404,7 +3404,10 @@ async def delete_project_file(
     # A folder is removed whole, as before: nothing reads kept versions of
     # files that no longer exist, and a dependency tree would only cost time
     # under the lock and disk.
-    shutil.rmtree(target)
+    try:
+      shutil.rmtree(target)
+    finally:
+      project_member_storage.removed(str(project.id), root, path)
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded.
     project.updated_at = now_naive_utc()

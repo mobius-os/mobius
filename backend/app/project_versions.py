@@ -132,26 +132,42 @@ def keep(project_id: str, content: bytes) -> str:
   return revision
 
 
-def is_kept(project_id: str, revision: str | None) -> bool:
-  """Whether that version is kept now: keeping it again writes nothing."""
-  return bool(revision) and _blob_path(project_id, revision).is_file()
-
-
 def kept_bytes_at_most(size: int) -> int:
   """The most keeping a version of ``size`` bytes writes: compression adds
   a few bytes to content it cannot shrink."""
   return size + size // 1024 + 64
 
 
+def keeping_bytes(project_id: str, versions: dict[str, int]) -> int:
+  """At most what keeping ``versions`` (revision -> size) adds to the
+  volume: each one not kept yet, compressed at worst, and each store folder
+  that keeping makes. A version kept already writes nothing."""
+  needed = 0
+  folders: set[Path] = set()
+  for revision, size in versions.items():
+    blob = _blob_path(project_id, revision)
+    if blob.is_file():
+      continue
+    needed += storage_io.on_volume(kept_bytes_at_most(size))
+    folders.update(storage_io.missing_parent_folders(blob))
+  return needed + len(folders) * storage_io.BLOCK_BYTES
+
+
+def keeps_file_of(size: int) -> bool:
+  """Whether ``keep_file`` keeps a file of ``size`` bytes: only a process
+  writing the folder directly can make one larger than any project version."""
+  return size <= MAX_VERSION_BYTES
+
+
 def keep_file(project_id: str, target: Path) -> str | None:
   """Keep the file's current content and return its revision; None when
   there is no regular file there. A file larger than any project version
-  (only a process writing the folder directly can make one) is not kept,
-  but its revision is still returned so callers record the truth."""
+  is not kept (``keeps_file_of``), but its revision is still returned so
+  callers record the truth."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
-    if target.stat().st_size > MAX_VERSION_BYTES:
+    if not keeps_file_of(target.stat().st_size):
       return workspace_files.file_revision(target)
     content = target.read_bytes()
   except OSError:

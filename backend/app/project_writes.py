@@ -12,6 +12,12 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    fails, every file already written gets its kept version back.
 3. For a clash, tell the person whose edit was replaced.
 
+What landing does is planned first (``plan``): the version each file holds
+now, every version step 1 keeps and every file and folder step 2 makes. The
+plan is what admission reserves room for (``project_member_storage``), and
+landing checks that each file still holds the version planned, so the room
+reserved is the room landing takes.
+
 A crash during step 2 can leave a file newer than the change log says.
 Nothing is lost: every version involved was kept in step 1. A crash before
 step 3 only loses the push of the note; the note itself is recorded.
@@ -24,8 +30,10 @@ while it writes and records.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -81,6 +89,60 @@ def _target(root: Path, path: str) -> Path:
   return workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
 
 
+def _source(write: Write, target: Path) -> Path:
+  """The file a write replaces: a move's old path, otherwise its own."""
+  return _target(write.root, write.moves_from) if write.moves_from else target
+
+
+@dataclass(frozen=True)
+class Landing:
+  """One changeset as ``land_many`` lands it, planned before anything is
+  kept or written (``plan``)."""
+  writes: tuple[Write, ...]
+  # The version each write's file (a move's old path) holds now.
+  replaced: tuple[str | None, ...]
+  # Every version step 1 keeps, revision -> size: each file's current one
+  # (an empty file's too) and each one written.
+  kept: dict[str, int]
+  # The folders step 2 makes for new paths.
+  folders: frozenset[Path]
+
+  def volume_bytes(self) -> int:
+    """At most what landing puts on the volume before it frees anything:
+    the versions it keeps, every file it writes in whole (a replaced file
+    is freed only once the new one is in place), and the folders it makes."""
+    if not self.writes:
+      return 0
+    return (
+      project_versions.keeping_bytes(self.writes[0].project_id, self.kept)
+      + sum(storage_io.on_volume(len(write.content)) for write in self.writes if not write.deletes)
+      + len(self.folders) * storage_io.BLOCK_BYTES
+    )
+
+
+def plan(writes: Sequence[Write]) -> Landing:
+  """Plan landing ``writes`` (one project's changeset) as they stand now."""
+  replaced: list[str | None] = []
+  kept: dict[str, int] = {}
+  folders: set[Path] = set()
+  for write in writes:
+    target = _target(write.root, write.path)
+    source = _source(write, target)
+    before = workspace_files.file_revision(source)
+    replaced.append(before)
+    if before is not None:
+      try:
+        size = os.lstat(source).st_size
+      except FileNotFoundError:
+        size = 0  # removed directly meanwhile: landing refuses (``ChangedMeanwhile``)
+      if project_versions.keeps_file_of(size):
+        kept[before] = size
+    if not write.deletes:
+      kept[project_versions.revision_of(write.content)] = len(write.content)
+      folders.update(storage_io.missing_parent_folders(target))
+  return Landing(tuple(writes), tuple(replaced), kept, frozenset(folders))
+
+
 class ChangedMeanwhile(RuntimeError):
   """A file changed between the caller's check and the write: only a
   process writing the folder directly (outside the source lock) can do that,
@@ -106,23 +168,19 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
     return read()
 
 
-def land(write: Write) -> Landed:
-  return land_many([write])[0]
-
-
-def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
-  """One changeset of writes (and removals and moves) to one project's
-  files (see the module docstring). All writes share one project and root.
-  ``builds=False``: an agent's step mid-turn, which refreshes screens but
-  leaves rebuilding results to the turn's end (``append_project_change``)."""
+def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
+  """One planned changeset of writes (and removals and moves) to one
+  project's files (see the module docstring). All writes share one project
+  and root. ``builds=False``: an agent's step mid-turn, which refreshes
+  screens but leaves rebuilding results to the turn's end
+  (``append_project_change``)."""
+  writes, replaced = list(landing.writes), list(landing.replaced)
   if not writes:
     return []
   txn_id = txn_id or str(uuid.uuid4())
   project_id = writes[0].project_id
   targets = [_target(write.root, write.path) for write in writes]
-  sources = [_target(write.root, write.moves_from) if write.moves_from else target
-             for write, target in zip(writes, targets)]
-  replaced = [workspace_files.file_revision(source) for source in sources]
+  sources = [_source(write, target) for write, target in zip(writes, targets)]
   for write, source, before in zip(writes, sources, replaced):
     if project_versions.keep_file(write.project_id, source) != before:
       raise ChangedMeanwhile(f"{write.path} changed while it was being saved")

@@ -37,9 +37,10 @@ A checkpoint the write path refuses (a member's typing it will not take
 as it stands; its routes say why) leaves the session held (``_hold``): the
 typing stays stored and pending, never marked as written, and is tried again
 every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
-editing together; each keeps only its own typing the session never took as
-unsaved, for its ordinary save. No new typing is stored until a checkpoint
-lands. The hold is not stored: a session reopened on pending typing
+editing together; each keeps its own typing on top as an unsaved draft
+until the held typing is in the file (liveDocument.js, projectTextSave.js),
+so none of it is saved as anyone else's edit. No new typing is stored until
+a checkpoint lands. The hold is not stored: a session reopened on pending typing
 checkpoints it before anyone can type (``join``), which holds it again if
 it is still refused.
 
@@ -476,8 +477,9 @@ def _end_all(session: Session, code: int) -> None:
 class PushResult:
   accepted: bool
   version: int
-  # "client", "too_large" or "held" when refused as such: the editor stops
-  # editing together and saves its typing the ordinary way.
+  # "client" or "too_large" when refused as such: the editor stops editing
+  # together and saves its typing the ordinary way. "held": the session
+  # holds typing it has not written (``_hold``).
   refused: str | None = None
 
 
@@ -655,8 +657,8 @@ def _hold(session: Session, code: str, message: str) -> None:
   stored after the last checkpoint, for the next try (``_tend`` waits
   ``CHECKPOINT_MAX_S``) and for recovery. Every open editor, and any that
   joins, is sent ``held``: it stops editing together, leaving the typing the
-  session took to these retries, and saves only its own typing the session
-  never took the ordinary way. ``push`` stores no new typing meanwhile, so
+  session took to these retries, and keeps its own typing unsaved until
+  that typing is in the file. ``push`` stores no new typing meanwhile, so
   the pending history stays bounded."""
   session.held = {"type": "held", "code": code, "message": message}
   session.dirty_since = time.monotonic()
