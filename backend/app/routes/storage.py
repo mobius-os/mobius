@@ -450,21 +450,26 @@ def _list_directory_page(
   """
   limit = max(1, min(limit, _LIST_MAX_LIMIT))
   after = _decode_cursor(cursor)
+  # Missing directories are normal, but a failed read is not proof of an
+  # empty directory: callers persist successful listings for offline use.
   try:
-    scan = os.scandir(dir_path)
-  except OSError:
-    return [], None
-  with scan:
-    # Filter to listable entries (cheap: dirent type cache + name regex, no
-    # stat) BEFORE selection, so symlinks/unsafe names never occupy a page
-    # slot. nsmallest then keeps only limit+1 in a heap → O(limit) memory
-    # even for a directory of millions; the +1 tells us a next page exists
-    # without a second pass.
-    candidates = (
-      Path(e.path) for e in scan
-      if (after is None or e.name > after) and _is_listable_dirent(e)
-    )
-    page_plus = heapq.nsmallest(limit + 1, candidates, key=lambda c: c.name)
+    try:
+      scan = os.scandir(dir_path)
+    except (FileNotFoundError, NotADirectoryError):
+      return [], None
+    with scan:
+      # Filter to listable entries (cheap: dirent type cache + name regex, no
+      # stat) BEFORE selection, so symlinks/unsafe names never occupy a page
+      # slot. nsmallest then keeps only limit+1 in a heap → O(limit) memory
+      # even for a directory of millions; the +1 tells us a next page exists
+      # without a second pass.
+      candidates = (
+        Path(e.path) for e in scan
+        if (after is None or e.name > after) and _is_listable_dirent(e)
+      )
+      page_plus = heapq.nsmallest(limit + 1, candidates, key=lambda c: c.name)
+  except OSError as exc:
+    raise HTTPException(status_code=503, detail="Directory listing unavailable.") from exc
   has_more = len(page_plus) > limit
   page = page_plus[:limit]
   # _list_entry still runs (it does the stat for size/mtime and re-checks the

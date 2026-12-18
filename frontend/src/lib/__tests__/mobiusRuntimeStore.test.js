@@ -407,6 +407,58 @@ test('a delayed old listing cannot hide a concurrent confirmed create or restore
   assert.deepEqual(offline.entries.map((entry) => entry.name), ['create.json'])
 })
 
+for (const [label, invalid] of [
+  ['missing entries', { next_cursor: null }],
+  ['missing continuation field', { entries: [] }],
+  ['invalid continuation', { entries: [], next_cursor: 0 }],
+  ['invalid child', { entries: [{}], next_cursor: null }],
+  ['cursor cycle', { entries: [], next_cursor: 'first' }],
+]) {
+  test('an incomplete listing preserves the offline snapshot: ' + label, async t => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const list = () => s.listWithStatus('records', { includeContent: true })
+    server.seed('records/saved.json', { n: 1 })
+    await list()
+
+    const original = globalThis.fetch
+    t.after(() => { globalThis.fetch = original })
+    const pages = [
+      { entries: [{ name: 'new.json', path: 'records/new.json', type: 'file', content: 2 }],
+        next_cursor: 'first' },
+      { entries: [], next_cursor: 'second' },
+      invalid,
+    ]
+    let calls = 0
+    globalThis.fetch = async (url, opts) => String(url).includes('/apps-list/')
+      ? Response.json(pages[calls++] || { entries: [], next_cursor: null })
+      : original(url, opts)
+    const result = await list()
+    assert.equal(calls, 3)
+    assert.equal(result.source, 'cache')
+    assert.deepEqual(result.entries.map(e => e.content), [{ n: 1 }])
+
+    globalThis.fetch = original
+    server.setOnline(false)
+    assert.deepEqual((await list()).entries.map(e => e.name), ['saved.json'])
+    assert.equal(await s.get('records/new.json'), null)
+  })
+}
+
+test('a valid empty page with a continuation is not the end of the listing', async t => {
+  freshEnv()
+  const s = await newStorage()
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const item = { name: 'x', path: 'x', type: 'directory' }
+  globalThis.fetch = async url => Response.json(String(url).includes('cursor=next')
+    ? { entries: [item], next_cursor: null }
+    : { entries: [], next_cursor: 'next' })
+  const result = await s.listWithStatus('')
+  assert.equal(result.source, 'server')
+  assert.deepEqual(result.entries, [item])
+})
+
 test('content listings page at the server byte-budget boundary', async () => {
   const { server } = freshEnv()
   globalThis.indexedDB = {
@@ -1526,6 +1578,66 @@ test('online getWithVersion pairs the server value with its version, not a queue
   assert.deepEqual(current.value, { remote: 2 })
   assert.notEqual(current.version, baseline.version)
   assert.equal(await s.pendingCount(), 1)
+})
+
+test('a versioned read before drain does not overwrite the queued value or its confirmation', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'draft.json'
+  server.seed(path, { n: 1 })
+  const before = await s.getWithVersion(path)
+  server.setOnline(false)
+  const write = await s.durableWrite(path, { n: 2 }, { ifMatch: before.version })
+  assert.equal(write.durability, 'queued')
+
+  server.setOnline(true)
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  assert.deepEqual(server.serverValue(path), { n: 2 })
+  server.setOnline(false)
+  const local = await s.getWithVersion(path)
+  assert.deepEqual(local.value, { n: 2 })
+  server.setOnline(true)
+  assert.equal(local.version, (await s.getWithVersion(path)).version)
+  assert.ok(local.version)
+})
+
+test('draining a delete during a versioned read cannot resurrect the old value offline', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'removed.json'
+  server.seed(path, { n: 1 })
+  await s.getWithVersion(path)
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  const fetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = fetch })
+  globalThis.fetch = async (url, opts) => {
+    const response = await fetch(url, opts)
+    if ((opts?.method || 'GET') === 'GET') await s._drain()
+    return response
+  }
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.get(path), null)
+})
+
+test('a reconnect blob probe cannot undo a pending deletion after drain', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'attachment.bin'
+  await s.setBlob(path, new Blob(['before']))
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  assert.equal(await s.getBlob(path), null)
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.getBlob(path), null)
 })
 
 test('getWithVersion bypasses a plain-read HTTP cache before CAS', async () => {

@@ -12,7 +12,9 @@ and merge it with local edits, or record a conflict),
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
 supervisor-handled path as the normal Settings restart),
 ``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
-``GET``/``PUT /channel`` (the release channel this instance follows). Read failures are
+``GET``/``PUT /channel`` (the release channel this instance follows), and
+``GET /version`` with ``GET /version/diff`` (what the instance follows, the
+code it runs and its local changes, for Settings' Version rows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -25,7 +27,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -33,7 +35,7 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update,
+  platform_auto_update, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
@@ -67,7 +69,7 @@ _PLAN_ERROR_MESSAGES = {
   "finish_update_first": (
     "Another update is not finished yet. Finish it in Settings before starting a new one."
   ),
-  "platform_source_off_main": platform_update.SOURCE_OFF_MAIN_MESSAGE,
+  **platform_update.SOURCE_REFUSAL_MESSAGES,
   "update_plan_stale": (
     "Möbius changed since this preview. Refresh and review the update again."
   ),
@@ -581,6 +583,49 @@ async def choose_release_channel(
   except PlatformUpdateError as exc:
     raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
   return choice
+
+
+@router.get("/version")
+async def get_platform_version(
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionView:
+  """The channel, the running version and the size of the local changes.
+  Fetch-free: it compares with the release the last check recorded."""
+  try:
+    return await asyncio.to_thread(platform_version.version_view)
+  except Exception as exc:
+    log.warning("platform version failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not read the running version. Try again.",
+    }) from exc
+
+
+@router.get("/version/diff")
+async def get_platform_version_diff(
+  head: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  comparison: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  tree: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionDiff:
+  """The local changes ``GET /version`` summarized, as a file list and one
+  bounded unified diff. Refused when the code moved since that summary,
+  uncommitted files included."""
+  try:
+    return await asyncio.to_thread(
+      platform_version.version_diff, head=head, comparison=comparison, tree=tree,
+    )
+  except platform_version.VersionSnapshotChanged as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "version_changed",
+      "message": "Möbius changed since these changes were read.",
+    }) from exc
+  except Exception as exc:
+    log.warning("platform version diff failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not show the local changes. Try again.",
+    }) from exc
 
 
 class LauncherSideOut(BaseModel):

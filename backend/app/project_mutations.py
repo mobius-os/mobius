@@ -86,6 +86,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
+  # The content also holds a project member's edits while the changeset is
+  # credited to someone else (a co-editing checkpoint credits whoever typed
+  # most): the app source it lands in waits for the owner's review all the
+  # same (``app_source_review``).
+  with_member_edits: bool = False
 
 
 class MoveBlocked(Exception):
@@ -190,6 +195,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
+          with_member_edits=change.with_member_edits,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -231,7 +237,7 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving,
+      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
     plans.append((change, result, landed))
   landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
