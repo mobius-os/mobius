@@ -146,6 +146,14 @@ from app import platform_channel as _platform_channel
 
 _platform_channel.STATE_PATH = Path(_tmp) / ".platform-channel.json"
 
+# The owner_token fixture provisions a password-holding owner for about a third
+# of the suite, and each production-cost hash takes ~0.2 s of CPU. Tests check
+# hash format and verification, not the work factor, so use bcrypt's minimum.
+# test_password_hashing.py proves the shipped cost in a fresh interpreter.
+from app import auth as _password_auth
+
+_password_auth.BCRYPT_ROUNDS = 4
+
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
 auth_limiter.enabled = False

@@ -1,6 +1,9 @@
 """Tests password-hash format compatibility and long-password coverage."""
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import bcrypt
 
@@ -12,6 +15,7 @@ from app import auth
 
 LONG_ASCII = "a" * 100  # 100 bytes (> 72)
 LONG_UNICODE = "🔒" * 30  # 120 UTF-8 bytes (> 72), multi-byte
+BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 
 def test_long_ascii_password_round_trips():
@@ -45,3 +49,31 @@ def test_legacy_bcrypt_hash_still_verifies_and_requests_upgrade():
 
 def test_malformed_hash_fails_closed():
   assert auth.verify_password("anything", "not-a-hash") is False
+
+
+def test_shipped_hash_cost_is_production_strength():
+  """tests/conftest.py lowers the cost for speed; production must not.
+
+  A fresh interpreter imports app.auth as the server does, so it sees the
+  shipped work factor rather than the suite's override.
+  """
+  probe = (
+    "from app import auth\n"
+    "hashed = auth.hash_password('probe')\n"
+    "bcrypt_hash = hashed.removeprefix(auth.PASSWORD_HASH_PREFIX)\n"
+    "print(auth.BCRYPT_ROUNDS, hashed.startswith(auth.PASSWORD_HASH_PREFIX),\n"
+    "  bcrypt_hash[:7], auth.verify_password('probe', hashed))\n"
+  )
+  result = subprocess.run(
+    [sys.executable, "-c", probe], cwd=BACKEND_DIR,
+    capture_output=True, text=True, timeout=120,
+  )
+  assert result.returncode == 0, result.stderr
+  assert result.stdout.split()[-4:] == ["12", "True", "$2b$12$", "True"]
+
+
+def test_suite_hashes_at_bcrypts_minimum_cost():
+  """Guards the suite's speed: a production-cost hash per owner_token costs
+  ~0.2 s, and about a third of the tests provision an owner."""
+  hashed = auth.hash_password("probe").removeprefix(auth.PASSWORD_HASH_PREFIX)
+  assert hashed.startswith("$2b$04$")
