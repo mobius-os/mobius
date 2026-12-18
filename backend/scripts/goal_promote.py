@@ -8,10 +8,11 @@ surface those tools, the one command-line fallback for every control is
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from collections.abc import Mapping
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -32,6 +33,13 @@ def _settings(env: Mapping[str, str]) -> tuple[str, str, str, str]:
   if missing:
     raise SystemExit(f"missing environment: {', '.join(missing)}")
   return base, token, chat_id, run_id
+
+
+# The backend may have committed before its reply was lost.
+MAYBE_PROMOTED = (
+  "It may already have taken effect: an identical promote_goal from this turn "
+  "returns the Goal it promoted instead of starting another."
+)
 
 
 def promote_goal(
@@ -55,21 +63,25 @@ def promote_goal(
   try:
     with urlopen(request, timeout=30) as response:
       raw = response.read()
-    try:
-      payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-      raise SystemExit("goal promotion failed: malformed response")
   except HTTPError as exc:
     raw = exc.read().decode("utf-8", errors="replace")
     try:
       detail = json.loads(raw).get("detail", raw)
     except json.JSONDecodeError:
       detail = raw
-    raise SystemExit(
-      f"goal promotion failed ({exc.code}): {detail}"
-    ) from exc
-  except URLError as exc:
-    raise SystemExit(f"goal promotion failed: {exc.reason}") from exc
+    failure = SystemExit(f"goal promotion failed ({exc.code}): {detail}")
+    # The control server reads the refusal's typed code and facts from these.
+    failure.http_status, failure.http_body = exc.code, raw
+    raise failure from exc
+  except (OSError, http.client.HTTPException) as exc:
+    # No complete reply arrived (a timeout, a refused or reset connection, a
+    # body cut short). The control server reports this cause as outcome unknown.
+    reason = getattr(exc, "reason", None) or exc
+    raise SystemExit(f"goal promotion outcome unknown: {reason}. {MAYBE_PROMOTED}") from exc
+  try:
+    payload = json.loads(raw) if raw else {}
+  except ValueError as exc:
+    raise SystemExit(f"goal promotion outcome unknown: the reply could not be read. {MAYBE_PROMOTED}") from exc
 
   if (
     not isinstance(payload, dict)

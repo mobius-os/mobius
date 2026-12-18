@@ -2022,6 +2022,28 @@ async def test_a_bind_refused_for_a_work_branch_says_to_return_to_main(
 
 
 @pytest.mark.asyncio
+async def test_a_bind_refused_for_a_held_main_says_to_free_it(
+  tmp_path, monkeypatch,
+):
+  _control, inbox = _install_control(tmp_path, monkeypatch)
+  monkeypatch.setattr(dc.platform_activation, "deployment_kind", lambda: "self_hosted")
+
+  def held(*_a, **_kw):
+    raise dc.platform_update.PlatformUpdateError("platform_main_held_elsewhere")
+
+  monkeypatch.setattr(dc.platform_update, "bind_update_operation", held)
+
+  with pytest.raises(dc.DeploymentControlError) as refused:
+    await dc._request_self_hosted_rebuild(
+      expected_sha="c" * 40, final_check=lambda: None,
+    )
+
+  assert refused.value.code == "platform_main_held_elsewhere"
+  assert refused.value.message == dc.platform_update.MAIN_HELD_ELSEWHERE_MESSAGE
+  assert not (inbox / "request.json").exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('deployment,path', [
   ('self_hosted', 'Caddyfile'),
   ('self_hosted', 'deployment/self-hosted-helper.required'),

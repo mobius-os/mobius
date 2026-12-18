@@ -2573,6 +2573,12 @@ def test_read_work_claim_route_returns_one_text_whole(client, auth, db):
   assert read.status_code == 200 and read.json()["text"] == summary
   assert client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:none", "field": "summary"}).status_code == 404
+  # A text replaced since its excerpt was shown is stale, not a missing claim.
+  replaced = client.get("/api/agent-coordination/work-claims/text", headers=scout,
+                        params={"work_key": "pr:2004:merge", "field": "summary", "digest": "0" * 16})
+  assert replaced.status_code == 404
+  assert replaced.json()["detail"]["code"] == "stale"
+  assert "The excerpt is what remains" in replaced.json()["detail"]["message"]
   assert client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:merge", "field": "owner_run_id"}).status_code == 422
   short = client.post("/api/agent-coordination/work-claims", headers=scout,

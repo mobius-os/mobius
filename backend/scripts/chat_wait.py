@@ -11,10 +11,11 @@ surface those tools, the one command-line fallback for every control is
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from collections.abc import Mapping
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -50,25 +51,38 @@ def _call(
   )
   try:
     with urlopen(request, timeout=30) as response:
-      return json.loads(response.read() or b"{}")
+      raw = response.read()
   except HTTPError as exc:
-    detail = exc.read().decode("utf-8", errors="replace")[:500]
-    raise SystemExit(f"request failed ({exc.code}): {detail}")
-  except (TimeoutError, URLError) as exc:
+    raw = exc.read(65536).decode("utf-8", errors="replace")
+    failure = SystemExit(f"request failed ({exc.code}): {raw[:500]}")
+    # The control server reads the refusal's typed code and facts from these.
+    failure.http_status, failure.http_body = exc.code, raw
+    raise failure from exc
+  except (OSError, http.client.HTTPException) as exc:
+    # No complete reply arrived (a timeout, a refused or reset connection, a
+    # body cut short). The control server reports this cause as outcome unknown.
     reason = getattr(exc, "reason", exc)
-    if isinstance(reason, TimeoutError):
-      # The server may have committed before the reply was lost; never
-      # report that as a plain failure the caller would answer with a new one.
-      retry = (
-        " Retrying an identical declare_wait in the same turn returns the wait"
-        " it already declared, with its original deadline and current status."
-        if (method, path) == ("POST", "/api/chat-waits") else ""
-      )
-      raise SystemExit(
-        f"no reply within 30 seconds; the {method} {path} request may "
-        f"already have taken effect, so do not treat it as failed.{retry}"
-      )
-    raise SystemExit(f"request failed: {reason}")
+    what = ("no reply within 30 seconds" if isinstance(reason, TimeoutError)
+            else f"no complete reply ({reason})")
+    raise SystemExit(_maybe_applied(method, path, what)) from exc
+  try:
+    return json.loads(raw or b"{}")
+  except ValueError as exc:
+    raise SystemExit(_maybe_applied(method, path, "the reply could not be read")) from exc
+
+
+def _maybe_applied(method: str, path: str, what: str) -> str:
+  # The server may have committed before the reply was lost; never report
+  # that as a plain failure the caller would answer with a new request.
+  retry = (
+    " Retrying an identical declare_wait in the same turn returns the wait"
+    " it already declared, with its original deadline and current status."
+    if (method, path) == ("POST", "/api/chat-waits") else ""
+  )
+  return (
+    f"{what}; the {method} {path} request may already have taken effect, "
+    f"so do not treat it as failed.{retry}"
+  )
 
 
 def declare_wait(

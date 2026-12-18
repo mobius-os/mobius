@@ -135,6 +135,18 @@ test('row building reserves exact paths before using rename/copy aliases', () =>
   assert.equal(aliasFallback.file, rename)
 })
 
+test('a literal summary path keeps the quotes and spaces of its name', () => {
+  const quoted = { path: '"x.py"', status: 'A', hunks: [{ header: 'quoted body', lines: [] }] }
+  const leading = { path: ' lead.py', status: 'A', hunks: [{ header: 'lead body', lines: [] }] }
+  const rows = buildFileRows([quoted, leading], [
+    { path: '"x.py"', literal: true },
+    { path: ' lead.py', literal: true },
+  ])
+  assert.deepEqual(rows.map(row => [row.path, row.file]), [['"x.py"', quoted], [' lead.py', leading]])
+  // Unmarked, a summary path is read as Git prints it.
+  assert.equal(buildFileRows([quoted], [{ path: '"\\"x.py\\""' }])[0].file, quoted)
+})
+
 test('preview state distinguishes unavailable bodies from real empty entries', () => {
   const unavailable = buildFileRows([], [
     { path: 'timed-out.txt', status: 'M', insertions: 40, deletions: 12 },

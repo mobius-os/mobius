@@ -29,6 +29,7 @@ import os
 import uuid
 import select
 import signal
+import shutil
 import subprocess
 import stat
 import sys
@@ -5130,6 +5131,7 @@ def test_hash_only_lock_update_needs_no_image_from_preview_to_boot(
   plan.pop("repo")
   record = pu.prepare_reviewed_update(**plan, repo=platform)
   assert record["requires_image"] is False
+  assert pu.restart_swaps_prepared_update()
 
   # The outgoing server swaps it in and the same image boots the new source.
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is True
@@ -6803,6 +6805,98 @@ def _prepare_package_update(platform: Path, origin: Path) -> dict:
   _local_commit(platform, edits={"backend/app/late.py": "LATE = 1\n"})
   (platform / "backend/app/local.py").write_text("LOCAL = 'in progress'\n")
   return record
+
+
+def test_a_restart_installs_a_prepared_image_update_once_its_image_runs(clone_env):
+  """Until its image runs, a replacement is owed and a restart installs
+  nothing. Once it runs, the next boot swaps the update in."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+
+  assert not pu.restart_swaps_prepared_update()
+  _boot_image(record["target"])
+  assert pu.restart_swaps_prepared_update()
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+
+
+def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
+  clone_env,
+):
+  """The branch can change after restart admission (during the drain, or
+  before a replaced container boots). The image's boot then serves the source
+  as it is and keeps the update prepared, instead of refusing every boot; back
+  on main, the next restart installs it with the late work.
+
+  The served source is the previous release, on the new image. It reads only
+  the rollback receipt the boot leaves (target, then the owner's sentence), so
+  it shows the update as needing repair with the switch-back instruction
+  instead of offering Restart to finish forever."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  before = _served_sha(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert _served_sha(platform) == before
+  assert pu.read_prepared_update()["state"] == "prepared"
+  assert pu.unfinished_update(platform)["action"] == "restart"
+  assert pu.restart_swaps_prepared_update()
+  # The receipt's format is the contract every earlier release reads.
+  assert pu.ROLLED_BACK_FLAG.read_text() == (
+    f"{record['target']}\n{pu._HELD_FOR_WORK_BRANCH}"
+  )
+  status = pu.platform_status(platform)
+  assert status["state"] == "rolled_back"
+  assert status["rollback_error"] == pu._HELD_FOR_WORK_BRANCH
+  assert "switch it back to main" in status["rollback_error"]
+  # Every boot on the branch says the same, once.
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu._read_rolled_back_flag()["error"] == pu._HELD_FOR_WORK_BRANCH
+
+  _git(platform, "checkout", "-q", pu.LOCAL_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+
+def test_a_boot_clears_only_its_own_work_branch_receipt(clone_env):
+  """Without a held update the boot drops the branch receipt, and never the
+  receipt of an update that failed its startup check."""
+  _origin, platform = clone_env
+  pu._write_rolled_back_flag("a" * 40, pu._HELD_FOR_WORK_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+  pu._write_rolled_back_flag("a" * 40, pu._FAILED_STARTUP_CHECK)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu._read_rolled_back_flag()["error"] == pu._FAILED_STARTUP_CHECK
+
+
+def test_a_damaged_receipt_never_stops_a_boot(clone_env):
+  """Tidying the receipt is only a notice: a boot with nothing to install
+  starts whatever sits at the receipt's path, and leaves it as it is."""
+  _origin, platform = clone_env
+  for damaged in (b"\xff\xfe not text", b"a" * 40 + b"\n" + b"x" * 4096):
+    pu.ROLLED_BACK_FLAG.write_bytes(damaged)
+    assert pu.settle_prepared_update_for_this_image(platform) == "none"
+    assert pu.ROLLED_BACK_FLAG.read_bytes() == damaged
+  pu.ROLLED_BACK_FLAG.unlink()
+  pu.ROLLED_BACK_FLAG.mkdir()
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu.ROLLED_BACK_FLAG.is_dir()
+
+
+def test_a_held_update_still_boots_when_its_receipt_cannot_be_written(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  pu.ROLLED_BACK_FLAG.mkdir()
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu.read_prepared_update()["state"] == "prepared"
 
 
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:
@@ -11841,6 +11935,46 @@ def test_a_detached_checkout_can_still_review_an_update(clone_env):
   assert preview["available"] is True and preview["actionable"] is True
 
 
+def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clone_env):
+  """Git refuses to reattach main here while another worktree has it, even
+  one whose folder is gone but not yet pruned: refuse before anything moves."""
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / "main-elsewhere"
+  _git(platform, "worktree", "add", "-q", str(elsewhere), "main")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "rev-parse", "HEAD").stdout.strip() == current
+
+  shutil.rmtree(elsewhere)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
+    pu.platform_update_preview(platform)
+
+  _git(platform, "worktree", "prune")
+  assert pu.platform_update_preview(platform)["actionable"] is True
+
+
+def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone_env):
+  """Worktree paths are raw bytes: an unrelated worktree in a folder whose name
+  is not valid UTF-8 must neither break the check nor count as holding main."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / os.fsdecode(b"not-text-\xff")
+  _git(platform, "worktree", "add", "-q", "--detach", str(elsewhere))
+
+  assert pu.platform_update_preview(platform)["actionable"] is True
+
+
 def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
   from app.routes.platform import _plan_error_detail
 
@@ -11848,3 +11982,16 @@ def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
 
   assert detail["code"] == "platform_source_off_main"
   assert "main" in detail["message"] and "kept" in detail["message"]
+
+
+def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
+  """A detached served checkout must stay detached: the updater reattaches it
+  and keeps its commits, while a hand-made switch would leave them on no
+  branch. The fix is to free main in the other working copy."""
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_main_held_elsewhere"))
+
+  assert detail["code"] == "platform_main_held_elsewhere"
+  assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
+  assert "free main" in detail["message"] and "switch" not in detail["message"]
