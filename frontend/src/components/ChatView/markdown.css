@@ -189,10 +189,12 @@
 }
 
 .md-table-cell {
-  /* The cap only limits how much width a prose column asks for, so long prose
-     cannot squeeze short columns; a narrow chat still wraps every column below
-     it. min-content keeps unbroken code inside its own cell. A fixed cell
-     width here would make every prose column 32ch wide even on a phone. */
+  /* Shrink-to-fit: a prose column asks for at most 32ch, so long prose cannot
+     squeeze short columns, yet a narrow chat can still wrap it down to its
+     longest word. min-content keeps unbroken code inside its own cell, and
+     inline-block lets the cell's text-align place it. */
+  display: inline-block;
+  vertical-align: top;
   max-width: 32ch;
   min-width: min-content;
 }
