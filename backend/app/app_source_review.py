@@ -8,10 +8,10 @@ asks for the owner's review while a project on the folder is confined
 carries an edit that may be a member's (``models.AppSourceReview``):
 
 - noted with every recorded project change, in that change's own commit
-  (``note_change``): any member's edit, and any edit at all while the
-  project is confined. The second covers what a member did that lands
-  after they left, such as a co-editing checkpoint written under another
-  author's name;
+  (``note_change``): any change that holds a member's edits, whoever it is
+  credited to (a co-editing checkpoint credits whoever typed most, and can
+  land after the member left and the project was trusted again), and any
+  change at all while the project is confined;
 - kept with the folder, not the project: retention can delete the project
   while its edits stay unbuilt there, and trusting the project again is
   about agents and Git settings, not those edits;
@@ -32,9 +32,10 @@ from app.config import get_settings
 from app.timeutil import now_naive_utc
 
 
-def note_change(db: Session, project_id: str, actor_key: str) -> None:
+def note_change(db: Session, project_id: str, actor_key: str, *, with_member_edits: bool = False) -> None:
   """A change was recorded in the project (the caller commits): note it on
-  the app source the project works on, when it may carry a member's edit."""
+  the app source the project works on, when it may carry a member's edit.
+  ``with_member_edits``: it holds a member's edits under someone else's name."""
   from app.routes.projects import _project_root
   project = db.get(models.Project, project_id)
   if project is None:
@@ -42,7 +43,8 @@ def note_change(db: Session, project_id: str, actor_key: str) -> None:
   root = _project_root(project)
   if source_dirs.source_dir_kind(root, get_settings().data_dir) != "app":
     return
-  if not actor_key.startswith("member:") and not project_agent_access.is_confined(db, project):
+  by_member = with_member_edits or actor_key.startswith("member:")
+  if not by_member and not project_agent_access.is_confined(db, project):
     return
   at = now_naive_utc()
   db.execute(insert(models.AppSourceReview).values(source_dir=str(root), changed_at=at)

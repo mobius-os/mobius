@@ -8,18 +8,24 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { appQueries, appSourceQueries } from '../../hooks/queries.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
+import { buildFileRows } from '../DiffView/FileDiffList.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
 
-// Changed files whose content the review cannot show: binary, past the cut,
-// or the file the cut lands in.
+// Every changed file gets a row, including any the cut left out. Apply lists
+// them as Git stores them, not quoted.
+function changedFileSummaries(review) {
+  return review.files.map(path => ({ path, literal: true }))
+}
+
+// Changed files whose content the review cannot show: rows with no diff of
+// their own, binary, or the file the cut lands in. Read from the same rows
+// the dialog lists, so a row it cannot show always warns.
 export function unseenSourceChanges(review) {
   const parsed = parseUnifiedDiff(review.diff)
-  const shown = new Map(parsed.map(file => [file.path, file]))
   const cut = review.diff_truncated ? parsed.at(-1) : null
-  return review.files.filter(path => {
-    const file = shown.get(path)
-    return !file || file.binary || file === cut
-  })
+  return buildFileRows(parsed, changedFileSummaries(review))
+    .filter(row => !row.file || row.file.binary || row.file === cut)
+    .map(row => row.path)
 }
 
 export function sourceReviewQuestion(review) {
@@ -29,8 +35,7 @@ export function sourceReviewQuestion(review) {
     title: 'Build changes made in a shared project?',
     message: 'Someone you shared this project with may have changed this app. Building runs its code with your access, so check what changed since the last build.'
       + (unseen.length ? ` Some changes can’t be shown here (${named}). Build them only if you trust whoever made them.` : ''),
-    // Every changed file gets a row, including any the cut left out.
-    details: <UnifiedDiff diff={review.diff} summaryOverrides={review.files.map(path => ({ path }))}
+    details: <UnifiedDiff diff={review.diff} summaryOverrides={changedFileSummaries(review)}
       diffTruncated={review.diff_truncated} initiallyOpenFirst />,
     confirmLabel: unseen.length ? 'Build anyway' : 'Build these changes',
     tone: unseen.length ? 'danger' : undefined,

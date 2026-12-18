@@ -309,8 +309,8 @@ def test_a_members_edit_that_lands_after_they_leave_is_still_reviewed(client, au
   assert late.status_code == 409 and '+print("late")' in late.json()['detail']['diff']
   assert _build(client, auth, source, late.json()['detail']['tree']).status_code == 200
 
-  # While the project is still confined, an edit under the owner's name (a
-  # co-editing checkpoint they typed into) is reviewed too.
+  # While the project is still confined, an edit under the owner's name is
+  # reviewed too: nothing records whose words it carries.
   _, secret = _invite(client, auth, project['id'])
   again, _ = _redeem(client, secret)
   assert client.delete(f"/api/projects/{project['id']}/members/{again['member_id']}", headers=auth).status_code == 204
@@ -318,6 +318,35 @@ def test_a_members_edit_that_lands_after_they_leave_is_still_reviewed(client, au
   assert client.post(f"/api/projects/{project['id']}/trust", headers=auth).status_code == 204
   checkpoint = _build(client, auth, source)
   assert checkpoint.status_code == 409 and '+print("typed together")' in checkpoint.json()['detail']['diff']
+
+
+def test_a_members_typing_in_a_checkpoint_credited_to_the_owner_is_reviewed_after_trust(client, auth, db):
+  """A co-editing checkpoint is credited to whoever typed most. A member's
+  typing in it is reviewed even when it lands only after they were removed
+  and the project trusted again (here through crash recovery, which writes
+  accepted typing through the same checkpoint)."""
+  import anyio
+  from app import text_sessions
+  source, project, session, guest = _shared_app(client, auth)
+  before = (source / 'index.jsx').read_text()
+  typed = [('owner', 'test', before + '// a\n'), ('owner', 'test', before + '// a\n// b\n'),
+           (f"member:{session['member_id']}", 'Mo', before + '// a\n// b\n// typed by the member\n')]
+  text = before
+  for version, (actor_key, name, after) in enumerate(typed, start=1):
+    db.add(models.TextSessionUpdate(project_id=project['id'], path='index.jsx', version=version,
+      client_id=actor_key, changes=json.dumps(text_sessions.changes_between(text, after)),
+      actor_key=actor_key, display_name=name))
+    text = after
+  db.commit()
+  _make_private(client, auth, project, session)
+  assert _build(client, auth, source).status_code == 200
+
+  with anyio.from_thread.start_blocking_portal(**client.async_backend) as portal:
+    assert portal.call(text_sessions.recover_unsaved) == 1
+  assert (source / 'index.jsx').read_text() == text
+  landed = _build(client, auth, source)
+  assert landed.status_code == 409, landed.text
+  assert '+// typed by the member' in landed.json()['detail']['diff']
 
 
 def test_a_confirmation_builds_only_its_tree_even_after_another_build_cleared_the_review(client, auth, db):
