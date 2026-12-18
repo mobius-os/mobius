@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import DOMPurify from 'dompurify'
@@ -24,7 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import {
-  keepTypingUntilSaved, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping, textRevision,
+  handOverClosedTyping, keepTypingUntilSaved, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping, textRevision,
   typingLeftUnsaved,
 } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
@@ -429,13 +429,27 @@ export default function ProjectFinder({
     const typing = { ...draft, typedFrom: typedFromRef.current[path] || null }
     void keepTypingUntilSaved({
       sourceId: source.id, path, typing,
-      save: kept => persistText(path, kept.content, kept.baseline, kept.revision),
+      // At the path the file has now: a rename meanwhile carries the typing.
+      save: (kept, at) => persistText(at, kept.content, kept.baseline, kept.revision),
     }).then(outcome => {
       if (outcome === 'saved') void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
     })
   }, [persistText, queryClient, source])
   const keepLeftTypingRef = useRef(keepLeftTyping)
   keepLeftTypingRef.current = keepLeftTyping
+  // A closed Finder's co-edited typing still being handed over: the store
+  // owns it from the moment the Finder closes (`handOverClosedTyping`).
+  const handOverLeftTyping = useCallback(path => {
+    const end = handOverClosedTyping({
+      sourceId: source.id, path,
+      save: (kept, at) => persistText(at, kept.content, kept.baseline, kept.revision),
+    })
+    return typing => end(typing).then(outcome => {
+      if (outcome === 'saved') void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
+    })
+  }, [persistText, queryClient, source])
+  const handOverLeftTypingRef = useRef(handOverLeftTyping)
+  handOverLeftTypingRef.current = handOverLeftTyping
   useEffect(() => () => {
     const left = typingLeftUnsaved({ shown: liveFileRef.current, drafts: draftsRef.current, coEditedPath: liveUpRef.current })
     for (const [path, draft] of left) keepLeftTypingRef.current(path, draft)
@@ -449,6 +463,26 @@ export default function ProjectFinder({
   const liveUpRef = useRef(null)
   const liveOffRef = useRef(new Set())
   const [livePending, setLivePending] = useState(false)
+  const livePendingRef = useRef(false)
+  livePendingRef.current = livePending
+  // Closing with co-edited typing the server has not confirmed: the detached
+  // editor keeps sending it, and hands back what it cannot (`liveEnded`).
+  // The Finder is gone by then, so from the moment it closes that typing is
+  // the store's to own (`keepTypingUntilSaved`), and closing the page asks
+  // first while it is still being handed over (`handOverLeftTyping`). A
+  // layout cleanup, so this
+  // runs before the editor's own cleanup detaches it.
+  const closedRef = useRef(false)
+  const handOverRef = useRef(null)
+  useLayoutEffect(() => {
+    closedRef.current = false
+    return () => {
+      closedRef.current = true
+      if (liveUpRef.current && livePendingRef.current) {
+        handOverRef.current = { path: liveUpRef.current, end: handOverLeftTypingRef.current(liveUpRef.current) }
+      }
+    }
+  }, [])
   // Who else has the shown file open (each person once).
   const [peers, setPeers] = useState([])
   const editorChanged = useCallback(text => {
@@ -464,16 +498,33 @@ export default function ProjectFinder({
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
     if (handoff.mounted) setLivePending(false)
-    if (handoff.base === handoff.text && !handoff.mounted) return
-    const baseRevision = await textRevision(handoff.base)
-    if (handoff.mounted && liveFileRef.current?.selected === path) {
-      setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
-      return
+    try {
+      if (handoff.base === handoff.text && !handoff.mounted) return
+      const baseRevision = await textRevision(handoff.base)
+      if (handoff.mounted && liveFileRef.current?.selected === path) {
+        setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
+        return
+      }
+      if (!handoff.pending) return
+      const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
+      // The Finder closed: the store keeps the typing until it saves, and
+      // offers it back when the file opens again.
+      if (closedRef.current) {
+        const handOver = handOverRef.current?.path === path ? handOverRef.current : null
+        if (!handOver) { keepLeftTypingRef.current(path, draft); return }
+        handOverRef.current = null
+        void handOver.end({ ...draft, typedFrom: typedFromRef.current[path] || null })
+        return
+      }
+      setDrafts(current => ({ ...current, [path]: draft }))
+      saveDraftInBackground(path, draft)
+    } finally {
+      // Ended with nothing left unconfirmed.
+      if (handOverRef.current?.path === path) {
+        void handOverRef.current.end(null)
+        handOverRef.current = null
+      }
     }
-    if (!handoff.pending) return
-    const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
-    setDrafts(current => ({ ...current, [path]: draft }))
-    saveDraftInBackground(path, draft)
   }, [saveDraftInBackground, setDrafts])
   const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
     ? {

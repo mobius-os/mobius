@@ -188,11 +188,21 @@ function askBeforeUnload(event) {
   event.returnValue = ''
 }
 
-// The leave question is registered exactly while the store holds typing.
+// Co-edited typing a closed editor is still handing over: its session keeps
+// sending what the server has not confirmed, and hands back whatever it
+// cannot for an ordinary save, which the store then keeps. Until that
+// settles it counts as kept typing for the leave question
+// (`handOverClosedTyping`).
+const handingOver = new Set()
+
+const holdsTyping = () => keptTyping.size + handingOver.size > 0
+
+// The leave question is registered exactly while the store holds typing,
+// or typing is still being handed over to it.
 function updateKeptTyping(change) {
-  const wasHolding = keptTyping.size > 0
+  const wasHolding = holdsTyping()
   change(keptTyping)
-  const holding = keptTyping.size > 0
+  const holding = holdsTyping()
   const page = globalThis.window
   if (!page?.addEventListener || holding === wasHolding) return
   if (holding) page.addEventListener('beforeunload', askBeforeUnload)
@@ -206,7 +216,7 @@ function saveMayWorkLater(cause) {
 /**
  * Keeps `typing` ({ content, baseline, revision, typedFrom }) until
  * `save(typing)` resolves, retrying a failure that looks temporary for as
- * long as the page is open. `save` must save as the file's owner
+ * long as the page is open. `save(typing, path)` must save as the file's owner
  * (`saveAsFileOwner`), so a retry still running when an editor takes the
  * typing back writes nothing more. Resolves to 'saved', 'taken' (an editor
  * took the typing back, or newer typing for the file replaced it) or 'kept'
@@ -219,19 +229,54 @@ export async function keepTypingUntilSaved({
   retryEvery = KEPT_TYPING_RETRY_EVERY_MS,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
-  const key = fileKey(sourceId, path)
+  let at = path
+  let key = fileKey(sourceId, at)
   updateKeptTyping(kept => kept.set(key, typing))
   for (let attempt = 0; ; attempt += 1) {
     if (keptTyping.get(key) !== typing) return 'taken'
     try {
-      await save(typing)
+      await save(typing, at)
       if (keptTyping.get(key) === typing) updateKeptTyping(kept => kept.delete(key))
       return 'saved'
     } catch (cause) {
       if (keptTyping.get(key) !== typing) return 'taken'
+      // Renamed meanwhile: the typing follows the file, and is offered back
+      // when it opens under its new name, unless typing is kept there already.
+      const movedKey = cause?.code === 'file_moved' && cause.movedTo && cause.movedTo !== at
+        ? fileKey(sourceId, cause.movedTo) : null
+      if (movedKey && !keptTyping.has(movedKey)) {
+        const from = key
+        updateKeptTyping(kept => { kept.delete(from); kept.set(movedKey, typing) })
+        at = cause.movedTo
+        key = movedKey
+        continue
+      }
       if (!saveMayWorkLater(cause)) return 'kept'
     }
     await sleep(attempt < retryDelays.length ? retryDelays[attempt] : retryEvery)
+  }
+}
+
+/**
+ * A closed editor is handing over its co-edited typing (see `handingOver`):
+ * from now on the store owns it, and closing or reloading the page asks
+ * first. Returns `end(typing)`, called once the handover ended with what
+ * the session handed back unconfirmed (null when the server confirmed it
+ * all): that is kept until it saves (`keepTypingUntilSaved`, with `save`
+ * and any of its retry options), and the promise it returns settles as
+ * that does. The question stays registered throughout.
+ */
+export function handOverClosedTyping({ sourceId, path, save, ...retry }) {
+  const handover = Symbol('handover')
+  updateKeptTyping(() => handingOver.add(handover))
+  let ended = false
+  return typing => {
+    if (ended) return Promise.resolve(null)
+    ended = true
+    // Kept (synchronously) before the handover is let go of.
+    const kept = typing ? keepTypingUntilSaved({ sourceId, path, typing, save, ...retry }) : Promise.resolve(null)
+    updateKeptTyping(() => handingOver.delete(handover))
+    return kept
   }
 }
 

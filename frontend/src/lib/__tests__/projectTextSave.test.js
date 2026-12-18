@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
 import {
-  keepTypingUntilSaved, lettingGoOfTyping, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping,
+  handOverClosedTyping, keepTypingUntilSaved, lettingGoOfTyping, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping,
   typingLeftUnsaved,
 } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
@@ -410,4 +410,56 @@ test('leaving a project that another navigation overtook neither asks nor goes a
   })
   assert.equal(overtakenWhileAsking, false)
   assert.equal(asked, 1)
+})
+
+test('co-edited typing a closed editor cannot get confirmed is the store’s from the moment it closes, through a failed fallback, until reopened', async () => {
+  // The Finder closed (All projects) while the server was not confirming:
+  // the detached editor is still trying to send, so nothing is kept yet,
+  // but closing the page already asks.
+  const server = flakyServer('notes.md', 'one\n')
+  const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
+  const wait = heldSleep()
+  const end = handOverClosedTyping({ sourceId: 'project-1', path: 'notes.md', save, sleep: wait.sleep })
+  assert.equal(unloadAsks(), true, 'asks while the typing is still being handed over')
+  // The session gives up and hands the typing back; its fallback save gets a 503.
+  const outcome = end(typing)
+  await settle()
+  assert.equal(server.files['notes.md'], 'one\n')
+  assert.equal(wait.waits.length, 1, 'the failed fallback waits to retry')
+  assert.equal(unloadAsks(), true, 'still asks: the typing is kept, not lost')
+  // Reopening the file gets it back.
+  assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing)
+  wait.next()
+  assert.equal(await outcome, 'taken')
+  assert.equal(unloadAsks(), false)
+})
+
+test('a handover that ends with everything confirmed keeps nothing and stops asking', async () => {
+  const end = handOverClosedTyping({ sourceId: 'project-1', path: 'notes.md', save: () => assert.fail('nothing to save') })
+  assert.equal(unloadAsks(), true)
+  assert.equal(await end(null), null)
+  assert.equal(unloadAsks(), false)
+  assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
+  // Ending twice changes nothing.
+  assert.equal(await end(null), null)
+})
+
+test('typing kept for a file renamed meanwhile follows it to its new name', async () => {
+  const revision = revisionOf('one\n')
+  const typing = { content: 'one\ntwo\n', baseline: 'one\n', revision, typedFrom: null }
+  const paths = []
+  const save = async (_kept, at) => {
+    paths.push(at)
+    if (at === 'notes.md') throw Object.assign(new Error('This file was renamed.'), { code: 'file_moved', movedTo: 'docs/notes.md' })
+    throw Object.assign(new Error('Service unavailable'), { status: 503 })
+  }
+  const wait = heldSleep()
+  const outcome = keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, sleep: wait.sleep })
+  await settle()
+  assert.deepEqual(paths, ['notes.md', 'docs/notes.md'], 'saved again at once under the new name')
+  assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
+  assert.deepEqual(takeKeptTyping('project-1', 'docs/notes.md'), typing, 'offered back when the renamed file opens')
+  wait.next()
+  assert.equal(await outcome, 'taken')
+  assert.equal(unloadAsks(), false)
 })
