@@ -306,6 +306,8 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
+  // The Version rows and the automatic update rows follow as rows of the same list.
+  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
   assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
@@ -365,22 +367,35 @@ test('external update instructions come from the activation owner, not a second 
   assert.doesNotMatch(updates, /scripts\/deploy-prod\.sh|hostMaintenanceNeeded|little maintenance/)
 })
 
-test('only top provider actions are pills; Updates inherits standard Settings corners', () => {
+test('provider actions and Updates share the one Button corner; neither is a pill', () => {
   const providerCss = readFileSync(new URL('../../components/ProviderAuth/ProviderAuth.css', import.meta.url), 'utf8')
-  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
-  assert.match(buttonCss, /\.settings__btn\s*\{[^}]*border-radius:\s*8px;/s)
+  const buttonCss = readFileSync(new URL('../../components/ui/Button.css', import.meta.url), 'utf8')
+  // The corner is the shared control token; 8px is its default and its fallback.
+  assert.match(buttonCss, /\.m-btn,\s*\.settings__btn\s*\{[^}]*border-radius:\s*var\(--m-radius-control,\s*8px\);/s)
+  const indexCss = readFileSync(new URL('../../index.css', import.meta.url), 'utf8')
+  assert.match(indexCss, /--m-radius-control:\s*8px;/)
   assert.doesNotMatch(updateCss, /border-radius:\s*999px/)
-  assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
+  assert.doesNotMatch(providerCss, /\.provider-row__action\s*\{[^}]*border-radius/s)
 })
 
-test('an outline button keeps its quiet hover instead of the solid one', () => {
-  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
-  const solid = buttonCss.match(/(\.settings__btn:hover[^{]*)\{/)?.[1]
-  const outline = buttonCss.match(/(\.settings__btn\.settings__btn--outline:hover[^{]*)\{[^}]*background:\s*var\(--surface-2\)/s)?.[1]
-  assert.ok(solid && outline, 'both hover rules exist')
-  // Selector weight in classes, pseudo-classes and attributes: the outline rule must not be lighter.
-  const weight = selector => (selector.match(/\.[\w-]+|:(?!:)[\w-]+|\[[^\]]+\]/g) || []).length
-  assert.ok(weight(outline) >= weight(solid), 'outline hover is at least as specific as the solid hover')
+test('an outline button keeps its quiet hover instead of the filled one', () => {
+  const buttonCss = readFileSync(new URL('../../components/ui/Button.css', import.meta.url), 'utf8')
+  const filled = buttonCss.match(/(\.settings__btn:where\(:hover[^{]*)\{/)
+  const outline = buttonCss.match(/(\.settings__btn--outline:where\(:hover[^{]*)\{[^}]*background:\s*var\(--hover-wash, var\(--surface-2\)\)/s)
+  assert.ok(filled && outline, 'both hover rules exist')
+  // Each weighs one class (the states sit in :where), so the later rule wins.
+  assert.ok(outline.index > filled.index, 'the outline hover comes after the filled hover')
+})
+
+test('a tap outside the Update schedule or Release channel sheet only closes it', () => {
+  // Both are popover="auto" sheets; the browser hands the dismissing tap's
+  // click to whatever lies under the ::backdrop unless the guard holds it.
+  for (const name of ['AutomaticUpdatesRows.jsx', 'VersionRows.jsx']) {
+    const src = readFileSync(new URL(`../../components/SettingsView/${name}`, import.meta.url), 'utf8')
+    assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/, name)
+    assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/, name)
+    assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/, name)
+  }
 })
 
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {

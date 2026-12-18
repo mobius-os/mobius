@@ -243,10 +243,10 @@ def test_install_managed_app_deltas_do_not_look_like_customization(monkeypatch):
   real_git = source_status._git
   log_calls = []
 
-  def counted_git(target, *args):
+  def counted_git(target, *args, **kwargs):
     if args and args[0] == "log":
       log_calls.append(args)
-    return real_git(target, *args)
+    return real_git(target, *args, **kwargs)
 
   monkeypatch.setattr(source_status, "_git", counted_git)
 

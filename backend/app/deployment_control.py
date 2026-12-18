@@ -836,9 +836,10 @@ async def _bind_operation(
         "Another request to finish this update is already under way.",
         status_code=409,
       ) from exc
-    if str(exc) == "platform_source_off_main":
+    if str(exc) in platform_update.SOURCE_REFUSAL_MESSAGES:
       raise DeploymentControlError(
-        str(exc), platform_update.SOURCE_OFF_MAIN_MESSAGE, status_code=409,
+        str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
+        status_code=409,
       ) from exc
     raise DeploymentControlError(
       "update_plan_stale",
@@ -848,12 +849,13 @@ async def _bind_operation(
 
 
 def _require_update_branch() -> None:
-  """Refuse a replacement whose swap would find a work branch checked out."""
+  """Refuse a replacement whose swap could not put the served checkout on main."""
   try:
     platform_update.require_update_branch()
   except platform_update.PlatformUpdateError as exc:
     raise DeploymentControlError(
-      str(exc), platform_update.SOURCE_OFF_MAIN_MESSAGE, status_code=409,
+      str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
+      status_code=409,
     ) from exc
 
 
@@ -1202,7 +1204,7 @@ async def _request_reviewed_rebuild_transaction(
         "finish_update_first": (
           "Another update is not finished yet. Finish it in Settings before starting a new one."
         ),
-        "platform_source_off_main": platform_update.SOURCE_OFF_MAIN_MESSAGE,
+        **platform_update.SOURCE_REFUSAL_MESSAGES,
       }
       raise DeploymentControlError(
         code,

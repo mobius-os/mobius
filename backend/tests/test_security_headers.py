@@ -506,6 +506,7 @@ def test_app_agent_chat_and_third_party_bytes_never_run_as_the_shell():
     "/api/apps/7/module",
     "/api/apps/7/source/file?path=x.html",
     "/api/shared-apps/1/output/index.html",
+    "/api/projects/p1/artifacts/site/output/index.html",
     "/api/projects/p1/file?path=x.html",
   ):
     assert _headers(path).get("content-security-policy") == _INERT_CONTENT_CSP, path

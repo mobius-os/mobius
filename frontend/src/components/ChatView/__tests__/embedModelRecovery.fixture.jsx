@@ -12,7 +12,8 @@ beginEphemeralAuth()
 function RetainedChat() {
   useEffect(() => {
     window.postMessage({
-      type: INIT, chatId: 'retained', instanceId: 'embedded', picker: false,
+      type: INIT, chatId: 'retained', instanceId: 'embedded',
+      picker: new URLSearchParams(location.search).has('picker'),
       authorizationId: 'test-authorization', bootstrapCapability: 'x'.repeat(32),
     }, location.origin)
   }, [])

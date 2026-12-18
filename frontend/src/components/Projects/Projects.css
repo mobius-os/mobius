@@ -74,16 +74,13 @@
 .projects-directory__actions .projects-add-menu { margin-left: 6px; }
 .projects-sort { position: relative; }
 .projects-sort__menu {
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .28);
   position: absolute;
   z-index: 30;
   top: calc(100% + 6px);
   right: 0;
   width: 200px;
   padding: 5px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .28);
 }
 .projects-sort__heading { padding: 7px 10px 5px; color: var(--muted); font-size: 12px; }
 .projects-sort__menu button {
@@ -95,7 +92,6 @@
   gap: 8px;
   padding: 0 10px;
   border: 0;
-  border-radius: 8px;
   color: var(--text);
   background: transparent;
   font-size: 14px;
@@ -128,6 +124,8 @@
 .project-menu > .project-icon-button[aria-expanded="true"] { background: var(--surface-2); }
 
 .project-menu__popover {
+  --own-menu-radius: 11px;
+  --own-menu-shadow: 0 10px 28px rgba(0, 0, 0, .2);
   position: absolute;
   z-index: 20;
   top: calc(100% + 7px);
@@ -136,10 +134,6 @@
   display: grid;
   gap: 2px;
   padding: 5px;
-  border: 1px solid var(--border-light);
-  border-radius: 11px;
-  background: var(--surface);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, .2);
 }
 
 .project-menu__popover--end { right: 0; left: auto; }
@@ -151,7 +145,6 @@
   gap: 9px;
   padding: 0 9px;
   border: 0;
-  border-radius: 8px;
   color: var(--text);
   background: transparent;
   text-align: left;
@@ -772,6 +765,10 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-finder__add { position: relative; flex: 0 0 auto; }
 .project-finder__add-menu {
+  --own-menu-row-radius: 6px;
+  --own-menu-line: var(--border);
+  --own-menu-radius: 9px;
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: absolute;
   z-index: 30;
   top: calc(100% + 4px);
@@ -780,10 +777,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   display: flex;
   flex-direction: column;
   padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .35);
 }
 .project-finder__add-menu button {
   display: flex;
@@ -792,7 +785,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   min-height: 32px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
   color: var(--text);
   background: transparent;
   font: inherit;
@@ -956,14 +948,14 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder-side .project-name-row { font-size: 14px; }
 
 .project-tree__menu {
+  --own-menu-row-radius: 6px;
+  --own-menu-line: var(--border);
+  --own-menu-radius: 9px;
+  --own-menu-shadow: 0 14px 40px rgba(0, 0, 0, .35);
   position: fixed;
   z-index: 400;
   min-width: 200px;
   padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, .35);
 }
 .project-tree__menu button {
   width: 100%;
@@ -973,7 +965,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   gap: 8px;
   padding: 0 10px;
   border: 0;
-  border-radius: 6px;
   color: var(--text);
   background: transparent;
   font: inherit;

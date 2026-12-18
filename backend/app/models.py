@@ -2244,6 +2244,19 @@ class ProjectChange(Base):
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 
 
+class AppSourceReview(Base):
+  """An app source folder whose next build the owner reviews first
+  (``app_source_review``): a project edit that may be a member's landed in
+  it since its last reviewed build. Keyed by the folder, not a project, so
+  deleting or expiring the project does not forget the edit."""
+
+  __tablename__ = "app_source_reviews"
+
+  source_dir = Column(String(512), primary_key=True)
+  # When the latest such edit landed.
+  changed_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class ProjectEditClash(Base):
   """Two people changed the same lines of one file (``edit_clashes``).
 
