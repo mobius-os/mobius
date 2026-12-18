@@ -4,38 +4,54 @@ import assert from 'node:assert/strict'
 import { heldTyping } from '../heldTyping.js'
 
 const refusedAsHeld = error => error.code === 'held'
+const STORAGE_LOW = { type: 'held', code: 'storage_low', message: 'No room.' }
 
-test('typing on top of held co-edited typing is not saved until the file holds that typing', () => {
+test('typing on top of held co-edited typing is not saved until the session says it is written', () => {
   const held = heldTyping()
-  held.hold('notes.md', 'rev-held', 'No room.')
+  held.hold('notes.md', 'No room.')
   assert.throws(() => held.check('notes.md'), error => refusedAsHeld(error) && error.message === 'No room.')
   assert.doesNotThrow(() => held.check('other.md'))
-  // Another version of the file may or may not hold it: still held.
-  assert.equal(held.fileAt('notes.md', 'rev-other'), 'changed')
+  // A read while the session still holds it, whatever version the file is at.
+  let started = held.readStarts('notes.md')
+  assert.equal(held.settle('notes.md', STORAGE_LOW, started), 'held')
   assert.throws(() => held.check('notes.md'), refusedAsHeld)
-  // The file at the held text: it landed, and typing on top saves.
-  assert.equal(held.fileAt('notes.md', 'rev-held'), 'landed')
+  // The session holds nothing any more (its typing landed, combined or not).
+  started = held.readStarts('notes.md')
+  assert.equal(held.settle('notes.md', null, started), 'released')
   assert.doesNotThrow(() => held.check('notes.md'))
-  assert.equal(held.fileAt('notes.md', 'rev-held'), null)
+  assert.equal(held.settle('notes.md', null, held.readStarts('notes.md')), null)
 })
 
-test('a hold not yet given its revision never counts as landed', () => {
+test('a read that started before the hold cannot release it', () => {
   const held = heldTyping()
-  held.hold('notes.md', null, 'No room.')
-  assert.equal(held.fileAt('notes.md', 'rev-any'), 'changed')
+  const started = held.readStarts('notes.md')
+  // The session is held while that read is under way (a late joiner is told
+  // before its text; the read answered from before).
+  held.hold('notes.md', 'No room.')
+  assert.equal(held.settle('notes.md', null, started), 'held')
   assert.throws(() => held.check('notes.md'), refusedAsHeld)
+  assert.equal(held.settle('notes.md', null, held.readStarts('notes.md')), 'released')
+})
+
+test('the session\'s own message replaces the one the hold began with', () => {
+  const held = heldTyping()
+  held.hold('notes.md', 'No room.')
+  held.settle('notes.md', { type: 'held', code: 'unwritten' }, held.readStarts('notes.md'))
+  assert.throws(() => held.check('notes.md'), error => error.message === 'No room.')
+  held.settle('notes.md', { type: 'held', code: 'storage_low', message: 'Still no room.' }, held.readStarts('notes.md'))
+  assert.throws(() => held.check('notes.md'), error => error.message === 'Still no room.')
 })
 
 test('co-editing coming up again releases the hold', () => {
   const held = heldTyping()
-  held.hold('notes.md', 'rev-held', 'No room.')
+  held.hold('notes.md', 'No room.')
   held.release('notes.md')
   assert.doesNotThrow(() => held.check('notes.md'))
 })
 
 test('a held file moved, or in a moved folder, stays held at its new path', () => {
   const held = heldTyping()
-  held.hold('docs/notes.md', 'rev-held', 'No room.')
+  held.hold('docs/notes.md', 'No room.')
   held.moved('docs', 'archive')
   assert.doesNotThrow(() => held.check('docs/notes.md'))
   assert.throws(() => held.check('archive/notes.md'), refusedAsHeld)
@@ -43,8 +59,8 @@ test('a held file moved, or in a moved folder, stays held at its new path', () =
 
 test('a removed file or folder drops its holds', () => {
   const held = heldTyping()
-  held.hold('docs/notes.md', 'rev-held', 'No room.')
-  held.hold('docsets.md', 'rev-held', 'No room.')
+  held.hold('docs/notes.md', 'No room.')
+  held.hold('docsets.md', 'No room.')
   held.removed('docs')
   assert.equal(held.of('docs/notes.md'), null)
   assert.throws(() => held.check('docsets.md'), refusedAsHeld)

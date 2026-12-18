@@ -6,14 +6,17 @@
 // and where it meets the file's newer lines the save keeps what it sends:
 // the session's typing would land as this person's edit.
 //
-// Per file: the revision of the text the session holds, and why it holds it.
+// Per file: why the session holds it. Only the session says when that ends
+// (its `held` in each read of the file, or co-editing coming up again),
+// never a guess from this editor's own text: the text an editor merges
+// with is kept apart from this.
 
 import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 
 export function heldTyping() {
   let held = new Map()
   return {
-    hold(path, revision, message) { held.set(path, { revision, message }) },
+    hold(path, message) { held.set(path, { message }) },
     // Co-editing came up again: the session holds nothing unwritten.
     release(path) { held.delete(path) },
     of(path) { return held.get(path) || null },
@@ -25,16 +28,23 @@ export function heldTyping() {
       error.code = 'held'
       throw error
     },
-    // The file was read at `revision`. 'landed': it holds exactly the held
-    // text now (released here; typing on top saves the ordinary way).
-    // 'changed': it holds another version, which may or may not include the
-    // held typing: only the session can say, by being joined again. null: not held.
-    fileAt(path, revision) {
+    // What a read of the file starting now settles against (see settle).
+    readStarts(path) { return held.get(path) || null },
+    // A read of the file said what its session holds now (`heldNow`: its
+    // `held` message, or null). 'released': nothing any more, so typing on
+    // top saves the ordinary way. 'held': still, or held anew since the read
+    // started (`started`, from readStarts), which its answer cannot speak
+    // for. null: nothing is held here.
+    settle(path, heldNow, started) {
       const entry = held.get(path)
       if (!entry) return null
-      if (entry.revision !== revision) return 'changed'
+      if (entry !== started) return 'held'
+      if (heldNow) {
+        held.set(path, { message: heldNow.message || entry.message })
+        return 'held'
+      }
       held.delete(path)
-      return 'landed'
+      return 'released'
     },
     // A file or folder moved: what it held moves with it.
     moved(from, to) {

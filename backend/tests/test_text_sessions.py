@@ -332,6 +332,85 @@ def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_r
   assert _file(client, auth, project) == "one\nTWO\n"
 
 
+def test_a_file_read_says_whether_shared_typing_is_held_until_it_lands(live, auth, db, monkeypatch):
+  """Each read of the file says whether typing people shared on it is held,
+  not yet written: while the session holds it, while it is stored with no
+  session open (after a restart, a recovery that could not write it), and
+  no longer once it lands, also when it lands combined with an edit made
+  elsewhere meanwhile. An editor goes by this, whatever view it shows."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth, "one\ntwo\nthree\n")
+  mo_headers = {"Authorization": f"Bearer {mo_token}"}
+
+  def read():
+    response = client.get(f"/api/projects/{project}/file?path=n.txt", headers=mo_headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+  assert read()["held"] is None
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 7], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    assert read()["held"] is None  # typing in progress is not held
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert _until(mo, "held")["code"] == "storage_low"
+    assert read()["held"]["code"] == "storage_low"
+
+  async def _crash():
+    for open_session in list(text_sessions._sessions.values()):
+      open_session.task.cancel()
+    text_sessions._sessions.clear()
+
+  client.portal.call(_crash)
+  assert read()["held"] is not None  # stored, unwritten, no session open
+  assert client.portal.call(text_sessions.recover_unsaved) == 0
+  assert read()["held"] is not None
+  # An edit made elsewhere meanwhile: the typing lands combined with it.
+  assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
+                    json={"content": "one\ntwo\nTHREE\n", "expected_revision": _rev("one\ntwo\nthree\n")}).status_code == 200
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
+  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  landed = read()
+  assert landed["content"] == "one\nTWO\nTHREE\n"
+  assert landed["held"] is None
+
+
+def test_held_typing_is_released_before_anyone_hears_it_landed(live, auth, db, monkeypatch):
+  """An editor reads the file when it hears of a write: by then the
+  session's hold is gone, so that read releases its typing."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  heard = []
+  real_publish = text_sessions._publish
+
+  def publish(project_id, outcome):
+    heard.append(text_sessions.held_now(project_id, outcome.path))
+    real_publish(project_id, outcome)
+
+  monkeypatch.setattr(text_sessions, "_publish", publish)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert _until(mo, "held")["code"] == "storage_low"
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
+    client.portal.call(_checkpoint_now, session)
+  assert heard == [None]
+  assert _file(client, auth, project) == "one\nTWO\n"
+
+
 def _stored_versions(db, project):
   versions = [row.version for row in db.query(models.TextSessionUpdate).filter_by(project_id=project, path="n.txt")]
   db.rollback()

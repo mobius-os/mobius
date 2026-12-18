@@ -437,8 +437,6 @@ export default function ProjectFinder({
   // the ordinary save path.
   const liveUpRef = useRef(null)
   const liveOffRef = useRef(new Set())
-  // Joining the shown file's session again (its editor starts afresh).
-  const [liveJoins, setLiveJoins] = useState(0)
   const [livePending, setLivePending] = useState(false)
   // Who else has the shown file open (each person once).
   const [peers, setPeers] = useState([])
@@ -460,12 +458,13 @@ export default function ProjectFinder({
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
     if (handoff.reason === 'conflict') heldRef.current.release(path)
     if (handoff.reason === 'held') {
-      heldRef.current.hold(path, null, handoff.message)
+      heldRef.current.hold(path, handoff.message)
       setNotSaved({ path, message: handoff.message, held: true })
     }
     if (handoff.mounted) setLivePending(false)
+    // The base is only what this editor's typing merges with; whether the
+    // session still holds its typing is the session's to say (heldTyping.js).
     const baseRevision = await textRevision(handoff.base)
-    if (handoff.reason === 'held' && heldRef.current.of(path)) heldRef.current.hold(path, baseRevision, handoff.message)
     if (handoff.base === handoff.text && !handoff.mounted) return
     if (handoff.mounted && liveFileRef.current?.selected === path) {
       setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
@@ -705,6 +704,7 @@ export default function ProjectFinder({
     const snapshot = liveFileRef.current
     if (!snapshot?.selected) return
     const selectedAtStart = snapshot.selected
+    const heldAtStart = heldRef.current.readStarts(selectedAtStart)
     const res = await source.readFile(selectedAtStart)
     if (res.status === 404) {
       if (liveFileRef.current?.selected !== selectedAtStart) return
@@ -725,21 +725,12 @@ export default function ProjectFinder({
       // Co-edited: changes from elsewhere reach the editor through its session.
       if (liveUpRef.current === selectedAtStart) return
       const nextRevision = data.revision || null
-      const held = heldRef.current.fileAt(selectedAtStart, nextRevision)
-      if (held === 'landed') {
-        // The held typing is in the file: typing on top saves as usual.
+      // The session says whether it still holds typing it has not written,
+      // whatever this file's view: once it does not, typing on top saves as
+      // usual, merged with this version below like any change from elsewhere.
+      if ('held' in data && heldRef.current.settle(selectedAtStart, data.held, heldAtStart) === 'released') {
         failedTextRef.current = null
-        setNotSaved(null)
-      } else if (held === 'changed') {
-        // Only the session can say whether its typing is in this version.
-        const live = liveFileRef.current
-        if (live?.editing && !readOnly && source.documentUrl && !liveOffRef.current.has(selectedAtStart)) {
-          setLiveJoins(joins => joins + 1)
-          return
-        }
-        if (live?.dirty) return
-        heldRef.current.release(selectedAtStart)
-        setNotSaved(null)
+        setNotSaved(current => (current?.path === selectedAtStart && current.held ? null : current))
       }
       if (nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
@@ -795,7 +786,7 @@ export default function ProjectFinder({
     setBaseline('')
     setRevision(nextRevision)
     setRemoteChange(null)
-  }, [noteTypedFrom, readOnly, replaceObjectUrl, source])
+  }, [noteTypedFrom, replaceObjectUrl, source])
 
   // The durable cursor repairs missed owner events and gives invited editors
   // the same near-live file refresh without granting them the shell event
@@ -1521,7 +1512,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Markdown editor">
                         <span>Markdown</span>
-                        <CodeEditor key={`${liveJoins}:${selected}`} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} spellCheck onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} spellCheck onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
@@ -1534,7 +1525,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
                         <span>Source</span>
-                        <CodeEditor key={`${liveJoins}:${selected}`} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live preview">
                         <span>Live preview</span>
@@ -1551,7 +1542,7 @@ export default function ProjectFinder({
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
                     </div>
                   ) : editing && !windowed ? (
-                    <CodeEditor key={`${liveJoins}:${selected}`} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                    <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                   ) : (
                     <div className="project-finder__code">
                       <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>

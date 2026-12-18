@@ -238,6 +238,29 @@ class SessionUnavailable(Exception):
   """This file cannot be co-edited (not text, too large, gone)."""
 
 
+def held_now(project_id: str, path: str) -> dict | None:
+  """Whether typing people shared on this file is held, not yet written:
+  the ``held`` message of its open session while the write path refuses
+  that session's text (``_hold``), or, with no session open, typing stored
+  after its last checkpoint (a held session unloaded, or one recovery could
+  not write yet: ``recover_unsaved``). None when nothing is. What an editor
+  that stopped editing together goes by to keep its own typing unsaved,
+  whichever view it shows (``routes.projects.read_project_file``). A
+  session's ``held`` is replaced whole, so it is read without its lock."""
+  session = _sessions.get((project_id, path))
+  if session is not None and not session.closed:
+    return dict(session.held) if session.held is not None else None
+  with SessionLocal() as db:
+    checkpoint = db.get(models.TextSessionCheckpoint, (project_id, path))
+    typed = db.query(models.TextSessionUpdate.version).filter(
+      models.TextSessionUpdate.project_id == project_id,
+      models.TextSessionUpdate.path == path,
+      models.TextSessionUpdate.version > (checkpoint.version if checkpoint is not None else 0),
+      models.TextSessionUpdate.actor_key != "system",
+    ).limit(1).first()
+  return {"type": "held", "code": "unwritten"} if typed is not None else None
+
+
 class SessionClosed(Exception):
   """The session was unloaded or failed: reconnect to its successor."""
 
@@ -632,6 +655,9 @@ async def _write_checkpoint(session: Session) -> None:
     return
   if outcome.result == pm.REFUSED:
     return
+  # Landed: released before anyone hears of the write, so an editor that
+  # reads the file on hearing of it is told nothing is held any more.
+  session.held = None
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:
     await _follow_move(session, outcome.path)
