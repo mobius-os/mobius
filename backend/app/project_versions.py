@@ -41,12 +41,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import logging
 import os
 import shutil
 import time
+import uuid
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -156,41 +158,78 @@ def holds(project_id: str, revision: str) -> bool:
   return workspace_files.REVISION_RE.fullmatch(revision) is not None and _blob_path(project_id, revision).is_file()
 
 
-def set_aside(project_id: str, target: Path, txn_id: str, index: int) -> Path:
-  """Link a file too large to keep beside the store (``ASIDE_DIRNAME``):
-  while a changeset replacing it lands, this is the copy put back should the
-  changeset fail. A hard link copies nothing, and the original keeps its
-  bytes and mode. Raises ``OSError`` before anything changes when it cannot
-  be linked. The changeset removes its folder once settled; ``sweep``
-  removes one a crash left behind, or one holding an original a failed
-  changeset could not put back, ``UNREFERENCED_GRACE_S`` after it was made."""
-  aside = _aside_slot(project_id, txn_id, index)
-  os.link(target, aside)
-  return aside
+class Attempt:
+  """One write attempt's private folder beside the store
+  (``ASIDE_DIRNAME/<random name>``). What the attempt takes from a project
+  (a file it removes, or what its rollback must check before putting an
+  original back) and the copies it may have to restore wait here until the
+  attempt settles. Only this attempt adds to its folder or removes it
+  (``discard``), so a later attempt of the same request can never discard
+  what this one holds. A folder left behind, by a crash or because an
+  original could not be put back, is removed by ``sweep``
+  ``UNREFERENCED_GRACE_S`` after its last change."""
+
+  def __init__(self, project_id: str):
+    self.folder = _project_dir(project_id) / ASIDE_DIRNAME / uuid.uuid4().hex
+    self._count = 0
+
+  def _slot(self) -> Path:
+    self.folder.mkdir(parents=True, exist_ok=True)
+    self._count += 1
+    return self.folder / str(self._count)
+
+  def take(self, path: Path) -> Path | None:
+    """Move whatever is at ``path`` (a file, a folder or a link) into this
+    attempt; None when nothing is there. Raises ``OSError`` with ``path``
+    untouched when it cannot be moved."""
+    slot = self._slot()
+    try:
+      os.rename(path, slot)
+    except FileNotFoundError:
+      return None
+    return slot
+
+  def link(self, path: Path) -> Path:
+    """A hard link to the file at ``path``: the original, bytes and mode,
+    without copying it (a file too large to keep a version of)."""
+    slot = self._slot()
+    os.link(path, slot)
+    return slot
+
+  def write(self, content: bytes, mode: int) -> Path:
+    slot = self._slot()
+    storage_io.atomic_write(slot, content, mode=mode)
+    return slot
+
+  def put_back(self, slot: Path, path: Path) -> bool:
+    """Move ``slot`` to ``path`` unless something is there now: it never
+    replaces anything. False when ``path`` is taken (``slot`` stays)."""
+    storage_io.make_parent_folders(path)
+    try:
+      _rename_without_replacing(slot, path)
+    except FileExistsError:
+      return False
+    return True
+
+  def discard(self) -> None:
+    shutil.rmtree(self.folder, ignore_errors=True)
 
 
-def take_aside(project_id: str, target: Path, txn_id: str, index: int) -> Path | None:
-  """Move whatever is at ``target`` to where ``set_aside`` links a file: a
-  delete (or a move's old path) removes exactly what this took, which its
-  caller then checks against the version it kept. None when nothing is
-  there. Raises ``OSError`` with ``target`` untouched when it cannot be
-  moved."""
-  aside = _aside_slot(project_id, txn_id, index)
-  try:
-    os.rename(target, aside)
-  except FileNotFoundError:
-    return None
-  return aside
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
 
 
-def _aside_slot(project_id: str, txn_id: str, index: int) -> Path:
-  folder = _project_dir(project_id) / ASIDE_DIRNAME / txn_id
-  folder.mkdir(parents=True, exist_ok=True)
-  return folder / str(index)
-
-
-def drop_aside(project_id: str, txn_id: str) -> None:
-  shutil.rmtree(_project_dir(project_id) / ASIDE_DIRNAME / txn_id, ignore_errors=True)
+def _rename_without_replacing(source: Path, target: Path) -> None:
+  """``rename`` that fails with ``FileExistsError`` instead of replacing
+  what is at ``target`` (Linux ``renameat2`` with ``RENAME_NOREPLACE``): the
+  check and the move are one step, so nothing created meanwhile is lost."""
+  libc = ctypes.CDLL(None, use_errno=True)
+  renameat2 = libc.renameat2
+  renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+  renameat2.restype = ctypes.c_int
+  if renameat2(_AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE) != 0:
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), str(target))
 
 
 def read(project_id: str, revision: str | None) -> bytes | None:
@@ -270,7 +309,7 @@ def sweep(*, now: float | None = None) -> SweepResult:
           if aside.stat().st_mtime < cutoff:
             shutil.rmtree(aside, ignore_errors=True)
         except FileNotFoundError:
-          continue  # its changeset settled and removed it meanwhile (``drop_aside``)
+          continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)
       for blob in project_dir.glob("*/*"):
         if blob.parent.name == ASIDE_DIRNAME:
           continue

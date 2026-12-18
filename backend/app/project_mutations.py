@@ -17,12 +17,13 @@ source lock, by one rule:
   replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
   an edit of a file someone removed brings it back (``applied``);
-- a member's change that would replace or remove a file too large to keep a
-  version of (``project_versions.MAX_VERSION_BYTES``; only a direct write
-  makes one) is ``refused``: nothing a member does is unrecoverable. The
-  owner and her agents may, as from her own terminal. Should the file grow
-  that large after this decision, the write path refuses the changeset
-  (``project_writes.TooLargeToKeep``).
+- a member's write over a file too large to keep a version of
+  (``project_versions.MAX_VERSION_BYTES``; only a direct write makes one) is
+  ``refused``, and a member's removal of one refuses the whole changeset
+  (``project_writes.TooLargeToKeep``, decided by the write path on the very
+  file it removes): nothing a member does is unrecoverable. The owner and
+  her agents may, as from her own terminal. Should the file grow that large
+  after this decision, the write path refuses the changeset all the same.
 
 A folder delete (``remove_folder``) is a changeset of its files' removals,
 so each is kept and recorded like a single delete.
@@ -46,13 +47,16 @@ Callers hold the project's source lock (``apply_changes``) or let
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
-import shutil
+import stat
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app import file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files
+
+log = logging.getLogger(__name__)
 
 APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
   "applied", "merged", "clash", "unchanged", "kept", "refused",
@@ -134,7 +138,7 @@ def may_replace(actor_key: str, target: Path) -> bool:
   """Whether this author may replace or remove ``target`` (an existing
   regular file). Any author may when its version can be kept; only the
   owner and her agents when it is too large to keep. ``project_writes``
-  checks the same again on the version a write actually replaces."""
+  decides the same on the version a write actually replaces."""
   return (
     not project_writes.keeps_what_it_replaces(actor_key)
     or os.lstat(target).st_size <= project_versions.MAX_VERSION_BYTES
@@ -217,16 +221,16 @@ def apply_changes(
     executable = current_executable if change.executable is None else change.executable
     if change.check_expected and current != change.expected_revision:
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
-    if current is not None and not may_replace(actor_key, target):
-      plans.append((change, REFUSED, None))
-      continue
     base = change.opened_revision or change.base_revision
     if change.content is None:
+      # A removal is never refused here, one file of a changeset at a time:
+      # the write path refuses a member's removal of a file too large to
+      # keep for the whole changeset, so a folder delete removes nothing.
       if current is None:
         plans.append((change, UNCHANGED, None))
       elif current in (change.base_revision, change.expected_revision) and change.base_revision is not None:
         writes.append(project_writes.Write(
-          project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
+          project_id=project_id, root=root, path=change.path, content=b"", deletes=True, replaces=current,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
           with_member_edits=change.with_member_edits,
         ))
@@ -234,7 +238,8 @@ def apply_changes(
       else:
         plans.append((change, KEPT, None))  # an edit made since stays
       continue
-    if len(change.content) > project_versions.MAX_VERSION_BYTES:
+    if len(change.content) > project_versions.MAX_VERSION_BYTES or (
+        current is not None and not may_replace(actor_key, target)):
       plans.append((change, REFUSED, None))
       continue
     revision = project_versions.revision_of(change.content)
@@ -268,7 +273,7 @@ def apply_changes(
         )
         result = CLASH if clash is not None else APPLIED
     writes.append(project_writes.Write(
-      project_id=project_id, root=root, path=change.path, content=landed,
+      project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
       executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
@@ -310,10 +315,25 @@ class FolderRemoval:
   remaining: list[str]
 
 
+# What a scan found at a path: (device, inode, file type). A removal acts
+# only on that very object, never on one put in its place since.
+Identity = tuple[int, int, int]
+
+
+def _identity(path: Path) -> Identity | None:
+  try:
+    found = os.lstat(path)
+  except FileNotFoundError:
+    return None
+  return found.st_dev, found.st_ino, stat.S_IFMT(found.st_mode)
+
+
 @dataclass
 class _FolderScan:
   files: list[Path]  # regular files: each removed through the write path
-  disposable: list[Path]  # removed as they are: dependency and Git folders, links
+  # Removed as they are, each only while it is still the object scanned:
+  # dependency and Git folders, links.
+  disposable: list[tuple[Path, Identity]]
   folders: list[Path]  # every other folder, parents first: removed once empty
 
 
@@ -321,8 +341,14 @@ def _scan_folder(root: Path, folder: Path) -> _FolderScan:
   """Sort what a folder holds by how its delete treats it. A folder named as
   a reinstalled dependency folder, or inside one, is disposable whole."""
   scan = _FolderScan([], [], [])
+
+  def disposable(entry: Path) -> None:
+    identity = _identity(entry)
+    if identity is not None:
+      scan.disposable.append((entry, identity))
+
   if REINSTALLED_DIRS.intersection(folder.relative_to(root).parts):
-    scan.disposable.append(folder)
+    disposable(folder)
     return scan
   for at, dirs, files in os.walk(folder):
     scan.folders.append(Path(at))
@@ -330,7 +356,7 @@ def _scan_folder(root: Path, folder: Path) -> _FolderScan:
     for name in dirs:
       entry = Path(at) / name
       if entry.is_symlink() or name in REINSTALLED_DIRS or name in workspace_files.GIT_METADATA_NAMES:
-        scan.disposable.append(entry)
+        disposable(entry)
       else:
         walked.append(name)
     dirs[:] = walked
@@ -340,8 +366,28 @@ def _scan_folder(root: Path, folder: Path) -> _FolderScan:
         scan.files.append(entry)
       else:
         # A link, Git's metadata file, or a socket or pipe: no content of its own.
-        scan.disposable.append(entry)
+        disposable(entry)
   return scan
+
+
+def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) -> None:
+  """Remove the disposable entries a folder's scan found. Each is moved into
+  a private attempt (``project_versions.Attempt``) and removed only when it
+  is the object scanned; anything put in its place since goes back and
+  stays (the folder delete then reports what remains)."""
+  attempt = project_versions.Attempt(project_id)
+  stranded = []
+  for entry, identity in entries:
+    try:
+      taken = attempt.take(entry)
+      if taken is not None and _identity(taken) != identity and not attempt.put_back(taken, entry):
+        stranded.append(entry)
+    except OSError:
+      continue  # it stays, and is reported as what remains
+  if stranded:
+    log.error("a folder delete could not put back %s; it stays in %s", stranded, attempt.folder)
+    return
+  attempt.discard()
 
 
 def remove_folder(
@@ -349,13 +395,14 @@ def remove_folder(
 ) -> FolderRemoval:
   """Delete a folder: every file in it removed as one changeset, so each is
   kept and recorded as a single delete is; then the disposable entries the
-  scan found (``_FolderScan``) and the folders left empty. Anything else
-  stays, and so does the folder holding it (``FolderRemoval.remaining``): a
-  file edited since the scan (``_remove_files``), one added since, or an
-  entry that could not be removed. A member's delete of a folder holding a
-  file too large to keep (``project_writes.TooLargeToKeep``), even one that
-  grew so since the scan, or more than ``MEMBER_FOLDER_DELETE_MAX`` files
-  (``TooManyToKeep``) removes nothing.
+  scan found (``_FolderScan``), each only while it is the object scanned,
+  and the folders left empty. Anything else stays, and so does the folder
+  holding it (``FolderRemoval.remaining``): a file edited since the scan
+  (``_remove_files``), anything added or put in an entry's place since, or
+  an entry that could not be removed. A member's delete of a folder holding
+  a file too large to keep (``project_writes.TooLargeToKeep``), even one
+  that grew so since the scan, or more than ``MEMBER_FOLDER_DELETE_MAX``
+  files (``TooManyToKeep``) removes nothing.
   The caller holds the project's source lock."""
   folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
   scan = _scan_folder(root, folder)
@@ -373,14 +420,7 @@ def remove_folder(
       path=file_path, content=None, base_revision=revision, expected_revision=revision, check_expected=True,
     ))
   outcomes = _remove_files(project_id, root, changes, actor_key, display_name)
-  for entry in scan.disposable:
-    try:
-      if entry.is_dir() and not entry.is_symlink():
-        shutil.rmtree(entry)
-      else:
-        entry.unlink(missing_ok=True)
-    except OSError:
-      pass  # reported below as what remains
+  _remove_disposable(project_id, scan.disposable)
   for empty in reversed(scan.folders):
     try:
       empty.rmdir()
@@ -401,7 +441,9 @@ def _remove_files(
   the scan is left out, and stays, unless it grew too large to keep a version
   of: a member's delete then removes nothing (``TooLargeToKeep``). A file
   changed while the changeset lands (``project_writes.ChangedMeanwhile``,
-  everything put back) is found by the next attempt."""
+  everything put back) is found by the next attempt. A changeset that could
+  not be wholly put back (``project_writes.RollbackIncomplete``) is never
+  started again."""
   attempts = 0
   while True:
     try:

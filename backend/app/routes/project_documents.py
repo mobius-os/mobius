@@ -235,8 +235,6 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
         "type": "doc", "version": session.version, "text": session.text, "line_break": session.line_break,
         "you": listener.id, "actor": listener.actor,
       }))
-      if session.held is not None:
-        await websocket.send_text(json.dumps(session.held))
       text_sessions.announce(session)
     tasks = [
       asyncio.ensure_future(_receive(websocket, session, connection, listener, opening)),

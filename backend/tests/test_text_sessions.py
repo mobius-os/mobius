@@ -234,11 +234,18 @@ def test_typing_of_a_session_that_failed_reaches_the_file_on_the_versions_pass(l
   assert client.portal.call(text_sessions.recover_unsaved) == 0  # once
 
 
-def test_typing_over_a_file_grown_too_large_to_keep_is_held_and_never_lost(live, auth, db, monkeypatch):
-  """A member's checkpoint the write path refuses leaves the typing pending:
-  the editors are told (``held``, with the text the file last took), new
-  typing is not stored, recovery does not mark it written, and it lands once
-  the file can take it."""
+def _refused_typing_note(client, project, token):
+  """The note a person sees for typing of theirs the file did not take."""
+  notes = client.get(f"/api/projects/{project}/clashes", headers={"Authorization": f"Bearer {token}"})
+  assert notes.status_code == 200, notes.text
+  return notes.json()["notes"]
+
+
+def test_typing_over_a_file_grown_too_large_to_keep_is_kept_and_its_typist_told(live, auth, db, monkeypatch):
+  """A member's checkpoint the write path refuses (the file grew too large to
+  keep a version of, written directly) never writes over the file and never
+  loses the typing: it is kept, its typist gets the replaced-edit note, the
+  session ends, and recovery has nothing left to write."""
   from app import project_versions
   from app.routes.projects import _project_root
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
@@ -256,36 +263,26 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_held_and_never_lost(live,
     (root / "n.txt").write_bytes(b"x" * 64)
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
-    held = _until(mo, "held")
-    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
-    _push(mo, 1, [4, [3, "Two"], 1], "mo-1")
-    assert _until(mo, "push-result")["refused"] == "held"
-    with client.websocket_connect(f"/api/projects/{project}/document") as owner:
-      _open(owner, _token(auth))
-      assert _until(owner, "held")["code"] == "too_large_to_keep"
-
-  async def _crash():
-    for session in list(text_sessions._sessions.values()):
-      session.task.cancel()
-    text_sessions._sessions.clear()
-
-  client.portal.call(_crash)
+    assert session.closed
+    with pytest.raises(WebSocketDisconnect) as ended:
+      _until(mo, "never")
+    assert ended.value.code == text_sessions.CLOSE_SESSION_ENDED
+  assert (root / "n.txt").read_bytes() == b"x" * 64
+  assert project_versions.read(project, _rev("one\nTWO\n")) == b"one\nTWO\n"
+  [note] = _refused_typing_note(client, project, mo_token)
+  assert note["path"] == "n.txt"
+  clash = db.get(models.ProjectEditClash, note["id"])
+  assert (clash.replaced_revision, clash.base_revision) == (_rev("one\nTWO\n"), _rev("one\ntwo\n"))
+  db.rollback()
   assert client.portal.call(text_sessions.recover_unsaved) == 0
   assert (root / "n.txt").read_bytes() == b"x" * 64
-  checkpoint = db.get(models.TextSessionCheckpoint, (project, "n.txt"))
-  assert checkpoint.version == 0
-  db.rollback()
-  # Once the file is back to what can be kept, the typing lands.
-  (root / "n.txt").write_text("one\ntwo\n")
-  assert client.portal.call(text_sessions.recover_unsaved) == 1
-  assert _file(client, auth, project) == "one\nTWO\n"
 
 
-def test_typing_refused_at_the_write_itself_is_held_like_a_refusal_at_the_decision(live, auth, db, monkeypatch):
+def test_typing_refused_at_the_write_itself_is_kept_like_a_refusal_at_the_decision(live, auth, db, monkeypatch):
   """A file can grow past what can be kept after the checkpoint's decision
-  and before the write keeps what it replaces: the write's own refusal holds
-  the session the same way, with everyone's accepted typing, rather than
-  failing it."""
+  and before the write keeps what it replaces: the write's own refusal keeps
+  the typing and tells its typist the same way, rather than failing the
+  session with the typing unaccounted for."""
   from app import project_mutations, project_versions
   from app.routes.projects import _project_root
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
@@ -302,19 +299,19 @@ def test_typing_refused_at_the_write_itself_is_held_like_a_refusal_at_the_decisi
     (root / "n.txt").write_bytes(b"x" * 64)
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
-    held = _until(mo, "held")
-    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
-    assert not session.closed
+    assert session.closed
   assert (root / "n.txt").read_bytes() == b"x" * 64
+  assert [note["path"] for note in _refused_typing_note(client, project, mo_token)] == ["n.txt"]
+  assert project_versions.read(project, _rev("one\nTWO\n")) == b"one\nTWO\n"
 
 
-def test_a_held_draft_is_offered_again_after_its_session_unloads_over_a_file_too_large_to_edit_together(
+def test_a_push_whose_turn_checkpoint_is_refused_is_not_accepted_into_the_ended_session(
   live, auth, db, monkeypatch,
 ):
-  """Held typing outlives its session: reopening the file once it has grown
-  too large to edit together rebuilds the session from its checkpoint and
-  the stored typing, and the editor is handed the held draft again rather
-  than being turned away."""
+  """A push that starts a new turn checkpoints the last one first; when that
+  checkpoint is refused the session has ended, so the push is turned away
+  (its editor reconnects) instead of being stored after the typing that was
+  just accounted for."""
   from app import project_versions
   from app.routes.projects import _project_root
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
@@ -327,22 +324,16 @@ def test_a_held_draft_is_offered_again_after_its_session_unloads_over_a_file_too
     _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
     assert _until(mo, "push-result")["ok"] is True
     monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-    monkeypatch.setattr(text_sessions, "MAX_SESSION_BYTES", 48)
     (root / "n.txt").write_bytes(b"x" * 64)
     [session] = text_sessions._sessions.values()
-    client.portal.call(_checkpoint_now, session)
-    assert _until(mo, "held")["code"] == "too_large_to_keep"
-
-  async def _unloaded():
-    for session in list(text_sessions._sessions.values()):
-      session.task.cancel()
-    text_sessions._sessions.clear()
-
-  client.portal.call(_unloaded)
-  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
-    assert _open(mo, mo_token)["text"] == "one\nTWO\n"
-    held = _until(mo, "held")
-    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
+    session.last_change -= text_sessions.TURN_GAP_S  # the owner's push starts a new turn
+    with pytest.raises(text_sessions.SessionClosed):
+      client.portal.call(
+        text_sessions.push, session, 1, [{"clientID": "owner-1", "changes": [8, [0, "three", ""]]}], "owner", "Owner",
+      )
+  versions = [row.version for row in db.query(models.TextSessionUpdate).filter_by(project_id=project, path="n.txt")]
+  db.rollback()
+  assert versions == [1]
   assert (root / "n.txt").read_bytes() == b"x" * 64
 
 

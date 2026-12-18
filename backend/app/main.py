@@ -80,7 +80,7 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.storage_io import ParentIsFile, atomic_write
-from app.project_writes import ChangedMeanwhile, TooLargeToKeep
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete, TooLargeToKeep
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -510,6 +510,22 @@ async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
   return JSONResponse(
     status_code=409,
     content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset whose undo met something new in a file's place: that
+  # stays, and the original is kept rather than written over it.
+  paths = ", ".join(exc.paths)
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {paths} changed meanwhile. "
+                 "The earlier version is kept on the server for 7 days.",
+      "paths": exc.paths,
+    }},
   )
 
 

@@ -3368,8 +3368,6 @@ async def delete_project_file(
           "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
           **({"current_path": exc.moved_to} if exc.moved_to else {}),
         }) from None
-      if outcomes[0].result == project_mutations.REFUSED:
-        raise project_writes.TooLargeToKeep(path)
       _publish_landed(db, project.id, outcomes)
       return {"ok": True}
     if not target.is_dir():

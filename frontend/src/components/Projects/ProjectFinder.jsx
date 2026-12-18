@@ -436,7 +436,6 @@ export default function ProjectFinder({
   const liveEnded = useCallback(async (path, handoff) => {
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
-    if (handoff.message) setError(handoff.message)
     if (handoff.mounted) setLivePending(false)
     if (handoff.base === handoff.text && !handoff.mounted) return
     const baseRevision = await textRevision(handoff.base)
