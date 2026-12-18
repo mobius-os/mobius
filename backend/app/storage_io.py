@@ -131,23 +131,65 @@ def require_parent_folders(target: Path) -> None:
       raise ParentIsFile()
 
 
+def path_identity(path: Path) -> str:
+  """An opaque name for the file or folder at ``path`` now, not for the path.
+
+  A rename keeps it; anything else put at the path has another, and so does
+  a file a save replaced. A move confirmed after a question carries it back
+  (``require_same_source``), so the confirmation moves only the item the
+  person was asked about.
+  """
+  found = os.lstat(path)
+  kind = stat.S_IFMT(found.st_mode)
+  return hashlib.sha256(f"{found.st_dev}:{found.st_ino}:{kind}".encode()).hexdigest()[:32]
+
+
 class ParentFolderMissing(FileNotFoundError):
   """A move that may not create folders found ``target``'s folder missing.
 
   Move… offers folders from a list read earlier; one renamed or removed since
   must not be quietly recreated. ``main.py`` answers it once for every route
-  as ``409 parent_folder_missing``, so the person can confirm creating it.
+  as ``409 parent_folder_missing``, with ``source`` naming the item that was
+  to move (``path_identity``), so the person can confirm creating the folder
+  for that item.
   """
 
-  def __init__(self) -> None:
+  def __init__(self, source: str | None = None) -> None:
     super().__init__("That folder is not there any more.")
+    self.source = source
 
 
-def require_existing_parent_folder(target: Path) -> None:
+def require_existing_parent_folder(target: Path, *, source: Path | None = None) -> None:
   """Raise ``ParentFolderMissing`` unless ``target``'s parent folder exists."""
   require_parent_folders(target)
   if not target.parent.is_dir():
-    raise ParentFolderMissing()
+    raise ParentFolderMissing(path_identity(source) if source is not None else None)
+
+
+class SourceChanged(FileNotFoundError):
+  """A confirmed move found another item (or none) where it asked about one.
+
+  ``main.py`` answers it as ``409 source_changed``; nothing has moved.
+  """
+
+  def __init__(self) -> None:
+    super().__init__("That item changed while you were deciding, so nothing was moved. Start the move again.")
+
+
+def require_same_source(source: Path, expected: str | None) -> None:
+  """Raise ``SourceChanged`` unless ``source`` is still the item ``expected`` names.
+
+  Called under the move's lock before anything is created or moved. With no
+  ``expected`` (a move that asked nothing), any item at the path moves.
+  """
+  if expected is None:
+    return
+  try:
+    current = path_identity(source)
+  except OSError:
+    current = None
+  if current != expected:
+    raise SourceChanged()
 
 
 def make_parent_folders(target: Path) -> None:

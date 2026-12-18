@@ -124,17 +124,23 @@ test('a folder typed in full is offered first, so the list limit never hides it'
 
 // `existing` is what the server holds now; the list (`index`) may be older,
 // partial, or not loaded. A move that may not create folders is refused for a
-// folder the server does not have, as POST /move with create_parents: false.
-function openMove({ entry, answer = false, index = { data: { files: FILES, truncated: false } }, existing = foldersOfFiles(FILES) }) {
+// folder the server does not have, as POST /move with create_parents: false,
+// naming the item it was to move (`item`). `swapped` stands for another item
+// put at the path while the question was open: the server refuses the
+// confirmation and nothing moves.
+function openMove({ entry, answer = false, index = { data: { files: FILES, truncated: false } }, existing = foldersOfFiles(FILES), item = 'item-1', swapped = false }) {
   let refetched = 0
   globalThis.__projectFileIndex = { isLoading: false, isError: false, ...index, refetch: async () => { refetched += 1 } }
   globalThis.__confirmations = []
   globalThis.__confirmAnswer = answer
   const moves = []
+  const sent = []
   let done = 0
-  const onMove = async (item, folder, { createFolders }) => {
-    if (folder && !createFolders && !existing.includes(folder)) return 'folder-missing'
-    moves.push([item.path, folder]); return true
+  const onMove = async (moved, folder, { createFolders, expectSource }) => {
+    sent.push(expectSource)
+    if (folder && !createFolders && !existing.includes(folder)) return { folderMissing: true, source: item }
+    if (expectSource !== undefined && (swapped || expectSource !== item)) return false
+    moves.push([moved.path, folder]); return true
   }
   const tree = { source: {}, busy: false, onMove }
   const view = renderHook(() => ProjectMoveRow({ entry, depth: 0, tree, onDone: () => { done += 1 } }))
@@ -142,6 +148,7 @@ function openMove({ entry, answer = false, index = { data: { files: FILES, trunc
   const field = () => elements().find(element => element.props.onSubmit)
   return {
     moves,
+    sent,
     get done() { return done },
     get refetched() { return refetched },
     notes: () => elements().filter(element => element.type === 'p').map(note => note.props.children),
@@ -196,6 +203,24 @@ test('a typed folder that does not exist is confirmed, and Cancel moves nothing'
   sure.type('docs/gudies')
   await sure.enter()
   assert.deepEqual(sure.moves, [['notes.md', 'docs/gudies']])
+})
+
+test('confirming moves only the item the question was about', async () => {
+  const sure = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' }, answer: true })
+  sure.type('docs/gudies')
+  await sure.enter()
+  assert.deepEqual(sure.sent, [undefined, 'item-1'], 'the confirmation names the item the server asked about')
+  assert.equal(sure.done, 1)
+
+  // Another item took the path while the question was open: the server
+  // refuses, nothing moves, no second question, and the row stays to retry.
+  const swapped = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' }, answer: true, swapped: true })
+  swapped.type('docs/gudies')
+  await swapped.enter()
+  assert.deepEqual(swapped.sent, [undefined, 'item-1'])
+  assert.equal(globalThis.__confirmations.length, 1)
+  assert.deepEqual(swapped.moves, [])
+  assert.equal(swapped.done, 0)
 })
 
 test('a long new destination is named once in the question, and still needs the confirmation', async () => {

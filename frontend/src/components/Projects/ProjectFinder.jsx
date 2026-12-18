@@ -1133,19 +1133,23 @@ export default function ProjectFinder({
   // Rename + move both go through POST /{id}/move — rename keeps the parent dir,
   // move retargets it. `to` is the full destination path. With
   // createFolders false a destination folder that is not there is refused, not
-  // made, and answered 'folder-missing' so the caller can ask first.
-  async function moveEntry(from, to, { createFolders = true } = {}) {
+  // made, and answered { folderMissing, source } so the caller can ask first;
+  // passing that `source` back as expectSource moves only the item asked
+  // about, and refuses (nothing moved) if another is at `from` by then.
+  async function moveEntry(from, to, { createFolders = true, expectSource } = {}) {
     const target = String(to || '').trim()
     if (!target || target === from) return true
     setBusy(true); setError('')
     try {
-      await jsonOrThrow(await source.move({ from_path: from, to_path: target, create_parents: createFolders }), 'Move failed:')
+      await jsonOrThrow(await source.move({
+        from_path: from, to_path: target, create_parents: createFolders, expect_source: expectSource,
+      }), 'Move failed:')
       followMove(from, target)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
       return true
     } catch (cause) {
-      if (cause?.code === 'parent_folder_missing') return 'folder-missing'
+      if (cause?.code === 'parent_folder_missing') return { folderMissing: true, source: cause.detail?.source ?? undefined }
       setError(cause?.message || 'Could not move that.')
       return false
     } finally { setBusy(false) }

@@ -59,6 +59,7 @@ from app.storage_io import (
   read_capped_body,
   require_existing_parent_folder,
   require_parent_folders,
+  require_same_source,
   rmtree_strict as _rmtree_strict,
 )
 from app.terminal_output import readable_output
@@ -156,6 +157,9 @@ class AppSourcePathMove(BaseModel):
   to_path: str = Field(min_length=1, max_length=2048)
   # As for a project move: False refuses a missing destination folder.
   create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _app_source_root(db: Session, app_id: int) -> tuple[models.App, Path]:
@@ -347,6 +351,7 @@ async def move_app_source_path(
       raise HTTPException(400, "The app source root cannot be moved.")
     if destination == source or destination.is_relative_to(source):
       raise HTTPException(400, "Cannot move a path into itself or a descendant.")
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if destination.exists():
@@ -354,7 +359,7 @@ async def move_app_source_path(
     if body.create_parents:
       make_parent_folders(destination)
     else:
-      require_existing_parent_folder(destination)
+      require_existing_parent_folder(destination, source=source)
     try:
       os.replace(source, destination)
     except OSError as exc:

@@ -1354,9 +1354,9 @@ export const api = {
       `/apps/${encodeURIComponent(appId)}/source/file?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
-    moveSourcePath: (appId, { from_path, to_path, create_parents }) => apiFetch(
+    moveSourcePath: (appId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/apps/${encodeURIComponent(appId)}/source/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     applySource: payload => apiFetch('/apps/apply', {
       method: 'POST', body: JSON.stringify(payload),
@@ -1688,10 +1688,12 @@ export const api = {
     // both paths, rejects symlink escape / dst-exists / into-descendant, and
     // maps an os.replace failure to a 4xx rather than a 500 (see the build spec).
     // create_parents: false refuses a missing destination folder
-    // (409 parent_folder_missing) instead of creating it.
-    move: (projectId, { from_path, to_path, create_parents }) => apiFetch(
+    // (409 parent_folder_missing, naming the item as `source`) instead of
+    // creating it; a confirmed retry sends that back as expect_source, so only
+    // the same item moves (409 source_changed otherwise).
+    move: (projectId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     // ── Artifacts (buildable outputs: website / latex) ───────────────────────
     artifacts: (projectId, { signal } = {}) => apiFetch(

@@ -74,8 +74,9 @@ function openByFilter(tree, path) {
 // { source, filter, expanded, toggle, selected, unsaved (Set of paths),
 //   filterFolders (Set | null | undefined, see visibleRows),
 //   readOnly, busy, gitChanges, artifactTypes, excludedBuilders, onOpen(path),
-//   onRename(entry, name), onMove(entry, folder, { createFolders }) → true |
-//   false | 'folder-missing' (see moveEntry), onDownload(path),
+//   onRename(entry, name), onMove(entry, folder, { createFolders,
+//   expectSource }) → true | false | { folderMissing, source } (see
+//   moveEntry), onDownload(path),
 //   onDelete(path), onBuildAs(path, type) | null }
 export default function ProjectFileTree({ tree, rootQuery }) {
   const entries = rootQuery.data?.entries || []
@@ -268,16 +269,20 @@ export function ProjectMoveRow({ entry, depth, tree, onDone }) {
   const folders = useMemo(() => foldersOfFiles(index.data?.files), [index.data])
   const choiceIndent = { '--tree-depth': depth + 1 }
 
-  async function moveTo(folder, { createFolders = false } = {}) {
-    const outcome = await tree.onMove(entry, folder, { createFolders })
-    if (outcome === 'folder-missing') {
+  // `confirmed` is the server's name for the item it was asked to move: the
+  // confirmation moves that item, or nothing if another took its place.
+  async function moveTo(folder, confirmed = null) {
+    const outcome = await tree.onMove(entry, folder, confirmed
+      ? { createFolders: true, expectSource: confirmed.source }
+      : { createFolders: false })
+    if (outcome?.folderMissing && !confirmed) {
       void index.refetch()
       const create = await confirmDialog({
         title: 'Create a new folder?',
         message: `There is no folder “${folder}” in this project now. Moving “${entry.name}” there creates it.`,
         confirmLabel: 'Create and move',
       })
-      if (create) await moveTo(folder, { createFolders: true })
+      if (create) await moveTo(folder, outcome)
       return
     }
     if (outcome !== false) onDone()

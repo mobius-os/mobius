@@ -84,6 +84,74 @@ def test_move_that_may_not_create_folders_refuses_a_renamed_destination(client, 
   assert (root / "empty" / "a.txt").read_text() == "hi"
 
 
+def test_confirmed_move_moves_only_the_item_it_asked_about(client, auth, db):
+  # The question about a missing folder names the item that was to move; the
+  # confirmation carries that back, and another item put at the old path in
+  # between is left alone, with no folder made.
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "a.txt", "original")
+  root = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+  base = f"/api/projects/{project['id']}/move"
+
+  asked = client.post(base, headers=auth, json={
+    "from_path": "a.txt", "to_path": "docs/a.txt", "create_parents": False,
+  })
+  assert asked.status_code == 409
+  source = asked.json()["detail"]["source"]
+  assert isinstance(source, str) and source
+
+  (root / "a.txt").rename(root / "kept.txt")
+  (root / "a.txt").write_text("replacement")
+  swapped = client.post(base, headers=auth, json={
+    "from_path": "a.txt", "to_path": "docs/a.txt", "expect_source": source,
+  })
+  assert swapped.status_code == 409
+  assert swapped.json()["detail"]["code"] == "source_changed"
+  assert (root / "a.txt").read_text() == "replacement"
+  assert (root / "kept.txt").read_text() == "original"
+  assert not (root / "docs").exists()
+
+  # The item asked about, still there, moves on confirmation.
+  asked = client.post(base, headers=auth, json={
+    "from_path": "kept.txt", "to_path": "docs/kept.txt", "create_parents": False,
+  })
+  confirmed = client.post(base, headers=auth, json={
+    "from_path": "kept.txt", "to_path": "docs/kept.txt",
+    "expect_source": asked.json()["detail"]["source"],
+  })
+  assert confirmed.status_code == 200, confirmed.text
+  assert (root / "docs" / "kept.txt").read_text() == "original"
+
+
+def test_confirmed_folder_move_refuses_a_folder_swapped_in(client, auth, db):
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "notes/one.md", "one")
+  root = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+  base = f"/api/projects/{project['id']}/move"
+  asked = client.post(base, headers=auth, json={
+    "from_path": "notes", "to_path": "archive/notes", "create_parents": False,
+  })
+  source = asked.json()["detail"]["source"]
+  (root / "notes").rename(root / "old-notes")
+  (root / "notes").mkdir()
+  swapped = client.post(base, headers=auth, json={
+    "from_path": "notes", "to_path": "archive/notes", "expect_source": source,
+  })
+  assert swapped.status_code == 409
+  assert swapped.json()["detail"]["code"] == "source_changed"
+  assert (root / "notes").is_dir() and (root / "old-notes" / "one.md").is_file()
+  assert not (root / "archive").exists()
+
+  # A confirmation whose item is gone moves nothing either.
+  (root / "notes").rmdir()
+  gone = client.post(base, headers=auth, json={
+    "from_path": "notes", "to_path": "archive/notes", "expect_source": source,
+  })
+  assert gone.status_code == 409
+  assert gone.json()["detail"]["code"] == "source_changed"
+  assert not (root / "archive").exists()
+
+
 def test_save_after_remote_move_conflicts_instead_of_recreating_source(client, auth):
   project = _make_project(client, auth)
   created = client.put(

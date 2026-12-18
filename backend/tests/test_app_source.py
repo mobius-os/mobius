@@ -160,6 +160,40 @@ def test_app_source_move_that_may_not_create_folders_refuses_a_missing_one(
   assert (root / "styles" / "notes.txt").is_file()
 
 
+def test_app_source_confirmed_move_moves_only_the_item_it_asked_about(
+  client, auth,
+):
+  app, root = _source_app(client, auth)
+  (root / "notes.txt").write_text("original\n")
+  base = f"/api/apps/{app['id']}/source/move"
+  asked = client.post(base, headers=auth, json={
+    "from_path": "notes.txt", "to_path": "docs/notes.txt", "create_parents": False,
+  })
+  assert asked.status_code == 409
+  source = asked.json()["detail"]["source"]
+
+  (root / "notes.txt").rename(root / "kept.txt")
+  (root / "notes.txt").write_text("replacement\n")
+  swapped = client.post(base, headers=auth, json={
+    "from_path": "notes.txt", "to_path": "docs/notes.txt", "expect_source": source,
+  })
+  assert swapped.status_code == 409
+  assert swapped.json()["detail"]["code"] == "source_changed"
+  assert (root / "notes.txt").read_text() == "replacement\n"
+  assert (root / "kept.txt").read_text() == "original\n"
+  assert not (root / "docs").exists()
+
+  asked = client.post(base, headers=auth, json={
+    "from_path": "kept.txt", "to_path": "docs/kept.txt", "create_parents": False,
+  })
+  confirmed = client.post(base, headers=auth, json={
+    "from_path": "kept.txt", "to_path": "docs/kept.txt",
+    "expect_source": asked.json()["detail"]["source"],
+  })
+  assert confirmed.status_code == 200, confirmed.text
+  assert (root / "docs" / "kept.txt").read_text() == "original\n"
+
+
 def test_app_source_paths_beneath_a_file_are_rejected_not_a_server_error(
   client, auth,
 ):

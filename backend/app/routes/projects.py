@@ -59,7 +59,9 @@ from app.deps import (
   resolve_project_principal,
 )
 from app.path_utils import validate_path_within_base
-from app.storage_io import make_parent_folders, require_existing_parent_folder, require_parent_folders
+from app.storage_io import (
+  make_parent_folders, require_existing_parent_folder, require_parent_folders, require_same_source,
+)
 from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
 from app.project_templates import LINKED_APP_GUIDANCE, linked_app_id
@@ -384,6 +386,9 @@ class PathMove(BaseModel):
   # False refuses a destination folder that is not there (409
   # ``parent_folder_missing``) instead of creating it.
   create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ArtifactCreate(BaseModel):
@@ -3412,6 +3417,7 @@ async def move_project_path(
   if _within_artifacts(root, source) or _within_artifacts(root, dest):
     raise HTTPException(409, "The artifacts area is managed by builds.")
   async with fs_locks.source_dir_lock(str(root)):
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
@@ -3419,7 +3425,7 @@ async def move_project_path(
     if body.create_parents:
       make_parent_folders(dest)
     else:
-      require_existing_parent_folder(dest)
+      require_existing_parent_folder(dest, source=source)
     try:
       os.replace(source, dest)
     except OSError as exc:
