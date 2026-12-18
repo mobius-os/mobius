@@ -621,6 +621,41 @@ async def test_conflict_cleared_without_its_answer_is_no_longer_actionable(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_failed_directory_read_never_hides_accepted_batches(tmp_path, monkeypatch, retry):
+  import os
+
+  owner = batches.AppUpdateBatches(str(tmp_path))
+  owner.root.mkdir()
+  key = str(uuid4())
+  owner._save({"id": key, "created_at": _now(), "updates": [],
+               "entries": [{"app_id": 1, "status": "updated"}]})
+  if retry:
+    bad = owner.root / f"{uuid4()}.json"
+    bad.write_text("partial")
+    await owner.start()
+    assert not owner.accepting
+    bad.unlink()
+
+  def fail_read(*args):
+    raise PermissionError("cannot list receipts")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "scandir", fail_read)
+    patch.setattr(os, "listdir", fail_read)
+    if retry:
+      await owner.retry_start()
+    else:
+      await owner.start()
+    assert not owner.accepting
+    assert owner.failure == batches._UNREADABLE
+
+  await owner.retry_start()
+  assert owner.accepting
+  assert owner.snapshot(key)["entries"][0]["status"] == "updated"
+
+
+@pytest.mark.asyncio
 async def test_unreadable_progress_is_retried_on_the_next_request(tmp_path):
   owner = batches.AppUpdateBatches(str(tmp_path))
   owner.root.mkdir()

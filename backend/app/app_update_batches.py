@@ -394,13 +394,16 @@ class AppUpdateBatches:
     """Off the loop: read the receipts and what their unfinished entries
     settled to. Touches no shared state; ``_start`` applies the result."""
     self.root.mkdir(parents=True, exist_ok=True)
-    # A crash mid-write leaves only atomic_write's temporary file. No batch is
-    # loaded yet, so no writer runs and any that remain are abandoned.
-    for leftover in self.root.glob(".*.tmp"):
-      leftover.unlink(missing_ok=True)
     expired = (datetime.now(UTC) - _RETAIN_COMPLETE).isoformat()
     loaded = []
-    for path in self.root.glob("*.json"):
+    # glob can hide a directory read error as an empty result. Let iterdir
+    # propagate it so admission stays closed until recovery succeeds.
+    for path in self.root.iterdir():
+      if path.match(".*.tmp"):
+        # No writer runs yet: a crash abandoned this atomic_write stage.
+        path.unlink(missing_ok=True)
+      if not path.match("*.json"):
+        continue
       # A corrupt receipt is not "no work". Fail visibly rather than silently
       # discarding an accepted batch.
       record = json.loads(path.read_text())
