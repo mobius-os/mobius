@@ -50,6 +50,9 @@ from app.runtime_identity import broker_client
 
 TIMEOUT_SECONDS = 20.0
 KEY_PREFIX = "mbc_"
+# Where Möbius's own site lets its signed-in owner connect, change or
+# disconnect the payout account (the mobius.you dashboard page).
+PAYOUTS_PAGE_PATH = "/account/payouts"
 # The credits service's account handles, priced-action slugs and UUID ids.
 _HANDLE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
@@ -291,12 +294,13 @@ def summary() -> dict:
   # Also sent once paired: a key the service refuses can be replaced this way.
   can_pair_with_account = get_settings().mobius_sso_enabled
   if credentials is None:
-    return {"mode": "unpaired", "service_host": None, "pairing": None,
+    return {"mode": "unpaired", "service_host": None, "payouts_url": None, "pairing": None,
             "balance": None, "earnings": None, "error": None,
             "can_pair_with_account": can_pair_with_account}
   result = {
     "mode": "customer",
     "service_host": urlsplit(credentials["operator_url"]).hostname,
+    "payouts_url": _payouts_page(credentials["operator_url"]),
     "pairing": credentials["pairing"],
     "balance": None, "earnings": None, "error": None,
     "can_pair_with_account": can_pair_with_account,
@@ -314,6 +318,28 @@ def summary() -> dict:
       if unavailable.code != "key_scope" and result["error"] is None:
         result["error"] = {"code": unavailable.code, "message": unavailable.message}
   return result
+
+
+def _origin(url: str) -> tuple:
+  parts = urlsplit(url)
+  return (parts.scheme, (parts.hostname or "").lower(),
+          parts.port or {"https": 443, "http": 80}.get(parts.scheme))
+
+
+def _payouts_page(operator_url: str) -> str | None:
+  """Möbius's signed-in payouts page, only when the paired service is Möbius's site.
+
+  Any HTTPS address can be paired, so the address alone does not show that
+  its site is where the owner signs in to Möbius. The page is offered only
+  when the service shares the origin of the Möbius account service this
+  installation already trusts for sign-in; another operator manages its
+  payout accounts its own way, and Settings names its host instead.
+  """
+  settings = get_settings()
+  account = settings.mobius_sso_issuer if settings.mobius_sso_enabled else settings.mobius_account_origin
+  if not account or _origin(operator_url) != _origin(account):
+    return None
+  return account.rstrip("/") + PAYOUTS_PAGE_PATH
 
 
 def pair(operator_url: str, key: str) -> dict:
@@ -480,14 +506,20 @@ def purchase_terms() -> dict:
   return {**_call("GET", "purchase-terms", credentials), "pairing": credentials["pairing"]}
 
 
-def transactions(limit: int = 50, before: str | None = None) -> dict:
+def transactions(limit: int = 50, before: str | None = None,
+                 pairing: str | None = None) -> dict:
   """One page of the wallet's history, newest first. ``before`` is the
   ``next_cursor`` of the previous page (a ledger entry id); the service
   answers ``next_cursor`` only while older entries remain."""
   path = f"transactions?limit={max(1, min(int(limit), 200))}"
   if before is not None:
     path += f"&before={_path_piece(before, _UUID)}"
-  return _call("GET", path, _paired())
+  credentials = _paired()
+  if pairing is not None and pairing != credentials["pairing"]:
+    raise CreditsUnavailable(
+      "The credits connection changed. Refresh your wallet to see its activity.",
+      status=409, code="pairing_changed")
+  return _call("GET", path, credentials)
 
 
 def fund_models(amount_micro: int, idempotency_key: str) -> dict:
@@ -590,12 +622,32 @@ def app_scoped_key(payer: str, idempotency_key: str) -> str:
 # --- Earnings -----------------------------------------------------------------
 
 
-def start_connect() -> dict:
-  """Stripe's page for connecting the account that receives withdrawals."""
-  started = _call("POST", "payouts/connect", _paired(), {})
-  return {"connect_url": _stripe_page(started.get("connect_url"), "connect.stripe.com")}
+def _confirmed_payout(pairing: str, action: str, terms: dict) -> dict:
+  """Send only to the terms-checking operation. Older routes ignore the body.
+
+  Payout account changes still require signing in to the credits service;
+  this installation can only confirm the account that service showed.
+  """
+  credentials = _paired()
+  if pairing != credentials["pairing"]:
+    raise CreditsUnavailable(
+      "This Möbius was connected to a different credits service after these "
+      "earnings were shown. Check them and try again.",
+      status=409, code="pairing_changed")
+  try:
+    return _call("POST", f"v2/payouts/{action}", credentials, terms)
+  except CreditsUnavailable as error:
+    if error.code == "not_found":
+      raise CreditsUnavailable(
+        "This credits service does not support confirmed payouts yet.",
+        code="payouts_unsupported") from error
+    raise
 
 
-def payout_action(action: str) -> dict:
-  """``convert`` cleared earnings to credits, ``withdraw`` them, or ``disconnect``."""
-  return _call("POST", f"payouts/{action}", _paired(), {})
+def convert_earnings(pairing: str, amount_micro: int) -> dict:
+  return _confirmed_payout(pairing, "convert", {"amount_micro": amount_micro})
+
+
+def withdraw_earnings(pairing: str, amount_micro: int, destination_ref: str) -> dict:
+  return _confirmed_payout(pairing, "withdraw", {
+    "amount_micro": amount_micro, "destination_ref": destination_ref})

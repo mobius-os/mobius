@@ -2,10 +2,14 @@
  * The credits service's wallet for app purchases, distinct from model credit,
  * on the Credits page. Buying opens under the balance from Add credits; the
  * history lives in ActivityWindow, last on the page.
+ *
+ * Earnings, and the Stripe account they are withdrawn to, follow the wallet
+ * in `EarningsPanel`.
  */
 import { useEffect, useRef, useState } from 'react'
 import { ArrowBottomLeftSm, ArrowTopRightSm } from '@openai/apps-sdk-ui/components/Icon'
 import { activityLabel, canReconnect, creditsMoney, money } from '../../lib/creditsWallet.js'
+import EarningsPanel from './EarningsPanel.jsx'
 import './WalletSection.css'
 
 const WAIVER = 'I want my credits straight away, and I understand that I lose my right '
@@ -13,13 +17,16 @@ const WAIVER = 'I want my credits straight away, and I understand that I lose my
 
 export default function WalletSection({
   summary, terms, busy = false, notice = null, refusal = null,
-  onBuy = () => {}, onReconnect = () => {},
+  onBuy = () => {}, onReconnect = () => {}, earnings = {},
 }) {
   const [buying, setBuying] = useState(false)
   const addButton = useRef(null)
   // A finished purchase closes the amounts again.
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
+  // With a balance, a summary error is from the payout read. A key without
+  // payout access gets neither earnings nor an error.
+  const payoutReadFailed = balance && !summary.earnings && summary.error
   const owed = typeof balance?.balance === 'string' && balance.balance.startsWith('-')
   const canBuy = Boolean(balance && terms?.amounts_cents?.length)
   const notices = {
@@ -30,62 +37,88 @@ export default function WalletSection({
   }
 
   return (
-    <section className="settings-group" aria-labelledby="settings-credits-title">
-      <div className="settings-group__head">
-        <div className="settings-group__heading">
-          <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
-          <p className="settings-group__desc">Pays for apps that charge per use.</p>
+    <>
+      <section className="settings-group" aria-labelledby="settings-credits-title">
+        <div className="settings-group__head">
+          <div className="settings-group__heading">
+            <h2 className="settings-group__title" id="settings-credits-title">Credits wallet</h2>
+            <p className="settings-group__desc">Pays for apps that charge per use.</p>
+          </div>
         </div>
-      </div>
-      <div className="settings-list">
-        <div className="settings-item">
-          <span className="settings-item__body">
-            <span className="settings-item__title settings-item__title--wrap">
-              {balance
-                ? owed
-                  ? `You owe ${creditsMoney(balance.balance.slice(1), balance.currency)} in credits`
-                  : `${creditsMoney(balance.available, balance.currency)} in credits available`
-                : 'Balance unavailable'}
+        <div className="settings-list">
+          <div className="settings-item">
+            <span className="settings-item__body">
+              <span className="settings-item__title settings-item__title--wrap">
+                {balance
+                  ? owed
+                    ? `You owe ${creditsMoney(balance.balance.slice(1), balance.currency)} in credits`
+                    : `${creditsMoney(balance.available, balance.currency)} in credits available`
+                  : 'Balance unavailable'}
+              </span>
+              <span className="settings-item__sub settings-item__sub--wrap">
+                {balance
+                  ? `Kept by ${summary.service_host}. Credits never expire.`
+                  : summary?.error?.message
+                    ? `Your balance could not be read just now: ${summary.error.message}`
+                    : 'Your balance could not be read just now. Try again in a moment.'}
+              </span>
             </span>
-            <span className="settings-item__sub settings-item__sub--wrap">
-              {balance
-                ? `Kept by ${summary.service_host}. Credits never expire.`
-                : summary?.error?.message
-                  ? `Your balance could not be read just now: ${summary.error.message}`
-                  : 'Your balance could not be read just now. Try again in a moment.'}
+            <span className="settings-item__trail">
+              {owed && <span className="settings-badge settings-badge--warning">Owed</span>}
+              {canBuy && (
+                <button
+                  ref={addButton}
+                  type="button"
+                  className="settings__btn settings__btn--outline settings__btn--sm"
+                  aria-expanded={buying}
+                  aria-controls={buying ? 'settings-credits-buy' : undefined}
+                  onClick={() => setBuying(open => !open)}
+                >
+                  Add credits
+                </button>
+              )}
             </span>
-          </span>
-          <span className="settings-item__trail">
-            {owed && <span className="settings-badge settings-badge--warning">Owed</span>}
-            {canBuy && (
+          </div>
+          {!balance && canReconnect(summary) && (
+            <div className="settings-item settings-item--block">
+              <div className="settings-actions">
+                <ConnectButton busy={busy} label="Reconnect credits" onClick={onReconnect} />
+              </div>
+            </div>
+          )}
+          {canBuy && buying ? (
+            // A choice or waiver for one service never carries over to another.
+            <WalletBuyForm key={terms.pairing} terms={terms} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
+          ) : null}
+          {payoutReadFailed && (
+            <div className="settings-item">
+              <span className="settings-item__body" role="status">
+                <span className="settings-item__title settings-item__title--wrap">We could not check your withdrawal status.</span>
+                <span className="settings-item__sub settings-item__sub--wrap">Checking again won’t start a withdrawal.</span>
+              </span>
               <button
-                ref={addButton}
                 type="button"
                 className="settings__btn settings__btn--outline settings__btn--sm"
-                aria-expanded={buying}
-                aria-controls={buying ? 'settings-credits-buy' : undefined}
-                onClick={() => setBuying(open => !open)}
+                disabled={Boolean(earnings.busy)}
+                aria-busy={earnings.busy === 'check'}
+                onClick={earnings.onCheck}
               >
-                Add credits
+                {earnings.busy === 'check' ? 'Checking…' : 'Check again'}
               </button>
-            )}
-          </span>
-        </div>
-        {!balance && canReconnect(summary) && (
-          <div className="settings-item settings-item--block">
-            <div className="settings-actions">
-              <ConnectButton busy={busy} label="Reconnect credits" onClick={onReconnect} />
             </div>
-          </div>
-        )}
-        {canBuy && buying ? (
-          // A choice or waiver for one service never carries over to another.
-          <WalletBuyForm key={terms.pairing} terms={terms} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
-        ) : null}
-      </div>
-      {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
-      {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
-    </section>
+          )}
+        </div>
+        {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
+        {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}
+      </section>
+      {summary?.earnings ? (
+        <EarningsPanel
+          earnings={summary.earnings}
+          currency={balance?.currency || summary.activityCurrency || terms?.currency}
+          {...earnings}
+        />
+      ) : null}
+    </>
   )
 }
 

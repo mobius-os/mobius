@@ -167,6 +167,14 @@ it. Reading a seller's published prices also admits a `spend_credits` app.
 The summary and purchase terms carry a `pairing` id that changes when the
 service or its key does; a top-up that names an earlier `pairing` is refused
 with 409 `pairing_changed`, so nothing is bought on another service's terms.
+Pass that same `pairing` on each `GET /transactions` page to pin the history.
+To move earnings, confirm the summary's terms and use
+`POST /v2/payouts/convert` with `pairing` and `amount_micro` (the exact
+`earnings.keepable_micro`), or `POST /v2/payouts/withdraw` with `pairing`,
+`amount_micro` (the exact `earnings.withdrawable_micro`) and the opaque
+`earnings.destination_ref` as `destination_ref`. The masked `destination` is
+only for display. The original `/convert` and `/withdraw` now require the same
+terms; never retry against them if the versioned operation is unavailable.
 
 ## Manifest contract
 

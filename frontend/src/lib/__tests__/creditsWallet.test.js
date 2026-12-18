@@ -6,12 +6,12 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
-import ActivityWindow, {
-  ACTIVITY_KEY, RecentActivity, activityHistory, restartHistory,
-} from '../../components/SettingsView/ActivityWindow.jsx'
+import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  openStripeWindow, settleTopup, showsCreditsRow, termsFor, walletGlance,
+  earningsMoney, openStripeWindow, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
+  walletGlance,
 } from '../creditsWallet.js'
 
 const SUMMARY = {
@@ -133,6 +133,33 @@ test('a changed balance reads the history again from its newest page, however fa
   assert.equal(observer.getCurrentResult().data.pages.length, 1)
   assert.equal(observer.getCurrentResult().hasNextPage, true)
   close()
+})
+
+test('scrolling to older activity cannot cancel the post-payout refresh', async t => {
+  const service = stubHistory(t)
+  const client = quietClient()
+  const { observer, close } = await openHistory(client)
+  t.after(close)
+  const { fetchNextPage } = observer.getCurrentResult()
+  const read = globalThis.fetch
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  globalThis.fetch = async (...args) => {
+    started.resolve()
+    await release.promise
+    return read(...args)
+  }
+  service.name = 'updated'
+  const refresh = restartHistory(client, 'p1')
+  await started.promise
+  // An intersection callback queued before the refresh can arrive during it.
+  const scroll = loadOlderActivity(fetchNextPage)
+  release.resolve()
+  await Promise.all([refresh, scroll])
+  assert.equal(observer.getCurrentResult().data.pages[0].transactions[0].description, 'Bought updated 0')
+  assert.deepEqual(service.reads, [0, 0])
+  await loadOlderActivity(fetchNextPage)
+  assert.deepEqual(service.reads, [0, 0, 1])
 })
 
 test('closing the Credits page drops the history, so reopening reads only the newest page', async t => {
@@ -371,6 +398,129 @@ test('settlement cancellation stops before the next read', async () => {
   }, { signal: controller.signal, sleep: async () => { controller.abort() } })
   assert.equal(status, 'pending')
   assert.equal(reads, 1)
+})
+
+const EARNINGS = {
+  connected: false, transfers_active: false, stripe_unavailable: false, destination: null,
+  earned: '12.50', withdrawable: '8.00', keepable_micro: 8_004_000, hold_days: 120,
+  withdraw_available: false, withdraw_unavailable_reason: 'connect your Stripe account first',
+  withdrawal_unresolved: false, convert_available: true,
+}
+const withEarnings = (earnings, props) => render({
+  summary: { ...SUMMARY, balance: { ...SUMMARY.balance, currency: 'usd' }, earnings }, ...props,
+})
+
+const PAYOUTS = 'https://www.mobius.you/account/payouts'
+
+test('earnings show what was earned and how to start withdrawing', () => {
+  const html = withEarnings(EARNINGS, { earnings: { payoutsUrl: PAYOUTS } })
+  assert.match(html, /Earnings/)
+  assert.match(html, /\$12\.50/)
+  assert.match(html, /\$8</)
+  assert.match(html, /held for 120 days/)
+  // The payout account is connected on mobius.you, signed in, never from here.
+  assert.match(html,
+    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Connect with Stripe<\/a>/)
+  assert.match(html, /Withdrawing: Connect your Stripe account first\./)
+  assert.doesNotMatch(html, /Disconnect/)
+})
+
+test('a paired service that is not mobius.you is named by its host, with no sign-in link', () => {
+  // Only the earnings panel: the wallet above names its own host.
+  const panel = markup => markup.slice(markup.indexOf('credits-earnings-title'))
+  const html = panel(withEarnings(EARNINGS, { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.match(html, /Connect your Stripe account with the credits service at credits\.example\.net\./)
+  assert.doesNotMatch(html, /mobius\.you|signed in|<a /)
+  assert.doesNotMatch(html, /Connect with Stripe/)
+
+  const linked = panel(withEarnings({ ...EARNINGS, connected: true, transfers_active: true },
+    { earnings: { serviceHost: 'credits.example.net' } }))
+  assert.doesNotMatch(linked, /mobius\.you|<a /)
+})
+
+test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
+  const html = withEarnings({
+    ...EARNINGS, connected: true, transfers_active: true, destination: '…a1b2',
+    withdraw_available: true, withdrawable_micro: 8_000_000, withdraw_unavailable_reason: null,
+    destination_ref: 'account-a',
+  }, { earnings: { pairing: 'p-old' } })
+  assert.match(html, /Linked to your Stripe account \(…a1b2\)\./)
+  // Managing the account sits under the Stripe row, opened like Railway's.
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-stripe"/)
+  assert.doesNotMatch(html, /Connect with Stripe/)
+  assert.match(html, /<button[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw to Stripe/)
+  assert.match(html, /settings-badge--success[^>]*>Connected/)
+  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Withdraw to Stripe/)
+})
+
+test('an unconfirmed withdrawal offers a safe check instead of a second send', () => {
+  const html = withEarnings({
+    ...EARNINGS, connected: true, transfers_active: true,
+    withdraw_available: true, withdrawal_unresolved: true,
+  })
+  assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
+  assert.match(html, /never starts another/)
+})
+
+for (const [status, reason] of [
+  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
+  ['pending', 'credits are owing; the debt must be paid before this withdrawal can be sent'],
+]) {
+  test(`a withdrawal waiting on something else says what, not to check again (${status})`, () => {
+    const html = withEarnings({
+      ...EARNINGS, connected: true, transfers_active: true, withdrawal_status: status,
+      withdraw_available: false, withdrawal_unresolved: true, withdraw_unavailable_reason: reason,
+    })
+    assert.ok(html.includes(`Withdrawing: ${reason[0].toUpperCase()}${reason.slice(1)}.`))
+    assert.doesNotMatch(html, /check again|Checking it/i)
+    assert.match(html, /<button[^>]*disabled=""[^>]*>Check withdrawal/)
+  })
+}
+
+test('with nothing cleared there is nothing to withdraw or keep', () => {
+  const html = withEarnings({ ...EARNINGS, withdrawable: '0.00', convert_available: false })
+  assert.match(html, /Nothing has cleared the hold yet/)
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Keep as credits/)
+})
+
+test('a wallet without earnings or payout access shows neither an earnings panel nor a retry', () => {
+  assert.doesNotMatch(render(), /Earnings|Check again/)
+  const chargeOnly = render({ summary: { ...SUMMARY, earnings: null, error: null } })
+  assert.doesNotMatch(chargeOnly, /Earnings|Check again/)
+})
+
+test('payout outcomes say where the money went or that it is safe', () => {
+  assert.deepEqual(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
+    { provisional: false, text: '$8 is on its way to your Stripe account.' })
+  const pending = payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd')
+  assert.equal(pending.provisional, true)
+  assert.match(pending.text, /money is safe/)
+  const review = payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd')
+  assert.equal(review.provisional, true)
+  assert.match(review.text, /person at Möbius/)
+  assert.deepEqual(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'),
+    { provisional: false, text: 'That did not go through. Your earnings are unchanged.' })
+})
+
+test('a conversion never promises its whole amount as spendable while credits may be owed', () => {
+  // The service pays debt out of a conversion first; its receipt names the gross amount.
+  const { text } = payoutOutcome('convert', { status: 'done', amount: '8.004' }, 'usd')
+  assert.equal(text, '$8 of earnings became credits, after paying off any credits you owed.')
+  assert.doesNotMatch(text, /you can spend/)
+})
+
+test('credit amounts read in the service currency and reasons read as sentences', () => {
+  assert.equal(earningsMoney('12.50', 'usd'), '$12.50')
+  assert.equal(earningsMoney('3', 'gbp'), '£3')
+  assert.equal(earningsMoney('8.004', 'usd'), '$8')
+  // Half cents round up from the digits as written, never through a float.
+  assert.equal(earningsMoney('1.005', 'usd'), '$1.01')
+  assert.equal(earningsMoney('1.015', 'usd'), '$1.02')
+  assert.equal(earningsMoney('1.0049', 'usd'), '$1')
+  assert.equal(earningsMoney(1_005_000 / 1_000_000, 'usd'), '$1.01')
+  assert.equal(sentence('stripe is still checking your account'), 'Stripe is still checking your account.')
+  assert.equal(sentence('the smallest withdrawal is $1.00'), 'The smallest withdrawal is $1.00.')
+  assert.equal(sentence(''), '')
 })
 
 test('a credits figure carries the ledger currency, and no figure shows nothing', () => {

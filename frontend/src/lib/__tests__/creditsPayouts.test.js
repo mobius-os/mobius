@@ -1,0 +1,220 @@
+// Settings payout outcomes across reconciliation, failed reads and re-pairing.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
+import AccountCredits from '../../components/SettingsView/AccountCredits.jsx'
+import { confirmationTerms } from '../../components/SettingsView/EarningsPanel.jsx'
+import { useWallet } from '../../components/SettingsView/useWallet.js'
+import { activityHistory } from '../creditsActivity.js'
+import { flush } from './componentHooksHarness.mjs'
+
+const debit = { id: 'debit', at: '2026-11-01T10:00:00Z', amount: '-5.00', description: 'Withdrawal debit' }
+const reversal = { ...debit, id: 'return', amount: '5.00', description: 'Returned to earnings' }
+const receipt = /£5 is on its way to your Stripe account/
+const refusal = /A refused the withdrawal/
+const answer = (body, status = 200) => Response.json(body, { status })
+
+// Drive the real wallet hook and subscribe to the same live history query as
+// ActivityWindow. Render the whole Credits page from that cache, including on
+// failures where neither the balance nor the earnings panel may be present.
+async function openCredits(t, initial = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const server = { pairing: 'A', history: [], reads: [], posts: 0, ...initial }
+  let hook, close
+  t.after(() => {
+    close?.()
+    hook?.unmount()
+    client.clear()
+  })
+  for (const key of ['window', 'document', 'fetch']) {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => {
+      if (saved) Object.defineProperty(globalThis, key, saved)
+      else delete globalThis[key]
+    })
+  }
+  globalThis.window = new EventTarget()
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+  globalThis.fetch = async (url, options) => {
+    const { pathname, searchParams } = new URL(url, 'https://test.invalid')
+    if (options?.method === 'POST') server.posts += 1
+    const { pairing } = server
+    const currency = pairing === 'A' ? 'gbp' : 'usd'
+    if (pathname === '/api/identity/credits') {
+      if (server.holdRead) await server.holdRead
+      if (server.failure === 'summary') return answer({}, 503)
+      return answer({
+        pairing, mode: 'customer',
+        error: server.failure === 'earnings' ? { code: '', message: 'Payouts timed out' } : null,
+        balance: server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
+        earnings: server.failure === 'earnings' ? null : {
+          withdrawal_unresolved: server.unresolved,
+          connected: true, transfers_active: true, withdraw_available: true, earned: '5.00',
+          withdrawable: '5.00', withdrawable_micro: 5_000_000, destination_ref: `opaque-${pairing}`,
+          destination: pairing === 'A' ? '…aaaa' : '…bbbb',
+        },
+      })
+    }
+    if (pathname.endsWith('/purchase-terms')) return answer({ pairing, currency })
+    if (pathname.endsWith('/transactions')) {
+      const shownUnder = searchParams.get('pairing')
+      server.reads.push(shownUnder)
+      if (shownUnder !== pairing) return answer({}, 409)
+      const transactions = server.history
+      if (server.holdHistory) await server.holdHistory
+      return answer({ transactions })
+    }
+    if (pathname.endsWith('/v2/payouts/withdraw')) {
+      if (server.holdWrite) await server.holdWrite
+      if (server.refuse) return answer({ detail: { message: 'A refused the withdrawal' } }, 409)
+      return answer({ status: server.pending ? 'pending' : 'done', amount: '5.00' })
+    }
+    throw new Error(`Unexpected request: ${pathname}`)
+  }
+  hook = renderHook(useWallet, { queryClient: client, active: true })
+  await flush()
+  const { summary } = hook.result.current
+  const terms = confirmationTerms('withdraw', summary.earnings, summary.pairing)
+  const observer = new InfiniteQueryObserver(client, activityHistory(summary.pairing))
+  close = observer.subscribe(() => {})
+  await flush()
+  return {
+    server, withdraw: () => hook.result.current.withdraw(terms),
+    check: () => hook.result.current.checkWithdrawal(),
+    render: () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(AccountCredits, { wallet: hook.result.current }))),
+  }
+}
+
+test('a failed withdrawal check keeps a read-only retry until earnings return', async t => {
+  const { server, check, render } = await openCredits(t, { unresolved: true, history: [debit] })
+  assert.match(render(), />Check withdrawal</)
+  server.failure = 'earnings'
+  await check()
+  const failed = render()
+  assert.match(failed, /£2\.00 in credits available/)
+  assert.match(failed, /could not check your withdrawal status/)
+  assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
+  assert.match(failed, /Withdrawal debit/)
+  assert.doesNotMatch(failed, /Withdraw to Stripe|Keep as credits|…aaaa/)
+
+  const retry = check()
+  assert.match(render(), /<button[^>]*disabled[^>]*>Checking…</)
+  await retry
+  assert.match(render(), />Check again</)
+  server.failure = null
+  server.unresolved = false
+  await check()
+  assert.match(render(), />Withdraw to Stripe</)
+  assert.doesNotMatch(render(), /Check again|could not check/)
+  assert.equal(server.posts, 0)
+})
+
+test('retrying a failed earnings read does not discard a completed withdrawal receipt', async t => {
+  const { server, check, withdraw, render } = await openCredits(t)
+  server.failure = 'earnings'
+  await withdraw()
+  assert.match(render(), receipt)
+  await check()
+  assert.match(render(), receipt)
+  assert.equal(server.posts, 1)
+})
+
+test('history reflects the reversal made during the final wallet read at unchanged balance', async t => {
+  const { server, withdraw, render } = await openCredits(t)
+  server.pending = true
+  server.history = [debit]
+  let settle
+  server.holdRead = new Promise(resolve => { settle = resolve })
+  const payment = withdraw()
+  await flush()
+  assert.match(render(), /check again/)
+  assert.deepEqual(server.reads, ['A'])
+  server.history = [reversal, debit]
+  settle()
+  await payment
+  await flush()
+  assert.deepEqual(server.reads, ['A', 'A'])
+  const html = render()
+  assert.match(html, /Recent activity[^]*Returned to earnings[^]*Withdrawal debit/)
+  assert.doesNotMatch(html, /check again|on its way/)
+})
+
+test('a first history page in flight cannot overwrite the post-reconciliation page', async t => {
+  let release
+  const holdHistory = new Promise(resolve => { release = resolve })
+  const { server, withdraw, render } = await openCredits(t, { history: [debit], holdHistory })
+  server.holdHistory = null
+  server.history = [reversal, debit]
+  server.pending = true
+  await withdraw()
+  await flush()
+  assert.match(render(), /Returned to earnings/)
+  release()
+  await flush()
+  assert.match(render(), /Returned to earnings/)
+})
+
+test('a later focus read also refreshes history after settling a payout', async t => {
+  const { server, render } = await openCredits(t)
+  server.history = [reversal, debit]
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.match(render(), /Returned to earnings/)
+  assert.equal(server.posts, 0)
+})
+
+for (const failure of [null, 'summary', 'balance', 'earnings']) {
+  const scenario = failure ? `a failed ${failure} read` : 'a read with unchanged balance'
+  test(`a completed withdrawal remains visible with pinned history after ${scenario}`, async t => {
+    const { server, withdraw, render } = await openCredits(t)
+    server.history = [debit]
+    server.failure = failure
+    await withdraw()
+    await flush()
+    const html = render()
+    assert.match(html, receipt)
+    assert.doesNotMatch(html, /Working…/)
+    assert.match(html, /Recent activity[^]*Withdrawal debit[^]*−£5.00/)
+    assert.deepEqual(server.reads, ['A', 'A'])
+    if (failure === 'balance') assert.match(html, /Balance unavailable/)
+    if (failure === 'summary') {
+      assert.match(html, /Your credits could not be read/)
+      assert.doesNotMatch(html, /Withdraw to Stripe|Keep as credits|…aaaa/)
+    }
+  })
+}
+
+for (const refuse of [false, true]) {
+  for (const switchFirst of [false, true]) {
+    test(`wallet B never shows A’s ${refuse ? 'refusal' : 'receipt'} arriving ${switchFirst ? 'after' : 'before'} re-pairing`, async t => {
+      const { server, withdraw, render } = await openCredits(t)
+      server.refuse = refuse
+      let release
+      server.holdWrite = new Promise(resolve => { release = resolve })
+      const payment = withdraw()
+      await flush()
+      if (!switchFirst) {
+        release()
+        await payment
+        assert.match(render(), refuse ? refusal : receipt)
+      }
+      server.pairing = 'B'
+      window.dispatchEvent(new Event('focus'))
+      await flush()
+      assert.match(render(), /…bbbb/)
+      assert.doesNotMatch(render(), /A refused|on its way|Working…/)
+      release()
+      await payment
+      await flush()
+      const html = render()
+      assert.match(html, /…bbbb/)
+      assert.doesNotMatch(html, /A refused|on its way|…aaaa|Withdrawal debit/)
+      await withdraw() // A stale event carrying A's terms never starts another request.
+      assert.equal(server.posts, 1)
+    })
+  }
+}
