@@ -272,11 +272,11 @@ export default function Drawer({
     const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
       kind === 'chat' && String(item.id) === chatId
     ), localDay)
-    if (!group) return
-    const arrival = `${chatId}:${group}`
+    // A pin has no group, but visiting it still ends the previous arrival.
+    const arrival = group ? `${chatId}:${group}` : null
     if (openedActiveGroupRef.current === arrival) return
     openedActiveGroupRef.current = arrival
-    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
+    if (group && collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
   }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
   const listItems = showingArchived ? archivedItems : groupedRecents
 

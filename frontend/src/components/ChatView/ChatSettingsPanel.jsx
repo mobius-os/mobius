@@ -188,7 +188,11 @@ export default function ChatSettingsPanel({
   const registryQuery = modelQueries.registry.useQuery()
   const prefsQuery = modelQueries.prefs.useQuery()
   const providerStatusQuery = authQueries.provider.statuses.useQuery()
-  const registry = registryQuery.data
+  // A refetch keeps the old data even on failure. Don't offer a possibly
+  // removed model while recovering from a refused send.
+  const registry = recoveryScope && (registryQuery.fetchStatus !== 'idle' || registryQuery.isError)
+    ? undefined
+    : registryQuery.data
   // Last-known preferences stay in use while the server cannot be read.
   const { prefs } = modelQueries.prefs.view(prefsQuery)
   const availability = resolveProviderAvailability(providerStatusQuery)
