@@ -851,10 +851,15 @@ def _status_name(code: str) -> str:
 
 
 def _branch_and_head(context: _GitContext) -> tuple[str | None, str | None]:
-  code, output, _truncated = _run_git(
-    context.repo, "symbolic-ref", "--quiet", "--short", "HEAD", limit=512,
+  # --short can return "heads/main" for the branch "main" when a tag
+  # shares its name. Branch configuration uses the literal local name.
+  code, output, truncated = _run_git(
+    context.repo, "symbolic-ref", "--quiet", "HEAD", limit=4096,
   )
-  branch = output.decode("utf-8", "replace").strip() if code == 0 else None
+  ref = output.decode("utf-8", "replace").rstrip("\n")
+  branch = None
+  if code == 0 and not truncated and ref.startswith("refs/heads/"):
+    branch = ref.removeprefix("refs/heads/")
   code, output, _truncated = _run_git(
     context.repo, "rev-parse", "--short=8", "HEAD", limit=512,
   )
