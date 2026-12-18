@@ -228,7 +228,7 @@
   border-radius: 999px;
   background: var(--accent-dim);
   color: var(--text);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -287,7 +287,7 @@
   gap: 10px;
   width: 100%;
   min-height: 54px;
-  padding: 11px 14px;
+  padding: var(--row-pad-block, 11px) 14px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -296,8 +296,13 @@
 }
 
 .notifications__row-shell {
-  display: flex;
-  align-items: flex-start;
+  --dismiss-clearance: 34px;
+  --row-pad-block: 11px;
+  /* The title line sets how far down the timestamp reaches. The dismiss
+     button uses the same size and line height to start below it, so larger
+     text moves both together. */
+  --row-head-size: 14px;
+  display: grid;
 }
 
 .notifications__row-shell:hover {
@@ -308,19 +313,27 @@
   background: transparent;
 }
 
-.notifications__row-shell > .notifications__row {
-  flex: 1;
-  width: auto;
-  min-width: 0;
+.notifications__row-shell > .notifications__row,
+.notifications__dismiss {
+  grid-area: 1 / 1;
+}
+
+.notifications__row-shell :is(.notifications__row-body, .notifications__recovery) {
+  margin-inline-end: var(--dismiss-clearance);
 }
 
 .notifications__dismiss {
-  flex: none;
+  place-self: start end;
   display: grid;
   place-items: center;
   width: 40px;
   height: 40px;
-  margin: 7px 8px 0 0;
+  /* Start below one title line (the timestamp is never taller) plus a small
+     gap, so sub-pixel rounding cannot put its edge over the timestamp. */
+  font-size: var(--row-head-size);
+  line-height: inherit;
+  margin-block-start: calc(var(--row-pad-block) + 1lh + 2px);
+  margin-inline-end: 8px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -366,10 +379,28 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .notifications__dismiss { opacity: 0; }
+  /* The hidden dismiss button sits over the time slot instead of taking its own
+     column, so titles use the full width; on hover or focus it replaces the time.
+     Nothing sits below the time here, so no space is reserved for the button. */
+  .notifications__row-shell {
+    --dismiss-clearance: 0px;
+    position: relative;
+  }
+  .notifications__dismiss {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    opacity: 0;
+  }
   .notifications__row-shell:hover .notifications__dismiss,
   .notifications__row-shell:focus-within .notifications__dismiss {
     opacity: 1;
+  }
+  .notifications__row-shell:is(:hover, :focus-within) .notifications__row-time {
+    visibility: hidden;
   }
 }
 
@@ -407,7 +438,7 @@
 
 .notifications__row-title {
   overflow-wrap: anywhere;
-  font-size: 14px;
+  font-size: var(--row-head-size, 14px);
   font-weight: 600;
 }
 
@@ -485,10 +516,14 @@
   min-width: 0;
 }
 
+/* Pinned to the end of the title line, so every row's time lines up. */
 .notifications__row-time {
   flex: none;
+  min-inline-size: var(--dismiss-clearance);
+  margin-inline-start: auto;
   color: var(--muted);
   font-size: 11px;
+  text-align: end;
   white-space: nowrap;
 }
 

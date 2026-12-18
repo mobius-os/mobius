@@ -20,6 +20,7 @@ import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import { entriesFromFolder, entriesFromZip, prepareImport, takeChosenFiles } from '../../lib/projectImportFiles.js'
 import { inviteHandle } from '../../lib/mobiusAccount.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import Button from '../ui/Button.jsx'
 import '../ui/Switch.css'
 import './ProjectCreateMenu.css'
 import './ProjectNewDialog.css'
@@ -301,12 +302,12 @@ export default function ProjectCreateMenu({
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
         <div className="project-new__link">
           <input readOnly value={summary.link} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
-          <button type="button" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</button>
+          <Button size="lg" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</Button>
         </div>
       </>}
       {summary.failed.map((row, index) => <p key={index} className="project-new__failed">{row.handle ? `@${row.handle}: ` : ''}{row.message}</p>)}
       <small>You can manage people any time from People in the project’s settings.</small>
-      <div className="project-new__actions"><button type="button" className="project-new__primary" onClick={() => setOpen(false)}>Done</button></div>
+      <div className="project-new__actions"><Button size="lg" className="project-new__primary" onClick={() => setOpen(false)}>Done</Button></div>
     </div>
   ) : (
     <form className="project-new__form" onSubmit={createProject}>
@@ -374,11 +375,11 @@ export default function ProjectCreateMenu({
           {onImportFiles && <button type="button" disabled={busyKey != null} onClick={() => { setView('computer'); setError(''); setPicked(null); setProjectName('') }}><Upload width={14} height={14} aria-hidden="true" /> From your computer</button>}
           {onImportSource && <button type="button" disabled={busyKey != null} onClick={() => void openSources()}><Folder width={15} height={15} aria-hidden="true" /> Add existing work</button>}
         </div>
-        <button type="submit" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
+        <Button type="submit" size="lg" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
           {busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
             : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project'}
-        </button>
+        </Button>
       </div>
     </form>
   )

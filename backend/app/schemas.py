@@ -116,6 +116,9 @@ class AppApply(BaseModel):
   # accepting local UI source. This explicit opt-in accepts the local manifest
   # as the package authority for this revision without discarding provenance.
   accept_local_package: bool = False
+  # The exact source tree the owner saw and confirmed, when a shared project
+  # works on this source (``source_review_required``).
+  reviewed_tree: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 class StoreListingImageIn(BaseModel):
@@ -866,6 +869,9 @@ class ChatPatch(BaseModel):
 
   agent_settings_json: AgentSettingsOverride | None = None
   clear_agent_settings: bool = False
+  # Optional for older clients. A picker or copy can require the exact
+  # installation it saw; the server always supplies the persisted value.
+  expected_model_installation: str | None = None
   provider: str | None = None
   # Drawer rename uses this. Empty string is rejected so a misfired
   # blur on an empty input can't blank the title in the sidebar.
@@ -924,6 +930,7 @@ class ChatProviderSwitch(BaseModel):
     return value
 
   agent_settings_json: AgentSettingsOverride
+  expected_model_installation: str | None = None
   # Stable across a network retry so the writer can return the already-stored
   # switch instead of appending a duplicate compaction marker.
   switch_id: str = Field(min_length=1, max_length=128)
@@ -1302,6 +1309,7 @@ class ModelEntry(BaseModel):
   id: str
   label: str
   provider: str
+  model_installation: str | None = Field(default=None, exclude_if=lambda value: value is None)
   # True for rows returned by a successful live fetch or by the
   # fallback registry. Kept in the response shape for compatibility
   # with older clients that already read this field.

@@ -4,6 +4,7 @@ import { Download } from '@openai/apps-sdk-ui/components/Icon'
 import { getInstallPromptSnapshot, requestInstall, subscribeInstallPrompt } from '../../lib/installPrompt.js'
 import { prepareShellInstallPass } from '../../lib/shellInstallPass.js'
 import { detectInstallPlatform, installCopyForPlatform } from '../../utils/installPlatform.js'
+import Button from '../ui/Button.jsx'
 
 export default function WalkthroughInstall() {
   const installAbortRef = useRef(null)
@@ -58,7 +59,7 @@ export default function WalkthroughInstall() {
   return <section className="wt-install" aria-labelledby="wt-install-title">
     <span className="wt-install__icon" aria-hidden="true"><Download width={20} height={20} /></span>
     <div><h3 id="wt-install-title">Keep Möbius close</h3><p>{installState === 'ready' ? 'Install it for a full-screen, one-tap launch from your home screen.' : installCopy.summary}</p></div>
-    <button type="button" className="wt-btn wt-btn--primary" onClick={handleInstall} disabled={busy} aria-expanded={installState === 'ready' ? undefined : showHelp} aria-controls={installState === 'ready' ? undefined : 'wt-install-help'}>{label}</button>
+    <Button size="lg" className="wt-btn" onClick={handleInstall} disabled={busy} aria-expanded={installState === 'ready' ? undefined : showHelp} aria-controls={installState === 'ready' ? undefined : 'wt-install-help'}>{label}</Button>
     {showHelp && <div className="wt-install__help" id="wt-install-help"><strong>{installCopy.title}</strong><span>{installCopy.body}</span></div>}
     {feedback && <p className="wt-install__feedback" role="status">{feedback}</p>}
   </section>

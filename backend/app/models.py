@@ -1450,6 +1450,11 @@ class App(Base):
   # stores the validated manifest declaration verbatim enough for project
   # creation to snapshot it; existing projects never read this live value.
   project_templates_json = Column(JSON, nullable=True, default=None)
+  # Model rows the app added at runtime to its accepted `model_provider`
+  # (app_runtime_models.py), served after the declared ones while the
+  # declaration opts in with `runtime_models: true`. Platform-owned: written
+  # only through that module, never from app source.
+  runtime_models = Column(JSON, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
   updated_at = Column(
     DateTime, default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC)
@@ -2217,6 +2222,19 @@ class ProjectChange(Base):
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+
+
+class AppSourceReview(Base):
+  """An app source folder whose next build the owner reviews first
+  (``app_source_review``): a project edit that may be a member's landed in
+  it since its last reviewed build. Keyed by the folder, not a project, so
+  deleting or expiring the project does not forget the edit."""
+
+  __tablename__ = "app_source_reviews"
+
+  source_dir = Column(String(512), primary_key=True)
+  # When the latest such edit landed.
+  changed_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
 
 class ProjectEditClash(Base):

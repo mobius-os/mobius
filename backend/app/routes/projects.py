@@ -3786,11 +3786,19 @@ def serve_project_artifact_output(
       raise HTTPException(403, "Symbolic links are not available in output.") from exc
     raise HTTPException(404, "Artifact output not found.") from exc
   media_type = mimetypes.guess_type(parts[-1])[0] or "application/octet-stream"
-  # The per-response CSP for this namespace (the exact policy the spec gives) is
-  # applied authoritatively by main._SecurityHeadersMiddleware — it strips any
-  # CSP a route sets, so setting it here would be dead. See _ARTIFACT_OUTPUT_CSP.
+  # The shell never navigates here; it fetches these bytes with the owner's
+  # Bearer header (pdfjs, or a sandboxed srcDoc it assembles itself). So the
+  # response keeps main's inert default policy: opened as a document, a page's
+  # scripts never run. main._SecurityHeadersMiddleware owns that header and
+  # strips any CSP a route sets.
+  # `no-cache` makes every reuse go back to the server, where only the shell's
+  # Bearer fetch authenticates; a rebuild rewrites the same path, and a stored
+  # copy must never open from the cache as a document.
   try:
-    return AnchoredFileResponse(file_fd, media_type=media_type)
+    return AnchoredFileResponse(
+      file_fd, media_type=media_type,
+      headers={"Cache-Control": "private, no-cache"},
+    )
   except Exception:
     os.close(file_fd)
     raise

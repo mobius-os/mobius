@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -32,6 +32,7 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -41,6 +42,7 @@ import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, PROVIDER_ORDER, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
+import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
 import '../ui/ModelSheet.css'
 import './settingsButtons.css'
@@ -239,7 +241,7 @@ function BackgroundProviderRow({
           </span>
           {configured
             ? <UsageMeter usage={usage} />
-            : status?.available !== false && connectPrompt && <span className="settings-badge settings-badge--accent settings-badge--plain">{connectPrompt}</span>}
+            : status?.available !== false && connectPrompt && <Button as="span" variant="outline" size="sm" className="settings-item__cta">{connectPrompt}</Button>}
         </button>
       </div>
     </div>
@@ -1195,7 +1197,7 @@ export default function SettingsView({
                 <span className="settings-item__sub">{mobiusAccountLine}</span>
               </span>
               {mobiusAccount.status === 'unavailable' && <span className="settings-badge settings-badge--warning">Unavailable</span>}
-              {mobiusAccount.status === 'signed_out' && <span className="settings-badge settings-badge--accent settings-badge--plain">Sign in</span>}
+              {mobiusAccount.status === 'signed_out' && <Button as="span" variant="outline" size="sm" className="settings-item__cta">Sign in</Button>}
             </button>
             <GithubConnection
               active={active}
@@ -1283,6 +1285,8 @@ export default function SettingsView({
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
+        <SidebarSettings />
+
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
           inertBoundaryRef={settingsBoundaryRef} />
 
@@ -1293,7 +1297,8 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
-            <div className="settings-item">
+            <div className="settings-item settings-item--icon-row">
+              <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">{onLeaveSharedAccess ? 'Shared access' : 'This device'}</span>
                 {signOutConfirm && !signingOut && (
