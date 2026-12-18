@@ -49,8 +49,8 @@
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
-  background: color-mix(in srgb, var(--warning) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 9%, transparent);
   font-size: 13px;
 }
 .knowledge__review > svg { flex: none; color: var(--warning); }

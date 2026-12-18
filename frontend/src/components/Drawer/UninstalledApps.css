@@ -36,7 +36,7 @@
 .uninstalled-popover__pill {
   padding: 2px 9px; border: 1px solid var(--border-light); border-radius: 999px; color: var(--muted); font-size: 12px; font-weight: 650; white-space: nowrap;
 }
-.uninstalled-popover__pill.is-soon { color: var(--warning-text); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.uninstalled-popover__pill.is-soon { color: var(--warning-text); border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, transparent); }
 .uninstalled-popover__pill.is-urgent { color: var(--danger-text); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .uninstalled-popover > p.uninstalled-popover__error { color: var(--danger); }
 .uninstalled-popover__actions { display: flex; gap: 8px; }

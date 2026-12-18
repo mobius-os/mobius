@@ -190,7 +190,7 @@
    the tag outlined in forced-colors mode, and the word itself carries the meaning. */
 .mobius-account__env { border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent); background: transparent; color: var(--muted); }
 .mobius-account__env--staging {
-  border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+  border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 55%, transparent);
   color: var(--warning-text, color-mix(in srgb, var(--warning) 70%, var(--text)));
 }
 .mobius-account__danger-text { color: var(--danger-text, var(--danger)) !important; }
