@@ -309,6 +309,34 @@ def test_turning_the_schedule_off_hands_a_waiting_restart_back(world):
   assert ("restart",) not in calls and not any(call[0] == "notify" for call in calls)
 
 
+def test_turning_off_during_the_quiet_check_prevents_restart(world, monkeypatch):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", PLAN["target_sha"])})
+
+  def disable():
+    record.save_schedule(_schedule(enabled=False))
+
+  monkeypatch.setattr(runner.restart_util, "validate_restart_source", disable)
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert not saved["schedule"].enabled
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert calls == []
+
+
+def test_turning_off_does_not_cancel_observation_of_a_started_restart(world):
+  _, calls = world
+  pending = record.pending_step("restarting", PLAN["target_sha"])
+  record.write_state({"schedule": _schedule(enabled=False), "pending": pending})
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["pending"] == pending
+  assert calls == []
+
+
 def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
   state, calls = world
   record.write_state({"schedule": AutoUpdateSchedule(enabled=True), "last_handled": None})

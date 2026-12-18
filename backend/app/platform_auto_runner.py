@@ -83,8 +83,9 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
     res = result
-    if (res.pending and res.pending["stage"] in ("restart", "agent")
-        and not state["schedule"].enabled):
+    if (res.pending and not state["schedule"].enabled
+        and (res.pending["stage"] in ("restart", "agent")
+             or (res.pending["stage"] == "restarting" and not was_restarting))):
       # The owner turned the schedule off during the run: hand the waiting
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
