@@ -481,12 +481,40 @@ test('a session whose typing the server holds hands it back as unsaved, on the t
   a.type(0, 'x')
   server.flush()
   assert.equal(server.text.toString(), 'xone\ntwo\n') // confirmed, but the file never took it
-  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.', base: 'one\ntwo\n' })
+  server.sockets[0].receive({
+    type: 'held', code: 'storage_low', message: 'No room.', base: 'one\ntwo\n', text: server.text.toString(),
+  })
   const [, handoff] = a.events.find(([kind]) => kind === 'end')
   assert.deepEqual(
     [handoff.reason, handoff.pending, handoff.base, handoff.text, handoff.message],
     ['held', true, 'one\ntwo\n', 'xone\ntwo\n', 'No room.'],
   )
+})
+
+test('a session held right after reconnecting hands back everyone\'s accepted typing with this editor\'s offline typing on top', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  const b = editor(server, FakeSocket)
+  server.flush()
+  server.sockets[0].drop()
+  b.type(4, 'TWO', 7) // accepted while this editor is offline
+  server.flush()
+  a.type(0, 'my ', 3) // offline, unconfirmed
+  // On reconnecting, the server sends the document and, before this editor
+  // can catch up, that the session is held.
+  const original = server.handle
+  server.handle = (socket, message) => {
+    original(socket, message)
+    if (message.type === 'hello') {
+      server.deliver(socket, {
+        type: 'held', code: 'too_large_to_keep', message: 'Too large.', base: 'one\ntwo\n', text: server.text.toString(),
+      })
+    }
+  }
+  a.timers.runAll()
+  server.flush()
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.deepEqual([handoff.reason, handoff.base, handoff.text], ['held', 'one\ntwo\n', 'my \nTWO\n'])
 })
 
 test('a deleted file ends co-editing, handing back its typing', () => {

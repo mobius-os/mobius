@@ -162,12 +162,31 @@ def set_aside(project_id: str, target: Path, txn_id: str, index: int) -> Path:
   changeset fail. A hard link copies nothing, and the original keeps its
   bytes and mode. Raises ``OSError`` before anything changes when it cannot
   be linked. The changeset removes its folder once settled; ``sweep``
-  removes one a crash left behind."""
-  folder = _project_dir(project_id) / ASIDE_DIRNAME / txn_id
-  folder.mkdir(parents=True, exist_ok=True)
-  aside = folder / str(index)
+  removes one a crash left behind, or one holding an original a failed
+  changeset could not put back, ``UNREFERENCED_GRACE_S`` after it was made."""
+  aside = _aside_slot(project_id, txn_id, index)
   os.link(target, aside)
   return aside
+
+
+def take_aside(project_id: str, target: Path, txn_id: str, index: int) -> Path | None:
+  """Move whatever is at ``target`` to where ``set_aside`` links a file: a
+  delete (or a move's old path) removes exactly what this took, which its
+  caller then checks against the version it kept. None when nothing is
+  there. Raises ``OSError`` with ``target`` untouched when it cannot be
+  moved."""
+  aside = _aside_slot(project_id, txn_id, index)
+  try:
+    os.rename(target, aside)
+  except FileNotFoundError:
+    return None
+  return aside
+
+
+def _aside_slot(project_id: str, txn_id: str, index: int) -> Path:
+  folder = _project_dir(project_id) / ASIDE_DIRNAME / txn_id
+  folder.mkdir(parents=True, exist_ok=True)
+  return folder / str(index)
 
 
 def drop_aside(project_id: str, txn_id: str) -> None:
@@ -247,8 +266,11 @@ def sweep(*, now: float | None = None) -> SweepResult:
           removed_projects += 1
         continue
       for aside in (project_dir / ASIDE_DIRNAME).glob("*"):
-        if aside.stat().st_mtime < cutoff:
-          shutil.rmtree(aside, ignore_errors=True)
+        try:
+          if aside.stat().st_mtime < cutoff:
+            shutil.rmtree(aside, ignore_errors=True)
+        except FileNotFoundError:
+          continue  # its changeset settled and removed it meanwhile (``drop_aside``)
       for blob in project_dir.glob("*/*"):
         if blob.parent.name == ASIDE_DIRNAME:
           continue

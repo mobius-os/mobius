@@ -80,7 +80,7 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.storage_io import ParentIsFile, atomic_write
-from app.project_writes import TooLargeToKeep
+from app.project_writes import ChangedMeanwhile, TooLargeToKeep
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -500,6 +500,16 @@ async def _too_large_to_keep_handler(_request: Request, exc: TooLargeToKeep):
   return JSONResponse(
     status_code=409,
     content={"detail": {"code": "too_large_to_keep", "message": str(exc), "path": exc.path}},
+  )
+
+
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
   )
 
 

@@ -380,6 +380,107 @@ def test_a_file_added_while_a_folder_is_deleted_stays_and_the_answer_says_so(cli
   assert [row.path for row in rows if row.kind == "path_deleted"] == ["web/index.html"]
 
 
+def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
+  """A direct write to ``target`` right after the write path kept its copy
+  (and before it removes it): what an agent or the terminal can do, since
+  neither takes the project's locks."""
+  real = project_versions.keep_file
+  done = []
+
+  def keep_then_edit(project_id, path):
+    kept = real(project_id, path)
+    if path == target and not done:
+      done.append(True)
+      target.write_text(text)
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_edit)
+
+
+def test_a_folder_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  """What a delete removes is the version it kept: an edit landing in
+  between stays, untouched, with its folder, and the answer says so."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "notes.md").write_text("first\n")
+  _edit_once_after_keeping(monkeypatch, root / "web" / "notes.md", "edited meanwhile\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/notes.md"], 1)
+  assert (root / "web" / "notes.md").read_text() == "edited meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  assert [row.path for row in _rows(db, project_id) if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+def test_a_file_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  _edit_once_after_keeping(monkeypatch, root / "notes.txt", "edited meanwhile\n")
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_member_folder_delete_removes_nothing_when_a_file_grows_too_large_to_keep_after_the_scan(
+  client, auth, db, monkeypatch,
+):
+  """The size refusal stops the whole folder delete, wherever it is met:
+  neither the other files nor the dependency folders are removed."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "clip.txt").write_text("small\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = pm.apply_changes
+
+  def grow_then_apply(**kwargs):
+    (root / "web" / "clip.txt").write_bytes(b"x" * 64)  # after the scan, before the decision
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "apply_changes", grow_then_apply)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  assert (response.json()["detail"]["code"], response.json()["detail"]["path"]) == ("too_large_to_keep", "web/clip.txt")
+  assert (root / "web" / "index.html").read_text() == "<p>hi</p>\n"
+  assert (root / "web" / "node_modules" / "dep" / "index.js").exists()
+  assert len(_rows(db, project_id)) == before
+
+
+def test_an_original_a_failed_delete_cannot_put_back_stays_set_aside_for_the_grace(
+  client, auth, db, monkeypatch, caplog,
+):
+  """When a changeset fails and a file too large to keep cannot go back to
+  its path (something took the name meanwhile), its only copy is not
+  thrown away: it stays set aside, named in the log, until the store's
+  sweep removes it after the grace."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "media" / "clip.bin").mkdir()
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(RuntimeError):
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  [kept] = [path for path in aside.rglob("*") if path.is_file()]
+  assert kept.read_bytes() == b"x" * 64
+  assert str(kept) in caplog.text
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64
+  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
+  assert not kept.exists()
+
+
 @pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
 def test_a_dependency_folder_selected_itself_is_removed_without_copies_or_a_count(
   client, auth, db, monkeypatch, selected,
@@ -544,6 +645,31 @@ def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, a
   assert not temp.exists()
   assert project_versions.read(project_id, orphan_new) == b"orphan new\n"
   assert project_versions.read(project_id, named) == b"named\n"
+
+
+def test_a_sweep_goes_on_when_a_set_aside_folder_disappears_while_it_runs(client, auth, db, monkeypatch):
+  """A changeset that settles removes its set-aside folder without the
+  store's lock: a sweep that listed it carries on with the rest."""
+  import shutil
+  project_id = _project(client, auth)
+  orphan = project_versions.keep(project_id, b"orphan\n")
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions._blob_path(project_id, orphan), (long_ago, long_ago))
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  for txn in ("old-a", "old-b"):
+    (aside / txn).mkdir(parents=True)
+    os.utime(aside / txn, (long_ago, long_ago))
+  real = shutil.rmtree
+
+  def settle_everything_else_too(path, *args, **kwargs):
+    if Path(path).parent == aside:
+      real(aside, ignore_errors=True)  # the other changeset settled meanwhile
+      return None
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", settle_everything_else_too)
+  assert project_versions.sweep().removed == 1
+  assert project_versions.read(project_id, orphan) is None
 
 
 def test_a_version_named_only_as_a_replaced_base_outlives_the_grace(client, auth, db):

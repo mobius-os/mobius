@@ -324,8 +324,14 @@ export function openLiveDocument({
       case 'held':
         // The server will not write this file's typing as it stands
         // (`message` says why): it stays here as unsaved typing on the text
-        // the file last took, and the ordinary save answers for it.
-        if (enabled) finish('held', { base: message.base, text: currentText(), message: message.message })
+        // the file last took, and the ordinary save answers for it. That is
+        // everyone's accepted typing (`text`, which may hold changes this
+        // editor has not received yet, as right after reconnecting) with this
+        // editor's unconfirmed typing on top.
+        if (enabled) {
+          const text = mergeText(mirror.toString(), currentText(), message.text).text
+          finish('held', { base: message.base, text, message: message.message })
+        }
         return
       case 'unavailable':
         finish('unavailable')

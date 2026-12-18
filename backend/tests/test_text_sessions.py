@@ -257,7 +257,7 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_held_and_never_lost(live,
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
     held = _until(mo, "held")
-    assert (held["code"], held["base"]) == ("too_large_to_keep", "one\ntwo\n")
+    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
     _push(mo, 1, [4, [3, "Two"], 1], "mo-1")
     assert _until(mo, "push-result")["refused"] == "held"
     with client.websocket_connect(f"/api/projects/{project}/document") as owner:
@@ -279,6 +279,71 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_held_and_never_lost(live,
   (root / "n.txt").write_text("one\ntwo\n")
   assert client.portal.call(text_sessions.recover_unsaved) == 1
   assert _file(client, auth, project) == "one\nTWO\n"
+
+
+def test_typing_refused_at_the_write_itself_is_held_like_a_refusal_at_the_decision(live, auth, db, monkeypatch):
+  """A file can grow past what can be kept after the checkpoint's decision
+  and before the write keeps what it replaces: the write's own refusal holds
+  the session the same way, with everyone's accepted typing, rather than
+  failing it."""
+  from app import project_mutations, project_versions
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  root = _project_root(db.get(models.Project, project))
+  db.rollback()
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+    monkeypatch.setattr(project_mutations, "may_replace", lambda _actor, _target: True)  # the decision saw it small
+    (root / "n.txt").write_bytes(b"x" * 64)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    held = _until(mo, "held")
+    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
+    assert not session.closed
+  assert (root / "n.txt").read_bytes() == b"x" * 64
+
+
+def test_a_held_draft_is_offered_again_after_its_session_unloads_over_a_file_too_large_to_edit_together(
+  live, auth, db, monkeypatch,
+):
+  """Held typing outlives its session: reopening the file once it has grown
+  too large to edit together rebuilds the session from its checkpoint and
+  the stored typing, and the editor is handed the held draft again rather
+  than being turned away."""
+  from app import project_versions
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  root = _project_root(db.get(models.Project, project))
+  db.rollback()
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+    monkeypatch.setattr(text_sessions, "MAX_SESSION_BYTES", 48)
+    (root / "n.txt").write_bytes(b"x" * 64)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert _until(mo, "held")["code"] == "too_large_to_keep"
+
+  async def _unloaded():
+    for session in list(text_sessions._sessions.values()):
+      session.task.cancel()
+    text_sessions._sessions.clear()
+
+  client.portal.call(_unloaded)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    assert _open(mo, mo_token)["text"] == "one\nTWO\n"
+    held = _until(mo, "held")
+    assert (held["code"], held["base"], held["text"]) == ("too_large_to_keep", "one\ntwo\n", "one\nTWO\n")
+  assert (root / "n.txt").read_bytes() == b"x" * 64
 
 
 def test_a_save_from_elsewhere_reaches_open_editors(live, auth):

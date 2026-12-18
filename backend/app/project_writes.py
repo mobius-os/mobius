@@ -11,9 +11,14 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    the version the write replaces, whatever the caller saw. Nothing has
    changed yet; a failure here changes nothing.
 2. Write every file atomically (or remove or move it), then record every
-   change row and clash in one database commit. If a write or the commit
-   fails, every file already written gets its old version back, with the
-   mode it had.
+   change row and clash in one database commit. A file removed (deleted, or
+   a move's old path) is moved aside first (``project_versions.take_aside``)
+   and must still be the version kept in step 1: a direct write since then
+   is put back untouched and the changeset fails (``ChangedMeanwhile``). If
+   a write or the commit fails, every file already written or removed gets
+   its old version back, with the mode it had; an original that cannot be
+   put back stays set aside, for the store's sweep to remove after
+   ``project_versions.UNREFERENCED_GRACE_S``.
 3. For a clash, tell the person whose edit was replaced.
 
 A crash during step 2 can leave a file newer than the change log says.
@@ -151,36 +156,50 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
              for write, target in zip(writes, targets)]
   replaced = [workspace_files.file_revision(source) for source in sources]
   modes = [_mode(source) for source in sources]
-  asides: list[Path | None] = []
+  asides: list[Path | None] = [None] * len(writes)
+  stranded = False
   try:
     for index, (write, source, before) in enumerate(zip(writes, sources, replaced)):
       if project_versions.keep_file(write.project_id, source) != before:
         raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-      aside = None
       if before is not None and not project_versions.holds(write.project_id, before):
         if keeps_what_it_replaces(write.actor_key):
           raise TooLargeToKeep(write.path)
-        aside = project_versions.set_aside(write.project_id, source, txn_id, index)
-      asides.append(aside)
+        if not _takes_away(write):
+          asides[index] = project_versions.set_aside(write.project_id, source, txn_id, index)
       if not write.deletes:
         project_versions.keep(write.project_id, write.content)
     at = now_naive_utc()
     with _lock(project_id):
       written = 0
       try:
-        for write, target, source in zip(writes, targets, sources):
-          _expose(write, target, source)
-          written += 1
+        for index, (write, target, source, before) in enumerate(zip(writes, targets, sources, replaced)):
+          if _takes_away(write):
+            # A direct write takes no lock: what is removed is what was
+            # taken here, and it must be the version kept above.
+            asides[index] = project_versions.take_aside(write.project_id, source, txn_id, index)
+            written = index + 1
+            if asides[index] is not None and workspace_files.file_revision(asides[index]) != before:
+              raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
+          if not write.deletes:
+            storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          written = index + 1
         with SessionLocal() as db:
           recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
           db.commit()
       except BaseException:
-        _put_back(writes[:written], targets, sources, replaced, modes, asides)
+        stranded = not _put_back(writes[:written], targets, sources, replaced, modes, asides)
         raise
   finally:
-    if any(asides):
+    if any(asides) and not stranded:
       project_versions.drop_aside(project_id, txn_id)
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
+
+
+def _takes_away(write: Write) -> bool:
+  """Whether the write removes the file at its source path (a delete, or a
+  move's old path), rather than writing over it."""
+  return write.deletes or write.moves_from is not None
 
 
 def _mode(source: Path) -> int:
@@ -192,36 +211,41 @@ def _mode(source: Path) -> int:
   return stat.S_IMODE(found.st_mode) if stat.S_ISREG(found.st_mode) else 0o644
 
 
-def _expose(write: Write, target: Path, source: Path) -> None:
-  if write.deletes:
-    target.unlink(missing_ok=True)
-    return
-  storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
-  if write.moves_from:
-    source.unlink(missing_ok=True)
-
-
 def _put_back(
   writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None],
   modes: list[int], asides: list[Path | None],
-) -> None:
-  """A changeset failed part way: every file it wrote gets its old version
-  back, from the store or from where it was set aside, with its old mode
-  (and a moved file its old path)."""
+) -> bool:
+  """A changeset failed part way: every file it wrote or removed gets its
+  old version back, from where it was set aside (the very file, with its
+  mode) or from the store (with its old mode), and a moved file its old
+  path. A file taken away goes back only to a free name. False when an
+  original set aside could not be put back: it stays where it was set aside
+  (``project_versions.set_aside``), named in the log."""
+  every = True
   for write, target, source, before, mode, aside in zip(writes, targets, sources, replaced, modes, asides):
     try:
-      if write.moves_from or before is None:
+      if write.moves_from or (before is None and not write.deletes):
         target.unlink(missing_ok=True)
-      if aside is not None:
+      if aside is not None and _takes_away(write):
+        if os.path.lexists(source):
+          raise FileExistsError(f"{source} is taken")
+        storage_io.make_parent_folders(source)
+        os.rename(aside, source)
+      elif aside is not None:
         os.replace(aside, source)
-      elif before is not None:
+      elif before is not None and not _takes_away(write):
         content = project_versions.read(write.project_id, before)
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue
         storage_io.atomic_write(source, content, mode=mode)
     except OSError:
-      log.exception("could not put back %s in %s", write.path, write.project_id)
+      if aside is None:
+        log.exception("could not put back %s in %s", write.path, write.project_id)
+      else:
+        every = False
+        log.exception("could not put back %s in %s; its original is kept at %s", write.path, write.project_id, aside)
+  return every
 
 
 def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:

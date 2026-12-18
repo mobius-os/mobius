@@ -298,7 +298,7 @@ REMAINING_SHOWN = 5
 
 @dataclass(frozen=True)
 class FolderRemoval:
-  outcomes: list[Outcome]  # one per file removed through the write path (or kept)
+  outcomes: list[Outcome]  # one per file removed through the write path (or found gone)
   # What the folder still holds, at most ``REMAINING_SHOWN`` paths; empty
   # when the folder is gone.
   remaining: list[str]
@@ -345,10 +345,11 @@ def remove_folder(
   kept and recorded as a single delete is; then the disposable entries the
   scan found (``_FolderScan``) and the folders left empty. Anything else
   stays, and so does the folder holding it (``FolderRemoval.remaining``): a
-  file edited since the scan (its edit is ``kept``), one added since, or
-  an entry that could not be removed. A member's delete of a folder holding
-  a file too large to keep (``project_writes.TooLargeToKeep``) or more than
-  ``MEMBER_FOLDER_DELETE_MAX`` files (``TooManyToKeep``) removes nothing.
+  file edited since the scan (``_remove_files``), one added since, or an
+  entry that could not be removed. A member's delete of a folder holding a
+  file too large to keep (``project_writes.TooLargeToKeep``), even one that
+  grew so since the scan, or more than ``MEMBER_FOLDER_DELETE_MAX`` files
+  (``TooManyToKeep``) removes nothing.
   The caller holds the project's source lock."""
   folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
   scan = _scan_folder(root, folder)
@@ -357,12 +358,15 @@ def remove_folder(
   changes: list[Change] = []
   for target in scan.files:
     file_path = target.relative_to(root).as_posix()
-    if not may_replace(actor_key, target):
+    revision = workspace_files.file_revision(target)
+    if revision is not None and not may_replace(actor_key, target):
       raise project_writes.TooLargeToKeep(file_path)
-    changes.append(Change(path=file_path, content=None, base_revision=workspace_files.file_revision(target)))
-  _txn, outcomes = apply_changes(
-    project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
-  )
+    # Strict: a file changed since this scan stops the changeset before
+    # anything lands, and is then left out (below).
+    changes.append(Change(
+      path=file_path, content=None, base_revision=revision, expected_revision=revision, check_expected=True,
+    ))
+  outcomes = _remove_files(project_id, root, changes, actor_key, display_name)
   for entry in scan.disposable:
     try:
       if entry.is_dir() and not entry.is_symlink():
@@ -377,6 +381,36 @@ def remove_folder(
     except OSError:
       pass  # not empty: it stays, holding what it holds
   return FolderRemoval(outcomes, _remaining(root, folder))
+
+
+# How many times a folder delete starts its changeset again after a file in
+# it changed while it was landing, before it gives up with nothing removed.
+FOLDER_DELETE_ATTEMPTS = 3
+
+
+def _remove_files(
+  project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
+) -> list[Outcome]:
+  """Land a folder's strict removals as one changeset. A file changed since
+  the scan is left out, and stays, unless it grew too large to keep a version
+  of: a member's delete then removes nothing (``TooLargeToKeep``). A file
+  changed while the changeset lands (``project_writes.ChangedMeanwhile``,
+  everything put back) is found by the next attempt."""
+  attempts = 0
+  while True:
+    try:
+      return apply_changes(
+        project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
+      )[1]
+    except ExpectedRevisionChanged as exc:
+      target = workspace_files.resolve_path(root, exc.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+      if exc.current is not None and not may_replace(actor_key, target):
+        raise project_writes.TooLargeToKeep(exc.path) from None
+      changes = [change for change in changes if change.path != exc.path]
+    except project_writes.ChangedMeanwhile:
+      attempts += 1
+      if attempts >= FOLDER_DELETE_ATTEMPTS:
+        raise
 
 
 def _remaining(root: Path, folder: Path) -> list[str]:
