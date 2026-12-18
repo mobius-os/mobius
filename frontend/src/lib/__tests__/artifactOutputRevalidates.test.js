@@ -9,9 +9,8 @@ after(() => {
   globalThis.fetch = previousFetch
 })
 
-// A rebuild rewrites the same output path and the server sends no
-// Cache-Control, so a heuristically cached read would keep showing the
-// previous build in the viewer even after a page reload.
+// A rebuild rewrites the same output path, so a cached read that skipped
+// revalidation would keep showing the previous build in the viewer.
 test('artifact output reads revalidate so a rebuilt document is never shown stale', async () => {
   const seen = []
   globalThis.fetch = async (url, init) => {
