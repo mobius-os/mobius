@@ -5130,6 +5130,7 @@ def test_hash_only_lock_update_needs_no_image_from_preview_to_boot(
   plan.pop("repo")
   record = pu.prepare_reviewed_update(**plan, repo=platform)
   assert record["requires_image"] is False
+  assert pu.restart_swaps_prepared_update()
 
   # The outgoing server swaps it in and the same image boots the new source.
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is True
@@ -6803,6 +6804,98 @@ def _prepare_package_update(platform: Path, origin: Path) -> dict:
   _local_commit(platform, edits={"backend/app/late.py": "LATE = 1\n"})
   (platform / "backend/app/local.py").write_text("LOCAL = 'in progress'\n")
   return record
+
+
+def test_a_restart_installs_a_prepared_image_update_once_its_image_runs(clone_env):
+  """Until its image runs, a replacement is owed and a restart installs
+  nothing. Once it runs, the next boot swaps the update in."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+
+  assert not pu.restart_swaps_prepared_update()
+  _boot_image(record["target"])
+  assert pu.restart_swaps_prepared_update()
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+
+
+def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
+  clone_env,
+):
+  """The branch can change after restart admission (during the drain, or
+  before a replaced container boots). The image's boot then serves the source
+  as it is and keeps the update prepared, instead of refusing every boot; back
+  on main, the next restart installs it with the late work.
+
+  The served source is the previous release, on the new image. It reads only
+  the rollback receipt the boot leaves (target, then the owner's sentence), so
+  it shows the update as needing repair with the switch-back instruction
+  instead of offering Restart to finish forever."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  before = _served_sha(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert _served_sha(platform) == before
+  assert pu.read_prepared_update()["state"] == "prepared"
+  assert pu.unfinished_update(platform)["action"] == "restart"
+  assert pu.restart_swaps_prepared_update()
+  # The receipt's format is the contract every earlier release reads.
+  assert pu.ROLLED_BACK_FLAG.read_text() == (
+    f"{record['target']}\n{pu._HELD_FOR_WORK_BRANCH}"
+  )
+  status = pu.platform_status(platform)
+  assert status["state"] == "rolled_back"
+  assert status["rollback_error"] == pu._HELD_FOR_WORK_BRANCH
+  assert "switch it back to main" in status["rollback_error"]
+  # Every boot on the branch says the same, once.
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu._read_rolled_back_flag()["error"] == pu._HELD_FOR_WORK_BRANCH
+
+  _git(platform, "checkout", "-q", pu.LOCAL_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+
+def test_a_boot_clears_only_its_own_work_branch_receipt(clone_env):
+  """Without a held update the boot drops the branch receipt, and never the
+  receipt of an update that failed its startup check."""
+  _origin, platform = clone_env
+  pu._write_rolled_back_flag("a" * 40, pu._HELD_FOR_WORK_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+  pu._write_rolled_back_flag("a" * 40, pu._FAILED_STARTUP_CHECK)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu._read_rolled_back_flag()["error"] == pu._FAILED_STARTUP_CHECK
+
+
+def test_a_damaged_receipt_never_stops_a_boot(clone_env):
+  """Tidying the receipt is only a notice: a boot with nothing to install
+  starts whatever sits at the receipt's path, and leaves it as it is."""
+  _origin, platform = clone_env
+  for damaged in (b"\xff\xfe not text", b"a" * 40 + b"\n" + b"x" * 4096):
+    pu.ROLLED_BACK_FLAG.write_bytes(damaged)
+    assert pu.settle_prepared_update_for_this_image(platform) == "none"
+    assert pu.ROLLED_BACK_FLAG.read_bytes() == damaged
+  pu.ROLLED_BACK_FLAG.unlink()
+  pu.ROLLED_BACK_FLAG.mkdir()
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu.ROLLED_BACK_FLAG.is_dir()
+
+
+def test_a_held_update_still_boots_when_its_receipt_cannot_be_written(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  pu.ROLLED_BACK_FLAG.mkdir()
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu.read_prepared_update()["state"] == "prepared"
 
 
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:

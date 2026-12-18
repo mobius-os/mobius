@@ -4434,6 +4434,18 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
   _record_update_activation(repo, record["prepared"], record["target"])
 
 
+def restart_swaps_prepared_update() -> bool:
+  """Whether the next restart installs a prepared update: one that needs no new
+  image is swapped in at shutdown (``swap_in_prepared_update``), and one whose
+  image is already running by that image's boot
+  (``settle_prepared_update_for_this_image``)."""
+  record = read_prepared_update()
+  return bool(
+    record is not None and record["state"] == "prepared"
+    and (not record["requires_image"] or frozen_image_sha() == record["target"])
+  )
+
+
 def swap_in_prepared_update(
   *, cutover: bool, repo: Path = PLATFORM_REPO,
 ) -> bool:
@@ -4738,6 +4750,7 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
   image = frozen_image_sha()
   with _reconcile_flock():
     recovery = boot_guard_clean_served_tree(repo)
+    _release_work_branch_hold()
     outcome = _settle_update_record(repo, image)
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
@@ -4767,6 +4780,8 @@ def _settle_update_record(repo: Path, image: str | None) -> str:
   on_image = not record["requires_image"] or image == record["target"]
   if record["state"] == "prepared":
     if record["requires_image"] and on_image:
+      if _work_branch_holds_the_swap(repo, record):
+        return "waiting"
       return activate_prepared_update_for_this_image(repo, record)
     return "waiting"
   if not on_image:
@@ -5191,6 +5206,76 @@ def _refresh_trusted_hooks(repo: Path) -> str | None:
   if error == "":
     return "refreshed"
   return f"error:{error}" if error else None
+
+
+# What the served source shows while a work branch holds an image update:
+# written as the rollback receipt, which every release's Settings and
+# scheduled runner already read.
+_HELD_FOR_WORK_BRANCH = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "was not installed. Ask an agent in chat to switch it back to main (your "
+  "work on that branch is kept), then restart to finish it."
+)
+
+
+def _work_branch_holds_the_swap(repo: Path, record: PreparedUpdate) -> bool:
+  """Whether this boot must leave a prepared update for a later restart
+  because a work branch is checked out.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``). Restart
+  admission refuses while the branch is off it, but the branch can change
+  after admission: during the drain, or before a host-replaced container
+  boots. Refusing here would refuse every boot of this image, so the boot
+  serves the source as it is and the update stays prepared.
+
+  That source is the previous release, which cannot know why its update did
+  not install, and would offer restarting again and again. So the boot also
+  writes the rollback receipt, as a returned update does (``_settle_reverted``):
+  the previous release then shows the update as needing repair, hands the
+  instruction to Ask Möbius, and its scheduled runner reports it. The next
+  boot clears it (``_release_work_branch_hold``) unless the branch still holds
+  the update, and the swap clears it when it installs (``_finish_swap``).
+  """
+  try:
+    require_update_branch(repo)
+  except PlatformUpdateError:
+    log.warning(
+      "platform boot: a work branch is checked out, so the prepared update "
+      "waits for a restart from %s", LOCAL_BRANCH,
+    )
+    try:
+      _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
+    except OSError:
+      # The receipt only explains the hold; the boot must not fail over it.
+      log.warning("platform boot: could not write the work-branch receipt", exc_info=True)
+    return True
+  return False
+
+
+# The receipt is a commit id, a newline and the sentence; anything larger is
+# not one this boot wrote.
+_HOLD_RECEIPT_LIMIT = 64 + 1 + len(_HELD_FOR_WORK_BRANCH.encode("utf-8"))
+
+
+def _release_work_branch_hold() -> None:
+  """Drop a receipt only ``_work_branch_holds_the_swap`` wrote; a returned
+  update's receipt stays until its own owner clears it.
+
+  Best effort and bounded: this only tidies a notice, and it runs on every
+  boot, so an unreadable, oversized or unknown receipt is left alone and no
+  read, decode or removal error may stop the boot."""
+  try:
+    if not ROLLED_BACK_FLAG.is_file():
+      return
+    with ROLLED_BACK_FLAG.open("rb") as receipt:
+      data = receipt.read(_HOLD_RECEIPT_LIMIT + 1)
+    if len(data) > _HOLD_RECEIPT_LIMIT:
+      return
+    _target, _, error = data.decode("utf-8").partition("\n")
+    if error.strip() == _HELD_FOR_WORK_BRANCH:
+      ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  except (OSError, ValueError):
+    log.warning("platform boot: left the rollback receipt as it is", exc_info=True)
 
 
 def activate_prepared_update_for_this_image(
