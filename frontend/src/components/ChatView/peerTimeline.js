@@ -55,7 +55,6 @@ export function projectPeerTimeline(messages, history, chatId, activeTools = [])
     }
   })
   const ordered = [...records.values()].sort((a, b) => peerTime(a.created_at) - peerTime(b.created_at) || a.id.localeCompare(b.id))
-  const mailbox = new Map(ordered.map(note => [peerNoteMessageId(note), note]))
   const tools = new Map()
   const represented = new Set()
   // Historical tool markers preserve body but not the mailbox ID. Match one
@@ -67,24 +66,24 @@ export function projectPeerTimeline(messages, history, chatId, activeTools = [])
       const pm = block.peer_message
       if (pm?.status !== 'sent' || !block.tool_use_id || tools.has(block.tool_use_id)) continue
       // A receipt names its send, which joins the card to that send's rows
-      // whatever their text; older markers match one exact body. A send id is
-      // chosen by the agent and unique only within one run, so either way the
-      // rows must fall in this segment's time range. A current receipt also
-      // names its first stored row, whose run makes the send id exact; it
-      // never compares a recipient's name, which is resolved for the reader
-      // when read and changes once a chat is shared. An older receipt checks
-      // its saved names instead, only when it names them all.
-      const anchor = pm.send_id && pm.message_id ? mailbox.get(pm.message_id) : undefined
-      const named = !pm.peers?.length || (pm.send_id && (pm.count || 1) > pm.peers.length)
-      const ofThisSend = pm.send_id && pm.message_id
-        ? note => note.send_id === pm.send_id && (!anchor || note.sender_run_id === anchor.sender_run_id)
+      // whatever their text; the oldest markers match one exact body. The
+      // rows must fall in this segment's time range. A send id is chosen by
+      // the agent and unique only within one run: a current receipt names
+      // its run, and an older one joins only rows that all come from one run.
+      // Neither compares a recipient's name, which is resolved for the reader
+      // when read and changes once a chat is shared; only a marker without a
+      // send id checks its saved names.
+      const ofThisSend = pm.send_id
+        ? note => note.send_id === pm.send_id && (!pm.run_id || note.sender_run_id === pm.run_id)
           && Boolean(note.broadcast) === Boolean(pm.broadcast)
-        : note => (pm.send_id ? note.send_id === pm.send_id : note.body === pm.body)
-          && (pm.broadcast ? note.broadcast : !note.broadcast && (named || pm.peers.includes(note.recipient_name)))
-      const matches = ordered.filter(note => !represented.has(note.id)
+        : note => note.body === pm.body
+          && (pm.broadcast ? note.broadcast : !note.broadcast && (!pm.peers?.length || pm.peers.includes(note.recipient_name)))
+      const candidates = ordered.filter(note => !represented.has(note.id)
         && note.sender_chat_id === chatId && ofThisSend(note)
-        && peerTime(note.created_at) >= msg.ts && peerTime(note.created_at) <= next).slice(0, pm.count || 1)
-      if (!matches.length) continue
+        && peerTime(note.created_at) >= msg.ts && peerTime(note.created_at) <= next)
+      if (!candidates.length) continue
+      if (pm.send_id && !pm.run_id && new Set(candidates.map(note => note.sender_run_id)).size > 1) continue
+      const matches = candidates.slice(0, pm.count || 1)
       tools.set(block.tool_use_id, matches)
       matches.forEach(note => represented.add(note.id))
     }

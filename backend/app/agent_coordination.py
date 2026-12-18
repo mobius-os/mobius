@@ -1747,17 +1747,34 @@ def project_activity_snapshot(
   ))
   # Visibility is resolved for every note end, not only the live roster: a
   # retained note of a deleted (or since moved) unshared chat stays hidden.
-  ends = {
+  # These reads need not share a snapshot, so the page is read again until
+  # every end of every row it returns has been checked: a note committed
+  # after the first read never brings in an unchecked chat.
+  checked = {
     str(value)
     for pair in query.with_entities(message.from_chat_id, message.to_chat_id).distinct()
     for value in pair if value
   }
-  hidden = _hidden_from(db, viewer, list(ends), _delegations_above(db, ends))
-  if hidden:
-    query = query.filter(
+  hidden = _hidden_from(db, viewer, list(checked), _delegations_above(db, checked))
+  while True:
+    visible = query.filter(
       ~message.from_chat_id.in_(hidden),
       or_(message.to_chat_id.is_(None), ~message.to_chat_id.in_(hidden)),
+    ) if hidden else query
+    rows = _recent_message_rows(visible, limit=message_limit)
+    unchecked = {
+      str(value) for row in rows
+      for value in (row.from_chat_id, row.to_chat_id) if value
+    } - checked
+    if not unchecked:
+      break
+    checked |= unchecked
+    newly_hidden = _hidden_from(
+      db, viewer, list(unchecked), _delegations_above(db, unchecked),
     )
+    if not newly_hidden:
+      break
+    hidden |= newly_hidden
   return _snapshot_payload(
     scope,
     self_chat_id=None,
@@ -1766,9 +1783,7 @@ def project_activity_snapshot(
     peer_total=page.total,
     online_peer_total=page.online_total,
     next_peer_cursor=page.next_cursor,
-    messages=serialize_messages(
-      db, _recent_message_rows(query, limit=message_limit),
-    ),
+    messages=serialize_messages(db, rows),
   )
 
 

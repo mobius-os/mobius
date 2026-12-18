@@ -2599,12 +2599,13 @@ def test_owner_card_labels_a_long_note_without_the_agent_marker(client, auth, db
   stored = db.query(models.AgentCoordinationMessage).filter(
     models.AgentCoordinationMessage.id == receipt["id"],
   ).one()
-  assert receipt["send_id"] == stored.send_id
+  assert (receipt["send_id"], receipt["sender_run_id"]) == (stored.send_id, "scout-run")
   card = peer_message.settle_peer_message(
     {"direction": "send", "status": "sending"}, json.dumps(sent.json()),
   )
-  assert card["body_truncated"] is True and card["send_id"] == stored.send_id
-  assert peer_message.bounded_peer_message(card)["send_id"] == stored.send_id
+  assert card["body_truncated"] is True
+  assert (card["send_id"], card["run_id"]) == (stored.send_id, "scout-run")
+  assert peer_message.bounded_peer_message(card)["run_id"] == "scout-run"
   assert "read_agent_message" not in card["body"] and card["body"].endswith("…")
   assert huge.startswith(card["body"][:-1]) and len(card["body"]) <= PEER_NOTE_CHARS
 
@@ -3324,6 +3325,41 @@ def test_deleting_an_unshared_chat_never_reveals_its_retained_notes(client, auth
     for secret in ("ALICE-NOTE", "ALICE-PRIVATE", "OWNER-NOTE", "OWNER-PRIVATE"):
       assert secret not in view
   assert "OWNER-NOTE" in client.get(f"/api/projects/{project}/agent-network", headers=auth).text
+
+
+def test_a_note_committed_during_the_visibility_check_never_brings_in_an_unchecked_chat(
+  client, auth, db, monkeypatch,
+):
+  """The project agent screen's reads need not share a snapshot: a note
+  stored between them, from a private chat that had sent nothing yet, must
+  still be checked before it is returned."""
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  check = agent_coordination._hidden_from
+
+  def note_arrives_during_the_notes_check(db_, viewer, chat_ids, *rest):
+    # The check of the existing notes' ends: only the owner's two chats have
+    # exchanged a note so far.
+    if set(chat_ids) == {"owner-private", "owner-shared"}:
+      monkeypatch.setattr(agent_coordination, "_hidden_from", check)
+      agent_coordination.send_agent_message(
+        owner_id=db.query(models.Owner).first().id, sender_chat_id=alice,
+        sender_run_id=f"run-{alice}", recipients=["owner-shared"], broadcast=False,
+        kind="note", body="ALICE-RACE note",
+      )
+    return check(db_, viewer, chat_ids, *rest)
+
+  monkeypatch.setattr(agent_coordination, "_hidden_from", note_arrives_during_the_notes_check)
+  response = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+  assert response.status_code == 200, response.text
+  assert "ALICE-RACE" not in response.text and "ALICE-PRIVATE" not in response.text
+  monkeypatch.undo()
+  from app import project_guest_chats
+  project_guest_chats.set_shared(db, alice, True)
+  db.commit()
+  assert "ALICE-RACE" in client.get(
+    f"/api/projects/{project}/agent-network", headers=members["Bob"].headers,
+  ).text
 
 
 def test_a_project_agents_roster_hides_other_peoples_unshared_chats(client, auth, db):

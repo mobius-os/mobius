@@ -80,14 +80,14 @@ def test_direct_claude_result_settles_to_resolved_recipient_and_kind():
   }
 
 
-def test_a_receipt_keeps_its_stored_send_identity_not_only_names():
-  """The timeline joins a card to its rows by the first stored row and its
-  send id, since a recipient's name is resolved for its reader when read."""
+def test_a_receipt_keeps_its_run_qualified_send_identity_not_only_names():
+  """The timeline joins a card to its rows by its send id and the run that
+  sent it, since a recipient's name is resolved for its reader when read."""
   settled = settle_peer_message(
     {"direction": "send", "status": "sending"},
-    json.dumps({"messages": [_message(id="row-1", send_id="send-1")]}),
+    json.dumps({"messages": [_message(send_id="send-1", sender_run_id="run-a")]}),
   )
-  assert (settled["message_id"], settled["send_id"]) == ("row-1", "send-1")
+  assert (settled["send_id"], settled["run_id"]) == ("send-1", "run-a")
   assert bounded_peer_message(settled) == settled
 
 

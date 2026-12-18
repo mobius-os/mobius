@@ -302,10 +302,11 @@ async def send_current_message(
   # context, plus the exact recipient count and names the owner-visible
   # activity card needs, not the body repeated per recipient. An excerpted
   # body is marked as the owner views mark it (truncated, body_chars), and
-  # send_id lets the owner's timeline join the card to the stored rows.
+  # its send id and run let the owner's timeline join the card to exactly
+  # the stored rows of this send.
   receipt = [context_message(row) for row in rows[:1]]
   for shown, stored in zip(receipt, rows):
-    shown["send_id"] = stored["send_id"]
+    shown.update(send_id=stored["send_id"], sender_run_id=stored["sender_run_id"])
     if shown.get("body") != stored.get("body"):
       shown.update(truncated=True, body_chars=len(stored["body"]))
   result = {
