@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../projectOpenTabs.js'
+import {
+  clearProjectOpenTabs, forgetProjectOpenTabs, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs,
+} from '../projectOpenTabs.js'
 
 function memoryStorage() {
   const values = new Map()
@@ -8,18 +10,21 @@ function memoryStorage() {
     getItem: key => (values.has(key) ? values.get(key) : null),
     setItem: (key, value) => values.set(key, String(value)),
     removeItem: key => values.delete(key),
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
     values,
   }
 }
 
-test('a reload returns to the open file, the other open items and the Files level', () => {
+test('a reload returns to the open file, the other open items, the Files level and the drawer in front', () => {
   const storage = memoryStorage()
   const key = projectOpenTabsKey('project-1')
-  rememberProjectOpenTabs(key, { tabs: ['chat:7', 'file:src/app.js', 'artifact:site'], activeTab: 'file:src/app.js', files: 'changes' }, storage)
+  rememberProjectOpenTabs(key, { tabs: ['chat:7', 'file:src/app.js', 'artifact:site'], activeTab: 'file:src/app.js', files: 'changes', drawer: true }, storage)
   assert.deepEqual(readProjectOpenTabs(key, storage), {
     tabs: ['chat:7', 'file:src/app.js', 'artifact:site'],
     activeTab: 'file:src/app.js',
     files: 'changes',
+    drawer: true,
   })
 })
 
@@ -29,7 +34,7 @@ test('a project with nothing open forgets its entry rather than keeping an empty
   rememberProjectOpenTabs(key, { tabs: ['results'], activeTab: 'results', files: null }, storage)
   rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null }, storage)
   assert.equal(storage.values.size, 0)
-  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null })
+  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false })
 })
 
 test('a member’s copy of a project id never reads the owner’s own project of that id', () => {
@@ -43,18 +48,40 @@ test('a damaged saved value restores only well-formed open items', () => {
     tabs: ['chat:1', 'chat:1', 'nonsense', 42, 'file:', 'results', 'shared:9'],
     activeTab: 'file:gone.md',
     files: 'somewhere',
+    drawer: 'yes',
   }))
   assert.deepEqual(readProjectOpenTabs(key, storage), {
     tabs: ['chat:1', 'results', 'shared:9'],
     activeTab: 'chat:1',
     files: null,
+    drawer: false,
   })
   storage.setItem(key, '{not json')
-  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null })
+  assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false })
 })
 
 test('storage that refuses writes leaves the project working, only unremembered', () => {
   const refusing = { getItem: () => null, setItem() { throw new Error('quota') }, removeItem() {} }
   assert.doesNotThrow(() => rememberProjectOpenTabs('k', { tabs: ['results'], activeTab: 'results', files: null }, refusing))
-  assert.deepEqual(readProjectOpenTabs('k', null), { tabs: [], activeTab: '', files: null })
+  assert.deepEqual(readProjectOpenTabs('k', null), { tabs: [], activeTab: '', files: null, drawer: false })
+})
+
+test('signing out forgets every project’s open items and nothing else', () => {
+  const storage = memoryStorage()
+  storage.setItem('unrelated', 'keep')
+  rememberProjectOpenTabs(projectOpenTabsKey('1'), { tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null }, storage)
+  rememberProjectOpenTabs(projectOpenTabsKey('2', { member: true }), { tabs: ['results'], activeTab: 'results', files: 'files' }, storage)
+  clearProjectOpenTabs(storage)
+  assert.deepEqual([...storage.values.keys()], ['unrelated'])
+})
+
+test('a guest session that ends forgets only its project’s open items', () => {
+  const storage = memoryStorage()
+  const guest = projectOpenTabsKey('1', { member: true })
+  const owner = projectOpenTabsKey('1')
+  rememberProjectOpenTabs(guest, { tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null }, storage)
+  rememberProjectOpenTabs(owner, { tabs: ['results'], activeTab: 'results', files: null }, storage)
+  forgetProjectOpenTabs(guest, storage)
+  assert.equal(readProjectOpenTabs(guest, storage).tabs.length, 0)
+  assert.deepEqual(readProjectOpenTabs(owner, storage).tabs, ['results'])
 })

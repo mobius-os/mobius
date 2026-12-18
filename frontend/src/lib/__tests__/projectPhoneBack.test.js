@@ -1,15 +1,14 @@
 /* On a phone, Back steps back one level inside a project: an open item to the
    drawer, Changes to Files, Files to the drawer's first level, and only then
-   out of the project. The shell's history is modelled by its dismissible
-   contract (useNavigation openHistoryDismiss / closeHistoryDismiss): opening
-   pushes an entry; an explicit close dismisses at once and consumes the entry
-   only when it is on top; Back pops the top entry and dismisses whatever
-   still owns it. An entry nobody owns any more is a dead Back. */
+   out of the project. The project holds at most one history entry, pushed
+   again after each Back while a level is left. The shell's history is its
+   dismissible contract, modelled in dismissibleHistoryModel.mjs. */
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import React, { act } from 'react'
 import { h, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
+import { shellHistory } from './dismissibleHistoryModel.mjs'
 
 const vite = await createSsrRenderServer()
 const { HistoryDismissProvider } = await vite.ssrLoadModule('/src/hooks/useHistoryDismiss.jsx')
@@ -17,72 +16,38 @@ const { default: useProjectBackSteps } = await vite.ssrLoadModule('/src/componen
 afterEach(unmountAll)
 after(() => vite.close())
 
-function shellHistory() {
-  const entries = []
-  const owners = new Map()
-  let nextId = 0
-  const history = {
-    entries,
-    left: 0,
-    deadBacks: 0,
-    open(onDismiss) {
-      const id = `entry-${++nextId}`
-      entries.push(id)
-      owners.set(id, onDismiss)
-      return id
-    },
-    close(id) {
-      const onDismiss = owners.get(id)
-      if (!onDismiss) return false
-      owners.delete(id)
-      onDismiss()
-      if (entries.at(-1) === id) entries.pop()
-      return true
-    },
-    unregister(id) { owners.delete(id) },
-    back() {
-      act(() => {
-        const id = entries.pop()
-        if (!id) { history.left += 1; return }
-        const onDismiss = owners.get(id)
-        owners.delete(id)
-        if (onDismiss) onDismiss()
-        else history.deadBacks += 1
-      })
-    },
-  }
-  return history
-}
-
-function Project({ phone, start, view }) {
+function Project({ phone, inFront = true, start, view }) {
   const [drawerOpen, setDrawerOpen] = React.useState(start.drawerOpen ?? false)
   const [filesIn, setFilesIn] = React.useState(start.filesIn ?? false)
   const [filesView, setFilesView] = React.useState(start.filesView ?? 'files')
-  const steps = useProjectBackSteps({ phone, drawerOpen, setDrawerOpen, filesIn, setFilesIn, filesView, setFilesView })
+  useProjectBackSteps({ phone, inFront, drawerOpen, setDrawerOpen, filesIn, setFilesIn, filesView, setFilesView })
   view.current = {
-    steps,
     level: !drawerOpen ? 'screen' : !filesIn ? 'drawer' : filesView,
-    // What the project's rows do (ProjectWorkspace): Files steps in, its count
-    // opens Changes, and opening an item or tapping the scrim closes the drawer.
+    // What the project's controls do (ProjectWorkspace): Files steps in, its
+    // count opens Changes, opening an item or tapping the scrim closes the
+    // drawer, the menu button opens it, and the drawer's Back buttons leave
+    // Changes and Files.
     files: () => { setFilesView('files'); setFilesIn(true) },
     changes: () => setFilesView('changes'),
     closeDrawer: () => setDrawerOpen(false),
+    openDrawer: () => setDrawerOpen(true),
+    leaveChanges: () => setFilesView('files'),
+    leaveFiles: () => setFilesIn(false),
   }
   return null
 }
 
-function openProject({ phone = true, start = {} } = {}) {
-  const history = shellHistory()
+function openProject({ phone = true, inFront = true, start = {}, history = shellHistory() } = {}) {
   const view = { current: null }
   const provider = node => h(HistoryDismissProvider, {
     openHistoryDismiss: history.open,
     closeHistoryDismiss: history.close,
     unregisterHistoryDismiss: history.unregister,
   }, node)
-  const mounted = mount(h(Project, { phone, start, view }), { wrap: provider })
+  const mounted = mount(h(Project, { phone, inFront, start, view }), { wrap: provider })
   const tap = action => act(() => view.current[action]())
-  const step = name => act(() => view.current.steps[name]())
-  return { history, view, tap, step, mounted, level: () => view.current.level }
+  const resize = next => mounted.rerender(h(Project, { phone, inFront, start, view, ...next }))
+  return { history, view, tap, resize, mounted, level: () => view.current.level }
 }
 
 test('Back from an open item returns to the drawer, then leaves the project', () => {
@@ -102,7 +67,7 @@ test('a file opened from Changes steps back through Changes and Files before lea
   project.tap('files')
   project.tap('changes')
   project.tap('closeDrawer')
-  assert.equal(project.history.entries.length, 3)
+  assert.equal(project.history.entries.length, 1, 'one entry stands for every level')
   const levels = []
   for (let i = 0; i < 3; i += 1) {
     project.history.back()
@@ -116,13 +81,13 @@ test('a file opened from Changes steps back through Changes and Files before lea
 
 test('the drawer’s own Back buttons and the menu button take the same steps, leaving no dead Back', () => {
   const project = openProject()
-  project.step('openDrawer')
+  project.tap('openDrawer')
   assert.equal(project.level(), 'drawer')
   project.tap('files')
   project.tap('changes')
-  project.step('leaveChanges')
+  project.tap('leaveChanges')
   assert.equal(project.level(), 'files')
-  project.step('leaveFiles')
+  project.tap('leaveFiles')
   assert.equal(project.level(), 'drawer')
   assert.deepEqual(project.history.entries, [])
   project.history.back()
@@ -132,13 +97,16 @@ test('the drawer’s own Back buttons and the menu button take the same steps, l
 
 test('a project restored at Changes with an item open rebuilds its levels in order', () => {
   const project = openProject({ start: { filesIn: true, filesView: 'changes' } })
-  assert.equal(project.history.entries.length, 3)
+  assert.equal(project.history.entries.length, 1)
   project.history.back()
   assert.equal(project.level(), 'changes')
   project.history.back()
   assert.equal(project.level(), 'files')
   project.history.back()
   assert.equal(project.level(), 'drawer')
+  project.history.back()
+  assert.equal(project.history.left, 1)
+  assert.equal(project.history.deadBacks, 0)
 })
 
 test('a wide screen keeps its sidebar in view and adds nothing to history', () => {
@@ -146,26 +114,48 @@ test('a wide screen keeps its sidebar in view and adds nothing to history', () =
   project.tap('files')
   project.tap('changes')
   assert.deepEqual(project.history.entries, [])
-  project.step('leaveChanges')
+  project.tap('leaveChanges')
   assert.equal(project.level(), 'files')
-  project.step('leaveFiles')
+  project.tap('leaveFiles')
   assert.equal(project.level(), 'drawer')
   project.history.back()
   assert.equal(project.history.left, 1)
 })
 
-test('a project behind another screen pushes nothing until it comes to the front', () => {
+test('widening an open project releases its Back step without leaving the level or another screen’s entry', () => {
   const history = shellHistory()
-  const view = { current: null }
-  const provider = node => h(HistoryDismissProvider, {
-    openHistoryDismiss: history.open,
-    closeHistoryDismiss: history.close,
-    unregisterHistoryDismiss: history.unregister,
-  }, node)
-  const mounted = mount(h(Project, { phone: false, start: {}, view }), { wrap: provider })
-  assert.deepEqual(history.entries, [])
-  mounted.rerender(h(Project, { phone: true, start: {}, view }))
-  assert.equal(history.entries.length, 1)
+  // A screen the shell put in history before the project.
+  let shellBack = 0
+  history.open(() => { shellBack += 1 })
+  const project = openProject({ history, start: { drawerOpen: true } })
+  project.tap('files')
+  project.tap('closeDrawer')
+  assert.equal(history.entries.length, 2)
+  project.resize({ phone: false })
+  assert.equal(history.entries.length, 1, 'the project’s entry is gone')
+  assert.equal(project.level(), 'screen', 'and widening took no step')
   history.back()
-  assert.equal(view.current.level, 'drawer')
+  assert.equal(shellBack, 1, 'Back reaches the screen before the project')
+  assert.equal(history.deadBacks, 0)
+})
+
+test('narrowing again puts the Back step back', () => {
+  const project = openProject({ phone: false })
+  project.resize({ phone: true })
+  assert.equal(project.history.entries.length, 1)
+  project.resize({ phone: false })
+  assert.deepEqual(project.history.entries, [])
+  project.resize({ phone: true })
+  project.history.back()
+  assert.equal(project.level(), 'drawer')
+  assert.equal(project.history.deadBacks, 0)
+})
+
+test('a project behind another screen pushes nothing until it comes to the front', () => {
+  const project = openProject({ inFront: false })
+  assert.deepEqual(project.history.entries, [])
+  project.resize({ inFront: true })
+  assert.equal(project.history.entries.length, 1)
+  project.history.back()
+  assert.equal(project.level(), 'drawer')
 })

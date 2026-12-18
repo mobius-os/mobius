@@ -5,6 +5,7 @@ import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
+import { forgetProjectOpenTabs, projectOpenTabsKey } from '../../lib/projectOpenTabs.js'
 import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
@@ -23,6 +24,13 @@ function routeProjectId() {
 
 function sessionKey(projectId) {
   return `mobius:project-session:${projectId}`
+}
+
+// The session's pass goes, and with it what the project had open in it, so a
+// later invitation to the same project in this tab starts clean.
+function endProjectSession(projectId) {
+  try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
+  forgetProjectOpenTabs(projectOpenTabsKey(projectId, { member: true }))
 }
 
 // A member's own Möbius opens their accepted project as
@@ -99,9 +107,7 @@ export default function ProjectShare() {
 
   useEffect(() => {
     const expired = () => {
-      if (projectId) {
-        try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
-      }
+      if (projectId) endProjectSession(projectId)
       // Taken before the project's screen goes, while its drafts still exist,
       // and only once: every request that meets the ended session reports it,
       // and a later report comes after the screen (and its drafts) are gone.
@@ -150,7 +156,7 @@ export default function ProjectShare() {
       confirmLabel: 'Leave',
       tone: 'danger',
     }))) return
-    try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
+    endProjectSession(projectId)
     clearEphemeralAuthSession()
     setPhase('expired')
   }

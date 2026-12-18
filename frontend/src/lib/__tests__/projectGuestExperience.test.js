@@ -219,7 +219,10 @@ test('a project’s chat opens as a project’s, so its frame greets and reads a
 })
 
 test('leaving a link-shared project asks first: the invitation opened once', async () => {
-  const stored = new Map([['mobius:project-session:project-9', 'member-pass']])
+  const stored = new Map([
+    ['mobius:project-session:project-9', 'member-pass'],
+    ['mobius:project-open:member:project-9', JSON.stringify({ tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null })],
+  ])
   const session = { cleared: 0, asked: [], answer: false }
   session.confirm = async options => { session.asked.push(options); return session.answer }
   const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, __shareSession: undefined }
@@ -254,14 +257,17 @@ test('leaving a link-shared project asks first: the invitation opened once', asy
     }])
     assert.ok(workspace())
     assert.equal(stored.has('mobius:project-session:project-9'), true)
+    assert.equal(stored.has('mobius:project-open:member:project-9'), true)
     assert.equal(session.cleared, 0)
 
-    // Confirmed: the pass is dropped and the session ends.
+    // Confirmed: the pass is dropped, with what the session had open, and
+    // the session ends.
     session.answer = true
     await exit.onClick()
     await flush()
     assert.equal(session.asked.length, 2)
     assert.equal(stored.has('mobius:project-session:project-9'), false)
+    assert.equal(stored.has('mobius:project-open:member:project-9'), false)
     assert.equal(session.cleared, 1)
     assert.equal(workspace(), undefined)
     assert.ok(elementsOf(view.result.current).some(element => element.props.children === 'This session has ended'))
@@ -285,7 +291,10 @@ test('unsaved Knowledge text is held by file, replaced on each report, and forgo
 })
 
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
-  const stored = new Map([['mobius:project-session:project-9', 'member-pass']])
+  const stored = new Map([
+    ['mobius:project-session:project-9', 'member-pass'],
+    ['mobius:project-open:member:project-9', JSON.stringify({ tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null })],
+  ])
   const listeners = new Map()
   const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
   globalThis.__shareSession = { cleared: 0, confirm: async () => false }
@@ -306,6 +315,7 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
     assert.ok(all().some(element => element.type?.name === 'SharedProjectWorkspace'))
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
+    assert.equal(stored.has('mobius:project-open:member:project-9'), false, 'what the session had open goes with it')
     // The workspace goes, and with it the editor's report.
     reportUnsavedKnowledge('guest-editor', [])
     view.rerender()

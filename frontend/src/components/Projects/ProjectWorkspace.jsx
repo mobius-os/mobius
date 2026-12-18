@@ -138,7 +138,9 @@ export default function ProjectWorkspace({
     if (activeTab) setShownTabs(current => (current.has(activeTab) ? current : new Set(current).add(activeTab)))
   }, [activeTab])
   const wasShown = id => id === activeTab || shownTabs.has(id)
-  const [drawerOpen, setDrawerOpen] = useState(false)
+  // A phone's drawer: a reload with it in front comes back to it, unless the
+  // shell asked for an item.
+  const [drawerOpen, setDrawerOpen] = useState(() => !firstTab && restored.drawer)
   // Files, one level into the sidebar: its tree draws into `filesNode`.
   const [filesIn, setFilesIn] = useState(restored.files != null)
   // Which level of Files: the tree, or (from its count) the project's changes.
@@ -149,8 +151,9 @@ export default function ProjectWorkspace({
   unsavedRef.current = unsavedFiles
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
-  const backSteps = useProjectBackSteps({
-    phone: compact && inFront,
+  useProjectBackSteps({
+    phone: compact,
+    inFront,
     drawerOpen,
     setDrawerOpen,
     filesIn,
@@ -189,9 +192,10 @@ export default function ProjectWorkspace({
     files: (nextPath, options) => api.projects.files(project.id, nextPath, options),
     readFile: (nextPath, options) => api.projects.readFile(project.id, nextPath, options),
   }, [fileSource, project.id])
-  // Ctrl+P (⌘P) opens the finder while this project is in front.
+  // Ctrl+P (⌘P) opens the finder of the project in front: of two projects
+  // side by side, only the focused one's (each keeps its Search button).
   useEffect(() => {
-    if (!visible) return undefined
+    if (!inFront) return undefined
     const onKey = event => {
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== 'p') return
       event.preventDefault()
@@ -199,7 +203,7 @@ export default function ProjectWorkspace({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [openQuickOpen, visible])
+  }, [openQuickOpen, inFront])
   // The same status the Finder reads (one shared query): its changed files.
   const gitStatusQuery = useQuery({
     queryKey: ['projects', 'git', project.id, 'status'],
@@ -241,8 +245,8 @@ export default function ProjectWorkspace({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (requestedTab?.tab) showTab(requestedTab.tab) }, [requestedTab?.key])
   useEffect(() => {
-    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null })
-  }, [openTabsKey, tabs, activeTab, filesIn, filesView])
+    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: !!compact && drawerOpen })
+  }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -271,12 +275,16 @@ export default function ProjectWorkspace({
   // A project in front opens on a chat, as a new Möbius chat does: its
   // untouched blank, or a new one. Only the focused project does: one merely
   // visible beside a focused pane (a restored split) waits until the owner
-  // focuses it, and the chat opens here without moving focus.
+  // focuses it, and the chat opens here without moving focus. That is decided
+  // once, when it first comes to the front: a project that came back with
+  // open items, or opened on one, does not start a chat when the last one
+  // closes.
   const openedOnChatRef = useRef(false)
   useEffect(() => { openedOnChatRef.current = false }, [project.id])
   useEffect(() => {
-    if (!inFront || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
+    if (!inFront || openedOnChatRef.current) return
     openedOnChatRef.current = true
+    if (tabs.length || entryFile || requestedTab) return
     void withChatCreation(async () => {
       const chat = await onStartChat?.()
       // Something the owner opened meanwhile stays in front.
@@ -292,7 +300,8 @@ export default function ProjectWorkspace({
     return () => onChatOnScreenChange?.(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatOnScreen])
-  useEffect(() => { if (!compact) setDrawerOpen(false) }, [compact])
+  // A wide layout shows its sidebar instead of the drawer.
+  useEffect(() => { if (compact === false) setDrawerOpen(false) }, [compact])
 
   useEffect(() => {
     if (!renaming) setRenameValue(project.name)
@@ -636,13 +645,13 @@ export default function ProjectWorkspace({
       sub={filesView === 'changes' ? {
         title: 'Changes',
         backLabel: 'Files',
-        onBack: backSteps.leaveChanges,
+        onBack: () => setFilesView('files'),
         content: <div ref={setFilesNode} className="project-nav__files" />,
       } : {
         title: 'Files',
         // Files names its changes beside the title; they open Changes.
         aside: <ChangesCount count={changedFiles} onClick={() => setFilesView('changes')} />,
-        onBack: backSteps.leaveFiles,
+        onBack: () => setFilesIn(false),
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}
       inside={filesIn}
@@ -654,7 +663,7 @@ export default function ProjectWorkspace({
     <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
       {compact && (
         <div className="project-workspace__bar">
-          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={backSteps.openDrawer}>
+          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
             <Menu width={20} height={20} aria-hidden="true" />
           </button>
           <div className="project-workspace__identity">
@@ -791,9 +800,9 @@ export default function ProjectWorkspace({
 // Whether `element` is narrower than `width`, kept current as it resizes. A
 // project can sit in a narrow pane on a wide screen, so this follows the
 // project's own width rather than the window's. Measured before paint, so a
-// narrow pane never flashes the wide layout.
+// narrow pane never flashes the wide layout. Null until first measured.
 function useNarrowerThan(element, width) {
-  const [narrow, setNarrow] = useState(false)
+  const [narrow, setNarrow] = useState(null)
   useLayoutEffect(() => {
     if (!element || typeof ResizeObserver === 'undefined') return undefined
     const measure = () => setNarrow(element.getBoundingClientRect().width < width)

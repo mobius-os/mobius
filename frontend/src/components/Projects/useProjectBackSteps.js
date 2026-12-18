@@ -2,16 +2,24 @@
    it. The project's drawer is the level Back returns to: an open chat, file or
    result (the drawer closed) steps back to the drawer, Changes to Files, Files
    to the drawer's first level, and only from there does Back leave the
-   project. Each level deeper than that first one holds one entry in the
-   shell's history (useHistoryDismiss), pushed in level order so Back consumes
-   the deepest first. On a wide screen the sidebar is always in view, so
-   nothing is pushed and the same operations simply change the level. */
-import { useEffect } from 'react'
+   project.
+
+   The project holds at most one entry in the shell's history
+   (useHistoryDismiss) while it is deeper than the drawer's first level. Back
+   consumes that entry and steps back one level; if a level is still left, the
+   entry is pushed again. Explicit steps (the menu button, the drawer's own
+   Back buttons) only change the level, and the entry is released once none is
+   left. A wide screen keeps its sidebar in view, so widening releases the
+   entry without changing the level, and nothing is pushed while wide. */
+import { useEffect, useRef } from 'react'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 
 export default function useProjectBackSteps({
-  // A phone's layout with this project in front.
+  // A phone's layout.
   phone,
+  // This project is the focused view; a project behind another screen pushes
+  // nothing, and keeps an entry it already holds.
+  inFront,
   drawerOpen,
   setDrawerOpen,
   filesIn,
@@ -20,17 +28,22 @@ export default function useProjectBackSteps({
   filesView,
   setFilesView,
 }) {
-  // Closing the screen's step is opening the drawer: the menu button takes
-  // the same step Back does.
-  const { open: pushScreen, close: openDrawer } = useHistoryDismiss(() => setDrawerOpen(true))
-  const { open: pushFiles, close: leaveFiles } = useHistoryDismiss(() => { setFilesView('files'); setFilesIn(false) })
-  const { open: pushChanges, close: leaveChanges } = useHistoryDismiss(() => setFilesView('files'))
   const inChanges = filesIn && filesView === 'changes'
-  // Declared in level order: a project restored at Changes with its drawer
-  // closed pushes Files, Changes, then the screen above them.
-  useEffect(() => { if (phone && filesIn) pushFiles() }, [phone, filesIn, pushFiles])
-  useEffect(() => { if (phone && inChanges) pushChanges() }, [phone, inChanges, pushChanges])
-  useEffect(() => { if (phone && !drawerOpen) pushScreen() }, [phone, drawerOpen, pushScreen])
-  // leaveFiles and leaveChanges are the drawer's own Back buttons.
-  return { openDrawer, leaveFiles, leaveChanges }
+  const depth = (drawerOpen ? 0 : 1) + (filesIn ? 1 : 0) + (inChanges ? 1 : 0)
+  // Releasing consumes the entry without taking the step it stands for.
+  const releasingRef = useRef(false)
+  const { open: holdStep, close } = useHistoryDismiss(() => {
+    if (releasingRef.current) return
+    if (!drawerOpen) setDrawerOpen(true)
+    else if (inChanges) setFilesView('files')
+    else if (filesIn) setFilesIn(false)
+  })
+  useEffect(() => {
+    if (phone && depth > 0) {
+      if (inFront) holdStep()
+      return
+    }
+    releasingRef.current = true
+    try { close() } finally { releasingRef.current = false }
+  }, [phone, inFront, depth, holdStep, close])
 }

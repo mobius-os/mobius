@@ -7,6 +7,7 @@ import { act } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, h, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
+import { shellHistory } from './dismissibleHistoryModel.mjs'
 
 // The workspace measures itself; every fake element is 0 px wide, so it is a phone.
 globalThis.ResizeObserver = class { observe() {} disconnect() {} }
@@ -32,6 +33,7 @@ const vite = await createSsrRenderServer()
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
 const { default: ProjectNav } = await vite.ssrLoadModule('/src/components/Projects/ProjectNav.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+const { HistoryDismissProvider } = await vite.ssrLoadModule('/src/hooks/useHistoryDismiss.jsx')
 afterEach(unmountAll)
 after(() => vite.close())
 
@@ -153,3 +155,89 @@ test('Escape that something in front of the drawer already used leaves the drawe
   assert.equal(closed, 1)
 })
 
+
+// A reload's saved place for PROJECT, for the length of `run`.
+async function withSaved(value, run) {
+  const saved = new Map([['mobius:project-open:project-1', JSON.stringify(value)]])
+  globalThis.sessionStorage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key),
+  }
+  try { return await run(saved) } finally { delete globalThis.sessionStorage }
+}
+
+function historyWrap(history) {
+  return node => h(HistoryDismissProvider, {
+    openHistoryDismiss: history.open,
+    closeHistoryDismiss: history.close,
+    unregisterHistoryDismiss: history.unregister,
+  }, node)
+}
+
+function openRestored({ history = shellHistory(), onStartChat } = {}) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+  const wrap = historyWrap(history)
+  return mount(h(ProjectWorkspace, {
+    project: PROJECT,
+    inFront: true,
+    onStartChat,
+    chatActions: {},
+    renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+  }), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
+}
+
+const drawerShown = container => /is-open/.test(container.querySelector('.project-nav-overlay').className)
+
+test('closing the last item a reload restored does not start a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, () => {
+  let started = 0
+  const { container } = openRestored({ onStartChat: () => { started += 1 } })
+  click(button(container, 'Close Plan the launch'))
+  assert.equal(openGroup(container), null, 'nothing is left open')
+  assert.equal(started, 0, 'the project was already opened; closing its last item starts nothing')
+}))
+
+test('a reload with the Files drawer in front comes back on the drawer, and Back steps out of Files', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: 'files', drawer: true }, saved => {
+  const history = shellHistory()
+  const { container } = openRestored({ history })
+  assert.ok(drawerShown(container), 'the drawer is in front, not the chat behind it')
+  assert.equal(JSON.parse(saved.get('mobius:project-open:project-1')).drawer, true)
+  assert.equal(history.entries.length, 1)
+  history.back()
+  assert.ok(drawerShown(container), 'Back leaves Files and stays in the drawer')
+  assert.doesNotMatch(container.querySelector('.project-nav').className, /is-in/)
+  assert.deepEqual(history.entries, [])
+}))
+
+test('a reload with an item in front comes back on the item, and Back returns to the drawer', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: 'files', drawer: false }, () => {
+  const history = shellHistory()
+  const { container } = openRestored({ history })
+  assert.equal(drawerShown(container), false)
+  history.back()
+  assert.ok(drawerShown(container))
+  assert.match(container.querySelector('.project-nav').className, /is-in/, 'on its Files level')
+  assert.equal(history.deadBacks, 0)
+}))
+
+test('with two projects side by side, Ctrl+P opens only the focused one’s finder, and one Back closes it', () => {
+  const history = shellHistory()
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const other = { ...PROJECT, id: 'project-2', name: 'Garden' }
+  for (const project of [PROJECT, other]) {
+    client.setQueryData(projectQueries.keys.chats(project.id), [])
+    client.setQueryData(projectQueries.keys.artifacts(project.id), [])
+  }
+  const pane = (project, inFront) => h(ProjectWorkspace, { project, inFront, visible: true, requestedTab: { tab: 'results', key: 1 }, renderChat: () => null })
+  const wrap = historyWrap(history)
+  mount(h('div', null, pane(PROJECT, true), pane(other, false)), { wrap: node => wrap(h(QueryClientProvider, { client }, node)) })
+  // The finder draws over the page (a portal on the body).
+  const finders = () => document.body.querySelectorAll('.project-quick-open').length
+  const before = history.entries.length
+  keyOnWindow({ key: 'p', ctrlKey: true, preventDefault() {} })
+  assert.equal(finders(), 1, 'one finder')
+  assert.equal(history.entries.length, before + 1, 'one Back step')
+  history.back()
+  assert.equal(finders(), 0, 'one Back returns to the workspace')
+})
