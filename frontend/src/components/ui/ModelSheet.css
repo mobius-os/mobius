@@ -93,12 +93,6 @@
   flex-shrink: 0;
 }
 
-/* Reasoning-effort stepper nested under the selected model row, indented
-   to align beneath the row title (row pad 10 + icon 30 + gap 12). */
-.model-sheet__effort {
-  margin: 2px 10px 8px 52px;
-}
-
 /* ── sheet ──────────────────────────────────────────────── */
 
 .model-sheet__backdrop {
@@ -235,104 +229,6 @@
   text-transform: none;
   letter-spacing: 0;
   font-weight: 400;
-}
-
-.model-sheet__row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  padding: 9px 10px;
-  border: none;
-  background: none;
-  border-radius: 9px;
-  cursor: pointer;
-  font: inherit;
-  color: var(--text);
-  text-align: left;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .model-sheet__row:hover:not(:disabled) {
-    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
-  }
-}
-
-/* Selected: the neutral selected fill plus a bolder title and the purple
-   filled check, never colour alone. */
-.model-sheet__row--sel,
-.model-sheet__row--sel:hover:not(:disabled) {
-  background: var(--sel-fill, var(--surface-2));
-}
-.model-sheet__row--sel .model-sheet__row-title { font-weight: 600; }
-
-.model-sheet__row:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.model-sheet__row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.model-sheet__row-icon {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
-  background: var(--surface-2);
-  border: 1px solid var(--border-light);
-  color: var(--text);
-  flex-shrink: 0;
-}
-
-.model-sheet__row-icon svg { width: 16px; height: 16px; }
-
-.model-sheet__row-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.model-sheet__row-title {
-  font-size: 14px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.model-sheet__row-id {
-  font-size: 12px;
-  color: var(--muted);
-  font-family: var(--mono);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.model-sheet__check {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--accent);
-  border: 1.5px solid var(--accent);
-  flex-shrink: 0;
-  position: relative;
-}
-
-.model-sheet__check::after {
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 2px;
-  width: 5px;
-  height: 9px;
-  border: 1.5px solid var(--accent-fg);
-  border-top: 0;
-  border-left: 0;
-  transform: rotate(45deg);
 }
 
 .model-sheet__empty {
