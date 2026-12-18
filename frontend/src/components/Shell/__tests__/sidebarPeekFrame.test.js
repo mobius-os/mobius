@@ -2,6 +2,11 @@
 // the frame swallows moves, presses and keys, so leaving the sidebar into the
 // app must close the peek at the sidebar's own boundary, and the app's next
 // click must still reach the app.
+//
+// The frame here is same-origin (srcdoc, no sandbox): it swallows the shell's
+// pointer, key and focus events just like an app frame, while staying in the
+// page's process. A sandboxed, cross-origin frame needs a separate renderer,
+// which the CI browser (--no-sandbox) closed during setup.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
@@ -17,7 +22,7 @@ after(async () => { await browser?.close() })
 
 const PAGE = `<!doctype html><html><body style="margin:0">
   <div class="drawer" style="position:fixed;left:0;top:0;width:200px;height:400px;background:#333"></div>
-  <iframe sandbox="allow-scripts" style="position:fixed;left:200px;top:0;width:400px;height:400px;border:0"
+  <iframe style="position:fixed;left:200px;top:0;width:400px;height:400px;border:0"
     srcdoc="<body style='margin:0;height:400px'><script>addEventListener('click',()=>parent.postMessage('app-click','*'))</script></body>"></iframe>
 </body></html>`
 
