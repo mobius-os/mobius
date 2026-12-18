@@ -1262,17 +1262,24 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function listServer(prefix, options = {}) {
 		try {
 			const entries = [];
+			const cursors = /* @__PURE__ */ new Set();
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
 				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
-				for (const e of body.entries || []) entries.push(e);
+				if (!Array.isArray(body?.entries)) return null;
+				for (const entry of body.entries) {
+					if (typeof entry?.name !== "string" || !entry.name || typeof entry.path !== "string" || !entry.path || entry.type !== "file" && entry.type !== "directory") return null;
+					entries.push(entry);
+				}
 				cursor = body.next_cursor;
-				if (!cursor) break;
+				if (cursor === null) return entries;
+				if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) return null;
+				cursors.add(cursor);
 			}
-			return entries;
+			return null;
 		} catch (e) {
 			return null;
 		}
