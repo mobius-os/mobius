@@ -20,7 +20,7 @@ def test_goal_copy_guidance_separates_owner_text_from_verification_evidence():
   assert 'plain-language outcome shown to the owner' in objective['description']
   assert 'verification criteria in tasks' in objective['description']
   assert 'Set true after verifying the whole outcome' in complete['description']
-  assert 'evidence in task results or the chat note' in complete['description']
+  assert 'evidence in task results and the current state in the chat summary' in complete['description']
   assert 'No separate success summary' in complete['description']
   assert complete['type'] == 'boolean'
   assert complete['enum'] == [True]
@@ -477,12 +477,13 @@ def test_a_long_compile_refusal_survives_the_http_error_body_read(monkeypatch):
     raise urllib.error.HTTPError(request.full_url, 422, "Unprocessable", {}, io.BytesIO(body))
 
   monkeypatch.setattr(control, "urlopen", refuse)
-  with pytest.raises(RuntimeError) as caught:
+  with pytest.raises(control.ToolRefusal) as caught:
     control._agent_api_json("POST", "/api/apps/x/apply")
 
+  # The backend's typed code is the result's code; its reason reads whole.
+  assert (caught.value.code, caught.value.status) == ("compile_failed", 422)
   text = str(caught.value)
-  assert text.startswith("Refused (422): Compilation failed.\n[UNRESOLVED_IMPORT] missing-0")
-  assert not text.lstrip("Refused (422): ").startswith("{")
+  assert text.startswith("Compilation failed.\n[UNRESOLVED_IMPORT] missing-0")
   # The server caps the diagnostic; the client shows what it read whole.
   assert text.endswith(stderr)
 
@@ -1209,10 +1210,10 @@ def test_control_cli_usage_errors_and_success(monkeypatch, capsys):
     lambda arguments: {"state": "saved", "arguments": arguments},
   )
   assert control._cli_call([
-    "call", "owner_input", "--args-json", "{}",
+    "call", "owner_input", "--args-json", '{"op": "list"}',
   ]) == 0
   assert json.loads(capsys.readouterr().out.splitlines()[-1]) == {
-    "state": "saved", "arguments": {},
+    "state": "saved", "arguments": {"op": "list"},
   }
 
 
@@ -1532,15 +1533,21 @@ def test_a_refusal_cut_at_the_transport_read_is_labelled_truncated(monkeypatch):
 
 
 def _next_page(footer):
-  tail = footer.rsplit("offset=", 1)[1].rstrip(")]")
-  offset, version = tail.split(", version=")
-  return {"offset": int(offset), "version": version}
+  """The read_more call a page's last line names."""
+  return {"cursor": footer.split('read_more(cursor="', 1)[1].split('")', 1)[0]}
+
+
+def _cursor_state(footer):
+  import base64
+  cursor = _next_page(footer)["cursor"]
+  return json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
 
 
 def _read_all_pages(control, name, arguments):
-  pieces, more = [], {}
+  call = {"name": name, "arguments": arguments}
+  pieces = []
   while True:
-    text = control._call_tool({"name": name, "arguments": {**arguments, **more}})["content"][0]["text"]
+    text = control._call_tool(call)["content"][0]["text"]
     # The whole result, footer included, fits the smallest provider's limit.
     assert len(text.encode("utf-8", "surrogatepass")) <= control._CONTEXT_BUDGET.READ_PAGE_BYTES
     if not text.endswith("]") or "[Result characters" not in text.rsplit("\n", 1)[-1]:
@@ -1549,7 +1556,7 @@ def _read_all_pages(control, name, arguments):
     pieces.append(text)
     if "end of result" in footer:
       return pieces
-    more = _next_page(footer)
+    call = {"name": "read_more", "arguments": _next_page(footer)}
 
 
 def test_pages_of_a_plan_that_changed_in_between_are_refused(monkeypatch):
@@ -1564,9 +1571,9 @@ def test_pages_of_a_plan_that_changed_in_between_are_refused(monkeypatch):
   page = _next_page(first.rsplit("\n", 1)[1])
   payload["goal"]["revision"] = 4
   tasks[0]["title"] = "changed"
-  refused = control._call_tool({"name": "update_goal", "arguments": page})
+  refused = control._call_tool({"name": "read_more", "arguments": page})
   assert refused["isError"]
-  assert "start again from offset 0" in refused["content"][0]["text"]
+  assert json.loads(refused["content"][0]["text"])["error"]["code"] == "stale"
 
 
 def test_a_long_plan_report_reads_in_pages_and_reassembles_exactly(monkeypatch):
@@ -1586,9 +1593,17 @@ def test_a_long_plan_report_reads_in_pages_and_reassembles_exactly(monkeypatch):
   assert "".join(_read_all_pages(control, "update_goal", {})) == full
   # Every page is the plain read: no change is ever sent or re-run for a page.
   assert all(body == {} for body in sent)
+  # A page is only ever the plain read: neither a change nor a cursor that
+  # carries one re-runs it.
   refused = control._call_tool({"name": "update_goal",
                                 "arguments": {"offset": 5, "next_action": "x"}})
-  assert refused["isError"] and "pass it alone" in refused["content"][0]["text"]
+  assert refused["isError"]
+  assert json.loads(refused["content"][0]["text"])["error"]["unknown"] == ["offset"]
+  forged = control._call_tool({"name": "read_more", "arguments": {
+    "cursor": __import__("base64").urlsafe_b64encode(json.dumps({
+      "tool": "update_goal", "args": {"complete": True}, "offset": 0}).encode()).decode()}})
+  assert json.loads(forged["content"][0]["text"])["error"]["code"] == "invalid_cursor"
+  assert all(body == {} for body in sent)
 
   small = {"goal": {"status": "open", "revision": 1, "objective": "Ship"},
            "plan": {"tasks": tasks[:3], "summary": {"total": 3}}}
@@ -1612,7 +1627,7 @@ def test_read_goal_pages_a_long_task_view_and_a_long_field(monkeypatch):
   # An explicit null is not repeated into the next-page call.
   first = control._call_tool({"name": "read_goal", "arguments": {"task": "parent", "field": None}})
   footer = first["content"][0]["text"].rsplit("\n", 1)[1]
-  assert "None" not in footer and "task=parent" in footer
+  assert _cursor_state(footer)["args"] == {"task": "parent"}
   assert "".join(_read_all_pages(control, "read_goal", {"task": "parent", "field": "note"})) == note
 
 
@@ -1860,7 +1875,6 @@ def test_helper_checklist_edits_use_the_calling_turn_identity_on_a_shared_host(
 
 def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatch):
   """The backend serves one byte page at a time; the tool names the next one."""
-  import re
   from urllib.parse import parse_qs, urlparse
 
   control = _control_module()
@@ -1877,16 +1891,16 @@ def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatc
             "total_bytes": len(note), "next_offset": end if end < len(note) else None}
 
   monkeypatch.setattr(control, "_agent_api_call", backend)
-  pieces, arguments = [], {"message_id": "note/1"}
+  pieces, name, arguments = [], "read_agent_message", {"message_id": "note/1"}
   while True:
-    text = control._call_tool({"name": "read_agent_message", "arguments": arguments})["content"][0]["text"]
+    text = control._call_tool({"name": name, "arguments": arguments})["content"][0]["text"]
     body, footer = text.rsplit("\n", 1)
     pieces.append(body)
-    found = re.search(r"next page: read_agent_message\(message_id=note/1, offset=(\d+)\)", footer)
-    if not found:
+    if "read_more(" not in footer:
       assert "end of note" in footer
       break
-    arguments = {"message_id": "note/1", "offset": int(found.group(1))}
+    assert _cursor_state(footer)["args"] == {"message_id": "note/1"}
+    name, arguments = "read_more", _next_page(footer)
   assert "".join(pieces) == note
   assert paths[0] == ("GET", "/api/agent-coordination/messages/note%2F1")
   assert paths[1] == ("GET", "/api/agent-coordination/messages/note%2F1?offset=10000")
@@ -1896,7 +1910,8 @@ def test_read_agent_message_returns_a_note_plain_and_pages_a_long_one(monkeypatc
   assert control._call_tool({"name": "read_agent_message",
                              "arguments": {"message_id": "n"}})["content"][0]["text"] == "Short"
   refused = control._call_tool({"name": "read_agent_message", "arguments": {"id": "n"}})
-  assert refused["isError"] and "needs message_id" in refused["content"][0]["text"]
+  assert refused["isError"]
+  assert json.loads(refused["content"][0]["text"])["error"]["missing"] == ["message_id"]
   assert platform_tools.READ_MESSAGE_TOOL_NAME in platform_tools.PEER_TOOL_NAMES
 
 
@@ -1930,6 +1945,8 @@ def test_a_send_keeps_one_send_id_and_bounds_what_it_returns(monkeypatch):
   send_id = sent[-1]["send_id"]
   assert f"send_id={send_id}" in str(timed_out.value)
   assert "may already be stored" in str(timed_out.value)
+  # A lost answer stays a lost answer: the model must check before retrying.
+  assert timed_out.value.code == "outcome_unknown"
   with pytest.raises(RuntimeError):
     control._call_send_agent_message({"recipients": ["peer"], "body": "Note", "send_id": send_id})
   assert sent[-1]["send_id"] == send_id
@@ -2023,14 +2040,17 @@ def test_read_work_claim_pages_one_claim_text(monkeypatch):
   assert "".join(_read_all_pages(control, "read_work_claim", arguments)) == outcome
   assert set(paths) == {"/api/agent-coordination/work-claims/text?work_key=pr%3A1%23merge&field=outcome"}
   refused = control._call_tool({"name": "read_work_claim", "arguments": {"work_key": "pr:1"}})
-  assert refused["isError"] and "needs work_key and field" in refused["content"][0]["text"]
+  assert refused["isError"]
+  assert json.loads(refused["content"][0]["text"])["error"]["missing"] == ["field"]
   digested = {**arguments, "digest": "abc123def456"}
   paths.clear()
   control._call_tool({"name": "read_work_claim", "arguments": digested})
   assert paths[0].endswith("&field=outcome&digest=abc123def456")
+  paths.clear()
   for bad in ({**arguments, "field": 3}, {**arguments, "digest": ""}):
     refused = control._call_tool({"name": "read_work_claim", "arguments": bad})
-    assert refused["isError"] and "non-empty strings" in refused["content"][0]["text"]
+    assert json.loads(refused["content"][0]["text"])["error"]["code"] == "invalid_args"
+  assert paths == []
   assert platform_tools.READ_CLAIM_TOOL_NAME in platform_tools.WORK_OWNERSHIP_TOOL_NAMES
 
 
@@ -2082,12 +2102,11 @@ def test_goal_completion_exposes_the_same_exact_work_report_contract(monkeypatch
     GoalUpdateRequest.model_validate({**payload, 'finished_claims': []})
 
 
-@pytest.mark.parametrize("name, kind", [
-  ("request_question", "question"), ("request_approval", "approval"),
-  ("request_restart", "restart"), ("request_secret", "secret"),
+@pytest.mark.parametrize("name", [
+  "request_question", "request_approval", "request_restart", "request_secret",
 ])
-def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkeypatch, name, kind):
-  """A session whose instructions predate the change is told what to do instead."""
+def test_a_retired_card_tool_call_is_refused_and_saves_nothing(monkeypatch, name):
+  """The card tools are retired; a call is an unavailable tool."""
   control = _control_module()
   monkeypatch.setenv("CHAT_ID", "chat-1")
   monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
@@ -2097,6 +2116,6 @@ def test_a_retired_card_tool_call_names_its_replacement_and_saves_nothing(monkey
   result = control._call_tool_as_caller(name, {})
 
   assert result["isError"] is True
-  text = result["content"][0]["text"]
-  assert "owner_input" in text and f"kind {kind}" in text and "nothing was saved" in text
+  assert json.loads(result["content"][0]["text"])["error"] == {
+    "code": "unknown_tool", "message": "Tool is unavailable for this agent run."}
   assert calls == []

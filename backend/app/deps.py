@@ -107,6 +107,9 @@ class Principal:
   # checked against; None for any other caller and for a token that names no
   # nonce. The key vault matches app callers by it (routes/keys.py).
   app_install_id: str | None = None
+  # The acceptance (``app_consent.session_id``) an app token was admitted
+  # under, for a write that re-checks it on a locked row; None otherwise.
+  app_consent: str | None = None
   scope: str = "owner"
   chat_id: str | None = None
   run_id: str | None = None
@@ -857,6 +860,7 @@ def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Princ
     app_instance_id=payload.get("app_nonce") if app_id is not None else None,
     # Only a token bound to its installation's nonce names the installation.
     app_install_id=app.install_id if app is not None and payload.get("app_nonce") is not None else None,
+    app_consent=payload.get("consent") if app_id is not None else None,
     scope="app" if app_id is not None else "owner",
     # App tokens retain the initiating helper's restrictions, never its agent
     # identity. Consumers of chat_id/run_id must not mistake an app for it.

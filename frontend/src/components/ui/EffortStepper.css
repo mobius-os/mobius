@@ -95,3 +95,26 @@
     transition: none;
   }
 }
+
+/* Touch: an invisible hit area 44 px tall around each stop. Sideways it reaches
+   halfway to each neighbour (at most 22 px), so neighbouring targets meet but
+   never overlap. The track is the size container and --effort-stops is the
+   number of stops, which gives the gap between two stop centres. The area sits
+   on the dot's 10 px inner box, hence the 5 px. The selected dot's 1.3 scale is
+   undone on its area: only the visible dot grows. The undo switches at once, so
+   the dot's own scale must too: a 150 ms grow would move the area mid-animation
+   and send a quick second tap to the neighbour. Colours still fade. */
+@media (pointer: coarse) {
+  .effort-stepper__track { container-type: inline-size; }
+  .effort-stepper__stop { transition: background 0.15s, border-color 0.15s; }
+  .effort-stepper__stop::after {
+    --effort-reach: min(22px, (100cqi - 13px) / (2 * max(1, var(--effort-stops, 2) - 1)));
+    content: "";
+    position: absolute;
+    top: -17px;
+    bottom: -17px;
+    left: calc(5px - var(--effort-reach));
+    right: calc(5px - var(--effort-reach));
+  }
+  .effort-stepper__stop--on::after { transform: scale(calc(1 / 1.3)); }
+}

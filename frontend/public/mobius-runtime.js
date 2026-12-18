@@ -116,6 +116,9 @@ function conflictContextItems(context) {
 	if (context && context.kind === CONFLICT_CONTEXT_BATCH_KIND && context.version === 1 && Array.isArray(context.items)) return context.items.flatMap((item) => conflictContextItems(item));
 	return context == null ? [] : [context];
 }
+function fitsConflictContext(encoded) {
+	return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES && new Blob([encoded]).size <= MAX_CONFLICT_CONTEXT_BYTES;
+}
 function combineConflictContexts(ops, next) {
 	if (next == null) return next;
 	const previous = ops.flatMap((op) => conflictContextItems(op.conflictContext));
@@ -126,7 +129,7 @@ function combineConflictContexts(ops, next) {
 		version: 1,
 		items
 	};
-	return JSON.stringify(combined).length <= MAX_CONFLICT_CONTEXT_BYTES ? combined : null;
+	return fitsConflictContext(JSON.stringify(combined)) ? combined : null;
 }
 var DurableWriteError = class extends Error {
 	constructor(message, fields = {}) {
@@ -638,6 +641,18 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				if (!cursor) return;
 				if (belongsToInstance(cursor.value)) box.value.push(cursor.value);
 				cursor.continue();
+			};
+		});
+	}
+	function hasPendingWrite(path) {
+		return withStore(STORE, "readonly", (store, box) => {
+			box.value = false;
+			store.openCursor().onsuccess = (e) => {
+				const cursor = e.target.result;
+				if (!cursor) return;
+				const op = cursor.value;
+				if (op.path === path && belongsToInstance(op)) box.value = true;
+				else cursor.continue();
 			};
 		});
 	}
@@ -1259,17 +1274,24 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function listServer(prefix, options = {}) {
 		try {
 			const entries = [];
+			const cursors = /* @__PURE__ */ new Set();
 			let cursor = null;
 			for (let guard = 0; guard < 1e4; guard++) {
 				const q = `?limit=500${options.includeContent ? "&include_content=true" : ""}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
 				const res = await fetchWithAppToken(getToken, `/api/storage/apps-list/${appId}/${encodePath(prefix || "")}${q}`, {}, fetchBounded);
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const body = await res.json();
-				for (const e of body.entries || []) entries.push(e);
+				if (!Array.isArray(body?.entries)) return null;
+				for (const entry of body.entries) {
+					if (typeof entry?.name !== "string" || !entry.name || typeof entry.path !== "string" || !entry.path || entry.type !== "file" && entry.type !== "directory") return null;
+					entries.push(entry);
+				}
 				cursor = body.next_cursor;
-				if (!cursor) break;
+				if (cursor === null) return entries;
+				if (typeof cursor !== "string" || !cursor || cursors.has(cursor)) return null;
+				cursors.add(cursor);
 			}
-			return entries;
+			return null;
 		} catch (e) {
 			return null;
 		}
@@ -1418,7 +1440,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	function scheduleRevalidate(path, kind = "json") {
 		withPathLock(path, async () => {
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			let refreshed;
 			try {
 				refreshed = await fetchValueWithVersion(path, kind, true);
@@ -1426,7 +1448,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			const { value: data, version } = refreshed;
-			if ((await listOps()).some((op) => op.path === path)) return;
+			if (await hasPendingWrite(path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
 				await cacheConfirmVersion(path, prev.ver, version);
@@ -1438,7 +1460,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	}
 	async function getInner(path, kind = "json") {
 		const cached = await cacheGet(path);
-		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow();
+		const staleBlobTombstone = cached && cached.present === false && kind === "blob" && onlineNow() && !await hasPendingWrite(path);
 		if (cached && !staleBlobTombstone) {
 			if (cached.present !== false) assertReadKind(path, cached.kind, kind);
 			if (kind !== "blob" && onlineNow()) scheduleRevalidate(path, kind);
@@ -1509,10 +1531,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			} catch {
 				throw new TypeError("mobius.storage: conflictContext must be JSON-serializable");
 			}
-			if (encoded === void 0 || encoded.length > MAX_CONFLICT_CONTEXT_BYTES) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
+			if (encoded === void 0 || !fitsConflictContext(encoded)) throw new TypeError("mobius.storage: conflictContext exceeds the 64 KiB limit");
 			conflictContext = JSON.parse(encoded);
 		}
 		const prev = await cacheGet(path);
+		throwIfAborted(opts.signal);
 		const ver = nextVer();
 		await cachePut(path, data, kind, contentType, ver);
 		let queued;
@@ -1625,7 +1648,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			contentType = opts.contentType || value.type || "application/octet-stream";
 		}
 		const op = await withPathLock(path, async () => {
-			if (!await hasIndexedDb()) return {
+			const hasIdb = await hasIndexedDb();
+			throwIfAborted(opts.signal);
+			if (!hasIdb) return {
 				direct: true,
 				sent: await writeDirect(path, value, kind, contentType, {
 					ifMatch: opts.ifMatch,
@@ -1634,6 +1659,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				})
 			};
 			return writeLocal(path, value, kind, contentType, {
+				signal: opts.signal,
 				ifMatch: opts.ifMatch,
 				ifNoneMatch: opts.ifNoneMatch,
 				conflictContext: opts.conflictContext
@@ -1693,8 +1719,9 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					offline: true
 				};
 			}
+			const pending = hasIdb && await hasPendingWrite(path);
 			const { value, version } = await fetchValueWithVersion(path, kind, true);
-			if (!hasIdb) return {
+			if (!hasIdb || pending) return {
 				value: finalizeRead(value, kind, null, path),
 				version
 			};

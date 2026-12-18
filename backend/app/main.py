@@ -61,6 +61,7 @@ from app.frontend_assets import (
   resolve_frontend_dir,
 )
 from app.managed_paths import SERVED_STATIC_DIR
+from app.boot_timing import BootStopwatch
 from app.memory_observability import record_memory_checkpoint
 from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
@@ -106,7 +107,7 @@ from app.routes import (
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router,
+  contribution_reviews_router, owner_grants_router, standing_pull_grants_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
@@ -310,6 +311,7 @@ def _assert_provider_defaults(provider_names) -> None:
 
 @asynccontextmanager
 async def lifespan(app):
+  stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
@@ -342,13 +344,16 @@ async def lifespan(app):
     install_pm_commit_launcher=_install_pm_commit_launcher,
     assert_provider_defaults=_assert_provider_defaults,
     logger=_log,
+    stopwatch=stopwatch,
   )
+  stopwatch.lap("prepare process")
   database_boot = await run_startup_plan(startup_context)
   _set_database_boot_state(database_boot)
   if database_boot.serviceable:
     # A database that failed its boot check is left untouched for Recovery.
     from app.database import open_wal_anchor
     open_wal_anchor()
+  stopwatch.lap("open database anchor")
   from app.runtime_supervisors import RuntimeSupervisors
   supervisors = RuntimeSupervisors(
     settings=settings,
@@ -359,6 +364,7 @@ async def lifespan(app):
   app.state.runtime_supervisors = supervisors
   await supervisors.start_process_services()
   record_memory_checkpoint("startup_frontend_watcher_started")
+  stopwatch.lap("start process services")
   if database_boot.serviceable:
     await supervisors.start_database_services()
     # Like cron mutation and restoration, the retry never runs in the test
@@ -368,8 +374,10 @@ async def lifespan(app):
       and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
     ):
       supervisors.retry_bootstrap_apps(startup_context.bootstrap_retry)
+    stopwatch.lap("start database services")
     from app.saved_secure_inputs import recover_interrupted
     await recover_interrupted()
+    stopwatch.lap("recover interrupted secure inputs")
     from app.startup import _capture_platform_activation_snapshot
     try:
       _capture_platform_activation_snapshot(startup_context)
@@ -380,8 +388,15 @@ async def lifespan(app):
         "platform restart receipt could not be recorded: %s", exc,
         exc_info=True,
       )
+    stopwatch.lap("record ready boot snapshot")
     record_memory_checkpoint("startup_ready")
     supervisors.reclaim_boot_file_cache()
+  stopwatch.finish(
+    settings.data_dir,
+    boot_id=_BOOT_ID,
+    outcome="ready" if database_boot.serviceable else "degraded",
+    failed_tasks=startup_context.failed_tasks,
+  )
   from app import app_setup
   # Like cron mutation, restoration never runs inside the test runtime (its
   # readiness probe would reach other tests' HTTP doubles); its own tests
@@ -561,9 +576,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -675,25 +687,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
-_ARTIFACT_OUTPUT_CSP = (
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -740,7 +733,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -761,8 +753,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {
@@ -1261,6 +1251,7 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
+app.include_router(standing_pull_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)

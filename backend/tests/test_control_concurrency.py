@@ -163,7 +163,7 @@ def test_concurrent_callers_never_see_each_others_identity(tmp_path, monkeypatch
   seen = {}
 
   def handler(arguments):
-    label = arguments["label"]
+    label = arguments["helper"]
     before = control._run_environ().get("CHAT_ID")
     if label == "first":
       first_bound.set()
@@ -182,11 +182,11 @@ def test_concurrent_callers_never_see_each_others_identity(tmp_path, monkeypatch
     files[label].write_text(f"export CHAT_ID={label}-chat\n")
   replies = _serve(control, [
     _call(1, control.LIST_AGENTS_TOOL, {
-      "label": "first", control.CALLER_ENV_ARGUMENT: str(files["first"])}),
+      "helper": "first", control.CALLER_ENV_ARGUMENT: str(files["first"])}),
     _call(2, control.LIST_AGENTS_TOOL, {
-      "label": "second", control.CALLER_ENV_ARGUMENT: str(files["second"])}),
+      "helper": "second", control.CALLER_ENV_ARGUMENT: str(files["second"])}),
     # The host's own dispatcher calls carry no caller file.
-    _call(3, control.LIST_AGENTS_TOOL, {"label": "host"}),
+    _call(3, control.LIST_AGENTS_TOOL, {"helper": "host"}),
   ])
 
   assert all(reply["result"]["isError"] is False for reply in replies)
@@ -234,12 +234,13 @@ def test_failing_tools_return_errors_and_the_server_keeps_serving(monkeypatch):
   monkeypatch.setitem(control._TOOL_HANDLERS, control.MESSAGE_AGENT_TOOL, exits)
   replies = {reply["id"]: reply for reply in _serve(control, [
     _call("raises", control.LIST_AGENTS_TOOL),
-    _call("exits", control.MESSAGE_AGENT_TOOL),
+    _call("exits", control.MESSAGE_AGENT_TOOL, {"helper": "review", "message": "go"}),
     {"jsonrpc": "2.0", "id": "after", "method": "ping"},
   ])}
 
   assert replies["raises"]["result"] == {
-    "content": [{"type": "text", "text": "tool refused"}], "isError": True,
+    "content": [{"type": "text", "text": '{"error":{"code":"failed","message":"tool refused"}}'}],
+    "isError": True,
   }
   assert replies["exits"]["error"]["code"] == -32603
   assert "outcome is unknown" in replies["exits"]["error"]["message"]

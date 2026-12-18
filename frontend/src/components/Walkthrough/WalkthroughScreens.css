@@ -23,11 +23,16 @@
 @keyframes wt-reveal-mask { to { transform: none; } }
 
 /* ---------- shared atoms ---------- */
-.wt-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--wt-control-border); border-radius: 11px; color: var(--text); background: transparent; font: inherit; font-size: 13px; font-weight: 750; cursor: pointer; transition: filter .2s, transform .15s; }
-.wt-btn:hover:not(:disabled) { filter: brightness(1.1); }
-.wt-btn:active:not(:disabled) { transform: scale(.97); }
-.wt-btn:disabled { opacity: .55; cursor: not-allowed; }
-.wt-btn--primary { border-color: var(--strong-fill, var(--text)); color: var(--strong-fg, var(--bg)); background: var(--strong-fill, var(--text)); }
+/* Buttons are ui/Button (filled for the step's main action, outline beside
+   it). The walkthrough sets the filled tokens to the strong fill, to match its
+   Continue button, and darkens the outline's edge to its control border. */
+.wt-btn {
+  --btn-fill: var(--strong-fill, var(--text));
+  --btn-fill-hover: color-mix(in srgb, var(--strong-fill, var(--text)) 88%, var(--bg));
+  --btn-edge: var(--strong-fill, var(--text));
+  --btn-ink: var(--strong-fg, var(--bg));
+}
+.wt-btn[data-variant="outline"] { border-color: var(--wt-control-border); }
 .wt-link { padding: 6px 4px; border: 0; color: var(--text); text-decoration: underline; text-underline-offset: 2px; background: none; font: inherit; font-size: 12px; font-weight: 750; cursor: pointer; min-height: 32px; }
 .wt-link:hover { text-decoration: underline; }
 .wt-note, .wt-success { margin: 14px 0 0; padding: 12px 14px; border-radius: 11px; background: color-mix(in srgb, var(--accent) 9%, transparent); font-size: 13px; line-height: 1.5; }

@@ -11,11 +11,13 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 import { roleAllows } from '../../lib/projectMembership.js'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { KNOWLEDGE_COPY } from './ProjectInstructions.jsx'
+import Button from '../ui/Button.jsx'
 import './ProjectSettings.css'
 import './ProjectCollaborationPanel.css'
 
@@ -107,11 +109,11 @@ function GeneralSection({ project, onRename, onDelete }) {
           </span>
           {confirming ? (
             <span className="project-settings__confirm">
-              <button type="button" className="project-settings__button" disabled={deleting} onClick={() => setConfirming(false)}>Cancel</button>
-              <button type="button" className="project-settings__button project-settings__button--danger is-solid" disabled={deleting} onClick={() => void remove()}>{deleting ? 'Deleting…' : 'Delete project'}</button>
+              <Button variant="outline" className="project-settings__button" disabled={deleting} onClick={() => setConfirming(false)}>Cancel</Button>
+              <Button variant="outline" color="danger" className="project-settings__button" disabled={deleting} onClick={() => void remove()}>{deleting ? 'Deleting…' : 'Delete project'}</Button>
             </span>
           ) : (
-            <button type="button" className="project-settings__button project-settings__button--danger" onClick={() => setConfirming(true)}>Delete</button>
+            <Button variant="outline" color="danger" className="project-settings__button" onClick={() => setConfirming(true)}>Delete</Button>
           )}
         </div>
       </div>
@@ -211,6 +213,9 @@ export function dismissSettingsFromHistory(guard, { closeNow, keepOpen, closeAft
 }
 
 export default function ProjectSettings(props) {
+  // Window-scoped by design (PaneHost.jsx): the settings window spans the
+  // whole workspace. The window host resolves to the document body.
+  const windowHost = useOverlayHost('window').host
   const cardRef = useRef(null)
   // Editors holding unsaved text, by key, with the name the question uses.
   const dirtyRef = useRef(new Map())
@@ -274,6 +279,6 @@ export default function ProjectSettings(props) {
     <div className="project-settings__overlay" onPointerDown={event => { if (event.target === event.currentTarget) close() }}>
       <ProjectSettingsCard {...props} onClose={close} onSection={showSection} onDirtyChange={onDirtyChange} cardRef={cardRef} />
     </div>,
-    document.body,
+    windowHost,
   )
 }

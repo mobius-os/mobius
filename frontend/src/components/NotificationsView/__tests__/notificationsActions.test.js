@@ -126,6 +126,21 @@ test('hover highlights the full notification row while X hover stays local', () 
   assert.match(css, /\.notifications__dismiss:hover:not\(:disabled\)\s*\{[^}]*background:\s*var\(--surface\)/)
 })
 
+test('the dismiss button starts below the timestamp however large the text is', () => {
+  const dismissRule = css.match(/\.notifications__dismiss\s*\{([^}]*place-self[^}]*)\}/)?.[1] ?? ''
+  const titleRule = css.match(/^\.notifications__row-title\s*\{([^}]*)\}/m)?.[1] ?? ''
+  // Sized from the title line (the timestamp shares it), not a fixed pixel offset,
+  // so a browser minimum font size or larger text cannot slide it over the time.
+  assert.match(
+    dismissRule,
+    /margin-block-start:\s*calc\(var\(--row-pad-block\)\s*\+\s*1lh\s*\+\s*\d+px\)/,
+  )
+  assert.match(dismissRule, /font-size:\s*var\(--row-head-size\)/)
+  assert.match(dismissRule, /line-height:\s*inherit/)
+  assert.match(titleRule, /font-size:\s*var\(--row-head-size/)
+  assert.doesNotMatch(dismissRule, /margin-block-start:\s*\d+px/)
+})
+
 test('a ready shell update is an actionable bell notification, not a banner', () => {
   assert.match(component, /New shell ready\./)
   assert.match(component, /Reload to use the latest interface changes\./)

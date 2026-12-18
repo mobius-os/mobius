@@ -1007,6 +1007,18 @@ export const api = {
         apiFetch('/auth/shell-install-pass/revoke', { method: 'POST', signal, timeoutMs })
       ),
     },
+    // One-use sign-in the desktop app carries into a locally hosted
+    // workspace's fresh window. The native window can't copy a cookie into the
+    // webview the way iOS can, so the opaque pass travels in the body. The
+    // caller owns the deadline: its signal also bounds the body read, which
+    // apiFetch's own timeoutMs would not.
+    desktopSignIn: {
+      redeem: (pass, { signal } = {}) => apiFetch('/auth/desktop-sign-in/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ pass }),
+        signal,
+      }),
+    },
     setup: {
       status: () => apiFetch('/auth/setup/status'),
       create: (payload) => apiFetch('/auth/setup', {
@@ -1103,10 +1115,11 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-    // Restart now on one restart request, at the revision shown.
-    ownerRestart: (chatId, requestId, revision) => apiFetch(
+    // Restart now on one restart request, at the revision shown; while the
+    // block is pinned, at the reply it is pinned at (`answerSiteRunId`).
+    ownerRestart: (chatId, requestId, revision, { answerSiteRunId } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
-      { method: 'POST', body: JSON.stringify({ revision }) },
+      { method: 'POST', body: JSON.stringify({ revision, ...(answerSiteRunId ? { answer_site_run_id: answerSiteRunId } : {}) }) },
     ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,
@@ -1705,9 +1718,7 @@ export const api = {
     // sandboxed srcDoc). The owner token is NEVER placed in a URL a sandboxed
     // artifact could read from window.location.
     // `no-cache` revalidates every read: a rebuild rewrites the same output
-    // path, and the response carries no Cache-Control, so the browser's
-    // heuristic cache otherwise keeps showing the previous build after reload.
-    // An unchanged file still costs only a 304.
+    // path (the server also sends `private, no-cache`).
     artifactOutput: (projectId, artifactId, path, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/output/${path.split('/').map(encodeURIComponent).join('/')}`,
       { signal, cache: 'no-cache' },
@@ -2052,6 +2063,15 @@ export const api = {
     saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
       method: 'PUT',
       body: JSON.stringify(schedule),
+    }),
+    // The release channel, the running version and its local changes.
+    version: () => apiFetch('/platform/version'),
+    versionDiff: ({ head, comparison, tree }) => apiFetch(
+      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
+    ),
+    chooseChannel: (channel) => apiFetch('/platform/channel', {
+      method: 'PUT',
+      body: JSON.stringify({ channel }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

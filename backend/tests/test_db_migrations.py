@@ -518,6 +518,41 @@ def test_chat_wait_condition_owner_migration_is_additive_and_idempotent(tmp_path
   assert "condition_owner" in columns
 
 
+def test_app_badge_kind_migration_keeps_existing_counts_unread(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'badge-kind.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE app_badge_state (app_id INTEGER PRIMARY KEY, "
+      "count INTEGER NOT NULL, revision INTEGER)"
+    ))
+    conn.execute(text("INSERT INTO app_badge_state VALUES (7, 3, 12)"))
+
+  migrations._add_app_badge_kind(eng)
+  migrations._add_app_badge_kind(eng)
+
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT count, revision, kind FROM app_badge_state WHERE app_id = 7"
+    )).one() == (3, 12, "unread")
+
+
+def test_runtime_models_migration_starts_empty_and_preserves_rows_on_replay(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'runtime-models.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO apps (id) VALUES (7)"))
+
+  migrations._add_app_runtime_models(eng)
+  stored = '[{"id": "ft-existing", "label": "Existing"}]'
+  with eng.begin() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() is None
+    conn.execute(text("UPDATE apps SET runtime_models = :rows WHERE id = 7"), {"rows": stored})
+
+  migrations._add_app_runtime_models(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() == stored
+
+
 def test_chat_wait_condition_owner_migration_adds_nullable_column(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'wait-condition-owner.db'}")
   _create_schema_with_historical_goal_snapshots(eng)
@@ -1960,6 +1995,14 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0128_text_sessions",
     "0129_one_member_role",
     "0130_peer_note_project_audience",
+    "0131_chat_run_end_index",
+    "0132_owner_input_muted_revision",
+    "0133_owner_block_site",
+    "0134_close_legacy_owner_cards",
+    "0122_chat_run_lifecycle_snapshot_index",
+    "0135_app_badge_kind",
+    "0136_app_runtime_models",
+    "0138_app_source_reviews",
   ]
   assert second == first
 
@@ -1980,6 +2023,28 @@ def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tm
     for table in ("project_members", "project_invites"):
       roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
       assert roles == ["maintainer"] * 3
+
+
+def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = create_engine(f"sqlite:///{tmp_path / 'source-reviews.db'}")
+  migrations._add_app_source_reviews(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE projects (id VARCHAR(8) PRIMARY KEY, root_path VARCHAR(512))"))
+    conn.execute(text("CREATE TABLE project_members (id VARCHAR(8) PRIMARY KEY, project_id VARCHAR(8))"))
+    conn.execute(text(
+      "INSERT INTO projects (id, root_path) VALUES ('left', 'apps/clock'), "
+      f"('absolute', '{tmp_path}/apps/notes'), ('private', 'apps/timer'), ('folder', 'projects/plain')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_members (id, project_id) VALUES ('a', 'left'), ('b', 'left'), "
+      "('c', 'absolute'), ('d', 'folder')"
+    ))
+  migrations._add_app_source_reviews(eng)
+  migrations._add_app_source_reviews(eng)
+  with eng.connect() as conn:
+    sources = conn.execute(text("SELECT source_dir FROM app_source_reviews ORDER BY source_dir")).scalars().all()
+  assert sources == [str(tmp_path.resolve() / "apps" / name) for name in ("clock", "notes")]
 
 
 def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
@@ -5361,3 +5426,16 @@ def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
     )).one()
   assert tuple(row) == (None, None, None, None)
   eng.dispose()
+
+def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'old-runs.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, ended_at DATETIME)"))
+  migrations._index_chat_run_end_time(eng)
+  migrations._index_chat_run_end_time(eng)
+  with eng.connect() as conn:
+    plan = conn.execute(text(
+      "EXPLAIN QUERY PLAN SELECT ended_at FROM chat_runs WHERE ended_at <= :end "
+      "ORDER BY ended_at DESC LIMIT 1"
+    ), {"end": "2026-12-10"}).one()
+  assert "ix_chat_runs_ended_at" in plan[-1]

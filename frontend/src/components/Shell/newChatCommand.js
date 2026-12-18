@@ -1,5 +1,7 @@
 /* `/new` and `/clear`: start a chat beside the one they were typed in. */
 
+import { expectedInstallation } from '../ChatView/modelSelectionPolicy.js'
+
 /**
  * Give a just-created chat another chat's provider and model, the way the
  * model picker saves them, before anything is sent in it.
@@ -16,6 +18,7 @@ export async function copyChatSettings({ updateChat, onSaved, notify, recordErro
   try {
     const response = await updateChat(chatId, {
       ...(settings.provider ? { provider: settings.provider } : {}),
+      ...expectedInstallation(settings.provider, settings.installation),
       agent_settings_json: settings.agentSettings,
     })
     if (response.ok) {

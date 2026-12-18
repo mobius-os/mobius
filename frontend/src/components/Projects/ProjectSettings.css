@@ -88,17 +88,8 @@
 .project-settings__row strong { font-size: 14.5px; font-weight: 550; }
 .project-settings__row small { color: var(--muted); font-size: 13px; line-height: 1.45; }
 .project-settings__confirm { flex: none; display: flex; gap: 8px; }
-.project-settings__button {
-  flex: none; min-height: 36px; padding: 0 16px;
-  border: 1px solid var(--border); border-radius: 10px;
-  color: var(--text); background: transparent; font: inherit; font-size: 14px; font-weight: 550; cursor: pointer;
-}
-.project-settings__button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 6%, transparent); }
-.project-settings__button--danger { border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); color: var(--danger); }
-.project-settings__button--danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 10%, transparent); }
-.project-settings__button--danger.is-solid { border-color: var(--danger-fill); color: var(--accent-fg); background: var(--danger-fill); }
-.project-settings__button--danger.is-solid:hover:not(:disabled) { background: color-mix(in srgb, var(--danger-fill) 88%, var(--bg)); }
-.project-settings__button:disabled { opacity: .6; cursor: default; }
+/* The row's actions are ui/Button; a row never squeezes them. */
+.project-settings__button { flex: none; }
 .project-settings button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Narrow screens: the window fills the screen and its sections become tabs. */

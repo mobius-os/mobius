@@ -33,6 +33,7 @@ from app.agent_work_claims import (
   pending_transfer_notices,
   claim_work,
   finish_work,
+  ClaimTextGone,
   read_claim_text,
 )
 from app.context_budget import READ_PAGE_BYTES
@@ -165,6 +166,9 @@ def read_current_work_claim_text(
       db, owner_id=principal.owner.id, chat_id=principal.chat_id,
       work_key=work_key, field=field, digest=digest,
     )
+  except ClaimTextGone as exc:
+    # Typed so an agent reads it as a changed text, not a missing claim.
+    raise HTTPException(404, {"code": "stale", "message": str(exc)}) from exc
   except LookupError as exc:
     raise HTTPException(404, str(exc)) from exc
   except ValueError as exc:

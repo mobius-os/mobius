@@ -125,6 +125,20 @@ def test_rollback_preserves_raw_provenance_and_file_modes(monkeypatch):
     assert path.stat().st_mode & 0o7777 == mode
 
 
+def test_rollback_restores_the_activation_record_with_the_rest(monkeypatch):
+  from app import cron_activation
+
+  state = app_cron.schedule_state_dir(9132)
+  state.mkdir(parents=True)
+  record = state / cron_activation.ACTIVATION_FILE
+  record.write_text('{"activated_at": "old"}')
+  with pytest.raises(RuntimeError):
+    with app_cron.schedule_choice_rollback(9132):
+      cron_activation.clear_activation(state)
+      raise RuntimeError("rejected")
+  assert record.read_text() == '{"activated_at": "old"}'
+
+
 def test_rollback_attempts_both_files_and_preserves_original_error(monkeypatch, caplog):
   state = app_cron.schedule_state_dir(9131)
   state.mkdir(parents=True)

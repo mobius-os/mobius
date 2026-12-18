@@ -91,6 +91,10 @@ _UNRESOLVED_STATES = {"needs_recovery"}
 _UNCLAIMED_REQUEST_BOUND_S = 120
 _HANDOFF_VERSION = "external-cutover-v1"
 _HOST_REQUEST_VERSION = 2
+# Version 3 adds the digest of the exact image the helper must pull. Only a
+# release that proved one (Stable) sends it, so Main keeps working with every
+# helper that accepts version 2.
+_HOST_PINNED_REQUEST_VERSION = 3
 _managed_recovery_tasks: set[asyncio.Task[None]] = set()
 # The Railway handoff this process can still start or cancel. Its nonce lives
 # only in that request, and the account service never expires a prepared
@@ -537,6 +541,26 @@ def _read_host_status() -> dict[str, Any]:
   return value
 
 
+def host_replacement_open() -> bool:
+  """Whether the host helper holds a container replacement that has not ended.
+
+  A request in the inbox, a running operation and one that needs recovery all
+  count, whoever wrote the request: Settings, or the container-only bridge
+  ``scripts/request-container-upgrade.py``, which records no update of its own.
+  An install without the helper holds none; status that exists but cannot be
+  read is unknown, and unknown counts as open.
+  """
+  if not _configured():
+    return False
+  if (_inbox_dir() / "request.json").exists():
+    return True
+  try:
+    state = str(_read_host_status().get("state") or "idle")
+  except DeploymentControlError:
+    return True
+  return state in (_ACTIVE_STATES | _UNRESOLVED_STATES)
+
+
 def _required_helper_protocol(
   target_sha: str | None = None, repo: Path | None = None,
 ) -> int | None:
@@ -610,7 +634,21 @@ def _ensure_host_helper_meets_release(target_sha: str) -> None:
     )
 
 
-def _write_request(expected_sha: str, nonce: str) -> None:
+def _ensure_host_helper_pins_images() -> None:
+  versions = _read_host_status().get("request_versions")
+  if not (isinstance(versions, list) and _HOST_PINNED_REQUEST_VERSION in versions):
+    raise DeploymentControlError(
+      "controller_upgrade_required",
+      "The Host replacement helper cannot install a release by its proven "
+      "image yet. Update the Möbius checkout on the host, then re-run sudo "
+      "scripts/install-rebuild-helper.sh there before replacing the container.",
+      status_code=409,
+    )
+
+
+def _write_request(
+  expected_sha: str, nonce: str, image_digest: str | None = None,
+) -> None:
   inbox = _inbox_dir()
   request = inbox / "request.json"
   if request.exists():
@@ -620,10 +658,12 @@ def _write_request(expected_sha: str, nonce: str) -> None:
       status_code=409,
     )
   temp = inbox / f".request-{secrets.token_hex(12)}.tmp"
-  payload = json.dumps(
-    {"version": _HOST_REQUEST_VERSION, "expected_sha": expected_sha, "nonce": nonce},
-    separators=(",", ":"),
-  )
+  request_body = {
+    "version": _HOST_REQUEST_VERSION, "expected_sha": expected_sha, "nonce": nonce,
+  }
+  if image_digest:
+    request_body.update(version=_HOST_PINNED_REQUEST_VERSION, image_digest=image_digest)
+  payload = json.dumps(request_body, separators=(",", ":"))
   try:
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -754,7 +794,9 @@ async def read_rebuild_status() -> RebuildStatus:
       code="not_configured",
       message=(
         "Finish the one-time host setup by running sudo "
-        "scripts/install-rebuild-helper.sh from the trusted Möbius checkout."
+        "scripts/install-rebuild-helper.sh from the trusted Möbius checkout. "
+        "A workspace the Möbius desktop app hosts gets this from the desktop "
+        "app instead: update the app, then open the workspace from it."
       ),
     )
   raw = await asyncio.to_thread(_read_host_status)
@@ -775,11 +817,16 @@ def _bound_operation() -> dict | None:
 
 async def _bind_operation(
   expected_sha: str, operation: dict, replacing: dict | None,
+  *, require_followed_release: bool = False,
+  image_digest: str | None = None,
+  publish: Callable[[], None] | None = None,
 ) -> None:
   try:
     await asyncio.to_thread(
       lambda: platform_update.bind_update_operation(
         expected_sha, operation, replacing=replacing,
+        require_followed_release=require_followed_release,
+        image_digest=image_digest, publish=publish,
       ),
     )
   except platform_update.PlatformUpdateError as exc:
@@ -789,9 +836,25 @@ async def _bind_operation(
         "Another request to finish this update is already under way.",
         status_code=409,
       ) from exc
+    if str(exc) in platform_update.SOURCE_REFUSAL_MESSAGES:
+      raise DeploymentControlError(
+        str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
+        status_code=409,
+      ) from exc
     raise DeploymentControlError(
       "update_plan_stale",
       "Möbius changed since this preview. Refresh and review the update again.",
+      status_code=409,
+    ) from exc
+
+
+def _require_update_branch() -> None:
+  """Refuse a replacement whose swap could not put the served checkout on main."""
+  try:
+    platform_update.require_update_branch()
+  except platform_update.PlatformUpdateError as exc:
+    raise DeploymentControlError(
+      str(exc), platform_update.SOURCE_REFUSAL_MESSAGES[str(exc)],
       status_code=409,
     ) from exc
 
@@ -986,8 +1049,13 @@ def _ensure_can_rebuild(status: RebuildStatus) -> None:
 
 async def _request_self_hosted_rebuild(
   *, expected_sha: str, final_check: Callable[[], None],
+  image_digest: str | None = None,
 ) -> RebuildStatus:
   """Queue the host controller for the exact target already reviewed and applied.
+
+  With ``image_digest`` (a Stable release's proven image) the helper pulls and
+  checks that digest instead of the commit's tag; a helper that does not know
+  that request is refused here, never sent a request it would misread.
 
   This internal dispatch never discovers a release. Recheck controller readiness
   then revalidate the complete review immediately before the durable inbox write.
@@ -1000,22 +1068,24 @@ async def _request_self_hosted_rebuild(
     )
   _ensure_can_rebuild(await read_rebuild_status())
   await asyncio.to_thread(_ensure_host_helper_meets_release, expected_sha)
+  if image_digest:
+    await asyncio.to_thread(_ensure_host_helper_pins_images)
   # A binding left by an attempt that provably ended may be replaced.
   stale = await asyncio.to_thread(_bound_operation)
   replacing = stale if stale and await _binding_ended(stale) else None
   await asyncio.to_thread(final_check)
   nonce = secrets.token_hex(16)
   operation = {"controller": "host", "id": nonce}
-  # Bind before the helper can see the request: only this replacement's
-  # success may retire the prepared update.
-  await _bind_operation(expected_sha, operation, replacing)
-  try:
-    await asyncio.to_thread(_write_request, expected_sha, nonce)
-  except BaseException:
-    await asyncio.to_thread(
-      platform_update.unbind_update_operation, expected_sha, operation,
-    )
-    raise
+  # Admit the replacement in one step under the updater's lock: bind it to the
+  # prepared update, confirm the update is still the release this instance
+  # follows, and only then publish the request, so a check cannot withdraw the
+  # release in between. Bound before the helper can see the request: only this
+  # replacement's success may retire the prepared update.
+  await _bind_operation(
+    expected_sha, operation, replacing, require_followed_release=True,
+    image_digest=image_digest,
+    publish=lambda: _write_request(expected_sha, nonce, image_digest),
+  )
   return _normalize_status({
     "state": "queued",
     "expected_sha": expected_sha,
@@ -1090,6 +1160,27 @@ async def _request_reviewed_rebuild_transaction(
       "This update review is no longer valid. Refresh it and try again.",
       status_code=409,
     )
+  prepared = platform_update.read_prepared_update()
+  resolver_prepared = bool(
+    prepared and prepared["state"] == "prepared"
+    and prepared["target"] == target_sha
+  )
+  if deployment != "railway":
+    # An update a resolver already prepared is the digest it was prepared for,
+    # whatever the caller echoes. Either way the digest must be the one the
+    # followed release proves now: Stable installs the image its release proved
+    # and never a bare tag, and a release that was withdrawn, replaced or left
+    # behind by a channel switch stops here. Main has none to name.
+    if resolver_prepared:
+      image_digest = prepared["image_digest"]
+    if image_digest != await asyncio.to_thread(
+      platform_update.release_image_digest, target_sha,
+    ):
+      raise DeploymentControlError(
+        "update_plan_invalid",
+        "This update review is no longer valid. Refresh it and try again.",
+        status_code=409,
+      )
   def validate_reviewed_release() -> None:
     try:
       reviewed = platform_update.reviewed_container_rebuild_plan(
@@ -1113,6 +1204,7 @@ async def _request_reviewed_rebuild_transaction(
         "finish_update_first": (
           "Another update is not finished yet. Finish it in Settings before starting a new one."
         ),
+        **platform_update.SOURCE_REFUSAL_MESSAGES,
       }
       raise DeploymentControlError(
         code,
@@ -1152,15 +1244,12 @@ async def _request_reviewed_rebuild_transaction(
         status_code=409,
       )
 
-  prepared = platform_update.read_prepared_update()
   final_check: Callable[[], None]
-  if (
-    prepared and prepared["state"] == "prepared"
-    and prepared["target"] == target_sha
-  ):
-    # A resolver already prepared and checked this exact release.
+  if resolver_prepared:
+    # A resolver already prepared and checked this exact release. Only the
+    # checkout can have moved since: its swap still needs main.
     started.set()
-    final_check = lambda: None  # noqa: E731
+    final_check = _require_update_branch
   else:
     await asyncio.to_thread(validate_reviewed_release)
     _ensure_can_rebuild(await read_rebuild_status())
@@ -1168,6 +1257,8 @@ async def _request_reviewed_rebuild_transaction(
       # Refuse before preparing: an outdated helper must not leave a
       # prepared update parked with nothing able to finish it.
       await asyncio.to_thread(_ensure_host_helper_meets_release, target_sha)
+      if image_digest:
+        await asyncio.to_thread(_ensure_host_helper_pins_images)
     started.set()
     # Prepare from a snapshot of the live source; the live checkout keeps
     # serving it until the cutover swaps the checked update in.
@@ -1194,7 +1285,7 @@ async def _request_reviewed_rebuild_transaction(
     )
   if deployment != "railway":
     return await _request_self_hosted_rebuild(
-      expected_sha=target_sha, final_check=final_check,
+      expected_sha=target_sha, final_check=final_check, image_digest=image_digest,
     )
   return await _request_managed_rebuild(
     target_sha, image_digest or prepared["image_digest"] or "",
