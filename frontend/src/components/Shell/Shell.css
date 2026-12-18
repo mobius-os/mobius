@@ -911,7 +911,7 @@
   animation: shell-flame-lick-a 3.05s ease-in-out infinite;
 }
 .shell__flame-tongue:nth-child(2) {
-  left: 17px; height: 30px; width: 10px;
+  left: 17px; height: 25px; width: 10px;
   animation: shell-flame-lick-b 4.25s ease-in-out -1s infinite;
 }
 .shell__flame-tongue:nth-child(3) {
