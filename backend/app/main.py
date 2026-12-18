@@ -73,6 +73,7 @@ from app.response_policy import (
   APP_FRAME_DIRECT_ORIGINS_SCOPE_KEY,
   PLATFORM_CODE_SCOPE_KEY,
   PUBLISHED_SITE_CSP,
+  WIDGET_FRAME_CSP,
   absolute_csp_origin,
   app_frame_csp,
   serves_platform_code,
@@ -119,7 +120,7 @@ from app.routes import (
   owner_input_requests_router,
   media_router,
   local_services_router, notifications_router, notify_router, proxy_router, push_router,
-  channels_router, location_router,
+  channels_router, location_router, widgets_router, widget_sources_router, widget_data_router,
   screen_control_router,
   shared_folders_router,
   public_apps_router,
@@ -576,6 +577,7 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
+_WIDGET_FRAME_PATH = "/api/widgets/frame.html"
 _ARTIFACT_OUTPUT_PATH = re.compile(
   r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
 )
@@ -778,6 +780,8 @@ class _SecurityHeadersMiddleware:
         csp = None
       elif artifact_output:
         csp = _ARTIFACT_OUTPUT_CSP
+      elif path == _WIDGET_FRAME_PATH:
+        csp = WIDGET_FRAME_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {
@@ -1257,6 +1261,9 @@ app.include_router(live_rooms_router)
 app.include_router(public_apps_router)
 app.include_router(local_services_router)
 app.include_router(location_router)
+app.include_router(widgets_router)
+app.include_router(widget_sources_router)
+app.include_router(widget_data_router)
 app.include_router(connect_router)
 app.include_router(keys_router)
 app.include_router(app_secrets_compat_router)

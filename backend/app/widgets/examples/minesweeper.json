@@ -1,0 +1,67 @@
+{
+  "spec": "mobius-widget/1",
+  "id": "minesweeper",
+  "title": "Minesweeper",
+  "description": "8x8 Minesweeper with 10 mines. Tap to dig; switch to flag mode to mark mines.",
+  "layouts": {
+    "large": {
+      "type": "column",
+      "padding": "sm",
+      "gap": "xs",
+      "children": [
+        {
+          "type": "row",
+          "align": "center",
+          "gap": "sm",
+          "children": [
+            {
+              "type": "text",
+              "text": "{{status}}",
+              "style": "label",
+              "fill": true,
+              "maxLines": 1
+            },
+            {
+              "type": "button",
+              "label": "{{mode}}",
+              "style": "tonal",
+              "action": {
+                "name": "mode"
+              }
+            },
+            {
+              "type": "button",
+              "label": "New",
+              "style": "tonal",
+              "action": {
+                "name": "restart"
+              }
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cells": "{{board}}",
+          "gap": "xs",
+          "fill": true,
+          "cell": {
+            "type": "button",
+            "style": "cell",
+            "label": "{{cell.label}}",
+            "color": "{{cell.color}}",
+            "textColor": "{{cell.ink}}",
+            "enabled": "{{cell.tappable}}",
+            "action": {
+              "name": "tap",
+              "args": {
+                "r": "{{cell.r}}",
+                "c": "{{cell.c}}"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "script": "var N = 8, MINES = 10\n\nfunction init(ctx) {\n  return { mines: null, open: [], flags: [], flagMode: false, over: null }\n}\n\nfunction neighbours(i) {\n  var r = Math.floor(i / N), c = i % N, out = []\n  for (var dr = -1; dr <= 1; dr++) for (var dc = -1; dc <= 1; dc++) {\n    var rr = r + dr, cc = c + dc\n    if ((dr || dc) && rr >= 0 && rr < N && cc >= 0 && cc < N) out.push(rr * N + cc)\n  }\n  return out\n}\n\nfunction count(state, i) {\n  return neighbours(i).filter(function (j) { return state.mines.indexOf(j) >= 0 }).length\n}\n\nfunction placeMines(safe) {\n  var banned = [safe].concat(neighbours(safe)), mines = []\n  while (mines.length < MINES) {\n    var i = Math.floor(Math.random() * N * N)\n    if (banned.indexOf(i) < 0 && mines.indexOf(i) < 0) mines.push(i)\n  }\n  return mines\n}\n\nfunction reduce(state, action, ctx) {\n  if (action.name === 'restart') return init(ctx)\n  if (action.name === 'mode') return Object.assign({}, state, { flagMode: !state.flagMode })\n  if (action.name !== 'tap' || state.over) return state\n  var i = action.args.r * N + action.args.c\n  if (state.open.indexOf(i) >= 0) return state\n  var s = Object.assign({}, state, { open: state.open.slice(), flags: state.flags.slice() })\n  if (s.flagMode) {\n    var f = s.flags.indexOf(i)\n    if (f >= 0) s.flags.splice(f, 1); else s.flags.push(i)\n    return s\n  }\n  if (s.flags.indexOf(i) >= 0) return s\n  if (!s.mines) s.mines = placeMines(i)\n  if (s.mines.indexOf(i) >= 0) { s.open.push(i); s.over = 'lost'; return s }\n  var queue = [i]\n  while (queue.length) {\n    var k = queue.pop()\n    if (s.open.indexOf(k) >= 0 || s.flags.indexOf(k) >= 0) continue\n    s.open.push(k)\n    if (count(s, k) === 0) queue = queue.concat(neighbours(k))\n  }\n  if (s.open.length === N * N - MINES) s.over = 'won'\n  return s\n}\n\nvar NUMBER_COLORS = ['text', 'accent', 'success', 'danger', 'warning', 'danger', 'accent', 'text', 'muted']\n\nfunction view(state) {\n  var board = []\n  for (var r = 0; r < N; r++) {\n    var row = []\n    for (var c = 0; c < N; c++) {\n      var i = r * N + c, isOpen = state.open.indexOf(i) >= 0\n      var isMine = state.mines && state.mines.indexOf(i) >= 0\n      var cell = { r: r, c: c, label: '', color: 'surfaceVariant', ink: 'text', tappable: !state.over && !isOpen }\n      if (isOpen && isMine) { cell.label = '💣'; cell.color = 'danger' }\n      else if (isOpen) {\n        var n = count(state, i)\n        cell.label = n ? String(n) : ''\n        cell.color = 'surface'\n        cell.ink = NUMBER_COLORS[n]\n      } else if (state.over && isMine) cell.label = '💣'\n      else if (state.flags.indexOf(i) >= 0) cell.label = '🚩'\n      row.push(cell)\n    }\n    board.push(row)\n  }\n  var status = state.over === 'won' ? 'You won! 🎉' : state.over === 'lost' ? 'Boom 💥' : (MINES - state.flags.length) + ' mines left'\n  return { board: board, status: status, mode: state.flagMode ? '🚩 Flag' : '⛏ Dig', over: !!state.over }\n}\n"
+}

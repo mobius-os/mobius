@@ -9,6 +9,8 @@ import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import WidgetBlock from './WidgetBlock.jsx'
+import { widgetBlockFromToken } from './widgetBlock.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
@@ -359,7 +361,9 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
       // Only the owner's assistant replies opt in; peer notes, documents,
       // errors and every other Markdown surface keep the fence as plain code.
       const block = allowAppBlocks ? appBlockFromToken(token) : null
-      return block ? <AppBlock block={block} onInternalNav={onInternalNav} /> : <CodeBlock token={token} />
+      if (block) return <AppBlock block={block} onInternalNav={onInternalNav} />
+      const widget = allowAppBlocks ? widgetBlockFromToken(token) : null
+      return widget ? <WidgetBlock block={widget} onInternalNav={onInternalNav} /> : <CodeBlock token={token} />
     }
     case 'table': return (
       <Table

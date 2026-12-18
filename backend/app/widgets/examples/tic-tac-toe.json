@@ -1,0 +1,115 @@
+{
+  "spec": "mobius-widget/1",
+  "id": "tic-tac-toe",
+  "title": "Tic-tac-toe",
+  "description": "Play X against the phone; it answers each move at once.",
+  "layouts": {
+    "small": {
+      "type": "column",
+      "padding": "sm",
+      "gap": "xs",
+      "children": [
+        {
+          "type": "row",
+          "align": "center",
+          "children": [
+            {
+              "type": "text",
+              "text": "{{status}}",
+              "style": "label",
+              "fill": true,
+              "maxLines": 1
+            },
+            {
+              "type": "button",
+              "if": "{{done}}",
+              "label": "↻",
+              "style": "plain",
+              "action": {
+                "name": "reset"
+              }
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cells": "{{cells}}",
+          "gap": "xs",
+          "fill": true,
+          "cell": {
+            "type": "button",
+            "style": "cell",
+            "label": "{{cell.label}}",
+            "textColor": "{{cell.ink}}",
+            "enabled": "{{cell.free}}",
+            "action": {
+              "name": "play",
+              "args": {
+                "i": "{{cell.i}}"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "large": {
+      "type": "column",
+      "padding": "md",
+      "gap": "sm",
+      "children": [
+        {
+          "type": "row",
+          "align": "center",
+          "children": [
+            {
+              "type": "column",
+              "fill": true,
+              "children": [
+                {
+                  "type": "text",
+                  "text": "{{status}}",
+                  "style": "title",
+                  "maxLines": 1
+                },
+                {
+                  "type": "text",
+                  "text": "You–me–draws {{score}}",
+                  "style": "caption",
+                  "color": "muted"
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "label": "New game",
+              "style": "tonal",
+              "action": {
+                "name": "reset"
+              }
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cells": "{{cells}}",
+          "gap": "xs",
+          "fill": true,
+          "cell": {
+            "type": "button",
+            "style": "cell",
+            "label": "{{cell.label}}",
+            "textColor": "{{cell.ink}}",
+            "enabled": "{{cell.free}}",
+            "action": {
+              "name": "play",
+              "args": {
+                "i": "{{cell.i}}"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "script": "var LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]]\n\nfunction init() { return { board: ['', '', '', '', '', '', '', '', ''], wins: 0, losses: 0, draws: 0 } }\n\nfunction winner(b) {\n  for (var i = 0; i < LINES.length; i++) {\n    var l = LINES[i]\n    if (b[l[0]] && b[l[0]] === b[l[1]] && b[l[1]] === b[l[2]]) return b[l[0]]\n  }\n  return b.indexOf('') < 0 ? 'draw' : null\n}\n\nfunction finishing(b, mark) {\n  for (var i = 0; i < 9; i++) if (!b[i]) {\n    var t = b.slice(); t[i] = mark\n    if (winner(t) === mark) return i\n  }\n  return -1\n}\n\nfunction computerMove(b) {\n  var m = finishing(b, 'O')\n  if (m < 0) m = finishing(b, 'X')\n  if (m < 0 && !b[4]) m = 4\n  if (m < 0) {\n    var free = [0, 2, 6, 8, 1, 3, 5, 7].filter(function (i) { return !b[i] })\n    var corners = free.filter(function (i) { return i % 2 === 0 })\n    var pick = corners.length ? corners : free\n    m = pick[Math.floor(Math.random() * pick.length)]\n  }\n  return m\n}\n\nfunction tally(s, result) {\n  if (result === 'X') s.wins++\n  else if (result === 'O') s.losses++\n  else if (result === 'draw') s.draws++\n}\n\nfunction reduce(state, action) {\n  if (action.name === 'reset') return Object.assign({}, state, { board: init().board })\n  if (action.name !== 'play' || winner(state.board)) return state\n  var i = action.args.i\n  if (state.board[i]) return state\n  var s = Object.assign({}, state, { board: state.board.slice() })\n  s.board[i] = 'X'\n  var result = winner(s.board)\n  if (!result) {\n    s.board[computerMove(s.board)] = 'O'\n    result = winner(s.board)\n  }\n  tally(s, result)\n  return s\n}\n\nfunction view(state) {\n  var result = winner(state.board)\n  var cells = [0, 1, 2].map(function (r) {\n    return [0, 1, 2].map(function (c) {\n      var i = r * 3 + c, mark = state.board[i]\n      return { i: i, label: mark === 'X' ? '✕' : mark === 'O' ? '◯' : '', ink: mark === 'X' ? 'accent' : 'danger', free: !mark && !result }\n    })\n  })\n  var status = result === 'X' ? 'You win!' : result === 'O' ? 'I win' : result === 'draw' ? 'Draw' : 'Your move'\n  return { cells: cells, status: status, done: !!result, score: state.wins + '–' + state.losses + '–' + state.draws }\n}\n"
+}

@@ -216,6 +216,19 @@ def static_embed_csp(
   )
 
 
+# The chat preview of a home-screen widget (routes/widgets.py, frame.html): an
+# opaque sandbox with no network at all, whose runtime compiles the widget's
+# script with `new Function` inside a blob Worker. 'unsafe-eval' is confined to
+# this document, which holds no owner data and can reach nothing; the widget's
+# spec arrives by postMessage from the shell that frames it.
+WIDGET_FRAME_CSP = (
+  "sandbox allow-scripts; default-src 'none'; "
+  "script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; "
+  "style-src 'unsafe-inline'; img-src data:; "
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+)
+
+
 PUBLISHED_SITE_CSP = (
   "sandbox allow-scripts allow-forms allow-popups; "
   "object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
