@@ -177,9 +177,10 @@ export function providerSetupTarget(id) {
 }
 
 /** An app provider's mark is its app's own icon, with the app's initials
- *  while the icon loads or when it has none. */
+ *  while the icon loads, when it has none, or before the shell's reconciled
+ *  apps list is cached. It only reads that list, never fetches it. */
 function AppProviderLogo({ appId, label }) {
-  const { data: apps } = appQueries.list.useQuery()
+  const apps = appQueries.list.useCached()
   const app = (apps || []).find(row => row.id === appId)
   return <AppIcon className="csp__app-logo" item={app} label={label} size={64} />
 }

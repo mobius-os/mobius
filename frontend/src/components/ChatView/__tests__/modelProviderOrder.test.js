@@ -75,6 +75,22 @@ test("an app provider's mark is its app's icon, with initials until it loads", (
   assert.doesNotMatch(renderLogo(null), /<img/)
 })
 
+test("an app provider's mark reads the shell's apps list without replacing its fetcher", () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  // The shell owns the list's fetcher, which reconciles confirmed deletions.
+  const shellFetch = async () => []
+  client.getQueryCache().build(client, { queryKey: appQueries.list.key, queryFn: shellFetch })
+  client.setQueryData(appQueries.list.key, [{ id: 12, name: 'OpenRouter', icon_url: '/api/apps/12/icon' }])
+  const { Logo } = providerInfoFor('app-12', {'app-12': {name: 'OpenRouter'}})
+  const markup = renderToStaticMarkup(
+    React.createElement(QueryClientProvider, { client }, React.createElement(Logo)),
+  )
+  assert.match(markup, /src="\/api\/apps\/12\/icon\?size=64"/)
+  const query = client.getQueryCache().find({ queryKey: appQueries.list.key, exact: true })
+  assert.equal(query.options.queryFn, shellFetch)
+  assert.equal(query.getObserversCount(), 0)
+})
+
 test('Möbius exposes the provider mark through its rendered metadata', () => {
   const markup = renderToStaticMarkup(
     React.createElement(PROVIDER_INFO.mobius.Logo),
