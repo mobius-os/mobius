@@ -2345,6 +2345,29 @@ def test_the_last_reading_survives_a_restart_while_the_provider_refuses(
   )["stale"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  "observed_at", [2_000_000_000, "NaN", "Infinity", 10 ** 400],
+  ids=["future", "nan", "infinite", "overflow"],
+)
+async def test_restart_rejects_a_reading_with_an_invalid_age(
+  monkeypatch, tmp_path, observed_at,
+):
+  from app import provider_usage
+
+  path = provider_usage._last_reading_path(str(tmp_path), "claude")
+  path.parent.mkdir(parents=True)
+  path.write_text(json.dumps({"observed_at": observed_at, "snapshot": WEEKLY_READY}))
+  monkeypatch.setattr(provider_usage.time, "time", lambda: 1_900_000_000)
+
+  async def refused(*args):
+    raise provider_usage.ProviderUsageRefused("claude", None)
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", refused)
+  result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+  assert result["state"] == "unavailable"
+
+
 def test_a_saved_reading_past_the_stale_bound_is_not_served(monkeypatch, tmp_path):
   import json
   import time

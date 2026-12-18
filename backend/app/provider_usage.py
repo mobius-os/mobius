@@ -1234,9 +1234,11 @@ def _restored_reading(
   """
   try:
     saved = json.loads(_last_reading_path(data_dir, provider_id).read_text())
-    age = max(0.0, time.time() - float(saved["observed_at"]))
+    age = time.time() - float(saved["observed_at"])
     snapshot = saved["snapshot"]
-  except (OSError, ValueError, KeyError, TypeError):
+  except (OSError, ValueError, KeyError, TypeError, OverflowError):
+    return None
+  if not 0 <= age <= _PROVIDER_USAGE_STALE_SECONDS:
     return None
   if not isinstance(snapshot, dict) or snapshot.get("state") != "ready":
     return None
