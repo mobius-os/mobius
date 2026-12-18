@@ -2,6 +2,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Calendar, X } from '@openai/apps-sdk-ui/components/Icon'
 import { lastRunSummary, runDateLabel, runOutcomeBrief, scheduleRule } from '../../lib/platformAutoUpdate.js'
+import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import useAutomaticUpdates from './useAutomaticUpdates.js'
 import { isEditingField, sheetKeyboardInset } from './sheetKeyboardInset.js'
 import AutomaticUpdatesForm from './AutomaticUpdatesForm.jsx'
@@ -41,6 +42,9 @@ export default function AutomaticUpdatesRows({ active }) {
   const close = () => panelRef.current?.hidePopover()
 
   useEffect(() => { if (!active) panelRef.current?.hidePopover() }, [active])
+  // The browser lets the tap that light-dismisses the sheet also click what
+  // lies under it, ::backdrop included; that tap should only close the sheet.
+  useEffect(() => open ? guardDismissTap(panelRef.current) : undefined, [open])
   useEffect(() => {
     if (!open) return
     // dvh alone does not account for keyboards that resize only the visual
