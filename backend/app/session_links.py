@@ -148,16 +148,30 @@ def record_session_link(
       db.commit()
 
 
-def retire_chat_sessions(db, chat: models.Chat) -> None:
-  """Retire every provider session ``chat`` has run, so none is resumed or
-  forked again: its next turn starts fresh, reseeded from its transcript, and
-  a branch from an earlier reply is reseeded as text (``chat_branches``).
+def forget_provider_history(db, chat: models.Chat) -> None:
+  """``chat``'s next turn inherits no provider history: it starts fresh,
+  reseeded from its own transcript.
 
-  The sessions are those its links, its run records and its current pointer
-  name. Recording a link is best-effort, so a session known only from a run
-  or the pointer gets a link added already retired; a concurrent sighting of
-  the same session folds into it. Runs in the caller's transaction.
+  This covers every way a top-level turn takes over provider history, so a
+  new way must be added here too:
+
+  * resuming the chat's current session (``Chat.session_id``);
+  * forking an earlier reply's session, for a branch made from this chat
+    later (``chat_branches.reply_fork``);
+  * an unstarted branch's deferred fork of its source chat's session
+    (``Chat.branch_origin["fork"]``, read by ``chat_branches.first_turn_fork``).
+
+  The chat's own sessions, those its links, its run records and its current
+  pointer name, are retired. Recording a link is best-effort, so a session
+  known only from a run or the pointer gets a link added already retired; a
+  concurrent sighting of the same session folds into it. A deferred fork
+  names another chat's session, so it is dropped from this chat instead of
+  retired for both; the branch keeps its copied transcript and its origin.
+  Runs in the caller's transaction.
   """
+  origin = chat.branch_origin
+  if isinstance(origin, dict) and origin.get("fork"):
+    chat.branch_origin = {**origin, "fork": None}
   now = now_naive_utc()
   sessions: dict[str, str | None] = {}
   if chat.session_id:

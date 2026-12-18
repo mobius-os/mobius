@@ -124,17 +124,19 @@ def review_pending(project: Project, state: dict) -> bool:
   return from_outside(project) and not state.get("imported_reviewed")
 
 
-def retire_history_of_filed_chat(db, data_root: Path, project: Project, chat: Chat) -> None:
+def forget_history_of_filed_chat(db, data_root: Path, project: Project, chat: Chat) -> None:
   """A chat filed into an outside project whose knowledge is still withheld
-  starts its next turn fresh, from its transcript. Its provider history may
-  already hold that knowledge: before saved copies were held, a chat in one
-  got the copy's instructions every turn, and if it was taken out before the
-  upgrade retired its sessions, filing it back would resume them. Which
-  chats were ever in the project is not recorded, so any filed chat costs
-  one fresh start. Runs in the caller's transaction."""
+  starts its next turn fresh, from its transcript, inheriting no provider
+  history (``session_links.forget_provider_history``). That history may
+  already hold the knowledge: before saved copies were held, a chat in one
+  got the copy's instructions every turn, and a chat taken out, or branched
+  from one, before the upgrade retired those sessions would resume or fork
+  them once filed back. Which chats were ever in the project is not
+  recorded, so any filed chat costs one fresh start. Runs in the caller's
+  transaction."""
   if review_pending(project, load_state(data_root, project.id)):
-    from app.session_links import retire_chat_sessions
-    retire_chat_sessions(db, chat)
+    from app.session_links import forget_provider_history
+    forget_provider_history(db, chat)
 
 
 def mark_reviewed(data_root: Path, project_id: str) -> dict:

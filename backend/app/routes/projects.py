@@ -2338,7 +2338,7 @@ def _file_chat_in_project(project_id: str, chat_id: str) -> tuple[dict, str | No
     project_guest_chats.set_owner_shared(db, chat_id, False)
     chat.project_id = project.id
     from app import project_knowledge
-    project_knowledge.retire_history_of_filed_chat(
+    project_knowledge.forget_history_of_filed_chat(
       db, Path(get_settings().data_dir), project, chat,
     )
     project.updated_at = now_naive_utc()

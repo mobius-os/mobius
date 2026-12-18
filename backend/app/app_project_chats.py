@@ -95,7 +95,7 @@ def _file(db: Session, chat: models.Chat | None, project: models.Project) -> boo
   if chat is None or chat.deleted_at is not None or chat.project_id is not None:
     return False
   chat.project_id = project.id
-  project_knowledge.retire_history_of_filed_chat(
+  project_knowledge.forget_history_of_filed_chat(
     db, Path(get_settings().data_dir), project, chat,
   )
   return True
