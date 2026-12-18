@@ -202,21 +202,25 @@ def _net_totals() -> tuple[int, int] | None:
   if text is None:
     return None
   rx = tx = 0
+  saw_interface = False
   for line in text.splitlines():
     if ":" not in line:
       continue
-    name, rest = line.split(":", 1)
+    name, rest = line.rsplit(":", 1)
+    saw_interface = True
     if name.strip() == "lo":
       continue
+    # A partial sum would turn the missing bytes into a spike on the next poll.
     fields = rest.split()
-    if len(fields) < 9:
-      continue
     try:
-      rx += int(fields[0])
-      tx += int(fields[8])
-    except ValueError:
-      continue
-  return rx, tx
+      received, sent = int(fields[0]), int(fields[8])
+    except (IndexError, ValueError):
+      return None
+    if received < 0 or sent < 0:
+      return None
+    rx += received
+    tx += sent
+  return (rx, tx) if saw_interface else None
 
 
 def _take_sample(groups: dict[str, list[Path]]) -> _Sample:
