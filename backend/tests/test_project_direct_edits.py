@@ -194,6 +194,22 @@ def test_a_missing_project_folder_is_never_read_as_every_file_deleted(client, au
   assert (root / "notes.txt").exists() and (root / "src/app.js").exists()
 
 
+@pytest.mark.parametrize(("rule", "nested_ignored"), [
+  ("/scratch/", False),
+  ("scratch/\n!/scratch/", True),
+])
+def test_root_folder_rules_do_not_change_nested_folders(tmp_path, rule, nested_ignored):
+  from app import project_scan
+  for folder in ("scratch", "docs/scratch"):
+    (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / folder / "note.txt").write_text("note")
+  rules = project_scan.IgnoreRules(rule)
+  files = project_scan.scan(tmp_path, rules).files
+  assert ("scratch/note.txt" in files) == nested_ignored
+  assert ("docs/scratch/note.txt" not in files) == nested_ignored
+  assert not rules.ignores("scratch")  # a file, not a folder
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
 def test_an_unreadable_folder_is_unknown_not_deleted(client, auth, db, shared):
   root = _root(db, shared["project"])
