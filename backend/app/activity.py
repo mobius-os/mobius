@@ -157,23 +157,9 @@ def _active_file_started(path: Path) -> datetime | None:
   across writes. Returns None if the file is empty/unreadable/header-less,
   in which case the caller skips rotation (nothing to rotate yet)."""
   try:
-    with path.open("r", encoding="utf-8") as f:
-      for line in f:
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          ev = json.loads(line)
-        except json.JSONDecodeError:
-          continue
-        ts = ev.get("ts")
-        if not isinstance(ts, str):
-          continue
-        try:
-          dt = datetime.fromisoformat(ts)
-        except ValueError:
-          continue
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    with path.open("rb") as source:
+      for _, timestamp in _yield_events_from_source(path, source):
+        return timestamp
   except OSError:
     return None
   return None
@@ -524,7 +510,7 @@ def _event_source_snapshot(active: Path):
     with _write_lock:
       for path in _candidate_files(active):
         try:
-          source = stack.enter_context(path.open("r", encoding="utf-8"))
+          source = stack.enter_context(path.open("rb"))
         except OSError as exc:
           log.warning("activity log snapshot open failed for %s: %s", path, exc)
           continue
@@ -545,8 +531,10 @@ def _yield_events_from_source(path: Path, source):
       if not line:
         continue
       try:
-        ev = json.loads(line)
-      except json.JSONDecodeError:
+        ev = json.loads(line.decode("utf-8"))
+      except ValueError:
+        continue
+      if not isinstance(ev, dict):
         continue
       ts_str = ev.get("ts")
       if not isinstance(ts_str, str):
