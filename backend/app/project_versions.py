@@ -197,6 +197,18 @@ def _remove(blob: Path) -> None:
   blob.unlink()
 
 
+def _past_grace(project_dir: Path, cutoff: float) -> bool:
+  """Only remove a deleted project after checking every kept file."""
+  def unreadable(error: OSError) -> None:
+    raise error
+
+  for folder, _, names in os.walk(project_dir, onerror=unreadable):
+    for name in names:
+      if name != LOCK_NAME and (Path(folder) / name).stat().st_mtime >= cutoff:
+        return False
+  return True
+
+
 def sweep(*, now: float | None = None) -> SweepResult:
   """Remove blobs no retained record names and nobody kept recently."""
   from app import models
@@ -217,10 +229,12 @@ def sweep(*, now: float | None = None) -> SweepResult:
         exists = db.get(models.Project, project_id) is not None
         referenced = referenced_revisions(db, project_id) if exists else set()
       if not exists:
-        blobs = [p for p in project_dir.rglob("*") if p.is_file() and p.name != LOCK_NAME]
-        if max((p.stat().st_mtime for p in blobs), default=0.0) < cutoff:
-          shutil.rmtree(project_dir, ignore_errors=True)
-          removed_projects += 1
+        try:
+          if _past_grace(project_dir, cutoff):
+            shutil.rmtree(project_dir)
+            removed_projects += 1
+        except OSError:
+          log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
       for blob in project_dir.glob("*/*"):
         name = blob.name
