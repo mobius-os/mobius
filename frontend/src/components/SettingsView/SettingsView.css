@@ -64,10 +64,10 @@
   grid-template-columns: repeat(2, 34px);
   align-items: center;
   height: 44px;
-  padding: 3px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg);
+  padding: var(--m-seg-pad, 3px);
+  border: 1px solid var(--m-seg-line, var(--border));
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
   color: var(--muted);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -83,7 +83,7 @@
   place-items: center;
   width: 34px;
   height: 36px;
-  border-radius: 5px;
+  border-radius: var(--m-radius-seg-thumb, 5px);
   color: var(--muted);
   opacity: 0.68;
 }
@@ -94,7 +94,7 @@
 
 .settings__appearance-option--active {
   color: var(--text);
-  background: var(--surface-2);
+  background: var(--m-seg-thumb, var(--surface-2));
   opacity: 1;
 }
 
@@ -144,10 +144,15 @@
 .settings-bg-row:first-child { border-top-left-radius: 11px; border-top-right-radius: 11px; }
 .settings-bg-row:last-child { border-bottom-left-radius: 11px; border-bottom-right-radius: 11px; }
 
+/* The drag handle sits on the right, so the provider icon starts where the
+   Accounts and Keys icons do; the body and the handle share one grid row. */
 .settings-bg-row--reordering {
-  grid-template-columns: 40px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 40px;
   will-change: transform;
 }
+.settings-bg-row--reordering > .settings-bg-row__body { grid-column: 1; grid-row: 1; }
+.settings-bg-row--reordering > .settings-bg-row__drag-handle,
+.settings-bg-row--reordering > .settings-bg-row__drag-spacer { grid-column: 2; grid-row: 1; }
 
 .settings-bg-list--committing .settings-bg-row {
   transition: none;
@@ -174,7 +179,7 @@
   place-items: center;
   border: 0;
   border-radius: 0;
-  padding: 0 0 0 4px;
+  padding: 0;
   color: color-mix(in srgb, var(--muted) 72%, transparent);
   background: transparent;
   font: inherit;
@@ -213,11 +218,21 @@
 /* The whole row opens the provider page. */
 .settings-provider-summary {
   width: 100%;
-  min-height: 64px;
-  display: flex;
+  /* The height of the other icon rows (see .settings-item--icon-row). */
+  min-height: 66px;
+  /* Icon | text | usage figure. The title, "Background: ..." and the figure
+     are grid items of the button itself (the copy and the meter are
+     display: contents), so the figure shares the Background line and the
+     bar spans the text and figure columns underneath. */
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  /* title and Background line; the usage bar is an implicit third row, so the
+     icon (centred across the explicit rows by the theme) stays beside the text */
+  grid-template-rows: auto auto;
   align-items: center;
-  gap: 12px;
-  padding: 11px 16px 11px 2px;
+  column-gap: 12px;
+  row-gap: 2px;
+  padding: 12px 16px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -236,6 +251,8 @@
 }
 
 .settings-provider-summary__icon {
+  grid-column: 1;
+  grid-row: 1 / span 2;
   width: 34px;
   height: 34px;
   display: grid;
@@ -246,13 +263,14 @@
 }
 
 .settings-provider-summary__copy {
-  display: grid;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
+  display: contents;
   font-size: 14px;
   font-weight: 500;
 }
+.settings-provider-summary__copy > span { grid-column: 2 / 4; grid-row: 1; min-width: 0; align-self: end; }
+.settings-provider-summary__copy > small { grid-column: 2; grid-row: 2; min-width: 0; align-self: baseline; }
+/* The connect prompt of a provider that is not signed in. */
+.settings-provider-summary > .settings-badge { grid-column: 3; grid-row: 1 / span 2; }
 
 .settings-provider-summary__copy small {
   display: block;
@@ -340,26 +358,8 @@
   .settings-group__aside { flex: 1 1 100%; justify-content: space-between; }
 }
 
-/* Phones and narrow panes: the usage meter moves under the provider's name so
-   the background model it runs gets the full width instead of being cut off. */
-@container settings (max-width: 480px) {
-  .settings-provider-summary {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas: "icon copy trail" ". meter meter";
-    column-gap: 10px;
-    row-gap: 8px;
-    padding-right: 14px;
-  }
-  /* The icon spans both rows and sits in their middle, like the drag handle
-     beside it and the Accounts avatars; on the first row alone it lined up
-     with the title and looked misaligned against the centred handle. */
-  .settings-provider-summary__icon { grid-column: 1; grid-row: 1 / -1; align-self: center; width: 32px; height: 32px; }
-  .settings-provider-summary__copy { grid-area: copy; }
-  .settings-provider-summary > .settings-badge { grid-area: trail; }
-  .settings-provider-summary > .settings-meter--compact { grid-area: meter; width: 100%; }
-  .settings-provider-summary > .settings-meter--compact .settings-meter__label { justify-content: space-between; }
-}
+@media (min-width: 1024px) { .settings-provider-summary { min-height: 71px; } }
+@container settings (max-width: 400px) { .settings-provider-summary { padding: 12px 14px; } }
 
 /* At the 280px pane minimum the outer/section padding eats too much of the
    usable width, so trim it and let the space-between rows wrap rather than

@@ -16,6 +16,7 @@ import {
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { CheckIcon } from './WalkthroughIcons.jsx'
 import { returningHandle } from './returningOwner.js'
+import Button from '../ui/Button.jsx'
 
 /* The owner's profile: { loading, error, identity, avatarUrl, editing, returning, claim, uploadAvatar, signedIn }.
    It reads and writes the same validated account Settings › Möbius shows (mobiusAccountQueries), so the two
@@ -77,16 +78,16 @@ function SignInChoices({ onSignedIn }) {
   const label = (provider, text) => (pending === provider ? 'Waiting for sign-in…' : text)
   return <>
     <div className="wt-profile__providers">
-      <button type="button" className="wt-btn wt-btn--primary" onClick={() => signIn.begin('google')} disabled={Boolean(pending)}>
+      <Button size="lg" className="wt-btn" onClick={() => signIn.begin('google')} disabled={Boolean(pending)}>
         <span className="wt-btn__brand" aria-hidden="true"><GoogleMark size={16} /></span>{label('google', 'Continue with Google')}
-      </button>
-      <button type="button" className="wt-btn" onClick={() => signIn.begin('apple')} disabled={Boolean(pending)}>
+      </Button>
+      <Button variant="outline" size="lg" className="wt-btn" onClick={() => signIn.begin('apple')} disabled={Boolean(pending)}>
         <AppleMark size={16} />{label('apple', 'Continue with Apple')}
-      </button>
+      </Button>
     </div>
     {signIn.error && <p className="wt-error" role="alert">{signIn.error}</p>}
     {(waiting || signIn.canRetry || pending === 'complete') && <div className="wt-profile__actions wt-profile__actions--center">
-      {signIn.canRetry && <button type="button" className="wt-btn wt-btn--primary" onClick={signIn.retry} disabled={Boolean(pending)}>Finish signing in</button>}
+      {signIn.canRetry && <Button size="lg" className="wt-btn" onClick={signIn.retry} disabled={Boolean(pending)}>Finish signing in</Button>}
       {pending === 'complete' ? <span className="wt-profile__fine" role="status">Finishing sign-in…</span>
         : <button type="button" className="wt-link" onClick={signIn.cancel}>Cancel</button>}
     </div>}
@@ -168,8 +169,8 @@ export default function WalkthroughProfile({ controller }) {
         </div>
         <p id="wt-handle-hint" className="wt-profile__fine">Use 3 to 30 letters or numbers, with hyphens only between them. We’ll tell you if it is taken.</p>
         <div className="wt-profile__actions">
-          <button type="submit" className="wt-btn wt-btn--primary" disabled={!valid || saving}>{saving ? 'Claiming…' : 'Claim handle'}</button>
-          {handle && <button type="button" className="wt-btn" onClick={() => { setEditing(false); setError('') }}>Cancel</button>}
+          <Button size="lg" className="wt-btn" type="submit" disabled={!valid || saving}>{saving ? 'Claiming…' : 'Claim handle'}</Button>
+          {handle && <Button variant="outline" size="lg" className="wt-btn" onClick={() => { setEditing(false); setError('') }}>Cancel</Button>}
         </div>
       </form> : <div className="wt-claimed" role="status">
         <span className="wt-claimed__badge" aria-hidden="true"><CheckIcon size={14} /></span>

@@ -1536,6 +1536,9 @@ useEffect(() => {
   app-defined group. Pair it with a scope-specific `persist` key when the app
   wants one remembered chat per domain object, such as one chat per workout
   session.
+- `picker: false` hides the normal model and effort controls. If the server
+  requires a fresh app model choice, the embedded chat offers only that
+  provider's models. The draft stays editable until the user sends it again.
 - **A chat's provider is create-only.** The helper's resume PATCH deliberately
   omits provider changes. Give each provider its own persist key (for example,
   `chat_codex.json` and `chat_claude.json`) and remount on selection rather than
