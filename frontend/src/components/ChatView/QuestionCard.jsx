@@ -205,7 +205,7 @@ export function CustomAnswerArea({
         if (!canSubmit) return
         if (isInlineEditorSubmit(e, { isTouchPrimary: isTouchPrimary() })) {
           e.preventDefault()
-          onSubmitShortcut(e.currentTarget.closest('.qcard'))
+          onSubmitShortcut(e.currentTarget.closest('.qcard'), e)
         }
       }}
     />

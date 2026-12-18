@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
+import { saveOwnerRequestDraftChanges } from '../questionDraft.js'
 
 // The owner-requests block: the chat's open requests as one block in the
 // conversation, where they were asked.
@@ -535,6 +536,29 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
   } finally { view.panel.unmount(); server.restore() }
 })
 
+test('a panel saves only the requests it changed, never its stale copy of one another panel saved since', () => {
+  // The chat's own block stays open while an app's answer sheet shows one of
+  // its requests. The block hydrated before the sheet saved a reply to that
+  // request (the sheet's panel saves through the same per-request path).
+  const block = mount([tone, regions])
+  const saved = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+  try {
+    const empty = { drafts: {}, files: [] }
+    saveOwnerRequestDraftChanges('panel-chat', empty, {
+      drafts: { 'r-tone': { revision: 1, text: 'Casual, typed in the app', selected: [] } },
+      files: [{ name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }],
+    })
+    click(option(block.tree(), 'US'))
+    assert.equal(saved().drafts['r-tone'].text, 'Casual, typed in the app')
+    assert.deepEqual(saved().files.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+    // The block's own later edit of that request is still the block's to save.
+    type(block, 'How formal?', 'Formal')
+    assert.equal(saved().drafts['r-tone'].text, 'Formal')
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+  } finally { block.panel.unmount() }
+})
+
 test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {
   localStorage.setItem('qa-draft:panel-chat:owner-requests', JSON.stringify({ version: 1,
     drafts: {
@@ -843,6 +867,67 @@ test('an agent’s "(Recommended)" shows as a tag beside the label; the answer s
       assert.equal(byClass(chosen, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
+})
+
+test('an app’s suggestion only tags its option on its request; nothing is picked or sent until the owner taps', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily' }],
+  }
+  const view = mount([pick, publish])
+  try {
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Copy first (Recommended)', by: 'Planner' } })
+    const tagOf = label => byClass(option(view.tree(), label), 'qcard__opt-tag')[0]?.props.children
+    assert.equal(tagOf('Copy first'), 'Recommended · Suggested by Planner')
+    assert.equal(tagOf('Rewrite lazily'), undefined)
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Rewrite lazily', by: 'Planner' } })
+    assert.equal(tagOf('Rewrite lazily'), 'Suggested by Planner')
+    // Another request's option with the same label is not tagged.
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Publish', by: 'Planner' } })
+    assert.equal(tagOf('Publish'), undefined)
+    assert.equal(option(view.tree(), 'Rewrite lazily').props['aria-checked'], false)
+    assert.equal(submit(view.tree()).props.disabled, true)
+    click(option(view.tree(), 'Rewrite lazily'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['1'] }])
+  } finally { view.panel.unmount() }
+})
+
+test('a surface’s submit gate decides Submit and a reply box’s Enter alike', async () => {
+  const view = mount([tone])
+  try {
+    let counts = false
+    const asked = []
+    const enter = { key: 'Enter' }
+    view.show({ submitGate: event => { asked.push(event === enter ? 'enter' : 'click'); return counts } })
+    type(view, 'How formal?', 'Casual')
+    // Refused either way: nothing is sent, and the reply stays to send.
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual([view.sent, asked], [[], ['enter', 'click']])
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    counts = true
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    await tick()
+    assert.deepEqual(view.sent.map(body => body.answers), [[{ request_id: 'r-tone', revision: 1, text: 'Casual' }]])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply box’s Enter hands its key event to the submit shortcut, for the gate to judge', () => {
+  const shortcuts = []
+  const box = renderHook(CustomAnswerArea, {
+    canSubmit: true, value: 'Casual', onChange: () => {},
+    onSubmitShortcut: (card, event) => shortcuts.push([card, event]),
+  })
+  try {
+    const textarea = elements(box.result.current).find(node => node.type === 'textarea')
+    const card = { id: 'card' }
+    const enter = { key: 'Enter', preventDefault() {}, currentTarget: { closest: () => card } }
+    textarea.props.onKeyDown(enter)
+    assert.deepEqual(shortcuts, [[card, enter]])
+  } finally { box.unmount() }
 })
 
 test('the owner’s own reply is the last row of an entry, numbered after the options', () => {

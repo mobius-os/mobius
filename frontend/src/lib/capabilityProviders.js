@@ -18,6 +18,10 @@ import {
   createLocationTrackingProvider,
   LOCATION_TRACKING,
 } from './locationTrackingProvider.js'
+import {
+  createOwnerRequestAnswerProvider,
+  OWNER_REQUEST_ANSWER,
+} from './ownerRequestAnswer.js'
 
 export const MICROPHONE_CAPTURE = 'media.microphone.capture'
 export const CAMERA_CAPTURE = 'media.camera.capture'
@@ -203,6 +207,7 @@ export function builtInCapabilityProviders(options = {}) {
     [LOCATION_TRACKING]: createLocationTrackingProvider(options.locationTracking),
     [MEDIA_CALL]: createCallProvider(options.call),
     [MICROPHONE_CAPTURE]: createMicrophoneProvider(options.microphone),
+    [OWNER_REQUEST_ANSWER]: createOwnerRequestAnswerProvider(options.ownerRequestAnswer),
     [SPEECH]: createSpeechProvider(options.speech),
     [SPEECH_MODELS]: createSpeechModelsProvider({
       appId: options.deviceAssets?.appId,

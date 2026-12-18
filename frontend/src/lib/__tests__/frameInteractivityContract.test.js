@@ -72,6 +72,16 @@ function allowListAfter(source, marker) {
   return allow[1].split(';').map(entry => entry.trim()).filter(Boolean)
 }
 
+test('a credits payment waits while the owner answers a chat’s request, the sheet still loading included', () => {
+  // Both are modal sheets over the app frame: only one may hold focus and
+  // paint. The answer is pending from the moment the app asks, before the
+  // lazy sheet has loaded, so the payment's predicate keys on that state.
+  const payment = canvas.match(/\{(shownPayment && visible[^(]*)\(\s*<AppCreditsPaymentDialog/)
+  assert.ok(payment, 'the payment sheet is drawn behind one predicate')
+  assert.match(payment[1], /!pendingOwnerAnswer\b/)
+  assert.match(canvas, /\{pendingOwnerAnswer && visible[^(]*\(\s*<Suspense fallback=\{null\}>\s*<OwnerRequestAnswerSheet/)
+})
+
 const appFrameAllow = allowListAfter(canvas, 'data-frame-version={v}')
 
 test('ordinary app frames may open the device share sheet from a tap', () => {
