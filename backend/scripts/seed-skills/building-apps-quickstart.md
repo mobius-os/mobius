@@ -59,10 +59,14 @@ purpose instead of duplicating it:
 Call the `list_apps` tool. It returns compact identities; do not rebuild a
 `curl | python` pipeline or print the full capability payload.
 
-Do not search GitHub or the App Store for a uniquely named personal app.
-Search the wider ecosystem only when the partner asked for something
-installable/shareable, named an existing product, or the request is likely to
-match a shipped app exactly.
+For a general need (a habit tracker, a shared board), call `store_search` with
+the need in plain words before building. When an official app fits, offer it
+instead of building a duplicate; installing still needs the owner's approval.
+`store_search` covers official apps only: when the owner names a community app,
+open the App Store for them with `open_item` rather than installing it yourself.
+Skip the search for a uniquely named personal app, and search the wider
+ecosystem (GitHub) only when the partner asked for something
+installable/shareable or named an existing product.
 
 ### 2. Create the first usable slice
 
