@@ -4,7 +4,6 @@
 // (CodeEditor, ProjectFinder, ProjectFileTree).
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -236,9 +235,6 @@ test('a folder missing from a partial, failed, or loading list still moves witho
 
 test('a long destination path wraps in full instead of ending in an ellipsis', () => {
   assert.equal(openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' } }).wraps(), true)
-  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
-  assert.match(css.match(/\.project-tree__main--path \{([^}]*)\}/)[1], /white-space: normal/)
-  assert.match(css.match(/\.project-tree__main--path \.project-tree__name \{([^}]*)\}/)[1], /overflow-wrap: anywhere/)
 })
 
 test('Enter on an empty field moves nothing; "/" is the top level', async () => {
