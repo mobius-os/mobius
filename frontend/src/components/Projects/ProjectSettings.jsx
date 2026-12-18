@@ -17,6 +17,7 @@ import { roleAllows } from '../../lib/projectMembership.js'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
 import ProjectInstructions, { KNOWLEDGE_COPY } from './ProjectInstructions.jsx'
+import Button from '../ui/Button.jsx'
 import './ProjectSettings.css'
 import './ProjectCollaborationPanel.css'
 
@@ -108,11 +109,11 @@ function GeneralSection({ project, onRename, onDelete }) {
           </span>
           {confirming ? (
             <span className="project-settings__confirm">
-              <button type="button" className="project-settings__button" disabled={deleting} onClick={() => setConfirming(false)}>Cancel</button>
-              <button type="button" className="project-settings__button project-settings__button--danger is-solid" disabled={deleting} onClick={() => void remove()}>{deleting ? 'Deleting…' : 'Delete project'}</button>
+              <Button variant="outline" className="project-settings__button" disabled={deleting} onClick={() => setConfirming(false)}>Cancel</Button>
+              <Button variant="outline" color="danger" className="project-settings__button" disabled={deleting} onClick={() => void remove()}>{deleting ? 'Deleting…' : 'Delete project'}</Button>
             </span>
           ) : (
-            <button type="button" className="project-settings__button project-settings__button--danger" onClick={() => setConfirming(true)}>Delete</button>
+            <Button variant="outline" color="danger" className="project-settings__button" onClick={() => setConfirming(true)}>Delete</Button>
           )}
         </div>
       </div>

@@ -9,7 +9,7 @@ import ConfirmDialog from '../components/ui/ConfirmDialog.jsx'
 let root = null
 let pending = null
 
-export function confirmDialog({ title, message, confirmLabel, cancelLabel, tone } = {}) {
+export function confirmDialog({ title, message, details, confirmLabel, cancelLabel, tone } = {}) {
   if (typeof document === 'undefined') return Promise.resolve(false)
   if (!root) {
     const host = document.createElement('div')
@@ -27,6 +27,12 @@ export function confirmDialog({ title, message, confirmLabel, cancelLabel, tone 
       resolve(value)
     }
     pending = answer
-    root.render(createElement(ConfirmDialog, { title, message, confirmLabel, cancelLabel, tone, onAnswer: answer }))
+    root.render(createElement(ConfirmDialog, { title, message, details, confirmLabel, cancelLabel, tone, onAnswer: answer }))
   })
+}
+
+// Withdraw the question still open, as if cancelled: for a page whose subject
+// went away while it was asking (a session that ended under it).
+export function cancelConfirmDialog() {
+  pending?.(false)
 }

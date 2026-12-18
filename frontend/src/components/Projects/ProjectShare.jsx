@@ -4,7 +4,11 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
-import { confirmDialog } from '../../lib/confirmDialog.js'
+import { cancelConfirmDialog, confirmDialog } from '../../lib/confirmDialog.js'
+import {
+  adoptRenewedToken, enterGuestSession, forgetGuestSession, guestSession, inviteDigest, openGuestSession,
+  projectForInvite, RENEW_CHECK_MS, renewalDue,
+} from '../../lib/projectGuestSession.js'
 import {
   endGuestFileDrafts, forgetGuestFileDrafts, guestDraftSession, guestFileTextToCopy,
 } from '../../lib/projectFileDrafts.js'
@@ -24,31 +28,79 @@ function routeProjectId() {
   }
 }
 
-function sessionKey(projectId) {
-  return `mobius:project-session:${projectId}`
-}
-
-// The session is over in this tab: its pass goes, returned (or '') so the end
-// screen can tell which session's text is left.
-function dropSessionPass(projectId) {
-  let token = ''
-  try {
-    token = sessionStorage.getItem(sessionKey(projectId)) || ''
-    sessionStorage.removeItem(sessionKey(projectId))
-  } catch { /* ignore */ }
-  return token
-}
-
 // A member's own Möbius opens their accepted project as
-// `/shared/project/<id>#access=<token>`. Move that pass into this tab's
-// session at once so it leaves the address bar and history.
+// `/shared/project/<id>#access=<token>`. Keep that pass at once so it
+// leaves the address bar and history; this tab works with it whether or not
+// the browser could keep it. '' when none was handed over.
 function adoptHandedAccess(projectId) {
   try {
     const match = /^#access=([A-Za-z0-9._-]{20,4096})$/.exec(window.location.hash)
-    if (!projectId || !match) return
-    sessionStorage.setItem(sessionKey(projectId), match[1])
+    if (!projectId || !match) return ''
+    enterGuestSession(projectId, { token: match[1] })
     window.history.replaceState(null, '', window.location.pathname + window.location.search)
-  } catch { /* the tab falls back to the ordinary expired-session screen */ }
+    return match[1]
+  } catch {
+    return ''
+  }
+}
+
+// What renewing the pass came to: `{ token }`, a fresh one while the
+// membership lasts; `{ ended: true }` once the session has ended (the request
+// layer has then reported it); or `{}` when the owner's Möbius gave no usable
+// answer in time, and the pass in hand goes on working.
+async function renewal(projectId) {
+  try {
+    const response = await api.projects.renewMemberAccess(projectId)
+    const fresh = response.ok ? (await response.json())?.access_token : ''
+    return typeof fresh === 'string' && fresh ? { token: fresh } : {}
+  } catch (cause) {
+    return cause?.message === 'EMBED_AUTH_EXPIRED' ? { ended: true } : {}
+  }
+}
+
+// How one attempt to leave with the pass `pass` holds ended: 'left' once
+// the owner's Möbius confirms the membership ended; 'ended' when it refused
+// this pass, as it does after an earlier attempt whose answer was lost (the
+// request layer has then reported that the session ended); 'replaced' when
+// it refused the pass sent and the page has renewed it since, so only the
+// current pass can answer; 'unknown' otherwise (no answer in time, or a
+// refusal that does not show the pass was replaced), so the membership may
+// or may not have ended.
+async function leaveOutcome(pass) {
+  const sent = pass.current.token
+  try {
+    const response = await api.projects.leaveProject(pass.current.projectId)
+    if (response.ok) return 'left'
+    const renewed = !!pass.current.token && pass.current.token !== sent
+    return response.status === 401 && renewed ? 'replaced' : 'unknown'
+  } catch (cause) {
+    return cause?.message === 'EMBED_AUTH_EXPIRED' ? 'ended' : 'unknown'
+  }
+}
+
+// The pass a tab works with: it renews, forgets or leaves only that one.
+// `renewedAt` is when it was issued or last renewed (0: not known), and
+// `triedAt` when renewing it was last attempted.
+function holdPass(pass, projectId, token, renewedAt = 0) {
+  pass.current = { projectId, token, renewedAt, triedAt: 0 }
+  setEphemeralAuthSession(token, null)
+}
+
+// The session is over (ended, or left): an answer still on its way for the
+// pass, a renewal's or Leave's, finds no pass to go on with.
+function endPass(pass) {
+  pass.current = { ...pass.current, token: '' }
+}
+
+// Renew the pass a tab holds; true once the session has ended.
+async function renewHeldPass(pass) {
+  const held = pass.current
+  held.triedAt = Date.now()
+  const outcome = await renewal(held.projectId)
+  if (outcome.token && pass.current === held) {
+    holdPass(pass, held.projectId, adoptRenewedToken(held.projectId, held.token, outcome.token), Date.now())
+  }
+  return !!outcome.ended
 }
 
 // The text a guest still has unsaved as their session ends: what the open
@@ -69,9 +121,9 @@ function endedKey(projectId) {
   return `mobius:project-ended:${projectId}`
 }
 
-// The guest's session (its access `token`, '' when unknown) ended: the text
+// The guest's session (its pass `token`, '' when unknown) ended: the text
 // to copy. Written here, once, rather than by the editors, which stop
-// writing as their access ends.
+// writing as their access ends. A renewed pass is the same session.
 function endSession(projectId, token) {
   const session = token ? guestDraftSession(token) : null
   const open = unsavedTextSnapshot()
@@ -133,7 +185,8 @@ export function UnsavedTextToCopy({ drafts, onDone }) {
 }
 
 export default function ProjectShare() {
-  const initialProjectId = routeProjectId()
+  // Read once: the page rewrites its own address as it opens a project.
+  const [initialProjectId] = useState(routeProjectId)
   const [phase, setPhase] = useState('boot')
   const [projectId, setProjectId] = useState(initialProjectId)
   const [projectSeed, setProjectSeed] = useState(null)
@@ -143,44 +196,84 @@ export default function ProjectShare() {
   // Unsaved text the guest had typed when their session ended: the end
   // screen shows it to copy, with no project data or access.
   const [leftBehind, setLeftBehind] = useState([])
+  // Whether that text was taken: once, before the project's screen goes,
+  // while its editors still hold it. Every request that meets the ended
+  // session reports it, and a later report comes after the screen is gone.
+  const tookLeftBehind = useRef(false)
+  // The pass this tab works with (`holdPass`).
+  const pass = useRef({ projectId: '', token: '', renewedAt: 0, triedAt: 0 })
+  const leaving = useRef(false)
 
   useEffect(() => {
-    if (initialProjectId) {
-      adoptHandedAccess(initialProjectId)
-      let token = ''
-      try { token = sessionStorage.getItem(sessionKey(initialProjectId)) || '' } catch { /* ignore */ }
-      if (token) {
-        setEphemeralAuthSession(token, null)
-        setPhase('workspace')
+    let cancelled = false
+    async function open() {
+      let id = initialProjectId
+      let chosen = ''
+      if (id) {
+        chosen = adoptHandedAccess(id)
       } else {
-        // The ended session's text outlives a reload of the end screen.
-        setLeftBehind(endedSessionText(initialProjectId))
-        setPhase('expired')
+        // The invitation works once: opened again in the browser that
+        // used it, it returns to its project.
+        const secret = window.location.hash.replace(/^#/, '')
+        id = secret ? projectForInvite(await inviteDigest(secret)) : ''
+        if (cancelled) return
+        if (!id) { setPhase('invite'); return }
+        window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(id)}`)
+        setProjectId(id)
+        chosen = guestSession(id)?.token || ''
       }
-    } else {
-      setPhase('invite')
+      const token = openGuestSession(id, chosen)
+      if (!token) {
+        // The ended session's text outlives a reload of the end screen.
+        setLeftBehind(endedSessionText(id))
+        setPhase('expired')
+        return
+      }
+      holdPass(pass, id, token)
+      if (await renewHeldPass(pass) || cancelled) return
+      setPhase('workspace')
     }
+    void open()
     releaseSplash()
+    return () => { cancelled = true }
   }, [initialProjectId])
 
-  // Taken before the project's screen goes, while its editors still hold
-  // their text, and only once: every request that meets the ended session
-  // reports it, and a later report comes after the screen is gone.
-  const endedRef = useRef(false)
-  function end() {
-    if (endedRef.current) return
-    endedRef.current = true
-    setLeftBehind(endSession(projectId, projectId ? dropSessionPass(projectId) : ''))
-    setPhase('expired')
-  }
-  const endRef = useRef(end)
-  endRef.current = end
+  useEffect(() => {
+    if (phase !== 'workspace') return undefined
+    let renewing = false
+    async function refresh() {
+      if (renewing || document.visibilityState === 'hidden' || !renewalDue(pass.current, Date.now())) return
+      renewing = true
+      await renewHeldPass(pass)
+      renewing = false
+    }
+    const timer = window.setInterval(refresh, RENEW_CHECK_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [phase])
 
   useEffect(() => {
-    const expired = () => endRef.current()
+    const expired = () => {
+      const { projectId: id, token } = pass.current
+      forgetGuestSession(id, token)
+      endPass(pass)
+      // A Leave still asking has nothing left to ask about.
+      if (leaving.current) cancelConfirmDialog()
+      takeLeftBehind(id, token)
+      setPhase('expired')
+    }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
   }, [])
+
+  function takeLeftBehind(id, token) {
+    if (tookLeftBehind.current) return
+    tookLeftBehind.current = true
+    setLeftBehind(endSession(id, token))
+  }
 
   // The unsaved text lives only in this tab now: closing or reloading it asks.
   const holdingText = leftBehind.length > 0
@@ -201,8 +294,8 @@ export default function ProjectShare() {
       const payload = await jsonOrThrow(await api.projects.redeemInvite({
         invite: secret, display_name: name,
       }), 'Invitation failed:')
-      setEphemeralAuthSession(payload.access_token, null)
-      try { sessionStorage.setItem(sessionKey(payload.project.id), payload.access_token) } catch { /* tab remains usable */ }
+      enterGuestSession(payload.project.id, { token: payload.access_token, invite: await inviteDigest(secret) })
+      holdPass(pass, payload.project.id, payload.access_token, Date.now())
       setProjectId(payload.project.id)
       setProjectSeed(payload.project)
       window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(payload.project.id)}`)
@@ -212,16 +305,42 @@ export default function ProjectShare() {
     } finally { setJoining(false) }
   }
 
-  // An invitation opens once, so leaving asks first.
+  // An invitation opens once, so leaving asks first. Leaving ends the
+  // membership on the owner's Möbius, not only in this browser: the guest
+  // stays signed in until it confirms, and one Leave runs at a time.
   async function leave() {
-    if (!(await confirmDialog({
-      title: 'Leave this project?',
-      message: 'You’ll need a new invitation to come back.',
-      confirmLabel: 'Leave',
-      tone: 'danger',
-    }))) return
-    end()
-    clearEphemeralAuthSession()
+    if (leaving.current) return
+    leaving.current = true
+    try {
+      if (!(await confirmDialog({
+        title: 'Leave this project?',
+        message: 'You’ll need a new invitation to come back. Chats you haven’t shared are deleted.',
+        confirmLabel: 'Leave',
+        tone: 'danger',
+      }))) return
+      const id = pass.current.projectId
+      for (;;) {
+        const outcome = await leaveOutcome(pass)
+        if (outcome === 'left') break
+        // The session ended while leaving waited: the end screen says so.
+        if (outcome === 'ended' || !pass.current.token) return
+        if (outcome === 'replaced') continue
+        if (!(await confirmDialog({
+          title: 'Couldn’t confirm you left',
+          message: 'You’re still signed in here. Check your connection and try again.',
+          confirmLabel: 'Try again',
+        })) || !pass.current.token) return
+      }
+      // The pass held now: a renewal may have replaced it while leaving.
+      const token = pass.current.token
+      forgetGuestSession(id, token)
+      endPass(pass)
+      takeLeftBehind(id, token)
+      clearEphemeralAuthSession()
+      setPhase('left')
+    } finally {
+      leaving.current = false
+    }
   }
 
   if (phase === 'boot') return <div className="project-share project-share--center" aria-busy="true" />
@@ -241,11 +360,11 @@ export default function ProjectShare() {
       </section>
     </main>
   )
-  if (phase === 'expired') return (
+  if (phase === 'expired' || phase === 'left') return (
     <main className="project-share project-share--center">
       <section className="project-share__join" role="alert">
         <span className="project-share__mark"><Users size={22} /></span>
-        <p>Project access</p><h1>This session has ended</h1>
+        <p>Project access</p><h1>{phase === 'left' ? 'You left this project' : 'This session has ended'}</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
       {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetEndedSession(projectId); setLeftBehind([]) }} />}

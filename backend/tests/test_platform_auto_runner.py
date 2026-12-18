@@ -68,7 +68,12 @@ def world(tmp_path, monkeypatch):
     calls.append(("notify", run["outcome"]))
 
   monkeypatch.setattr(runner.platform_activation, "deployment_kind", lambda: "self_hosted")
-  monkeypatch.setattr(runner.platform_update, "check_for_updates", lambda **_: state["status"])
+  # The check and the review agree on whether a release is offered unless a
+  # test says otherwise.
+  monkeypatch.setattr(
+    runner.platform_update, "check_for_updates",
+    lambda **_: {"available": state["preview"]["available"], **state["status"]},
+  )
   monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
   monkeypatch.setattr(runner.platform_update, "platform_update_preview", lambda **_: state["preview"])
   # Release ancestry: a release carries itself, and the (ancestor, descendant)
@@ -174,6 +179,37 @@ def test_restart_is_postponed_after_two_quiet_hours_never_come(world):
   assert result.outcome == "restart_postponed" and result.pending is None
 
 
+@pytest.mark.parametrize("unfinished", [
+  None,
+  {"stage": "resolve", "action": "replace", "target_sha": PLAN["target_sha"]},
+  {"stage": "settling", "action": "none", "target_sha": PLAN["target_sha"]},
+  {"stage": "finish", "action": "replace", "target_sha": PLAN["target_sha"]},
+  {"stage": "finish", "action": "restart", "target_sha": "3" * 40},
+])
+def test_waiting_restart_does_not_start_a_different_step(world, unfinished):
+  state, calls = world
+  state["status"] = _status(needs_restart=True, installed_release_sha="3" * 40,
+                            unfinished_update=unfinished)
+  pending = record.pending_step("restart", PLAN["target_sha"], "original")
+  record.write_state({"schedule": _schedule(), "pending": pending})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert ("restart",) not in calls
+
+
+def test_waiting_restart_accepts_the_matching_prepared_release(world):
+  state, _ = world
+  state["status"] = _status(installed_release_sha=PLAN["current_sha"], unfinished_update={
+    "stage": "finish", "action": "restart", "target_sha": PLAN["target_sha"],
+  })
+  assert _advance(record.pending_step("restart", PLAN["target_sha"])).pending["stage"] == "restarting"
+
+
 def test_quiet_chats_start_the_restart(world):
   state, calls = world
   state["status"] = _status(needs_restart=True)
@@ -217,6 +253,29 @@ def test_tick_runs_a_due_time_once_and_notifies_its_outcome(world, monkeypatch):
   assert saved["last_run"]["outcome"] == "checks_failed"
   assert saved["last_handled"] is not None
   assert ("notify", "checks_failed") in calls
+
+
+@pytest.mark.parametrize("change", ["disable", "reschedule", "handled"])
+def test_tick_drops_a_slot_superseded_before_claim(world, monkeypatch, change):
+  _, calls = world
+  record.write_state({"schedule": _schedule(), "last_handled": None})
+  slot = record.now() - timedelta(minutes=1)
+  saved = {}
+
+  def due(*_):
+    # The tick has read the old schedule but has not yet claimed the slot.
+    if change == "handled":
+      record.update_state(lambda state: state.update(last_handled=record.iso(slot)))
+    else:
+      record.save_schedule(_schedule(enabled=change != "disable", time="09:30"))
+    saved.update(record.read_state())
+    return slot
+
+  monkeypatch.setattr(runner, "due_slot", due)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state() == saved
+  assert calls == []
 
 
 def test_saving_a_time_already_past_today_does_not_start_a_run(world):
@@ -281,6 +340,34 @@ def test_turning_the_schedule_off_hands_a_waiting_restart_back(world):
   assert ("restart",) not in calls and not any(call[0] == "notify" for call in calls)
 
 
+def test_turning_off_during_the_quiet_check_prevents_restart(world, monkeypatch):
+  state, calls = world
+  state["status"] = _status(needs_restart=True)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", PLAN["target_sha"])})
+
+  def disable():
+    record.save_schedule(_schedule(enabled=False))
+
+  monkeypatch.setattr(runner.restart_util, "validate_restart_source", disable)
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert not saved["schedule"].enabled
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert calls == []
+
+
+def test_turning_off_does_not_cancel_observation_of_a_started_restart(world):
+  _, calls = world
+  pending = record.pending_step("restarting", PLAN["target_sha"])
+  record.write_state({"schedule": _schedule(enabled=False), "pending": pending})
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["pending"] == pending
+  assert calls == []
+
+
 def test_a_schedule_saved_during_a_run_is_not_lost(world, monkeypatch):
   state, calls = world
   record.write_state({"schedule": AutoUpdateSchedule(enabled=True), "last_handled": None})
@@ -320,6 +407,55 @@ def test_a_postponed_in_place_restart_is_retried_at_the_next_run(world):
   result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
 
   assert result.pending["stage"] == "restart"
+
+
+def test_an_owed_restart_is_retried_while_a_work_branch_is_checked_out(world, monkeypatch):
+  """The review refuses a work branch, but a restart swaps no source: the
+  retry of a restart owed for an installed release must not depend on it."""
+  state, _ = world
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.outcome is None and result.pending["stage"] == "restart"
+
+
+def test_restart_only_activation_on_a_work_branch_is_still_no_update(world, monkeypatch):
+  """Nothing offered and no restart owed to this schedule: the run reports no
+  update, as it did before the review refused a work branch."""
+  state, calls = world
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = _run()
+
+  assert result.outcome == "no_update" and result.pending is None
+  assert not any(call[0] == "notify" for call in calls)
+
+
+def test_an_offered_release_is_still_reviewed_before_an_owed_restart(world, monkeypatch):
+  state, _ = world
+  state["status"] = _status(state="update_available", available=True, needs_restart=True)
+
+  def refuses(**_):
+    raise runner.platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(runner.platform_update, "platform_update_preview", refuses)
+
+  result = asyncio.run(runner.run_update(_Session, AutoUpdateSchedule(enabled=True), "2" * 40))
+
+  assert result.outcome == "failed" and result.detail == "platform_source_off_main"
 
 
 def test_settings_reads_each_outcome_in_words(world):
@@ -389,6 +525,19 @@ def test_an_agent_prepared_container_update_is_replaced(world, monkeypatch):
 
   assert len(rebuilds) == 1
   assert result.pending["stage"] == "container" and result.pending["chat_id"] == "resolver-chat"
+
+
+@pytest.mark.parametrize("action", ["restart", "replace"])
+def test_agent_wait_does_not_finish_another_release(world, monkeypatch, action):
+  rebuilds = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  state, _ = world
+  state["status"] = _status(unfinished_update={**_PREPARED_REPLACE, "action": action})
+  pending = record.pending_step("agent", "3" * 40, "original")
+  result = asyncio.run(runner.advance_pending(_OwnerSession, {"schedule": _schedule(), "pending": pending}))
+
+  assert rebuilds == []
+  assert result == runner.RunResult("needs_help", "3" * 40, "original")
 
 
 def _stopped_for_owner(outcome: str) -> dict:
