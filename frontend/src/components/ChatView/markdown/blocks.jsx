@@ -154,7 +154,11 @@ export function CodeBlock({ token }) {
 
 /** A table that cannot fit even with wrapped cells scrolls sideways behind a
  * drawn bar. Native scrollbars cannot carry it: the shell hides them, and
- * iOS WebKit never paints styled ones in a page (WebKit bug 198858). */
+ * iOS WebKit never paints styled ones in a page (WebKit bug 198858). Since it
+ * scrolls anyway, it also gets SCROLLING_TABLE, which gives its prose back a
+ * readable width instead of wrapping it to the longest word (markdown.css). */
+const SCROLLING_TABLE = 'md-table-wrap--scrolls'
+
 function useTableScrollbar() {
   const scrollRef = useRef(null)
   const thumbRef = useRef(null)
@@ -170,11 +174,24 @@ function useTableScrollbar() {
     thumb.style.transform = `translateX(${offsetPercent}%)`
   }
 
-  useEffect(() => {
+  // Before paint, so a table that cannot fit is never first drawn squeezed.
+  useLayoutEffect(() => {
     const scroller = scrollRef.current
     if (!scroller || typeof ResizeObserver === 'undefined') return undefined
     const measure = () => {
+      // Whether the table fits is a question for the wrapping layout, so a
+      // widened table is measured without its readable width, which goes
+      // straight back with any scroll position the narrower table clamped.
+      // A changed answer reaches the class by a render: resizing the table in
+      // this callback would resize the observed scroller in the same loop.
+      const widened = scroller.classList.contains(SCROLLING_TABLE)
+      const scrollLeft = scroller.scrollLeft
+      scroller.classList.remove(SCROLLING_TABLE)
       setOverflowing(scroller.scrollWidth > scroller.clientWidth + 1)
+      if (widened) {
+        scroller.classList.add(SCROLLING_TABLE)
+        scroller.scrollLeft = scrollLeft
+      }
       sync()
     }
     const observer = new ResizeObserver(measure)
@@ -204,7 +221,11 @@ export function Table({ token, onInternalNav, mediaDimensions }) {
   const bar = useTableScrollbar()
   return (
     <div className="md-table-frame">
-      <div className="md-table-wrap" ref={bar.scrollRef} onScroll={bar.sync}>
+      <div
+        className={bar.overflowing ? `md-table-wrap ${SCROLLING_TABLE}` : 'md-table-wrap'}
+        ref={bar.scrollRef}
+        onScroll={bar.sync}
+      >
         <table className="md-table">
           <thead>
             <tr>

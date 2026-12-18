@@ -199,6 +199,14 @@
   min-width: min-content;
 }
 
+/* A table that cannot fit even with its prose wrapped to the longest word
+   scrolls anyway, so its cells take their natural width up to the 32ch cap
+   rather than one or two words per line (useTableScrollbar sets the class). */
+.md-table-wrap--scrolls .md-table,
+.md-table-wrap--scrolls .md-table-cell {
+  width: max-content;
+}
+
 /* Prose wraps, but ids, versions and commands in code spans stay whole; a
    column of them widens the table and the drawn bar takes over. */
 .md-table .md-inline-code {
