@@ -350,6 +350,41 @@ def test_keeping_a_version_again_restarts_its_grace(client, auth):
   assert project_versions.read(project_id, revision) == b"reused\n"
 
 
+@pytest.mark.parametrize("failure", ["stat", "remove"])
+def test_failed_project_cleanup_is_not_counted_and_does_not_stop_the_sweep(
+  client, tmp_path, monkeypatch, failure,
+):
+  import shutil
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  first = project_versions._project_dir("first")
+  revision = project_versions.keep("first", b"one")
+  project_versions.keep("second", b"two")
+  unreadable = project_versions._blob_path("first", revision)
+  original_stat, original_remove = Path.stat, shutil.rmtree
+
+  def stat(path, **kwargs):
+    if path == unreadable:
+      raise OSError("read failed")
+    return original_stat(path, **kwargs)
+
+  def remove(path, **kwargs):
+    if path == first:
+      if kwargs.get("ignore_errors"):
+        return
+      raise OSError("remove failed")
+    return original_remove(path, **kwargs)
+
+  if failure == "stat":
+    monkeypatch.setattr(Path, "stat", stat)
+  else:
+    monkeypatch.setattr(shutil, "rmtree", remove)
+  now = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  result = project_versions.sweep(now=now)
+  assert result.removed_projects == 1
+  assert first.exists()
+  assert not project_versions._project_dir("second").exists()
+
+
 def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace(client, auth, db):
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"gone\n")
