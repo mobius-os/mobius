@@ -39,6 +39,24 @@ test('Main with no local changes offers the switch and no changes view', () => {
   assert.match(html, /platform-updates__notes"><\/div>/)
 })
 
+test('Version and Local changes are icon rows, and Change opens the same sheet as Update schedule', () => {
+  const html = rows({ view: stable })
+  assert.equal((html.match(/class="settings-item settings-item--icon-row platform-updates__row"/g) || []).length, 2)
+  assert.equal((html.match(/<span class="settings-item__icon" aria-hidden="true"><svg/g) || []).length, 2)
+  assert.match(html, /popover="auto" role="dialog" class="auto-update__panel release-channel__panel" aria-labelledby="([^"]+)"/)
+  const titleId = html.match(/aria-labelledby="([^"]+)"/)[1]
+  assert.ok(html.includes(`<h2 id="${titleId}">Release channel</h2>`))
+  assert.match(html, /aria-label="Close release channel"/)
+  assert.match(html, /aria-label="Dismiss release channel"/)
+  assert.doesNotMatch(html, /auto-update__dim|aria-modal="true"/)
+  // Save fills the sheet's foot, as Save schedule does.
+  assert.match(html, /<div class="auto-update__footer"><button type="submit" class="settings__btn auto-update__save"[^>]*>Save<\/button>/)
+})
+
+test('Change cannot open while Settings is in the background', () => {
+  assert.match(rows({ view: main, active: false }), /<button[^>]*disabled=""[^>]*aria-label="Change release channel"/)
+})
+
 test('Stable at its release shows the version, the changes and a way to view them', () => {
   const html = rows({ view: stable })
   assert.match(text(html), /Version Stable · v0\.0\.2 Change Local changes 3 changes in 5 files View changes/)

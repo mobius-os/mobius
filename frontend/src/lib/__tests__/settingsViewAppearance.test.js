@@ -387,6 +387,17 @@ test('an outline button keeps its quiet hover instead of the filled one', () => 
   assert.ok(outline.index > filled.index, 'the outline hover comes after the filled hover')
 })
 
+test('a tap outside the Update schedule or Release channel sheet only closes it', () => {
+  // Both are popover="auto" sheets; the browser hands the dismissing tap's
+  // click to whatever lies under the ::backdrop unless the guard holds it.
+  for (const name of ['AutomaticUpdatesRows.jsx', 'VersionRows.jsx']) {
+    const src = readFileSync(new URL(`../../components/SettingsView/${name}`, import.meta.url), 'utf8')
+    assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/, name)
+    assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/, name)
+    assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/, name)
+  }
+})
+
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
   const scheduleCss = readFileSync(new URL('../../components/SettingsView/AutomaticUpdates.css', import.meta.url), 'utf8')
   assert.match(scheduleCss, /\.platform-updates\s*\{[^}]*anchor-name:\s*--updates-card;/s)
