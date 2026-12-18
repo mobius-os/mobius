@@ -293,6 +293,11 @@ async def _catch_up_finished(state: dict) -> None:
 
 async def advance_pending(session_factory, state: dict) -> RunResult:
   pending = state["pending"]
+  # Every stage needs an absolute start time to enforce its wait or judge a
+  # restart. A damaged record must not wedge the tick or start a fresh wait.
+  since = parse_time(pending.get("since"))
+  if since is None or since.tzinfo is None:
+    return RunResult("needs_help", pending["target_sha"], pending["chat_id"])
   try:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:

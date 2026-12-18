@@ -157,6 +157,29 @@ def test_another_unfinished_update_is_never_touched(world):
   assert calls == [] and result.outcome == "skipped_unfinished"
 
 
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
+def test_a_pending_step_without_a_usable_clock_hands_back_once(world, stage, since):
+  state, calls = world
+  state["status"] = _status(needs_restart=True, state="conflict")
+  state["running"] = {"busy-chat"}
+  pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
+  if since is None:
+    del pending["since"]
+  else:
+    pending["since"] = since
+  record.write_state({"schedule": _schedule(), "pending": pending})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "needs_help")]
+
+
 def test_restart_waits_while_a_chat_is_working(world):
   state, calls = world
   state["status"] = _status(needs_restart=True)
