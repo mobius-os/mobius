@@ -8393,6 +8393,32 @@ def _bound_remote_project_access(eng) -> None:
     ), {"limit": limit, "remote": True})
 
 
+def _bind_agent_relay_grants_to_invites(eng) -> None:
+  """A model relay grant belongs to the accepted invitation whose membership
+  registered it (``agent_relay``). Grants made before that was kept are bound
+  to their project's latest accepted invitation, the membership a rejoin
+  left current; a grant with none stays unbound, which keeps nothing open.
+  Idempotent: only unbound grants are bound."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if not {"agent_relay_grants", "received_project_invites"} <= tables:
+    return
+  with eng.begin() as conn:
+    if "invite_id" not in {c["name"] for c in inspector.get_columns("agent_relay_grants")}:
+      conn.execute(text("ALTER TABLE agent_relay_grants ADD COLUMN invite_id VARCHAR(64)"))
+    conn.execute(text(
+      "UPDATE agent_relay_grants SET invite_id = ("
+      "SELECT i.id FROM received_project_invites i "
+      "WHERE i.status = 'accepted' AND i.remote_project = :remote "
+      "AND i.from_host = agent_relay_grants.host "
+      "AND i.remote_project_id = agent_relay_grants.remote_project_id "
+      "ORDER BY i.responded_at DESC, i.id DESC LIMIT 1"
+      ") WHERE invite_id IS NULL"
+    ), {"remote": True})
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8556,6 +8582,7 @@ _SCHEMA_MIGRATIONS = (
   ("0135_app_badge_kind", _add_app_badge_kind),
   ("0136_app_runtime_models", _add_app_runtime_models),
   ("0137_bound_remote_project_access", _bound_remote_project_access),
+  ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
 )
 
 

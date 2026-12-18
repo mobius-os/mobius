@@ -40,14 +40,20 @@ def _guest_chat(db, project_id, member):
 # --- the guest's Möbius: grants and tickets ---------------------------------
 
 def _grant(db, secret="s" * 40):
-  """A host's grant, in whose project the owner has just used ``chat-1``."""
-  grant = agent_relay.set_grant_secret(db, "peer.example", "proj-1", secret)
+  """A host's grant under an accepted invitation to its project, in which the
+  owner has just used ``chat-1``."""
+  invite = _accepted_invite(db)
+  grant = agent_relay.set_grant_secret(db, invite, secret)
   db.commit()
-  agent_relay.record_owner_action("peer.example", "proj-1", "chat-1")
+  agent_relay.record_owner_action(invite.id, "chat-1")
   return grant, secret
 
 
-def _accepted_invite(db, remote_project_id="proj-1", host="peer.example", expires_in=None):
+def _invite_of(db, grant):
+  return db.get(models.ReceivedProjectInvite, grant.invite_id)
+
+
+def _accepted_invite(db, remote_project_id="proj-1", host="peer.example", expires_in=None, accepted_ago=None):
   from datetime import timedelta
 
   from app.routes.project_handle_invites import _seal
@@ -61,6 +67,7 @@ def _accepted_invite(db, remote_project_id="proj-1", host="peer.example", expire
     remote_project_id=remote_project_id, access_token_sealed=_seal("tok-" + host),
     access_expires_at=now + (expires_in or timedelta(days=30)),
     received_at=now, expires_at=now + timedelta(days=1),
+    responded_at=now - (accepted_ago or timedelta(0)),
   )
   db.add(row)
   db.commit()
@@ -103,7 +110,7 @@ def test_a_new_secret_keeps_runs_in_progress_going(db):
   grant, first = _grant(db, "a" * 40)
   row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
   db.commit()
-  again = agent_relay.set_grant_secret(db, "peer.example", "proj-1", "b" * 40)
+  again = agent_relay.set_grant_secret(db, _invite_of(db, grant), "b" * 40)
   db.commit()
   assert again.id == grant.id
   assert agent_relay.grant_for_secret(db, "a" * 40) is None
@@ -137,7 +144,6 @@ def test_expired_ticket_is_refused(db):
 
 def test_ticket_route_needs_the_secret(client, db):
   _row, secret = _grant(db)
-  _accepted_invite(db)
   ok = _ask_ticket(client, secret)
   assert ok.status_code == 200, ok.text
   assert ok.json()["ticket"]
@@ -147,8 +153,7 @@ def test_ticket_route_needs_the_secret(client, db):
 def test_a_host_gets_tickets_only_for_a_chat_the_owner_used_lately(client, db):
   from datetime import timedelta
 
-  _grant_row, secret = _grant(db)
-  _accepted_invite(db)
+  grant, secret = _grant(db)
   assert _ask_ticket(client, secret).status_code == 200
   # A chat the owner never acted in, or not lately, runs nothing on their
   # subscription, however the host names the run.
@@ -161,7 +166,7 @@ def test_a_host_gets_tickets_only_for_a_chat_the_owner_used_lately(client, db):
   # acted somewhere in the project lately: the same window, not a way round it.
   assert _ask_ticket(client, secret, chat=None).status_code == 403
   # Acting there again opens it again.
-  agent_relay.record_owner_action("peer.example", "proj-1", "chat-1")
+  agent_relay.record_owner_action(grant.invite_id, "chat-1")
   assert _ask_ticket(client, secret).status_code == 200
   assert _ask_ticket(client, secret, chat=None).status_code == 200
 
@@ -176,7 +181,7 @@ def test_chats_not_acted_in_lately_are_forgotten(db):
     {models.AgentRelayChat.acted_at: now_naive_utc() - agent_relay.ACTION_WINDOW - timedelta(minutes=1)},
   )
   db.commit()
-  agent_relay.record_owner_action("peer.example", "proj-1", "chat-2")
+  agent_relay.record_owner_action(grant.invite_id, "chat-2")
   db.expire_all()
   assert [row.chat_id for row in db.query(models.AgentRelayChat).filter_by(grant_id=grant.id)] == ["chat-2"]
 
@@ -197,7 +202,6 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
 
   monkeypatch.setattr(relay_routes, "_relay", relay)
   _grant_row, secret = _grant(db)
-  _accepted_invite(db)
   ticket = _ask_ticket(client, secret).json()["ticket"]
 
   response = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={
@@ -224,8 +228,8 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
 
 
 def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db):
-  _grant_row, secret = _grant(db)
-  invite = _accepted_invite(db)
+  grant, secret = _grant(db)
+  invite = _invite_of(db, grant)
   invite.access_expires_at = None
   db.commit()
   assert _ask_ticket(client, secret).status_code == 403
@@ -266,7 +270,7 @@ def test_routine_renewal_keeps_the_relay_and_the_owners_recent_chats(client, db)
   from app import remote_project_access
 
   grant, secret = _grant(db)
-  invite = _accepted_invite(db)
+  invite = _invite_of(db, grant)
   remote_project_access.store_token(invite.id, "renewed-token-" + "x" * 20)
   db.expire_all()
   assert agent_relay.grant_for_secret(db, secret).id == grant.id
@@ -300,8 +304,10 @@ def test_being_removed_by_the_host_ends_its_relay(client, db, monkeypatch):
   from app.timeutil import now_naive_utc
 
   _relay_reaches_the_provider(monkeypatch)
-  _grant_row, secret = _grant(db)
-  invite = _accepted_invite(db, expires_in=timedelta(days=5))
+  grant, secret = _grant(db)
+  invite = _invite_of(db, grant)
+  invite.access_expires_at = now_naive_utc() + timedelta(days=5)
+  db.commit()
   ticket = _ask_ticket(client, secret).json()["ticket"]
 
   async def removed(method, url, **_):
@@ -342,8 +348,8 @@ def test_relay_route_refuses_an_unknown_ticket(client):
 
 def test_removing_the_project_stops_the_host_and_its_runs(client, auth, db, monkeypatch):
   _relay_reaches_the_provider(monkeypatch)
-  _grant_row, secret = _grant(db)
-  invite = _accepted_invite(db)
+  grant, secret = _grant(db)
+  invite = _invite_of(db, grant)
   ticket = _ask_ticket(client, secret).json()["ticket"]
   assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 200
 
@@ -386,7 +392,6 @@ def test_a_model_request_counts_itself_off_the_event_loop(client, db, monkeypatc
   # every other request and stream while it waits for the database.
   _relay_reaches_the_provider(monkeypatch)
   _grant_row, secret = _grant(db)
-  _accepted_invite(db)
   ticket = _ask_ticket(client, secret).json()["ticket"]
 
   response, on_loop = _commits_on_the_event_loop(
@@ -399,13 +404,18 @@ def test_a_model_request_counts_itself_off_the_event_loop(client, db, monkeypatc
   assert db.get(models.AgentRelayTicket, ticket).requests == 1
 
 
-def test_removing_one_of_two_invitations_to_a_project_keeps_its_relay(client, auth, db):
-  _grant(db)
-  first = _accepted_invite(db)
-  _accepted_invite(db)
-  assert client.delete(f"/api/project-invites/{first.id}", headers=auth).status_code == 204
+def test_removing_an_earlier_invitation_to_a_project_keeps_the_current_relay(client, auth, db):
+  from datetime import timedelta
+
+  earlier = _accepted_invite(db, accepted_ago=timedelta(days=1))
+  grant, _secret = _grant(db)
+  assert client.delete(f"/api/project-invites/{earlier.id}", headers=auth).status_code == 204
   db.expire_all()
   assert db.query(models.AgentRelayGrant).count() == 1
+  # Removing the invitation that registered it ends it.
+  assert client.delete(f"/api/project-invites/{grant.invite_id}", headers=auth).status_code == 204
+  db.expire_all()
+  assert db.query(models.AgentRelayGrant).count() == 0
 
 
 def test_expired_access_stops_the_host_and_its_runs(client, db, monkeypatch):
@@ -414,8 +424,8 @@ def test_expired_access_stops_the_host_and_its_runs(client, db, monkeypatch):
   from app.timeutil import now_naive_utc
 
   _relay_reaches_the_provider(monkeypatch)
-  _grant_row, secret = _grant(db)
-  invite = _accepted_invite(db)
+  grant, secret = _grant(db)
+  invite = _invite_of(db, grant)
   ticket = _ask_ticket(client, secret).json()["ticket"]
 
   invite.access_expires_at = now_naive_utc() - timedelta(minutes=1)
@@ -426,9 +436,14 @@ def test_expired_access_stops_the_host_and_its_runs(client, db, monkeypatch):
   assert "no longer relays" in refused.json()["error"]["message"]
 
 
-def test_a_grant_without_an_accepted_invitation_is_refused(client, db):
-  _grant_row, secret = _grant(db)
+def test_a_grant_is_current_only_under_the_invitation_that_registered_it(client, db):
+  grant, secret = _grant(db)
+  db.delete(_invite_of(db, grant))
+  # Neither another project's invitation nor another invitation to the same
+  # project keeps it.
   _accepted_invite(db, remote_project_id="another-project")
+  _accepted_invite(db)
+  db.commit()
   assert _ask_ticket(client, secret).status_code == 403
 
 
@@ -658,7 +673,8 @@ def test_register_with_host_sends_the_secret(db, monkeypatch):
     return httpx.Response(200, json={"ok": True})
 
   monkeypatch.setattr(agent_relay, "federation_request", fake)
-  ok = asyncio.run(agent_relay.register_with_host("peer.example", "proj-1", "tok"))
+  invite = _accepted_invite(db)
+  ok = asyncio.run(agent_relay.register_with_host(invite.id, "peer.example", "proj-1", "tok"))
   assert ok is True
   assert seen["url"] == "https://peer.example/api/projects/proj-1/agent-relay"
   assert seen["headers"]["Authorization"] == "Bearer tok"
@@ -675,8 +691,9 @@ def test_register_with_host_records_the_secret_off_the_event_loop(db, monkeypatc
     return httpx.Response(200, json={"ok": True})
 
   monkeypatch.setattr(agent_relay, "federation_request", accepted)
+  invite_id = _accepted_invite(db).id
   ok, on_loop = _commits_on_the_event_loop(
-    lambda: asyncio.run(agent_relay.register_with_host("peer.example", "proj-1", "tok")),
+    lambda: asyncio.run(agent_relay.register_with_host(invite_id, "peer.example", "proj-1", "tok")),
   )
   assert ok is True
   assert on_loop == []
@@ -689,13 +706,13 @@ def test_register_with_host_keeps_the_old_secret_when_the_host_refuses(db, monke
   import httpx
 
 
-  _grant(db, "a" * 40)
+  grant, _secret = _grant(db, "a" * 40)
 
   async def refused(method, url, **_):
     return httpx.Response(503, json={})
 
   monkeypatch.setattr(agent_relay, "federation_request", refused)
-  ok = asyncio.run(agent_relay.register_with_host("peer.example", "proj-1", "tok"))
+  ok = asyncio.run(agent_relay.register_with_host(grant.invite_id, "peer.example", "proj-1", "tok"))
   assert ok is False
   db.expire_all()
   assert agent_relay.grant_for_secret(db, "a" * 40) is not None
@@ -776,7 +793,6 @@ def test_a_host_starts_a_bounded_number_of_runs_at_a_time(db, monkeypatch):
 def test_the_ticket_route_says_when_too_many_runs_started(client, db, monkeypatch):
   monkeypatch.setattr(agent_relay, "MAX_NEW_TICKETS", 1)
   _grant_row, secret = _grant(db)
-  _accepted_invite(db)
   assert _ask_ticket(client, secret).status_code == 200
   assert _ask_ticket(client, secret).status_code == 429
 
@@ -798,7 +814,6 @@ def test_the_host_passes_the_guests_run_limit_on(monkeypatch):
 
 def test_the_guest_says_which_refusal_a_message_lifts(client, db):
   _grant_row, secret = _grant(db)
-  _accepted_invite(db)
   idle = _ask_ticket(client, secret, chat="another-chat")
   assert idle.status_code == 403
   assert idle.json()["detail"]["code"] == agent_relay.OWNER_INACTIVE
@@ -850,33 +865,84 @@ def test_an_unconfirmed_relay_is_registered_later(db, monkeypatch):
   import asyncio
   from datetime import timedelta
 
-  from app.routes.project_handle_invites import _seal
-  from app.timeutil import now_naive_utc
-
-  def invite(remote_project_id, host):
-    row = models.ReceivedProjectInvite(
-      id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
-      from_handle="host", from_host=host,
-      project_name="Shared", status="accepted", remote_project=True,
-      remote_project_id=remote_project_id, access_token_sealed=_seal("tok-" + host),
-      received_at=now_naive_utc(), expires_at=now_naive_utc() + timedelta(days=1),
-    )
-    db.add(row)
-
-  invite("proj-1", "peer.example")
-  invite("proj-2", "other.example")
-  agent_relay.set_grant_secret(db, "other.example", "proj-2", "s" * 40)
+  unconfirmed = _accepted_invite(db, "proj-1", "peer.example")
+  confirmed = _accepted_invite(db, "proj-2", "other.example")
+  agent_relay.set_grant_secret(db, confirmed, "s" * 40)
+  # A relay confirmed only under an earlier invitation to a project the
+  # owner has since rejoined is registered again under the current one.
+  earlier = _accepted_invite(db, "proj-3", "third.example", accepted_ago=timedelta(days=1))
+  agent_relay.set_grant_secret(db, earlier, "e" * 40)
+  rejoined = _accepted_invite(db, "proj-3", "third.example")
   db.commit()
 
   calls = []
 
-  async def register(host, project_id, token):
-    calls.append((host, project_id, token))
+  async def register(invite_id, host, project_id, token):
+    calls.append((invite_id, host, project_id, token))
     return True
 
   monkeypatch.setattr(agent_relay, "register_with_host", register)
   asyncio.run(agent_relay.register_missing())
-  assert calls == [("peer.example", "proj-1", "tok-peer.example")]
+  assert sorted(calls) == sorted([
+    (unconfirmed.id, "peer.example", "proj-1", "tok-peer.example"),
+    (rejoined.id, "third.example", "proj-3", "tok-third.example"),
+  ])
+
+
+def test_a_late_registration_under_an_earlier_invitation_changes_nothing(db, monkeypatch):
+  """An answer the host sent for an earlier membership's registration, arriving
+  after the owner rejoined, neither replaces nor adds a grant: the relay stays
+  the one the current invitation registered."""
+  import asyncio
+  from datetime import timedelta
+
+  import httpx
+
+  earlier = _accepted_invite(db, accepted_ago=timedelta(days=1))
+  grant, secret = _grant(db)
+
+  async def accepted(method, url, **_):
+    return httpx.Response(200, json={"ok": True})
+
+  monkeypatch.setattr(agent_relay, "federation_request", accepted)
+  assert asyncio.run(agent_relay.register_with_host(earlier.id, "peer.example", "proj-1", "tok")) is False
+  db.expire_all()
+  assert [row.id for row in db.query(models.AgentRelayGrant)] == [grant.id]
+  assert agent_relay.grant_for_secret(db, secret).invite_id == grant.invite_id
+
+
+def test_grants_from_before_they_named_their_invitation_are_bound_on_upgrade(db):
+  """A grant made before it was bound to an invitation is bound once, to its
+  project's latest accepted invitation; with none it stays unbound, which
+  keeps nothing open."""
+  from datetime import timedelta
+
+  from app import schema_migrations
+  from app.database import engine
+
+  _accepted_invite(db, accepted_ago=timedelta(days=1))
+  latest = _accepted_invite(db)
+  _accepted_invite(db, remote_project_id="another-project")
+
+  def legacy(project, secret):
+    row = models.AgentRelayGrant(
+      id=str(uuid.uuid4()), host="peer.example", remote_project_id=project,
+      secret_hash=agent_relay._hash(secret),
+    )
+    db.add(row)
+    return row
+
+  bound, orphan = legacy("proj-1", "a" * 40), legacy("gone-project", "b" * 40)
+  db.commit()
+
+  def bind():
+    schema_migrations._bind_agent_relay_grants_to_invites(engine)
+    db.expire_all()
+    return db.get(models.AgentRelayGrant, bound.id).invite_id, db.get(models.AgentRelayGrant, orphan.id).invite_id
+
+  assert bind() == (latest.id, None)
+  # Running again (a retry after a crash) moves nothing.
+  assert bind() == (latest.id, None)
 
 
 def test_a_handle_members_chat_pays_its_own_way(client, auth, db):

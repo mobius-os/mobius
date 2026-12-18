@@ -32,10 +32,11 @@ answered here, never forwarded: the member's runs are paid for by this
 Möbius's own subscription (``agent_relay``), so these are the models they can
 use. For the same reason, an action in the frame that asks for AI work in one
 of the owner's chats (a message, an answer, a condense: ``RUN_ACTIONS``) is
-noted before it is passed on (``agent_relay.record_owner_action``): the host
-may start runs on this Möbius's subscription only in a chat its owner asked
-for one in lately. Anything else, such as reading a chat or pausing its work,
-opens nothing.
+noted, for the invitation the frame opened, before it is passed on
+(``agent_relay.record_owner_action``): the host may start runs on this
+Möbius's subscription only in a chat its owner asked for one in lately, under
+the membership the host's relay belongs to. Anything else, such as reading a
+chat or pausing its work, opens nothing.
 """
 
 from __future__ import annotations
@@ -176,7 +177,7 @@ async def forward_chat_call(invite_id: str, key: str, path: str, request: Reques
   chat_id = _acted_in(request.method, suffix)
   if chat_id:
     # Before the host hears of it: the run it starts asks for its ticket at once.
-    await settled.run_settled(agent_relay.record_owner_action, remote.host, remote.project_id, chat_id)
+    await settled.run_settled(agent_relay.record_owner_action, invite_id, chat_id)
   headers = {name: request.headers[name] for name in _REQUEST_HEADERS if name in request.headers}
   # Pass the body on exactly as it arrives; this Möbius compresses for the
   # browser itself.

@@ -9,13 +9,17 @@ checks a per-run ticket, adds the guest's own login, and calls the provider
 The host proves itself with a relay secret this Möbius generated and gave it
 when the guest accepted the invitation (``routes/project_agent_relay``). The
 secret only asks for a ticket; the ticket is what a model request presents,
-and it is bound to one run, provider and expiry. Both stop working once the
-guest removes the project here or its access runs out (``grant_current``).
+and it is bound to one run, provider and expiry. A grant belongs to the one
+accepted invitation whose membership registered it (``invite_id``): both stop
+working once the guest removes that invitation here or its access runs out
+(``grant_current``), and accepting a newer invitation to the project starts
+over (``drop_grant``).
 
 The host runs the agent, so this Möbius cannot see a run start; it sees its
 own owner act. A ticket is given only within ``ACTION_WINDOW`` of the owner
-acting in one of their chats in that project, as this Möbius passed the action
-on (``record_owner_action``, ``routes/remote_project_chats``): in the chat the
+acting in one of their chats in that project under the grant's invitation, as
+this Möbius passed the action on (``record_owner_action``,
+``routes/remote_project_chats``): in the chat the
 host names, or in any of them when it names none (a host from before chats
 were named). The named chat is only the host's word, so what holds against a
 host that lies is the window: the secret alone does not let it spend the
@@ -35,7 +39,7 @@ from datetime import timedelta
 import httpx
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from app import models, project_guest_chats, settled
 from app.database import SessionLocal
@@ -96,10 +100,10 @@ def grant_for_secret(db: Session, secret: str) -> models.AgentRelayGrant | None:
 
 
 def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
-  """Whether the guest still has the project this grant relays for: an
-  accepted remote-project invitation from that host whose access has not
-  run out. Checked at every use, so removing the project here or losing its
-  access stops the host's runs at once, including those in progress.
+  """Whether the guest still has the membership this grant relays for: its
+  accepted remote-project invitation, whose access has not run out. Checked
+  at every use, so removing the project here or losing its access stops the
+  host's runs at once, including those in progress.
 
   Access with no end is not current: only the host said so. Access kept
   here is clamped to ``MAX_ACCESS`` when it is stored
@@ -108,6 +112,7 @@ def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
   now = now_naive_utc()
   invites = models.ReceivedProjectInvite
   return db.query(invites.id).filter(
+    invites.id == grant.invite_id,
     invites.status == "accepted",
     invites.remote_project.is_(True),
     invites.from_host == grant.host,
@@ -117,17 +122,40 @@ def grant_current(db: Session, grant: models.AgentRelayGrant) -> bool:
   ).first() is not None
 
 
-def forget_grant(db: Session, host: str, remote_project_id: str) -> None:
-  """Drop a host's grant and its tickets once no accepted invitation to that
-  project is left here, so the secret it holds stops working."""
+def _accepted_newest_first(db: Session) -> Query[models.ReceivedProjectInvite]:
+  """Accepted remote-project invitations, the latest accepted first: for a
+  project accepted more than once, the first is the current membership."""
   invites = models.ReceivedProjectInvite
-  if db.query(invites.id).filter(
+  return db.query(invites).filter(
     invites.status == "accepted",
-    invites.from_host == host,
-    invites.remote_project_id == remote_project_id,
-  ).first() is not None:
-    return
-  drop_grant(db, host, remote_project_id)
+    invites.remote_project.is_(True),
+    invites.remote_project_id.isnot(None),
+  ).order_by(invites.responded_at.desc(), invites.id.desc())
+
+
+def _current_invite_id(db: Session, host: str, remote_project_id: str) -> str | None:
+  """The invitation whose membership is current for a host's project."""
+  invites = models.ReceivedProjectInvite
+  row = _accepted_newest_first(db).filter(
+    invites.from_host == host, invites.remote_project_id == remote_project_id,
+  ).first()
+  return row.id if row is not None else None
+
+
+def _drop(db: Session, grants: Query[models.AgentRelayGrant]) -> None:
+  for grant in grants.all():
+    for model in (models.AgentRelayTicket, models.AgentRelayChat):
+      db.query(model).filter(model.grant_id == grant.id).delete(synchronize_session=False)
+    db.delete(grant)
+  db.flush()
+
+
+def forget_grant(db: Session, invite_id: str) -> None:
+  """Drop the grant a removed invitation registered, with its tickets and
+  the chats the owner acted in, so the secret its host holds stops working."""
+  _drop(db, db.query(models.AgentRelayGrant).filter(
+    models.AgentRelayGrant.invite_id == invite_id,
+  ))
 
 
 def drop_grant(db: Session, host: str, remote_project_id: str) -> None:
@@ -135,34 +163,36 @@ def drop_grant(db: Session, host: str, remote_project_id: str) -> None:
   chats the owner acted in. Accepting a new invitation to that project does
   this: nothing the host could do under an earlier membership, which may have
   ended without this Möbius seeing it, carries over. The host relays again
-  only once registered with a fresh secret, and only after the owner acts."""
-  for grant in db.query(models.AgentRelayGrant).filter(
+  only once registered with a fresh secret, and only after the owner acts
+  under the new invitation."""
+  _drop(db, db.query(models.AgentRelayGrant).filter(
     models.AgentRelayGrant.host == host,
     models.AgentRelayGrant.remote_project_id == remote_project_id,
-  ).all():
-    for model in (models.AgentRelayTicket, models.AgentRelayChat):
-      db.query(model).filter(model.grant_id == grant.id).delete(synchronize_session=False)
-    db.delete(grant)
-  db.flush()
+  ))
 
 
 def set_grant_secret(
-  db: Session, host: str, remote_project_id: str, secret: str,
+  db: Session, invite: models.ReceivedProjectInvite, secret: str,
 ) -> models.AgentRelayGrant:
-  """Record the secret a host now holds for one of its projects (kept only as
-  a digest here), making the grant on first use.
+  """Record the secret a host now holds for the project ``invite`` opened
+  (kept only as a digest here), making the grant on first use.
 
-  A new secret replaces the old one on the same grant, so the tickets already
-  given for runs in progress stay valid: only the old secret stops asking for
-  new ones."""
+  A new secret under the same invitation replaces the old one on the same
+  grant, so the tickets already given for runs in progress stay valid: only
+  the old secret stops asking for new ones. A grant another invitation
+  registered is dropped first, as on acceptance."""
+  host, remote_project_id = invite.from_host, str(invite.remote_project_id)
   row = db.query(models.AgentRelayGrant).filter(
     models.AgentRelayGrant.host == host,
     models.AgentRelayGrant.remote_project_id == remote_project_id,
   ).first()
+  if row is not None and row.invite_id != invite.id:
+    drop_grant(db, host, remote_project_id)
+    row = None
   if row is None:
     row = models.AgentRelayGrant(
       id=str(uuid.uuid4()), host=host, remote_project_id=remote_project_id,
-      secret_hash=_hash(secret),
+      invite_id=invite.id, secret_hash=_hash(secret),
     )
     db.add(row)
   else:
@@ -171,14 +201,16 @@ def set_grant_secret(
   return row
 
 
-def record_owner_action(host: str, remote_project_id: str, chat_id: str) -> None:
-  """Note that the owner just acted in one of their chats in a host's
-  project, opening ``ACTION_WINDOW`` for runs there. Nothing to note before
-  the host has this Möbius's relay: it runs none of the owner's turns then."""
+def record_owner_action(invite_id: str, chat_id: str) -> None:
+  """Note that the owner just acted in one of their chats in the project an
+  invitation opened, opening ``ACTION_WINDOW`` for runs there. Only the grant
+  that invitation registered notes it: an action under an earlier
+  invitation to the same project, still open here, opens nothing for a newer
+  membership. Nothing to note before the host has this Möbius's relay: it
+  runs none of the owner's turns then."""
   with SessionLocal() as db:
     grant = db.query(models.AgentRelayGrant).filter(
-      models.AgentRelayGrant.host == host,
-      models.AgentRelayGrant.remote_project_id == remote_project_id,
+      models.AgentRelayGrant.invite_id == invite_id,
     ).first()
     if grant is None:
       return
@@ -261,12 +293,14 @@ def public_url() -> str:
   return (settings.api_base_url or "").rstrip("/")
 
 
-async def register_with_host(host: str, remote_project_id: str, token: str) -> bool:
-  """Tell the host where this Möbius relays, with a fresh secret. Returns
-  whether the host accepted the registration.
+async def register_with_host(invite_id: str, host: str, remote_project_id: str, token: str) -> bool:
+  """Tell the host where this Möbius relays, with a fresh secret, under one
+  accepted invitation's token. Returns whether the secret is now recorded.
 
   The secret is recorded here only once the host has accepted it, so a failed
-  attempt leaves the secret the host already holds working."""
+  attempt leaves the secret the host already holds working; and only while
+  that invitation is still the current one for the project, so a late answer
+  for an earlier membership cannot replace a newer one's grant."""
   secret = secrets.token_urlsafe(32)
   try:
     response = await federation_request(
@@ -280,45 +314,44 @@ async def register_with_host(host: str, remote_project_id: str, token: str) -> b
     return False
   if response.status_code != 200:
     return False
-  await settled.run_settled(_record_secret, host, remote_project_id, secret)
-  return True
+  return await settled.run_settled(_record_secret, invite_id, secret)
 
 
-def _record_secret(host: str, remote_project_id: str, secret: str) -> None:
+def _record_secret(invite_id: str, secret: str) -> bool:
   """Keep the secret a host accepted, in a worker thread: a commit on the
   event loop would stall every other request while it waits."""
   with SessionLocal() as db:
-    set_grant_secret(db, host, remote_project_id, secret)
+    invite = db.get(models.ReceivedProjectInvite, invite_id)
+    # An answer for an earlier membership, or one removed since, keeps nothing.
+    if invite is None or invite.id != _current_invite_id(db, invite.from_host, str(invite.remote_project_id)):
+      return False
+    set_grant_secret(db, invite, secret)
     db.commit()
+    return True
 
 
-def _unregistered() -> list[tuple[str, str, str]]:
-  """Accepted remote projects whose host has not confirmed a relay yet, as
-  (host, project id, access token)."""
+def _unregistered() -> list[tuple[str, str, str, str]]:
+  """Current memberships in remote projects whose host has not confirmed a
+  relay under that invitation yet, as (invitation, host, project id, access
+  token). A grant an earlier invitation registered does not count."""
   with SessionLocal() as db:
-    registered = {
-      (grant.host, grant.remote_project_id)
-      for grant in db.query(models.AgentRelayGrant).all()
-    }
-    rows = db.query(models.ReceivedProjectInvite).filter(
-      models.ReceivedProjectInvite.status == "accepted",
-      models.ReceivedProjectInvite.remote_project.is_(True),
-      models.ReceivedProjectInvite.remote_project_id.isnot(None),
-    ).all()
+    registered = {grant.invite_id for grant in db.query(models.AgentRelayGrant).all()}
+    current: dict[tuple[str, str], models.ReceivedProjectInvite] = {}
+    for row in _accepted_newest_first(db).all():
+      current.setdefault((row.from_host, str(row.remote_project_id)), row)
     due = []
-    for row in rows:
-      key = (row.from_host, str(row.remote_project_id))
+    for (host, project_id), row in current.items():
       token = _unseal(row.access_token_sealed)
-      if key not in registered and token:
-        due.append((*key, token))
+      if row.id not in registered and token:
+        due.append((row.id, host, project_id, token))
     return due
 
 
 async def register_missing() -> None:
   """Register with every host that has not confirmed this Möbius's relay,
   such as one that could not be reached when the invitation was accepted."""
-  for host, project_id, token in await asyncio.to_thread(_unregistered):
-    await register_with_host(host, project_id, token)
+  for invite_id, host, project_id, token in await asyncio.to_thread(_unregistered):
+    await register_with_host(invite_id, host, project_id, token)
 
 
 # --- the host's side: whose subscription carries a guest's run --------------

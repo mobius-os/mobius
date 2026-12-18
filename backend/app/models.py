@@ -1751,6 +1751,11 @@ class AgentRelayGrant(Base):
   id = Column(String(64), primary_key=True)
   host = Column(String(253), nullable=False)
   remote_project_id = Column(String(64), nullable=False)
+  # The accepted invitation (``ReceivedProjectInvite``) whose membership
+  # registered the secret: only it keeps the grant current, and only the
+  # owner's actions under it open runs (``agent_relay``). Migration 0140
+  # binds grants made before it to their project's latest invitation.
+  invite_id = Column(String(64), nullable=True)
   secret_hash = Column(String(64), nullable=False, unique=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
