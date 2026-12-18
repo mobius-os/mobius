@@ -11853,7 +11853,7 @@ def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clon
   elsewhere = platform.parent / "main-elsewhere"
   _git(platform, "worktree", "add", "-q", str(elsewhere), "main")
 
-  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
     pu.prepare_reviewed_update(
       plan_id=pu._update_plan_id(current, target),
       current_sha=current, target_sha=target, repo=platform,
@@ -11862,7 +11862,7 @@ def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clon
   assert _git(platform, "rev-parse", "HEAD").stdout.strip() == current
 
   shutil.rmtree(elsewhere)
-  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
     pu.platform_update_preview(platform)
 
   _git(platform, "worktree", "prune")
@@ -11889,3 +11889,16 @@ def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
 
   assert detail["code"] == "platform_source_off_main"
   assert "main" in detail["message"] and "kept" in detail["message"]
+
+
+def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
+  """A detached served checkout must stay detached: the updater reattaches it
+  and keeps its commits, while a hand-made switch would leave them on no
+  branch. The fix is to free main in the other working copy."""
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_main_held_elsewhere"))
+
+  assert detail["code"] == "platform_main_held_elsewhere"
+  assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
+  assert "free main" in detail["message"] and "switch" not in detail["message"]
