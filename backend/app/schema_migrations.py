@@ -8400,6 +8400,69 @@ def _add_app_source_reviews(eng) -> None:
         ), {"source": str(root), "at": now})
 
 
+def _retire_saved_copy_sessions(eng) -> None:
+  """Never resume or fork provider history that may hold a saved copy's
+  knowledge.
+
+  Before this release a project saved from someone else's shared copy handed
+  its AGENTS.md / CLAUDE.md and skills to every project chat as always-follow
+  instructions, inside the turn text. They are now withheld until the owner
+  reviews them (project_knowledge.from_outside), but a resumed session, or a
+  branch forked from an earlier reply, keeps the earlier block in its own
+  history. Each chat in such a project inherits no provider history on its
+  next turn, by the same rule as session_links.forget_provider_history:
+  every session its links, its run records and its current pointer name is
+  retired (a session known only from a run or the pointer gets a link added
+  already retired, since recording a link is best-effort), and an unstarted
+  branch's deferred fork of another chat's session is dropped. The chat's
+  next turn starts fresh, reseeded from its transcript. The files are not
+  visible here, so a copy that shipped none is included too; that costs one
+  fresh start. A chat taken out of a copy before this upgrade is covered
+  when it is filed into one again
+  (project_knowledge.forget_history_of_filed_chat). Helpers never received
+  the block. Idempotent; chat history is untouched.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chat_session_links", "chats", "chat_runs", "projects"} <= tables:
+    return
+  copy_chats = """
+    SELECT c.id FROM chats c JOIN projects p ON p.id = c.project_id
+    WHERE json_type(p.template_snapshot_json, '$.source_copy') IS NOT NULL
+  """
+  sessions = f"""
+    SELECT c.provider AS provider, c.session_id AS session_id, c.id AS chat_id
+    FROM chats c WHERE c.session_id IS NOT NULL AND c.id IN ({copy_chats})
+    UNION
+    SELECT COALESCE(NULLIF(r.provider, ''), c.provider), r.provider_session_id, r.chat_id
+    FROM chat_runs r JOIN chats c ON c.id = r.chat_id
+    WHERE r.provider_session_id IS NOT NULL AND r.chat_id IN ({copy_chats})
+  """
+  now = datetime.now(UTC).replace(tzinfo=None)
+  with eng.begin() as conn:
+    conn.execute(text(f"""
+      UPDATE chat_session_links SET resume_retired_at = :now
+      WHERE resume_retired_at IS NULL AND (
+        chat_id IN ({copy_chats})
+        OR session_id IN (SELECT session_id FROM ({sessions}))
+      )
+    """), {"now": now})
+    conn.execute(text(f"""
+      INSERT INTO chat_session_links
+        (provider, session_id, chat_id, first_seen_at, last_seen_at, resume_retired_at)
+      SELECT s.provider, s.session_id, MIN(s.chat_id), :now, :now, :now FROM ({sessions}) s
+      WHERE s.provider IS NOT NULL AND s.provider <> '' AND length(s.session_id) <= 128
+        AND NOT EXISTS (
+          SELECT 1 FROM chat_session_links l WHERE l.session_id = s.session_id
+        )
+      GROUP BY s.provider, s.session_id
+    """), {"now": now})
+    conn.execute(text(f"""
+      UPDATE chats SET branch_origin = json_set(branch_origin, '$.fork', NULL)
+      WHERE json_type(branch_origin, '$.fork') = 'object' AND id IN ({copy_chats})
+    """))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8563,6 +8626,7 @@ _SCHEMA_MIGRATIONS = (
   ("0135_app_badge_kind", _add_app_badge_kind),
   ("0136_app_runtime_models", _add_app_runtime_models),
   ("0138_app_source_reviews", _add_app_source_reviews),
+  ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
 )
 
 
