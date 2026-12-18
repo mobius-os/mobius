@@ -170,10 +170,11 @@
   background: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
+/* Automatic width: the table fills the chat and its columns wrap to fit, so
+   only a table whose unbreakable content is wider than the chat scrolls. */
 .md-table {
   border-collapse: collapse;
   font-size: 13px;
-  width: max-content;
   min-width: 100%;
 }
 
@@ -188,13 +189,22 @@
 }
 
 .md-table-cell {
-  /* Bound prose without squeezing short columns or letting unbroken code
-     spill over its neighbours: min-content keeps those spans inside the cell. */
+  /* Shrink-to-fit: a prose column asks for at most 32ch, so long prose cannot
+     squeeze short columns, yet a narrow chat can still wrap it down to its
+     longest word. min-content keeps unbroken code inside its own cell, and
+     inline-block lets the cell's text-align place it. */
   display: inline-block;
   vertical-align: top;
-  width: max-content;
   max-width: 32ch;
   min-width: min-content;
+}
+
+/* A table that cannot fit even with its prose wrapped to the longest word
+   scrolls anyway, so its cells take their natural width up to the 32ch cap
+   rather than one or two words per line (useTableScrollbar sets the class). */
+.md-table-wrap--scrolls .md-table,
+.md-table-wrap--scrolls .md-table-cell {
+  width: max-content;
 }
 
 /* Prose wraps, but ids, versions and commands in code spans stay whole; a
