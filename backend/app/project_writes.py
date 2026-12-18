@@ -5,11 +5,15 @@ back) changes a file *and* records a change row, a clash, and the clash's
 history. ``land_many`` does it in this order, under the caller's source lock:
 
 1. Keep every version involved (``project_versions``): the one each file
-   holds now, the one written, and a clash's base. Nothing has changed yet;
-   a failure here changes nothing.
+   holds now (whole, when it is too large for a version: ``keep_original``),
+   the one written, and a clash's base. Nothing has changed yet; a failure
+   here changes nothing. A write whose large original there is no room to
+   keep is left out of the changeset (its slot in the result is None); the
+   rest goes on.
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. If a write or the commit
-   fails, every file already written gets its kept version back.
+   fails, every file already written gets its kept version back, and a
+   large original kept for a write never made is dropped.
 3. For a clash, tell the person whose edit was replaced.
 
 A crash during step 2 can leave a file newer than the change log says.
@@ -109,27 +113,56 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
 
 
 def land(write: Write) -> Landed:
-  return land_many([write])[0]
+  landed = land_many([write])[0]
+  if landed is None:
+    raise project_versions.NoRoomToKeep(f"no room to keep {write.path} before it is replaced")
+  return landed
 
 
-def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
+def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed | None]:
   """One changeset of writes (and removals and moves) to one project's
   files (see the module docstring). All writes share one project and root.
+  Returns what each write landed as, in order; None for one left out
+  because there is no room to keep the large file it replaces or removes.
   ``builds=False``: an agent's step mid-turn, which refreshes screens but
   leaves rebuilding results to the turn's end (``append_project_change``)."""
+  txn_id = txn_id or str(uuid.uuid4())
+  slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
+  kept: list[project_versions.Kept | None] = []
+  try:
+    for index, write in enumerate(writes):
+      source = _target(write.root, write.moves_from or write.path)
+      before = workspace_files.file_revision(source)
+      try:
+        held = project_versions.keep_original(write.project_id, source, txn_id=txn_id, path=write.path)
+      except project_versions.NoRoomToKeep:
+        continue  # decided here, where the space is taken, not by an earlier estimate
+      slots.append(index)
+      kept.append(held)
+      if (held.revision if held else None) != before:
+        raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+      if not write.deletes:
+        project_versions.keep(write.project_id, write.content)
+  except BaseException:
+    _discard_originals([writes[index] for index in slots], kept)
+    raise
+  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds)
+  result: list[Landed | None] = [None] * len(writes)
+  for index, done in zip(slots, landed):
+    result[index] = done
+  return result
+
+
+def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,
+               builds: bool) -> list[Landed]:
+  """Steps 2 and 3 for writes whose originals are kept (``kept``, in order)."""
   if not writes:
     return []
-  txn_id = txn_id or str(uuid.uuid4())
   project_id = writes[0].project_id
   targets = [_target(write.root, write.path) for write in writes]
   sources = [_target(write.root, write.moves_from) if write.moves_from else target
              for write, target in zip(writes, targets)]
-  replaced = [workspace_files.file_revision(source) for source in sources]
-  for write, source, before in zip(writes, sources, replaced):
-    if project_versions.keep_file(write.project_id, source) != before:
-      raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-    if not write.deletes:
-      project_versions.keep(write.project_id, write.content)
+  replaced = [held.revision if held else None for held in kept]
   at = now_naive_utc()
   with _lock(project_id):
     written = 0
@@ -141,9 +174,18 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
     except BaseException:
-      _put_back(writes[:written], targets, sources, replaced)
+      _put_back(writes[:written], targets, sources, kept)
+      # The write that failed may have replaced its file already: its
+      # original stays kept. Those never begun drop theirs.
+      _discard_originals(writes[written + 1:], kept[written + 1:])
       raise
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
+
+
+def _discard_originals(writes: list[Write], kept: list[project_versions.Kept | None]) -> None:
+  for write, held in zip(writes, kept):
+    if held is not None and held.original is not None:
+      project_versions.discard_original(write.project_id, held.original)
 
 
 def _expose(write: Write, target: Path, source: Path) -> None:
@@ -155,15 +197,19 @@ def _expose(write: Write, target: Path, source: Path) -> None:
     source.unlink(missing_ok=True)
 
 
-def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None]) -> None:
+def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],
+              kept: list[project_versions.Kept | None]) -> None:
   """A changeset failed part way: every file it wrote gets its kept
-  version back (and a moved file its old path)."""
-  for write, target, source, before in zip(writes, targets, sources, replaced):
+  version back (and a moved file its old path); a large file its own
+  original, exactly."""
+  for write, target, source, held in zip(writes, targets, sources, kept):
     try:
-      if write.moves_from or before is None:
+      if write.moves_from or held is None:
         target.unlink(missing_ok=True)
-      if before is not None:
-        content = project_versions.read(write.project_id, before)
+      if held is not None and held.original is not None:
+        project_versions.restore_original(write.project_id, held.original, source)
+      elif held is not None:
+        content = project_versions.read(write.project_id, held.revision)
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue

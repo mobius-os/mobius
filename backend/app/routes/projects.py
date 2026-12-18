@@ -750,6 +750,16 @@ async def _save_project_file(
       }) from None
   if outcome.result == project_mutations.REFUSED:
     raise HTTPException(413, workspace_files.WRITE_TOO_LARGE)
+  if outcome.result == project_mutations.BLOCKED:
+    # A file where one of its folders goes keeps every route's answer
+    # (400 ``parent_is_file``); a folder where the file goes is a conflict.
+    require_parent_folders(target)
+    raise HTTPException(status_code=409, detail={
+      "code": "path_blocked", "path": path,
+      "message": "A folder is where this file goes. Nothing was changed.",
+    })
+  if outcome.result == project_mutations.NO_ROOM:
+    raise _no_room_for_backup(path)
   _publish_landed(db, project.id, [outcome])
   saved = {"ok": True, "path": outcome.path, "revision": outcome.revision}
   if outcome.content is not None:
@@ -759,6 +769,14 @@ async def _save_project_file(
     except UnicodeDecodeError:
       pass
   return saved
+
+
+def _no_room_for_backup(path: str) -> HTTPException:
+  return HTTPException(status_code=409, detail={
+    "code": "no_room_for_backup", "path": path,
+    "message": "This large file is kept as a backup before it is replaced or removed, and there is not "
+               "enough free space for that. Nothing was changed.",
+  })
 
 
 def _publish_landed(
@@ -3376,6 +3394,8 @@ async def delete_project_file(
           "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
           **({"current_path": exc.moved_to} if exc.moved_to else {}),
         }) from None
+      if outcomes[0].result == project_mutations.NO_ROOM:
+        raise _no_room_for_backup(path)
       _publish_landed(db, project.id, outcomes)
       return {"ok": True}
     if not target.is_dir():
