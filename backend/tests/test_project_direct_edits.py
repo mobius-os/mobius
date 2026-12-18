@@ -351,6 +351,29 @@ def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared)
   assert _direct_changes(db, shared["project"]) == [".gitignore"]
 
 
+@pytest.mark.parametrize("rule", ["src/**.txt", "src/a**.txt"])
+def test_stars_in_a_filename_do_not_hide_files_in_subfolders(tmp_path, rule):
+  from app import project_builders, project_scan
+  root = tmp_path / "project"
+  (root / "src/archive").mkdir(parents=True)
+  (root / "src/archive/note.txt").write_text("nested")
+  (root / "src/abc.txt").write_text("direct")
+  (root / ".gitignore").write_text(rule)
+  files = project_scan.scan(root).files
+  assert "src/archive/note.txt" in files
+  assert "src/abc.txt" not in files
+  out = tmp_path / "out"
+  project_builders._copy_project_sources(root, out)
+  assert (out / "src/archive/note.txt").read_text() == "nested"
+  assert not (out / "src/abc.txt").exists()
+
+
+@pytest.mark.parametrize("rule", ["src/**", "src/**/*.txt", "**/note.txt"])
+def test_recursive_stars_still_match_nested_files(rule):
+  from app import project_scan
+  assert project_scan.IgnoreRules(rule).ignores("src/archive/note.txt")
+
+
 def test_a_partial_scan_records_nothing_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
   from app import project_scan
   root = _root(db, shared["project"])
