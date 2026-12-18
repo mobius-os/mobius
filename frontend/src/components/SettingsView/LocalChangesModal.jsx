@@ -171,9 +171,15 @@ function ResolveActions({ busy, onResolve, onCancel }) {
   </div>
 }
 
-export function ReturnPage({ view, outcome, label, onReviewAgain }) {
-  if (outcome?.ok) return <Done>{returnDone(outcome.body)}</Done>
-  const local = view.local || {}
+const MOVED = { code: 'version_changed', message: 'Your changes moved since you opened this. Review them again; nothing was changed.' }
+
+// The confirmation stays bound to the summary it was opened for (`reviewed`):
+// once the Version row reads a different one (`moved`), it asks to review
+// again instead of offering to save changes nobody read.
+export function ReturnPage({ view, reviewed, moved, outcome: answer, label, onReviewAgain }) {
+  if (answer?.ok) return <Done>{returnDone(answer.body)}</Done>
+  const local = reviewed || {}
+  const outcome = moved ? MOVED : answer
   return <>
     <p>Your <b>{count(localChangeCount(local), 'local change')}</b> ({count(local.files || 0, 'file')}) will be
       saved as <b>“{label}”</b> and removed. Möbius then runs clean <b>{returnTarget(view)}</b>: the version you
@@ -253,7 +259,7 @@ export function LocalChangesSheet({
     setOutcome(null)
     setNotice('')
     if (name === 'return') setLabel(savedLabel(now()))
-    setPage({ name, set })
+    setPage({ name, set, reviewed: name === 'return' ? view.local : null })
   }
 
   async function send(request, fallback, { refresh } = {}) {
@@ -272,8 +278,11 @@ export function LocalChangesSheet({
   }
 
   const local = view.local
+  const reviewed = page.reviewed
+  // Not while Save and return is with the server: its answer says.
+  const moved = page.name === 'return' && !busy && localChangesKey(local) !== localChangesKey(reviewed)
   const actions = {
-    return: () => send(() => client.returnToRelease({ head: local.head_sha, comparison: local.comparison_sha, tree: local.tree_sha }),
+    return: () => send(() => client.returnToRelease({ head: reviewed.head_sha, comparison: reviewed.comparison_sha, tree: reviewed.tree_sha }),
       'Möbius could not return. Nothing was changed; try again.', { refresh: ['return_incomplete'] }),
     restore: () => send(() => client.restoreSavedChanges(page.set.name),
       'Möbius could not restore these changes. Your saved set is kept; try again.', { refresh: ['restore_incomplete'] }),
@@ -311,7 +320,7 @@ export function LocalChangesSheet({
   const foot = page.name === 'list' ? <Button variant="outline" size="sm" onClick={onClose}>Close</Button>
     : page.name === 'view' ? back
       : settled ? (parked ? null : close)
-        : page.name === 'return' ? <>{back}<Button size="sm" disabled={busy} onClick={actions.return}>{busy ? 'Saving…' : 'Save and return'}</Button></>
+        : page.name === 'return' ? <>{back}{!moved && <Button size="sm" disabled={busy} onClick={actions.return}>{busy ? 'Saving…' : 'Save and return'}</Button>}</>
           : page.name === 'restore' ? <>{back}<Button size="sm" disabled={busy} onClick={actions.restore}>{busy ? 'Restoring…' : 'Restore'}</Button></>
             : <>{back}<Button color="danger" size="sm" disabled={busy} onClick={actions.delete}>{busy ? 'Deleting…' : 'Delete'}</Button></>
 
@@ -334,7 +343,7 @@ export function LocalChangesSheet({
         <SavedSection count={view.saved} saved={saved} restoring={restoring} onView={set => go('view', set)}
           onRestore={set => go('restore', set)} onDelete={set => go('delete', set)} />
       </>
-        : page.name === 'return' ? <ReturnPage view={view} outcome={outcome} label={label} onReviewAgain={reviewAgain} />
+        : page.name === 'return' ? <ReturnPage view={view} reviewed={reviewed} moved={moved} outcome={outcome} label={label} onReviewAgain={reviewAgain} />
           : page.name === 'restore' ? <RestorePage view={view} set={page.set} outcome={outcome} busy={busy}
             onResolve={onResolve && resolve} onCancel={onCancel && cancel} />
             : page.name === 'view' ? <SavedDiffPage set={page.set} shown={shownSet} />

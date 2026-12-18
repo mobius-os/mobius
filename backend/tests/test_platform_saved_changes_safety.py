@@ -11,6 +11,9 @@ Delete change nothing else.
 
 import os
 import stat
+import subprocess
+import tempfile
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -71,8 +74,23 @@ def _state(platform) -> dict:
   return state
 
 
-def _return(platform):
-  local = platform_version.version_view(platform)["local"]
+def _exact(platform) -> dict:
+  """Byte for byte what a refusal leaves: HEAD as written (attached or not),
+  every ref, the raw index file, the checkout journal, and every working
+  file. Read with no Git command that could refresh the index."""
+  git_dir = platform / ".git"
+  refs = _git(platform, "for-each-ref", "--format=%(refname) %(objectname)").stdout
+  return {
+    "HEAD": (git_dir / "HEAD").read_bytes(),
+    "refs": "\n".join(line for line in refs.splitlines() if not line.startswith(_BOOKKEEPING)),
+    "index": (git_dir / "index").read_bytes(),
+    "journal": pu.RECONCILE_PRE_FLAG.read_bytes() if pu.RECONCILE_PRE_FLAG.exists() else None,
+    "files": _files(platform),
+  }
+
+
+def _return(platform, view=None):
+  local = (view or platform_version.version_view(platform))["local"]
   return pu.return_to_release(
     platform, head=local["head_sha"], comparison=local["comparison_sha"], tree=local["tree_sha"],
   )
@@ -104,6 +122,9 @@ def _owner_work(platform, tag: str = "") -> None:
   (new / "empty.txt").write_bytes(b"")
   (new / "Überblick ünïcode & spaces.txt").write_text("grüße\n", encoding="utf-8")
   os.symlink(f"../backend/app/local{tag}.py", new / "link.py")
+  # Staged, as an agent's `git add` leaves it: the file and the index agree.
+  (platform / f"backend/app/staged{tag}.py").write_text(f"STAGED = {tag!r}\n")
+  _git(platform, "add", f"backend/app/staged{tag}.py")
 
 
 def _ignored(platform) -> None:
@@ -258,6 +279,7 @@ def test_a_return_failing_at_any_step_loses_nothing(clone_env, published, monkey
   work = _files(platform)
   tree = platform_version.version_view(platform)["local"]["tree_sha"]
   before = _state(platform)
+  exact = _exact(platform)
   inject, outcome = RETURN_FAILURES[step]
 
   with monkeypatch.context() as mp:
@@ -269,6 +291,8 @@ def test_a_return_failing_at_any_step_loses_nothing(clone_env, published, monkey
         _return(platform)
 
   if outcome == "unchanged":
+    # The staged edit is still staged: the index is the very file it was.
+    assert _exact(platform) == exact
     assert _state(platform) == before
     assert _saved(platform) == {}
     return
@@ -313,7 +337,9 @@ def test_a_restore_failing_at_any_step_loses_nothing(clone_env, published, monke
   # Edits made after Return, live while the restore runs.
   (platform / "live.txt").write_text("made after Return\n")
   (platform / "backend/app/main.py").write_text(_MAIN_PY + "# live\n")
+  _git(platform, "add", "live.txt")
   before = _state(platform)
+  exact = _exact(platform)
   inject, outcome = RESTORE_FAILURES[step]
 
   with monkeypatch.context() as mp:
@@ -333,6 +359,7 @@ def test_a_restore_failing_at_any_step_loses_nothing(clone_env, published, monke
   assert _saved(platform) == saved
   assert not pu.CONFLICT_FLAG.exists()
   if outcome == "unchanged":
+    assert _exact(platform) == exact
     assert _state(platform) == before
     return
   if pu.RECONCILE_PRE_FLAG.exists():
@@ -574,11 +601,13 @@ def test_a_refused_restore_changes_nothing(clone_env, published, monkeypatch, ar
   (platform / "live.txt").write_text("live\n")
   held = arrange(platform, monkeypatch, name)
   before = _state(platform)
+  exact = _exact(platform)
 
   with held or contextmanager(lambda: (yield))():
     with pytest.raises(pu.PlatformUpdateError, match=f"^{code}$"):
       pu.restore_saved_changes(name, platform)
 
+  assert _exact(platform) == exact
   assert _state(platform) == before
 
 
@@ -641,3 +670,229 @@ def test_no_saved_set_is_ever_removed_by_updates_or_returns(clone_env, published
     _return(platform)
   assert _saved(platform)[name] == commit
   assert len(_saved(platform)) == 4
+
+
+# ── A second action never takes over an unsettled checkout ────────────────
+
+def test_a_second_action_waits_for_the_boot_recovery_a_return_left(clone_env, published, monkeypatch):
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  work = _files(platform)
+  # The checkout moved, then the startup check crashed: only boot can prove
+  # which tree is on disk, so Return keeps its journal for it.
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", _raise)
+    with pytest.raises(pu.PlatformUpdateError, match="^return_incomplete$"):
+      _return(platform)
+  [(name, commit)] = pu._saved_refs(platform)
+  journal = pu.RECONCILE_PRE_FLAG.read_bytes()
+  exact = _exact(platform)
+
+  for action in (
+    lambda: pu.restore_saved_changes(name, platform),
+    lambda: _return(platform),
+  ):
+    with pytest.raises(pu.PlatformUpdateError, match="^local_changes_recovery_owed$"):
+      action()
+    assert pu.RECONCILE_PRE_FLAG.read_bytes() == journal
+    assert _exact(platform) == exact
+
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert not pu.RECONCILE_PRE_FLAG.exists()
+  assert _head(platform) == served and _files(platform) == work
+  assert _saved(platform) == {name: commit}
+
+
+# ── Nothing moves before Return or Restore is validated ───────────────────
+
+def _detached_away_from_main(platform) -> None:
+  """HEAD detached on one local commit while main holds another."""
+  base = _head(platform)
+  _local_commit(platform, edits={"backend/app/on_main.py": "MAIN = 1\n"}, msg="on main")
+  _git(platform, "checkout", "-q", "--detach", base)
+  (platform / "backend/app/detached.py").write_text("DETACHED = 1\n")
+  _git(platform, "add", "backend/app/detached.py")
+  _git(platform, "commit", "-q", "-m", "on a detached HEAD")
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])
+def test_return_from_a_detached_head_never_moves_main(clone_env, published, stale):
+  _origin, platform = clone_env
+  _detached_away_from_main(platform)
+  (platform / "draft.txt").write_text("draft\n")
+  view = platform_version.version_view(platform)
+  if stale:
+    (platform / "late.txt").write_text("written after the owner looked\n")
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^platform_source_off_main$"):
+    _return(platform, view)
+
+  assert _exact(platform) == exact
+  assert _saved(platform) == {}
+
+
+def test_restore_onto_a_detached_head_never_moves_main(clone_env, published):
+  _origin, platform = clone_env
+  _local_commit(platform, edits={"saved.txt": "saved\n"}, msg="saved work")
+  name = _return(platform)["saved"]
+  _detached_away_from_main(platform)
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^platform_source_off_main$"):
+    pu.restore_saved_changes(name, platform)
+
+  assert _exact(platform) == exact
+
+
+def _staged_draft(platform) -> None:
+  """A staged version that is neither committed nor the file on disk."""
+  (platform / "notes.txt").write_text("staged draft\n")
+  _git(platform, "add", "notes.txt")
+  (platform / "notes.txt").write_text("working copy\n")
+
+
+def test_a_stale_return_leaves_a_staged_draft_in_the_index(clone_env, published):
+  _origin, platform = clone_env
+  _owner_work(platform)
+  _staged_draft(platform)
+  view = platform_version.version_view(platform)
+  (platform / "late.txt").write_text("written after the owner looked\n")
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^version_changed$"):
+    _return(platform, view)
+
+  assert _exact(platform) == exact
+  assert _git(platform, "show", ":notes.txt").stdout == "staged draft\n"
+
+
+@pytest.mark.parametrize("action", ["return", "restore"])
+def test_a_staged_draft_no_saved_set_could_hold_is_refused(clone_env, published, action):
+  """Return saves the files on disk, so a staged version that differs from
+  them would end up in no saved set: both actions refuse while one exists."""
+  _origin, platform = clone_env
+  _local_commit(platform, edits={"saved.txt": "saved\n"}, msg="saved work")
+  name = _return(platform)["saved"] if action == "restore" else None
+  _owner_work(platform)
+  _staged_draft(platform)
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_staged_version$"):
+    if action == "return":
+      _return(platform)
+    else:
+      pu.restore_saved_changes(name, platform)
+
+  assert _exact(platform) == exact
+
+
+# ── Return saves exactly what the preview read ────────────────────────────
+
+def _true_tree(platform) -> str:
+  """The working files hashed from scratch, trusting no stat cache."""
+  with tempfile.TemporaryDirectory() as tmp:
+    env = {**os.environ, "GIT_INDEX_FILE": f"{tmp}/index"}
+    for args in (("add", "-A", "."), ("write-tree",)):
+      done = subprocess.run(["git", "-C", str(platform), *args], env=env, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
+
+
+def _rewrite_in_the_index_tick(platform, rel: str, content: str) -> None:
+  """Rewrite a tracked file as a fast checkout and a fast writer can: the
+  same size, in the very tick the index was written. Git then cannot trust
+  the file's recorded timestamp and must read it ("racily clean"). The test
+  pins both timestamps to one past second, so no real clock decides it;
+  ``checkStat minimal`` stands in for a file system too coarse to tell the
+  two writes apart."""
+  _git(platform, "config", "core.checkStat", "minimal")
+  path = platform / rel
+  tick = (time.time_ns() // 10**9 - 60) * 10**9
+  path.write_text(content.replace("NEW", "OLD"))
+  os.utime(path, ns=(tick, tick))
+  _git(platform, "add", rel)
+  _git(platform, "commit", "-q", "-m", "the version the index records")
+  path.write_text(content)
+  os.utime(path, ns=(tick, tick))
+  os.utime(platform / ".git/index", ns=(tick, tick))
+
+
+def test_two_previews_read_the_same_tree_and_it_is_the_files_on_disk(clone_env, published):
+  _origin, platform = clone_env
+  _owner_work(platform)
+  _rewrite_in_the_index_tick(platform, "backend/app/foo.py", "VALUE = 'NEW'\n")
+
+  first = platform_version.version_view(platform)["local"]["tree_sha"]
+  second = platform_version.version_view(platform)["local"]["tree_sha"]
+
+  assert first == second == _true_tree(platform)
+
+
+def test_return_after_a_rewrite_in_the_index_tick_saves_what_the_preview_showed(clone_env, published):
+  """The hosted repeated-cycle failure: no write between preview and Return,
+  yet the preview's tree was not the one Return captured."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  _rewrite_in_the_index_tick(platform, "backend/app/foo.py", "VALUE = 'NEW'\n")
+  view = platform_version.version_view(platform)
+
+  name = _return(platform, view)["saved"]
+
+  assert _tree(platform, _saved(platform)[name]) == view["local"]["tree_sha"]
+  assert _git(platform, "show", f"{_saved(platform)[name]}:backend/app/foo.py").stdout == "VALUE = 'NEW'\n"
+
+
+def _nested_checkout(platform) -> dict:
+  """A nested Git checkout with no commit yet, which Git cannot stage."""
+  nested = platform / "experiments"
+  nested.mkdir()
+  _git(nested, "init", "-q")
+  (nested / "idea.txt").write_text("not committed yet\n")
+  return _nested_files(platform)
+
+
+def _nested_files(platform) -> dict:
+  nested = platform / "experiments"
+  return {str(p.relative_to(nested)): p.read_bytes() for p in sorted(nested.rglob("*")) if p.is_file()}
+
+
+def test_return_and_restore_leave_a_nested_checkout_the_preview_left_out(clone_env, published):
+  _origin, platform = clone_env
+  _owner_work(platform)
+  nested = _nested_checkout(platform)
+  work = _files(platform)
+  local = platform_version.version_view(platform)["local"]
+  assert local["left_out"] == ["experiments/"]
+
+  name = _return(platform)["saved"]
+
+  assert _tree(platform, _saved(platform)[name]) == local["tree_sha"]
+  assert _nested_files(platform) == nested
+  assert pu.restore_saved_changes(name, platform)["state"] == "restored"
+  assert _files(platform) == work
+  assert _nested_files(platform) == nested
+
+
+# ── The restore preview is the restore's own plan ─────────────────────────
+
+def test_the_restore_preview_counts_uncommitted_edits_as_restore_does(clone_env, published):
+  _origin, platform = clone_env
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'SAVED'"),
+  }, msg="saved line")
+  name = _return(platform)["saved"]
+  [clean] = pu.saved_change_sets(platform)
+  assert clean["conflict_paths"] == [] and [u["state"] for u in clean["units"]] == ["restore"]
+
+  # An uncommitted edit of the same line, read by the next preview.
+  (platform / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LIVE'"))
+  [listed] = pu.saved_change_sets(platform)
+
+  assert listed["conflict_paths"] == ["backend/app/main.py"]
+  assert [u["state"] for u in listed["units"]] == ["conflict"]
+  result = pu.restore_saved_changes(name, platform)
+  assert result["state"] == "conflict"
+  assert result["conflict_paths"] == listed["conflict_paths"]
+  assert (platform / "backend/app/main.py").read_text() == _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LIVE'")

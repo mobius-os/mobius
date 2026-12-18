@@ -59,7 +59,7 @@ function sheet({ answers = {}, props = {}, shown = view } = {}) {
     deleteSavedChanges: (...args) => answer('deleteSavedChanges', args),
   }
   answers.savedChanges ??= reply(200, [newest, older])
-  const mounted = mount(h(LocalChangesSheet, {
+  const given = {
     view: shown, client, readSummary: async () => shown, titleId: 'sheet-title',
     now: () => new Date(Date.UTC(2026, 11, 18, 12, 0)),
     onChanged: async () => { events.push('changed') },
@@ -67,10 +67,13 @@ function sheet({ answers = {}, props = {}, shown = view } = {}) {
     onResolve: () => events.push('resolve'),
     onCancel: async () => { events.push('cancel'); return true },
     ...props,
-  }))
+  }
+  const mounted = mount(h(LocalChangesSheet, given))
   const all = () => mounted.container.querySelectorAll('button')
   return {
     calls, events,
+    // The Version row read again while the sheet is open.
+    show: next => mounted.rerender(h(LocalChangesSheet, { ...given, view: next })),
     text: () => mounted.container.textContent,
     title: () => mounted.container.querySelector('h2').textContent,
     button: label => {
@@ -156,6 +159,40 @@ test('Return refuses changes that moved, and Review again reads them again', asy
   await press(s.button('Review again'))
   assert.deepEqual(s.events, ['changed'])
   assert.equal(s.title(), 'Local changes')
+})
+
+for (const field of ['head_sha', 'comparison_sha', 'tree_sha']) {
+  test(`a confirmation whose ${field} changed while open asks to review again and sends nothing`, async () => {
+    const s = sheet({ answers: { returnToRelease: reply(200, { saved: 'saved-20261218T120000123456Z-main-82ca9500', activation: null }) } })
+    await settle()
+    await press(s.button('Return to Main…'))
+    assert.match(s.text(), /will be saved as “Saved 18 Dec, 12:00” and removed/)
+
+    // An automatic refresh replaced one value under the open confirmation.
+    s.show({ ...view, local: { ...view.local, [field]: 'e'.repeat(40) } })
+    await settle()
+
+    assert.equal(s.title(), 'Return to clean Main')
+    assert.match(s.text(), /Your changes moved since you opened this\. Review them again; nothing was changed\./)
+    assert.equal(s.has('Save and return'), false)
+    assert.deepEqual(s.calls.filter(([name]) => name === 'returnToRelease'), [])
+    await press(s.button('Review again'))
+    assert.deepEqual(s.events, ['changed'])
+    assert.equal(s.title(), 'Local changes')
+  })
+}
+
+test('Save and return sends the summary the owner reviewed', async () => {
+  const s = sheet({ answers: { returnToRelease: reply(200, { saved: 'saved-20261218T120000123456Z-main-82ca9500', activation: null }) } })
+  await settle()
+  await press(s.button('Return to Main…'))
+  // A refresh that reads the same summary again changes nothing.
+  s.show({ ...view, local: { ...view.local } })
+  await settle()
+  await press(s.button('Save and return'))
+  assert.deepEqual(s.calls.filter(([name]) => name === 'returnToRelease'), [
+    ['returnToRelease', { head: view.local.head_sha, comparison: installed, tree: view.local.tree_sha }],
+  ])
 })
 
 test('Return is not offered back to an older Stable', async () => {

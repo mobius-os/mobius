@@ -146,27 +146,21 @@ def test_a_write_during_the_checkout_stops_return_and_keeps_it(clone_env, publis
   assert not pu.RECONCILE_PRE_FLAG.exists()
 
 
-def test_return_keeps_a_staged_only_version_reachable(clone_env, published):
+def test_return_refuses_a_staged_only_version_and_leaves_it_staged(clone_env, published):
+  """A saved set holds the files on disk, so a staged version that differs
+  from them would be in none: Return refuses and it stays in the index."""
   _origin, platform = clone_env
   (platform / "notes.txt").write_text("staged\n")
   _git(platform, "add", "notes.txt")
-  staged = _git(platform, "rev-parse", ":notes.txt").stdout.strip()
   (platform / "notes.txt").write_text("working\n")
+  before = _checkout_state(platform)
 
-  result = _return(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_staged_version$"):
+    _return(platform)
 
-  saved = _saved_ref(result["saved"])
-  assert _git(platform, "show", f"{saved}:notes.txt").stdout == "working\n"
-  # The staged version is in no saved tree; the index recovery ref keeps it.
-  recovery = [
-    ref for ref in _git(
-      platform, "for-each-ref", "--format=%(refname)", pu._SET_ASIDE_PREFIX,
-    ).stdout.split() if ref != saved
-  ]
-  assert any(
-    _git(platform, "rev-parse", f"{ref}:stage-0/notes.txt", check=False).stdout.strip() == staged
-    for ref in recovery
-  )
+  assert _checkout_state(platform) == before
+  assert _git(platform, "show", ":notes.txt").stdout == "staged\n"
+  assert pu._saved_refs(platform) == []
 
 
 def _parked_conflict(platform, monkeypatch):
@@ -377,23 +371,20 @@ def test_a_write_during_the_checkout_stops_restore_and_keeps_it(clone_env, publi
   assert [saved for saved, _commit in pu._saved_refs(platform)] == [name]
 
 
-def test_restore_keeps_a_staged_only_version_reachable(clone_env, published):
+def test_restore_refuses_a_staged_only_version_and_leaves_it_staged(clone_env, published):
   _origin, platform = clone_env
   _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"})
   name = _return(platform)["saved"]
   (platform / "notes.txt").write_text("staged\n")
   _git(platform, "add", "notes.txt")
-  staged = _git(platform, "rev-parse", ":notes.txt").stdout.strip()
   (platform / "notes.txt").write_text("working\n")
+  before = _checkout_state(platform)
 
-  assert pu.restore_saved_changes(name, platform)["state"] == "restored"
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_staged_version$"):
+    pu.restore_saved_changes(name, platform)
 
-  assert (platform / "notes.txt").read_text() == "working\n"
-  recovery = _git(platform, "for-each-ref", "--format=%(refname)", pu._SET_ASIDE_PREFIX).stdout.split()
-  assert any(
-    _git(platform, "rev-parse", f"{ref}:stage-0/notes.txt", check=False).stdout.strip() == staged
-    for ref in recovery
-  )
+  assert _checkout_state(platform) == before
+  assert _git(platform, "show", ":notes.txt").stdout == "staged\n"
 
 
 def test_restore_skips_a_pull_request_that_merged_and_keeps_the_owners_choice(

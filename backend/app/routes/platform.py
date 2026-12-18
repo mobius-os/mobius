@@ -136,6 +136,18 @@ _PLAN_ERROR_MESSAGES = {
   "local_changes_unfinished_merge": (
     "Möbius's source has an unfinished merge. Ask an agent to finish it first; nothing was changed."
   ),
+  "local_changes_recovery_owed": (
+    "An earlier change to Möbius's code did not finish. Restart Möbius so it "
+    "can put the previous code back first; nothing was changed."
+  ),
+  "local_changes_staged_version": (
+    "A file has a staged version that differs from the file itself, which "
+    "saved changes can't keep. Ask an agent to commit or unstage it, then "
+    "try again; nothing was changed."
+  ),
+  "local_changes_unreadable": (
+    "Möbius could not read its local changes. Try again; nothing was changed."
+  ),
   "local_changes_checkout_refused": (
     "Möbius stopped before it changed anything, so your changes are as they were. "
     "A file may have changed while it worked; try again."
