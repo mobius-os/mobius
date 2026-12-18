@@ -875,6 +875,60 @@ def test_return_and_restore_leave_a_nested_checkout_the_preview_left_out(clone_e
   assert _nested_files(platform) == nested
 
 
+def test_finishing_a_parked_restore_leaves_a_nested_checkout_in_place(clone_env, published):
+  origin, platform = clone_env
+  name, served = _parked(origin, platform)
+  saved = _saved(platform)
+  nested = _nested_checkout(platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+
+  assert pu.continue_platform_overlay_update(platform) == "updated"
+
+  assert _nested_files(platform) == nested
+  assert "LINE_A = 'BOTH'" in (platform / "backend/app/main.py").read_text()
+  assert (platform / "notes.txt").read_text() == "saved draft\n"
+  assert (platform / "live.txt").read_text() == "live before the restore\n"
+  assert _saved(platform) == saved
+  assert not pu.CONFLICT_FLAG.exists() and not pu.RECONCILE_PRE_FLAG.exists()
+
+
+def test_finishing_a_parked_restore_on_a_detached_head_never_moves_main(clone_env, published):
+  origin, platform = clone_env
+  _name, _served = _parked(origin, platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  _detached_away_from_main(platform)
+  before = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.continue_platform_overlay_update(platform)
+
+  assert _exact(platform) == before
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+def test_finishing_a_parked_restore_waits_for_an_owed_boot_recovery(clone_env, published):
+  origin, platform = clone_env
+  _name, served = _parked(origin, platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  # A transition boot has not settled yet: only boot may read its journal.
+  pu._write_reconcile_pre(served)
+  journal = pu.RECONCILE_PRE_FLAG.read_bytes()
+  before = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_recovery_owed$"):
+    pu.continue_platform_overlay_update(platform)
+
+  assert pu.RECONCILE_PRE_FLAG.read_bytes() == journal
+  assert _exact(platform) == before
+  assert pu.CONFLICT_FLAG.exists()
+
+
 # ── The restore preview is the restore's own plan ─────────────────────────
 
 def test_the_restore_preview_counts_uncommitted_edits_as_restore_does(clone_env, published):

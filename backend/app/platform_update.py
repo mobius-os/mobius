@@ -6966,7 +6966,16 @@ def _finish_parked_restore(
   is served now exactly as the restore merged the saved set: live commits
   made since it parked stay, live edits come back uncommitted, and nothing
   installs a release or moves the upstream marker.
+
+  It reads the live checkout as Return and Restore do
+  (``_capture_working_tree``), or refuses before anything moves; a refused
+  finish stays parked, to finish or cancel later.
   """
+  if RECONCILE_PRE_FLAG.exists():
+    raise PlatformUpdateError("local_changes_recovery_owed")
+  if _head_detached(repo):
+    # Main never moves to a commit the owner did not put on it.
+    raise PlatformUpdateError("platform_source_off_main")
   local = _local_branch(repo)
   live = str(parked.get("live") or parked.get("served") or "")
   if parked.get("stage") == "working":
@@ -6977,8 +6986,8 @@ def _finish_parked_restore(
   else:
     committed = _net_overlay_commit(repo, live, answer, str(parked.get("saved") or ""))
     resolved_working = None
-  _reattach_detached_head(repo, local)
-  carried = _carry_working_edits(repo, local)
+  capture = _capture_working_tree(repo, local)
+  carried = capture.carried
   try:
     keep_candidate()  # A fresh conflict re-parks the candidate.
     merged = replace(
@@ -7005,7 +7014,10 @@ def _finish_parked_restore(
       overlay=None, keep_candidate=keep_candidate,
     )
   finally:
-    _restore_working_edits(repo, local)
+    if _rev(repo, local) == carried.pre:
+      _give_back(repo, local, capture)
+    else:
+      _restore_working_edits(repo, local)
   if result.status == "rolled_back":
     # Nothing was updated, so Settings has no failed update to repair; the
     # saved set is kept to restore again.
