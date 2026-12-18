@@ -6,6 +6,11 @@
 // taken in around the typing (`takeInNewerText`) and saved again. A file
 // renamed meanwhile is reported as `file_moved` (with `movedTo`) so the
 // editor follows it; one removed as `file_removed`.
+//
+// Each file has one save owner (`saveAsFileOwner`): the newest save. An older
+// save still running stops before its next write (`save_superseded`), so it
+// can never take in the newer save's text and write its older typing back
+// over it.
 
 import { jsonOrThrow } from '../api/client.js'
 import { mergeText } from './textMerge.js'
@@ -44,6 +49,12 @@ export function takeInNewerText(source, { text, base }, theirs) {
   return { text: merged.text, clashed }
 }
 
+function superseded() {
+  const error = new Error('A newer save of this file took over.')
+  error.code = 'save_superseded'
+  return error
+}
+
 function changedElsewhere(latest) {
   const error = new Error('This file changed elsewhere on the same lines.')
   error.code = 'file_changed'
@@ -58,15 +69,17 @@ function changedElsewhere(latest) {
  * { saved, revision }: the text the file holds now and its revision. Rejects
  * with `file_changed` (and `latest`: { content, revision }) when the typing
  * and a newer edit changed the same lines on a source whose server does not
- * check combined saves.
+ * check combined saves, and with `save_superseded`, before writing again,
+ * once `signal` (from `saveAsFileOwner`) says a newer save owns the file.
  */
-export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom }) {
+export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, signal = null }) {
   let mine = text
   let from = base
   let expected = baseRevision
   let opened = typedFrom
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) throw superseded()
     try {
       const saved = await jsonOrThrow(
         await source.writeFile(path, mine, expected, { openedRevision: opened?.revision }),
@@ -142,7 +155,33 @@ export function typingLeftUnsaved({ shown, drafts, coEditedPath = null }) {
 const keptTyping = new Map()
 const KEPT_TYPING_RETRY_MS = [2000, 10000, 30000]
 const KEPT_TYPING_RETRY_EVERY_MS = 60000
-const keptTypingKey = (sourceId, path) => `${sourceId}\n${path}`
+const fileKey = (sourceId, path) => `${sourceId}\n${path}`
+
+// The save that owns each file now (`sourceId` and path), as its AbortController.
+const fileSaveOwners = new Map()
+
+function endFileSaveOwner(key) {
+  fileSaveOwners.get(key)?.abort()
+  fileSaveOwners.delete(key)
+}
+
+/**
+ * Runs `save(signal)` as the only save of the file that may still write: an
+ * earlier save of it stops before its next write, and this one does in turn
+ * once a newer save starts or an editor takes the file's kept typing back
+ * (`takeKeptTyping`). Pass `signal` on to `saveTypedText`.
+ */
+export async function saveAsFileOwner(sourceId, path, save) {
+  const key = fileKey(sourceId, path)
+  endFileSaveOwner(key)
+  const owner = new AbortController()
+  fileSaveOwners.set(key, owner)
+  try {
+    return await save(owner.signal)
+  } finally {
+    if (fileSaveOwners.get(key) === owner) fileSaveOwners.delete(key)
+  }
+}
 
 function askBeforeUnload(event) {
   event.preventDefault()
@@ -167,9 +206,11 @@ function saveMayWorkLater(cause) {
 /**
  * Keeps `typing` ({ content, baseline, revision, typedFrom }) until
  * `save(typing)` resolves, retrying a failure that looks temporary for as
- * long as the page is open. Resolves to 'saved', 'taken' (an editor took the
- * typing back, or newer typing for the file replaced it) or 'kept' (a
- * refusal retrying cannot fix, such as a clash: still here for the file's
+ * long as the page is open. `save` must save as the file's owner
+ * (`saveAsFileOwner`), so a retry still running when an editor takes the
+ * typing back writes nothing more. Resolves to 'saved', 'taken' (an editor
+ * took the typing back, or newer typing for the file replaced it) or 'kept'
+ * (a refusal retrying cannot fix, such as a clash: still here for the file's
  * next editor).
  */
 export async function keepTypingUntilSaved({
@@ -178,7 +219,7 @@ export async function keepTypingUntilSaved({
   retryEvery = KEPT_TYPING_RETRY_EVERY_MS,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
-  const key = keptTypingKey(sourceId, path)
+  const key = fileKey(sourceId, path)
   updateKeptTyping(kept => kept.set(key, typing))
   for (let attempt = 0; ; attempt += 1) {
     if (keptTyping.get(key) !== typing) return 'taken'
@@ -187,16 +228,23 @@ export async function keepTypingUntilSaved({
       if (keptTyping.get(key) === typing) updateKeptTyping(kept => kept.delete(key))
       return 'saved'
     } catch (cause) {
+      if (keptTyping.get(key) !== typing) return 'taken'
       if (!saveMayWorkLater(cause)) return 'kept'
     }
     await sleep(attempt < retryDelays.length ? retryDelays[attempt] : retryEvery)
   }
 }
 
-/** Hands an editor showing `path` the typing a closed editor left there unsaved, once; or null. */
+/**
+ * Hands an editor showing `path` the typing a closed editor left there
+ * unsaved, once; or null. The editor owns the file's saves from then on: a
+ * retry of that typing still running writes nothing more.
+ */
 export function takeKeptTyping(sourceId, path) {
-  const key = keptTypingKey(sourceId, path)
+  const key = fileKey(sourceId, path)
   const typing = keptTyping.get(key) || null
+  if (!typing) return null
+  endFileSaveOwner(key)
   updateKeptTyping(kept => kept.delete(key))
   return typing
 }

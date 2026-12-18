@@ -24,7 +24,8 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import {
-  keepTypingUntilSaved, saveTypedText, takeInNewerText, takeKeptTyping, textRevision, typingLeftUnsaved,
+  keepTypingUntilSaved, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping, textRevision,
+  typingLeftUnsaved,
 } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -398,10 +399,15 @@ export default function ProjectFinder({
   }, [])
 
   // Write typed text into the file, combined with anything that reached it
-  // meanwhile (lib/projectTextSave.js). Resolves to { saved, revision }.
+  // meanwhile (lib/projectTextSave.js). Resolves to { saved, revision }. The
+  // newest save of a file owns it: an older one still running (this editor's,
+  // a left file's draft, typing a closed editor left) stops before writing
+  // again, rejecting with `save_superseded`.
   const persistText = useCallback(async (path, text, base, baseRevision) => {
     const typedFrom = typedFromRef.current[path] || (baseRevision ? { revision: baseRevision, text: base } : null)
-    const result = await saveTypedText(source, { path, text, base, baseRevision, typedFrom })
+    const result = await saveAsFileOwner(source.id, path, signal => (
+      saveTypedText(source, { path, text, base, baseRevision, typedFrom, signal })
+    ))
     if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
     return result
   }, [source])
@@ -1022,6 +1028,8 @@ export default function ProjectFinder({
         void refreshSelectedFromRemote().catch(() => {})
       }, AFTER_SAVE_MS)
     } catch (cause) {
+      // A newer save of this file owns it now; the typing is still here.
+      if (cause?.code === 'save_superseded') return
       if (cause?.code === 'file_moved') followMove(path, cause.movedTo)
       else if (cause?.code === 'file_removed') setRemoteChange({ deleted: true })
       else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)

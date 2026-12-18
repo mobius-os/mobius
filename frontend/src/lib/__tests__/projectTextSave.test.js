@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
 import {
-  keepTypingUntilSaved, lettingGoOfTyping, saveTypedText, takeInNewerText, takeKeptTyping, typingLeftUnsaved,
+  keepTypingUntilSaved, lettingGoOfTyping, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping,
+  typingLeftUnsaved,
 } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
@@ -200,11 +201,29 @@ function flakyServer(path, text) {
   return server
 }
 
+// Saves typing into notes.md the way an editor does (ProjectFinder
+// `persistText`): as the file's newest save, its owner.
+function ownerSave(server, typing) {
+  return saveAsFileOwner('project-1', 'notes.md', signal => saveTypedText(server.source, {
+    path: 'notes.md', text: typing.content, base: typing.baseline, baseRevision: typing.revision, typedFrom: typing.typedFrom, signal,
+  }))
+}
+
 function leftTyping(server, opened, typed) {
   const revision = revisionOf(opened)
   const typing = { content: typed, baseline: opened, revision, typedFrom: { revision, text: opened } }
-  const save = kept => saveTypedText(server.source, { path: 'notes.md', text: kept.content, base: kept.baseline, baseRevision: kept.revision, typedFrom: kept.typedFrom })
-  return { typing, save }
+  return { typing, save: kept => ownerSave(server, kept) }
+}
+
+// Holds the next write in flight until `release()`; the server sees it only then.
+function holdNextWrite(server) {
+  const write = server.source.writeFile
+  const held = {}
+  server.source.writeFile = (...args) => {
+    server.source.writeFile = write
+    return new Promise(resolve => { held.release = () => resolve(write(...args)) })
+  }
+  return held
 }
 
 // The page the kept typing lives in: whether closing or reloading it would
@@ -262,6 +281,48 @@ test('typing left by a closed editor keeps being retried past the listed delays 
   assert.deepEqual(waits, [2000, 10000, 60000, 60000, 60000, 60000])
   assert.equal(server.files['notes.md'], 'one\ntwo\n')
   assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
+})
+
+test('a left-typing retry in flight when its editor takes the file back never writes over the newer save', async () => {
+  const server = flakyServer('notes.md', 'one\n')
+  const { typing, save } = leftTyping(server, 'one\n', 'one!\n')
+  const wait = heldSleep()
+  const outcome = keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, sleep: wait.sleep })
+  await settle()
+  // The exit save got a 503; its first retry is now on its way to the server.
+  server.down = false
+  const retry = holdNextWrite(server)
+  wait.next()
+  await settle()
+  // The file is reopened, the same line changed again, and that edit saves.
+  const kept = takeKeptTyping('project-1', 'notes.md')
+  await ownerSave(server, { ...kept, content: 'one!!\n' })
+  assert.equal(server.files['notes.md'], 'one!!\n')
+  // The old retry then reaches the server: refused for its stale revision,
+  // it stands down without taking in the newer text and writing again.
+  const writesBefore = server.writes.length
+  retry.release()
+  assert.equal(await outcome, 'taken')
+  assert.equal(server.writes.length, writesBefore + 1)
+  assert.equal(server.writes.at(-1).content, 'one!\n')
+  assert.equal(server.files['notes.md'], 'one!!\n')
+  assert.equal(unloadAsks(), false)
+})
+
+test('an older save of a file still in flight stops once a newer save of it lands', async () => {
+  // A left file's draft saving in the background while its editor, shown
+  // again, saves newer typing on the same line.
+  const server = fakeServer('notes.md', 'one\n')
+  const revision = revisionOf('one\n')
+  const typedFrom = { revision, text: 'one\n' }
+  const draft = holdNextWrite(server)
+  const older = ownerSave(server, { content: 'one!\n', baseline: 'one\n', revision, typedFrom })
+  await settle()
+  await ownerSave(server, { content: 'one!!\n', baseline: 'one\n', revision, typedFrom })
+  draft.release()
+  await assert.rejects(older, error => error.code === 'save_superseded')
+  assert.equal(server.files['notes.md'], 'one!!\n')
+  assert.deepEqual(server.writes.map(write => write.content), ['one!!\n', 'one!\n'])
 })
 
 test('closing or reloading the page asks first exactly while typing is kept', async () => {
