@@ -566,6 +566,24 @@ def test_review_commit_and_file_tree_reserve_the_same_root_artifacts_folder(clie
   assert not any(path.startswith('artifacts/') for path in reviewed | listed | staged)
 
 
+@pytest.mark.parametrize("line", ["Binary files a and b differ", "GIT binary patch"])
+def test_binary_markers_in_file_contents_are_not_diff_headers(tmp_path, line):
+  _git(tmp_path, "init", "-b", "main")
+  source = tmp_path / "guide.txt"
+  image = tmp_path / "image.bin"
+  source.write_text("before\n")
+  image.write_bytes(b"\0old")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  source.write_text(line + "\n")
+  image.write_bytes(b"\0new")
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert not diff["binary"]
+  assert diff["changed_lines"] == [1]
+  assert project_git.project_file_diff(tmp_path, image)["binary"]
+
+
 def test_status_line_counts_and_unified_patches_include_new_deleted_and_binary_files(tmp_path):
   root = tmp_path
   _git(root, 'init', '-b', 'main')

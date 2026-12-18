@@ -1045,7 +1045,7 @@ def project_file_diff(
       "truncated": True,
     }
   text = output.decode("utf-8", "replace")
-  binary = "Binary files " in text or "GIT binary patch" in text
+  binary = re.search(r"^(?:Binary files .* differ|GIT binary patch)$", text, re.MULTILINE) is not None
   additions = deletions = 0
   changed_lines: list[int] = []
   number = None
