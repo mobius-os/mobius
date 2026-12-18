@@ -193,7 +193,7 @@ test('arrow keys move the choice within a group, one Tab stop each', { skip }, a
     await page.keyboard.press('ArrowRight')
     await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
     assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'true')
-    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Cyan')
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Cyan')
     await page.keyboard.press('End')
     await json(await take('POST', '/api/theme/customization/preview'), theme('rose'))
     assert.equal(await page.getByRole('radio', { name: 'Rose' }).getAttribute('aria-checked'), 'true')

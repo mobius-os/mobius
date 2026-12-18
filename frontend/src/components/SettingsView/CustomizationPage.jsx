@@ -22,18 +22,25 @@ import './CustomizationPage.css'
 // Each choice is a segmented row; the first value is the default and is
 // never saved (backend theme_custom.py keeps the same lists).
 const GROUPS = [
-  { key: 'corners', title: 'Corners', desc: 'Menus, windows and switches.',
+  { key: 'corners', section: 'appearance', title: 'Corner style', desc: 'Menus, windows and switches.',
     values: ['sharp', 'default', 'round'], defaultValue: 'default',
     labels: { sharp: 'Sharp', default: 'Default', round: 'Round' } },
-  { key: 'text', title: 'Text size', desc: 'Chat messages and the message field.',
+  { key: 'text', section: 'conversation', title: 'Text size', desc: 'Chat messages and the message field.',
     values: ['default', 'large'], labels: { default: 'Default', large: 'Large' } },
-  { key: 'chat_width', title: 'Chat width', desc: 'How wide a conversation reads on a large screen.',
+  { key: 'chat_width', section: 'conversation', title: 'Chat width', desc: 'Applies to larger screens.',
     values: ['normal', 'wide'], labels: { normal: 'Normal', wide: 'Wide' } },
-  { key: 'sidebar', title: 'Sidebar', desc: 'On a computer. Icons keeps a narrow strip, Hidden leaves a handle on the left edge, Auto opens it while the pointer is at that edge.',
+  { key: 'sidebar', section: 'sidebar', title: 'Sidebar', desc: 'On a computer. Icons keeps a narrow strip, Hidden leaves a handle on the left edge, Auto opens it while the pointer is at that edge.',
     values: ['shown', 'icons', 'hidden', 'auto'], labels: { shown: 'Shown', icons: 'Icons', hidden: 'Hidden', auto: 'Auto' } },
-  { key: 'density', title: 'Density', desc: 'Sidebar rows with a mouse or trackpad. Touch keeps its larger rows.',
+  { key: 'density', section: 'sidebar', title: 'Density', desc: 'Sidebar rows with a mouse or trackpad. Touch keeps its larger rows.',
     values: ['comfortable', 'compact'], labels: { comfortable: 'Comfortable', compact: 'Compact' } },
 ]
+const SECTIONS = [
+  { key: 'appearance', title: 'Appearance' },
+  { key: 'conversation', title: 'Conversation' },
+  { key: 'sidebar', title: 'Sidebar and density' },
+]
+// A light swatch takes a dark check mark, a deep one a white check.
+const LIGHT_SWATCH = new Set(['#22d3ee', '#cba6f7', '#ebbcba'])
 const groupDefault = (group) => group.defaultValue || group.values[0]
 
 const same = (a, b) => (a.accent || '') === (b.accent || '')
@@ -182,114 +189,121 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   const accentValues = ['', ...(choices?.accents || []).map(({ value }) => value)]
   const pickAccent = (value) => pick({ accent: value })
 
-  return (
-    <div className="customize">
-      {error && <Alert color="danger" variant="soft" description={error} />}
+  const accentLabel = accent ? (choices?.accents || []).find(({ value }) => value === accent)?.label || accent : 'Theme'
 
-      <section className="settings-group" aria-labelledby="customize-mode-title">
-        <div className="settings-list">
-          <div className="settings-item">
-            <span className="settings-item__body">
-              <span className="settings-item__title" id="customize-mode-title">Light or dark</span>
-              <span className="settings-item__sub">For all of Möbius and its apps.</span>
-            </span>
-            {appearanceToggle}
-          </div>
-        </div>
-      </section>
-
-      <section className="settings-group" aria-labelledby="customize-accent-title">
-        <div className="settings-group__head">
-          <div className="settings-group__heading">
-            <h2 className="settings-group__title" id="customize-accent-title">Accent</h2>
-            <p className="settings-group__desc">A small detail: dots, focus rings and the selected item.</p>
-          </div>
-        </div>
-        <div className="customize__swatches" role="radiogroup" aria-labelledby="customize-accent-title">
-          <button
-            type="button"
-            role="radio"
-            aria-checked={!accent}
-            tabIndex={!accent ? 0 : -1}
-            className="customize__swatch customize__swatch--theme"
-            onClick={() => pickAccent('')}
-            onKeyDown={(event) => radioKeys(event, accentValues, 0, pickAccent)}
-            disabled={locked}
-          >
-            <span className="customize__dot customize__dot--theme" aria-hidden="true" />
-            <span className="customize__swatch-label">Theme</span>
-          </button>
-          {(choices?.accents || []).map(({ value, label }, index) => (
+  function choiceRow(group) {
+    const current = draft[group.key] || groupDefault(group)
+    const titleId = `customize-${group.key}-title`
+    const values = choices?.[group.key] || group.values
+    const choose = (value) => pick({ [group.key]: value })
+    return (
+      <div key={group.key} className="settings-item settings-item--block customize__row">
+        <span className="settings-item__body">
+          <span className="settings-item__title" id={titleId}>{group.title}</span>
+          <span className="settings-item__sub settings-item__sub--wrap">{group.desc}</span>
+        </span>
+        <div className="customize__seg" role="radiogroup" aria-labelledby={titleId}>
+          {values.map((value, index) => (
             <button
               key={value}
               type="button"
               role="radio"
-              aria-checked={accent === value}
-              tabIndex={accent === value ? 0 : -1}
-              className="customize__swatch"
-              onClick={() => pickAccent(value)}
-              onKeyDown={(event) => radioKeys(event, accentValues, index + 1, pickAccent)}
+              aria-checked={current === value}
+              tabIndex={current === value ? 0 : -1}
+              className={`customize__seg-option${current === value ? ' customize__seg-option--active' : ''}`}
+              onClick={() => choose(value)}
+              onKeyDown={(event) => radioKeys(event, values, index, choose)}
               disabled={locked}
             >
-              <span className="customize__dot" style={{ background: value }} aria-hidden="true" />
-              <span className="customize__swatch-label">{label}</span>
+              {group.labels[value] || value}
             </button>
           ))}
         </div>
-      </section>
-
-      {GROUPS.map((group) => {
-        const current = draft[group.key] || groupDefault(group)
-        const titleId = `customize-${group.key}-title`
-        const values = choices?.[group.key] || group.values
-        const choose = (value) => pick({ [group.key]: value })
-        return (
-          <section key={group.key} className="settings-group" aria-labelledby={titleId}>
-            <div className="settings-group__head">
-              <div className="settings-group__heading">
-                <h2 className="settings-group__title" id={titleId}>{group.title}</h2>
-                <p className="settings-group__desc">{group.desc}</p>
-              </div>
-            </div>
-            <div className="customize__seg" role="radiogroup" aria-labelledby={titleId}>
-              {values.map((value, index) => (
-                <button
-                  key={value}
-                  type="button"
-                  role="radio"
-                  aria-checked={current === value}
-                  tabIndex={current === value ? 0 : -1}
-                  className={`customize__seg-option${current === value ? ' customize__seg-option--active' : ''}`}
-                  onClick={() => choose(value)}
-                  onKeyDown={(event) => radioKeys(event, values, index, choose)}
-                  disabled={locked}
-                >
-                  {group.labels[value] || value}
-                </button>
-              ))}
-            </div>
-          </section>
-        )
-      })}
-
-      <section className="settings-group" aria-labelledby="customize-reset-title">
-        <div className="settings-list">
-          <div className="settings-item">
-            <span className="settings-item__body">
-              <span className="settings-item__title" id="customize-reset-title">Reset to default</span>
-              <span className="settings-item__sub settings-item__sub--wrap">Everything on this page goes back to default. Your theme stays.</span>
-            </span>
-            <button
-              type="button"
-              className="settings__btn settings__btn--outline settings__btn--sm"
-              onClick={reset}
-              disabled={busy || (!hasSaved && !dirty)}
-            >
-              Reset
-            </button>
+        {group.key === 'text' && (
+          <div className={`customize__preview customize__preview--text${current === 'large' ? ' is-large' : ''}`} aria-hidden="true">
+            <span>How can I help you today?</span>
+            <span className="customize__preview-sub">Text preview</span>
           </div>
-        </div>
-      </section>
+        )}
+        {group.key === 'chat_width' && (
+          <div className={`customize__preview customize__preview--width${current === 'wide' ? ' is-wide' : ''}`} aria-hidden="true">
+            <span /><span /><span />
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="customize">
+      {error && <Alert color="danger" variant="soft" description={error} />}
+
+      {SECTIONS.map((section) => (
+        <section key={section.key} className="settings-group" aria-labelledby={`customize-${section.key}-heading`}>
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id={`customize-${section.key}-heading`}>{section.title}</h2>
+            </div>
+          </div>
+          <div className="settings-list">
+            {section.key === 'appearance' && (
+              <>
+                <div className="settings-item">
+                  <span className="settings-item__body">
+                    <span className="settings-item__title" id="customize-mode-title">Theme</span>
+                    <span className="settings-item__sub">Across Möbius and its apps.</span>
+                  </span>
+                  {appearanceToggle}
+                </div>
+                <div className="settings-item settings-item--block customize__row customize__row--accent">
+                  <span className="settings-item__body">
+                    <span className="settings-item__title" id="customize-accent-title">Accent color</span>
+                    <span className="settings-item__sub settings-item__sub--wrap">A small detail: dots, focus rings and the selected item.</span>
+                  </span>
+                  <div className="customize__swatches" role="radiogroup" aria-labelledby="customize-accent-title">
+                    {accentValues.map((value, index) => {
+                      const label = value ? choices.accents[index - 1].label : 'Theme'
+                      return (
+                        <button
+                          key={value || 'theme'}
+                          type="button"
+                          role="radio"
+                          aria-checked={accent === value}
+                          aria-label={value ? label : "Theme's own accent"}
+                          title={value ? label : "Theme's own accent"}
+                          tabIndex={accent === value ? 0 : -1}
+                          className={`customize__swatch${value ? '' : ' customize__swatch--theme'}${LIGHT_SWATCH.has(value) ? ' customize__swatch--light' : ''}`}
+                          style={value ? { '--swatch': value } : undefined}
+                          onClick={() => pickAccent(value)}
+                          onKeyDown={(event) => radioKeys(event, accentValues, index, pickAccent)}
+                          disabled={locked}
+                        >
+                          <span className="customize__dot" aria-hidden="true">
+                            {accent === value && (
+                              <svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                            )}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <span className="customize__selected" aria-hidden="true">Selected: {accentLabel}</span>
+                </div>
+              </>
+            )}
+            {GROUPS.filter((group) => group.section === section.key).map(choiceRow)}
+          </div>
+        </section>
+      ))}
+
+      <button
+        type="button"
+        className="customize__reset"
+        onClick={reset}
+        disabled={busy || (!hasSaved && !dirty)}
+      >
+        Reset to defaults
+      </button>
 
       {dirty && (
         <div className="customize__bar" role="region" aria-label="Unsaved changes">
