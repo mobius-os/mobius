@@ -6,6 +6,7 @@ import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { providerInfoFor } from './providerRegistry.jsx'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
+import Notice from '../ui/Notice.jsx'
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -46,6 +47,12 @@ export function errorCardViewModel(block) {
     )
   const settlementRecovery = block.code === 'goal_settlement_unfinished'
   const benign = !!block.pause || goalHandoff
+  // The shared Notice tone: a failure is an error; a limit, busy model,
+  // refusal or missing credits needs the owner's attention (warning); a
+  // restart, resource wait or Goal handoff is calm information.
+  const tone = !benign ? 'error'
+    : (credits || parked || modelCapacity || modelCapacityExhausted || providerRefusal) ? 'warning'
+    : 'info'
   return {
     credits,
     parked,
@@ -56,6 +63,7 @@ export function errorCardViewModel(block) {
     goalHandoff,
     settlementRecovery,
     benign,
+    tone,
     className: `chat__text--error${benign ? ' chat__text--parked' : ''}`,
     label: settlementRecovery ? 'Work interrupted' : credits ? 'Credits needed' : goalHandoff ? 'Goal paused' : providerRefusal ? 'Model declined' : modelCapacityExhausted ? 'Model still busy' : modelCapacity ? 'Model busy' : parked ? 'Rate limit' : (resourceWait ? 'Waiting' : (block.pause ? 'Paused' : 'Error')),
     checkLabel: formatResetTime(checkAt),
@@ -161,11 +169,15 @@ export default function ErrorCard({
     </details>
   )
   return (
-    <div className={vm.className + (queued ? ' chat__text--queued' : '')} ref={cardRef}>
-      <LifecycleIcon>{vm.parked || vm.resourceWait
+    <Notice
+      tone={vm.tone}
+      className={vm.className + (queued ? ' chat__text--queued' : '')}
+      noticeRef={cardRef}
+      icon={<LifecycleIcon>{vm.parked || vm.resourceWait
         ? <Clock width={18} height={18} />
         : vm.benign ? <Pause width={18} height={18} />
-          : <Warning width={18} height={18} />}</LifecycleIcon>
+          : <Warning width={18} height={18} />}</LifecycleIcon>}
+    >
       {/* Keep the announced status body separate from interactive children.
           Otherwise a switch update or nested save alert makes the atomic
           status region re-announce the whole rate-limit card. */}
@@ -231,6 +243,6 @@ export default function ErrorCard({
       {children}
       {/* A queued retry keeps its details last, under the actions. */}
       {queued && technicalDetails}
-    </div>
+    </Notice>
   )
 }
