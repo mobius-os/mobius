@@ -643,6 +643,70 @@ async def test_provider_usage_never_reuses_a_snapshot_past_its_reset(
   assert result["state"] == "unavailable"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_state", ["ready", "refused", "unavailable"])
+async def test_usage_reset_inside_fresh_hold(monkeypatch, tmp_path, next_state):
+  from app import provider_usage
+
+  class Clock(datetime):
+    second_now = 59
+
+    @classmethod
+    def now(cls, tz=None):
+      return cls(2030, 1, 1, second=cls.second_now, tzinfo=tz)
+
+  monkeypatch.setattr(provider_usage, "datetime", Clock)
+  monkeypatch.setattr(provider_usage, "_configured_plan_label", lambda *a: None)
+  calls = []
+
+  async def probe(*args):
+    calls.append(Clock.second_now)
+    if len(calls) == 1:
+      return {"state": "ready", "windows": [
+        {"resets_at": "2030-01-03T00:00:00Z"},
+        {"resets_at": "2030-01-01T00:00:59Z", "used_percent": 99},
+      ]}
+    if next_state == "refused":
+      raise provider_usage.ProviderUsageRefused("claude", 60)
+    if next_state == "unavailable":
+      return provider_usage._unavailable(None)
+    return {"state": "ready", "windows": [{"used_percent": 1}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+
+  async def read():
+    return await provider_usage.read_provider_usage("claude", str(tmp_path))
+
+  Clock.second_now = 58
+  before = await read()
+  assert await read() == before
+  Clock.second_now = 59
+  first, second = await asyncio.gather(read(), read())
+  assert calls == [58, 59]
+  assert first == second
+  if next_state == "ready":
+    assert first["windows"] == [{"used_percent": 1}]
+  else:
+    assert first["state"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_delayed_usage_response_does_not_trigger_a_probe_loop(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return {"state": "ready", "windows": [{"resets_at": "2020-01-01T00:00:00Z"}]}
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(3):
+    result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+    assert result["state"] == "unavailable"
+  assert len(calls) == 1
+
+
 def test_settings_provider_usage_endpoint(client, auth, monkeypatch):
   from app import provider_usage
 
