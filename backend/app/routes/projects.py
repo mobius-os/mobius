@@ -2132,13 +2132,17 @@ def project_agent_network(
   db: Session = Depends(get_db),
 ):
   """Every agent working on the project, whose it is, and the notes between
-  them: the owner and every member see the same. It
-  never carries a chat's conversation."""
+  them. Another person's chat nobody shared appears only as "an agent of"
+  them, without its title, Goal or notes, for the owner and members alike.
+  It never carries a chat's conversation."""
   project = _project_for(db, project_id, principal, "viewer")
   # The project's own agents and notes only; the owner's instance-wide view
   # stays on her own Activity route.
   from app.agent_coordination import project_activity_snapshot
-  return project_activity_snapshot(db, str(project.id), message_limit=limit)
+  viewer = "owner" if principal.is_owner else f"member:{principal.member_id}"
+  return project_activity_snapshot(
+    db, str(project.id), viewer=viewer, message_limit=limit,
+  )
 
 
 @router.get("/{project_id}/agent-messages")

@@ -83,7 +83,7 @@ def _peer_events(
   rows = with_note_heads(query).order_by(
     message.created_at.desc(), event_id.desc(),
   ).limit(limit).all()
-  serialized = serialize_messages(db, rows)
+  serialized = serialize_messages(db, rows, reader_chat_id=chat_id)
   events = []
   for row, item in zip(rows, serialized, strict=True):
     message_id = str(item.pop("id"))

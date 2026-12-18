@@ -2605,12 +2605,13 @@ def test_owner_card_labels_a_long_note_without_the_agent_marker(client, auth, db
   stored = db.query(models.AgentCoordinationMessage).filter(
     models.AgentCoordinationMessage.id == receipt["id"],
   ).one()
-  assert receipt["send_id"] == stored.send_id
+  assert (receipt["send_id"], receipt["sender_run_id"]) == (stored.send_id, "scout-run")
   card = peer_message.settle_peer_message(
     {"direction": "send", "status": "sending"}, json.dumps(sent.json()),
   )
-  assert card["body_truncated"] is True and card["send_id"] == stored.send_id
-  assert peer_message.bounded_peer_message(card)["send_id"] == stored.send_id
+  assert card["body_truncated"] is True
+  assert (card["send_id"], card["run_id"]) == (stored.send_id, "scout-run")
+  assert peer_message.bounded_peer_message(card)["run_id"] == "scout-run"
   assert "read_agent_message" not in card["body"] and card["body"].endswith("…")
   assert huge.startswith(card["body"][:-1]) and len(card["body"]) <= PEER_NOTE_CHARS
 
@@ -3114,7 +3115,7 @@ def test_in_a_project_every_persons_agents_know_each_other_and_whose_they_are(cl
 def test_an_interrupt_never_reaches_another_persons_agent(monkeypatch):
   from app.routes import agent_coordination as route
   monkeypatch.setattr(
-    route, "_person_of",
+    route, "person_of",
     lambda _db, chat_id: {"mine": "owner", "my-helper": "owner"}.get(chat_id, "member:sam"),
   )
   assert route._others_people("mine", ["my-helper", "sams-chat"]) == ["sams-chat"]
@@ -3125,7 +3126,8 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
   as theirs, and the notes among them; never an unrelated chat or a note to
   or from one, even while that chat's agent is running."""
   from urllib.parse import urlsplit
-  from app.agent_coordination import project_activity_snapshot
+  from app import project_guest_chats
+  from app.agent_coordination import person_of, project_activity_snapshot
   project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
   invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"}).json()
   sam = client.post("/api/projects/invites/redeem", json={
@@ -3137,6 +3139,7 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
   outsider = create_chat(id="private-errand", title="Private errand", messages=[])
   db.add_all([owner_chat, outsider])
   db.flush()
+  project_guest_chats.set_owner_shared(db, owner_chat.id, True)
   db.add_all([
     make_goal_run(db, id="sam-run", root_run_id="sam-run", chat_id=guest_chat,
                   status="running", provider="claude"),
@@ -3158,7 +3161,7 @@ def test_a_projects_shared_activity_shows_only_its_own_agents_and_notes(client, 
       kind="note", body=body,
     )
 
-  snapshot = project_activity_snapshot(db, project)
+  snapshot = project_activity_snapshot(db, project, viewer=person_of(db, guest_chat))
   peers = {peer["id"]: peer for peer in snapshot["peers"]}
   assert set(peers) == {guest_chat, owner_chat.id}
   assert peers[guest_chat]["status"] == "running"
@@ -3200,7 +3203,7 @@ def test_shared_activity_never_shows_direct_notes_from_before_chats_joined_the_p
     owner_id=owner_id, sender_chat_id=first.id, sender_run_id="a-run",
     recipients=[second.id], broadcast=False, kind="note", body="sent within the project",
   )
-  bodies = json.dumps(project_activity_snapshot(db, project)["messages"])
+  bodies = json.dumps(project_activity_snapshot(db, project, viewer="owner")["messages"])
   assert "sent within the project" in bodies
   assert "private before filing" not in bodies
 
@@ -3237,3 +3240,226 @@ def test_the_project_only_roster_pages_its_agents_past_chats_that_never_ran(clie
       break
     after = page.next_cursor
   assert len(seen) == MAX_PEERS + 1 and worker.id in seen
+
+
+def _private_chats_project(client, auth, db):
+  """A project with an unshared and a shared chat of the owner and one
+  unshared chat each of members Alice and Bob, every one with a Goal run,
+  and a note between the owner's two chats."""
+  from urllib.parse import urlsplit
+  from app import project_guest_chats
+  project = client.post("/api/projects", headers=auth, json={"name": "Team", "template_id": "blank"}).json()["id"]
+  members = {}
+  for name in ("Alice", "Bob"):
+    invite = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name}).json()
+    token = client.post("/api/projects/invites/redeem", json={
+      "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
+    }).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    chat_id = client.post(f"/api/projects/{project}/guest-chats", headers=headers).json()["id"]
+    db.get(models.Chat, chat_id).title = f"{name.upper()}-PRIVATE title"
+    members[name] = SimpleNamespace(headers=headers, chat_id=chat_id)
+  owner_private = create_chat(id="owner-private", title="OWNER-PRIVATE title", messages=[], project_id=project)
+  owner_shared = create_chat(id="owner-shared", title="Owner shared plan", messages=[], project_id=project)
+  db.add_all([owner_private, owner_shared])
+  db.flush()
+  project_guest_chats.set_owner_shared(db, owner_shared.id, True)
+  for chat_id, goal in (
+    (owner_private.id, "OWNER-GOAL"), (owner_shared.id, "Shared goal"),
+    (members["Alice"].chat_id, "ALICE-GOAL"), (members["Bob"].chat_id, "BOB-GOAL"),
+  ):
+    db.add(make_goal_run(db, id=f"run-{chat_id}", root_run_id=f"run-{chat_id}", chat_id=chat_id,
+                         status="running", provider="claude", goal_objective=goal))
+  db.commit()
+  agent_coordination.send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id=owner_private.id,
+    sender_run_id=f"run-{owner_private.id}", recipients=[owner_shared.id], broadcast=False,
+    kind="note", body="OWNER-NOTE between her chats",
+  )
+  return project, members
+
+
+def test_project_agent_network_hides_others_unshared_chats_from_each_member(client, auth, db):
+  """A chat nobody shared does not exist to anyone but its author: on the
+  shared agent screen another person sees at most "an agent of" its author,
+  never its title, Goal or the notes it sent or received."""
+  project, members = _private_chats_project(client, auth, db)
+  bob = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+  assert bob.status_code == 200, bob.text
+  for secret in ("OWNER-PRIVATE", "OWNER-GOAL", "OWNER-NOTE", "ALICE-PRIVATE", "ALICE-GOAL"):
+    assert secret not in bob.text
+  peers = {peer["id"]: peer for peer in bob.json()["peers"]}
+  assert peers["owner-private"]["name"] == "an agent of the owner"
+  assert peers[members["Alice"].chat_id]["name"] == "an agent of member Alice"
+  assert peers["owner-shared"]["goal"] == "Shared goal"
+  assert peers[members["Bob"].chat_id]["goal"] == "BOB-GOAL"
+
+  from app import project_guest_chats
+  project_guest_chats.set_shared(db, members["Alice"].chat_id, True)
+  db.commit()
+  shared = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers).text
+  assert "ALICE-PRIVATE" in shared and "ALICE-GOAL" in shared
+
+  owner = client.get(f"/api/projects/{project}/agent-network", headers=auth).text
+  assert "OWNER-PRIVATE" in owner and "OWNER-GOAL" in owner and "OWNER-NOTE" in owner
+  assert "BOB-PRIVATE" not in owner and "BOB-GOAL" not in owner
+
+
+def test_deleting_an_unshared_chat_never_reveals_its_retained_notes(client, auth, db):
+  """Deleting a chat is not sharing it: its retained notes, and its title,
+  stay hidden from everyone else on the project agent screen."""
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  agent_coordination.send_agent_message(
+    owner_id=db.query(models.Owner).first().id, sender_chat_id=alice,
+    sender_run_id=f"run-{alice}", recipients=["owner-shared"], broadcast=False,
+    kind="note", body="ALICE-NOTE to the shared chat",
+  )
+
+  def bob_sees():
+    response = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+    assert response.status_code == 200, response.text
+    return response.text
+
+  before = bob_sees()
+  assert client.delete(
+    f"/api/projects/{project}/guest-chats/{alice}", headers=members["Alice"].headers,
+  ).status_code == 204
+  assert client.delete("/api/chats/owner-private", headers=auth).status_code == 204
+  after = bob_sees()
+  for view in (before, after):
+    for secret in ("ALICE-NOTE", "ALICE-PRIVATE", "OWNER-NOTE", "OWNER-PRIVATE"):
+      assert secret not in view
+  assert "OWNER-NOTE" in client.get(f"/api/projects/{project}/agent-network", headers=auth).text
+
+
+def test_a_note_committed_during_the_visibility_check_never_brings_in_an_unchecked_chat(
+  client, auth, db, monkeypatch,
+):
+  """The project agent screen's reads need not share a snapshot: a note
+  stored between them, from a private chat that had sent nothing yet, must
+  still be checked before it is returned."""
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  check = agent_coordination._hidden_from
+
+  def note_arrives_during_the_notes_check(db_, viewer, chat_ids, *rest):
+    # The check of the existing notes' ends: only the owner's two chats have
+    # exchanged a note so far.
+    if set(chat_ids) == {"owner-private", "owner-shared"}:
+      monkeypatch.setattr(agent_coordination, "_hidden_from", check)
+      agent_coordination.send_agent_message(
+        owner_id=db.query(models.Owner).first().id, sender_chat_id=alice,
+        sender_run_id=f"run-{alice}", recipients=["owner-shared"], broadcast=False,
+        kind="note", body="ALICE-RACE note",
+      )
+    return check(db_, viewer, chat_ids, *rest)
+
+  monkeypatch.setattr(agent_coordination, "_hidden_from", note_arrives_during_the_notes_check)
+  response = client.get(f"/api/projects/{project}/agent-network", headers=members["Bob"].headers)
+  assert response.status_code == 200, response.text
+  assert "ALICE-RACE" not in response.text and "ALICE-PRIVATE" not in response.text
+  monkeypatch.undo()
+  from app import project_guest_chats
+  project_guest_chats.set_shared(db, alice, True)
+  db.commit()
+  assert "ALICE-RACE" in client.get(
+    f"/api/projects/{project}/agent-network", headers=members["Bob"].headers,
+  ).text
+
+
+def test_a_project_agents_roster_hides_other_peoples_unshared_chats(client, auth, db):
+  """A member's agent, in its peer list and its turn context, sees another
+  person's unshared chat only as theirs, so it can still leave a note."""
+  from app.agent_coordination import agent_context_snapshot, agent_network_snapshot
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  roster = agent_network_snapshot(db, alice, f"run-{alice}", scope_only=True)
+  context = agent_context_snapshot(db, alice, f"run-{alice}")
+  for view in (roster, context):
+    text = json.dumps(view)
+    for secret in ("OWNER-PRIVATE", "OWNER-GOAL", "BOB-PRIVATE", "BOB-GOAL"):
+      assert secret not in text
+    assert "Shared goal" in text
+  assert {peer["id"]: peer["name"] for peer in roster["peers"]}["owner-private"] == "an agent of the owner"
+
+
+def test_a_note_never_names_a_chat_hidden_from_its_reader(client, auth, db):
+  """A hidden chat is addressable by id, so sending to it, reading the
+  note back, receiving one from it, or learning why it will not read soon
+  never reveals its title or a helper's name: only whose agent it is."""
+  from app.agent_coordination import (
+    classify_undelivered, peer_message_for_chat, send_agent_message,
+    visible_peer_messages, scope_for_chat,
+  )
+  project, members = _private_chats_project(client, auth, db)
+  alice, bob = members["Alice"].chat_id, members["Bob"].chat_id
+  owner_id = db.query(models.Owner).first().id
+  # A finished grandchild helper of Bob's private chat.
+  for parent, child, key in ((bob, "bob-helper", "bob-SECRET-helper"),
+                             ("bob-helper", "bob-grandhelper", "bob-SECRET-grandhelper")):
+    db.add(create_chat(id=child, title=f"{key} title", messages=[], project_id=project))
+    db.flush()
+    db.add(models.Delegation(
+      id=f"{child}-delegation", app_id=1, parent_chat_id=parent,
+      parent_root_run_id=f"run-{bob}", task_key=key, child_chat_id=child,
+      provider="claude", model="claude-opus-4-8", effort="high", scope="write",
+      cwd="/data", prompt_sha256=f"{child}-sha",
+    ))
+    db.add(make_goal_run(db, id=f"run-{child}", root_run_id=f"run-{child}", chat_id=child,
+                         status="completed", provider="claude"))
+  db.commit()
+
+  sent = send_agent_message(
+    owner_id=owner_id, sender_chat_id=alice, sender_run_id=f"run-{alice}",
+    recipients=["owner-private", bob, "bob-grandhelper", "owner-shared"],
+    broadcast=False, kind="note", body="probe",
+  )
+  names = {row["recipient_chat_id"]: row["recipient_name"] for row in sent}
+  assert names == {
+    "owner-private": "an agent of the owner", bob: "an agent of member Bob",
+    "bob-grandhelper": "an agent of member Bob", "owner-shared": "Owner shared plan",
+  }
+  read_back = peer_message_for_chat(db, alice, sent[0]["id"])
+  assert read_back["recipient_name"] == "an agent of the owner"
+  _, reasons = classify_undelivered(["bob-grandhelper"], sender_chat_id=alice)
+  assert "SECRET" not in reasons["bob-grandhelper"]
+  assert reasons["bob-grandhelper"].startswith("finished helper")
+
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id="owner-private", sender_run_id="run-owner-private",
+    recipients=[alice], broadcast=False, kind="note", body="hello Alice",
+  )
+  inbox = visible_peer_messages(
+    db, scope_for_chat(db, alice, f"run-{alice}"), chat_id=alice, inbox_only=True,
+  )
+  assert [row["sender_name"] for row in inbox] == ["an agent of the owner"]
+  # The owner's own chat keeps its name to her, and Alice's to Alice.
+  own = peer_message_for_chat(db, "owner-private", inbox[0]["id"])
+  assert own["sender_name"] == "OWNER-PRIVATE title"
+  assert own["recipient_name"] == "an agent of member Alice"
+
+
+def test_a_chats_note_history_names_hidden_peers_as_its_activity_does(client, auth, db):
+  """A member's own chat history names another person's unshared chat only
+  as theirs, as the chat's activity and its agent do."""
+  from app.agent_coordination import chat_message_history, send_agent_message
+  project, members = _private_chats_project(client, auth, db)
+  alice = members["Alice"].chat_id
+  owner_id = db.query(models.Owner).first().id
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id=alice, sender_run_id=f"run-{alice}",
+    recipients=["owner-private"], broadcast=False, kind="note", body="to the owner",
+  )
+  send_agent_message(
+    owner_id=owner_id, sender_chat_id="owner-private", sender_run_id="run-owner-private",
+    recipients=[alice], broadcast=False, kind="note", body="to Alice",
+  )
+  history = chat_message_history(db, alice)["messages"]
+  assert "OWNER-PRIVATE" not in json.dumps(history)
+  assert {row["body"]: (row["sender_name"], row["recipient_name"]) for row in history} == {
+    "to the owner": ("ALICE-PRIVATE title", "an agent of the owner"),
+    "to Alice": ("an agent of the owner", "ALICE-PRIVATE title"),
+  }
+  owner_view = json.dumps(chat_message_history(db, "owner-private")["messages"])
+  assert "OWNER-PRIVATE" in owner_view and "ALICE-PRIVATE" not in owner_view

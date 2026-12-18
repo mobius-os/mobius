@@ -66,6 +66,30 @@ test('the same agent-chosen send id in two runs joins each card to its own rows'
   assert.deepEqual(result.tools.get('first').map(row => row.id), ['one'])
   assert.deepEqual(result.tools.get('second').map(row => row.id), ['two'])
 })
+// Activity names each end for its reader at read time: a chat hidden when the
+// note was sent reads by its title once it is shared.
+const sentRow = (id, run, name) => ({ ...note(`peer:${id}`, 1500, { send_id: 'status', sender_run_id: run, sender_chat_id: 'chat', recipient_chat_id: 'peer', recipient_name: name }), message_id: id })
+const statusReceipt = extras => ({ tool_use_id: 'tool', peer_message: { status: 'sent', body: 'A decision-changing note', count: 1, peers: ['an agent of the owner'], send_id: 'status', ...extras } })
+test('a receipt stays joined to its send when a recipient is named differently on read', () => {
+  const sameIdOtherRun = sentRow('row-2', 'run-b', 'an agent of the owner')
+  const result = projectPeerTimeline([{ ts: 1000, blocks: [statusReceipt({ run_id: 'run-a' })] }, { ts: 3000 }], [sentRow('row-1', 'run-a', 'Shared plan'), sameIdOtherRun], 'chat')
+  assert.deepEqual(result.tools.get('tool').map(item => item.message_id), ['row-1'])
+  assert.deepEqual(result.slots.get(1).map(item => item.message_id), ['row-2'])
+})
+test('a receipt never takes the same send id from another run when its own row is not loaded', () => {
+  const result = projectPeerTimeline([{ ts: 1000, blocks: [statusReceipt({ run_id: 'run-a' })] }, { ts: 3000 }], [sentRow('row-2', 'run-b', 'an agent of the owner')], 'chat')
+  assert.equal(result.tools.has('tool'), false)
+  assert.deepEqual(result.slots.get(1).map(item => item.message_id), ['row-2'])
+})
+test('an older receipt with a send id joins its renamed rows only when one run sent them', () => {
+  const renamed = projectPeerTimeline([{ ts: 1000, blocks: [statusReceipt()] }, { ts: 3000 }], [sentRow('row-1', 'run-a', 'Shared plan')], 'chat')
+  assert.deepEqual(renamed.tools.get('tool').map(item => item.message_id), ['row-1'])
+  assert.equal(renamed.slots.size, 0)
+  // Two runs used the same send id within the segment: neither row is its own.
+  const ambiguous = projectPeerTimeline([{ ts: 1000, blocks: [statusReceipt()] }, { ts: 3000 }], [sentRow('row-1', 'run-a', 'Shared plan'), sentRow('row-2', 'run-b', 'Shared plan')], 'chat')
+  assert.equal(ambiguous.tools.has('tool'), false)
+  assert.deepEqual(ambiguous.slots.get(1).map(item => item.message_id), ['row-1', 'row-2'])
+})
 test('same body to another recipient or in another turn is not swallowed', () => {
   const sent = note('sent', 1500, { sender_chat_id: 'chat', recipient_name: 'Different agent' })
   const tool = { tool_use_id: 'tool', peer_message: { status: 'sent', body: sent.body, peers: ['Other agent'] } }
