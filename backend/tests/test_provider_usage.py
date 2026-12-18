@@ -519,6 +519,48 @@ async def test_usage_refusal_holds_last_reading_and_backs_off_before_probing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["inf", "1e309"])
+async def test_unusable_retry_after_does_not_stop_future_usage_probes(
+  monkeypatch, tmp_path, header,
+):
+  from app import provider_usage
+
+  response = httpx.Response(429, headers={"Retry-After": header})
+  delay = provider_usage._retry_after_seconds(response)
+  refused = provider_usage.ProviderUsageRefused("claude", delay)
+  clock, probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path, [refused, {"state": "ready", "windows": []}],
+  )
+  await read()
+  clock[0] += provider_usage._PROVIDER_USAGE_FRESH_SECONDS
+  assert (await read())["stale"]
+  clock[0] += provider_usage._PROVIDER_USAGE_REFUSED_BACKOFF_SECONDS
+  assert not (await read())["stale"]
+  assert len(probes) == 3
+
+
+@pytest.mark.asyncio
+async def test_prolonged_usage_refusals_keep_the_capped_interval(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  refused = provider_usage.ProviderUsageRefused("claude", None)
+  clock, probes, read = _scripted_claude_reads(
+    monkeypatch, provider_usage, tmp_path, [refused, {"state": "ready", "windows": []}],
+  )
+  await read()
+  key = provider_usage._cache_key("claude", str(tmp_path))
+  provider_usage._provider_usage_cache[key].consecutive_refusals = 1024
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS + 1
+  assert (await read())["state"] == "unavailable"
+  clock[0] += provider_usage._PROVIDER_USAGE_STALE_SECONDS - 1
+  assert (await read())["state"] == "unavailable"
+  assert len(probes) == 2
+  clock[0] += 1
+  assert (await read())["state"] == "ready"
+  assert len(probes) == 3
+
+
+@pytest.mark.asyncio
 async def test_usage_refusal_backoff_never_serves_an_expired_reading(
   monkeypatch, tmp_path,
 ):
