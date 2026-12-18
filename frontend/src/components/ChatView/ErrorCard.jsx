@@ -1,7 +1,7 @@
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { formatResetTime, isProviderLimitPause, pauseTiming } from './resetTime.js'
 import LifecycleIcon from './LifecycleIcon.jsx'
-import { ChevronRight, Clock, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
+import { Check, ChevronRight, Clock, Pause, Warning } from '@openai/apps-sdk-ui/components/Icon'
 import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { providerInfoFor } from './providerRegistry.jsx'
@@ -97,6 +97,16 @@ export function refusalActionSentence({ switchModel = false, freshSession = fals
   return ''
 }
 
+// The next retry, read at a glance: the bare clock when it is today, the day
+// and clock otherwise ("Tomorrow 09:00", "11th Sep 2026, 13:40").
+export function retryClockLabel(iso) {
+  const label = formatResetTime(iso)
+  if (!label) return null
+  if (label.startsWith('today at ')) return label.slice('today at '.length)
+  if (label.startsWith('tomorrow at ')) return `Tomorrow ${label.slice('tomorrow at '.length)}`
+  return label
+}
+
 // `children` is the slot for surface-specific affordances — MsgContent
 // appends its tail-gated Resume button there; the live surface renders none
 // (a terminal error promotes within the same breath, and the button's
@@ -108,6 +118,10 @@ export default function ErrorCard({
   resetElapsed = false,
   recoveryCredit = null,
   refusalActions = null,
+  // The auto-continue policy of a queued retry ({ enabled, saving, error,
+  // onToggle }), shown beside the next retry time it governs. Only the owner
+  // of the tail card gets it; the action bar then leaves it out.
+  autoResumeControl = null,
   cardRef,
   children,
 }) {
@@ -120,7 +134,7 @@ export default function ErrorCard({
       : 'Model recovery needs attention'
     : vm.parked
     ? autoResume
-      ? (vm.checkLabel ? `Queued to retry ${vm.checkLabel}` : 'Queued to retry')
+      ? 'Waiting for provider'
       : resetElapsed
         ? 'Ready to retry'
         : 'Provider limit reached'
@@ -240,6 +254,37 @@ export default function ErrorCard({
           </>
         )}
       </div>
+      {/* The one time to watch, named once, with the policy that acts on it.
+          Outside the status body: its toggle is interactive. */}
+      {queued && (
+        <div className="chat__retry-next">
+          <div className="chat__retry-next-when">
+            <span className="chat__retry-next-label">Next retry</span>
+            <span className="chat__retry-next-time">{retryClockLabel(pauseTiming(block.pause).checkAt) || 'Automatic'}</span>
+          </div>
+          {autoResumeControl && (
+            <button
+              type="button"
+              className="chat__retry-auto"
+              aria-pressed={!!autoResumeControl.enabled}
+              title={autoResumeControl.enabled ? 'Turn off auto-continue' : 'Auto-continue this chat'}
+              onClick={autoResumeControl.onToggle}
+              disabled={!!autoResumeControl.saving}
+            >
+              <span className="chat__retry-next-label">Auto-continue</span>
+              <span className="chat__retry-auto-state">
+                {autoResumeControl.saving ? 'Saving…'
+                  : autoResumeControl.enabled
+                    ? <><Check width={14} height={14} aria-hidden="true" />Enabled</>
+                    : 'Off'}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+      {queued && autoResumeControl?.error && (
+        <span className="chat__recovery-action-error" role="alert">{autoResumeControl.error}</span>
+      )}
       {children}
       {/* A queued retry keeps its details last, under the actions. */}
       {queued && technicalDetails}

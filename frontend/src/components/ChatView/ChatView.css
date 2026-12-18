@@ -5872,3 +5872,62 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   flex-direction: row-reverse;
   justify-content: flex-end;
 }
+
+/* The next retry of a queued card: the one time to watch, large, with the
+   auto-continue policy that acts on it at the other end of the same panel. */
+.chat__retry-next {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.chat__retry-next-when,
+.chat__retry-auto {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.chat__retry-next-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.chat__retry-next-time {
+  color: var(--text);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.chat__retry-auto {
+  flex: 0 0 auto;
+  align-items: flex-end;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: right;
+  cursor: pointer;
+}
+.chat__retry-auto:disabled { cursor: default; opacity: 0.6; }
+.chat__retry-auto-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.chat__retry-auto:hover:not(:disabled) .chat__retry-auto-state { text-decoration: underline; text-underline-offset: 3px; }
+.chat__retry-auto:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+.chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
+.chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 12px; }

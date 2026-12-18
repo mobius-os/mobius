@@ -6381,11 +6381,16 @@ export default function ChatView({
   })
   const progressGoal = currentProgressGoal(goalPresentation, { turnActive })
   const ownedHelpers = trayHelpers(backgroundHelpers, progressGoal)
-  // A resource or provider park is the idle chat's own hold; a running turn
-  // has already moved past it.
+  // A resource or model-capacity park is the idle chat's own hold; a running
+  // turn has already moved past it. A provider-limit park is not repeated
+  // here: its card in the transcript is the one place it lives (with the next
+  // retry time and its actions), and the off-screen nudge points back to it.
   const footResourcePause = turnActive
     ? null
-    : resourcePause || (modelCapacityPause || pendingLimitPark ? pendingResumeBlock : null)
+    : resourcePause || (modelCapacityPause ? pendingResumeBlock : null)
+  // While that card holds the chat, the waits it is blocking fold into one
+  // line under it instead of stacking their own bars above the composer.
+  const footFoldWaits = !turnActive && pendingLimitPark
   const buildPhaseRail = buildPhaseRailViewModel(buildPhases)
   // Goal ownership comes from authoritative runtime reconciliation, never
   // message text or a momentary browser transport signal.
@@ -7292,6 +7297,7 @@ export default function ChatView({
             helpers={ownedHelpers.rows}
             unlistedHelpers={ownedHelpers.unlistedHelpers}
             resourcePause={footResourcePause}
+            foldWaits={footFoldWaits}
             handoff={turnActive ? null : serverHandoff}
             chatId={chatId}
             onCancel={handleCancelWait}
