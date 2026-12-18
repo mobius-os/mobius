@@ -295,3 +295,30 @@ test('a focused project with nothing open starts one chat and shows it as its ow
   await act(async () => {})
   assert.equal(started, 1, 'closing it starts no other')
 })
+
+// Building the Open list reads every open file's title, drawer closed or not.
+test('a phone opened on a file shows it, and its drawer lists it under Open', () => {
+  const { container } = openOnPhone({ tab: 'file:notes/plan.md', key: 1 })
+  assert.equal(drawerShown(container), false, 'the file is in front, the drawer closed')
+  click(button(container, 'Project menu'))
+  assert.match(openGroup(container).textContent, /plan\.md/)
+  assert.ok(button(container, 'Close plan.md'))
+})
+
+test('a reload with two same-named files restores them, each read with its folder', () => withSaved({ tabs: ['file:notes/plan.md', 'file:drafts/plan.md'], activeTab: 'file:drafts/plan.md', files: null, drawer: false }, () => {
+  const { container } = openRestored()
+  assert.equal(drawerShown(container), false, 'the file in front is shown, the drawer closed')
+  click(button(container, 'Project menu'))
+  assert.match(openGroup(container).textContent, /plan\.md · notes.*plan\.md · drafts/)
+}))
+
+// A link guest's own tab (SharedProjectWorkspace) has no shell around it and
+// so no history owner: the browser's Back there leaves the page, as before,
+// and the project's own buttons still step through it.
+test('without the shell’s history, a phone project still steps with its own buttons', () => {
+  const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })
+  click(button(container, 'Project menu'))
+  assert.ok(drawerShown(container))
+  click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
+  assert.equal(drawerShown(container), false, 'an Open row returns to the item')
+})

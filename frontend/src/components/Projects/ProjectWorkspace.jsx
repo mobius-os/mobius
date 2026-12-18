@@ -435,6 +435,10 @@ export default function ProjectWorkspace({
     if (failed) throw failed.reason
   }
 
+  // Every title below (tabTitle) reads the open files, so they come first.
+  const filePaths = tabs.filter(id => id.startsWith('file:')).map(id => id.slice(5))
+  const activeFile = activeTab.startsWith('file:') ? activeTab.slice(5) : null
+
   // A row that opens something here leaves a phone's drawer. One that leaves
   // the project (All projects, the linked app) keeps it, so a phone's Back
   // returns to the drawer and nothing is pushed over the next screen.
@@ -494,8 +498,6 @@ export default function ProjectWorkspace({
   function closeFileTabs(path) {
     tabs.filter(id => id.startsWith('file:') && isAtOrUnder(id.slice(5), path)).forEach(removeTab)
   }
-  const filePaths = tabs.filter(id => id.startsWith('file:')).map(id => id.slice(5))
-  const activeFile = activeTab.startsWith('file:') ? activeTab.slice(5) : null
 
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
