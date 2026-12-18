@@ -21,8 +21,8 @@ source lock, by one rule:
   a folder where the file goes, or a file where one of its folders goes;
 - a file too large for a version is replaced or removed only once it is
   kept whole as a backup (``project_versions.keep_original``); when keeping
-  it would take the disk below its low-space line, nothing is changed
-  (``no_room``).
+  it would take the disk below its low-space line, that change is not made
+  (``no_room``) and the rest of the changeset still lands.
 
 A change goes to its own path, unless the file it was made on was moved
 since: then it follows the file (``project_files.follow``), even when a new
@@ -179,6 +179,11 @@ def apply_changes(
         change = replace(change, path=now_at)
         moved[id(change)] = original
     target = workspace_files.resolve_path(root, moving or change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+    if change.content is not None and _would_lose(root, change.path):
+      # Before a move's taken-name check: a move whose new name is a folder
+      # is reported as one change, never split into a removal and a write.
+      plans.append((change, BLOCKED, None))
+      continue
     if moving and workspace_files.resolve_path(
       root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES,
     ).exists():
@@ -193,9 +198,6 @@ def apply_changes(
       if current is None:
         plans.append((change, UNCHANGED, None))
       elif current in (change.base_revision, change.expected_revision) and change.base_revision is not None:
-        if not project_versions.can_keep_original(target):
-          plans.append((change, NO_ROOM, None))
-          continue
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
@@ -206,12 +208,6 @@ def apply_changes(
       continue
     if len(change.content) > project_versions.MAX_VERSION_BYTES:
       plans.append((change, REFUSED, None))
-      continue
-    if _would_lose(root, change.path):
-      plans.append((change, BLOCKED, None))
-      continue
-    if current is not None and not project_versions.can_keep_original(target):
-      plans.append((change, NO_ROOM, None))
       continue
     revision = project_versions.revision_of(change.content)
     landed, result, clash = change.content, APPLIED, None
@@ -258,6 +254,12 @@ def apply_changes(
       outcomes.append(Outcome(change.path, result, workspace_files.file_revision(target), moved_from=moved.get(id(change))))
       continue
     done = next(landed_writes)
+    if done is None:
+      # No room to keep the large file it replaces or removes: not made.
+      target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+      outcomes.append(Outcome(change.path, NO_ROOM, workspace_files.file_revision(target),
+                              moved_from=moved.get(id(change))))
+      continue
     outcomes.append(Outcome(
       change.path, result, done.revision,
       content=content if content is not None and content != change.content else None,

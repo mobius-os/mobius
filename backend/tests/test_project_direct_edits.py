@@ -413,3 +413,22 @@ def test_past_the_file_cap_edits_to_followed_files_still_reach_members(client, a
   assert _scan(watch) == 1
   assert _direct_changes(db, shared["project"]) == ["notes.txt", "src/app.js"]
   assert watch.whole
+
+
+def test_past_the_file_cap_edits_to_nested_followed_files_still_reach_members(client, auth, db, shared, monkeypatch):
+  # Build output added later can fill the cap before the walk reaches a
+  # source folder followed since the project was under it.
+  from app import project_scan
+  root = _root(db, shared["project"])
+  (root / "app").mkdir()
+  (root / "app/source.py").write_text("x = 1\n")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 6)
+  watch = _watched(db, shared["project"])
+  assert watch.whole and "app/source.py" in watch.known
+  (root / "build").mkdir()
+  for index in range(10):
+    (root / f"build/page{index}.html").write_text("<p/>\n")
+  (root / "app/source.py").write_text("x = 2\n")
+  assert "app/source.py" not in project_scan.scan(root).files  # the walk stops in build/ first
+  _scan(watch)
+  assert "app/source.py" in _direct_changes(db, shared["project"])

@@ -304,7 +304,11 @@ def _large_file(db, project_id, monkeypatch, mode=0o644):
 
 def _on_another_volume(monkeypatch, free_bytes):
   from app import resource_pressure
-  monkeypatch.setattr(project_versions, "_on_the_store_volume", lambda _info: False)
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
   monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
     "facts": {"free_bytes": free_bytes}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
   })
@@ -322,19 +326,15 @@ def test_an_owner_upload_over_a_large_file_lands_and_keeps_the_original_to_resto
   assert (last.kind, last.path, last.base_revision) == ("file_saved", "data/big.csv", big_revision)
   original = project_versions.original_path(project_id, big_revision)
   assert original.read_bytes() == big and original.stat().st_mode & 0o777 == 0o755
-  assert project_versions.restore_original(project_id, big_revision, target)
+  project_versions.restore_original(project_id, original, target)
   assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert target.stat().st_nlink == 1  # the original itself, linked to nothing else
 
 
 def test_deleting_a_large_file_keeps_its_original_even_when_it_must_be_copied(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   target, big, big_revision = _large_file(db, project_id, monkeypatch)
   _on_another_volume(monkeypatch, free_bytes=10**9)
-
-  def other_volume(*_args, **_kwargs):
-    raise OSError(18, "Invalid cross-device link")
-
-  monkeypatch.setattr(os, "link", other_volume)
   response = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
   assert response.status_code == 200, response.text
   assert not target.exists()
@@ -369,6 +369,57 @@ def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth
   with pytest.raises(RuntimeError):
     _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
   assert target.read_bytes() == big and target.stat().st_ino == inode
+  assert target.stat().st_nlink == 1 and project_versions.original_path(project_id, big_revision) is None
+
+
+def test_two_large_files_with_the_same_bytes_are_each_put_back_as_they_were(client, auth, db, monkeypatch):
+  # Each keeps its own original: its own mode, and no link to the other or
+  # to a backup, so editing one later leaves the other alone.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  second = first.with_name("copy.csv")
+  second.write_bytes(big)
+  os.chmod(second, 0o644)
+  inodes = (first.stat().st_ino, second.stat().st_ino)
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id,
+           pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+           pm.Change(path="data/copy.csv", content=None, base_revision=big_revision))
+  assert (first.stat().st_ino, second.stat().st_ino) == inodes
+  assert [path.stat().st_mode & 0o777 for path in (first, second)] == [0o755, 0o644]
+  assert first.stat().st_nlink == 1 and second.stat().st_nlink == 1
+  with first.open("ab") as handle:
+    handle.write(b"appended\n")
+  assert second.read_bytes() == big
+
+
+def test_no_room_for_one_large_backup_leaves_that_change_out_and_lands_the_rest(client, auth, db, monkeypatch):
+  # Each backup decides at the moment it takes the space: the first copy
+  # can use the room the second needed.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch)
+  second = first.with_name("other.csv")
+  second.write_bytes(big)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  room = iter([True, False])
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: next(room))
+  _txn, outcomes = _apply(
+    db, project_id,
+    pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+    pm.Change(path="data/other.csv", content=b"small too\n", base_revision=big_revision),
+    pm.Change(path="notes.txt", content=b"unrelated\n", base_revision=None),
+  )
+  assert [(o.path, o.result) for o in outcomes] == [
+    ("data/big.csv", pm.APPLIED), ("data/other.csv", pm.NO_ROOM), ("notes.txt", pm.APPLIED)]
+  assert first.read_bytes() == b"small\n" and second.read_bytes() == big
+  assert (_root(db, project_id) / "notes.txt").read_bytes() == b"unrelated\n"
+  assert project_versions.original_path(project_id, big_revision).read_bytes() == big
+  assert [row.path for row in _rows(db, project_id)][-2:] == ["data/big.csv", "notes.txt"]
 
 
 def test_large_originals_are_swept_after_the_grace_even_when_a_change_names_them(client, auth, db, monkeypatch):

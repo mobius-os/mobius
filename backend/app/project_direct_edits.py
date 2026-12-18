@@ -27,10 +27,12 @@ grows past the size limit) simply stops being followed, and nothing it does
 is recorded. Only a file the scan observed gone (``Scan.gone``) is recorded
 as deleted: a missing or unreadable folder, or a file the scan could not
 read, is unknown, never deleted. A partial scan (over the tracked-file cap)
-still records edits to the files it sees, but never a removal, and says so
-once in the log. A file no scan has followed yet is recorded as new only
-when every earlier scan was complete: past the cap it may have been there
-all along, so it is followed from then on without a record.
+still records edits to the files it sees, and to the files already followed
+that the walk stopped before (``project_scan.observe``), but never a
+removal, and says so once in the log. A file no scan has followed yet is
+recorded as new only when every earlier scan was complete: past the cap it
+may have been there all along, so it is followed from then on without a
+record.
 
 The watch's memory of the files (``known``) moves on only for changes that
 were recorded (or that the log already held), after they are committed, so
@@ -140,7 +142,14 @@ def _scan(watch: _Watch) -> _Observed | None:
         watch.project_id, project_scan.MAX_TRACKED_FILES,
       )
   watch.partial = not result.complete
-  return _Observed(result.files, result, rules)
+  files = result.files
+  if not result.complete:
+    # The walk may stop before folders it reached before (build output can
+    # fill the cap first): the files already followed are still looked at.
+    files = {**project_scan.observe(
+      watch.root, [path for path in watch.known if path not in files], rules, watch.cache,
+    ), **files}
+  return _Observed(files, result, rules)
 
 
 def _ancestry(path: str) -> list[str]:

@@ -113,7 +113,7 @@ class Workspace:
   told_partial: bool = False
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
-  large_behind: list = field(default_factory=list)  # project files over the size limit not current here (last take-in)
+  large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
 
   @property
@@ -144,8 +144,8 @@ class StepReport:
   # has a file of its own.
   kept_private: list[str] = field(default_factory=list)
   shadowing: list[str] = field(default_factory=list)
-  # Project files over the size limit that this copy lacks or holds in
-  # another version: never brought in.
+  # Project files that this copy may not hold as they are, because one side
+  # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
@@ -221,9 +221,9 @@ class StepReport:
       )
     if self.large_behind:
       parts.append(
-        f"Over the {project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit, so the project's current version "
-        f"is not brought into your copy: {_names(self.large_behind)} (yours is missing or differs). Möbius "
-        "does not follow files this large; a new chat in this project starts with the current version."
+        f"The project's current version is not brought into your copy, because it or yours is over the "
+        f"{project_scan.MAX_FILE_BYTES // (1024 * 1024)} MB limit Möbius follows: {_names(self.large_behind)}. "
+        "Yours may be missing, older or your own; a new chat in this project starts with the current version."
       )
     if self.blocked:
       parts.append(
@@ -506,27 +506,27 @@ def _seed(ws: Workspace) -> None:
                    capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
   else:
     ws.folder.mkdir(parents=True, exist_ok=True)
+  large = {}
   for path in paths:
     # The agent has not run here yet, so plain paths are safe.
-    target = ws.folder / path
+    source, target = ws.root / path, ws.folder / path
     target.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(FileNotFoundError):  # removed meanwhile
-      shutil.copy2(ws.root / path, target, follow_symlinks=False)  # a real copy: never a hard link
+      copied_from = os.stat(source, follow_symlinks=False)
+      shutil.copy2(source, target, follow_symlinks=False)  # a real copy: never a hard link
+      if copied_from.st_size > project_scan.MAX_FILE_BYTES:
+        large[path] = {"copy": _evidence(os.stat(target, follow_symlinks=False))}
+        if _evidence(os.stat(source, follow_symlinks=False)) == _evidence(copied_from):
+          large[path]["project"] = _evidence(copied_from)  # unchanged while it was copied
   bases, executable = _agree_bases(ws)
   _write_bases(ws, bases)
   _write_executable(ws, executable, bases)
-  large = {}
-  for path in paths:
-    with contextlib.suppress(OSError):
-      info = os.stat(ws.folder / path, follow_symlinks=False)
-      if info.st_size > project_scan.MAX_FILE_BYTES:
-        large[path] = _evidence(info)
   _write_meta_json(ws, "as-copied.json", large)
   _write_identity(ws)
 
 
 def _evidence(info: os.stat_result) -> list[int]:
-  """What shows a file is still the one copied: any write, mode change or
+  """What shows a file is still the one it was: any write, mode change or
   replacement changes its inode or its change time, which nobody can set."""
   return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
 
@@ -693,8 +693,6 @@ async def prepare(chat_id: str) -> Workspace | None:
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)
     await asyncio.to_thread(_seed, ws)
-  elif _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
-    await asyncio.to_thread(_keep_earlier_private_files, ws)
   return ws
 
 
@@ -726,33 +724,52 @@ def _shared_before(path: str) -> bool:
   return project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"})
 
 
-def _keep_earlier_private_files(ws: Workspace) -> None:
-  """Bring a copy made under an earlier sharing rule up to the current one.
+def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
+  """Bring a copy made under an earlier sharing rule up to the current one,
+  from the scan its publish is about to use (``seen``).
 
   Files that rule kept private to the copy (its saved data, uploads, build
-  output) would otherwise publish on the next step, though nobody chose to
-  share them, and possibly over a different file the project has at the
-  same path. Each one the project does not already hold as it is stays
-  private (``kept-private.json``: path -> the revision it holds) until the
-  agent changes it, which publishes it like any new file, or removes it
-  (``_still_private``). Until then it keeps the copy from being reclaimed."""
+  output) would otherwise publish, though nobody chose to share them, and
+  possibly over a different file the project has at the same path. One the
+  project holds exactly as it is (content and mode) gets that as its base,
+  so it is taken as unchanged. Every other one stays private
+  (``kept-private.json``: path -> the revision it holds) until the agent
+  changes it, which publishes it like any new file, or removes it
+  (``_still_private``); until then it keeps the copy from being reclaimed.
+
+  The copy counts as brought up only once nothing of it is left unknown (a
+  file or folder it could not read, or past the file cap): until then each
+  publish classifies what it can read first, so nothing escapes unclassified."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = _read_bases(ws)
+  agreed = _read_executable(ws, bases)
+  held = _meta_json(ws, "kept-private.json")
   project = _scan_published(ws.root, rules, ws.project_cache)
-  paths, _size = _seed_files(ws.folder, rules)
-  held = {}
-  for path in paths:
-    if path in bases or _shared_before(path):
+  for path, revision in seen.files.items():
+    if path in bases or path in held or _shared_before(path):
       continue
-    try:
-      content, executable = read_file(ws.folder, path)
-    except (OSError, AgentChanged):
-      continue  # over the size limit or unreadable: it does not publish as it is
-    revision = project_versions.revision_of(content)
-    if project.files.get(path) != revision or (path in project.executable) != executable:
+    executable = path in seen.executable
+    if (project.files.get(path) == revision and (path in project.executable) == executable
+        and _kept_as_base(ws, path, revision)):
+      _agree(bases, agreed, path, (revision, executable))
+    else:
       held[path] = revision
+  _write_bases(ws, bases)
+  _write_executable(ws, agreed, bases)
   _write_meta_json(ws, "kept-private.json", held)
-  _write_identity(ws)
+  unknown = [path for path in _unread(seen, rules) if path in seen.unread_folders or not _shared_before(path)]
+  if seen.complete and not unknown:
+    _write_identity(ws)
+
+
+def _kept_as_base(ws: Workspace, path: str, revision: str) -> bool:
+  """Keep the copy's file as a version, so edits later made on it can be
+  combined from it; False when it no longer holds ``revision``."""
+  try:
+    content, _executable = read_file(ws.folder, path)
+  except (OSError, AgentChanged):
+    return False
+  return project_versions.revision_of(content) == revision and project_versions.keep(ws.project_id, content) == revision
 
 
 def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
@@ -801,8 +818,10 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   agent may be between two edits that belong together."""
   from app import project_mutations as pm
   rules = project_scan.IgnoreRules.for_root(ws.root)
-  bases = await asyncio.to_thread(_read_bases, ws)
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
+  if _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
+    await asyncio.to_thread(_keep_earlier_private_files, ws, seen)
+  bases = await asyncio.to_thread(_read_bases, ws)
   private = await asyncio.to_thread(_still_private, ws, seen)
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
@@ -822,12 +841,15 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
-  try:
-    return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
-  except pm.MoveBlocked:
-    # The new name is taken in the project meanwhile: the old file goes and
-    # the new one comes as separate changes (combined with the one there).
-    return await _publish_changes(ws, pm, bases, local, gone, stale, {}, modes, builds)
+  while True:
+    try:
+      return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
+    except pm.MoveBlocked as taken:
+      # That new name is taken in the project meanwhile: its old file goes
+      # and its new one comes as separate changes (combined with the one
+      # there). Every other rename stays one move.
+      fewer = {source: dest for source, dest in renames.items() if dest != taken.path}
+      renames = fewer if len(fewer) < len(renames) else {}
 
 
 async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
@@ -1083,8 +1105,9 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   project_seen, contents = project_writes.consistent(ws.project_id, read_project)
   local_seen = _scan_published(ws.folder, rules, ws.workspace_cache)
   private = _meta_json(ws, "kept-private.json")
+  copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
-  ws.large_behind = _large_behind(ws, project_seen)
+  ws.large_behind = _large_behind(ws, project_seen, copied)
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -1094,7 +1117,14 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     theirs = _file_state(project_seen.files, project_seen.executable, path)
     base = _file_state(bases, agreed, path)
     mine = _file_state(local_seen.files, local_seen.executable, path)
-    if (theirs is None and not project_seen.gone(path)) or (mine is None and not local_seen.gone(path)):
+    mine_known = mine is not None or local_seen.gone(path)
+    if not mine_known and path in local_seen.oversized and theirs is not None and theirs != base:
+      # The project's file is within the size limit again; this copy's is not.
+      if not _as_copied(ws, path, copied):
+        ws.large_behind.append(path)  # possibly the agent's own work: never overwritten
+        continue
+      mine, mine_known = base, True  # untouched since copied: taken in like any file not changed here
+    if (theirs is None and not project_seen.gone(path)) or not mine_known:
       continue  # unknown on one side (too large, unreadable, or past a partial scan): never a removal
     if theirs == base:
       continue
@@ -1128,24 +1158,27 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
       log.warning("could not take %s into the workspace of chat %s", path, ws.chat_id, exc_info=True)
       continue
     incoming.append(path)
+  ws.large_behind.sort()
   _write_bases(ws, bases)
   _write_executable(ws, agreed, bases)
   return incoming, waiting, blocked
 
 
-def _large_behind(ws: Workspace, project_seen: project_scan.Scan) -> list[str]:
-  """Project files over the size limit that this copy lacks or holds in
-  another version (a copy keeps the project's time, so a different size or
-  time means different files). Taking in never brings them: only a fresh
-  copy starts with them."""
+def _large_behind(ws: Workspace, project_seen: project_scan.Scan, copied: dict) -> list[str]:
+  """Project files over the size limit that this copy may not hold as they
+  are. Size and time can match while the bytes differ, so only a file this
+  copy started with, unchanged since on both sides (``as-copied.json``), is
+  known to be current. Taking in never brings them: only a fresh copy
+  starts with them."""
   behind = []
   for path in sorted(project_seen.oversized):
     try:
       theirs = os.stat(ws.root / path, follow_symlinks=False)
     except OSError:
       continue
-    mine = _stat_file(ws.folder, path)
-    if mine is None or (mine.st_size, mine.st_mtime_ns) != (theirs.st_size, theirs.st_mtime_ns):
+    record = copied.get(path)
+    unchanged = isinstance(record, dict) and record.get("project") == _evidence(theirs)
+    if not (unchanged and _as_copied(ws, path, copied)):
       behind.append(path)
   return behind
 
@@ -1312,7 +1345,8 @@ def _as_copied(ws: Workspace, path: str, copied: dict) -> bool:
   copied (``_evidence``): a data file the agent only read holds nothing the
   project lacks. Without that evidence it may hold the agent's work."""
   info = _stat_file(ws.folder, path)
-  return info is not None and copied.get(path) == _evidence(info)
+  record = copied.get(path)
+  return info is not None and isinstance(record, dict) and record.get("copy") == _evidence(info)
 
 
 def _holds_unpublished(ws: Workspace) -> bool:

@@ -851,8 +851,12 @@ def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_origi
   ws = _ws(db, project, "agent-filter")
   (ws.folder / "data/big.csv").write_text("a,b\n1,2\n")
 
-  real_status, real_volume = resource_pressure.disk_status, project_versions._on_the_store_volume
-  monkeypatch.setattr(project_versions, "_on_the_store_volume", lambda _info: False)
+  real_status, real_link = resource_pressure.disk_status, os.link
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
   monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
     "facts": {"free_bytes": 10}, "pressure": {"state": "constrained", "constrained_below_bytes": 100},
   })
@@ -865,7 +869,7 @@ def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_origi
 
   # Room again: the file is linked into the store, then replaced.
   monkeypatch.setattr(resource_pressure, "disk_status", real_status)
-  monkeypatch.setattr(project_versions, "_on_the_store_volume", real_volume)
+  monkeypatch.setattr(os, "link", real_link)
   report = _step(ws)
   assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.APPLIED)]
   assert (root / "data/big.csv").read_text() == "a,b\n1,2\n"
@@ -874,7 +878,7 @@ def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_origi
   db.rollback()
   original = project_versions.original_path(ws.project_id, row.base_revision)
   assert original is not None and original.read_text() == big
-  assert project_versions.restore_original(ws.project_id, row.base_revision, root / "data/big.csv")
+  project_versions.restore_original(ws.project_id, original, root / "data/big.csv")
   assert (root / "data/big.csv").read_text() == big
 
 
@@ -919,8 +923,8 @@ def test_a_copy_from_before_data_folders_were_shared_keeps_their_files_private_u
   (ws.folder / "notes.md").write_text("shared before too\n")  # the earlier rule published this
   _made_under_the_earlier_rule(ws)
   ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))
-  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
   report = _step(ws)
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
   assert {o.path for o in report.published} == {"notes.md"}
   assert not (root / "data/mine.csv").exists() and (root / "build/out.txt").read_text() == "theirs\n"
   assert (ws.folder / "build/out.txt").read_text() == "mine\n"  # the project's is not taken over it
@@ -961,6 +965,96 @@ def test_a_large_project_file_a_copy_lacks_is_reported_rather_than_silently_miss
   report = _step(ws)
   assert report.large_behind == ["data/new.csv"]
   assert "not brought into your copy" in report.note()
+
+
+def test_a_large_project_file_replaced_with_the_same_size_and_time_is_reported_as_possibly_stale(
+  client, auth, db, monkeypatch,
+):
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigstale")
+  assert _step(ws).large_behind == []  # copied and untouched on both sides: current
+  before = (root / "data/big.csv").stat()
+  (root / "data/big.csv").write_text("a,b\n" + "7,7\n" * 40)
+  os.utime(root / "data/big.csv", ns=(before.st_atime_ns, before.st_mtime_ns))
+  report = _step(ws)
+  assert report.large_behind == ["data/big.csv"]
+  assert (ws.folder / "data/big.csv").read_text() == big
+
+
+def test_a_large_file_the_project_shrinks_below_the_limit_is_taken_in_only_where_untouched(
+  client, auth, db, monkeypatch,
+):
+  # The copy's larger version is the project's old one where the agent never
+  # touched it, so the smaller one replaces it; work of the agent's own stays.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/read.csv": big, "data/mine.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigshrink")
+  (ws.folder / "data/mine.csv").write_text(big + "9,9\n")
+  (root / "data/read.csv").write_text("a,b\n1,2\n")
+  (root / "data/mine.csv").write_text("a,b\n3,4\n")
+  report = _step(ws)
+  assert report.incoming == ["data/read.csv"] and report.large_behind == ["data/mine.csv"]
+  assert (ws.folder / "data/read.csv").read_text() == "a,b\n1,2\n"
+  assert (ws.folder / "data/mine.csv").read_text() == big + "9,9\n"
+  assert (root / "data/mine.csv").read_text() == "a,b\n3,4\n"
+
+
+def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_name(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "notes.md": "one\ntwo\nthree\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-moveblocked")
+  (root / "docs").mkdir()
+  (root / "docs/index.md").write_text("theirs\n")
+  (ws.folder / "notes.md").rename(ws.folder / "docs")
+  (ws.folder / "app.py").write_text("edited\n")
+  report = _step(ws, take_in=False)
+  results = {o.path: o.result for o in report.published}
+  assert results == {"docs": pm.BLOCKED, "app.py": pm.APPLIED}
+  assert (root / "notes.md").read_text() == "one\ntwo\nthree\n"
+  assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
+
+
+def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy-unread")
+  (ws.folder / "data").mkdir()
+  (ws.folder / "data/mine.csv").write_text("private\n")
+  (ws.folder / "data/mine.csv").chmod(0)
+  _made_under_the_earlier_rule(ws)
+  try:
+    assert _step(ws).published == []
+    assert json.loads((ws.meta / "workspace.json").read_text()).get("sharing_rule") is None
+  finally:
+    (ws.folder / "data/mine.csv").chmod(0o644)
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == ["data/mine.csv"]
+  assert not (root / "data/mine.csv").exists()
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+
+
+def test_an_earlier_private_file_the_project_holds_as_it_is_takes_in_the_projects_later_edits(client, auth, db):
+  # Untouched since, it is not the agent's work: the project's edit wins,
+  # and it is never published back over it.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/same.csv": "1\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy-same")
+  _made_under_the_earlier_rule(ws)
+  (ws.meta / "bases.json").write_text(json.dumps({"app.py": _rev("x\n")}))  # the earlier rule based no data
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  (root / "data/same.csv").write_text("1\n2\n")
+  report = _step(ws)
+  assert report.published == [] and report.incoming == ["data/same.csv"]
+  assert (ws.folder / "data/same.csv").read_text() == "1\n2\n"
+  assert (root / "data/same.csv").read_text() == "1\n2\n"
 
 
 def test_a_run_that_ends_with_everything_published_leaves_its_copy_reclaimable(client, auth, db):

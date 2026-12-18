@@ -208,6 +208,35 @@ class RevisionCache:
       self._known.pop(path, None)
 
 
+def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None = None) -> dict[str, str]:
+  """The revisions of the given files, looked at one by one as a scan would
+  see each (no link, nothing excluded or ignored at any level, nothing over
+  the size limit), for at most ``MAX_TRACKED_FILES`` of them. A file not
+  seen so is left out: unknown, never gone. For a reader that already
+  follows these files when the walk stops at the cap before reaching them."""
+  import stat as stat_mode
+  found: dict[str, str] = {}
+  for path in list(paths)[:MAX_TRACKED_FILES]:
+    parts = path.split("/")
+    folders = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
+    if not included(path, rules) or any(not eligible(f"{folder}/x") or rules.ignores(f"{folder}/x")
+                                        for folder in folders):
+      continue
+    try:
+      if not all(stat_mode.S_ISDIR(os.lstat(root / folder).st_mode) for folder in folders):
+        continue  # a folder of it is a link (or not a folder now)
+      info = os.lstat(root / path)
+      if not stat_mode.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+        continue
+      revision = (cache.revision(path, root / path, info) if cache is not None
+                  else workspace_files.file_revision(root / path))
+    except OSError:
+      continue
+    if revision is not None:
+      found[path] = revision
+  return found
+
+
 def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None) -> Scan:
   """Every included file under ``root`` with its revision."""
   rules = rules if rules is not None else IgnoreRules.for_root(root)
