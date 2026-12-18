@@ -480,6 +480,35 @@ def test_the_status_payload_is_plain_json_even_with_nothing_due(quiet_instance):
   assert payload["recording"]["last_look_at"] is None
 
 
+def test_restart_ignores_future_and_damaged_records_after_clock_rollback(data_dir):
+  meter = SleepMeter(STARTED)
+  meter.observe(SleepSignals(), QUIET_FOR_LONG)
+  restart = QUIET_FOR_LONG + timedelta(hours=1)
+  meter.observe(busy("build"), restart + timedelta(hours=1))
+  sleep_history.record_transition(data_dir, {
+    "ts": "broken", "could_sleep": True, "could_sleep_ignoring_schedules": True,
+  })
+  before = lines(data_dir)
+
+  SleepMeter(restart).observe(busy("build"), restart)
+
+  records = lines(data_dir)
+  assert records[:-1] == before
+  assert records[-1]["ts"] == restart.timestamp()
+  summary = sleep_history.summarize(records, restart + timedelta(minutes=30), UTC, days=1)
+  assert summary["totals"]["could_sleep"]["minutes"] == 60
+
+
+def test_restart_uses_latest_time_not_last_append(data_dir):
+  restart = QUIET_FOR_LONG + timedelta(hours=1)
+  for when, idle in [(QUIET_FOR_LONG, True), (STARTED, False)]:
+    sleep_history.record_transition(data_dir, {
+      "ts": when.timestamp(), "could_sleep": idle, "could_sleep_ignoring_schedules": idle,
+    })
+  SleepMeter(restart).observe(busy("build"), restart)
+  assert lines(data_dir)[-1]["ts"] == restart.timestamp()
+
+
 def test_restart_closes_a_sleepable_stretch_after_a_broken_tail(data_dir):
   SleepMeter(STARTED).observe(SleepSignals(), QUIET_FOR_LONG)
   sleep_history.record_transition(data_dir, {"ts": "not a time"})
@@ -505,6 +534,6 @@ def test_bad_verdict_pairs_do_not_invent_transitions(data_dir, broken):
   now = QUIET_FOR_LONG + timedelta(hours=1)
   summary = sleep_history.summarize(lines(data_dir), now, UTC, days=1)
   assert summary["transitions"] == 1
-  assert sleep_history.last_recorded_state(data_dir) == (True, True)
+  assert sleep_history.last_recorded_state(data_dir, now) == (True, True)
   for key in sleep_history.VERDICTS:
     assert summary["totals"][key]["minutes"] == 60

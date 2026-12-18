@@ -67,21 +67,26 @@ def read_transitions(data_dir: str | Path) -> list[dict[str, Any]]:
   return read_jsonl_records(transitions_path(data_dir))
 
 
-def _valid_transition(record: dict[str, Any]) -> bool:
-  return (
-    isinstance(record, dict)
-    and all(isinstance(record.get(key), bool) for key in VERDICTS)
-    and not isinstance(record.get("ts"), bool)
-    and _record_time(record) is not None
-  )
+def _transition_time(record: dict[str, Any]) -> datetime | None:
+  """Only complete boolean verdicts can start or end a stretch."""
+  if not isinstance(record, dict) or isinstance(record.get("ts"), bool):
+    return None
+  if not all(isinstance(record.get(key), bool) for key in VERDICTS):
+    return None
+  return _record_time(record)
 
 
-def last_recorded_state(data_dir: str | Path) -> tuple[bool, bool] | None:
-  """Resume from the newest transition the summary can actually count."""
-  for record in reversed(read_transitions(data_dir)):
-    if _valid_transition(record):
-      return record["could_sleep"], record["could_sleep_ignoring_schedules"]
-  return None
+def last_recorded_state(data_dir: str | Path, now: datetime) -> tuple[bool, bool] | None:
+  """Resume in time order, even after a clock correction. Last append wins ties."""
+  cutoff = round(now.timestamp(), 1)
+  latest = None
+  state = None
+  for record in read_transitions(data_dir):
+    at = _transition_time(record)
+    if at is not None and at.timestamp() <= cutoff and (latest is None or at >= latest):
+      latest = at
+      state = record["could_sleep"], record["could_sleep_ignoring_schedules"]
+  return state
 
 
 # --- the summary ---
@@ -97,7 +102,7 @@ def summarize(
 ) -> dict[str, Any]:
   """Minutes per local day that each verdict held, and its longest stretches."""
   ordered = sorted(
-    filter(_valid_transition, records),
+    filter(_transition_time, records),
     key=_record_time,
   )
   summary: dict[str, Any] = {
