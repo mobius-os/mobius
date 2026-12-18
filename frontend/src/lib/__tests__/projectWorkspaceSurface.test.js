@@ -606,14 +606,14 @@ test('the owner files an existing chat under the project from its Chats heading'
 
 // A project whose blank chat is in front, its greeting drawn as the chat
 // view draws it (ChatView's empty state renders ChatLandingGreeting).
-function renderLanding({ template, artifacts = [] } = {}) {
+function renderLanding({ template, artifacts = [], draft = '' } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.artifacts('project-1'), artifacts)
   return renderToStaticMarkup(React.createElement(QueryClientProvider, { client },
     React.createElement(ProjectWorkspace, {
       project: { id: 'project-1', name: 'Research notes', project_type: 'blank', chats: [], template },
       requestedTab: { tab: 'chat:blank', key: 1 },
-      renderChat: () => React.createElement(ChatLandingGreeting, { onSuggestion() {} }),
+      renderChat: () => React.createElement(ChatLandingGreeting, { onSuggestion() {}, draft }),
       onCreateChat() {},
       onOpenChat() {},
     })))
@@ -655,4 +655,14 @@ test("a project's greeting reaches its chats only inside the project, and a memb
   const member = renderMemberWorkspace('editor')
   assert.match(pageOf(member), /chat__empty-place">Garden</)
   assert.doesNotMatch(member, /chat__empty-suggestions/)
+})
+
+test("a starter prompt is offered only into an empty composer, never over a typed or restored draft", () => {
+  const template = { actions: [{ id: 'outline', name: 'Outline a chapter', prompt: 'Outline chapter one.' }] }
+  // ChatView hands the greeting its composer text, which is also where a
+  // draft saved for this chat comes back: either way the chips are withheld.
+  assert.match(pageOf(renderLanding({ template, draft: '   ' })), /chat__empty-suggestions/)
+  const drafted = pageOf(renderLanding({ template, draft: 'Half a thought' }))
+  assert.doesNotMatch(drafted, /chat__empty-suggestions|Outline a chapter/)
+  assert.match(drafted, /chat__empty-place">Research notes</)
 })

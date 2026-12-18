@@ -43,6 +43,23 @@ test("a project's untouched blank chat is not counted as one of its chats", () =
   assert.match(markup, />LaTeX document · 2 chats · edited [^<]+</)
 })
 
+test("a project's chat count follows the sidebar's live rows and pins, not the projects list's stale rows", () => {
+  // The projects list still has a started chat as blank; the live chat list
+  // already knows it has messages, or is working. A pinned blank is listed too.
+  const stale = { id: 'n1', has_messages: false }
+  const live = new Map([['n1', { id: 'n1', has_messages: true }], ['w1', { id: 'w1', running: true }]])
+  const markup = render({
+    projects: [
+      { ...PROJECTS[1], chats: [stale] },
+      { ...PROJECTS[0], chats: [{ id: 'w1', has_messages: false }, { id: 'p1', has_messages: false }] },
+    ],
+    liveChatById: live,
+    pinnedChatIds: new Set(['p1']),
+  })
+  assert.match(markup, />Website · 1 chat · edited [^<]+</)
+  assert.match(markup, />LaTeX document · 2 chats · edited [^<]+</)
+})
+
 test('a saved Name sort orders the unpinned projects alphabetically under Other projects', () => {
   globalThis.localStorage = { getItem: () => 'name', setItem() {} }
   const markup = render()

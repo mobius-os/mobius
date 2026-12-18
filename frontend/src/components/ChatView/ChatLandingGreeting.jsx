@@ -1,13 +1,15 @@
 /* A new chat's greeting. A chat opened inside a place (a project) shows that
    place's mark and name, its main result one tap away, and its suggested
    first prompts, each of which fills the composer (`onSuggestion`) without
-   sending. Without a place it is the Möbius greeting. */
+   sending. Suggestions are offered only while the composer is empty
+   (`draft`): one never replaces text the owner typed or left there.
+   Without a place it is the Möbius greeting. */
 import { useContext } from 'react'
 import { ChatLandingContext } from './chatLandingContext.js'
 
-export default function ChatLandingGreeting({ onSuggestion = null }) {
+export default function ChatLandingGreeting({ onSuggestion = null, draft = '' }) {
   const place = useContext(ChatLandingContext)
-  const suggestions = onSuggestion ? place?.suggestions || [] : []
+  const suggestions = onSuggestion && !draft?.trim() ? place?.suggestions || [] : []
   return (
     <>
       {place?.mark || <img className="chat__empty-glyph" src="/moebius.png" alt="" width="76" height="76" />}

@@ -114,6 +114,22 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
 }
 
+/**
+ * The typing an editor still holds when it closes altogether (its project
+ * left, the screen it was on replaced), as [path, { content, baseline,
+ * revision }] pairs to save in the background: the shown file's unsaved text
+ * and every file's kept draft. `shown` is the editor's last state ({ selected,
+ * dirty, content, baseline, revision }); a file being co-edited
+ * (`coEditedPath`) is held by the server instead.
+ */
+export function typingLeftUnsaved({ shown, drafts, coEditedPath = null }) {
+  const left = Object.entries(drafts || {})
+  if (shown?.dirty && shown.selected && shown.selected !== coEditedPath) {
+    left.push([shown.selected, { content: shown.content, baseline: shown.baseline, revision: shown.revision }])
+  }
+  return left
+}
+
 /** The revision the server gives a text: the SHA-256 of its UTF-8 bytes, as hex. */
 export async function textRevision(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))

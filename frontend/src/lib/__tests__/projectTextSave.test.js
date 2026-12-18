@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
-import { saveTypedText, takeInNewerText } from '../projectTextSave.js'
+import { saveTypedText, takeInNewerText, typingLeftUnsaved } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -174,4 +174,17 @@ test('an open editor takes in a neighbouring edit without marking a clash', () =
   assert.deepEqual(takeInNewerText(project, { text: 'a\nb\nC\nd\ne\n', base: FIVE }, 'a\nB\nc\nd\ne\n'), { text: 'a\nB\nC\nd\ne\n', clashed: false })
   assert.deepEqual(takeInNewerText(project, { text: 'a\nb\nMine\nd\ne\n', base: FIVE }, 'a\nb\nX\nd\ne\n'), { text: 'a\nb\nMine\nd\ne\n', clashed: true })
   assert.equal(takeInNewerText({}, { text: 'a\nb\nMine\nd\ne\n', base: FIVE }, 'a\nb\nX\nd\ne\n'), null)
+})
+
+test('an editor closed before its autosave ran still hands over the shown file and its kept drafts to save', () => {
+  const shown = { selected: 'notes.md', dirty: true, content: 'typed', baseline: 'saved', revision: 'r1' }
+  const drafts = { 'other.md': { content: 'kept', baseline: 'old', revision: 'r2' } }
+  assert.deepEqual(typingLeftUnsaved({ shown, drafts }), [
+    ['other.md', drafts['other.md']],
+    ['notes.md', { content: 'typed', baseline: 'saved', revision: 'r1' }],
+  ])
+  // Nothing typed since the last save, or a file the server co-edits, has nothing to hand over.
+  assert.deepEqual(typingLeftUnsaved({ shown: { ...shown, dirty: false }, drafts: {} }), [])
+  assert.deepEqual(typingLeftUnsaved({ shown, drafts: {}, coEditedPath: 'notes.md' }), [])
+  assert.deepEqual(typingLeftUnsaved({ shown: null, drafts: null }), [])
 })

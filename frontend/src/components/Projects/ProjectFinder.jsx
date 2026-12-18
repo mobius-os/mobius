@@ -23,7 +23,7 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveTypedText, takeInNewerText, textRevision, typingLeftUnsaved } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -413,6 +413,15 @@ export default function ProjectFinder({
       void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
     }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
   }, [dropDrafts, persistText, queryClient, source])
+  // Closing altogether (the project left, or the screen it was on replaced
+  // before a pause's save ran) leaves every file at once: its typing saves
+  // in the background too, rather than going with the editor.
+  const saveDraftInBackgroundRef = useRef(saveDraftInBackground)
+  saveDraftInBackgroundRef.current = saveDraftInBackground
+  useEffect(() => () => {
+    const left = typingLeftUnsaved({ shown: liveFileRef.current, drafts: draftsRef.current, coEditedPath: liveUpRef.current })
+    for (const [path, draft] of left) saveDraftInBackgroundRef.current(path, draft)
+  }, [])
 
   // Co-editing (lib/liveDocument.js): while the open file's session is up,
   // everyone's typing meets in one text on the server, which keeps it; the

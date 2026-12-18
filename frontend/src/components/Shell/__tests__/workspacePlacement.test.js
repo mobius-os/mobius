@@ -854,6 +854,25 @@ test('opening a project or its result never switches the owner into Builder', ()
   assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
 })
 
+test('leaving a project in Standard settles its typing, and a chat request opens the project once', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  const finderSource = readFileSync(new URL('../../Projects/ProjectFinder.jsx', import.meta.url), 'utf8')
+  // Standard drops the project's screen on any route change (All projects,
+  // browser Back), so the editor itself saves what it still holds as it closes
+  // (projectTextSave.typingLeftUnsaved, tested there).
+  assert.match(finderSource, /useEffect\(\(\) => \(\) => \{\s*const left = typingLeftUnsaved\(\{ shown: liveFileRef\.current, drafts: draftsRef\.current, coEditedPath: liveUpRef\.current \}\)\s*for \(const \[path, draft\] of left\) saveDraftInBackgroundRef\.current\(path, draft\)/)
+  // All projects waits for a pending save and asks before leaving typing that can't save.
+  assert.match(workspaceSource, /onAllProjects=\{onBack \? fromDrawer\(leaveProject\) : null\}/)
+  assert.match(workspaceSource, /async function leaveProject\(\) \{\s*if \(await lettingGoOfFiles\(\[\.\.\.unsavedRef\.current\]/)
+  // A tab closed without saving lets its edit go before the Finder closes.
+  assert.match(workspaceSource, /\(filesIn \|\| activeFile \|\| filePaths\.length > 0 \|\| unsavedFiles\.size > 0\) && \(/)
+  // The project reports a requested tab taken; the shell then drops that
+  // request, so a later plain entry opens the project fresh, not on that chat.
+  assert.match(workspaceSource, /openTab\(requestedTab\.tab\)\s*onRequestedTabHandled\?\.\(requestedTab\.key\)/)
+  assert.match(shellSource, /onRequestedTabHandled=\{key => setProjectTabRequest\(current => \(current\?\.key === key \? null : current\)\)\}/)
+})
+
 // Prop names of the first `<PaneChatView ... />` element in `source`.
 function paneChatViewPropNames(source) {
   const start = source.indexOf('<PaneChatView')

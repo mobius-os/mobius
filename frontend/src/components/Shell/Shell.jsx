@@ -1736,7 +1736,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const [projectRenameId, setProjectRenameId] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
   // { projectId, tab, key }: the shell asking a project to show one of its
-  // own tabs ('chat:<id>' or 'artifact:<id>').
+  // own tabs ('chat:<id>' or 'artifact:<id>'), until the project takes it.
   const [projectTabRequest, setProjectTabRequest] = useState(null)
   const projectChatLookup = useMemo(() => {
     const next = { ...projectChatMeta }
@@ -5899,6 +5899,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   <ProjectsDirectory
                     projects={pins.projectedItems.projects}
                     liveStates={projectLiveStates}
+                    liveChatById={chatById}
+                    pinnedChatIds={pinnedChatIds}
                     templates={projectTemplates}
                     status={projectsStatus}
                     onRetry={() => Promise.all([
@@ -6007,6 +6009,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                       paneId: paned?.paneId ?? null,
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
+                    onRequestedTabHandled={key => setProjectTabRequest(current => (current?.key === key ? null : current))}
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}

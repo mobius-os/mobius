@@ -6922,7 +6922,7 @@ export default function ChatView({
             )
           ) : (
             <div className="chat__empty">
-              <ChatLandingGreeting onSuggestion={restoreComposerText} />
+              <ChatLandingGreeting onSuggestion={restoreComposerText} draft={input} />
               {newChatStatusMessage && (
                 <>
                   <p className="chat__empty-sub" role="status">

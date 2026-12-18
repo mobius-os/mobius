@@ -11,7 +11,7 @@ import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { liveProjectChat, projectChatActionsFor, projectChatIsListed } from '../../lib/projectChats.js'
+import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -77,8 +77,11 @@ export default function ProjectWorkspace({
   allowOpenInNewTab = true,
   // (chatId, { active }) => the shell's chat view for one of this project's chats.
   renderChat,
-  // { tab, key }: the shell asking this project to show one of its tabs.
+  // { tab, key }: the shell asking this project to show one of its tabs, once:
+  // the project reports it taken (`onRequestedTabHandled(key)`), so a later
+  // plain entry opens the project fresh rather than on that tab again.
   requestedTab = null,
+  onRequestedTabHandled,
   visible = true,
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
@@ -201,8 +204,12 @@ export default function ProjectWorkspace({
     setFilesIn(false)
   }, [project.id])
   // A chat, result or file the shell asks for opens as its tab.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
+  useEffect(() => {
+    if (!requestedTab?.tab) return
+    openTab(requestedTab.tab)
+    onRequestedTabHandled?.(requestedTab.key)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedTab?.key])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -270,21 +277,40 @@ export default function ProjectWorkspace({
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
   }
-  // Typing saves itself a moment after each pause, so a file closed mid-edit
-  // waits briefly for that save; only one that still can't save asks.
+  // Typing saves itself a moment after each pause, so letting go of files
+  // mid-edit (closing one's tab, leaving the project) waits briefly for that
+  // save; only typing that still can't save asks (`ask` words the question
+  // for the files left).
+  async function lettingGoOfFiles(paths, ask) {
+    const unsaved = () => paths.filter(path => unsavedRef.current.has(path))
+    for (let waited = 0; waited < 3000 && unsaved().length; waited += 150) {
+      await new Promise(resolve => setTimeout(resolve, 150))
+    }
+    const left = unsaved()
+    return !left.length || confirmDialog({
+      title: left.length === 1
+        ? `“${left[0].split('/').pop()}” hasn’t saved its last edit`
+        : `${left.length} files haven’t saved their last edits`,
+      ...ask(left), tone: 'danger',
+    })
+  }
+
   async function closeTab(id) {
     const path = id.startsWith('file:') ? id.slice(5) : null
-    if (path && unsavedRef.current.has(path)) {
-      for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
-        await new Promise(resolve => setTimeout(resolve, 150))
-      }
-      if (unsavedRef.current.has(path) && !(await confirmDialog({
-        title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
-        message: 'Close it anyway? That last edit will be lost.',
-        confirmLabel: 'Close without saving', tone: 'danger',
-      }))) return
-    }
+    if (path && !(await lettingGoOfFiles([path], () => ({
+      message: 'Close it anyway? That last edit will be lost.',
+      confirmLabel: 'Close without saving',
+    })))) return
     removeTab(id)
+  }
+
+  // All projects closes the project (Standard shows one screen), so it lets
+  // go of its files as closing their tabs does.
+  async function leaveProject() {
+    if (await lettingGoOfFiles([...unsavedRef.current], left => ({
+      message: `Leave anyway? ${left.length === 1 ? 'That last edit' : 'Those edits'} may be lost.`,
+      confirmLabel: 'Leave without saving',
+    }))) onBack?.()
   }
 
   function removeTab(id) {
@@ -478,9 +504,7 @@ export default function ProjectWorkspace({
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
   // reopens them.
-  const listedChats = chats
-    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
-    .filter(chat => projectChatIsListed(chat, pinnedChatIds))
+  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived. For a
   // member, My chats are their own and Shared chats those others shared (the
   // owner's included). For the owner, My chats are hers and Shared chats those
@@ -551,7 +575,7 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
-      onAllProjects={onBack ? fromDrawer(onBack) : null}
+      onAllProjects={onBack ? fromDrawer(leaveProject) : null}
       allProjectsLabel={backLabel}
       // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
@@ -660,8 +684,10 @@ export default function ProjectWorkspace({
               </div>
             )}
             {/* The open file tabs share one Finder; its tree is in the
-                sidebar while Files is stepped in. */}
-            {(filesIn || activeFile || filePaths.length > 0) && (
+                sidebar while Files is stepped in. It stays while it holds
+                unsaved typing, so a last tab closed without saving lets its
+                edit go before the Finder closes (closing saves what it holds). */}
+            {(filesIn || activeFile || filePaths.length > 0 || unsavedFiles.size > 0) && (
               <div className="project-workspace__view" hidden={!activeFile}>
                 <div className="project-workspace__files">
                   <ProjectFinder

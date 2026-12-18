@@ -16,7 +16,7 @@ function stripComments(css) {
 }
 
 test('an empty chat keeps the Möbius brand anchor above its prompt', () => {
-  assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} \/>/)
+  assert.match(chatView, /<div className="chat__empty">\s*<ChatLandingGreeting onSuggestion=\{restoreComposerText\} draft=\{input\} \/>/)
   assert.match(chatLandingGreeting, /src="\/moebius\.png"/)
   assert.match(chatLandingGreeting, /className="chat__empty-glyph"[\s\S]*?What's on your mind\?/)
   assert.match(chatCss, /\.chat__empty-glyph\s*\{[\s\S]*?width:\s*76px/)
