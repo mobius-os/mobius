@@ -283,6 +283,8 @@ async def _catch_up_finished(state: dict) -> None:
   def mutate(fresh: dict) -> None:
     if fresh.get("pending") or fresh.get("last_run") != last:
       return
+    if fresh.get("owed_restart") == last["target_sha"]:
+      fresh["owed_restart"] = None
     record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
     fresh["last_run"]["at"] = last["at"]
 
