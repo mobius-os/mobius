@@ -465,7 +465,7 @@ def test_registry_refresh_cannot_pair_old_rows_with_new_default(discovery, clien
     provider._publish_catalogue(parse_catalogue(updated))
     # Another provider finished discovery after the Mobius cached read.
     return {'mobius': old}
-  monkeypatch.setattr(providers, 'list_models', concurrent_refresh)
+  monkeypatch.setattr(providers, '_discover_models', concurrent_refresh)
   body = client.get('/api/models', headers=auth).json()
   assert [row['id'] for row in body['providers']['mobius']] == ['next-model']
   assert body['defaults']['mobius'] == 'next-model'

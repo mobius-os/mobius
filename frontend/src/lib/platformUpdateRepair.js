@@ -34,6 +34,9 @@ export function platformUpdateRepairReason({ preview, platform, rebuild, error =
     && ['failed', 'rolled_back'].includes(rebuild.state)) {
     return 'The last attempt to finish this update needs attention.'
   }
+  // A restart refused for the branch says what to do in a fixed sentence;
+  // other refusals can carry raw startup output, so they keep the generic line.
+  if (errorCode === 'platform_source_off_main' && error) return error
   if (error || platform?.state === 'rolled_back') {
     return 'The update needs attention before you try again.'
   }

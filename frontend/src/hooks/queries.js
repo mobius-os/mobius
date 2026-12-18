@@ -54,6 +54,7 @@ const walkthroughKey = ['owner', 'walkthrough']
 const versionKey = ['version']
 const platformStatusKey = ['platform', 'status']
 const platformAutoUpdateKey = ['platform', 'auto-update']
+const platformVersionKey = ['platform', 'version']
 
 async function fetchTheme() {
   const res = await api.theme.get()
@@ -393,6 +394,14 @@ function modelRegistryQueryOptions({ enabled = true } = {}) {
   }
 }
 
+function invalidateModelRegistry(queryClient) {
+  // Invalidation alone joins a pending first read. Its pre-change catalogue
+  // would then count as fresh for the full picker TTL.
+  const registry = { queryKey: modelRegistryKey }
+  void queryClient.cancelQueries(registry)
+  return queryClient.invalidateQueries(registry)
+}
+
 function useModelRegistryQuery(options) {
   return useQuery(modelRegistryQueryOptions(options))
 }
@@ -671,6 +680,53 @@ export const platformAutoUpdateQueries = {
   current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
 }
 
+async function fetchPlatformVersion() {
+  const res = await api.platform.version()
+  return jsonOrThrow(res, 'platform version fetch failed:')
+}
+
+function usePlatformVersionQuery({ enabled = true } = {}) {
+  // Persisted like the schedule: the Version rows paint their last answer at
+  // once and refresh on every Settings visit.
+  return useQuery({ queryKey: platformVersionKey, queryFn: fetchPlatformVersion, enabled, staleTime: 0 })
+}
+
+// Reads the view now and resolves to it, or throws when it could not be read.
+// A read already under way may have started before what the caller knows
+// changed, so it is cancelled rather than joined.
+async function readPlatformVersion(queryClient) {
+  await queryClient.cancelQueries({ queryKey: platformVersionKey })
+  return queryClient.fetchQuery({ queryKey: platformVersionKey, queryFn: fetchPlatformVersion, staleTime: 0 })
+}
+
+// A saved channel shows at once. What depends on it (the version, how far
+// behind, the local changes) is marked stale until it is read again, so a
+// failed read leaves the saved choice on screen rather than the old one.
+// Resolves to whether the new details were read.
+async function platformChannelSaved(queryClient, channel) {
+  await queryClient.cancelQueries({ queryKey: platformVersionKey })
+  queryClient.setQueryData(platformVersionKey, view => view && { ...view, channel, details_stale: true })
+  try {
+    await readPlatformVersion(queryClient)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// An owner's update check reads the local changes again even when no release
+// moved: they change with the files, not with the releases. A read already
+// under way is joined rather than restarted.
+function platformVersionChecked(queryClient) {
+  return queryClient.invalidateQueries({ queryKey: platformVersionKey }, { cancelRefetch: false })
+}
+
+export const platformVersionQueries = {
+  current: { key: platformVersionKey, useQuery: usePlatformVersionQuery, read: readPlatformVersion },
+  channelSaved: platformChannelSaved,
+  checked: platformVersionChecked,
+}
+
 export const platformStatusQueries = {
   current: {
     key: platformStatusKey,
@@ -895,7 +951,7 @@ export const modelQueries = {
     key: modelRegistryKey,
     options: modelRegistryQueryOptions,
     useQuery: useModelRegistryQuery,
-    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    invalidate: invalidateModelRegistry,
   },
   prefs: {
     key: modelPrefsKey,
@@ -911,7 +967,7 @@ export const modelQueries = {
   // A reconnect may select a different account, so that provider's allowance
   // is cleared rather than shown while the new reading is in flight.
   providersChanged: (queryClient, provider) => Promise.all([
-    queryClient.invalidateQueries({ queryKey: modelRegistryKey }),
+    invalidateModelRegistry(queryClient),
     authQueries.provider.statuses.invalidate(queryClient),
     queryClient.invalidateQueries({ queryKey: settingsKey, exact: true }),
     settingsQueries.providerUsage.reset(queryClient, provider),

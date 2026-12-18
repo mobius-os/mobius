@@ -8,15 +8,12 @@
 }
 @keyframes project-new-fade { from { opacity: 0; } }
 .project-new {
+  --own-dialog-radius: 18px;
   width: min(640px, 100%);
   max-height: calc(100dvh - 40px);
   display: flex; flex-direction: column;
   overflow: hidden;
   color: var(--text);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, .6);
   font-size: 14px;
   animation: project-new-in 200ms cubic-bezier(.16, 1, .3, 1) both;
 }
@@ -106,13 +103,8 @@
   border: 0; border-radius: 9px; color: var(--muted); background: transparent; font: inherit; font-size: 12.5px; cursor: pointer;
 }
 .project-new__imports > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 6%, transparent); }
-.project-new__primary {
-  min-height: 42px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 18px;
-  border: 0; border-radius: 11px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; margin-left: auto;
-}
-.project-new__primary:hover:not(:disabled) { background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text))); }
-.project-new__primary:disabled { opacity: .5; cursor: default; }
+/* The dialog's main action is ui/Button (lg), pushed to the trailing edge. */
+.project-new__primary { margin-left: auto; }
 .project-new button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .project-new__summary { display: grid; gap: 10px; justify-items: start; }
@@ -134,7 +126,7 @@
 
 @media (max-width: 560px) {
   .project-new__overlay { align-items: flex-end; padding: 0; }
-  .project-new { max-height: 92dvh; border-radius: 18px 18px 0 0; }
+  .project-new { max-height: 92dvh; border-radius: var(--m-radius-sheet, 18px) var(--m-radius-sheet, 18px) 0 0; }
   .project-new__sharing { grid-template-columns: 1fr; }
   .project-new__types { grid-template-columns: 1fr; }
 }
