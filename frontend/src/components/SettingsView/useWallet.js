@@ -254,15 +254,17 @@ export function useWallet({ queryClient, active }) {
     await refreshAfterAction(receipt)
   }, [refreshAfterAction, currency])
 
+  const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
+
   // Checking a withdrawal still being confirmed only reads the wallet: the
   // service settles a pending withdrawal while reading, and never starts a
   // new one from a read, even when the old one settled meanwhile.
   const checkWithdrawal = useCallback(async () => {
     if (!mounted.current || !currentPairing || pairing.current !== currentPairing) return
-    const request = { pairing: currentPairing, busy: 'check' }
+    const request = { ...result, pairing: currentPairing, busy: 'check' }
     setEarningsResult(request)
     await refreshAfterAction(request)
-  }, [currentPairing, refreshAfterAction])
+  }, [currentPairing, refreshAfterAction, result])
 
   // A Möbius launched from mobius.you connects to its owner's own wallet: the
   // server asks the launcher for this installation's key, so nobody copies one.
@@ -283,7 +285,6 @@ export function useWallet({ queryClient, active }) {
     }
   }, [load])
 
-  const result = earningsResult?.pairing === summary?.pairing ? earningsResult : null
   return {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,

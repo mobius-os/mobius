@@ -483,8 +483,10 @@ test('with nothing cleared there is nothing to withdraw or keep', () => {
   assert.match(html, /<button[^>]*disabled=""[^>]*>Keep as credits/)
 })
 
-test('a wallet without earnings shows no earnings panel', () => {
-  assert.doesNotMatch(render(), /Earnings/)
+test('a wallet without earnings or payout access shows neither an earnings panel nor a retry', () => {
+  assert.doesNotMatch(render(), /Earnings|Check again/)
+  const chargeOnly = render({ summary: { ...SUMMARY, earnings: null, error: null } })
+  assert.doesNotMatch(chargeOnly, /Earnings|Check again/)
 })
 
 test('payout outcomes say where the money went or that it is safe', () => {

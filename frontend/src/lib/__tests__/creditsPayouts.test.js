@@ -38,8 +38,9 @@ async function openCredits(t, initial = {}) {
   }
   globalThis.window = new EventTarget()
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
-  globalThis.fetch = async url => {
+  globalThis.fetch = async (url, options) => {
     const { pathname, searchParams } = new URL(url, 'https://test.invalid')
+    if (options?.method === 'POST') server.posts += 1
     const { pairing } = server
     const currency = pairing === 'A' ? 'gbp' : 'usd'
     if (pathname === '/api/identity/credits') {
@@ -47,8 +48,10 @@ async function openCredits(t, initial = {}) {
       if (server.failure === 'summary') return answer({}, 503)
       return answer({
         pairing, mode: 'customer',
+        error: server.failure === 'earnings' ? { code: '', message: 'Payouts timed out' } : null,
         balance: server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
         earnings: server.failure === 'earnings' ? null : {
+          withdrawal_unresolved: server.unresolved,
           connected: true, transfers_active: true, withdraw_available: true, earned: '5.00',
           withdrawable: '5.00', withdrawable_micro: 5_000_000, destination_ref: `opaque-${pairing}`,
           destination: pairing === 'A' ? '…aaaa' : '…bbbb',
@@ -65,7 +68,6 @@ async function openCredits(t, initial = {}) {
       return answer({ transactions })
     }
     if (pathname.endsWith('/v2/payouts/withdraw')) {
-      server.posts += 1
       if (server.holdWrite) await server.holdWrite
       if (server.refuse) return answer({ detail: { message: 'A refused the withdrawal' } }, 409)
       return answer({ status: server.pending ? 'pending' : 'done', amount: '5.00' })
@@ -81,10 +83,45 @@ async function openCredits(t, initial = {}) {
   await flush()
   return {
     server, withdraw: () => hook.result.current.withdraw(terms),
+    check: () => hook.result.current.checkWithdrawal(),
     render: () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(AccountCredits, { wallet: hook.result.current }))),
   }
 }
+
+test('a failed withdrawal check keeps a read-only retry until earnings return', async t => {
+  const { server, check, render } = await openCredits(t, { unresolved: true, history: [debit] })
+  assert.match(render(), />Check withdrawal</)
+  server.failure = 'earnings'
+  await check()
+  const failed = render()
+  assert.match(failed, /£2\.00 in credits available/)
+  assert.match(failed, /could not check your withdrawal status/)
+  assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
+  assert.match(failed, /Withdrawal debit/)
+  assert.doesNotMatch(failed, /Withdraw to Stripe|Keep as credits|…aaaa/)
+
+  const retry = check()
+  assert.match(render(), /<button[^>]*disabled[^>]*>Checking…</)
+  await retry
+  assert.match(render(), />Check again</)
+  server.failure = null
+  server.unresolved = false
+  await check()
+  assert.match(render(), />Withdraw to Stripe</)
+  assert.doesNotMatch(render(), /Check again|could not check/)
+  assert.equal(server.posts, 0)
+})
+
+test('retrying a failed earnings read does not discard a completed withdrawal receipt', async t => {
+  const { server, check, withdraw, render } = await openCredits(t)
+  server.failure = 'earnings'
+  await withdraw()
+  assert.match(render(), receipt)
+  await check()
+  assert.match(render(), receipt)
+  assert.equal(server.posts, 1)
+})
 
 test('history reflects the reversal made during the final wallet read at unchanged balance', async t => {
   const { server, withdraw, render } = await openCredits(t)
