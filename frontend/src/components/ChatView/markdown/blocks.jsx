@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, memo } from 'react'
 import DOMPurify from 'dompurify'
 import Check from 'lucide-react/dist/esm/icons/check.mjs'
 import Copy from 'lucide-react/dist/esm/icons/copy.mjs'
@@ -9,6 +9,7 @@ import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
+import { parseVisual } from './nativeVisual.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
@@ -335,11 +336,16 @@ export function HorizontalRule() {
   return <hr className="md-hr" />
 }
 
+// If an old tab can no longer fetch this chunk, keep the data readable.
+const NativeVisual = lazy(() => import('./NativeVisual.jsx').catch(() => ({ default: CodeBlock })))
+
 /**
  * Renders a single block-level token.
  * Used by BlockQuote and other nesting containers.
  */
-export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBlocks = false }) {
+export function BlockToken({
+  token, onInternalNav, mediaDimensions, allowAppBlocks = false, allowVisuals = false,
+}) {
   switch (token.type) {
     case 'paragraph': return (
       <Paragraph
@@ -356,6 +362,18 @@ export function BlockToken({ token, onInternalNav, mediaDimensions, allowAppBloc
       />
     )
     case 'code': {
+      // Validate first: invalid data never waits on the renderer, and valid
+      // data keeps its code readable until the renderer has loaded.
+      const visual = allowVisuals && token.lang === 'mobius-visual' && !fencedCodeIsOpen(token)
+        ? parseVisual(token.text)
+        : null
+      if (visual) {
+        return (
+          <Suspense fallback={<CodeBlock token={token} />}>
+            <NativeVisual token={token} visual={visual} />
+          </Suspense>
+        )
+      }
       // Only the owner's assistant replies opt in; peer notes, documents,
       // errors and every other Markdown surface keep the fence as plain code.
       const block = allowAppBlocks ? appBlockFromToken(token) : null
@@ -404,4 +422,5 @@ export const MemoBlock = memo(BlockToken, (prev, next) => {
     && prev.onInternalNav === next.onInternalNav
     && prev.mediaDimensions === next.mediaDimensions
     && prev.allowAppBlocks === next.allowAppBlocks
+    && prev.allowVisuals === next.allowVisuals
 })
