@@ -34,7 +34,9 @@ A confined project's builds run in a room too (``project_builders``): its
 files and the provider's script read-only, a scratch output, the download
 exit below as its only network, and the guest limits. An app Apply from a
 linked app's project still runs as the backend user, so an agent in a shared
-project on an app's source folder can read it but not change it.
+project on an app's source folder can read it but not change it, and Apply
+publishes members' edits there only once the owner has seen and confirmed
+them (``app_source_review``).
 
 ``packages`` is a Projects-only tool, not one of the app tools
 (``agent_roles.TOOLS``): an app cannot declare it. It gives the room a second
