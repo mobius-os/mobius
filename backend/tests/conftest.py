@@ -40,6 +40,9 @@ os.environ["MOBIUS_TEST_DATABASE_ISOLATED"] = "1"
 os.environ["MOBIUS_APP_BASE"] = f"{_tmp}/apps"
 os.environ["API_BASE_URL"] = "http://127.0.0.1:9"
 os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
+# Every Claude turn starts and closes its own process unless a test opts in to
+# keeping it for the chat's next turn (test_claude_warm_processes.py).
+os.environ["MOBIUS_CLAUDE_WARM_PROCESSES"] = "0"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""

@@ -151,6 +151,14 @@ class ConnectorTurnPlan:
   claude_servers: dict[str, dict] = field(default_factory=dict, repr=False)
   codex_config: dict | None = field(default=None, repr=False)
   codex_env: dict[str, str] = field(default_factory=dict, repr=False)
+  # The run lineage the capabilities are bound to (owner epoch, browser
+  # grant): non-secret ids, so a process kept across turns can compare them.
+  lineage: tuple = field(default=(), repr=False)
+  # Per server key, the connection generation and app grant its capability
+  # was minted for. The broker rejects a capability once either moves on
+  # (disabling a connection rotates its generation), so a process that kept
+  # an earlier turn's capability compares these instead of the fresh bearer.
+  generations: dict[str, tuple] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -951,6 +959,7 @@ def build_turn_plan(
   claude_servers: dict[str, dict] = {}
   codex_servers: dict[str, dict] = {}
   codex_env: dict[str, str] = {}
+  generations: dict[str, tuple] = {}
   for row in rows:
     if only_urls is not None and str(row.url) not in only_urls:
       continue
@@ -985,6 +994,7 @@ def build_turn_plan(
         claude_servers[server_key]["timeout"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS * 1000
         codex_servers[server_key]["tool_timeout_sec"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS
       codex_env[env_var] = capability
+      generations[server_key] = (str(row.capability_id), app_chat_id, app_grant)
     except ConnectorError:
       log.warning("connection %s skipped because its broker plan is invalid", row.slug)
 
@@ -994,6 +1004,8 @@ def build_turn_plan(
     claude_servers=claude_servers,
     codex_config={"mcp_servers": codex_servers},
     codex_env=codex_env,
+    lineage=(owner_id, owner_epoch, browser_grant_id),
+    generations=generations,
   )
 
 

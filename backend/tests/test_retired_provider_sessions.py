@@ -134,6 +134,15 @@ async def _run_turn(
 PROVIDERS = (("codex", "Codex"), ("claude", "Claude Code"))
 
 
+def _provider_system_prompt(call: dict) -> str:
+  """What the provider starts with: Codex gets one prompt, Claude the stable
+  prompt and the first turn's one-time context apart."""
+  return "\n\n".join(filter(None, (
+    call.get("system_prompt") or call.get("skill_text"),
+    call.get("session_start_context"),
+  )))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("provider_id", "provider_name"), PROVIDERS)
 async def test_a_retired_session_starts_fresh_with_the_chats_own_history(
@@ -147,7 +156,7 @@ async def test_a_retired_session_starts_fresh_with_the_chats_own_history(
   # The request is sent once, after the history it continues, not inside it.
   assert call["user_message"].count("Carry on.") == 1
   # Its provider sees a first turn, so it also gets the first-turn context.
-  assert "<agent_experience>" in (call.get("system_prompt") or call.get("skill_text") or "")
+  assert "<agent_experience>" in _provider_system_prompt(call)
 
 
 @pytest.mark.asyncio
@@ -175,7 +184,7 @@ async def test_an_ordinary_session_still_resumes_natively(
   call = await _run_turn(monkeypatch, provider_id, provider_name, retired=False)
   assert call["session_id"] == "old-session"
   assert "<resumed_context>" not in call["user_message"]
-  assert "<agent_experience>" not in (call.get("system_prompt") or call.get("skill_text") or "")
+  assert "<agent_experience>" not in _provider_system_prompt(call)
 
 
 @pytest.mark.asyncio

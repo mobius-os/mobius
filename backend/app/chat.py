@@ -656,6 +656,8 @@ def mark_chat_deleted(chat_id: str) -> None:
   finalizing onto the soft-deleted row. Paired with `recover_chat_generation`.
   """
   registry.mark_deleted(chat_id)
+  from app import claude_warm
+  claude_warm.POOL.evict(chat_id, "chat deleted")
 
 
 def recover_chat_generation(chat_id: str) -> int:
@@ -2094,8 +2096,11 @@ async def drain_all_for_restart(
     stopped_runs=stopped_runs,
   )
   # Turns that finished just before the restart may still be closing their
-  # Claude process, which flushes the session the resumed chat will need.
-  # Bounded by what is left of the drain's own budget.
+  # Claude process, which flushes the session the resumed chat will need, and
+  # processes kept for a chat's next turn close the same way. Bounded by what
+  # is left of the drain's own budget.
+  from app import claude_warm
+  claude_warm.POOL.evict_all("restart")
   from app.claude_sdk_runner import join_claude_releases
   await join_claude_releases(timeout=max(0.0, min(
     _RESTART_RELEASE_JOIN_SECONDS,
@@ -3916,6 +3921,9 @@ async def _stop_chat_for_locked(
   # cancellation could release A's hold just as the old turn promotes B.
   if not (repeated_stop or drain_takeover):
     bump_run_generation(chat_id)
+  # Stop also ends a Claude process kept for this chat's next turn.
+  from app import claude_warm
+  claude_warm.POOL.evict(chat_id, "stopped")
   if handles and not (repeated_stop or drain_takeover):
     _clear_after_terminal_generation[chat_id] = stopped_gen
     _clear_after_terminal_status[chat_id] = "stopped"
@@ -7406,6 +7414,9 @@ async def _run_chat_impl_with_db(
 
   # This is deliberately request-scoped rather than part of the immutable
   # snapshot persisted above. On resumed turns `startup_context` is empty.
+  # The Claude runner gets the two apart: a process it keeps for the chat's
+  # next turn must not carry this turn's one-time context into it.
+  session_system_prompt = system_prompt
   if startup_context:
     system_prompt = f"{system_prompt}\n\n{startup_context}"
 
@@ -7562,6 +7573,9 @@ async def _run_chat_impl_with_db(
   # Correlates a failed turn with forks refused at the task cap (_park_exit).
   process_cap_hits_before = cgroup_process_cap_hits()
   if is_codex:
+    # A Claude process kept from before a provider switch serves no one now.
+    from app import claude_warm
+    claude_warm.POOL.evict(chat_id, "provider changed")
     log.info(
       "chat start chat_id=%s provider=%s session=%s msg_len=%d sdk=codex",
       chat_id, provider.name, session_id or "new", len(user_message),
@@ -7850,7 +7864,8 @@ async def _run_chat_impl_with_db(
             base_env=sdk_env,
             cwd=cwd,
             chat_id=chat_id,
-            skill_text=system_prompt,
+            skill_text=session_system_prompt,
+            session_start_context=startup_context,
             bc=sink,
             agent_settings=runner_agent_settings,
             skills_enabled=_skills_enabled(settings.data_dir),

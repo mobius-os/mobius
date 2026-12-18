@@ -93,6 +93,9 @@ PUBLIC_TURN_ENV = frozenset({
 })
 # The control tool server loads a helper turn's identity from this file.
 CALLER_ENV_FILE_ENV = "MOBIUS_CALLER_ENV_FILE"
+# A shared Claude process's hook stamps each control-tool call with its turn's
+# env file under this argument (read by mobius_control_mcp's _CallerEnv).
+CALLER_ENV_ARGUMENT = "_mobius_caller_env_file"
 
 
 # Codex runs hooks with the host's environment and names only the thread, so

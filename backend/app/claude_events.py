@@ -93,6 +93,7 @@ class NativeContinuationTracker:
   _tasks_seen_at_result: set[str] = field(default_factory=set)
   _settled_before_result: bool = False
   _started_tasks: set[str] = field(default_factory=set)
+  _finished_tasks: set[str] = field(default_factory=set)
   _inherited_notification: bool = False
 
   @property
@@ -111,7 +112,18 @@ class NativeContinuationTracker:
     if task_type in DEFERRING_TASK_TYPES:
       self._active_tasks.add(task_id)
 
+  @property
+  def left_tasks_running(self) -> bool:
+    """Whether a task this turn started (a background shell, say) never settled.
+
+    Such a task can still wake Claude after the turn, so its process must not
+    be kept for a later turn (see claude_warm).
+    """
+    return bool(self._started_tasks - self._finished_tasks)
+
   def task_finished(self, task_id: str | None) -> None:
+    if task_id:
+      self._finished_tasks.add(task_id)
     if task_id and task_id not in self._started_tasks:
       self._inherited_notification = True
     if not task_id or task_id not in self._active_tasks:

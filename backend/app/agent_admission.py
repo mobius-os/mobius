@@ -278,6 +278,17 @@ async def agent_turn_deferral(
   )
   if deferral is None:
     return None
+  if deferral.resource in ("memory", "processes"):
+    # Claude processes kept idle for a chat's next turn are a speed-up, never
+    # worth a wait: close them and measure again.
+    from app.claude_warm import release_for_resource_wait
+    if await release_for_resource_wait():
+      deferral = _deferral(
+        status_reader(data_dir), owner_overrides=owner_overrides,
+        owner_turn=owner_turn, starting_turns=holds.starting_turns(),
+      )
+      if deferral is None:
+        return None
   if "storage" in owner_overrides or _storage_deferral(status) is None:
     # Deleting paused chats' scratch frees no memory.
     return deferral
