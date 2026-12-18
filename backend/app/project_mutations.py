@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -240,6 +241,16 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
     plans.append((change, result, landed))
+  # Every write was planned against the same snapshot. A move must
+  # own both names, even when another edit followed an earlier rename.
+  moves = [write for write in writes if write.moves_from]
+  if moves:
+    uses = Counter(write.path for write in writes)
+    uses.update(move.moves_from for move in moves)
+    for move in moves:
+      for path in (move.moves_from, move.path):
+        if uses[path] > 1:
+          raise MoveBlocked(path)
   landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []

@@ -79,6 +79,47 @@ def _apply(db, project_id, *changes, actor="owner", name="Owner"):
 
 # -- browser saves stay a strict compare-and-set -------------------------------------
 
+@pytest.mark.parametrize(("other", "blocked"), [
+  ({"from_path": "b.txt", "path": "new.txt"}, "new.txt"),
+  ({"from_path": "a.txt", "path": "another.txt"}, "a.txt"),
+  ({"path": "new.txt"}, "new.txt"),
+  ({"path": "a.txt"}, "a.txt"),
+])
+def test_one_batch_cannot_reuse_either_name_of_a_move(client, auth, db, other, blocked):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  _save(client, auth, project_id, "b.txt", "b", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "move-overlap",
+    "changes": [
+      {"path": "extra.txt", "content": "ZQ=="},
+      {"from_path": "a.txt", "path": "new.txt", "content": "YQ==", "base_revision": _rev("a")},
+      {**other, "content": "Yg=="},
+    ],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "move_blocked"
+  assert response.json()["detail"]["path"] == blocked
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert (root / "b.txt").read_bytes() == b"b"
+  assert not any((root / p).exists() for p in ("extra.txt", "new.txt", "another.txt"))
+
+
+def test_disjoint_moves_in_one_batch_still_land(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  for name in ("a", "b"):
+    _save(client, auth, project_id, name, name, None)
+  _apply(db, project_id, *(pm.Change(path=f"{name}.txt", from_path=name, base_revision=_rev(name),
+                                    content=name.encode()) for name in ("a", "b")))
+  for name in ("a", "b"):
+    assert not (root / name).exists()
+    assert (root / f"{name}.txt").read_text() == name
+
+
 def test_a_save_and_the_version_it_replaced_are_kept_before_it_is_acknowledged(client, auth, db):
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
   # Written directly (no route recorded it), then replaced by a collaborator.
