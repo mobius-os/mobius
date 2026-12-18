@@ -2057,12 +2057,18 @@ export default function ChatView({
     request: apiFetch,
   })
 
-  // An embed can hide its picker but still need to confirm an app model
-  // after an upgrade. Only the server's selection refusal opens recovery.
-  const canRecoverModel = showPicker || (
-    embedded && !readOnly && chatInfo?.provider?.startsWith('app-')
-    && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
-  )
+  // The ordinary menu's visibility doesn't grant permission to save a choice.
+  // An embed that hides the menu may still need to reconfirm an app model.
+  const canRecoverModel = embedded
+    ? !readOnly && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
+      && (showPicker || chatInfo?.provider?.startsWith('app-'))
+    : showPicker
+
+  const requestModelRecovery = useCallback(err => {
+    if (!canRecoverModel || !isModelSelectionRequiredFailure(err)) return false
+    setModelSelectionRequest(request => request + 1)
+    return true
+  }, [canRecoverModel])
 
   useLayoutEffect(() => {
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
@@ -3888,8 +3894,6 @@ export default function ChatView({
         }
       } catch (err) {
         const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-        const modelSelectionBlocked = canRecoverModel
-          && isModelSelectionRequiredFailure(err)
         const keepQueued = !directSteer && shouldKeepQueuedAfterSendFailure(err)
         let failedAttempt = null
         // A durable outbox intent is now the owner of this row. Do not put a
@@ -3915,16 +3919,12 @@ export default function ChatView({
           }
           if (!stagesFiles) keepFailedDraft(failedAttempt, err)
         }
-        const banner = modelSelectionBlocked ? null : sendFailureNotice(err, {
+        const banner = requestModelRecovery(err) ? null : sendFailureNotice(err, {
           online: getOnlineSnapshot(), onInternalNav: internalNav,
         })
         setSendFailure(banner)
         if (!stagesFiles && !keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
-        if (modelSelectionBlocked) {
-          setModelSelectionRequest(request => request + 1)
-        } else if (pendingQuestionBlocked) {
-          revealPendingQuestion()
-        }
+        if (pendingQuestionBlocked) revealPendingQuestion()
         return false
       } finally {
         if (stagesFiles) stagedSendRef.current = false
@@ -4105,8 +4105,6 @@ export default function ChatView({
       return true
     } catch (err) {
       const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-      const modelSelectionBlocked = canRecoverModel
-        && isModelSelectionRequiredFailure(err)
       if (!pendingQuestionBlocked) {
         setSending(false)
         sendingRef.current = false
@@ -4145,15 +4143,12 @@ export default function ChatView({
           return next
         })
       }
-      const banner = modelSelectionBlocked ? null : sendFailureNotice(err, {
+      const banner = requestModelRecovery(err) ? null : sendFailureNotice(err, {
         online: getOnlineSnapshot(), onInternalNav: internalNav,
       })
       setSendFailure(banner)
       if (!keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
-      if (modelSelectionBlocked) {
-        setModelSelectionRequest(request => request + 1)
-        onStreamEndRef.current?.({ continues: false })
-      } else if (pendingQuestionBlocked) {
+      if (pendingQuestionBlocked) {
         revealPendingQuestion()
       } else {
         onStreamEndRef.current?.({ continues: false })
@@ -4177,7 +4172,7 @@ export default function ChatView({
     // stale-closure trap for callers crossing a render boundary).
   }, [
     chatId,
-    canRecoverModel,
+    requestModelRecovery,
     sendAfterSettingsSaved,
     localAnswerIntents,
     liveQuestionId,
@@ -4455,9 +4450,7 @@ export default function ChatView({
       sendingRef.current = wasSending
       setSending(wasSending)
       setServerRunningState(wasServerRunning)
-      if (canRecoverModel && isModelSelectionRequiredFailure(err)) {
-        setModelSelectionRequest(request => request + 1)
-      }
+      requestModelRecovery(err)
       if (isQuestionStateChangedError(err)) {
         // The backend refused this answer because the durable transcript no
         // longer has that open question (for example Stop cancelled it, or a
@@ -4478,7 +4471,7 @@ export default function ChatView({
     }
   }, [
     streamSend,
-    canRecoverModel,
+    requestModelRecovery,
     cancelQuestionSubmission,
     commitMessages,
     fetchMessages,
@@ -5231,7 +5224,7 @@ export default function ChatView({
       }
       adoptStartedQueueTurn(result)
     } catch (err) {
-      setSendFailure(queueSendFailureMessage(err))
+      if (!requestModelRecovery(err)) setSendFailure(queueSendFailureMessage(err))
       fetchMessages({ force: true, authoritative: true })
     } finally {
       sendQueueInFlightRef.current = false
@@ -7391,8 +7384,9 @@ export default function ChatView({
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={canRecoverModel ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
                 showPicker={showPicker}
+                canHandoff={canCondense}
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}
