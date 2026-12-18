@@ -5,7 +5,8 @@
    longer edit keeps the text to copy, with nothing sent. A rename, or a
    replacement by a file that is not text, never drops the typing or its
    choice, whether it is open then or opened after. A member who can no
-   longer edit is never offered a recovery that writes. (A plain text file:
+   longer edit is never offered a recovery that writes. A file tab closed
+   without saving forgets its typing; a closed project keeps it. (A plain text file:
    a Markdown preview needs a DOM this suite does not have.) */
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -238,6 +239,40 @@ test('switching from a file with typing to one with kept typing leaves the other
     assert.equal(keptFileDraft('project-1', 'b.txt', { storage: globalThis.localStorage })?.content, 'bee\nkept\n')
   } finally { finder.view.unmount() }
 })
+
+for (const closing of ['the file tab, without saving', 'the project']) {
+  test(`typing in the last open file, then closing ${closing}`, async () => {
+    const discardRef = { current: null }
+    const finder = openFinder(fileSource(), { discardRef })
+    const kept = () => keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content ?? null
+    try {
+      await settle()
+      finder.button(' Edit').props.onClick()
+      await settle()
+      finder.editor().props.onChange('one\ntwo\nmine\n')
+      await settle()
+      finder.editor().props.onChange('one\ntwo\nmine, more\n')
+      await settle()
+      assert.equal(kept(), 'one\ntwo\nmine\n', 'typing is kept as it goes')
+      // Closing the last file tab takes the editor away with it, before it
+      // sees the tab go: the workspace discards the typing first.
+      if (closing !== 'the project') discardRef.current('notes.txt')
+    } finally { finder.view.unmount() }
+    if (closing === 'the project') {
+      assert.equal(kept(), 'one\ntwo\nmine, more\n', 'a closed project keeps its last typing')
+    } else {
+      assert.equal(kept(), null, 'what the owner discarded is not kept to come back')
+      const reopened = openFinder()
+      try {
+        await settle()
+        assert.equal(reopened.editor(), undefined, 'the file opens as saved, not editing restored typing')
+        assert.doesNotMatch(reopened.text(), /Restored typing/)
+        await new Promise(resolve => setTimeout(resolve, 800))
+        assert.deepEqual(server.writes, [])
+      } finally { reopened.view.unmount() }
+    }
+  })
+}
 
 test('Done and Save leave a reopened draft waiting for its choice', async () => {
   keepEarlierTyping('one\nmine\n')

@@ -146,7 +146,8 @@ export default function ProjectFinder({
   // front: `file` is its path (null while another tab is in front),
   // `onOpenFile(path)` opens or shows a file's tab, `openFiles` lists the file
   // tabs, and the explorer draws into the project's sidebar (`explorerNode`).
-  // Moves, deletes and unsaved edits are reported so the tabs follow them.
+  // Moves, deletes and unsaved edits are reported so the tabs follow them,
+  // and a tab closed without saving forgets its typing (`discardRef`).
   // Without `onOpenFile` the Finder is a page of its own: the tree beside the
   // one file it shows (a shared project, an app's source).
   file = null,
@@ -156,6 +157,7 @@ export default function ProjectFinder({
   onFilesMoved,
   onFilesRemoved,
   onUnsavedChange,
+  discardRef,
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
@@ -424,6 +426,18 @@ export default function ProjectFinder({
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
   const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
+  // A file tab closed without saving forgets its typing here first: closing
+  // the last one can take this editor away before it sees the tab go, and
+  // what it keeps on the way out would bring the discarded typing back.
+  useEffect(() => {
+    if (!discardRef) return undefined
+    const discard = path => {
+      dropDrafts(candidate => candidate === path)
+      keptDrafts.discard(path)
+    }
+    discardRef.current = discard
+    return () => { if (discardRef.current === discard) discardRef.current = null }
+  }, [discardRef, dropDrafts, keptDrafts])
   const savingRef = useRef(false)
   const afterSaveTimer = useRef(null)
   // The text whose save just failed: autosave waits for more typing (or

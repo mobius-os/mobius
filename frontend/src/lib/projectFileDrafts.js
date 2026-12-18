@@ -32,9 +32,15 @@ import { mergeText } from './textMerge.js'
 import { localStore } from './workspaceStorage.js'
 
 export const KEPT_FILE_DRAFT_PREFIX = 'draft:project-file:'
-// Bounds: the newest drafts win. A full browser storage instead keeps the
-// drafts it holds (`put`). A file too large to keep is still protected while
-// its editor stays open.
+// Bounds: what is kept stays. A new version is kept only if every kept draft
+// still fits the bounds beside it (its own file's earlier copy aside); one
+// that does not is not kept, and that file's earlier copy stays, as a full
+// browser storage does (`put`). Nothing a writer keeps is removed by another
+// to make room: tabs have no lock between them, so each choosing what to
+// remove from its own view could remove what the other just kept. Two tabs
+// writing at the very same moment may each go a little past the bounds
+// instead; drafts leave once saved, discarded or past the age bound. A file
+// too large to keep is still protected while its editor stays open.
 export const MAX_KEPT_DRAFTS = 20
 export const MAX_KEPT_CHARS = 1_000_000
 export const KEPT_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -95,7 +101,7 @@ const isDraft = value => typeof value?.content === 'string' && typeof value.base
   && typeof value.path === 'string' && Number.isFinite(value.at)
 
 // Every kept record in `storage`, as { key, draft }; draft is null where the
-// record is unreadable (the bounds drop it).
+// record is unreadable (`dropExpired` removes it).
 function records(storage) {
   const found = []
   try {
@@ -128,28 +134,16 @@ function remove(storage, keys) {
 
 const sizeOf = draft => draft.content.length + draft.baseline.length
 
-// The drafts the bounds keep: `first` (a write's new versions) ahead of the
-// rest, then the newest.
-function bounded(drafts, now, first = []) {
-  const kept = []
-  let chars = 0
-  const rest = drafts.filter(draft => !first.includes(draft)).sort((a, b) => b.at - a.at)
-  for (const draft of [...first, ...rest]) {
-    if (!fresh(draft, now) || kept.length >= MAX_KEPT_DRAFTS || chars + sizeOf(draft) > MAX_KEPT_CHARS) continue
-    kept.push(draft)
-    chars += sizeOf(draft)
-  }
-  return kept
+// Whether `drafts` (still fresh) fit the bounds together.
+function fits(drafts) {
+  return drafts.length <= MAX_KEPT_DRAFTS && drafts.reduce((chars, draft) => chars + sizeOf(draft), 0) <= MAX_KEPT_CHARS
 }
 
-// Drops what the bounds no longer keep (and unreadable records), keeping
-// first the records named in `first` (keys): a write's new versions and the
-// earlier copies it still reserves.
-function prune(storage, now, first = []) {
-  const all = records(storage)
-  const ahead = all.map(record => record.draft).filter(draft => draft && first.includes(draft.key))
-  const kept = new Set(bounded(all.map(record => record.draft).filter(Boolean), now, ahead).map(draft => draft.key))
-  remove(storage, all.filter(record => !kept.has(record.key)).map(record => record.key))
+// Drops records no writer can offer back any more: unreadable, or past the
+// age bound. Every tab agrees on these, so removing them takes nothing
+// another tab still keeps.
+function dropExpired(storage, now) {
+  remove(storage, records(storage).filter(record => !record.draft || !fresh(record.draft, now)).map(record => record.key))
 }
 
 // Writes one record; whether it was written. A full storage refuses it and
@@ -197,6 +191,8 @@ export function keptFileDraft(scope, path, { storage = draftStorage(), session =
  * replaces the earlier one only once it is written: one the bounds or a full
  * storage refuse leaves the earlier copy kept. Once its sign-in ends or
  * changes it writes nothing more: signing out clears the storage after it.
+ * `discard(path)` forgets that file's typing at once, before the editor
+ * holding it goes, so its last write cannot keep what the owner discarded.
  */
 export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
   const writer = newWriter()
@@ -208,10 +204,15 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
   // reopened here.
   const written = new Map()
   const adopted = new Map()
-  return {
+  const keeper = {
     scope,
     note(unsaved) { noted = unsaved },
     adopt(path, version) { adopted.set(path, version.key) },
+    discard(path) {
+      if (!Object.hasOwn(noted, path) && !written.has(path) && !adopted.has(path)) return
+      noted = Object.fromEntries(Object.entries(noted).filter(([candidate]) => candidate !== path))
+      keeper.flush()
+    },
     flush() {
       if (own && session() !== own) own = null
       const store = storage()
@@ -228,36 +229,26 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
         at: now, writer, session: own, key: `${KEPT_FILE_DRAFT_PREFIX}${writer}:${(count += 1)}`,
       }))
       const earlier = path => [written.get(path)?.key, adopted.get(path)].filter(Boolean)
-      // One retention decision for writing and pruning: a file's earlier
-      // copy stays reserved until its new version is written, so a new
-      // version is written only if it fits the bounds beside every version
-      // already written here and every copy still reserved; one that does
-      // not fit waits, its own earlier copy reserved in turn. Pruning then
-      // keeps the same versions and copies first, so it never removes the
-      // only copy of a file whose new version was refused.
-      let standing = records(store).map(record => record.draft).filter(Boolean)
-      const pending = new Set(changed.map(([path]) => path))
-      const reserved = except => [...pending].filter(path => path !== except)
-        .flatMap(path => standing.filter(kept => earlier(path).includes(kept.key) && fresh(kept, now)))
-      const landed = []
+      // A file's earlier copy is replaced only once its new version is
+      // written, and a new version is written only if it fits the bounds
+      // beside everything kept now: one that does not leaves its earlier
+      // copy, and every other writer's drafts, as they are.
+      let standing = records(store).map(record => record.draft).filter(kept => kept && fresh(kept, now))
       versions.forEach((version, index) => {
         const [path, typing] = changed[index]
         const replaced = new Set(earlier(path))
         const others = standing.filter(kept => !replaced.has(kept.key))
-        const first = [...landed, version, ...reserved(path)]
-        const kept = bounded(others, now, first)
         const { key, ...draft } = version
-        if (!first.every(wanted => kept.includes(wanted)) || !put(store, key, draft)) return
+        if (!fits([...others, version]) || !put(store, key, draft)) return
         remove(store, [...replaced])
-        standing = others
-        pending.delete(path)
-        landed.push(version)
+        standing = [...others, version]
         written.set(path, { draft: typing, key })
         adopted.delete(path)
       })
-      prune(store, now, [...landed, ...reserved(null)].map(kept => kept.key))
+      dropExpired(store, now)
     },
   }
+  return keeper
 }
 
 /** The typing combined with the `latest` text line by line, or null where both changed the same lines. */

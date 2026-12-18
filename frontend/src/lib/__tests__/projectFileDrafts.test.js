@@ -1,5 +1,6 @@
 /* Typing in a project file that has not saved yet is kept in this browser
-   until it saves: by file source and path, one version per editor, bounded,
+   until it saves: by file source and path, one version per editor, bounded
+   without one editor removing another's,
    forgotten once saved or discarded, written and offered back only under the
    sign-in it was typed in, cleared with the owner's other drafts at sign-out,
    and offered back on reopening combined with what was saved meanwhile, or
@@ -120,7 +121,27 @@ test('a draft reopened from storage is forgotten once that file saves or is disc
   assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
 })
 
-test('kept drafts are bounded: the newest win by count, size and age', t => {
+test('discarding a file forgets its typing, kept or reopened, at once and for the keeper’s last write', () => {
+  const storage = memoryStorage()
+  const before = keeperFor('project-1', storage)
+  before.note({ 'a.md': draft('reopened') })
+  before.flush()
+  const keeper = keeperFor('project-1', storage)
+  keeper.adopt('a.md', reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }).kept)
+  keeper.note({ 'b.md': draft('kept'), 'c.md': draft('other') })
+  keeper.flush()
+  // Typing noted, not written yet.
+  keeper.note({ 'a.md': draft('reopened, more'), 'b.md': draft('kept, more'), 'c.md': draft('other') })
+  keeper.discard('a.md')
+  keeper.discard('b.md')
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'b.md'), null)
+  // The editor going away writes what it still holds: the rest.
+  keeper.flush()
+  assert.deepEqual(stored(storage).map(entry => entry.content), ['other'])
+})
+
+test('kept drafts are bounded by count, size and age, and what is kept stays', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const storage = memoryStorage()
   const older = keeperFor('project-1', storage)
@@ -131,8 +152,15 @@ test('kept drafts are bounded: the newest win by count, size and age', t => {
   const newer = keeperFor('project-2', storage)
   newer.note(many)
   newer.flush()
+  // The newer typing never pushes out what another editor kept: the one
+  // version with no room left is not kept, and waits for room.
   assert.equal(stored(storage).length, MAX_KEPT_DRAFTS)
-  assert.equal(keptIn(storage, 'project-1', 'oldest.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'oldest.md').content, 'oldest')
+  assert.equal(keptIn(storage, 'project-2', `g${MAX_KEPT_DRAFTS - 1}.md`), null)
+  older.note({})
+  older.flush()
+  newer.flush()
+  assert.equal(keptIn(storage, 'project-2', `g${MAX_KEPT_DRAFTS - 1}.md`).content, `g ${MAX_KEPT_DRAFTS - 1}`)
 
   // One file too large to keep is not kept, and does not push others out.
   storage.values.clear()
@@ -366,6 +394,54 @@ test('two tabs writing at the same moment keep both tabs’ drafts, of one file 
   storage.beforeWrite = () => tabA.flush()
   tabB.flush()
   assert.deepEqual(stored(storage).map(entry => entry.content).sort(), ['v1\nB’s other file, more\n', 'v1\nfrom A, more\n', 'v1\nfrom B, more\n'])
+})
+
+test('tabs near the size bound never remove what another tab kept, even writing at the same moment', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const tabA = keeperFor('project-1', storage)
+  const keptA = draft(`v1\n${'a'.repeat(700_000)}\n`)
+  tabA.note({ 'a.md': keptA })
+  tabA.flush()
+  t.mock.timers.tick(1_000)
+  // A's new a.md is too large to keep, so its earlier copy stays; A also
+  // types in c.md while B writes b.md, between A reading what was kept and
+  // its write landing. Together they go past the size bound.
+  const tabB = keeperFor('project-1', storage)
+  const typedB = draft(`v1\n${'b'.repeat(250_000)}\n`)
+  const typedC = draft(`v1\n${'c'.repeat(100_000)}\n`)
+  tabB.note({ 'b.md': typedB })
+  storage.beforeWrite = () => tabB.flush()
+  tabA.note({ 'a.md': draft('x'.repeat(MAX_KEPT_CHARS)), 'c.md': typedC })
+  tabA.flush()
+  // Every draft either tab kept is still kept, after each writes again too.
+  const contents = () => stored(storage).map(entry => entry.content).sort()
+  const expected = [keptA.content, typedB.content, typedC.content].sort()
+  assert.deepEqual(contents(), expected)
+  t.mock.timers.tick(1_000)
+  tabB.flush()
+  tabA.flush()
+  assert.deepEqual(contents(), expected)
+})
+
+test('two tabs writing two files each at the count bound never remove another editor’s drafts', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const earlier = keeperFor('project-1', storage)
+  const before = Object.fromEntries(Array.from({ length: MAX_KEPT_DRAFTS - 3 }, (_, index) => [`e${index}.md`, draft(`e ${index}`)]))
+  earlier.note(before)
+  earlier.flush()
+  t.mock.timers.tick(1_000)
+  const tabA = keeperFor('project-1', storage)
+  const tabB = keeperFor('project-1', storage)
+  tabA.note({ 'a1.md': draft('a 1'), 'a2.md': draft('a 2') })
+  tabB.note({ 'b1.md': draft('b 1'), 'b2.md': draft('b 2') })
+  storage.beforeWrite = () => tabB.flush()
+  tabA.flush()
+  const contents = stored(storage).map(entry => entry.content)
+  for (const kept of [...Object.values(before).map(entry => entry.content), 'a 1', 'a 2', 'b 1', 'b 2']) {
+    assert.ok(contents.includes(kept), `${kept} is still kept`)
+  }
 })
 
 test('a full storage that takes one file’s new version but not another’s keeps the earlier copy of the one refused', t => {
