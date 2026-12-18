@@ -2453,17 +2453,21 @@ export function createUseDocument(storage, reactProvider = null) {
               attempt += 1
               continue
             }
-            setState((previous) => previous.controller === controller
-              ? { controller, value: controller.value, status: 'error', lastError: e }
-              : previous)
-            if (typeof onError === 'function') {
-              onError(e, { path, phase: 'update' })
-            }
             throw e
           }
         }
       }
-      const next = controller.chain.then(run, run)
+      // Reading the base and preparing the merge can fail before durableWrite.
+      // Report terminal failures for the entire edit, not each conflict retry.
+      const next = controller.chain.then(run, run).catch((e) => {
+        setState((previous) => previous.controller === controller
+          ? { controller, value: controller.value, status: 'error', lastError: e }
+          : previous)
+        if (typeof onError === 'function') {
+          onError(e, { path, phase: 'update' })
+        }
+        throw e
+      })
       controller.chain = next.then(() => {}, () => {})
       return next
     }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue])

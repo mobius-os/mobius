@@ -1987,6 +1987,63 @@ test('useDocument ignores a late refresh from the previous path', async () => {
   assert.deepEqual(updateInput, { id: 'b', body: 'server:b' })
 })
 
+for (const stage of ['read', 'merge', 'context', 'write']) {
+  test('useDocument reports a failed ' + stage + ' once and accepts the next edit', async t => {
+    freshEnv()
+    const failure = new Error(stage)
+    const errors = []
+    let fail = false
+    const check = phase => { if (fail && stage === phase) throw failure }
+    const doc = await renderUseDocument({
+      async getWithVersion() {
+        check('read')
+        return { value: 1, version: 'v1' }
+      },
+      subscribe: () => () => {},
+      async durableWrite() {
+        check('write')
+        return { durability: 'synced', version: 'v2' }
+      },
+    }, 'saved.json', {
+      initial: 0,
+      merge: (_, mine) => { check('merge'); return mine },
+      conflictContext: () => { check('context') },
+      onError: (error, info) => errors.push({ error, info }),
+    })
+    t.after(doc.cleanup)
+    await waitFor(() => doc.state().status === 'ready')
+    fail = true
+    await assert.rejects(doc.handle.set(2), failure)
+    assert.equal(doc.state().status, 'error')
+    assert.equal(doc.state().lastError, failure)
+    assert.deepEqual(errors, [{ error: failure, info: { path: 'saved.json', phase: 'update' } }])
+    fail = false
+    await doc.handle.set(3)
+    assert.equal(doc.state().value, 3)
+    assert.equal(doc.state().status, 'ready')
+    assert.equal(doc.state().lastError, null)
+  })
+}
+
+test('useDocument retries a conflicting write without reporting a terminal error', async t => {
+  freshEnv()
+  let attempts = 0
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: async () => ({ value: 1, version: 'v1' }),
+    subscribe: () => () => {},
+    async durableWrite() {
+      if (++attempts === 1) throw Object.assign(new Error('retry'), { code: 'conflict' })
+      return { durability: 'synced', version: 'v2' }
+    },
+  }, 'retry.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  await doc.handle.set(2)
+  assert.equal(attempts, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
+})
+
 test('useDocument serializes updates and reconciles item ids by content identity', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
