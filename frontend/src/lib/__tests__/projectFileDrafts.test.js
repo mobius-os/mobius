@@ -24,7 +24,8 @@ import {
 import { clearOwnerDraftStorage } from '../ownerDraftStorage.js'
 
 // A browser storage holding at most `limit` characters in all; `beforeWrite`
-// runs just before a write lands, as another tab's work can.
+// runs just before a write lands, and `afterRemove` just after a removal, as
+// another tab's work can.
 function memoryStorage({ limit = Infinity } = {}) {
   const values = new Map()
   return {
@@ -32,6 +33,7 @@ function memoryStorage({ limit = Infinity } = {}) {
     limit,
     writes: 0,
     beforeWrite: null,
+    afterRemove: null,
     used: () => [...values.values()].reduce((total, value) => total + value.length, 0),
     get length() { return values.size },
     key: index => [...values.keys()][index] ?? null,
@@ -44,7 +46,12 @@ function memoryStorage({ limit = Infinity } = {}) {
       this.writes += 1
       values.set(key, String(value))
     },
-    removeItem: key => values.delete(key),
+    removeItem(key) {
+      values.delete(key)
+      const pending = this.afterRemove
+      this.afterRemove = null
+      pending?.()
+    },
   }
 }
 
@@ -150,7 +157,7 @@ test('kept drafts are bounded: the newest win by count, size and age', t => {
   assert.equal(keptIn(storage, 'project-5', 'new.md').content, 'new')
 })
 
-test('a full browser storage drops the oldest drafts until the newer ones fit', t => {
+test('a full browser storage keeps the drafts it holds and refuses a newer one that does not fit', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const storage = memoryStorage({ limit: 500 })
   const older = keeperFor('project-1', storage)
@@ -160,8 +167,28 @@ test('a full browser storage drops the oldest drafts until the newer ones fit', 
   const newer = keeperFor('project-1', storage)
   newer.note({ 'new.md': draft('n'.repeat(120)) })
   newer.flush()
-  assert.equal(keptIn(storage, 'project-1', 'new.md').content, 'n'.repeat(120))
-  assert.equal(keptIn(storage, 'project-1', 'old.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'old.md').content, 'o'.repeat(120))
+  assert.equal(keptIn(storage, 'project-1', 'new.md'), null)
+})
+
+test('a replacement a full storage refuses keeps the earlier copy, even while another tab writes', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const tabA = keeperFor('project-1', storage)
+  tabA.note({ 'a.md': draft('v1\nfrom A\n') })
+  tabA.flush()
+  // Full but for room enough for B's draft once A's copy is gone, never
+  // for A's larger replacement.
+  storage.limit = storage.used() + 40
+  const tabB = keeperFor('project-1', storage)
+  tabB.note({ 'b.md': draft('v1\nfrom B\n') })
+  // Should A remove anything while writing, B writes into the room it left.
+  storage.afterRemove = () => tabB.flush()
+  t.mock.timers.tick(1_000)
+  tabA.note({ 'a.md': draft(`v1\n${'a'.repeat(2_000)}\n`) })
+  tabA.flush()
+  tabB.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nfrom A\n')
 })
 
 test('a draft too large for the storage left leaves what was kept before', () => {
@@ -351,9 +378,9 @@ test('a full storage that takes one file’s new version but not another’s kee
   t.mock.timers.tick(1_000)
   keeper.note({ 'big.md': big, 'small.md': draft('v1\ns\n') })
   keeper.flush()
-  // Full now, but for a little room: enough for a slightly longer small file
-  // once its own earlier copy goes, never for the big file's new version.
-  storage.limit = storage.used() + 20
+  // Full now, but for a little room: enough for the small file's new version
+  // beside its earlier copy, never for the big file's new version.
+  storage.limit = storage.used() + 400
   t.mock.timers.tick(1_000)
   keeper.note({ 'small.md': draft('v1\nsm\n'), 'big.md': draft(`v1\n${'b'.repeat(5_000)}\n`) })
   keeper.flush()

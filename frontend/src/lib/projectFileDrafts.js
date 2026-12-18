@@ -32,8 +32,9 @@ import { mergeText } from './textMerge.js'
 import { localStore } from './workspaceStorage.js'
 
 export const KEPT_FILE_DRAFT_PREFIX = 'draft:project-file:'
-// Bounds: the newest drafts win. A file too large to keep is still protected
-// while its editor stays open.
+// Bounds: the newest drafts win. A full browser storage instead keeps the
+// drafts it holds (`put`). A file too large to keep is still protected while
+// its editor stays open.
 export const MAX_KEPT_DRAFTS = 20
 export const MAX_KEPT_CHARS = 1_000_000
 export const KEPT_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
@@ -150,26 +151,13 @@ function prune(storage, now, written = []) {
   remove(storage, all.filter(record => !kept.has(record.key)).map(record => record.key))
 }
 
-// Writes one record. A full storage makes room by dropping the oldest drafts
-// older than this one, other than `spared`; when even that is not enough,
-// they are put back and nothing changes. Whether it was written.
-function put(storage, key, draft, spared) {
-  const value = JSON.stringify(draft)
-  try { storage.setItem(key, value); return true } catch { /* full */ }
-  const older = records(storage)
-    .filter(record => !spared.has(record.key) && (!record.draft || record.draft.at < draft.at))
-    .sort((a, b) => (a.draft?.at ?? -Infinity) - (b.draft?.at ?? -Infinity))
-  const dropped = []
-  for (const record of older) {
-    let raw = null
-    try { raw = storage.getItem(record.key); storage.removeItem(record.key) } catch { break }
-    dropped.push([record.key, raw])
-    try { storage.setItem(key, value); return true } catch { /* still full */ }
-  }
-  for (const [droppedKey, raw] of dropped) {
-    try { if (raw != null) storage.setItem(droppedKey, raw) } catch { /* storage unavailable */ }
-  }
-  return false
+// Writes one record; whether it was written. A full storage refuses it and
+// keeps every record it holds: making room by removing other drafts first
+// would open a moment in which another tab can take that room, leaving
+// neither the new version nor the one removed (localStorage has no
+// transaction to make the two one step).
+function put(storage, key, draft) {
+  try { storage.setItem(key, JSON.stringify(draft)); return true } catch { return false }
 }
 
 let writers = 0
@@ -246,10 +234,7 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
       versions.forEach((version, index) => {
         const [path, typing] = changed[index]
         const { key, ...draft } = version
-        // Making room never drops the earlier copy of another file this
-        // write has not reached yet: its own new version may not fit.
-        const spared = new Set([...replaced].filter(candidate => !earlier(path).includes(candidate)))
-        if (!admitted.has(version) || !put(store, key, draft, spared)) return
+        if (!admitted.has(version) || !put(store, key, draft)) return
         remove(store, earlier(path))
         written.set(path, { draft: typing, key })
         adopted.delete(path)
