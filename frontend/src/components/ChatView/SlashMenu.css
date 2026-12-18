@@ -10,6 +10,10 @@
 }
 
 .slash-menu {
+  --own-menu-row-radius: 10px;
+  --own-menu-line: var(--border);
+  --own-menu-radius: 14px;
+  --own-menu-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
   position: absolute;
   bottom: 8px;
   left: 0;
@@ -22,10 +26,6 @@
      (keyboard up) still scrolls the list. */
   max-height: min(46vh, 410px);
   overflow-y: auto;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  box-shadow: 0 12px 32px rgb(0 0 0 / 0.18);
   /* Rises the short distance from the composer it is attached to, so it reads
      as belonging to the input rather than as a dialog dropped over the chat. */
   animation: slash-menu-in 120ms ease-out;
@@ -42,7 +42,6 @@
 
 .slash-menu__item {
   padding: 8px 10px;
-  border-radius: 10px;
   cursor: pointer;
 }
 

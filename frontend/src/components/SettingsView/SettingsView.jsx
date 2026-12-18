@@ -42,6 +42,7 @@ import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import { formatPlanName, rowUsage, signInExpiryNotice } from './providerUsage.js'
 import { PROVIDER_INFO, PROVIDER_ORDER, providerInfoFor, providerOrderFor } from '../ChatView/providerRegistry.jsx'
 import { saveThemeThenRefreshStatusBar } from '../../lib/statusBarThemeReload.js'
+import Button from '../ui/Button.jsx'
 import '../ui/StatusDot.css'
 import '../ui/ModelSheet.css'
 import './settingsButtons.css'
@@ -240,7 +241,7 @@ function BackgroundProviderRow({
           </span>
           {configured
             ? <UsageMeter usage={usage} />
-            : status?.available !== false && connectPrompt && <span className="settings-badge settings-badge--accent settings-badge--plain">{connectPrompt}</span>}
+            : status?.available !== false && connectPrompt && <Button as="span" variant="outline" size="sm" className="settings-item__cta">{connectPrompt}</Button>}
         </button>
       </div>
     </div>
@@ -1196,7 +1197,7 @@ export default function SettingsView({
                 <span className="settings-item__sub">{mobiusAccountLine}</span>
               </span>
               {mobiusAccount.status === 'unavailable' && <span className="settings-badge settings-badge--warning">Unavailable</span>}
-              {mobiusAccount.status === 'signed_out' && <span className="settings-badge settings-badge--accent settings-badge--plain">Sign in</span>}
+              {mobiusAccount.status === 'signed_out' && <Button as="span" variant="outline" size="sm" className="settings-item__cta">Sign in</Button>}
             </button>
             <GithubConnection
               active={active}

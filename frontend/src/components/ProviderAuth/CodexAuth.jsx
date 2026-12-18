@@ -4,6 +4,7 @@ import { ExternalLink } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import { authQueries } from '../../hooks/queries.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
+import Button from '../ui/Button.jsx'
 
 const CHATGPT_SECURITY_URL = 'https://chatgpt.com/#settings/Security'
 
@@ -214,15 +215,15 @@ export default function CodexAuth({ onConnected, showSetupHint = true }) {
               {' '}and turn off <strong>Improve the model for everyone</strong>.
             </li>
           </ol>
-          <a
-            className="pa__btn pa__btn--sm pa__external-link"
+          <Button
+            variant="outline" size="sm" className="pa__btn pa__external-link"
             href={CHATGPT_SECURITY_URL}
             target="_blank"
             rel="noopener noreferrer"
           >
             Open ChatGPT settings
             <ExternalLink width={14} height={14} aria-hidden="true" focusable="false" />
-          </a>
+          </Button>
         </div>
       )}
       {status === 'pending' ? (
@@ -241,13 +242,12 @@ export default function CodexAuth({ onConnected, showSetupHint = true }) {
                 >
                   {code}
                 </code>
-                <button
-                  type="button"
-                  className="pa__btn pa__btn--sm codex-auth__copy-btn"
+                <Button
+                  variant="outline" size="sm" className="pa__btn codex-auth__copy-btn"
                   onClick={() => copyCode()}
                 >
                   {copyState === 'copied' ? 'Copied' : 'Copy code'}
-                </button>
+                </Button>
               </span>
             </div>
             {copyState === 'failed' && (
@@ -265,31 +265,29 @@ export default function CodexAuth({ onConnected, showSetupHint = true }) {
             <p className="pa__muted codex-auth__waiting">
               Waiting for sign-in to complete…
             </p>
-            <button
-              type="button"
-              className="pa__btn pa__btn--sm"
+            <Button
+              variant="outline" size="sm" className="pa__btn"
               onClick={openVerificationPage}
             >
               Open ChatGPT
-            </button>
-            <button
-              type="button"
-              className="pa__btn pa__btn--sm"
+            </Button>
+            <Button
+              variant="outline" size="sm" className="pa__btn"
               onClick={cancelPending}
             >
               Cancel
-            </button>
+            </Button>
           </div>
         </>
       ) : (
         <>
-          <button
-            className="pa__btn"
+          <Button
+            size="lg" className="pa__btn"
             onClick={startLogin}
             disabled={status === 'connecting'}
           >
             {status === 'connecting' ? 'Getting code…' : 'Get sign-in code'}
-          </button>
+          </Button>
           {error && <p className="pa__error" role="alert">{error}</p>}
         </>
       )}
