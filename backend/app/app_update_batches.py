@@ -542,10 +542,14 @@ class AppUpdateBatches:
     if not actionable:
       return
     outcomes = await asyncio.to_thread(_settled_outcomes, actionable)
-    failed = {e["app_id"] for e in record["entries"] if e["status"] == "failed"}
+    # Another refresh may have confirmed installation while this read ran.
+    # Recheck each entry: a landed update stays landed, but a sibling may
+    # still need this result.
+    current = {e["app_id"]: e["status"] for e in record["entries"]}
     outcomes = {
       app_id: patch for app_id, patch in outcomes.items()
-      if app_id not in failed or patch.get("status") == "updated"
+      if current[app_id] in statuses
+      and (current[app_id] != "failed" or patch.get("status") == "updated")
     }
     if _apply(record, outcomes):
       try:

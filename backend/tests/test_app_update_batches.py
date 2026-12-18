@@ -883,6 +883,42 @@ def test_landed_update_with_a_leftover_pending_directory_reads_updated(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", ["conflict", "failed"])
+async def test_late_refresh_cannot_reopen_a_landed_update(tmp_path, monkeypatch, old_status):
+  from tests.cancel_helpers import BlockedWorker
+
+  owner = batches.AppUpdateBatches(str(tmp_path))
+  await owner.start()
+  body = request(1, 2)
+  key = str(body.id)
+  owner._save({
+    "id": key, "created_at": _now(), "updates": [u.model_dump() for u in body.updates],
+    "entries": [{"app_id": i, "status": "conflict"} for i in (1, 2)],
+  })
+  older = BlockedWorker(then=lambda: {
+    1: {"status": old_status, "version": "1.0"},
+    2: {"status": "updated", "version": "3.0"},
+  })
+  monkeypatch.setattr(batches, "_settled_outcomes", older)
+  first = asyncio.create_task(owner.refresh_results(key))
+  try:
+    assert await asyncio.to_thread(older.entered.wait, 5)
+    monkeypatch.setattr(batches, "_settled_outcomes", lambda reviewed: {
+      1: {"status": "updated", "version": "2.0"},
+      2: {"error": batches._UNKNOWN_OUTCOME},
+    })
+    await owner.refresh_results(key)
+  finally:
+    older.release.set()
+    await first
+
+  for record in (owner.snapshot(key), json.loads((owner.root / f"{key}.json").read_text())):
+    assert [(e["status"], e["version"]) for e in record["entries"]] == [
+      ("updated", "2.0"), ("updated", "3.0"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_failure_clears_only_once_the_reviewed_commit_lands(tmp_path, db, git_state):
   app_id = add_app(db, tmp_path, "later", version="1.0", source_commit="1" * 40)
 
