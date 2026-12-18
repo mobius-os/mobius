@@ -391,14 +391,28 @@ def activation_barrier_wait_id(db: Session, chat_id: str) -> str | None:
   asked Möbius to execute.
   """
   row = db.query(models.ChatWait.id).filter(
-    models.ChatWait.chat_id == chat_id,
+    models.ChatWait.chat_id == chat_id, *_activation_barrier_criteria(),
+  ).first()
+  return row[0] if row is not None else None
+
+
+def activation_barrier_chat_ids(db: Session, chat_ids: list[str]) -> set[str]:
+  """The chats among these that ``activation_barrier_wait_id`` holds, in one read."""
+  if not chat_ids:
+    return set()
+  return {chat_id for (chat_id,) in db.query(models.ChatWait.chat_id).filter(
+    models.ChatWait.chat_id.in_(list(chat_ids)), *_activation_barrier_criteria(),
+  ).distinct()}
+
+
+def _activation_barrier_criteria() -> tuple:
+  return (
     models.ChatWait.kind == ACTIVATION_WAIT_KIND,
     models.ChatWait.status.in_(("armed", "met", "expired", "failed")),
     models.ChatWait.action_approved_at.isnot(None),
     models.ChatWait.resume_delivered_at.is_(None),
     models.ChatWait.result_disposition.is_(None),
-  ).first()
-  return row[0] if row is not None else None
+  )
 
 
 def _persisted_served_tree(row) -> dict | None:

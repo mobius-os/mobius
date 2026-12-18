@@ -606,3 +606,427 @@ def test_chat_logs_list_takes_one_snapshot_before_its_first_read(
     i for i, s in enumerate(statements) if s.startswith("SELECT") and "FROM chats" in s
   ]
   assert chat_reads and begin < chat_reads[0], statements
+
+
+# ---------------------------------------------------------------- live state
+
+def _request(db, chat_id, key, spec, *, shown=True, muted=False):
+  import uuid
+
+  row = models.OwnerInputRequest(
+    id=str(uuid.uuid4()), chat_id=chat_id, key=key, spec_json=spec,
+    shown_spec_json=spec if shown else None, blocks_json={}, status="open",
+    revision=1, shown_revision=1 if shown else None, muted_revision=1 if muted else None,
+  )
+  db.add(row)
+  db.commit()
+  return row.id
+
+
+_APPROVAL = {
+  "kind": "approval", "prompt": "Merge the private roadmap?",
+  "context": "Roadmap context sentence", "work_key": "merge:roadmap",
+  "fields": [{"options": [{"id": "0", "label": "Merge roadmap now"}]}],
+}
+_SECRET = {
+  "kind": "secret",
+  "secure_input": {
+    "title": "Paste the payments key", "description": "Payments key description",
+    "fields": [{"name": "token", "label": "Payments token label"}],
+  },
+}
+
+
+def _reader_auth(client, owner_token, db):
+  app = _make_app(db, "live reader", chat_log_access="summary")
+  return {"Authorization": f"Bearer {_app_token(client, owner_token, app.id)}"}
+
+
+def test_chat_logs_carry_live_state_and_request_identities_only(
+  client, owner_token, db,
+):
+  _seed_chat(db, chat_id="asks")
+  _seed_chat(db, chat_id="card")
+  _seed_chat(db, chat_id="quiet")
+  approval = _request(db, "asks", "merge", _APPROVAL)
+  secret = _request(db, "asks", "key", _SECRET, muted=True)
+  _request(db, "asks", "draft", {"kind": "question", "prompt": "Not shown yet"}, shown=False)
+  db.get(models.Chat, "card").pending_question_id = "q-legacy"
+  db.commit()
+  auth = _reader_auth(client, owner_token, db)
+
+  r = client.get("/api/chat-logs", headers=auth)
+  assert r.status_code == 200, r.text
+  items = {item["id"]: item for item in r.json()["items"]}
+  assert items["asks"]["open_requests"] == [
+    {"id": approval, "kind": "approval", "revision": 1},
+    {"id": secret, "kind": "secret", "revision": 1, "muted": True},
+  ]
+  assert items["card"]["open_requests"] == [
+    {"id": "q-legacy", "kind": "question_card", "revision": None},
+  ]
+  assert items["quiet"]["open_requests"] == []
+  for item in items.values():
+    assert item["running"] is False and item["waiting"] is False
+
+  detail = client.get("/api/chat-logs/asks", headers=auth)
+  assert detail.status_code == 200, detail.text
+  assert detail.json()["open_requests"] == items["asks"]["open_requests"]
+  assert detail.json()["running"] is False and detail.json()["waiting"] is False
+
+  # Identities only: no wording, option, context, binding or secret label.
+  for leaked in ("private roadmap", "Roadmap context", "Merge roadmap now",
+                 "merge:roadmap", "payments key", "Payments key description",
+                 "Payments token label", "Not shown yet"):
+    assert leaked not in r.text and leaked not in detail.text, leaked
+
+
+def test_chat_logs_report_running_and_waiting_as_the_drawer_does(
+  client, owner_token, db, monkeypatch,
+):
+  from app.routes import chats as chats_route
+
+  for chat_id in ("busy", "armed", "idle"):
+    _seed_chat(db, chat_id=chat_id)
+  real_running = chats_route.is_chat_running
+  monkeypatch.setattr(
+    chats_route, "is_chat_running", lambda cid: cid == "busy" or real_running(cid),
+  )
+  monkeypatch.setattr(
+    chats_route, "background_helper_chat_ids", lambda _db, _ids=None: {"armed"},
+  )
+  auth = _reader_auth(client, owner_token, db)
+
+  items = {item["id"]: item for item in client.get("/api/chat-logs", headers=auth).json()["items"]}
+  drawer = {
+    row["id"]: row for row in client.get(
+      "/api/chats?ids=busy&ids=armed&ids=idle",
+      headers={"Authorization": f"Bearer {owner_token}"},
+    ).json()
+  }
+  for chat_id in ("busy", "armed", "idle"):
+    assert (items[chat_id]["running"], items[chat_id]["waiting"]) == (
+      drawer[chat_id]["running"], drawer[chat_id]["waiting"],
+    ), chat_id
+  assert (items["busy"]["running"], items["armed"]["waiting"]) == (True, True)
+  assert (items["idle"]["running"], items["idle"]["waiting"]) == (False, False)
+
+
+def test_chat_logs_ids_narrow_the_list_to_those_chats(client, owner_token, db):
+  for chat_id in ("one", "two", "three"):
+    _seed_chat(db, chat_id=chat_id)
+  _request(db, "two", "merge", _APPROVAL)
+  auth = _reader_auth(client, owner_token, db)
+
+  r = client.get("/api/chat-logs?ids=one&ids=two&ids=gone&ids=one&limit=1", headers=auth)
+  assert r.status_code == 200, r.text
+  body = r.json()
+  # Every named chat in one unpaged answer; an unknown id is simply absent.
+  assert sorted(item["id"] for item in body["items"]) == ["one", "two"]
+  assert body["next_cursor"] is None and body["next_before"] is None
+  two = next(item for item in body["items"] if item["id"] == "two")
+  assert [req["kind"] for req in two["open_requests"]] == ["approval"]
+
+  too_many = "&".join(f"ids=c{n}" for n in range(101))
+  assert client.get(f"/api/chat-logs?{too_many}", headers=auth).status_code == 422
+  assert client.get("/api/chat-logs?ids=one&cursor=1", headers=auth).status_code == 422
+
+
+def test_chat_logs_live_state_keeps_the_permission_gate(client, owner_token, db):
+  _seed_chat(db)
+  _request(db, "logchat", "merge", _APPROVAL)
+  app = _make_app(db, "no grant")
+  auth = {"Authorization": f"Bearer {_app_token(client, owner_token, app.id)}"}
+
+  assert client.get("/api/chat-logs?ids=logchat", headers=auth).status_code == 403
+  assert client.get("/api/chat-logs/logchat", headers=auth).status_code == 403
+
+
+def test_deleted_chats_show_no_live_state_or_open_requests(client, owner_token, db):
+  """Deletion leaves an ordinary shown question open; a tombstone must still
+  read as asking nothing, since the owner can no longer reach it."""
+  _seed_chat(db, chat_id="asked-then-deleted")
+  _seed_chat(db, chat_id="still-asking")
+  _request(db, "asked-then-deleted", "pick", {"kind": "question", "prompt": "Which one?"})
+  kept = _request(db, "still-asking", "pick", {"kind": "question", "prompt": "Which one?"})
+  owner = {"Authorization": f"Bearer {owner_token}"}
+  assert client.delete("/api/chats/asked-then-deleted", headers=owner).status_code == 204
+  reader = _make_app(db, "tombstone reader", chat_log_access="summary_with_deleted")
+  auth = {"Authorization": f"Bearer {_app_token(client, owner_token, reader.id)}"}
+
+  listed = client.get("/api/chat-logs", params={"include_deleted": True}, headers=auth)
+  assert listed.status_code == 200, listed.text
+  items = {item["id"]: item for item in listed.json()["items"]}
+  assert items["asked-then-deleted"]["deleted_at"] is not None
+  detail = client.get(
+    "/api/chat-logs/asked-then-deleted", params={"include_deleted": True}, headers=auth,
+  )
+  assert detail.status_code == 200, detail.text
+  for tombstone in (items["asked-then-deleted"], detail.json()):
+    assert (tombstone["running"], tombstone["waiting"], tombstone["open_requests"]) == (
+      False, False, [],
+    )
+  assert [req["id"] for req in items["still-asking"]["open_requests"]] == [kept]
+
+
+def _wait(db, chat_id, *, status="armed"):
+  from datetime import datetime, timedelta
+
+  now = datetime.now()
+  row = models.ChatWait(
+    id=f"wait-{chat_id}", chat_id=chat_id, description="CI turns green",
+    kind="command", command="true", status=status,
+    deadline_at=now + timedelta(hours=1), next_check_at=now + timedelta(minutes=5),
+    met_at=now if status == "met" else None,
+  )
+  db.add(row)
+  db.commit()
+  return row
+
+
+def test_chat_logs_refresh_reads_a_pages_waits_at_once(
+  client, owner_token, db, monkeypatch,
+):
+  """Refreshing known chats reads their outstanding Waits in one query, however
+  many are armed, and never the withdrawal history a Wait chip needs."""
+  from sqlalchemy import event
+
+  from app import chat_waits
+  from app.chat_handoffs import project_handoff
+  from app.database import engine
+
+  chat_ids = [f"armed{index}" for index in range(6)]
+  for chat_id in chat_ids:
+    _seed_chat(db, chat_id=chat_id)
+    _wait(db, chat_id)
+  _seed_chat(db, chat_id="fired")
+  fired = _wait(db, "fired", status="met")
+  auth = _reader_auth(client, owner_token, db)
+
+  def wait_reads(ids):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      r = client.get("/api/chat-logs", params={"ids": ids}, headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    return r.json()["items"], sum("FROM chat_waits" in s for s in statements)
+
+  def no_withdrawal_read(_db, _row):
+    raise AssertionError("a handoff needs no withdrawal outcome")
+
+  monkeypatch.setattr(chat_waits, "wait_withdrawal_outcome", no_withdrawal_read)
+  _, one_armed = wait_reads(chat_ids[:1])
+  items, whole_page = wait_reads(chat_ids)
+  fired_items, _ = wait_reads(["fired"])
+  monkeypatch.undo()
+
+  assert whole_page == one_armed, (one_armed, whole_page)
+  states = {item["id"]: item["waiting"] for item in [*items, *fired_items]}
+  assert all(states[chat_id] for chat_id in chat_ids)
+  # The fired Wait classifies exactly as its full serialization would.
+  db.refresh(fired)
+  assert states["fired"] is (project_handoff(
+    owner_input=False, running=False, waits=[chat_waits.serialize_wait(fired, db=db)],
+    helper_count=0, park={"kind": "none", "reason": None},
+  )["kind"] == "automatic")
+
+
+def _run(db, chat_id, run_id, *, at=0, **fields):
+  from datetime import datetime, timedelta
+
+  db.add(models.ChatRun(
+    id=run_id, chat_id=chat_id, provider="claude",
+    started_at=datetime(2026, 1, 1) + timedelta(seconds=at), **fields,
+  ))
+
+
+def _park(db, chat_id, *, reason="rate_limit", at=10, **fields):
+  from datetime import datetime, timedelta
+
+  _run(db, chat_id, f"park-{chat_id}", at=at, status="parked", park_reason=reason,
+       parked_until=datetime.now() + timedelta(hours=1), **fields)
+
+
+def _helper(db, chat_id, parent_id, **fields):
+  import hashlib
+
+  db.add(models.Delegation(
+    id=f"delegation-{chat_id}", parent_chat_id=parent_id,
+    parent_root_run_id=f"root-{parent_id}", task_key=chat_id, child_chat_id=chat_id,
+    provider="claude", cwd="/data",
+    prompt_sha256=hashlib.sha256(chat_id.encode()).hexdigest(), **{"scope": "write", **fields},
+  ))
+
+
+def _lifecycle_states(db):
+  """Chats in every state that decides a park's or a fired Wait's handoff."""
+  from datetime import datetime
+
+  for chat_id in (
+    "limit-manual", "limit-auto", "park-question", "goal-open", "goal-stopped",
+    "superseded", "busy-fresh", "busy-exhausted", "restart-park", "helper-parent",
+    "helper-ok", "helper-cancelled", "helper-app-live", "helper-app-gone",
+    "w-plain", "w-question", "w-parked", "w-restart-hold", "w-retired",
+    "w-retry-failed", "w-carrier-done", "w-barrier", "w-stopped",
+  ):
+    db.add(create_chat(id=chat_id, title=chat_id, messages=[]))
+  db.commit()
+  live_app, gone_app = _make_app(db, "helper owner"), _make_app(db, "gone owner")
+  gone_app.deleted_at = datetime.now()
+  for chat_id in ("limit-auto", "goal-open", "goal-stopped", "superseded"):
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+  for chat_id in ("park-question", "w-question"):
+    db.get(models.Chat, chat_id).pending_question_id = f"q-{chat_id}"
+  for chat_id in ("limit-manual", "limit-auto", "park-question", "superseded", "w-parked"):
+    _park(db, chat_id)
+  for chat_id, status in (("goal-open", "open"), ("goal-stopped", "stopped")):
+    db.add(models.ChatGoal(id=f"goal-{chat_id}", chat_id=chat_id, objective="Ship", status=status))
+    _park(db, chat_id, goal_id=f"goal-{chat_id}")
+  _run(db, "superseded", "fresh-superseded", at=20, status="completed")
+  for chat_id, earlier in (("busy-fresh", 1), ("busy-exhausted", 5)):
+    for n in range(earlier):
+      _run(db, chat_id, f"busy-{chat_id}-{n}", at=n, status="completed",
+           park_reason="model_capacity", root_run_id=f"park-{chat_id}")
+    _park(db, chat_id, reason="model_capacity", root_run_id=f"park-{chat_id}")
+  _park(db, "restart-park", reason="restart", restart_nonce="unapproved")
+  _helper(db, "helper-ok", "helper-parent")
+  _helper(db, "helper-cancelled", "helper-parent", cancelled_at=datetime.now())
+  for chat_id, app in (("helper-app-live", live_app), ("helper-app-gone", gone_app)):
+    db.get(models.Chat, chat_id).created_by_app_id = app.id
+    _helper(db, chat_id, "helper-parent", app_id=app.id)
+  for chat_id in ("helper-ok", "helper-cancelled"):
+    _park(db, chat_id)
+  for chat_id, app in (("helper-app-live", live_app), ("helper-app-gone", gone_app)):
+    _park(db, chat_id, initiated_by_app_id=app.id)
+  _run(db, "w-restart-hold", "hold-w-restart-hold", status="interrupted", park_reason="restart",
+       end_reason="restart_drain")
+  _helper(db, "w-retired", "helper-parent", scope="read")
+  _run(db, "w-stopped", "stopped-w-stopped", status="completed")
+  _helper(db, "w-stopped", "helper-parent", stop_boundary_run_id="stopped-w-stopped")
+  db.add(models.ChatWait(
+    id="barrier-w-barrier", chat_id="w-barrier", description="Restart",
+    kind="platform_activation", status="armed", action_approved_at=datetime.now(),
+    deadline_at=datetime.now(), next_check_at=datetime.now(),
+  ))
+  db.commit()
+  waits = {
+    chat_id: _wait(db, chat_id, status="met") for chat_id in (
+      "w-plain", "w-question", "w-parked", "w-restart-hold", "w-retired",
+      "w-retry-failed", "w-carrier-done", "w-barrier", "w-stopped",
+    )
+  }
+  _run(db, "w-retry-failed", "wait-resume-wait-w-retry-failed", at=30, status="failed")
+  _run(db, "w-retry-failed", "wait-resume-wait-w-retry-failed.retry", at=31, status="failed")
+  _run(db, "w-carrier-done", "wait-resume-wait-w-carrier-done", at=30, status="completed")
+  db.commit()
+  return waits
+
+
+def test_page_lifecycle_facts_classify_exactly_as_per_chat_reads(db, monkeypatch):
+  """A page's batched reads classify every park and fired Wait the same way
+  as the per-chat reads the scheduler and chat detail use."""
+  from app import restart_ledger
+  from app.chat import continuation_handoff_for_chat, read_chat_lifecycle_facts
+  from app.chat_waits import wait_resume_blocker, wait_resume_carriers
+
+  monkeypatch.setattr(restart_ledger, "authorized_restart_nonce", lambda: "approved")
+  waits = _lifecycle_states(db)
+  parked = [
+    "limit-manual", "limit-auto", "park-question", "goal-open", "goal-stopped",
+    "superseded", "busy-fresh", "busy-exhausted", "restart-park",
+    "helper-ok", "helper-cancelled", "helper-app-live", "helper-app-gone",
+  ]
+  facts = read_chat_lifecycle_facts(db, [*parked, *waits])
+  carriers = wait_resume_carriers(db, waits.values())
+
+  parks = {chat_id: continuation_handoff_for_chat(db, chat_id) for chat_id in parked}
+  for chat_id in parked:
+    assert continuation_handoff_for_chat(db, chat_id, facts=facts[chat_id]) == parks[chat_id], chat_id
+  blockers = {chat_id: wait_resume_blocker(db, row) for chat_id, row in waits.items()}
+  for chat_id, row in waits.items():
+    assert wait_resume_blocker(
+      db, row, facts=facts[chat_id], carriers=carriers,
+    ) == blockers[chat_id], chat_id
+
+  # The states really differ, so agreement is not vacuous.
+  assert {chat_id: (park["kind"], park["reason"]) for chat_id, park in parks.items()} == {
+    "limit-manual": ("recovery", "manual_resume"),
+    "limit-auto": ("automatic", "rate_limit"),
+    "park-question": ("owner_input", "question"),
+    "goal-open": ("automatic", "rate_limit"),
+    "goal-stopped": ("recovery", "goal_held"),
+    "superseded": ("none", None),
+    "busy-fresh": ("automatic", "model_capacity"),
+    "busy-exhausted": ("recovery", "model_retry_exhausted"),
+    "restart-park": ("recovery", "restart_manual"),
+    "helper-ok": ("automatic", "rate_limit"),
+    "helper-cancelled": ("recovery", "delegation_barrier"),
+    "helper-app-live": ("automatic", "rate_limit"),
+    "helper-app-gone": ("recovery", "delegation_barrier"),
+  }
+  assert blockers == {
+    "w-plain": None, "w-question": "owner_input", "w-parked": "provider_park",
+    "w-restart-hold": "manual_resume", "w-retired": True,
+    "w-retry-failed": "resume_failed", "w-carrier-done": "manual_resume",
+    "w-barrier": "restart", "w-stopped": "helper_stopped",
+  }
+
+
+def test_chat_logs_refresh_reads_fired_waits_and_parks_at_once(client, owner_token, db):
+  """Fired Waits and parks cost the app refresh the same lifecycle reads for
+  one chat of each kind as for many: their blockers, carriers and park facts
+  are read for the page, not per chat."""
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  def group(n):
+    ids = [f"fired{n}", f"retried{n}", f"limit{n}", f"goal{n}", f"busy{n}", f"helper{n}"]
+    for chat_id in ids:
+      _seed_chat(db, chat_id=chat_id)
+    _wait(db, f"fired{n}", status="met")
+    _wait(db, f"retried{n}", status="met")
+    _run(db, f"retried{n}", f"wait-resume-wait-retried{n}", at=30, status="failed")
+    _park(db, f"limit{n}")
+    db.add(models.ChatGoal(id=f"goal-goal{n}", chat_id=f"goal{n}", objective="Ship", status="open"))
+    _park(db, f"goal{n}", goal_id=f"goal-goal{n}")
+    _run(db, f"busy{n}", f"busy-early{n}", at=1, status="completed",
+         park_reason="model_capacity", root_run_id=f"park-busy{n}")
+    _park(db, f"busy{n}", reason="model_capacity", root_run_id=f"park-busy{n}")
+    _helper(db, f"helper{n}", f"limit{n}")
+    _park(db, f"helper{n}")
+    db.commit()
+    return ids
+
+  pages = [group(n) for n in range(4)]
+  auth = _reader_auth(client, owner_token, db)
+  lifecycle_tables = (
+    "FROM chat_runs", "FROM chat_waits", "FROM delegations", "FROM chat_goals", "FROM apps",
+  )
+
+  def lifecycle_reads(ids):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      r = client.get("/api/chat-logs", params={"ids": ids}, headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    assert len(r.json()["items"]) == len(ids)
+    return sum(
+      statement.lstrip().startswith("SELECT") and any(t in statement for t in lifecycle_tables)
+      for statement in statements
+    )
+
+  one = lifecycle_reads(pages[0])
+  assert lifecycle_reads([chat_id for page in pages for chat_id in page]) == one

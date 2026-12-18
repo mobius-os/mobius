@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 import uuid
 
 from sqlalchemy import and_, func, or_, select, true
@@ -35,6 +36,9 @@ from app.continuations import (
   HELPER_ANSWER_CID_PREFIX, HELPER_ANSWER_REASON, has_runnable_pending,
 )
 from app.timeutil import now_naive_utc
+
+if TYPE_CHECKING:
+  from app.chat import ChatLifecycleFacts
 
 
 ACTIVE_RUN_STATUSES = frozenset(models.NONTERMINAL_RUN_STATUSES)
@@ -938,6 +942,11 @@ def retired_delegation_for_chat(db: Session, chat_id: str) -> bool:
   ).first() is not None
 
 
+def is_retired_delegation(row: models.Delegation | None) -> bool:
+  """``retired_delegation_for_chat`` for the chat's helper row, already read."""
+  return row is not None and (row.scope != "write" or row.interrupted_at is not None)
+
+
 def _ancestors(db: Session, row: models.Delegation):
   """The delegations above ``row``, nearest first, following parent child chats."""
   parent_chat_id = row.parent_chat_id
@@ -1776,6 +1785,7 @@ def helper_answer_run_id(child_chat_id: str, question_id: str) -> str:
 
 def delegation_recovery_allowed(
   db: Session, *, child_chat_id: str, initiated_by_app_id: int | None,
+  facts: ChatLifecycleFacts | None = None,
 ) -> bool:
   """Apply task ownership to every recovery kind, not just provider quotas.
 
@@ -1787,13 +1797,16 @@ def delegation_recovery_allowed(
   reattachment, a clean queue-drain continuation), so it is also refused while
   a parent's Stop holds the helper (``held_at_stop_boundary``). An explicit
   retry first ends that hold (``retry_limit_park``).
+
+  ``facts`` (the child's ``ChatLifecycleFacts``, for a read-side
+  projection only) replaces its own reads.
   """
   row = db.query(models.Delegation).filter(
     models.Delegation.child_chat_id == child_chat_id,
-  ).first()
+  ).first() if facts is None else facts.delegation
   if row is None:
     return True
-  child = db.get(models.Chat, child_chat_id)
+  child = db.get(models.Chat, child_chat_id) if facts is None else facts.chat
   if (
     row.cancelled_at is not None
     or row.interrupted_at is not None
@@ -1804,7 +1817,11 @@ def delegation_recovery_allowed(
     or child.created_by_app_id != row.app_id
   ):
     return False
-  return row.app_id is None or db.query(models.App.id).filter(
+  if row.app_id is None:
+    return True
+  if facts is not None:
+    return facts.delegation_app_live
+  return db.query(models.App.id).filter(
     models.App.id == row.app_id, models.App.deleted_at.is_(None),
   ).first() is not None
 
@@ -1812,6 +1829,7 @@ def delegation_recovery_allowed(
 def limit_resume_delegation(
   db: Session, *, child_chat_id: str, run_token: str,
   initiated_by_app_id: int | None,
+  facts: ChatLifecycleFacts | None = None,
 ) -> models.Delegation | None:
   """Return one still-owned delegated limit park, with optional app attribution.
 
@@ -1824,7 +1842,24 @@ def limit_resume_delegation(
   Exact latest-run ownership is checked here as well as in ``chat.py`` so a
   cancelled, superseded, or replayed physical attempt cannot regain delegated
   authority merely because it still has an old parked row.
+
+  ``facts`` (the child's ``ChatLifecycleFacts``, for a read-side
+  projection only) replaces its own reads with the same tests.
   """
+  if facts is not None:
+    row, latest = facts.delegation, facts.latest_run
+    owned = (
+      row is not None and row.app_id == initiated_by_app_id
+      and row.cancelled_at is None and row.interrupted_at is None
+      and row.scope == "write"
+      and (row.app_id is None or facts.delegation_app_live)
+    )
+    # The physical run must be the chat's latest run, still parked.
+    current = (
+      latest is not None and latest.id == run_token
+      and latest.status in (*models.CONTINUATION_RUN_STATUSES, "parked_notified")
+    )
+    return row if owned and current else None
   delegation = db.query(models.Delegation).outerjoin(
     models.App,
     models.App.id == models.Delegation.app_id,
