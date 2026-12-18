@@ -24,13 +24,15 @@ def append_project_change(
   actor_key: str,
   display_name: str,
   builds: bool = True,
+  with_member_edits: bool = False,
 ) -> models.ProjectChange:
   """Append one path-only event and deterministically retain the latest tail.
 
   ``builds=False`` records a change that only refreshes screens: an agent's
   edits mid-turn (its workspace steps, ``project_watch``). Its results rebuild
   once the turn settles (its last publish, ``agent_run_completed``), never on
-  a half-done step."""
+  a half-done step. ``with_member_edits``: the change also holds a member's
+  edits while credited to someone else (``project_mutations.Change``)."""
   row = models.ProjectChange(
     project_id=project_id,
     kind=kind,
@@ -58,6 +60,10 @@ def append_project_change(
   # Every recorded change wakes the project's followers once this session
   # commits.
   project_feed.note_appended(db, project_id, rebuild=builds)
+  # A change that may be a member's makes the next build of the app source
+  # it is in wait for the owner's review, from this same commit.
+  from app import app_source_review
+  app_source_review.note_change(db, project_id, actor_key, with_member_edits=with_member_edits)
   return row
 
 

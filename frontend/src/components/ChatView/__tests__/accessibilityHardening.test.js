@@ -226,3 +226,13 @@ test('a revealed question card has no focus box while its controls retain keyboa
     assert.match(rule, /outline:\s*2px solid var\(--accent\)/)
   }
 })
+
+// With native sharing and unpublished edits the public row holds four large
+// buttons, wider than the card on a 360px phone: it wraps so Stop stays
+// whole and reachable (Review Bot, PR #2671).
+test('ShareAppSheet lets its action row wrap', () => {
+  const css = read('../../Drawer/ShareAppSheet.css')
+  const row = css.match(/(?:^|\n)\.sas__actions\s*\{([^}]*)\}/)
+  assert.ok(row, 'the action row rule exists')
+  assert.match(row[1], /flex-wrap:\s*wrap/)
+})

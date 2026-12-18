@@ -1720,9 +1720,7 @@ export const api = {
     // sandboxed srcDoc). The owner token is NEVER placed in a URL a sandboxed
     // artifact could read from window.location.
     // `no-cache` revalidates every read: a rebuild rewrites the same output
-    // path, and the response carries no Cache-Control, so the browser's
-    // heuristic cache otherwise keeps showing the previous build after reload.
-    // An unchanged file still costs only a 304.
+    // path (the server also sends `private, no-cache`).
     artifactOutput: (projectId, artifactId, path, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/output/${path.split('/').map(encodeURIComponent).join('/')}`,
       { signal, cache: 'no-cache' },
@@ -2067,6 +2065,15 @@ export const api = {
     saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
       method: 'PUT',
       body: JSON.stringify(schedule),
+    }),
+    // The release channel, the running version and its local changes.
+    version: () => apiFetch('/platform/version'),
+    versionDiff: ({ head, comparison, tree }) => apiFetch(
+      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
+    ),
+    chooseChannel: (channel) => apiFetch('/platform/channel', {
+      method: 'PUT',
+      body: JSON.stringify({ channel }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

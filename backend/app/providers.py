@@ -27,6 +27,7 @@ import base64
 import copy
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
 
+from app.manifest_contract import canonical_model_row
 from app.storage_io import atomic_write
 
 
@@ -330,7 +332,10 @@ def _load_agent_settings(data_dir: str) -> dict:
 
 def provider_enabled(data_dir: str, provider_id: str) -> bool:
   """One default-on owner switch for any app-provided model connection."""
-  settings = _load_agent_settings(data_dir)
+  return _provider_enabled(_load_agent_settings(data_dir), provider_id)
+
+
+def _provider_enabled(settings: dict, provider_id: str) -> bool:
   enabled = settings.get("model_providers_enabled")
   if isinstance(enabled, dict) and isinstance(enabled.get(provider_id), bool):
     return enabled[provider_id]
@@ -397,9 +402,13 @@ def known_model_ids(
   restart a discovered id is unknown here until the model list is fetched
   again; meanwhile the provider saved on the chat, and the provider the
   picker sends with every pick, carry the pair. ``include_discovered=False``
-  gives only the built-in and declared ids, which do not depend on timing.
+  gives only the built-in and declared ids, which do not depend on timing:
+  for an app provider, its accepted declaration without the models the app
+  added at runtime, which yield to every declaration.
   """
   provider = PROVIDERS.get(provider_id)
+  if isinstance(provider, AppModelProvider) and not include_discovered:
+    return [model["id"] for model in provider.accepted_declaration["models"]]
   if isinstance(provider, (MobiusProvider, AppModelProvider)):
     return ([model["id"] for model in provider.declaration["models"]]
             + list(provider.declaration.get("replacements", {})))
@@ -500,6 +509,16 @@ def forget_app_model_connection_settings(data_dir: str, app_id: int) -> bool:
   return update_agent_settings(data_dir, forget)
 
 
+# A chat, its branches and the next-chat default all copy the same choice.
+CHAT_MODEL_KEYS = ("model", "model_installation", "effort", "effort_by_provider")
+
+
+def model_installation(provider: str | None) -> str | None:
+  """Capture the installation only on a new pick, never to repair a saved one."""
+  adapter = PROVIDERS.get(provider)
+  return adapter.model_installation if isinstance(adapter, AppModelProvider) else None
+
+
 def effective_agent_settings(
   data_dir: str,
   chat_overrides: _SettingsOverride | dict[str, Any] | None = None,
@@ -520,9 +539,8 @@ def effective_agent_settings(
   provider to ``None``. That unresolved state is deliberate: the picker can
   ask for a valid choice instead of either SDK silently substituting one.
 
-  Known keys today: `model`, `effort`. Future picker fields (thinking
-  budget, sandbox mode) follow the same path — add the key here
-  without a migration.
+  The picker snapshot keys are CHAT_MODEL_KEYS. Installation is always
+  resolved together with its model, never merged across choices.
   """
   prov = provider or "claude"
   if chat_overrides is None:
@@ -546,32 +564,28 @@ def effective_agent_settings(
     merged["effort"] = file_layer["effort"]
   if file_layer.get("effort_by_provider") is not None:
     merged["effort_by_provider"] = file_layer["effort_by_provider"]
-  if "model" in file_layer:
-    fm = file_layer.get("model")
-    merged["model"] = (
-      fm
-      if isinstance(fm, str) and fm and not _model_belongs_to_other_provider(fm, prov)
-      else None
-    )
-  # Per-chat overrides are authoritative for the active chat, while still
-  # applying the same cross-provider safety rail: a stale Codex model on a
-  # Claude chat resolves to the explicit unselected state rather than sending
-  # the wrong ID into the SDK.
+  # The model and installation come from one layer. In particular a
+  # pre-upgrade chat never borrows a newer global pick's installation.
+  choice = overrides if overrides and "model" in overrides else file_layer
+  model = choice.get("model")
+  if isinstance(model, str) and model and not _model_belongs_to_other_provider(model, prov):
+    merged["model"] = model
   if overrides:
-    for k, v in overrides.items():
-      if k == "model":
-        model = v if isinstance(v, str) and v else None
-        merged["model"] = (
-          model
-          if model and not _model_belongs_to_other_provider(model, prov)
-          else None
-        )
-        continue
-      if v is None:
-        continue
-      merged[k] = v
-  if prov in PROVIDERS:
-    merged["model"], merged["effort"] = PROVIDERS[prov].resolve_selection(
+    merged.update({
+      k: v for k, v in overrides.items()
+      if k not in ("model", "model_installation") and v is not None
+    })
+  adapter = PROVIDERS.get(prov)
+  if prov.startswith("app-"):
+    installation = choice.get("model_installation")
+    if installation:
+      merged["model_installation"] = installation
+    if (not isinstance(adapter, AppModelProvider) or adapter.model_installation != installation
+        or not _provider_enabled(file_layer, prov)):
+      merged["model"], merged["effort"] = None, None
+      return merged
+  if adapter is not None:
+    merged["model"], merged["effort"] = adapter.resolve_selection(
       merged["model"], merged["effort"],
     )
   return merged
@@ -610,6 +624,8 @@ def snapshot_chat_agent_settings(
   overrides: dict[str, Any] = {}
   if chosen_model is not None:
     overrides["model"] = chosen_model
+    if installation := model_installation(provider):
+      overrides["model_installation"] = installation
   if isinstance(effort, str) and effort.strip():
     overrides["effort"] = effort.strip()
   effective = effective_agent_settings(
@@ -617,6 +633,9 @@ def snapshot_chat_agent_settings(
   )
   if isinstance(PROVIDERS[provider], (MobiusProvider, AppModelProvider)) and chosen_model and not effective.get("model"):
     return None
+  if not effective.get("model") and fallback_model and provider.startswith("app-"):
+    # A provider-specific creator explicitly chose this provider's default.
+    effective["model_installation"] = model_installation(provider)
   chosen_model = effective.get("model") or fallback_model
   if not isinstance(chosen_model, str) or not chosen_model.strip():
     return None
@@ -624,11 +643,12 @@ def snapshot_chat_agent_settings(
   if _model_belongs_to_other_provider(chosen_model, provider):
     raise ValueError("The selected model does not belong to that provider.")
 
-  snapshot = {"model": chosen_model}
-  for key in ("effort", "effort_by_provider"):
-    value = effective.get(key)
-    if value is not None:
-      snapshot[key] = value
+  return _chat_settings_snapshot(chosen_model, effective)
+
+
+def _chat_settings_snapshot(model: str, settings: dict) -> dict:
+  snapshot = {k: settings[k] for k in CHAT_MODEL_KEYS if settings.get(k) is not None}
+  snapshot["model"] = model
   return snapshot
 
 
@@ -650,9 +670,18 @@ def snapshot_owner_chat_choice(
   sync_app_model_providers(data_dir)
   settings = _load_agent_settings(data_dir)
   provider = owner_default_provider(data_dir, configured_provider, settings=settings)
+  model = settings.get("model")
+  if isinstance(model, str) and model.strip() and (
+    settings.get("provider") == provider or provider.startswith("app-")
+  ):
+    # Freeze the actual pick, not a fallback. As on an existing chat, display
+    # and send check whether this pair is still available.
+    effective = effective_agent_settings(data_dir, provider=provider, file_layer=settings)
+    snapshot = effective if effective["model"] else settings
+    return provider, _chat_settings_snapshot(model.strip(), snapshot)
   return provider, snapshot_chat_agent_settings(
     data_dir, provider,
-    fallback_model=None if allow_unselected else DEFAULT_MODELS.get(provider),
+    fallback_model=None if allow_unselected or provider.startswith("app-") else DEFAULT_MODELS.get(provider),
     file_layer=settings,
   )
 
@@ -1046,7 +1075,7 @@ CODEX_NATIVE_HELPERS_OFF = (
 # Agent Coaching) pass CODEX_TOOLS_OFF last, so it wins over a provider's own
 # settings (the Möbius subscription turns web search on for chats).
 #
-# Traced on Codex 0.177.4 with the fork's MCP-isolation, native-helper and
+# Traced on Codex 0.179.0 with the fork's MCP-isolation, native-helper and
 # tool-off overrides against a local fake Responses endpoint. Code-mode
 # models (gpt-5.6-sol, gpt-6-sol and gpt-6.2-sol) send their functions via
 # additional_tools; exec still fails with "code-mode host is disabled".
@@ -1059,7 +1088,7 @@ CODEX_NATIVE_HELPERS_OFF = (
 # both `tools` and any `additional_tools` input item. A test fails while it
 # differs from the Dockerfile's CODEX_VERSION, and session forks refuse to run
 # unless Codex reports every feature below as known and off.
-CODEX_TOOLS_OFF_VERIFIED_FOR = "0.177.4"
+CODEX_TOOLS_OFF_VERIFIED_FOR = "0.179.0"
 CODEX_TOOL_FEATURES_OFF = (
   "shell_tool",
   "apps",
@@ -1272,20 +1301,27 @@ class MobiusProvider(BaseProvider):
     ids = [m["id"] for m in declaration["models"]] + list(declaration["replacements"])
     # Built-in and app-declared ids only: Claude or Codex later discovering
     # one of these ids shares it by (provider, model); it is not a collision
-    # that should discard the whole catalogue. The current Möbius declaration
-    # is what this replaces, so it grants no ownership here.
+    # that should discard the whole catalogue. Nor is a model an app added at
+    # runtime: that row yields once publishing reprojects the app providers.
+    # The current Möbius declaration is what this replaces, so it grants no
+    # ownership here.
     claimed = _declared_model_ids(pid for pid in PROVIDERS if pid != "mobius")
     if any(mid in claimed for mid in ids):
       raise ValueError("Möbius catalogue collides with another provider")
     return declaration
 
   def _publish_catalogue(self, declaration: dict[str, Any]) -> None:
-    self.declaration = declaration
-    self.switch_efforts = frozenset(
-      effort for model in declaration["models"] for effort in model["effort_levels"]
-    )
-    DEFAULT_MODELS["mobius"] = declaration["default_model"]
-    DEFAULT_BACKGROUND_MODELS["mobius"] = declaration["default_model"]
+    global _app_provider_sync_at
+    with _app_provider_apply_lock:
+      self.declaration = declaration
+      # The next registry read reprojects the app providers against these ids,
+      # so a model an app added at runtime with one of them stops being served.
+      _app_provider_sync_at = 0.0
+      self.switch_efforts = frozenset(
+        effort for model in declaration["models"] for effort in model["effort_levels"]
+      )
+      DEFAULT_MODELS["mobius"] = declaration["default_model"]
+      DEFAULT_BACKGROUND_MODELS["mobius"] = declaration["default_model"]
 
   def _clear_catalogue(self) -> None:
     _model_registry_cache.pop("mobius", None)
@@ -1574,9 +1610,25 @@ class AppModelProvider(BaseProvider):
   translates Responses to Google's Gemini API for `gemini`.
   """
 
-  def __init__(self, app_id: int, declaration: dict[str, Any], consent_scope: str = ""):
+  def __init__(
+    self, app_id: int, declaration: dict[str, Any], consent_scope: str = "",
+    runtime_models: Iterable[dict[str, Any]] = (), *, install_id: str | None = None,
+  ):
     self.app_id = app_id
-    self.declaration = declaration
+    # Picker rows are public to other apps. Send a stable comparison value,
+    # not the installation id used by the vault.
+    self.model_installation = hashlib.sha256(install_id.encode()).hexdigest() if install_id else None
+    # What the owner accepted; consent and relay credentials bind to it.
+    self.accepted_declaration = declaration
+    # Rows the app added at runtime (app_runtime_models), already checked by
+    # the registry. They extend only the catalogue: name, endpoint, protocol,
+    # key and default model stay the accepted declaration's.
+    self.runtime_models = list(runtime_models)
+    # The catalogue every model reader uses: declared models, then added ones,
+    # each with an optional field given as null left out.
+    self.declaration = {**declaration, "models": [
+      canonical_model_row(row) for row in (*declaration["models"], *self.runtime_models)
+    ]}
     # Bound to the acceptance observed by the registry. A stale provider must
     # never mint a credential for a later acceptance of the same declaration.
     self.consent_scope = consent_scope
@@ -1587,7 +1639,7 @@ class AppModelProvider(BaseProvider):
     self.runtime_kind = "claude_sdk" if self.protocol == "anthropic_messages" else "codex_sdk"
     self.cli_cmd = "claude" if self.protocol == "anthropic_messages" else "codex"
     self.switch_efforts = frozenset(
-      effort for model in declaration["models"]
+      effort for model in self.declaration["models"]
       for effort in model.get("effort_levels", [])
     ) or frozenset({"low", "medium", "high"})
 
@@ -1610,7 +1662,7 @@ class AppModelProvider(BaseProvider):
       return RelayKeyRead(None, f"{self.name} is turned off in its app.")
     # The installation whose accepted declaration this provider serves: a
     # grant given to another installation that had the same id never counts.
-    install = _usable_app_model_install(self.app_id, self.declaration, self.consent_scope)
+    install = _usable_app_model_install(self.app_id, self.accepted_declaration, self.consent_scope)
     if install is None:
       return RelayKeyRead(None, f"{self.name} is unavailable until its app's model access is accepted.")
     from app import key_vault
@@ -1871,10 +1923,17 @@ _app_provider_ids: set[str] = set()
 # one lock, so a concurrent refresh waits for the load already in flight.
 _app_provider_sync_at = 0.0
 _app_provider_refresh_lock = asyncio.Lock()
+# Loads are numbered as their read starts. The synchronous refresh after a
+# write (app_runtime_models) and the async off-loop refresh can finish out of
+# order. Even a failed post-write read fences older loads: none of them
+# can vouch for the committed rows.
+_app_provider_load_numbers = itertools.count(1)
+_app_provider_applied_load = 0
+_app_provider_apply_lock = threading.Lock()
 
 
 def _app_providers_fresh() -> bool:
-  return time.monotonic() - _app_provider_sync_at < 1.0
+  return _app_provider_sync_at != 0.0 and time.monotonic() - _app_provider_sync_at < 1.0
 
 
 def sync_app_model_providers(data_dir: str, *, force: bool = False) -> None:
@@ -1885,7 +1944,8 @@ def sync_app_model_providers(data_dir: str, *, force: bool = False) -> None:
   still making install, update and uninstall visible without a server restart.
   """
   if force or not _app_providers_fresh():
-    _apply_app_model_declarations(_read_app_model_declarations())
+    load = next(_app_provider_load_numbers)
+    _apply_app_model_load(load, _read_app_model_declarations())
 
 
 async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> None:
@@ -1897,8 +1957,27 @@ async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> 
   """
   async with _app_provider_refresh_lock:
     if force or not _app_providers_fresh():
+      load = next(_app_provider_load_numbers)
       declarations = await asyncio.to_thread(_read_app_model_declarations)  # unsettled: read-only (app declarations)
-      _apply_app_model_declarations(declarations)
+      _apply_app_model_load(load, declarations)
+
+
+class AppModelDeclaration(NamedTuple):
+  app_id: int
+  install_id: str
+  declaration: dict
+  consent_scope: str
+  runtime_rows: list[dict]
+
+
+def _apply_app_model_load(load: int, declarations: list[AppModelDeclaration] | None) -> None:
+  """Apply load number ``load`` unless a later-started one already applied."""
+  global _app_provider_applied_load
+  with _app_provider_apply_lock:
+    if load < _app_provider_applied_load:
+      return
+    _app_provider_applied_load = load
+    _apply_app_model_declarations(declarations)
 
 
 def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dict, str]]:
@@ -1912,25 +1991,33 @@ def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dic
   from app import app_consent, models
   query = db.query(models.App).options(load_only(
     models.App.id, models.App.install_id, models.App.capability_contract, models.App.manifest_url,
-    models.App.accepted_consent, models.App.project_templates_json,
+    models.App.accepted_consent, models.App.project_templates_json, models.App.runtime_models,
   )).filter(models.App.deleted_at.is_(None))
   if app_id is not None:
     query = query.filter(models.App.id == app_id)
   return [
     (app, app.capability_contract["model_provider"], _app_model_relay_scope(app))
     for app in query.all()
-    if isinstance(app.capability_contract, dict)
+    if app.install_id and isinstance(app.capability_contract, dict)
     and isinstance(app.capability_contract.get("model_provider"), dict)
+    # Legacy Möbius · You manifests neither serve nor reserve broker ids.
+    and app.capability_contract["model_provider"].get("transport") != "identity_broker"
     and not app_consent.dormant(app)
   ]
 
 
-def _usable_app_model_declarations(db, app_id: int | None = None) -> list[tuple[Any, dict, str]]:
-  """``(app_id, declaration, relay scope)`` for each app whose consent is active."""
-  return [(app.id, declaration, scope) for app, declaration, scope in _usable_app_model_rows(db, app_id)]
+def _usable_app_model_declarations(db, app_id: int | None = None) -> list[AppModelDeclaration]:
+  """Capture each accepted installation and its servable rows in the same read."""
+  from app.app_runtime_models import servable_rows
+  return [
+    AppModelDeclaration(
+      app.id, app.install_id, declaration, scope, servable_rows(declaration, app.runtime_models),
+    )
+    for app, declaration, scope in _usable_app_model_rows(db, app_id)
+  ]
 
 
-def _read_app_model_declarations() -> list[tuple[Any, dict, str]] | None:
+def _read_app_model_declarations() -> list[AppModelDeclaration] | None:
   """Accepted app model declarations as plain data; safe in a worker."""
   try:
     from app.database import SessionLocal
@@ -1942,12 +2029,12 @@ def _read_app_model_declarations() -> list[tuple[Any, dict, str]] | None:
 
 
 def _app_model_relay_scope(app) -> str:
-  """Bind relay credentials to both the acceptance and reviewed endpoint."""
+  """Bind the relay to this installation, acceptance and reviewed endpoint."""
   accepted = app.accepted_consent
   accepted_id = accepted.get("id") if isinstance(accepted, dict) else None
   declaration = app.capability_contract.get("model_provider")
   fingerprint = hashlib.sha256(json.dumps(declaration, sort_keys=True).encode()).hexdigest()
-  return f"{accepted_id or ''}:{fingerprint}"
+  return f"{app.install_id}:{accepted_id or ''}:{fingerprint}"
 
 
 def _usable_app_model_install(
@@ -1973,51 +2060,60 @@ def _usable_app_model_install(
 
 
 def _apply_app_model_declarations(
-  declarations: list[tuple[Any, dict, str]] | None,
+  declarations: list[AppModelDeclaration] | None,
 ) -> None:
   """Apply one completed load; a failed read keeps the current registry."""
   global _app_provider_sync_at
-  _app_provider_sync_at = time.monotonic()
   if declarations is None:
+    _app_provider_sync_at = 0.0
     return
   next_ids: set[str] = set()
+  accepted: list[AppModelDeclaration] = []
   # Built-in, Möbius and earlier apps' declared ids collide, exactly as for the
   # Möbius catalogue. Claude/Codex discovery does not: an id both list is
   # shared by (provider, model), so registration never depends on discovery
   # timing and an app update cannot evict a live provider and orphan its chats.
   claimed_models = _declared_model_ids(("claude", "codex", "mobius", "gemini"))
-  for app_id, declaration, consent_scope in declarations:
-    # Installed Möbius · You copies still declare the broker transport; the
-    # platform's own catalogue is the Möbius provider, so the declaration is
-    # inert rather than a second app-NNN provider (see manifest_contract).
-    if declaration.get("transport") == "identity_broker":
-      continue
-    provider_id = f"app-{app_id}"
-    models = declaration.get("models", [])
+  for entry in declarations:
+    provider_id = f"app-{entry.app_id}"
+    models = entry.declaration.get("models", [])
     if not isinstance(models, list) or not models:
       continue
     model_ids = [row.get("id") for row in models if isinstance(row, dict)]
     if len(model_ids) != len(models) or any(mid in claimed_models for mid in model_ids):
       _model_registry_log.warning("app model provider %s has colliding model ids", provider_id)
       continue
-    next_ids.add(provider_id)
     claimed_models.update(model_ids)
+    accepted.append(entry)
+  # Runtime rows claim ids only after every reviewed declaration has: one
+  # app's added model never evicts another app's declared one, and a
+  # colliding row is skipped alone rather than taking its provider down.
+  for entry in accepted:
+    provider_id = f"app-{entry.app_id}"
+    declaration = entry.declaration
+    added = []
+    for row in entry.runtime_rows:
+      if row["id"] in claimed_models:
+        _model_registry_log.warning("app model provider %s: added model id %s collides", provider_id, row["id"])
+        continue
+      claimed_models.add(row["id"])
+      added.append(row)
+    next_ids.add(provider_id)
     current = PROVIDERS.get(provider_id)
-    if (not isinstance(current, AppModelProvider) or current.declaration != declaration
-        or current.consent_scope != consent_scope):
-      PROVIDERS[provider_id] = AppModelProvider(app_id, declaration, consent_scope)
-      _model_registry_cache.pop(provider_id, None)
+    if (not isinstance(current, AppModelProvider) or current.accepted_declaration != declaration
+        or current.runtime_models != added or current.consent_scope != entry.consent_scope):
+      PROVIDERS[provider_id] = AppModelProvider(
+        entry.app_id, declaration, entry.consent_scope, added, install_id=entry.install_id,
+      )
     DEFAULT_MODELS[provider_id] = declaration["default_model"]
     DEFAULT_BACKGROUND_MODELS[provider_id] = declaration["default_model"]
-    _model_registry_locks.setdefault(provider_id, asyncio.Lock())
   for provider_id in _app_provider_ids - next_ids:
     PROVIDERS.pop(provider_id, None)
     DEFAULT_MODELS.pop(provider_id, None)
     DEFAULT_BACKGROUND_MODELS.pop(provider_id, None)
-    _model_registry_cache.pop(provider_id, None)
-    _model_registry_locks.pop(provider_id, None)
   _app_provider_ids.clear()
   _app_provider_ids.update(next_ids)
+  _app_provider_sync_at = time.monotonic()
 
 
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
@@ -2130,55 +2226,44 @@ def provider_of_model(
   return None
 
 
+def saved_chat_provider(model: str, provider: str) -> str:
+  """An app selection names an endpoint, not just a model id.
+
+  Keep the saved provider even after removal. effective_agent_settings then
+  rejects the unavailable pair rather than sending to a new owner of the id.
+  Native models still repair a stale provider on older chats.
+  """
+  resolved = provider_of_model(model, preferred=provider) or provider
+  if provider.startswith("app-") or resolved.startswith("app-"):
+    return provider
+  return resolved
+
+
 def owner_default_provider(
   data_dir: str,
   configured_provider: str | None = None,
   *,
   settings: dict | None = None,
 ) -> str:
-  """The provider from the owner's latest atomic picker choice.
+  """Resolve the same saved pair for a new chat, the picker and a first send.
 
-  There is no separate provider selection in the UI: the owner picks a model,
-  and the provider is implied by it. `Owner.provider` and the global default
-  `model` are two independent last-writer-wins cells, so when several chats run
-  at once they drift apart (one chat's provider write + another chat's model
-  write). Anything that reads `Owner.provider` as "the default provider" can then
-  disagree with the model — most visibly, a new chat born on a provider whose
-  remembered model belongs to the OTHER family resolves to no model at all.
-
-  The picker mirrors its model and provider together in one atomic shared-file
-  update. Known catalog models remain self-identifying, which lets this reader
-  repair an older or contradictory mirror. For a live-discovered model outside
-  the static failure-fallback catalog, the provider stored alongside that model
-  is authoritative instead of guessing from a model naming convention.
-
-  `Owner.provider` is demoted to a fallback used only on the genuine first run,
-  when no picker choice has been remembered yet. Every "default provider" reader
-  routes through here so no code path can produce a provider that disagrees with
-  the latest complete picker choice.
-
-  With no remembered model, this delegates to `resolve_default_provider`, which
-  keeps the fresh-owner contract (fall forward to a connected provider instead of
-  surfacing a disconnected default, so a codex-only setup never dead-ends on
-  Claude). The picker still prompts because no model resolves.
-
-  Background agents are deliberately NOT routed here: they carry their own
-  configured provider/model block, a separate selection from the interactive
-  last-used model. ``settings`` lets a caller reuse one file read.
+  The picker writes provider and model together. Owner.provider is a separate
+  write and can drift, so use it only as a fallback. Legacy model-only choices
+  still use catalogue lookup; a remembered app is never a request to switch
+  endpoints, even if the app is gone.
   """
   settings = settings if settings is not None else _load_agent_settings(data_dir)
   model = settings.get("model")
-  prov = provider_of_model(model, preferred=settings.get("provider"))
-  if prov is not None and provider_selectable(data_dir, prov):
-    return prov
-  mirrored_provider = settings.get("provider")
-  if (
-    isinstance(model, str)
-    and model.strip()
-    and provider_selectable(data_dir, mirrored_provider)
-    and not _model_belongs_to_other_provider(model, mirrored_provider)
-  ):
-    return mirrored_provider
+  if isinstance(model, str) and model.strip():
+    mirrored = settings.get("provider")
+    if isinstance(mirrored, str) and mirrored:
+      provider = saved_chat_provider(model, mirrored)
+      if provider.startswith("app-"):
+        return provider
+    else:
+      provider = provider_of_model(model)
+    if provider and provider_selectable(data_dir, provider):
+      return provider
   return resolve_default_provider(data_dir, configured_provider)
 
 
@@ -3087,33 +3172,16 @@ async def _fetch_model_entries(
     return provider_id, entries
 
 
-async def list_models(
-  data_dir: str,
-  force_refresh: bool = False,
+async def _discover_models(
+  data_dir: str, force_refresh: bool,
 ) -> dict[str, list[dict[str, Any]]]:
-  """Returns `{provider_id: [{id, label, provider, available}, ...]}`.
-
-  Cache TTL is 5 minutes per provider; an expired catalog is served
-  at once while one background refresh replaces it, so only a provider
-  with no cached catalog blocks its caller. On upstream failure for a
-  given provider we keep its last live catalog, or serve KNOWN_MODELS
-  for THAT provider (the live data from the other provider still flows). `force_refresh=True`
-  bypasses the cache — used by the manage-models modal's refresh
-  button so the user can pull a just-released model on demand.
-
-  Never raises — a failure on both providers still returns the full
-  KNOWN_MODELS fallback for both.
-  """
-
-  await refresh_app_model_providers(data_dir, force=force_refresh)
-
+  """Discover upstream catalogues, retaining each provider's offline fallback."""
   # Serve cached reads (fresh or stale, unless forced) without taking a
-  # lock. Only providers with no catalog go through _fetch_model_entries
-  # on this request.
+  # lock. Only cold and explicitly refreshed providers wait for discovery.
   result: dict[str, list[dict[str, Any]]] = {}
   cold: list[str] = []
-  for provider_id in PROVIDERS:
-    if not provider_selectable(data_dir, provider_id):
+  for provider_id, provider in list(PROVIDERS.items()):
+    if isinstance(provider, AppModelProvider) or not provider_selectable(data_dir, provider_id):
       continue
     hit = None if force_refresh else _served_model_entries(data_dir, provider_id)
     if hit is not None:
@@ -3133,6 +3201,60 @@ async def list_models(
       result[pid] = entries
 
   return result
+
+
+@dataclass(frozen=True)
+class ModelRegistrySnapshot:
+  models: dict[str, list[dict[str, Any]]]
+  defaults: dict[str, str]
+  replacements: dict[str, dict[str, str]]
+  app_models_current: bool
+
+
+async def model_registry_snapshot(
+  data_dir: str, force_refresh: bool = False,
+) -> ModelRegistrySnapshot:
+  """Capture picker rows and selection metadata from one registry version."""
+  # Broker validation needs current app declarations, but discovery itself
+  # can take ownership of an added id. Reproject before taking the snapshot.
+  await refresh_app_model_providers(data_dir, force=force_refresh)
+  previous = PROVIDERS["mobius"].declaration
+  models = await _discover_models(data_dir, force_refresh)
+  if PROVIDERS["mobius"].declaration is not previous:
+    await refresh_app_model_providers(data_dir)
+
+  with _app_provider_apply_lock:
+    current = _app_provider_sync_at != 0.0
+    apps = [(pid, provider) for pid, provider in PROVIDERS.items()
+            if isinstance(provider, AppModelProvider)]
+    defaults = DEFAULT_BACKGROUND_MODELS.copy()
+    broker = PROVIDERS["mobius"].registry_snapshot() if "mobius" in models else None
+
+  replacements = {}
+  if broker is not None:
+    models["mobius"] = broker["models"]
+    defaults["mobius"] = broker["default"]
+    replacements["mobius"] = broker["replacements"]
+  # App rows are already in memory. A second cache could publish a stale
+  # entry after a concurrent removal and outlive the adapter that supplied it.
+  for pid, provider in apps:
+    if provider_selectable(data_dir, pid):
+      models[pid] = _live_model_entries(pid, provider.declaration["models"])
+      if provider.model_installation:
+        for row in models[pid]:
+          row["model_installation"] = provider.model_installation
+  return ModelRegistrySnapshot(
+    models, {pid: mid for pid, mid in defaults.items() if pid in models and mid},
+    replacements, current,
+  )
+
+
+async def list_models(
+  data_dir: str,
+  force_refresh: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
+  """Best-effort provider rows, keeping the last catalogue on a read failure."""
+  return (await model_registry_snapshot(data_dir, force_refresh)).models
 
 
 async def model_supports_effort(

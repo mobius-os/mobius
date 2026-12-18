@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { lastRunSummary, runDateLabel, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
+import { lastRunSummary, runDateLabel, runOutcomeBrief, runTimeLabel, scheduleRule } from '../platformAutoUpdate.js'
 
 const weekly = { enabled: true, frequency: 'weekly', weekday: 6, day_of_month: 1, time: '03:00', timezone: 'Europe/Berlin' }
 
@@ -29,4 +29,14 @@ test('a waiting step is shown instead of the previous run', () => {
   const view = { schedule: weekly, last_run: { at: '2026-11-29T02:00:00+00:00', outcome: 'no_update', text: 'No update was available.' },
     pending: { stage: 'restart', since: '2026-12-06T02:05:00+00:00', text: 'Ready. Restarts when no chat is working.' } }
   assert.equal(lastRunSummary(view).text, 'Ready. Restarts when no chat is working.')
+})
+
+test('failed runs read as a red dot, and the sentence shortens for one row', () => {
+  const run = outcome => ({ schedule: weekly, last_run: { at: '2026-12-06T02:12:00+00:00', outcome, tone: 'warn', text: 'x' } })
+  assert.equal(lastRunSummary(run('failed')).tone, 'bad')
+  assert.equal(lastRunSummary(run('checks_failed')).tone, 'bad')
+  assert.equal(lastRunSummary(run('needs_help')).tone, 'warn')
+  assert.equal(runOutcomeBrief('Updated. Your local changes are kept.'), 'updated, your changes kept')
+  assert.equal(runOutcomeBrief('Failed. Nothing changed.'), 'failed, nothing changed')
+  assert.equal(runOutcomeBrief(''), '')
 })

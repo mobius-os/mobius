@@ -60,6 +60,7 @@ const ACTIVITY_LABELS = new Map([
   ['AppControl', 'Updating apps'],
   ['NoteControl', 'Saving notes'],
   ['ScreenControl', 'Taking screenshots'],
+  ['ReadMore', 'Reading the rest of a result'],
   ['RestartControl', 'Asking to restart Möbius'],
   ['AppTool', 'Using app tools'],
 ])
@@ -107,6 +108,7 @@ const PAST_LABELS = new Map([
   ['AppControl', 'Updated apps'],
   ['NoteControl', 'Saved notes'],
   ['ScreenControl', 'Took screenshots'],
+  ['ReadMore', 'Read the rest of a result'],
   ['RestartControl', 'Asked to restart Möbius'],
   ['AppTool', 'Used app tools'],
 ])
@@ -179,6 +181,7 @@ const ACTIVITY_ICONS = new Map([
   ['AppControl', 'sparkle'],
   ['NoteControl', 'plan'],
   ['ScreenControl', 'image'],
+  ['ReadMore', 'files'],
   ['RestartControl', 'dot'],
   ['AppTool', 'sparkle'],
 ])
@@ -215,11 +218,12 @@ const CONTROL_TOOLS = new Map([
   ['checkpoint_chat', 'NoteControl'],
   ['screenshot', 'ScreenControl'],
   ['request_restart', 'RestartControl'],
+  ['read_more', 'ReadMore'],
 ])
 // Controls whose row reads as the activity alone (their input is not a name).
 const CATEGORY_ONLY = new Set([
   'HelperList', 'GoalControl', 'WaitControl', 'AskControl', 'WorkClaim', 'PeerControl',
-  'NotifyControl', 'OpenControl', 'AppControl', 'NoteControl', 'ScreenControl',
+  'NotifyControl', 'OpenControl', 'AppControl', 'NoteControl', 'ScreenControl', 'ReadMore',
   // The input is the image prompt; the step reads as the activity alone.
   'ImageGen', 'ImageGenFailed',
 ])

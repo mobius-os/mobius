@@ -164,8 +164,8 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatView,
-    /if \(endingGoal \|\| \(pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
-    'the existing authoritative refresh owns completed versus paused Goal status',
+    /if \(!handlingStopRef\.current\s*&& \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
+    'the existing authoritative refresh owns completed versus paused Goal status, except while a Stop runs: it pauses the Goal itself',
   )
   assert.match(
     chatView,
@@ -366,9 +366,11 @@ function invalidationHarness({ running = false } = {}) {
     externalReconcileInFlightRef: { current: false }, externalClaimedRunRef: { current: false },
     sendingRef: { current: running }, isStreamingRef: { current: running },
     localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, chatId: 'owner',
+    handlingStopRef: { current: false },
     chatRunSignalDelta, invalidateSharedRuntimeRead: () => {},
     readRuntime: async () => {}, readDetail: async () => {},
     refreshRuntimeState: (...args) => state.readRuntime(...args),
+    reconcileRuntimeState: (...args) => state.readRuntime(...args),
     fetchMessages: (...args) => state.readDetail(...args),
   }
   const drain = new Function('state', `const { ${Object.keys(state).join(', ')} } = state; return ${callback}`)(state)
