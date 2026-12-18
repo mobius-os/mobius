@@ -341,6 +341,8 @@ def test_a_reversed_booking_is_never_recovered_as_paid(client, auth, db, bound, 
 @pytest.mark.parametrize("body", [CHARGE, NO_LISTING])
 @pytest.mark.parametrize("answer", [
   httpx.ConnectTimeout("no answer"), (503, "Server down"), (500, {"detail": "boom"}),
+  (429, {"detail": {"code": "rate_limited"}}), (403, {"detail": "Forbidden"}),
+  (429, {"detail": {"code": "charge_not_found"}}), (404, "unreadable"),
   (200, "not a receipt"), (200, {"listing_id": LISTING, "status": "charged"}),
   (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run"}),
   (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run",
@@ -443,6 +445,8 @@ def test_a_listing_that_does_not_match_the_payment_is_never_put_to_the_owner(
 
 @pytest.mark.parametrize("answer", [(503, "Server down"), (200, "not a receipt"),
                                     (200, {"charge_id": CHARGE_ID, "listing_id": CY}),
+                                    (200, {"listing_id": LISTING, "charge_id": ""}),
+                                    (200, {"listing_id": LISTING, "charge_id": "not-a-uuid"}),
                                     (200, {"listing_id": LISTING})])
 def test_an_unknown_bound_charge_outcome_keeps_the_confirmation_for_replay(
   client, auth, db, bound, answer,

@@ -265,11 +265,20 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     body = None
   if _charge_outcome_at_stake(path) and response.status_code >= 500:
     raise _charge_outcome_unknown()
-  if response.status_code >= 400:
+  lookup = path.startswith(_BOOKED_CHARGE_PATH)
+  if response.status_code >= 400 or (lookup and not response.is_success):
     # The service refuses with {"detail": {"code", "message", ...}}.
     detail = body.get("detail") if isinstance(body, dict) else None
     fields = detail if isinstance(detail, dict) else {}
     code = str(fields.get("code") or "")
+    if lookup:
+      # Only a missing booking or an older service without the route is
+      # a miss. A refused lookup says nothing about a prior charge.
+      if response.status_code == 404 and (
+        code in ("charge_not_found", "not_found") or detail == "Not Found"
+      ):
+        raise CreditsUnavailable("No booking found.", status=404, code="charge_not_found")
+      raise _charge_outcome_unknown()
     message = str(fields.get("message") or "")
     extra = {key: value for key, value in fields.items() if key not in ("code", "message")}
     # Neither answer is about this Möbius's own request, so neither keeps its
@@ -687,8 +696,7 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", _paired())
   except CreditsUnavailable as error:
-    # ``not_found`` is an older service without the route.
-    if error.code in ("charge_not_found", "not_found"):
+    if error.code == "charge_not_found":
       return None
     raise
 
@@ -731,7 +739,9 @@ def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,
   result = _call("POST", "v2/charges", credentials, {
     "listing_id": binding.listing_id, "idempotency_key": scoped_key,
     "price_micro": int(price_micro), "buyer_app": buyer_app})
-  if result.get("listing_id") != binding.listing_id or not isinstance(result.get("charge_id"), str):
+  charge_id = result.get("charge_id")
+  if (result.get("listing_id") != binding.listing_id
+      or not isinstance(charge_id, str) or not _UUID.fullmatch(charge_id)):
     raise _charge_outcome_unknown()
   return result
 
