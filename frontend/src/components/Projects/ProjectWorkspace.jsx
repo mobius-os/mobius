@@ -78,6 +78,10 @@ export default function ProjectWorkspace({
   renderChat,
   // { tab, key }: the shell asking this project to show one of its tabs.
   requestedTab = null,
+  // Called with `requestedTab` once it is shown, so the shell asks only once:
+  // a later reopen of the project returns to its saved place, never to a
+  // request already met (and perhaps closed since).
+  onTabRequestHandled,
   visible = true,
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
@@ -244,8 +248,12 @@ export default function ProjectWorkspace({
     onEntryFileHandled?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entryFile?.key, entryFile?.path])
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { if (requestedTab?.tab) showTab(requestedTab.tab) }, [requestedTab?.key])
+  useEffect(() => {
+    if (!requestedTab?.tab) return
+    showTab(requestedTab.tab)
+    onTabRequestHandled?.(requestedTab)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedTab?.key])
   useEffect(() => {
     // Until the layout is measured, a restored drawer is still in front.
     rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen })

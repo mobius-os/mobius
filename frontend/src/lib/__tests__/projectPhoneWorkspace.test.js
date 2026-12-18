@@ -3,7 +3,7 @@
    running. Mounted with react-dom so the drawer and its rows really change. */
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { act } from 'react'
+import React, { act } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { click, h, mount, unmountAll } from '../../components/ChatView/__tests__/mountedRender.js'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
@@ -34,6 +34,7 @@ const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/
 const { default: ProjectNav } = await vite.ssrLoadModule('/src/components/Projects/ProjectNav.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { HistoryDismissProvider } = await vite.ssrLoadModule('/src/hooks/useHistoryDismiss.jsx')
+const { settleTabRequest } = await vite.ssrLoadModule('/src/lib/projectOpenTabs.js')
 afterEach(unmountAll)
 after(() => vite.close())
 
@@ -322,3 +323,48 @@ test('without the shell’s history, a phone project still steps with its own bu
   click(openGroup(container).querySelectorAll('button').find(row => row.textContent === 'Site'))
   assert.equal(drawerShown(container), false, 'an Open row returns to the item')
 })
+
+// The shell's side of a tab request (Shell.jsx): it holds the request until
+// the project reports it shown, and the project's tab can close and open
+// again in the same shell.
+function openInShell() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [{ id: 7, title: 'Plan the launch', has_messages: true }])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+  const shell = { ask: null, open: null }
+  function Shell() {
+    const [request, setRequest] = React.useState(null)
+    const [open, setOpen] = React.useState(true)
+    shell.ask = tab => setRequest({ projectId: PROJECT.id, tab, key: Math.random() })
+    shell.open = setOpen
+    shell.request = request
+    return open ? h(ProjectWorkspace, {
+      project: PROJECT,
+      inFront: true,
+      chatActions: {},
+      requestedTab: request,
+      onTabRequestHandled: handled => setRequest(current => settleTabRequest(current, handled)),
+      renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+    }) : null
+  }
+  const mounted = mount(h(Shell), { wrap: node => h(QueryClientProvider, { client }, node) })
+  return { ...mounted, shell }
+}
+
+test('a chat the shell asked for and then closed stays closed when the project is reopened', () => withSaved({ tabs: ['file:notes.md'], activeTab: 'file:notes.md', files: null, drawer: false }, () => {
+  const view = openInShell()
+  act(() => view.shell.ask('chat:7'))
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'], 'the chat asked for is in front')
+  assert.equal(view.shell.request, null, 'and the request is met')
+  click(button(view.container, 'Project menu'))
+  click(button(view.container, 'Close Plan the launch'))
+  // The project's tab closes and opens again from All projects.
+  act(() => view.shell.open(false))
+  act(() => view.shell.open(true))
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), [], 'the closed chat does not come back')
+  click(button(view.container, 'Project menu'))
+  assert.ok(button(view.container, 'Close notes.md'), 'the saved file is still open')
+  // A new request is honored.
+  act(() => view.shell.ask('chat:7'))
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['7'])
+}))

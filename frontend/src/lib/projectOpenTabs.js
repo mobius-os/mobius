@@ -70,3 +70,10 @@ export function clearProjectOpenTabs(storage = sessionStore()) {
     }
   } catch { /* nothing was kept */ }
 }
+
+/** The shell's tab request once a project reports `handled` shown: gone
+ *  when it is that very request (by key), so it is met once and a reopen
+ *  returns to the saved place; a newer request stays. */
+export function settleTabRequest(current, handled) {
+  return current && handled && current.key === handled.key ? null : current
+}
