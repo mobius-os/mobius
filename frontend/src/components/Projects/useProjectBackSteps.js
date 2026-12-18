@@ -11,7 +11,9 @@
    Back buttons) only change the level, and the entry is released once none is
    left. A wide screen keeps its sidebar in view, so widening releases the
    entry without changing the level (with Settings or the finder above it, the
-   shell steps over it later), and nothing is pushed while wide. */
+   shell steps over it later), and nothing is pushed while wide. The overlay
+   in view keeps Back first: while Settings or the finder is open nothing is
+   pushed above it, so narrowing under one arms the step once it closes. */
 import { useEffect, useRef } from 'react'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 
@@ -21,6 +23,8 @@ export default function useProjectBackSteps({
   // This project is the focused view; a project behind another screen pushes
   // nothing, and keeps an entry it already holds.
   inFront,
+  // Settings or the finder is open above the project, holding its own entry.
+  overlayOpen = false,
   drawerOpen,
   setDrawerOpen,
   filesIn,
@@ -41,10 +45,10 @@ export default function useProjectBackSteps({
   })
   useEffect(() => {
     if (phone && depth > 0) {
-      if (inFront) holdStep()
+      if (inFront && !overlayOpen) holdStep()
       return
     }
     releasingRef.current = true
     try { close() } finally { releasingRef.current = false }
-  }, [phone, inFront, depth, holdStep, close])
+  }, [phone, inFront, overlayOpen, depth, holdStep, close])
 }

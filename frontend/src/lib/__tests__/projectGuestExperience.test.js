@@ -3,7 +3,7 @@
    asks first. */
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import React from 'react'
+import React, { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
@@ -43,8 +43,8 @@ const hooks = shimHooksFor({
   },
   '/components/Projects/ProjectShare.jsx': {
     '../../api/client.js': `export const BASE = ''
-      export const api = {}
-      export async function jsonOrThrow() {}
+      export const api = { projects: { redeemInvite: payload => globalThis.__shareSession.redeem(payload) } }
+      export async function jsonOrThrow(response) { return response }
       export function setEphemeralAuthSession() {}
       export function clearEphemeralAuthSession() { globalThis.__shareSession.cleared += 1 }`,
     '../../lib/confirmDialog.js': 'export function confirmDialog(options) { return globalThis.__shareSession.confirm(options) }',
@@ -278,6 +278,85 @@ test('leaving a link-shared project asks first: the invitation opened once', asy
       else globalThis[name] = value
     }
   }
+})
+
+// The shared project page in this browser tab, opened at `pathname` with
+// `hash`, over `stored` session storage.
+function openSharePage({ stored, pathname = '/shared/project/project-9', hash = '', redeem }) {
+  const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
+  globalThis.__shareSession = { cleared: 0, confirm: async () => false, redeem }
+  const location = { pathname, hash, search: '' }
+  globalThis.window = {
+    location,
+    history: { replaceState(_state, _title, url) { location.pathname = url; location.hash = '' } },
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout() {},
+  }
+  globalThis.sessionStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) }
+  globalThis.document = { getElementById: () => null }
+  const view = renderHook(() => ProjectShare())
+  return {
+    view,
+    all: () => elementsOf(view.result.current),
+    close() {
+      view.unmount()
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete globalThis[name]
+        else globalThis[name] = value
+      }
+    },
+  }
+}
+
+const PLACE_KEY = 'mobius:project-open:member:project-9'
+const PASS_KEY = 'mobius:project-session:project-9'
+const SAVED_PLACE = JSON.stringify({ tabs: ['file:notes/plan.md'], activeTab: 'file:notes/plan.md', files: null })
+
+test('a different pass handed to this tab starts the project clean; a reload keeps its place', () => {
+  const firstPass = 'first-membership-pass-0001'
+  const stored = new Map([[PASS_KEY, firstPass], [PLACE_KEY, SAVED_PLACE]])
+  // A reload: the same pass is still in the tab, and so is its place.
+  let page = openSharePage({ stored })
+  try { assert.equal(stored.get(PLACE_KEY), SAVED_PLACE) } finally { page.close() }
+  // The same membership handed over again keeps its place.
+  page = openSharePage({ stored, hash: `#access=${firstPass}` })
+  try {
+    assert.equal(stored.get(PASS_KEY), firstPass)
+    assert.equal(stored.get(PLACE_KEY), SAVED_PLACE)
+  } finally { page.close() }
+  // Another membership's pass: the earlier one's open files are not its own.
+  const otherPass = 'second-membership-pass-0002'
+  page = openSharePage({ stored, hash: `#access=${otherPass}` })
+  try {
+    assert.equal(stored.get(PASS_KEY), otherPass)
+    assert.equal(stored.has(PLACE_KEY), false)
+    assert.ok(page.all().some(element => element.type?.name === 'SharedProjectWorkspace'))
+  } finally { page.close() }
+})
+
+test('accepting a new invitation in this tab starts the project clean', async () => {
+  const stored = new Map([[PASS_KEY, 'first-membership-pass-0001'], [PLACE_KEY, SAVED_PLACE]])
+  const redeemed = []
+  const page = openSharePage({
+    stored,
+    pathname: '/shared/project',
+    hash: '#invite-secret',
+    redeem: async payload => {
+      redeemed.push(payload)
+      return { access_token: 'second-membership-pass-0002', project: { id: 'project-9', name: 'Plan' } }
+    },
+  })
+  try {
+    const input = () => page.all().find(element => element.props?.id === 'project-share-name')
+    await act(async () => { input().props.onChange({ target: { value: 'Sam' } }) })
+    const form = page.all().find(element => element.type === 'form')
+    await act(async () => { await form.props.onSubmit({ preventDefault() {} }) })
+    await flush()
+    assert.deepEqual(redeemed, [{ invite: 'invite-secret', display_name: 'Sam' }])
+    assert.equal(stored.get(PASS_KEY), 'second-membership-pass-0002')
+    assert.equal(stored.has(PLACE_KEY), false, 'the earlier membership’s open files stay behind')
+  } finally { page.close() }
 })
 
 test('unsaved Knowledge text is held by file, replaced on each report, and forgotten with []', () => {

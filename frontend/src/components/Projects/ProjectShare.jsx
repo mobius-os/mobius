@@ -33,6 +33,17 @@ function endProjectSession(projectId) {
   forgetProjectOpenTabs(projectOpenTabsKey(projectId, { member: true }))
 }
 
+// A pass belongs to one membership, and so does what the project had open
+// with it: a different pass arriving in this tab (another handoff, a new
+// invitation) starts from a clean place, while a reload keeps the same pass
+// and returns to its place.
+function adoptProjectPass(projectId, token) {
+  let previous = ''
+  try { previous = sessionStorage.getItem(sessionKey(projectId)) || '' } catch { /* none kept */ }
+  if (previous !== token) forgetProjectOpenTabs(projectOpenTabsKey(projectId, { member: true }))
+  sessionStorage.setItem(sessionKey(projectId), token)
+}
+
 // A member's own Möbius opens their accepted project as
 // `/shared/project/<id>#access=<token>`. Move that pass into this tab's
 // session at once so it leaves the address bar and history.
@@ -40,7 +51,7 @@ function adoptHandedAccess(projectId) {
   try {
     const match = /^#access=([A-Za-z0-9._-]{20,4096})$/.exec(window.location.hash)
     if (!projectId || !match) return
-    sessionStorage.setItem(sessionKey(projectId), match[1])
+    adoptProjectPass(projectId, match[1])
     window.history.replaceState(null, '', window.location.pathname + window.location.search)
   } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
@@ -138,7 +149,7 @@ export default function ProjectShare() {
         invite: secret, display_name: name,
       }), 'Invitation failed:')
       setEphemeralAuthSession(payload.access_token, null)
-      try { sessionStorage.setItem(sessionKey(payload.project.id), payload.access_token) } catch { /* tab remains usable */ }
+      try { adoptProjectPass(payload.project.id, payload.access_token) } catch { /* tab remains usable */ }
       setProjectId(payload.project.id)
       setProjectSeed(payload.project)
       window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(payload.project.id)}`)

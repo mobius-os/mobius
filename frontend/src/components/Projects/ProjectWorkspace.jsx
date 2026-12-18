@@ -154,6 +154,7 @@ export default function ProjectWorkspace({
   useProjectBackSteps({
     phone: compact,
     inFront,
+    overlayOpen: quickOpen || !!settingsSection,
     drawerOpen,
     setDrawerOpen,
     filesIn,

@@ -76,6 +76,7 @@ import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/pr
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { projectOpenTabsKey, readProjectOpenTabs } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -1843,7 +1844,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // An ordinary entry (the list, Recents, a launcher, a new project) that opens
   // a project's tab fresh shows its main result, or else its main file, rather
   // than an empty pane. Re-entering an open tab, Back to project, chips, and
-  // restored tabs keep whatever the project already shows.
+  // restored tabs keep whatever the project already shows, and so does a
+  // project this browser tab has a saved place in: that place comes first.
   function enterProject(project) {
     if (!project?.id) return
     const projectId = String(project.id)
@@ -1851,7 +1853,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openProject(project)
     const row = projectById.get(projectId) || project
     if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
-    const target = projectEntryTarget(row)
+    const target = projectEntryTarget(row, { place: readProjectOpenTabs(projectOpenTabsKey(projectId)) })
     if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
     else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
   }

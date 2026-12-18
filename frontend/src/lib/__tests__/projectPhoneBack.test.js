@@ -16,11 +16,11 @@ const { default: useProjectBackSteps } = await vite.ssrLoadModule('/src/componen
 afterEach(unmountAll)
 after(() => vite.close())
 
-function Project({ phone, inFront = true, start, view }) {
+function Project({ phone, inFront = true, overlayOpen = false, start, view }) {
   const [drawerOpen, setDrawerOpen] = React.useState(start.drawerOpen ?? false)
   const [filesIn, setFilesIn] = React.useState(start.filesIn ?? false)
   const [filesView, setFilesView] = React.useState(start.filesView ?? 'files')
-  useProjectBackSteps({ phone, inFront, drawerOpen, setDrawerOpen, filesIn, setFilesIn, filesView, setFilesView })
+  useProjectBackSteps({ phone, inFront, overlayOpen, drawerOpen, setDrawerOpen, filesIn, setFilesIn, filesView, setFilesView })
   view.current = {
     level: !drawerOpen ? 'screen' : !filesIn ? 'drawer' : filesView,
     // What the project's controls do (ProjectWorkspace): Files steps in, its
@@ -37,16 +37,17 @@ function Project({ phone, inFront = true, start, view }) {
   return null
 }
 
-function openProject({ phone = true, inFront = true, start = {}, history = shellHistory() } = {}) {
+function openProject({ phone = true, inFront = true, overlayOpen = false, start = {}, history = shellHistory() } = {}) {
   const view = { current: null }
   const provider = node => h(HistoryDismissProvider, {
     openHistoryDismiss: history.open,
     closeHistoryDismiss: history.close,
     unregisterHistoryDismiss: history.unregister,
   }, node)
-  const mounted = mount(h(Project, { phone, inFront, start, view }), { wrap: provider })
+  let props = { phone, inFront, overlayOpen, start, view }
+  const mounted = mount(h(Project, props), { wrap: provider })
   const tap = action => act(() => view.current[action]())
-  const resize = next => mounted.rerender(h(Project, { phone, inFront, start, view, ...next }))
+  const resize = next => { props = { ...props, ...next }; mounted.rerender(h(Project, props)) }
   return { history, view, tap, resize, mounted, level: () => view.current.level }
 }
 
@@ -172,4 +173,53 @@ test('a project behind another screen pushes nothing until it comes to the front
   assert.equal(project.history.entries.length, 1)
   project.history.back()
   assert.equal(project.level(), 'drawer')
+})
+
+// What ProjectWorkspace does with Settings or the finder: opening one pushes
+// its entry and shows it; its Back (or its own close) hides it again.
+function openOverlay(project) {
+  let closed = 0
+  const id = project.history.open(() => { closed += 1; project.resize({ overlayOpen: false }) })
+  project.resize({ overlayOpen: true })
+  return { closed: () => closed, close: () => act(() => { project.history.close(id) }) }
+}
+
+for (const overlay of ['the finder', 'Settings']) {
+  test(`narrowing with ${overlay} open keeps it first for Back`, () => {
+    const project = openProject({ phone: false })
+    const above = openOverlay(project)
+    project.resize({ phone: true })
+    assert.equal(project.history.entries.length, 1, 'nothing goes above the overlay')
+    project.history.back()
+    assert.equal(above.closed(), 1, 'the first Back closes the overlay')
+    assert.equal(project.level(), 'screen', 'and leaves the open item in view')
+    project.history.back()
+    assert.equal(project.level(), 'drawer', 'the next Back steps back to the drawer')
+    project.history.back()
+    assert.equal(project.history.left, 1)
+    assert.equal(project.history.deadBacks, 0)
+  })
+}
+
+test('narrowing under an overlay its own button closes arms the project step afterwards', () => {
+  const project = openProject({ phone: false })
+  const above = openOverlay(project)
+  project.resize({ phone: true })
+  above.close()
+  assert.equal(project.history.entries.length, 1, 'the project’s step is armed once the overlay is gone')
+  project.history.back()
+  assert.equal(project.level(), 'drawer')
+  assert.equal(project.history.deadBacks, 0)
+})
+
+test('an overlay opened after narrowing stays above the project’s step', () => {
+  const project = openProject()
+  const above = openOverlay(project)
+  assert.equal(project.history.entries.length, 2)
+  project.history.back()
+  assert.equal(above.closed(), 1)
+  assert.equal(project.level(), 'screen')
+  project.history.back()
+  assert.equal(project.level(), 'drawer')
+  assert.equal(project.history.deadBacks, 0)
 })
