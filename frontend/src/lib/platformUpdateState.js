@@ -64,7 +64,7 @@ export function platformUpdateStatusLabel(platform) {
   if (platform?.status_unavailable || state === 'unavailable') {
     return 'Update status unavailable'
   }
-  if (state === 'conflict') return 'Update blocked'
+  if (state === 'conflict') return platform?.restoring ? 'Restoring your saved changes' : 'Update blocked'
   if (state === 'rolled_back') return 'Update needs repair'
   if (platform?.unfinished_update?.action === 'restart') return 'Restart to finish the update'
   if (requiresAgentActivation(platform?.activation)) return 'Update needs help'

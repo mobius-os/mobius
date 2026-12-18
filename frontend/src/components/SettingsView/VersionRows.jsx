@@ -1,10 +1,10 @@
-/** The Version and Local changes rows in the Updates list: the release channel with a Change sheet, and the local changes with a read-only view of them. */
+/** The Version row in the Updates list: the release channel and the local changes, with a Change sheet for the channel and a View changes sheet for the changes, Return and the saved changes. */
 import { useEffect, useId, useRef, useState } from 'react'
 import { Branch, Code, X } from '@openai/apps-sdk-ui/components/Icon'
 import { guardDismissTap } from '../../lib/popoverDismissTap.js'
 import {
   CHANNEL_SWITCH_HINT, RELEASE_CHANNELS, STABLE_NOT_HOSTED,
-  channelWaitNote, hasLocalChanges, localChangesSummary, versionSummary,
+  channelWaitNote, localChangesSummary, versionSummary,
 } from '../../lib/platformVersion.js'
 import useReleaseVersion from './useReleaseVersion.js'
 import LocalChangesModal from './LocalChangesModal.jsx'
@@ -47,7 +47,12 @@ export function ChannelForm({ view, saving, error, onChoose }) {
 // The Change sheet is the same native popover sheet as Update schedule
 // (AutomaticUpdatesRows.jsx): centred on the Updates card, a bottom sheet with
 // a drag handle on a phone, and closed by Close, Escape or a tap outside.
-export function VersionRowsView({ view, active = true, loadError, error, saving, choose, clearError, staleNote, retryRead }) {
+// View changes is a text button while the row has room, and its icon alone
+// (named by its label) on a narrow Settings (VersionRows.css).
+export function VersionRowsView({
+  view, active = true, loadError, error, saving, choose, clearError, staleNote, retryRead,
+  changed, restoring = null, onResolve, onCancel,
+}) {
   const panelId = useId()
   const [opened, setOpened] = useState(0)
   const [open, setOpen] = useState(false)
@@ -71,15 +76,21 @@ export function VersionRowsView({ view, active = true, loadError, error, saving,
     }
   }
   return <>
-    <div className="settings-item settings-item--icon-row platform-updates__row">
+    <div className="settings-item settings-item--icon-row platform-updates__row version-row">
       <span className="settings-item__icon" aria-hidden="true"><Branch width={18} height={18} /></span>
       <span className="settings-item__body">
         <span className="settings-item__title">Version</span>
         <span className="settings-item__sub settings-item__sub--wrap">{view ? versionSummary(view) : loadError || 'Checking…'}</span>
+        {view && <span className="settings-item__sub settings-item__sub--wrap">{localChangesSummary(view)}</span>}
       </span>
       <span className="settings-item__trail">
         <button type="button" popoverTarget={panelId} disabled={!active || !view} aria-expanded={open} aria-label="Change release channel"
           className="settings__btn settings__btn--outline settings__btn--sm release-channel__open">Change</button>
+        <button ref={changesRef} type="button" disabled={!active || !view} onClick={() => setShowChanges(true)} aria-label="View changes"
+          className="settings__btn settings__btn--outline settings__btn--sm version-row__view">
+          <Code width={16} height={16} aria-hidden="true" className="version-row__view-icon" />
+          <span className="version-row__view-label">View changes</span>
+        </button>
       </span>
     </div>
     <div className="settings-item-panel platform-updates__notes">
@@ -88,17 +99,6 @@ export function VersionRowsView({ view, active = true, loadError, error, saving,
         <p>{staleNote}</p>
         <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={retryRead}>Try again</button>
       </div>}
-    </div>
-    <div className="settings-item settings-item--icon-row platform-updates__row">
-      <span className="settings-item__icon" aria-hidden="true"><Code width={18} height={18} /></span>
-      <span className="settings-item__body">
-        <span className="settings-item__title">Local changes</span>
-        <span className="settings-item__sub settings-item__sub--wrap">{view ? localChangesSummary(view) : loadError ? 'Unavailable' : 'Checking…'}</span>
-      </span>
-      {hasLocalChanges(view) && <span className="settings-item__trail">
-        <button ref={changesRef} type="button" onClick={() => setShowChanges(true)} aria-label="View local changes"
-          className="settings__btn settings__btn--outline settings__btn--sm">View changes</button>
-      </span>}
     </div>
     <div ref={panelRef} id={panelId} popover="auto" role="dialog" className="auto-update__panel release-channel__panel"
       aria-labelledby={`${panelId}-title`} onToggle={toggle}>
@@ -119,12 +119,14 @@ export function VersionRowsView({ view, active = true, loadError, error, saving,
       </div>
       {view && <ChannelForm key={opened} view={view} saving={saving} error={error} onChoose={choose} />}
     </div>
-    {showChanges && view?.local && (
-      <LocalChangesModal view={view} onClose={() => setShowChanges(false)} restoreFocusRef={changesRef} />
+    {showChanges && view && (
+      <LocalChangesModal view={view} onClose={() => setShowChanges(false)} restoreFocusRef={changesRef}
+        onChanged={changed} restoring={restoring} onResolve={onResolve} onCancel={onCancel} />
     )}
   </>
 }
 
-export default function VersionRows({ active, refreshKey, onChosen }) {
-  return <VersionRowsView active={active} {...useReleaseVersion({ active, refreshKey, onChosen })} />
+export default function VersionRows({ active, refreshKey, onChosen, restoring, onResolve, onCancel }) {
+  return <VersionRowsView active={active} restoring={restoring} onResolve={onResolve} onCancel={onCancel}
+    {...useReleaseVersion({ active, refreshKey, onChosen })} />
 }

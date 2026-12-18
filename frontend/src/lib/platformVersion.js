@@ -1,4 +1,5 @@
-/** Owner wording for Settings' Version rows (GET /api/platform/version). */
+/** Owner wording for Settings' Version row (GET /api/platform/version), its
+ *  changes sheet, and Return and the saved changes it keeps. */
 
 export const RELEASE_CHANNELS = [
   { id: 'stable', name: 'Stable', detail: 'Tested releases. Updates arrive when a release is finished.' },
@@ -11,7 +12,8 @@ export const CHANNEL_SWITCH_HINT = 'Switching installs nothing and never moves M
 
 export const STABLE_NOT_HOSTED = 'Stable releases are not available on hosted Möbius yet.'
 
-function count(value, word) {
+/** "1 file", "2 files". */
+export function count(value, word) {
   return `${value} ${word}${value === 1 ? '' : 's'}`
 }
 
@@ -64,23 +66,32 @@ export function channelWaitNote(view) {
   }
 }
 
-/** The Local changes row: how the running code differs from what it follows.
+/** How many changes Return would save: each local commit, and the
+ *  uncommitted files as one more. */
+export function localChangeCount(local) {
+  if (!local?.files) return 0
+  const uncommitted = local.uncommitted ?? !local.commits
+  return (local.commits || 0) + (uncommitted ? 1 : 0)
+}
+
+/** The Version row's second line: the local changes, then the saved sets.
  *  Nested checkouts with no commit yet cannot be read and are counted apart. */
 export function localChangesSummary(view) {
   const local = view?.local
+  const saved = view?.saved > 0 ? ` · ${view.saved} saved` : ''
   if (!local) {
-    return view?.local_unavailable === 'unreadable'
-      ? 'Could not be read. Check for updates to try again.'
-      : 'Unknown until Möbius checks for updates'
+    return (view?.local_unavailable === 'unreadable'
+      ? 'Local changes could not be read. Check for updates to try again.'
+      : 'Local changes unknown until Möbius checks for updates') + saved
   }
   const leftOut = local.left_out?.length ? `${count(local.left_out.length, 'folder')} left out` : ''
-  if (!local.files) return leftOut || 'None'
-  const files = count(local.files, 'file')
-  const changes = local.commits ? `${count(local.commits, 'change')} in ${files}` : `Edits in ${files}`
-  return leftOut ? `${changes}, ${leftOut}` : changes
+  const changes = local.files
+    ? `${count(localChangeCount(local), 'local change')} in ${count(local.files, 'file')}`
+    : leftOut ? '' : 'No local changes'
+  return [changes, leftOut].filter(Boolean).join(', ') + saved
 }
 
-/** Whether there is anything for the changes view to show. */
+/** Whether there is a diff for the changes view to show. */
 export function hasLocalChanges(view) {
   return view?.local?.files > 0 || view?.local?.left_out?.length > 0
 }
@@ -91,6 +102,100 @@ export function leftOutNote(paths) {
   const one = paths.length === 1
   return `Left out: ${paths.join(', ')}. ${one ? 'It is a separate Git checkout' : 'Each is a separate Git checkout'}`
     + ` with no commit yet, so ${one ? 'its' : 'their'} files cannot be compared.`
+}
+
+/** The official version Return runs: the channel and its release or commit. */
+export function returnTarget(view) {
+  const name = channelName(view?.channel) || 'Main'
+  return `${name} ${view?.running?.version || view?.local?.comparison_sha?.slice(0, 7) || ''}`.trim()
+}
+
+/** Why Return cannot run now, in one sentence; '' when it can. */
+export function returnBlockedReason(view) {
+  if (view?.waiting === 'installed_not_in_release') {
+    return 'Stable takes over when a release includes this version. Going back to an older Stable would need a database downgrade, which Möbius never does.'
+  }
+  return ''
+}
+
+const SAVED_NAME = /^saved-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})\d*Z-(main|stable)-[0-9a-f]{8}$/
+
+/** When a saved set was made, from its name; null for any other name. */
+export function savedAt(name) {
+  const match = SAVED_NAME.exec(name || '')
+  if (!match) return null
+  const [, year, month, day, hour, minute, second] = match
+  return new Date(Date.UTC(+year, +month - 1, +day, +hour, +minute, +second))
+}
+
+/** A saved set's name for the owner: "Saved 18 Dec, 10:31" in their time. */
+export function savedLabel(when, { timeZone } = {}) {
+  const date = when instanceof Date ? when : savedAt(when) || new Date(when)
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone,
+  }).formatToParts(date).map(part => [part.type, part.value]))
+  return `Saved ${parts.day} ${parts.month}, ${parts.hour}:${parts.minute}`
+}
+
+/** Whether restoring a saved set would bring anything back, as a pill. */
+export function savedStatus(set) {
+  if (set?.status === 'included') return { text: 'Already included', tone: 'ok' }
+  if (set?.status === 'partly') return { text: `Partly included (${set.included} of ${set.units?.length || 0})`, tone: 'warn' }
+  return { text: 'Ready to restore', tone: '' }
+}
+
+/** One line under a saved set: where it was made and how big it is. */
+export function savedDetail(set) {
+  const where = `${channelName(set?.channel) || 'Main'} ${set?.base_sha?.slice(0, 7) || ''}`.trim()
+  return `from ${where} · ${count(set?.files || 0, 'file')} +${set?.insertions || 0} −${set?.deletions || 0}`
+}
+
+/** What restoring does with one change of a saved set. */
+export function savedUnitState(state) {
+  if (state === 'included') return { text: 'Already in this version', tone: 'ok' }
+  if (state === 'conflict') return { text: 'Conflicts', tone: 'bad' }
+  return { text: 'Will be restored', tone: '' }
+}
+
+/** Whether a finished Return or Restore still needs a restart to run. */
+export function needsRestart(activation) {
+  return !activation || activation.level !== 'live'
+}
+
+/** The sentence after a Return. */
+export function returnDone(result) {
+  const restart = needsRestart(result?.activation) ? ' Restart Möbius to finish.' : ''
+  return `Done. Your changes are saved as “${savedLabel(result?.saved)}”.${restart}`
+}
+
+/** The sentence after a Restore that brought changes back or found them in. */
+export function restoreDone(result) {
+  if (result?.state === 'included') return 'These changes are already in this version, so nothing was changed.'
+  const skipped = result?.included
+    ? `; ${result.included} ${result.included === 1 ? 'was' : 'were'} already in this version and skipped`
+    : ''
+  const restart = needsRestart(result?.activation) ? ' Restart Möbius to finish.' : ''
+  return `Restored ${count(result?.restored || 0, 'change')}${skipped}.${restart}`
+}
+
+/** Said when a restore stopped at a conflict: it waits for an agent. */
+export function restoreConflict(paths) {
+  const where = paths?.length ? ` in ${paths.join(', ')}` : ''
+  return `Restoring stopped at a conflict${where}. Your saved set is unchanged and nothing else moved.`
+}
+
+/** Sends one change request. Resolves to `{ ok: true, body }`, or to
+ *  `{ ok: false, code, message }` with the server's sentence. */
+export async function sendChange(request, fallback) {
+  let response
+  try {
+    response = await request()
+  } catch (cause) {
+    return { ok: false, code: '', message: cause instanceof TypeError ? UNREACHABLE : fallback }
+  }
+  const body = response.status === 204 ? null : await response.json().catch(() => null)
+  if (response.ok) return { ok: true, body }
+  return { ok: false, code: body?.detail?.code || '', message: detailMessage(body, fallback) }
 }
 
 /** What the changes view compares with, for its opening sentence. */

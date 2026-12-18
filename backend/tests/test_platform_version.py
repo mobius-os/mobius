@@ -25,9 +25,11 @@ def _head(platform) -> str:
   return _git(platform, "rev-parse", "HEAD").stdout.strip()
 
 
-def _local(head, comparison, commits=0, files=0, insertions=0, deletions=0) -> dict:
+def _local(
+  head, comparison, commits=0, files=0, insertions=0, deletions=0, uncommitted=False,
+) -> dict:
   return {
-    "head_sha": head, "comparison_sha": comparison, "commits": commits,
+    "head_sha": head, "comparison_sha": comparison, "commits": commits, "uncommitted": uncommitted,
     "files": files, "insertions": insertions, "deletions": deletions, "left_out": [],
   }
 
@@ -85,7 +87,9 @@ def test_an_available_update_is_behind_not_a_local_change(clone_env, published):
   assert view["running"]["sha"] == installed
   assert view["running"]["behind"] == 1
   # The uncommitted file counts as a changed file, not as a change.
-  assert _counts(view) == _local(local, installed, commits=1, files=2, insertions=2)
+  assert _counts(view) == _local(
+    local, installed, commits=1, files=2, insertions=2, uncommitted=True,
+  )
 
   shown = _diff(platform, view)
 
@@ -301,7 +305,7 @@ def test_a_nested_checkout_without_a_commit_is_left_out_and_named(clone_env, pub
 
   assert view["local_unavailable"] is None
   assert _counts(view) == {
-    **_local(installed, installed, files=1, insertions=1), "left_out": ["child/", "drafts/inner/"],
+    **_local(installed, installed, files=1, insertions=1, uncommitted=True), "left_out": ["child/", "drafts/inner/"],
   }
   shown = _diff(platform, view)
   assert [item["path"] for item in shown["files"]] == ["notes.txt"]

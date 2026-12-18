@@ -47,6 +47,11 @@ export default function useReleaseVersion({ active, refreshKey, onChosen }) {
     return true
   }, [queryClient, onChosen])
 
+  // After Return, Restore or Delete: the row and the update status read again.
+  const changed = useCallback(
+    () => Promise.allSettled([platformVersionQueries.current.read(queryClient), onChosen?.()]),
+    [queryClient, onChosen],
+  )
   const clearError = useCallback(() => setError(''), [])
   const retryRead = useCallback(() => {
     platformVersionQueries.current.read(queryClient).catch(() => {})
@@ -54,5 +59,5 @@ export default function useReleaseVersion({ active, refreshKey, onChosen }) {
   const view = query.data || null
   const loadError = !view && query.isError ? 'Could not read the version. Open Settings again to retry.' : ''
   const staleNote = staleDetailsNote(view, query.isError && !query.isFetching)
-  return { view, loadError, error, saving, choose, clearError, staleNote, retryRead }
+  return { view, loadError, error, saving, choose, clearError, staleNote, retryRead, changed }
 }
