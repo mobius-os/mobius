@@ -59,7 +59,12 @@ def _v1_controller_dirs(controller: str) -> list[Path]:
     parts = line.split(":", 2)
     if len(parts) != 3 or controller not in parts[1].split(","):
       continue
-    for name in (parts[1], controller):
+    # A combined v1 CPU mount can list its controllers in the opposite
+    # order to /proc/self/cgroup. Prefer the actual membership spelling.
+    names = [parts[1], controller]
+    if parts[1] in ("cpu,cpuacct", "cpuacct,cpu"):
+      names.append(",".join(reversed(parts[1].split(","))))
+    for name in names:
       mount = _CGROUP / name
       if mount.is_dir():
         leaf = mount / parts[2].lstrip("/")
