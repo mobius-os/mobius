@@ -313,7 +313,7 @@ def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_r
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
     held = _until(mo, "held")
-    assert (held["code"], held["base"]) == ("storage_low", "one\ntwo\n")
+    assert held["code"] == "storage_low"
     _push(mo, 1, [4, [3, "Two"], 1], "mo-1")
     assert _until(mo, "push-result")["refused"] == "held"
 
@@ -330,6 +330,70 @@ def test_typing_refused_for_room_stays_pending_through_recovery_until_there_is_r
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
   assert client.portal.call(text_sessions.recover_unsaved) == 1
   assert _file(client, auth, project) == "one\nTWO\n"
+
+
+def _stored_versions(db, project):
+  versions = [row.version for row in db.query(models.TextSessionUpdate).filter_by(project_id=project, path="n.txt")]
+  db.rollback()
+  return sorted(versions)
+
+
+def test_a_push_whose_turn_checkpoint_is_refused_for_room_is_not_stored(live, auth, db, monkeypatch):
+  """A new typist's push first checkpoints the last turn; when the write
+  path refuses that turn, the session is held and the push that started it
+  is refused too, never stored on top."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "TURN_GAP_S", 0.2)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as owner, \
+      client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(owner, _token(auth))
+    _open(mo, mo_token)
+    _push(mo, 0, [8, [0, "B"]], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+    time.sleep(0.3)
+    _push(owner, 1, [[0, "A"], 9], "owner-1")
+    seen = {}
+    while len(seen) < 2:
+      message = json.loads(owner.receive_text())
+      if message["type"] in ("held", "push-result"):
+        seen[message["type"]] = message
+    assert (seen["held"]["code"], seen["push-result"]["refused"]) == ("storage_low", "held")
+  assert _stored_versions(db, project) == [1]
+  assert _file(client, auth, project) == "one\ntwo\n"
+
+
+def test_a_session_reopened_on_refused_typing_is_held_before_anyone_types(live, auth, db, monkeypatch):
+  """The hold lives in memory: a session rebuilt from stored typing (after a
+  restart) tries it first, so while it is still refused a joining editor is
+  told at once and cannot store more on top."""
+  from app import project_member_storage
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+
+  async def _crash():
+    for session in list(text_sessions._sessions.values()):
+      session.task.cancel()
+    text_sessions._sessions.clear()
+
+  client.portal.call(_crash)
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    doc = _open(mo, mo_token)
+    assert doc["text"] == "one\nTWO\n"
+    assert json.loads(mo.receive_text())["type"] == "held"
+    _push(mo, doc["version"], [[0, "x"], 8], "mo-2")
+    assert _until(mo, "push-result")["refused"] == "held"
+  assert _stored_versions(db, project) == [1]
+  assert _file(client, auth, project) == "one\ntwo\n"
 
 
 def test_people_taking_turns_are_credited_one_checkpoint_each(live, auth, monkeypatch):

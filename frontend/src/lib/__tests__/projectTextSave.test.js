@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
-import { saveTypedText, takeInNewerText } from '../projectTextSave.js'
+import { saveStatus, saveTypedText, takeInNewerText } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -97,6 +97,13 @@ test('a hand-over refused for room says why, not that a version was missing', as
     saveTypedText(server.source, { path: 'a.txt', text: 'one!\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom }),
     error => error.code === 'storage_low' && error.message === message,
   )
+})
+
+test('a refused save shows as not saved, not as typing in progress', () => {
+  assert.equal(saveStatus({ saving: false, refused: true, typing: true }), 'Not saved')
+  assert.equal(saveStatus({ saving: true, refused: true, typing: true }), 'Saving…')
+  assert.equal(saveStatus({ saving: false, refused: false, typing: true }), 'Typing…')
+  assert.equal(saveStatus({ saving: false, refused: false, typing: false }), 'Saved')
 })
 
 test('a renamed file is reported with where it went', async () => {

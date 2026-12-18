@@ -37,8 +37,11 @@ A checkpoint the write path refuses (a member's typing it will not take
 as it stands; its routes say why) leaves the session held (``_hold``): the
 typing stays stored and pending, never marked as written, and is tried again
 every ``CHECKPOINT_MAX_S`` and by recovery. Its editors are told and stop
-editing together, keeping the text as unsaved typing, and no new typing is
-stored until a checkpoint lands.
+editing together; each keeps only its own typing the session never took as
+unsaved, for its ordinary save. No new typing is stored until a checkpoint
+lands. The hold is not stored: a session reopened on pending typing
+checkpoints it before anyone can type (``join``), which holds it again if
+it is still refused.
 
 After a restart a session is rebuilt from its last checkpoint and the
 changes stored after it, then checkpointed again. Stored changes are kept
@@ -366,6 +369,11 @@ async def join(project_id: str, root: Path, path: str, actor: str = "", name: st
       if session is None:
         try:
           session = await settled.run_settled(_load, project_id, root, path)
+          if session.authors:
+            # Typing a restart left: written, or held as refused, before
+            # anyone can type on top of it (``push``).
+            async with session.lock:
+              await _checkpoint(session)
         except BaseException as exc:
           failure = exc
         else:
@@ -506,6 +514,8 @@ async def push(session: Session, version: int, updates: list, actor_key: str, di
     if session.authors and actor_key not in session.authors \
         and time.monotonic() - session.last_change >= TURN_GAP_S:
       await _checkpoint(session)  # a new turn: the last one is credited to its typist
+      if session.held is not None:  # refused: nothing more is stored until it lands
+        return PushResult(False, session.version, refused="held")
       if version != session.version:  # it took an outside change in
         return PushResult(False, session.version)
     if session.line_break != "mixed" and any(
@@ -612,7 +622,7 @@ async def _write_checkpoint(session: Session) -> None:
   except project_member_storage.StorageRefused as exc:
     # A member's typing past the room members are given: held, for a later
     # checkpoint once there is room.
-    await _hold(session, exc.code, exc.message)
+    _hold(session, exc.code, exc.message)
     return
   if outcome.result == pm.REFUSED:
     return
@@ -639,20 +649,16 @@ async def _write_checkpoint(session: Session) -> None:
   await asyncio.to_thread(_save_checkpoint, session)
 
 
-async def _hold(session: Session, code: str, message: str) -> None:
+def _hold(session: Session, code: str, message: str) -> None:
   """The write path refused the session's text (``code``, ``message``, as
   its routes word it). Nothing of the typing is marked as written: it stays
   stored after the last checkpoint, for the next try (``_tend`` waits
   ``CHECKPOINT_MAX_S``) and for recovery. Every open editor, and any that
-  joins, is sent ``held`` with the text the file last took (``base``): it
-  stops editing together and keeps its text as unsaved typing on that base,
-  which its ordinary save then answers for. ``push`` stores no new typing
-  meanwhile, so the pending history stays bounded."""
-  base = await asyncio.to_thread(project_versions.read, session.project_id, session.checkpoint_revision)
-  session.held = {
-    "type": "held", "code": code, "message": message,
-    "base": to_session(base.decode("utf-8", errors="replace"))[0] if base is not None else "",
-  }
+  joins, is sent ``held``: it stops editing together, leaving the typing the
+  session took to these retries, and saves only its own typing the session
+  never took the ordinary way. ``push`` stores no new typing meanwhile, so
+  the pending history stays bounded."""
+  session.held = {"type": "held", "code": code, "message": message}
   session.dirty_since = time.monotonic()
   _broadcast(session, session.held)
 

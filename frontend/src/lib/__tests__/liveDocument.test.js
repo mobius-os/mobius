@@ -474,19 +474,32 @@ test('a push refused for good hands its typing to the ordinary save', () => {
   assert.deepEqual([handoff.reason, handoff.pending, handoff.base, handoff.text], ['refused', true, 'one\ntwo\n', 'xone\ntwo\n'])
 })
 
-test('a session whose typing the server holds hands it back as unsaved, on the text the file last took', () => {
+test('a held session keeps the typing it took: only this editor\'s unsent typing is handed back as its own', () => {
   const { server, FakeSocket } = fakeServer()
   const a = editor(server, FakeSocket)
   server.flush()
   a.type(0, 'x')
   server.flush()
   assert.equal(server.text.toString(), 'xone\ntwo\n') // confirmed, but the file never took it
-  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.', base: 'one\ntwo\n' })
+  a.type(0, 'y') // not sent yet
+  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.' })
   const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  // The shared text is the base, so an ordinary save writes only "y", as this person.
   assert.deepEqual(
     [handoff.reason, handoff.pending, handoff.base, handoff.text, handoff.message],
-    ['held', true, 'one\ntwo\n', 'xone\ntwo\n', 'No room.'],
+    ['held', true, 'xone\ntwo\n', 'yxone\ntwo\n', 'No room.'],
   )
+})
+
+test('a held session with nothing unsent leaves this editor nothing of its own to save', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'x')
+  server.flush()
+  server.sockets[0].receive({ type: 'held', code: 'storage_low', message: 'No room.' })
+  const [, handoff] = a.events.find(([kind]) => kind === 'end')
+  assert.equal(handoff.text, handoff.base)
 })
 
 test('a deleted file ends co-editing, handing back its typing', () => {

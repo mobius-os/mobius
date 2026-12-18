@@ -21,9 +21,10 @@ route, gives that room back. A move takes the count along. The write path
 (``project_mutations.apply_changes``), "bring mine back"
 (``edit_clashes.bring_back``) and the move route (``routes.projects``) keep
 the count around the change itself (``counted``, ``moving``), under the
-project's source lock: what a change adds is charged before it lands and
-what it frees is given back once it has, so a change that fails part way
-never leaves a member's bytes uncounted.
+project's source lock, reading it as the files stand: what a change adds is
+charged before it lands and what it frees is given back once it has. A
+change that fails part way keeps the charge on every file it left changed,
+so no member's bytes go uncounted.
 
 Not counted: build output, which every build replaces and members' results
 bound (``project_builders.MEMBER_RESULTS_MAX``), and versions kept outside the
@@ -44,7 +45,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from app import project_knowledge, project_writes, storage_io
+from app import project_knowledge, project_versions, project_writes, storage_io, workspace_files
 from app.config import get_settings
 from app.resource_pressure import GIB, MIB
 
@@ -133,8 +134,12 @@ def _stored(project_id: str) -> dict[str, int]:
   return {path: count for path, count in value.items() if isinstance(count, int) and count > 0}
 
 
+def _serialized(counts: dict[str, int]) -> str:
+  return json.dumps(counts, sort_keys=True)
+
+
 def _store(project_id: str, counts: dict[str, int]) -> None:
-  storage_io.atomic_write(_counts_path(project_id), json.dumps(counts, sort_keys=True), mode=0o600)
+  storage_io.atomic_write(_counts_path(project_id), _serialized(counts), mode=0o600)
 
 
 def _give_back(project_id: str, counts: dict[str, int]) -> None:
@@ -161,15 +166,44 @@ def _as_files_stand(root: Path, stored: dict[str, int]) -> dict[str, int]:
   return {path: count for path, count in counts.items() if count > 0}
 
 
-def _landing_bytes(root: Path, writes: Sequence[project_writes.Write]) -> int:
+# Files take whole blocks of the volume.
+_BLOCK_BYTES = 4096
+
+
+def _on_disk(size: int) -> int:
+  return -(-size // _BLOCK_BYTES) * _BLOCK_BYTES
+
+
+def _keeping(project_id: str, revision: str | None, size: int) -> int:
+  """What keeping a version of ``size`` bytes adds to the volume: nothing
+  when it is kept already."""
+  return 0 if project_versions.is_kept(project_id, revision) else _on_disk(project_versions.kept_bytes_at_most(size))
+
+
+def version_bytes(project_id: str, content: bytes) -> int:
+  """What keeping ``content`` as a version adds to the volume."""
+  return _keeping(project_id, project_versions.revision_of(content), len(content))
+
+
+def _landing_bytes(project_id: str, root: Path, writes: Sequence[project_writes.Write]) -> int:
   """At most what landing ``writes`` puts on the volume before it frees
-  anything: for each write, its version kept and the file written, and the
-  version it replaces kept (``project_writes.land_many``). Removals free
-  room, so members can always make some."""
-  return sum(
-    2 * len(write.content) + _size(root, write.moves_from or write.path)
-    for write in writes if not write.deletes
-  )
+  anything (``project_writes.land_many``): the version each file holds now
+  is kept first, a removed one's too, then each written file is kept as a
+  version and written. A removal's only cost is keeping what it removes,
+  which every file saved through the write path already is."""
+  needed = 0
+  for write in writes:
+    source = write.moves_from or write.path
+    held = _size(root, source)
+    if held:
+      try:
+        revision = workspace_files.file_revision(root / source)
+      except OSError:
+        revision = None
+      needed += _keeping(project_id, revision, held)
+    if not write.deletes:
+      needed += version_bytes(project_id, write.content) + _on_disk(len(write.content))
+  return needed
 
 
 def _counts_after(
@@ -198,55 +232,87 @@ def _counts_after(
   return after
 
 
+def _left_by_failure(
+  root: Path, stored: dict[str, int], charged: dict[str, int], sizes_before: dict[str, int],
+) -> dict[str, int]:
+  """The counts once a changeset failed part way: a file it touched that is
+  back at its old size counts as it did, and one it left changed (its put
+  back failed too) keeps the charge. Only sizes decide a count."""
+  kept = {
+    path: charged.get(path, 0) if path in sizes_before and _size(root, path) != sizes_before[path]
+    else stored.get(path, 0)
+    for path in charged.keys() | stored.keys()
+  }
+  return {path: count for path, count in kept.items() if count > 0}
+
+
 @contextlib.contextmanager
 def counted(project_id: str, root: Path, actor_key: str, writes: Sequence[project_writes.Write]) -> Iterator[None]:
   """Admit and count one changeset around its landing, under the project's
   source lock. A member's is refused (``StorageRefused``) when it would
-  leave less than the reserve free (``reserved``) or take what members
-  added to the project past ``MEMBER_PROJECT_MAX_BYTES``. A removal always
-  passes, so members can make room, and past the limit so does an edit that
-  adds nothing. What it adds is stored before it lands, and what it frees
-  only once it has: should it fail, every count stands as it was."""
-  with reserved(actor_key, _landing_bytes(root, writes)):
-    stored = _stored(project_id)
-    before = _as_files_stand(root, stored)
-    after = _counts_after(root, actor_key, writes, before)
-    total = sum(after.values())
-    if actor_key.startswith("member:") and total > MEMBER_PROJECT_MAX_BYTES and total > sum(before.values()):
-      limit = MEMBER_PROJECT_MAX_BYTES
-      amount = f"{limit / GIB:g} GB" if limit >= GIB else f"{max(limit // MIB, 1)} MB"
-      raise StorageRefused(
-        "project_storage_limit",
-        f"Collaborators have added {amount} to this project, the most they can. "
-        "Remove files you no longer need, or ask the project owner to make room.",
-      )
-    charged = {path: max(after.get(path, 0), stored.get(path, 0)) for path in after.keys() | stored.keys()}
+  take what members added to the project past ``MEMBER_PROJECT_MAX_BYTES``,
+  or when what it writes (its files, their kept versions and this count)
+  would leave less than the reserve free (``reserved``). A removal always
+  passes the limit, so members can make room, and past it so does an edit
+  that adds nothing. What it adds is stored before it lands, and what it
+  frees only once it has, so a removal stores nothing first. Should it fail,
+  every file it left as it was counts as before, and every file it left
+  changed keeps the charge (``_left_by_failure``)."""
+  by_member = actor_key.startswith("member:")
+  stored = _stored(project_id)
+  before = _as_files_stand(root, stored)
+  after = _counts_after(root, actor_key, writes, before)
+  total = sum(after.values())
+  if by_member and total > MEMBER_PROJECT_MAX_BYTES and total > sum(before.values()):
+    limit = MEMBER_PROJECT_MAX_BYTES
+    amount = f"{limit / GIB:g} GB" if limit >= GIB else f"{max(limit // MIB, 1)} MB"
+    raise StorageRefused(
+      "project_storage_limit",
+      f"Collaborators have added {amount} to this project, the most they can. "
+      "Remove files you no longer need, or ask the project owner to make room.",
+    )
+  charged = {path: max(after.get(path, 0), stored.get(path, 0)) for path in after.keys() | stored.keys()}
+  # Every later store of this change holds no more than ``charged`` does.
+  needed = 0
+  if by_member:
+    needed = _landing_bytes(project_id, root, writes)
+    if charged != stored:
+      needed += _on_disk(len(_serialized(charged)))
+  with reserved(actor_key, needed):
+    sizes_before = {
+      path: _size(root, path) for write in writes for path in (write.path, write.moves_from) if path is not None
+    }
     if charged != stored:
       _store(project_id, charged)
     try:
       yield
     except BaseException:
-      if charged != stored:
-        _give_back(project_id, stored)
+      left = _left_by_failure(root, stored, charged, sizes_before)
+      if left != charged:
+        _give_back(project_id, left)
       raise
     if after != charged:
       _give_back(project_id, after)
 
 
 @contextlib.contextmanager
-def moving(project_id: str, source: str, dest: str) -> Iterator[None]:
-  """Around moving a file or folder from ``source`` to ``dest``: what
-  members added to it is counted under both paths while it moves, then
-  under ``dest`` only. Should the move fail part way, both stay: whichever
-  path then holds the file keeps its count, and the other counts nothing."""
+def moving(project_id: str, root: Path, source: str, dest: str) -> Iterator[None]:
+  """Around moving a file or folder from ``source`` to ``dest`` (which does
+  not exist yet), under the project's source lock: what members added to it
+  is counted under both paths while it moves, then under ``dest`` only.
+  Counts are read as the files stand first, so a count left by a file that
+  was once at ``dest`` cannot take the moved file's place. Should the move
+  fail part way, both stay: whichever path then holds the file keeps its
+  count, and the other counts nothing."""
   stored = _stored(project_id)
+  standing = _as_files_stand(root, stored)
   moved = {
     (dest + path[len(source):] if path == source or path.startswith(source + "/") else path): count
-    for path, count in stored.items()
+    for path, count in standing.items()
   }
   if moved == stored:
     yield
     return
-  _store(project_id, {**stored, **moved})
+  _store(project_id, {**standing, **moved})
   yield
   _give_back(project_id, moved)

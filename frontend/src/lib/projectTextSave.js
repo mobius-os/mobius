@@ -116,6 +116,16 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
 }
 
+/**
+ * What the editor's status says about its text: a refused save (or text the
+ * server holds unwritten) is "Not saved" until it lands, never "Typing…".
+ */
+export function saveStatus({ saving, refused, typing }) {
+  if (saving) return 'Saving…'
+  if (refused) return 'Not saved'
+  return typing ? 'Typing…' : 'Saved'
+}
+
 /** The revision the server gives a text: the SHA-256 of its UTF-8 bytes, as hex. */
 export async function textRevision(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))

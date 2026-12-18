@@ -323,9 +323,10 @@ export function openLiveDocument({
         break
       case 'held':
         // The server will not write this file's typing as it stands
-        // (`message` says why): it stays here as unsaved typing on the text
-        // the file last took, and the ordinary save answers for it.
-        if (enabled) finish('held', { base: message.base, text: currentText(), message: message.message })
+        // (`message` says why). The typing it took stays with it, to be
+        // written once it can: it is the base here, never this editor's own
+        // edit. Only typing it never took is handed back as unsaved.
+        if (enabled) finish('held', { base: mirror.toString(), text: currentText(), message: message.message })
         return
       case 'unavailable':
         finish('unavailable')

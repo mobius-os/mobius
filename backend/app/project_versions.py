@@ -132,6 +132,17 @@ def keep(project_id: str, content: bytes) -> str:
   return revision
 
 
+def is_kept(project_id: str, revision: str | None) -> bool:
+  """Whether that version is kept now: keeping it again writes nothing."""
+  return bool(revision) and _blob_path(project_id, revision).is_file()
+
+
+def kept_bytes_at_most(size: int) -> int:
+  """The most keeping a version of ``size`` bytes writes: compression adds
+  a few bytes to content it cannot shrink."""
+  return size + size // 1024 + 64
+
+
 def keep_file(project_id: str, target: Path) -> str | None:
   """Keep the file's current content and return its revision; None when
   there is no regular file there. A file larger than any project version

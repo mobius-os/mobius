@@ -673,21 +673,108 @@ def test_member_writes_landing_together_share_one_free_space_budget(client, auth
   versions) until it has landed, across every project: two writes cannot
   each pass on the same free space."""
   project_id, mo, root = _shared_file(client, auth, db, "one\n")
-  free_above_reserve = 1000
+  block = project_member_storage._BLOCK_BYTES
+  # Room for one block each of a new file, its kept version and the count.
+  free_above_reserve = 3 * block
   monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
-  # A new 400-byte file needs room for itself and its kept version.
   assert client.put(
     f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
-    json={"content": "y" * 600, "expected_revision": None},
+    json={"content": "y" * (block + 1), "expected_revision": None},
   ).status_code == 413
-  _save(client, mo, project_id, "new.txt", "y" * 400, None)
+  _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
   with project_member_storage.reserved("member:other", 600):
     with pytest.raises(project_member_storage.StorageRefused):
-      with project_member_storage.reserved("member:another", 500):
+      with project_member_storage.reserved("member:another", 3 * block - 500):
         pass
-    with project_member_storage.reserved("owner", 10_000):
+    with project_member_storage.reserved("owner", 10_000_000):
       pass  # the owner is not held to it
-  with project_member_storage.reserved("member:another", 500):
+  with project_member_storage.reserved("member:another", 3 * block - 500):
     pass
   assert project_member_storage._reserved == 0
 
+
+def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db, monkeypatch):
+  """What a member's write is admitted for covers the file, its version
+  compressed (which can be larger than the file), the version it replaces
+  unless already kept, and the count itself. A removal of a kept file needs
+  no room, so members can still make some on a full disk."""
+  import zlib
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), True)[1])
+  noise = os.urandom(20_000)
+  assert project_versions.kept_bytes_at_most(len(noise)) >= len(zlib.compress(noise, 6))
+  _save(client, mo, project_id, "a.txt", "y" * 20_000, None)
+  counts = len(json.dumps({"a.txt": 20_000}))
+  assert asked[-1] >= 2 * 20_000 + counts
+  # The owner's file written straight into the folder was never kept: removing
+  # it keeps it first, and that is held too.
+  (root / "direct.txt").write_bytes(b"d" * 30_000)
+  asked.clear()
+  assert client.delete(f"/api/projects/{project_id}/file?path=direct.txt", headers=mo).status_code == 200
+  assert asked and asked[-1] >= 30_000
+  # A file saved through the write path is kept already: its removal asks for nothing.
+  asked.clear()
+  assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
+  assert asked == []
+
+
+def test_a_change_whose_put_back_fails_keeps_the_charge_for_what_the_file_holds(client, auth, db, monkeypatch):
+  """When a failed change cannot put a file back, the file keeps what the
+  member wrote, and so does the count: it is never given back for bytes
+  still on disk."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+
+  def fail(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  monkeypatch.setattr(project_writes.project_versions, "read", lambda *_args: None)  # nothing to put back
+  member = f"member:{_member_id(db, project_id)}"
+  with pytest.raises(OSError):
+    _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
+           pm.Change(path="new.txt", content=b"n" * 50, base_revision=None), actor=member, name="Mo")
+  assert (root / "a.txt").stat().st_size == 300
+  # The new file was removed again: only the file left changed keeps its charge.
+  assert not (root / "new.txt").exists()
+  assert _counted(project_id) == {"a.txt": 300}
+
+
+def test_a_move_into_a_path_whose_old_count_was_left_behind_keeps_the_moved_files_count(client, auth, db, monkeypatch):
+  """A count left for a file removed outside the write path cannot take the
+  place of the file moved there: counts are read as the files stand first."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 100, None)
+  _save(client, mo, project_id, "b.txt", "z", None)
+  (root / "b.txt").unlink()  # straight from the folder: its count stays stored
+  assert _counted(project_id) == {"a.txt": 100, "b.txt": 1}
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "b.txt"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"b.txt": 100}
+  # A folder moved onto a path that once held counted files, too.
+  _save(client, mo, project_id, "d/x.txt", "y" * 100, None)
+  _save(client, mo, project_id, "e/x.txt", "z", None)
+  (root / "e" / "x.txt").unlink()
+  (root / "e").rmdir()
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "d", "to_path": "e"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"b.txt": 100, "e/x.txt": 100}
+
+
+def test_a_move_the_full_disk_refuses_says_so(client, auth, db, monkeypatch):
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  real_replace = os.replace
+
+  def full(source, dest):
+    if Path(source).name == "notes.txt":
+      raise OSError(errno.ENOSPC, "No space left on device")
+    return real_replace(source, dest)
+
+  monkeypatch.setattr(os, "replace", full)
+  refused = client.post(f"/api/projects/{project_id}/move", headers=auth, json={"from_path": "notes.txt", "to_path": "b.txt"})
+  assert refused.status_code == 507, refused.text
+  assert refused.json()["detail"]["code"] == "disk_full"
+  assert (root / "notes.txt").exists()

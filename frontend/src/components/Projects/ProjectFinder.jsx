@@ -23,7 +23,7 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -383,6 +383,12 @@ export default function ProjectFinder({
   // The text whose save just failed: autosave waits for more typing (or
   // Done) instead of retrying the same failure.
   const failedTextRef = useRef(null)
+  // Why a file's text is not saved, shown beside it: { path, message, held }.
+  // `held`: the co-editing session keeps text the server will not write
+  // yet; it stays until co-editing comes up again. Otherwise this editor's
+  // save was refused; it stays until a save lands.
+  const [notSaved, setNotSaved] = useState(null)
+  useEffect(() => { setNotSaved(null) }, [selected])
 
   // Per file with unsaved typing that replaced someone else's lines when it
   // took their edit in: the revision (and text) that typing started from.
@@ -436,7 +442,7 @@ export default function ProjectFinder({
   const liveEnded = useCallback(async (path, handoff) => {
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
-    if (handoff.message) setError(handoff.message)
+    if (handoff.reason === 'held') setNotSaved({ path, message: handoff.message, held: true })
     if (handoff.mounted) setLivePending(false)
     if (handoff.base === handoff.text && !handoff.mounted) return
     const baseRevision = await textRevision(handoff.base)
@@ -459,7 +465,7 @@ export default function ProjectFinder({
         onUp: text => {
           liveUpRef.current = selected
           if (liveFileRef.current?.selected !== selected) return
-          setContent(text); setBaseline(text); setRemoteChange(null)
+          setContent(text); setBaseline(text); setRemoteChange(null); setNotSaved(null)
         },
         onPending: pending => { if (liveUpRef.current === selected) setLivePending(pending) },
         onPeers: list => {
@@ -475,6 +481,7 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   const pendingEditRef = useRef(null)
   const loadedFileRef = useRef(null)
@@ -990,6 +997,7 @@ export default function ProjectFinder({
       setBaseline(result.saved)
       setRevision(result.revision)
       setRemoteChange(null)
+      setNotSaved(current => (current?.held ? current : null))
       if (finish && liveFileRef.current.content === text) setEditing(false)
       window.clearTimeout(afterSaveTimer.current)
       afterSaveTimer.current = window.setTimeout(() => {
@@ -1004,7 +1012,8 @@ export default function ProjectFinder({
       else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
       else {
         failedTextRef.current = text
-        setError(cause?.message || 'Could not save that file.')
+        const message = cause?.message || 'Could not save that file.'
+        setNotSaved(current => ({ path, message, held: current?.path === path && current.held }))
       }
     } finally {
       savingRef.current = false
@@ -1394,7 +1403,7 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
+                      <span className="project-source-editor__state" role="status">{saveStatus({ saving, refused: Boolean(shownNotSaved), typing: dirty || unconfirmed })}</span>
                       <button type="button" disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</button>
                     </>
                   )}
@@ -1412,6 +1421,13 @@ export default function ProjectFinder({
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
+              {shownNotSaved && (
+                <p className="projects-error" role="alert">
+                  {shownNotSaved.message} {shownNotSaved.held
+                    ? 'What was typed here together is kept and saved once it can be. Anything you type now is saved as your own.'
+                    : 'Your text is still here: keep typing or press Done to try again.'}
+                </p>
+              )}
               {remoteChange && (
                 <div className="project-finder__conflict" role="alert">
                   <div>

@@ -3347,7 +3347,9 @@ async def keep_project_version(
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
   # Kept outside the folder: held to the free-space reserve, not counted.
-  with _storage_refusals(), project_member_storage.reserved(_change_actor(principal)[0], len(content)):
+  with _storage_refusals(), project_member_storage.reserved(
+    _change_actor(principal)[0], project_member_storage.version_bytes(str(project.id), content),
+  ):
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
@@ -3444,12 +3446,14 @@ async def move_project_path(
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
     with _storage_refusals(), project_member_storage.moving(
-      str(project.id), source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
+      str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):
       make_parent_folders(dest)
       try:
         os.replace(source, dest)
       except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+          raise  # a full disk says so (``_storage_refusals``)
         raise HTTPException(409, "Could not move the path.") from exc
       try:
         revision = workspace_files.file_revision(dest)
