@@ -28,6 +28,14 @@ test('PDF controls are opt-in for the built viewer, leaving source previews unch
   for (const label of ['Fit width', 'Zoom in', 'Zoom out', 'Download']) assert.ok(built.includes(label))
 })
 
+test('an empty PDF file fails visibly instead of loading forever', () => {
+  const render = data => renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper', data }))
+  const empty = render(new Uint8Array())
+  assert.match(empty, /role="alert"[\s\S]*Couldn’t render this PDF[\s\S]*The PDF file is empty\./)
+  assert.doesNotMatch(empty, /Loading PDF/)
+  assert.match(render(null), /Loading PDF/, 'absent data is still loading, not a failure')
+})
+
 test('built viewer exposes project navigation and respects read-only rebuild permission', () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(projectQueries.keys.artifacts('p'), [{

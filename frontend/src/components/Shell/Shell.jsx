@@ -4,6 +4,7 @@ import {
   letSystemStreamOwnListRefresh,
 } from './shellListReconciliation.js'
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
+import { workspaceFileLink, workspaceFileName } from '../../lib/workspaceFile.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
 import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
@@ -39,7 +40,6 @@ import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismi
 import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
 import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
 import { makeAppChatController } from '../../lib/appChatControl.js'
-import { handleAppProjectsRequest } from '../../lib/appProjectControl.js'
 import { subscribeShellLaunchTargets } from '../../lib/shellLaunchTargets.js'
 import { requestChatQuestionReveal } from '../../lib/chatQuestionReveal.js'
 import { requestedSettingsSection, settingsFocusRequest, settingsSectionOrNull } from '../../lib/settingsSections.js'
@@ -290,6 +290,7 @@ const AppCanvas = lazy(() => import('../AppCanvas/AppCanvas.jsx'))
 const ProjectsDirectory = lazy(() => import('../Projects/ProjectsDirectory.jsx'))
 const ProjectWorkspace = lazy(() => import('../Projects/ProjectWorkspace.jsx'))
 const AppSourceWorkspace = lazy(() => import('../Projects/AppSourceWorkspace.jsx'))
+const FileWorkspace = lazy(() => import('./FileWorkspace.jsx'))
 const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx'))
 // A project that lives on another Möbius, its results and its chats.
 const RemoteProject = lazy(() => import('../Projects/RemoteProject.jsx'))
@@ -376,6 +377,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // outgoing surface becomes inert. The callback is filled after the shared
   // composer handoff exists below.
   const beforeRestoreRouteRef = useRef(null)
+  const openEmptyChatHomeRef = useRef(null)
   const beforeDrawerOpenRef = useRef(null)
 
   const {
@@ -384,6 +386,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     activeAppId,
     activeChatId,
     activeProjectId,
+    activeFilePath,
     activeArtifactRef,
     activeRemoteChatRef,
     bootRouteApplied,
@@ -404,6 +407,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     blobValid,
     replaceImplicitBootTab,
     dragActiveRef,
+    openEmptyChatHomeRef,
     beforeRestoreRouteRef,
     beforeDrawerOpenRef,
     navigationStorage: workspaceStorage,
@@ -1766,6 +1770,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         ? projectChatTabLabel({ title: liveTitle || projectChat.title, projectName: projectChat.projectName })
         : liveTitle || 'Chat'
     }
+    if (tab.kind === 'file') return workspaceFileName(tab.id)
     if (tab.kind === 'project') {
       const project = projectById.get(tab.id)
       const sourceApp = sourceAppByWorkspaceId.get(tab.id)
@@ -3184,7 +3189,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection(null, { page: providerId })
   }, [openSettingsSection])
 
-  const { openAppWithIntent, handleChatInternalNav } = useAppIntentNavigation({
+  const { openAppWithIntent, handleChatInternalNav: handleAppOrChatLink } = useAppIntentNavigation({
     appsRef,
     refreshApps,
     notifyShell,
@@ -3193,6 +3198,14 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     requestComposer,
     openSettingsSection,
   })
+
+  const handleChatInternalNav = useCallback((url, composer) => {
+    const filePath = workspaceFileLink(url)
+    if (!filePath) return handleAppOrChatLink(url, composer)
+    if (sharedBrowserAccess) return
+    const contentRect = contentRectRef.current
+    navToRef.current('file', { filePath, contentRect })
+  }, [contentRectRef, handleAppOrChatLink, sharedBrowserAccess])
 
   const openShellTarget = useCallback((target) => {
     if (target?.view === 'settings') {
@@ -3304,6 +3317,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         return appChatControllerRef.current(appId, request)
       }
       if (request.type === 'moebius:projects') {
+        const { handleAppProjectsRequest } = await import('../../lib/appProjectControl.js')
         const app = appsRef.current.find(row => String(row.id) === String(appId))
         return handleAppProjectsRequest({
           app,
@@ -5222,6 +5236,12 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
 
+  // Back reached Builder's home with no previous chat: open a new chat in the
+  // focused pane, as the bootstrap above does, unless the owner moves on first.
+  openEmptyChatHomeRef.current = () => {
+    void newChat({ expectedNavigationEpoch: navigationEpochRef.current })
+  }
+
   // A project's chat tab hosts the same chat view a shell pane would, wired to
   // the same shell services (keep its props in step with the pane's
   // PaneChatView below). The project keeps the tab mounted while hidden, so
@@ -6059,6 +6079,38 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 )}
               </LazySurface>
               </PaneHostProvider>
+            </div>
+          )
+        })}
+        {!sharedBrowserAccess && [...new Set([
+          ...openTabs.filter(tab => tab.kind === 'file').map(tab => tab.id),
+          activeFilePath,
+        ])].filter(Boolean).map(filePath => {
+          const key = tabModel.tabKey(tabModel.fileTab(filePath))
+          const paned = workspaceChromeActive ? visibleTabRects.get(key) : null
+          const fullBleed = !paned && fullBleedKey === key
+          // File reads only happen for visible panes; closing or switching away
+          // releases the read and image/PDF resources instead of caching bytes.
+          if (!paned && !fullBleed) return null
+          return (
+            <div
+              key={key}
+              id={paned ? panePanelDomId(paned.paneId, key) : undefined}
+              role={paned ? 'tabpanel' : undefined}
+              aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
+              data-tab-key={paned ? key : undefined}
+              data-mode-pane-vt={paned ? paned.paneId : undefined}
+              className={paned ? 'shell__view shell__view--paned' : 'shell__view shell__view--active'}
+              style={paned ? {
+                top: paned.y, left: paned.x, width: paned.w, height: paned.h,
+                ...modeViewTransitionStyle('pane', paned.paneId, key),
+              } : undefined}
+              onPointerDownCapture={paned && !modeBeatActive
+                ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId }) : undefined}
+            >
+              <LazySurface label="file-workspace" recoveryKey={key}>
+                <FileWorkspace path={filePath} onBack={fullBleed && !shellTabStripVisible ? navigateBackward : undefined} />
+              </LazySurface>
             </div>
           )
         })}

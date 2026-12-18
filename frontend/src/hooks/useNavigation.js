@@ -31,6 +31,7 @@ import { shellReload } from '../lib/shellReloadState.js'
 import { isOwnerWorkspace, localStore, ownerStore } from '../lib/workspaceStorage.js'
 import { recordClientError } from '../lib/errorLog.js'
 import * as tabModel from '../components/Shell/tabModel.js'
+import { openLinkedFile } from '../components/Shell/workspacePlacement.js'
 import * as paneModel from '../components/Shell/paneModel.js'
 
 const MAX_APP_SENTINELS = 20
@@ -78,7 +79,7 @@ function navRoute(view, chatId, appId, paneId, extra = null) {
 }
 
 function isRestorableRoute(route) {
-  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'remote-chat', 'settings'].includes(route.view)
+  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'remote-chat', 'settings', 'file'].includes(route.view)
 }
 
 function sameRoute(a, b) {
@@ -86,6 +87,7 @@ function sameRoute(a, b) {
     && String(a?.chatId ?? '') === String(b?.chatId ?? '')
     && String(a?.appId ?? '') === String(b?.appId ?? '')
     && String(a?.projectId ?? '') === String(b?.projectId ?? '')
+    && String(a?.filePath ?? '') === String(b?.filePath ?? '')
     && String(a?.artifactRef ?? '') === String(b?.artifactRef ?? '')
     && String(a?.remoteChatRef ?? '') === String(b?.remoteChatRef ?? '')
     && String(a?.paneId ?? '') === String(b?.paneId ?? '')
@@ -164,6 +166,8 @@ export const coldRestoredCanvasAppId =
  *   beforeDrawerOpenRef   captures focus before the modal makes content inert.
  *   beforeRestoreRouteRef optional synchronous Back/Forward destination hook,
  *                       run after validation but before workspace mutation.
+ *   openEmptyChatHomeRef  Shell's Builder New chat for a Back that reaches the
+ *                       empty home with no previous chat; Shell owns creation.
  *
  * Three load-bearing pieces remain: `openDrawer` pushes one mobile sentinel;
  * `navTo` retags that sentinel or pushes one ordinary destination; every modal
@@ -181,6 +185,7 @@ export default function useNavigation({
   dragActiveRef,
   beforeRestoreRouteRef,
   beforeDrawerOpenRef,
+  openEmptyChatHomeRef,
   navigationStorage = localStore(),
   routePath = '/shell/',
 }) {
@@ -247,6 +252,7 @@ export default function useNavigation({
   const activeChatId = contentRoute.chatId
   const activeAppId = contentRoute.appId
   const activeProjectId = contentRoute.projectId ?? null
+  const activeFilePath = contentRoute.filePath ?? null
   // The composite `<projectId>:<artifactId>` id of the artifact tab the current
   // world is showing, or null. Shell resolves it back to its project + artifact
   // to mount the right ArtifactWorkspace.
@@ -561,7 +567,7 @@ export default function useNavigation({
       content.chatId,
       content.appId,
       content.paneId,
-      content.projectId ? {
+      content.filePath ? { filePath: content.filePath } : content.projectId ? {
         projectId: content.projectId,
         ...(content.artifactRef ? { artifactRef: content.artifactRef } : {}),
         ...(content.remoteChatRef ? { remoteChatRef: content.remoteChatRef } : {}),
@@ -1118,39 +1124,13 @@ export default function useNavigation({
     // Switch cost — a heavy transcript mount + its layout reads — is kept off the
     // tap INSIDE ChatView, which defers the transcript apply/reflow at the layer
     // that owns it, rather than out here by deferring all of navigation.
+    if (route.view === 'file' && !ownerWorkspace) return
+    const tab = tabModel.tabFromContentRoute(route)
     if (mode === 'single') {
-      const item = route.view === 'apps'
-        ? tabModel.appsTab()
-        : (route.view === 'projects'
-          ? tabModel.projectsTab()
-          : (route.view === 'project'
-            ? (route.projectId != null ? { kind: 'project', id: route.projectId } : null)
-            : (route.view === 'artifact'
-              ? (route.artifactRef != null ? { kind: 'artifact', id: route.artifactRef } : null)
-              : (route.view === 'remote-chat'
-                ? (route.remoteChatRef != null ? { kind: 'remote-chat', id: route.remoteChatRef } : null)
-                : (route.view === 'canvas'
-                  ? (route.appId != null ? { kind: 'app', id: route.appId } : null)
-                  : (route.chatId != null ? { kind: 'chat', id: route.chatId } : null))))))
-      dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item })
+      dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item: tab })
       return
     }
-    const targetPaneId = (typeof route.paneId === 'string' && ws.panes[route.paneId])
-      ? route.paneId
-      : ws.focusedPaneId
-    const tab = route.view === 'apps'
-      ? tabModel.appsTab()
-      : (route.view === 'projects'
-        ? tabModel.projectsTab()
-        : (route.view === 'project'
-          ? tabModel.projectTab(route.projectId)
-          : (route.view === 'artifact'
-            ? tabModel.makeTab('artifact', route.artifactRef)
-            : (route.view === 'remote-chat'
-              ? tabModel.makeTab('remote-chat', route.remoteChatRef)
-              : (route.view === 'canvas'
-                ? tabModel.makeTab('app', route.appId)
-                : tabModel.makeTab('chat', route.chatId))))))
+    const targetPaneId = ws.panes[route.paneId] ? route.paneId : ws.focusedPaneId
     dispatchWorkspace({ type: 'OPEN_TAB', paneId: targetPaneId, tab, activate: true })
   }, [applySettingsDestination, dispatchWorkspace, workspaceStateRef])
 
@@ -1258,6 +1238,22 @@ export default function useNavigation({
       if (projectId == null || String(projectId).trim() === '') return
       nextRoute = navRoute('project', null, null, targetPaneId, { projectId: String(projectId) })
       openTab = tabModel.projectTab(projectId)
+    } else if (view === 'file') {
+      openTab = ownerWorkspace && tabModel.fileTab(opts.filePath)
+      if (!openTab) return
+      if (opts.contentRect) {
+        const ws = workspaceStateRef.current.ws
+        const next = openLinkedFile(ws, openTab, opts.contentRect)
+        nextRoute = paneModel.activeContentRoute(next)
+        if (!sameRoute(previousRoute, nextRoute)) recordNavigation(previousRoute, nextRoute)
+        dismissSettings()
+        if (next !== ws) dispatchWorkspace({
+          type: 'APPLY_PLACEMENT',
+          resolve: current => openLinkedFile(current, openTab, opts.contentRect),
+        })
+        return
+      }
+      nextRoute = navRoute('file', null, null, targetPaneId, { filePath: openTab.id })
     } else if (view === 'artifact') {
       const projectId = opts.projectId
       const artifactId = opts.artifactId
@@ -1363,32 +1359,10 @@ export default function useNavigation({
     // Back-time; a still-null semantic home stays empty). Then route through the
     // ONE decision point so single restores the slot and builder the pane tab —
     // restoreRoute no longer dispatches OPEN_TAB directly (design risk 4).
-    let itemRoute = null
-    if (route.view === 'apps') {
-      itemRoute = { view: 'apps', appId: null, chatId: null, paneId: route.paneId }
-    } else if (route.view === 'projects') {
-      itemRoute = { view: 'projects', appId: null, chatId: null, paneId: route.paneId }
-    } else if (route.view === 'project') {
-      if (route.projectId != null) itemRoute = {
-        view: 'project', projectId: route.projectId, appId: null, chatId: null, paneId: route.paneId,
-      }
-    } else if (route.view === 'artifact') {
-      if (route.artifactRef != null) itemRoute = {
-        view: 'artifact', artifactRef: route.artifactRef, projectId: route.projectId ?? null,
-        appId: null, chatId: null, paneId: route.paneId,
-      }
-    } else if (route.view === 'remote-chat') {
-      if (route.remoteChatRef != null) itemRoute = {
-        view: 'remote-chat', remoteChatRef: route.remoteChatRef, projectId: route.projectId ?? null,
-        appId: null, chatId: null, paneId: route.paneId,
-      }
-    } else if (route.view === 'canvas') {
-      if (route.appId != null) itemRoute = { view: 'canvas', appId: route.appId, chatId: null, paneId: route.paneId }
-    } else {
-      const chatId = route.homeSeed ? lastChatIdRef.current : route.chatId
-      if (chatId != null) itemRoute = { view: 'chat', chatId, appId: null, paneId: route.paneId }
-    }
-    if (itemRoute) {
+    const itemRoute = route.homeSeed
+      ? { ...route, chatId: lastChatIdRef.current }
+      : route
+    if (tabModel.tabFromContentRoute(itemRoute)) {
       beforeRestoreRouteRef?.current?.(itemRoute)
       applyModeDestination(itemRoute)
       return
@@ -1402,13 +1376,16 @@ export default function useNavigation({
       // focusedContentRoute keeps projecting canvas and Back is a no-op — the
       // "can't get out of the restored app" trap. Close the active APP tab so the
       // pane projects the empty CHAT surface; the chat bootstrap then creates the
-      // first chat (§2.3.3). A pane already showing chat/empty just gets focus.
+      // first chat (§2.3.3). Any other non-chat surface (a cold-opened file or
+      // project) stays open as a tab while Builder's New chat opens in front of
+      // it. A pane already showing chat/empty just gets focus.
       const pane = ws.panes[paneId]
       const active = pane?.tabs.find(t => tabModel.tabKey(t) === pane.activeTabKey)
       if (active && active.kind === 'app') {
         dispatchWorkspace({ type: 'CLOSE_TAB', paneId, tabKey: pane.activeTabKey })
       } else {
         dispatchWorkspace({ type: 'FOCUS', paneId })
+        if (active && active.kind !== 'chat') openEmptyChatHomeRef?.current?.()
       }
     }
     setSettingsOpen(false)
@@ -1418,6 +1395,7 @@ export default function useNavigation({
     applySettingsDestination,
     beforeRestoreRouteRef,
     dispatchWorkspace,
+    openEmptyChatHomeRef,
     workspaceStateRef,
   ])
 
@@ -1456,7 +1434,7 @@ export default function useNavigation({
       }
       // A provider return or explicit result launch replaces a stale claimed reload.
       const claimedReloadDestination = shellReload?.destinationClaimed && !deepLink?.providerReturn
-        && deepLink?.view !== 'artifact'
+        && deepLink?.view !== 'artifact' && deepLink?.view !== 'file'
         ? {
             view: shellReload.activeView,
             appId: shellReload.activeAppId ?? null,
@@ -1521,6 +1499,11 @@ export default function useNavigation({
         bootDeepLink(
           { view: 'projects', chatId: null, appId: null, paneId: bootPaneId },
           tabModel.projectsTab(),
+        )
+      } else if (deepLink?.view === 'file') {
+        bootDeepLink(
+          navRoute('file', null, null, bootPaneId, { filePath: deepLink.filePath }),
+          tabModel.fileTab(deepLink.filePath),
         )
       } else if (deepLink?.view === 'artifact' && deepLink.projectId && deepLink.artifactId) {
         const artifactRef = tabModel.artifactTabId(deepLink.projectId, deepLink.artifactId)
@@ -2364,7 +2347,7 @@ export default function useNavigation({
       route.paneId = appOwnerPaneId(workspaceStateRef.current.ws, route.appId) ?? route.paneId
     }
     currentNavStateRef.current = updateCurrentNavEntry(route, { kind })
-  }, [activeView, activeChatId, activeAppId, activeProjectId, contentRoute.paneId,
+  }, [activeView, activeChatId, activeAppId, activeProjectId, activeFilePath, contentRoute.paneId,
     snapshotRoute, appOwnerPaneId, workspaceStateRef])
 
   // A queued close from a hidden cached app becomes safe once shell Back restores
@@ -2396,6 +2379,7 @@ export default function useNavigation({
     activeAppId,
     activeChatId,
     activeProjectId,
+    activeFilePath,
     activeArtifactRef,
     activeRemoteChatRef,
     drawerOpen: drawerVisible,

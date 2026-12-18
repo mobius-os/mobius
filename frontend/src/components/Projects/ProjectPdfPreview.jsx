@@ -107,10 +107,12 @@ export default function ProjectPdfPreview({ data, title, defaultFit = 'width', o
     }
   }, [document, pageNumber, renderVersion, fit, zoom])
 
-  if (error) return (
+  // An empty file never starts loading, so it would otherwise wait forever.
+  const failure = data && !data.byteLength ? 'The PDF file is empty.' : error
+  if (failure) return (
     <div className="project-document__empty" role="alert">
       <h2>Couldn’t render this PDF</h2>
-      <p>{error}</p>
+      <p>{failure}</p>
     </div>
   )
 
