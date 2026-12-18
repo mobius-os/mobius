@@ -3476,6 +3476,8 @@
    on narrow viewports; the panel is 320px wide which fits even at
    the 360px mobile baseline. */
 .composer-popover {
+  --own-menu-radius: 14px;
+  --own-menu-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
@@ -3490,11 +3492,7 @@
      covers the frame before the measurement lands and non-visualViewport
      environments (jsdom, very old browsers). */
   max-height: min(50dvh, 420px);
-  overflow-y: auto;
-  background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  border-radius: 14px;
-  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
+  overflow-y: auto; /* CONTRACT: opaque card/panel fill, sits on --bg */ /* CONTRACT: subtle 1px hairline on opaque fill */
   padding: 6px;
   z-index: 50;
   /* Touch-scroll inside the popover should not bubble up and close
@@ -3504,7 +3502,7 @@
 }
 
 [data-theme="light"] .composer-popover {
-  box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
+  --own-menu-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
 }
 
 .composer-popover__section {
@@ -3539,7 +3537,6 @@
   padding: 8px 10px;
   border: 0;
   background: none;
-  border-radius: 8px;
   cursor: pointer;
   font: inherit;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
@@ -4400,6 +4397,15 @@
   overflow-wrap: anywhere;
 }
 
+/* A long Goal (a pasted brief, say) opens to about eight lines and scrolls
+   inside itself, so the open label never covers the transcript up to the top. */
+.chat__foot .chat__progress-step--expanded .chat__progress-step-label {
+  max-height: min(10.4em, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 /* Milestones separate with a small neutral "›" (text-first — the dots were
    retired 2026-07-17, owner spec); the most recent phase carries the eye with
    full-contrast ink. */
@@ -4740,6 +4746,23 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 /* Cards keep their own height; the stack scrolls rather than squashing them. */
 .chat__foot .chat__waits > * {
   flex-shrink: 0;
+}
+
+/* An open wait taller than the stack keeps its own line (what it waits for, the
+   chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
+   hidden, so the card does not become the scroller the line sticks to. Only in
+   the ungrouped stack (cards are its direct children): in the grouped list the
+   Handoffs summary is the line pinned on top, and a wait line pinned beside it
+   would paint over its collapse control. */
+.chat__foot .chat__waits > .chat__wait-card--expanded {
+  overflow: clip;
+}
+
+.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
 }
 
 /* The handoff stack sits over the scrolling transcript beside the composer,

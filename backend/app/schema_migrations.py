@@ -8370,6 +8370,36 @@ def _add_app_runtime_models(eng) -> None:
     conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
 
 
+def _add_app_source_reviews(eng) -> None:
+  """App source folders whose next build the owner reviews first
+  (``app_source_review``). Every app source a project with members (now or
+  before) works on starts out needing it: edits made there before this
+  table were never noted. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"projects", "project_members"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data")).resolve()
+  apps_root = data_dir / "apps"
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS app_source_reviews ("
+      "source_dir VARCHAR(512) NOT NULL PRIMARY KEY, changed_at DATETIME NOT NULL)"
+    ))
+    shared = conn.execute(text(
+      "SELECT DISTINCT projects.root_path FROM projects "
+      "JOIN project_members ON project_members.project_id = projects.id"
+    )).scalars().all()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for stored in shared:
+      root = Path(stored)
+      root = (root if root.is_absolute() else data_dir / root).resolve()
+      if root.parent == apps_root and not root.name.isdigit() and not root.name.startswith("."):
+        conn.execute(text(
+          "INSERT OR IGNORE INTO app_source_reviews (source_dir, changed_at) VALUES (:source, :at)"
+        ), {"source": str(root), "at": now})
+
+
 def _retire_saved_copy_sessions(eng) -> None:
   """Never resume a provider session that may hold a saved copy's knowledge.
 
@@ -8587,6 +8617,7 @@ _SCHEMA_MIGRATIONS = (
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
   ("0135_app_badge_kind", _add_app_badge_kind),
   ("0136_app_runtime_models", _add_app_runtime_models),
+  ("0138_app_source_reviews", _add_app_source_reviews),
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
 )
 

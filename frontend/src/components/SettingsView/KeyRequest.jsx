@@ -229,11 +229,12 @@ function Lead({ segments }) {
  * the request is gone or changed (answered in another window, a fresh value
  * saved elsewhere, who uses the key changed): the place re-reads its
  * requests, so the card closes or shows them anew instead of staying open.
- * As the ``dialog`` over an app it is modal: it takes the keyboard from the
- * app's frame, starting on Not now, and Escape is Not now. ``children``
+ * As the dialog over an app (``dialogPane`` is a ref to that app's pane) it
+ * is modal to that pane only: the app waits inert behind it while other panes
+ * stay usable. It starts on Not now, and Escape is Not now. ``children``
  * follow the answers.
  */
-export default function KeyRequest({ request, names, onAnswered, onStale, lockSet = false, dialog = false, children }) {
+export default function KeyRequest({ request, names, onAnswered, onStale, lockSet = false, dialogPane = null, children }) {
   const answer = useKeyAnswer(request, names, { lockSet })
   const { words, guard } = answer
   const [pasting, setPasting] = useState(false)
@@ -255,7 +256,9 @@ export default function KeyRequest({ request, names, onAnswered, onStale, lockSe
     }
   }
   useDialogFocus({
-    open: dialog,
+    open: Boolean(dialogPane),
+    modal: false,
+    inertBoundaryRef: dialogPane || undefined,
     containerRef: guard.cardProps.ref,
     initialFocusRef: denyRef,
     onClose: () => { if (guard.active && !busy) respond('deny') },
@@ -298,7 +301,7 @@ export default function KeyRequest({ request, names, onAnswered, onStale, lockSe
     return (
       <div
         className="settings-keys__request"
-        {...(dialog ? { role: 'dialog', 'aria-modal': 'true' } : { role: 'group' })}
+        {...(dialogPane ? { role: 'dialog', 'aria-modal': 'false' } : { role: 'group' })}
         aria-label={`${words.who} asks for a fresh ${request.key}`}
         {...guard.cardProps}
       >
@@ -318,7 +321,7 @@ export default function KeyRequest({ request, names, onAnswered, onStale, lockSe
   return (
     <div
       className="settings-keys__request"
-      {...(dialog ? { role: 'dialog', 'aria-modal': 'true' } : { role: 'group' })}
+      {...(dialogPane ? { role: 'dialog', 'aria-modal': 'false' } : { role: 'group' })}
       aria-label={second ? words.pasteTitle : `${words.who} asks to use ${request.key}`}
       {...guard.cardProps}
     >
