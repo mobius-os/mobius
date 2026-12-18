@@ -336,6 +336,38 @@ def test_project_push_refuses_a_local_upstream_that_looks_like_origin(tmp_path, 
   assert writes == []
 
 
+@pytest.mark.parametrize("shadow", ["branch", "tag"])
+def test_remote_status_compares_the_tracking_ref_not_a_local_namesake(tmp_path, shadow):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Unpublished")
+  _git(tmp_path, shadow, "origin/main")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["upstream"] == "origin/main"
+  assert status["ahead"] == 1
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
+def test_pull_fast_forwards_to_the_tracking_ref_not_a_local_namesake(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "checkout", "-b", "origin/main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Local branch only")
+  _git(tmp_path, "checkout", "-b", "incoming", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Remote change")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "checkout", "main")
+  monkeypatch.setattr(project_git, "_fetch_origin", lambda context: None)
+
+  status = project_git.pull_project(tmp_path)
+  assert _git(tmp_path, "rev-parse", "HEAD") == _git(tmp_path, "rev-parse", "incoming")
+  assert status["behind"] == 0
+
+
 def _project_with_bare_origin(tmp_path: Path) -> tuple[Path, Path]:
   root = tmp_path / "project"
   bare = tmp_path / "remote.git"
