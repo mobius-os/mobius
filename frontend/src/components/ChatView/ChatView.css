@@ -5804,3 +5804,71 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
     color: var(--text);
   }
 }
+
+/* PR 1.6 · One clear wait story.
+   A finished wait is history, not a new event: one quiet line (what happened ·
+   what was watched · how long) instead of a bordered card per wait. */
+/* :root matches the theme's own surface rule for receipts, so a theme that
+   paints card surfaces still leaves this line quiet. */
+:root .chat__wait-history:has(> .chat__goal-history-copy) {
+  align-items: start;
+  gap: 4px;
+  padding: 2px 0;
+  border-color: transparent;
+  background-color: transparent;
+}
+.chat__wait-history > .chat__goal-history-copy {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  padding-top: 4px;
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--muted);
+  font-weight: 500;
+}
+/* The same tone as the clock beside it, in every theme. */
+.chat__wait-history--attention > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--lifecycle-tone);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective {
+  font-weight: 500;
+}
+/* The dot closes the line it follows, so a wrapped line never starts with one. */
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective:has(+ .chat__goal-history-meta)::after {
+  content: ' ·';
+  color: var(--muted);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-meta {
+  font-size: 12px;
+}
+
+/* A provider-limit card has one obvious next step: Try now is the filled
+   action, Switch provider the outlined one, auto-continue a quiet text choice
+   on every screen. */
+.chat__text--parked .chat__resume {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+.chat__text--parked .chat__resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 86%, var(--bg));
+}
+.chat__text--parked .chat__recovery-action--auto,
+.chat__text--parked .chat__recovery-action--auto:hover:not(:disabled) {
+  width: auto;
+  margin-top: 0;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+}
+.chat__text--parked .chat__recovery-action--auto { color: var(--muted); }
+.chat__text--parked .chat__recovery-action--auto:hover:not(:disabled) { color: var(--text); }
+
+/* Technical details starts on the same edge as the title above it: the
+   disclosure chevron follows the label instead of pushing it in. */
+.chat__recovery-details summary {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}

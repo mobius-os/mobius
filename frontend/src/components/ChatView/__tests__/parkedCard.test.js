@@ -626,6 +626,19 @@ test('the park card keeps provider mechanics behind progressive disclosure', () 
     'the disclosure indicator reflects its open state')
 })
 
+test('a provider-limit card shows one primary action and finished waits read as history', () => {
+  assert.match(css, /\.chat__text--parked \.chat__resume \{[^}]*background: var\(--text\);[^}]*color: var\(--bg\);/,
+    'Try now is the one filled action on a parked card')
+  assert.match(css, /\.chat__text--parked \.chat__recovery-action--auto,[\s\S]*?\{[^}]*width: auto;[^}]*border-color: transparent;/,
+    'auto-continue stays a quiet text choice on a phone too')
+  assert.match(css, /\.chat__recovery-details summary \{\s*flex-direction: row-reverse;/,
+    'Technical details starts on the title edge, its chevron after the label')
+  assert.match(css, /:root \.chat__wait-history:has\(> \.chat__goal-history-copy\) \{[^}]*border-color: transparent;[^}]*background-color: transparent;/,
+    'a finished wait is one quiet line, over any theme surface')
+  assert.match(css, /\.chat__goal-history-objective:has\(\+ \.chat__goal-history-meta\)::after \{\s*content: ' ·';/,
+    'the separator closes its line, so a wrapped line never starts with a dot')
+})
+
 
 test('Goal handoff pauses use calm actionable copy, including saved legacy notes', () => {
   for (const block of [
