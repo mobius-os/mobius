@@ -889,6 +889,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-tree__chevron--open { transform: rotate(90deg); }
 .project-tree__icon { width: 16px; flex: 0 0 16px; display: grid; place-items: center; color: var(--muted); }
 .project-tree__name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.project-tree__main--path { padding-top: 6px; padding-bottom: 6px; white-space: normal; }
+.project-tree__main--path .project-tree__name { overflow-wrap: anywhere; }
 .project-tree__name--modified { color: var(--warning); }
 .project-tree__name--added, .project-tree__name--untracked { color: var(--green); }
 .project-tree__name--deleted { color: var(--danger); text-decoration: line-through; }

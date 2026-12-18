@@ -1,9 +1,10 @@
 // Editing a project's files on a phone: long lines wrap in the editor, saved
 // changes read inline, the file header names the file once, and Move… picks a
-// folder instead of quietly creating one from a typo (CodeEditor,
-// ProjectFinder, ProjectFileTree).
+// folder instead of quietly creating one from a typo or a stale suggestion
+// (CodeEditor, ProjectFinder, ProjectFileTree).
 import test, { after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -110,19 +111,42 @@ test('the folders Move… offers are every folder holding a file, minus where th
   assert.equal(typedFolder('/'), '')
 })
 
-function openMove({ entry, answer = false }) {
-  globalThis.__projectFileIndex = { data: { files: FILES, truncated: false }, isLoading: false }
+test('a folder typed in full is offered first, so the list limit never hides it', () => {
+  const folders = foldersOfFiles([
+    ...Array.from({ length: 8 }, (_, number) => ({ path: `archive${number}/docs/a.md` })),
+    { path: 'docs/b.md' },
+  ])
+  const note = { name: 'notes.md', path: 'notes.md', type: 'file' }
+  const offered = moveChoices(folders, note, 'docs')
+  assert.equal(offered.length, 8)
+  assert.equal(offered[0], 'docs')
+  assert.equal(moveChoices(folders, note, 'DOCS/')[0], 'docs')
+})
+
+// `existing` is what the server holds now; the list (`index`) may be older,
+// partial, or not loaded. A move that may not create folders is refused for a
+// folder the server does not have, as POST /move with create_parents: false.
+function openMove({ entry, answer = false, index = { data: { files: FILES, truncated: false } }, existing = foldersOfFiles(FILES) }) {
+  let refetched = 0
+  globalThis.__projectFileIndex = { isLoading: false, isError: false, ...index, refetch: async () => { refetched += 1 } }
   globalThis.__confirmations = []
   globalThis.__confirmAnswer = answer
   const moves = []
   let done = 0
-  const tree = { source: {}, busy: false, onMove: async (item, folder) => { moves.push([item.path, folder]); return true } }
+  const onMove = async (item, folder, { createFolders }) => {
+    if (folder && !createFolders && !existing.includes(folder)) return 'folder-missing'
+    moves.push([item.path, folder]); return true
+  }
+  const tree = { source: {}, busy: false, onMove }
   const view = renderHook(() => ProjectMoveRow({ entry, depth: 0, tree, onDone: () => { done += 1 } }))
   const elements = () => elementsOf(view.result.current)
   const field = () => elements().find(element => element.props.onSubmit)
   return {
     moves,
     get done() { return done },
+    get refetched() { return refetched },
+    notes: () => elements().filter(element => element.type === 'p').map(note => note.props.children),
+    wraps: () => elements().filter(element => element.type === 'button').every(button => button.props.className.includes('project-tree__main--path')),
     choices: () => elements().filter(element => element.type === 'button').map(button => elementsOf(button.props.children).find(child => child.props.className === 'project-tree__name').props.children),
     pick: label => elements().filter(element => element.type === 'button')
       .find(button => elementsOf(button.props.children).some(child => child.props.children === label)).props.onClick(),
@@ -157,7 +181,7 @@ test('a typed folder that does not exist is confirmed, and Cancel moves nothing'
   move.type('docs/gudies')
   await move.enter()
   assert.equal(globalThis.__confirmations.length, 1)
-  assert.match(globalThis.__confirmations[0].title, /new folder “docs\/gudies”/)
+  assert.match(globalThis.__confirmations[0].title, /Create the folder “docs\/gudies”/)
   assert.deepEqual(move.moves, [])
   assert.equal(move.done, 0)
 
@@ -165,6 +189,56 @@ test('a typed folder that does not exist is confirmed, and Cancel moves nothing'
   sure.type('docs/gudies')
   await sure.enter()
   assert.deepEqual(sure.moves, [['notes.md', 'docs/gudies']])
+})
+
+test('a suggested folder renamed since the list was read is confirmed, never silently recreated', async () => {
+  // The list still offers docs; the server has only guides now.
+  const existing = ['data', 'data/raw', 'guides', 'guides/guides']
+  const stale = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' }, existing, answer: false })
+  stale.pick('docs')
+  await flush()
+  assert.equal(globalThis.__confirmations.length, 1)
+  assert.match(globalThis.__confirmations[0].title, /Create the folder “docs”/)
+  assert.deepEqual(stale.moves, [])
+  assert.equal(stale.done, 0)
+  assert.equal(stale.refetched, 1, 'the list is read again')
+
+  const sure = openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' }, existing, answer: true })
+  sure.pick('docs')
+  await flush()
+  assert.deepEqual(sure.moves, [['notes.md', 'docs']])
+  assert.equal(sure.done, 1)
+})
+
+test('a folder missing from a partial, failed, or loading list still moves without asking', async () => {
+  const entry = { name: 'notes.md', path: 'notes.md', type: 'file' }
+  const lists = {
+    partial: { data: { files: [{ path: 'docs/intro.md' }], truncated: true } },
+    failed: { data: undefined, isError: true },
+    loading: { data: undefined, isLoading: true },
+  }
+  for (const [kind, index] of Object.entries(lists)) {
+    const move = openMove({ entry, index })
+    move.type('data/raw')
+    await move.enter()
+    assert.deepEqual(globalThis.__confirmations, [], kind)
+    assert.deepEqual(move.moves, [['notes.md', 'data/raw']], kind)
+  }
+  assert.match(openMove({ entry, index: lists.partial }).notes().join(' '), /Not every folder is listed/)
+  assert.match(openMove({ entry, index: lists.failed }).notes().join(' '), /could not be listed/)
+  // An existing empty folder is in no file list, and moves without asking too.
+  const empty = openMove({ entry, existing: [...foldersOfFiles(FILES), 'empty'] })
+  empty.type('empty')
+  await empty.enter()
+  assert.deepEqual(globalThis.__confirmations, [])
+  assert.deepEqual(empty.moves, [['notes.md', 'empty']])
+})
+
+test('a long destination path wraps in full instead of ending in an ellipsis', () => {
+  assert.equal(openMove({ entry: { name: 'notes.md', path: 'notes.md', type: 'file' } }).wraps(), true)
+  const css = readFileSync(new URL('../../components/Projects/Projects.css', import.meta.url), 'utf8')
+  assert.match(css.match(/\.project-tree__main--path \{([^}]*)\}/)[1], /white-space: normal/)
+  assert.match(css.match(/\.project-tree__main--path \.project-tree__name \{([^}]*)\}/)[1], /overflow-wrap: anywhere/)
 })
 
 test('Enter on an empty field moves nothing; "/" is the top level', async () => {

@@ -52,6 +52,38 @@ def test_move_into_a_subdirectory_creates_parents(client, auth):
   ).json()["content"] == "hi"
 
 
+def test_move_that_may_not_create_folders_refuses_a_renamed_destination(client, auth, db):
+  # Move… offers folders from a list read earlier: one renamed since must not
+  # come back empty-handed as a recreated folder.
+  project = _make_project(client, auth)
+  _write_file(client, auth, project, "a.txt", "hi")
+  _write_file(client, auth, project, "docs/intro.md", "intro")
+  renamed = client.post(
+    f"/api/projects/{project['id']}/move", headers=auth,
+    json={"from_path": "docs", "to_path": "guides"},
+  )
+  assert renamed.status_code == 200, renamed.text
+  root = Path(os.environ["DATA_DIR"]) / db.get(models.Project, project["id"]).root_path
+
+  stale = client.post(
+    f"/api/projects/{project['id']}/move", headers=auth,
+    json={"from_path": "a.txt", "to_path": "docs/a.txt", "create_parents": False},
+  )
+  assert stale.status_code == 409
+  assert stale.json()["detail"]["code"] == "parent_folder_missing"
+  assert not (root / "docs").exists()
+  assert (root / "a.txt").read_text() == "hi"
+
+  # An existing folder, even an empty one, is a destination without asking.
+  (root / "empty").mkdir()
+  moved = client.post(
+    f"/api/projects/{project['id']}/move", headers=auth,
+    json={"from_path": "a.txt", "to_path": "empty/a.txt", "create_parents": False},
+  )
+  assert moved.status_code == 200, moved.text
+  assert (root / "empty" / "a.txt").read_text() == "hi"
+
+
 def test_save_after_remote_move_conflicts_instead_of_recreating_source(client, auth):
   project = _make_project(client, auth)
   created = client.put(

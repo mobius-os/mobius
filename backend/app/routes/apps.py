@@ -57,6 +57,7 @@ from app.storage_io import (
   delete_content_type_tree,
   make_parent_folders,
   read_capped_body,
+  require_existing_parent_folder,
   require_parent_folders,
   rmtree_strict as _rmtree_strict,
 )
@@ -152,6 +153,8 @@ class AppSourcePathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # As for a project move: False refuses a missing destination folder.
+  create_parents: bool = True
 
 
 def _app_source_root(db: Session, app_id: int) -> tuple[models.App, Path]:
@@ -347,7 +350,10 @@ async def move_app_source_path(
       raise HTTPException(404, "Source path not found.")
     if destination.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(destination)
+    if body.create_parents:
+      make_parent_folders(destination)
+    else:
+      require_existing_parent_folder(destination)
     try:
       os.replace(source, destination)
     except OSError as exc:

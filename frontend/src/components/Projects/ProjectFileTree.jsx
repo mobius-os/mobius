@@ -74,7 +74,8 @@ function openByFilter(tree, path) {
 // { source, filter, expanded, toggle, selected, unsaved (Set of paths),
 //   filterFolders (Set | null | undefined, see visibleRows),
 //   readOnly, busy, gitChanges, artifactTypes, excludedBuilders, onOpen(path),
-//   onRename(entry, name), onMove(entry, folder), onDownload(path),
+//   onRename(entry, name), onMove(entry, folder, { createFolders }) → true |
+//   false | 'folder-missing' (see moveEntry), onDownload(path),
 //   onDelete(path), onBuildAs(path, type) | null }
 export default function ProjectFileTree({ tree, rootQuery }) {
   const entries = rootQuery.data?.entries || []
@@ -256,32 +257,36 @@ function TreeRow({ entry, depth, open, tree }) {
 
 
 /* Move…: the folders the item can go to, narrowed by what is typed, one tap
-   each. Enter moves to the typed folder; one that holds no files yet is
-   confirmed first, because moving there creates it and a typo would
-   otherwise make a new folder without a word. */
+   each, or Enter for the typed folder. The list only suggests: it can be
+   partial, loading, or older than a rename. The server decides whether the
+   folder is there, at the moment of the move, and one that is not is made only
+   after the person confirms, so a typo or a stale suggestion never makes a
+   folder without a word. */
 export function ProjectMoveRow({ entry, depth, tree, onDone }) {
   const [value, setValue] = useState('')
   const index = useProjectFileIndex(tree.source, true)
   const folders = useMemo(() => foldersOfFiles(index.data?.files), [index.data])
   const choiceIndent = { '--tree-depth': depth + 1 }
 
-  async function moveTo(folder) {
-    const ok = await tree.onMove(entry, folder)
-    if (ok !== false) onDone()
+  async function moveTo(folder, { createFolders = false } = {}) {
+    const outcome = await tree.onMove(entry, folder, { createFolders })
+    if (outcome === 'folder-missing') {
+      void index.refetch()
+      const create = await confirmDialog({
+        title: `Create the folder “${folder}”?`,
+        message: `There is no folder “${folder}” in this project now. Moving “${entry.name}” there creates it.`,
+        confirmLabel: 'Create and move',
+      })
+      if (create) await moveTo(folder, { createFolders: true })
+      return
+    }
+    if (outcome !== false) onDone()
   }
   async function submit(event) {
     event.preventDefault()
     if (tree.busy || !value.trim()) return
     const folder = typedFolder(value)
     if (folder === parentPath(entry.path)) { onDone(); return }
-    if (folder && !folders.includes(folder)) {
-      const create = await confirmDialog({
-        title: `Move to a new folder “${folder}”?`,
-        message: `No folder by that name holds files yet. Moving “${entry.name}” there creates the folder if it does not exist.`,
-        confirmLabel: 'Move',
-      })
-      if (!create) return
-    }
     await moveTo(folder)
   }
 
@@ -302,9 +307,12 @@ export function ProjectMoveRow({ entry, depth, tree, onDone }) {
       {/* Escape cancels from a folder button too, as from the field. */}
       <div role="group" aria-label={`Folders to move ${entry.name} to`} onKeyDown={event => { if (event.key === 'Escape' && !tree.busy) { event.stopPropagation(); onDone() } }}>
         {index.isLoading && <p className="project-tree__note" style={choiceIndent} role="status">Finding folders…</p>}
+        {index.isError && <p className="project-tree__note" style={choiceIndent} role="status">Folders could not be listed; type a folder’s full path.</p>}
+        {index.data?.truncated && <p className="project-tree__note" style={choiceIndent} role="status">Not every folder is listed; type a folder’s full path.</p>}
         {moveChoices(folders, entry, value).map(folder => (
           <div key={folder || '/'} className="project-tree__row" style={choiceIndent}>
-            <button type="button" className="project-tree__main" disabled={tree.busy} onClick={() => void moveTo(folder)}>
+            {/* The full path wraps, so two long ones read apart before a tap moves the item. */}
+            <button type="button" className="project-tree__main project-tree__main--path" disabled={tree.busy} onClick={() => void moveTo(folder)}>
               <span className="project-tree__chevron" aria-hidden="true" />
               <span className="project-tree__icon" aria-hidden="true"><Folder size={15} /></span>
               <span className="project-tree__name">{folder || 'Top level'}</span>

@@ -1131,18 +1131,21 @@ export default function ProjectFinder({
   }
 
   // Rename + move both go through POST /{id}/move — rename keeps the parent dir,
-  // move retargets it. `to` is the full destination path.
-  async function moveEntry(from, to) {
+  // move retargets it. `to` is the full destination path. With
+  // createFolders false a destination folder that is not there is refused, not
+  // made, and answered 'folder-missing' so the caller can ask first.
+  async function moveEntry(from, to, { createFolders = true } = {}) {
     const target = String(to || '').trim()
     if (!target || target === from) return true
     setBusy(true); setError('')
     try {
-      await jsonOrThrow(await source.move({ from_path: from, to_path: target }), 'Move failed:')
+      await jsonOrThrow(await source.move({ from_path: from, to_path: target, create_parents: createFolders }), 'Move failed:')
       followMove(from, target)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
       return true
     } catch (cause) {
+      if (cause?.code === 'parent_folder_missing') return 'folder-missing'
       setError(cause?.message || 'Could not move that.')
       return false
     } finally { setBusy(false) }
@@ -1364,7 +1367,7 @@ export default function ProjectFinder({
             excludedBuilders,
             onOpen: path => openFileAt(path),
             onRename: (entry, next) => moveEntry(entry.path, joinPath(parentPath(entry.path), next)),
-            onMove: (entry, toDir) => moveEntry(entry.path, joinPath(toDir, entry.name)),
+            onMove: (entry, toDir, options) => moveEntry(entry.path, joinPath(toDir, entry.name), options),
             onDownload: path => downloadFile(path),
             onDelete: (path, entry) => deleteEntry(path, entry),
             onBuildAs: onBuildFile ? (path, type) => onBuildFile(path, type.id) : null,

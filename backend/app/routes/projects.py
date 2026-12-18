@@ -59,7 +59,7 @@ from app.deps import (
   resolve_project_principal,
 )
 from app.path_utils import validate_path_within_base
-from app.storage_io import make_parent_folders, require_parent_folders
+from app.storage_io import make_parent_folders, require_existing_parent_folder, require_parent_folders
 from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
 from app.project_templates import LINKED_APP_GUIDANCE, linked_app_id
@@ -381,6 +381,9 @@ class PathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # False refuses a destination folder that is not there (409
+  # ``parent_folder_missing``) instead of creating it.
+  create_parents: bool = True
 
 
 class ArtifactCreate(BaseModel):
@@ -3394,7 +3397,8 @@ async def move_project_path(
 
   Both endpoints resolve through ``_resolve_project_path`` (confinement +
   symlink rejection). The guards refuse moving the root, a missing source, an
-  occupied destination, a folder into its own descendant, and any move touching
+  occupied destination, a folder into its own descendant, a missing destination
+  folder when ``create_parents`` is false, and any move touching
   the reserved ``artifacts/`` build-output area (managed by the artifact
   registry, not hand-moves). An ``os.replace`` failure maps to 409, never 500.
   """
@@ -3412,7 +3416,10 @@ async def move_project_path(
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(dest)
+    if body.create_parents:
+      make_parent_folders(dest)
+    else:
+      require_existing_parent_folder(dest)
     try:
       os.replace(source, dest)
     except OSError as exc:

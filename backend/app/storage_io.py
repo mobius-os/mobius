@@ -131,6 +131,25 @@ def require_parent_folders(target: Path) -> None:
       raise ParentIsFile()
 
 
+class ParentFolderMissing(FileNotFoundError):
+  """A move that may not create folders found ``target``'s folder missing.
+
+  Move… offers folders from a list read earlier; one renamed or removed since
+  must not be quietly recreated. ``main.py`` answers it once for every route
+  as ``409 parent_folder_missing``, so the person can confirm creating it.
+  """
+
+  def __init__(self) -> None:
+    super().__init__("That folder is not there any more.")
+
+
+def require_existing_parent_folder(target: Path) -> None:
+  """Raise ``ParentFolderMissing`` unless ``target``'s parent folder exists."""
+  require_parent_folders(target)
+  if not target.parent.is_dir():
+    raise ParentFolderMissing()
+
+
 def make_parent_folders(target: Path) -> None:
   """Create ``target``'s missing parent folders, refusing a file in the way."""
   require_parent_folders(target)
