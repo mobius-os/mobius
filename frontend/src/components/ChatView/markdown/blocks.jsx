@@ -159,8 +159,12 @@ export function CodeBlock({ token }) {
  * readable width instead of wrapping it to the longest word (markdown.css). */
 const SCROLLING_TABLE = 'md-table-wrap--scrolls'
 
-function useTableScrollbar() {
+/** `content` is what the table shows (its token): a change to it can change
+ * whether the table fits without resizing its box, as when a streamed link
+ * closes and its long destination becomes a short label. */
+function useTableScrollbar(content) {
   const scrollRef = useRef(null)
+  const measureRef = useRef(null)
   const thumbRef = useRef(null)
   const dragRef = useRef(null)
   const [overflowing, setOverflowing] = useState(false)
@@ -194,12 +198,17 @@ function useTableScrollbar() {
       }
       sync()
     }
+    measureRef.current = measure
     const observer = new ResizeObserver(measure)
     observer.observe(scroller)
     if (scroller.firstElementChild) observer.observe(scroller.firstElementChild)
     measure()
-    return () => observer.disconnect()
+    return () => { observer.disconnect(); measureRef.current = null }
   }, [])
+
+  // A widened table keeps its box when its content changes, so no resize
+  // says it may fit now: measure the wrapping layout again before paint.
+  useLayoutEffect(() => { measureRef.current?.() }, [content])
 
   // Before paint, so a newly shown bar never flashes a full-width thumb.
   useLayoutEffect(sync, [overflowing])
@@ -218,7 +227,7 @@ function useTableScrollbar() {
 }
 
 export function Table({ token, onInternalNav, mediaDimensions }) {
-  const bar = useTableScrollbar()
+  const bar = useTableScrollbar(token)
   return (
     <div className="md-table-frame">
       <div

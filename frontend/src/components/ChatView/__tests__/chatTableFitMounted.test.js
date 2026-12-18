@@ -123,3 +123,29 @@ test('a scrolled table keeps its place and readable prose when a row streams in'
     await context.close()
   }
 })
+
+test('a streamed table fits once a closing link shortens its widest cell, without a resize', { skip: shell.skip }, async () => {
+  // Mid-stream the link is still its literal text, a destination with no
+  // break opportunity (no hyphen or slash), so beside the code span the
+  // table cannot fit and scrolls at its readable width. The closing bracket
+  // makes it a short label: the table could fit now, but its readable-width
+  // box (the code span, and prose at its 32ch cap on as many lines) is the
+  // same size, so no resize says so.
+  const unfinished = `| Run | Notes |
+| --- | --- |
+| \`run-2026-11-10-upload-retry-01\` | Retried once and then finished cleanly. [Log](retry_notes_for_this_one_run.md`
+  const { context, page } = await open(390)
+  try {
+    await show(page, unfinished)
+    await barShown(page, true)
+    const [streaming] = await tables(page)
+    assert.deepEqual([streaming.fits, streaming.bar], [false, true], 'the literal destination scrolls')
+
+    await show(page, `${unfinished})`)
+    await barShown(page, false)
+    const [finished] = await tables(page)
+    assert.deepEqual([finished.fits, finished.bar], [true, false], 'the finished link fits in place')
+  } finally {
+    await context.close()
+  }
+})
