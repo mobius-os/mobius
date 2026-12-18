@@ -1,11 +1,11 @@
-/* The key request of the app in this window, asked in the moment: a dialog in the middle of the app while the owner has it open. */
-import { useCallback, useRef, useSyncExternalStore } from 'react'
+/* The key request of the app in this window, asked in the moment: in a spot the app marked in its own page, or else a dialog in the middle of the app, while the owner has it open. */
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { isSharedBrowserAuth } from '../../api/client.js'
 import KeyRequest from '../SettingsView/KeyRequest.jsx'
 import { KEYS_QUERY, useAppNames, useKeys } from '../SettingsView/keysQueries.js'
 import { requestAppPaused, requestFormKey } from '../../lib/keysSettingsText.js'
-import { appKeyRequestsToShow } from '../../lib/keyRequestPlaces.js'
+import { appKeyRequestsToShow, keySpotCardBox, placeAppKeyRequests } from '../../lib/keyRequestPlaces.js'
 import './AppKeyRequestCard.css'
 
 function subscribeToPageVisibility(onChange) {
@@ -13,6 +13,10 @@ function subscribeToPageVisibility(onChange) {
   return () => document.removeEventListener('visibilitychange', onChange)
 }
 const pageVisible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+// How long after the app comes into view a request without a spot waits
+// before it is asked in the dialog: time for the app to load and mark its
+// spots, so a request it has a spot for never flashes up over it first.
+export const DIALOG_GRACE_MS = 3000
 
 /**
  * An app's key requests are asked only while the owner is using it: no
@@ -33,8 +37,20 @@ const pageVisible = () => typeof document === 'undefined' || document.visibility
  * It blocks only this app's pane (the canvas it is drawn in): a chat or
  * another app open beside it stays usable, since the request can appear
  * while the owner is working there.
+ *
+ * ``spots`` are the places the app's live frame marked for its requests
+ * (runtime/keySpots.js): a request for a spotted key is drawn there, in the
+ * app's page, as the same card without the dialog, and ``onSpotSize`` tells
+ * the frame how tall it is so the page makes room. The shell paints it over
+ * the frame, so the app never sees what is typed into it, and the card's
+ * answer guard wakes again whenever the app moves it (useKeyAnswerGuard), so
+ * a card slid under the pointer never takes a tap.
+ *
+ * For ``dialogGraceMs`` after the app comes into view (uncovered and seen), a
+ * request without a spot waits instead of opening the dialog: the app is
+ * still loading and may be about to mark one. A request made later shows at once.
  */
-export default function AppKeyRequestCard({ appId, covered = false }) {
+export default function AppKeyRequestCard({ appId, covered = false, spots = [], onSpotSize, dialogGraceMs = DIALOG_GRACE_MS }) {
   const owner = !isSharedBrowserAuth()
   const keysQuery = useKeys({ enabled: owner, refetchOnWindowFocus: true })
   const { names } = useAppNames()
@@ -43,11 +59,38 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
   const seen = useSyncExternalStore(subscribeToPageVisibility, pageVisible, pageVisible)
   const pane = useRef(null)
   const overlay = useCallback(node => { pane.current = node?.parentElement || null }, [])
-  if (!owner || covered || !seen) return null
+  const inView = owner && !covered && seen
+  const [settled, setSettled] = useState(dialogGraceMs <= 0)
+  useEffect(() => {
+    if (dialogGraceMs <= 0) { setSettled(true); return undefined }
+    setSettled(false)
+    if (!inView) return undefined
+    const timer = setTimeout(() => setSettled(true), dialogGraceMs)
+    return () => clearTimeout(timer)
+  }, [inView, dialogGraceMs])
+  if (!inView) return null
   const requests = appKeyRequestsToShow(keysQuery.data, appId)
   if (requests.length === 0) return null
-  const [request] = requests
-  const more = requests.length - 1
+  const lockSet = Boolean(keysQuery.data?.lock?.password_set)
+  const { dialog: request, more, inSpots } = placeAppKeyRequests(requests, spots, { holdDialog: !settled })
+  if (!request) {
+    return (
+      <KeySpotLayer>
+        {width => inSpots.map(({ request: asked, spot }) => (
+          <KeySpotCard key={`${spot.id}:${requestFormKey(asked)}`} spot={spot} width={width} onSize={onSpotSize}>
+            <KeyRequest
+              key={requestFormKey(asked)}
+              request={{ ...asked, app_paused: requestAppPaused(keysQuery.data?.keys, asked) }}
+              lockSet={lockSet}
+              names={names}
+              onAnswered={refresh}
+              onStale={refresh}
+            />
+          </KeySpotCard>
+        ))}
+      </KeySpotLayer>
+    )
+  }
 
   return (
     <div className="app-key-request" ref={overlay}>
@@ -56,7 +99,7 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
           key={requestFormKey(request)}
           // Only an app's request can be for a switched-off app; this is the one place it is asked.
           request={{ ...request, app_paused: requestAppPaused(keysQuery.data?.keys, request) }}
-          lockSet={Boolean(keysQuery.data?.lock?.password_set)}
+          lockSet={lockSet}
           names={names}
           onAnswered={refresh}
           // A request answered or changed elsewhere: re-read it, so a stale card never traps the app.
@@ -71,5 +114,48 @@ export default function AppKeyRequestCard({ appId, covered = false }) {
         </KeyRequest>
       </section>
     </div>
+  )
+}
+
+/** The layer the spotted cards sit in: the canvas's box, clipped, letting every tap through but the cards'. Its width, so a card never leaves it. */
+function KeySpotLayer({ children }) {
+  const ref = useRef(null)
+  const [width, setWidth] = useState(0)
+  useEffect(() => {
+    const node = ref.current
+    if (!node) return undefined
+    const measure = () => setWidth(node.clientWidth)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  return <div className="app-key-request app-key-request--spots" ref={ref}>{width > 0 && children(width)}</div>
+}
+
+/** One card in the spot the app marked, reporting its height to the frame (0 once it goes). */
+function KeySpotCard({ spot, width, onSize, children }) {
+  const ref = useRef(null)
+  const box = keySpotCardBox(spot.rect, width)
+  const id = spot.id
+  useEffect(() => {
+    const node = ref.current
+    if (!node || !onSize) return undefined
+    let last = -1
+    const report = () => {
+      const height = Math.ceil(node.getBoundingClientRect().height)
+      if (height !== last) { last = height; onSize(id, height) }
+    }
+    report()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(report)
+    observer?.observe(node)
+    return () => { observer?.disconnect(); onSize(id, 0) }
+  }, [id, onSize])
+  return (
+    <section ref={ref} className="app-key-request__card app-key-request__card--spot"
+      style={{ top: box.top, left: box.left, width: box.width }}>
+      {children}
+    </section>
   )
 }

@@ -1,5 +1,5 @@
 import {
-  forwardRef, lazy, Suspense, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
+  forwardRef, lazy, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
   useReducer, useRef, useState,
 } from 'react'
 import { flushSync } from 'react-dom'
@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { appQueries, themeQueries } from '../../hooks/queries.js'
 import { serviceSurfaceFrameUrl } from '../../lib/serviceSurface.js'
+import { keySpotFromMessage } from '../../lib/keyRequestPlaces.js'
 import { useReachabilityPhase } from '../../hooks/useOnlineStatus.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import useImmersiveStateEcho from '../../hooks/useImmersiveStateEcho.js'
@@ -895,6 +896,27 @@ const AppCanvas = forwardRef(function AppCanvas({
   // idempotent, no side effect.
   const liveVersionRef = useRef(swap.liveVersion)
   liveVersionRef.current = swap.liveVersion
+
+  // Spots each frame marked for its key requests (runtime/keySpots.js), by
+  // frame version: a frame reports a spot once and again only when it moves,
+  // so an incoming frame's spots are kept for when it is promoted. Only the
+  // live frame's are drawn (AppKeyRequestCard), and a promotion forgets the
+  // rest. A withdrawn spot is kept with a null rect, so the frame's claim on
+  // its key outlives the element (the owner moved to another page).
+  const [keySpotsByVersion, setKeySpotsByVersion] = useState(() => new Map())
+  const postToFrameRef = useRef(null)
+  useEffect(() => {
+    setKeySpotsByVersion(current => (current.size === 0 || (current.size === 1 && current.has(swap.liveVersion))
+      ? current
+      : new Map(current.has(swap.liveVersion) ? [[swap.liveVersion, current.get(swap.liveVersion)]] : [])))
+  }, [swap.liveVersion])
+  const liveKeySpots = useMemo(
+    () => [...(keySpotsByVersion.get(swap.liveVersion)?.values() || [])],
+    [keySpotsByVersion, swap.liveVersion],
+  )
+  const postKeySpotSize = useCallback((id, height) => {
+    postToFrameRef.current?.(liveVersionRef.current, { type: 'moebius:key-spot-size', id, height })
+  }, [])
   const activeRef = useRef(active)
   activeRef.current = active
   const interactiveRef = useRef(interactive)
@@ -1000,6 +1022,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     // checks on replies plus the frame's parent-origin check on receipt.
     framesRef.current.get(v)?.contentWindow?.postMessage(message, '*')
   }
+  postToFrameRef.current = postToFrame
 
   useManagedAppFrameForwarding(framesRef, subscribeManagedAppEvents, capabilityContract)
   useAppActivityFrameForwarding(framesRef, loadedDocsRef, subscribeManagedAppEvents, appId)
@@ -1266,6 +1289,22 @@ const AppCanvas = forwardRef(function AppCanvas({
       // the payload would let any frame toggle immersive for a different
       // app. `=== true` keeps the wire contract strictly boolean (truthy
       // garbage reads as a release, the safe direction).
+      if (msg.type === 'moebius:key-spot') {
+        const spot = keySpotFromMessage(msg)
+        if (!spot) return
+        setKeySpotsByVersion(current => {
+          const next = new Map(current)
+          const spots = new Map(next.get(srcVersion) || [])
+          // A withdrawn spot stays as the frame's claim on its key (rect
+          // null): its request then waits for the page to show a spot again
+          // instead of opening the dialog (placeAppKeyRequests).
+          spots.set(spot.id, spot)
+          next.set(srcVersion, spots)
+          return next
+        })
+        return
+      }
+
       if (msg.type === 'moebius:immersive' || msg.type === 'moebius:immersive-menu') {
         const menu = msg.type === 'moebius:immersive-menu'
         if (menu && !supportsImmersiveMenu) return
@@ -2290,7 +2329,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>
-          <AppKeyRequestCard appId={appId} covered={shellCovers} />
+          <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotSize={postKeySpotSize} />
         </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP
