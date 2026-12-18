@@ -236,6 +236,47 @@ def test_accented_titles_fold_to_readable_ids_in_any_normalization():
   assert project_builders.ARTIFACT_ID_RE.fullmatch(unfoldable)
 
 
+@pytest.mark.parametrize("exit_seconds", [10, 100])
+def test_builder_deadline_includes_both_logging_and_exit(tmp_path, monkeypatch, exit_seconds):
+  from unittest.mock import AsyncMock, Mock
+
+  async def scenario():
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+
+    async def close_output(_size):
+      nonlocal elapsed
+      elapsed += 100
+      return b""
+
+    async def finish():
+      nonlocal elapsed
+      elapsed += exit_seconds
+      await asyncio.sleep(0.01)  # let the loop deliver any expired deadline
+
+    proc = Mock(returncode=0)
+    proc.stdout.read = close_output
+    proc.wait = finish
+    stop = AsyncMock()
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 180)
+    monkeypatch.setattr(project_builders, "_stop", stop)
+    build = project_builders._run_confined(
+      ["build"], script=Path("build"), root=tmp_path, env={}, log_path=tmp_path / "log",
+    )
+    if exit_seconds == 100:
+      with pytest.raises(RuntimeError, match="timed out"):
+        await build
+      stop.assert_awaited_once_with(proc)
+    else:
+      await build
+      stop.assert_not_awaited()
+
+  asyncio.run(scenario())
+
+
 def test_build_missing_source_records_error_not_500(client, auth, db):
   project = _make_project(client, auth)
   _write_file(client, auth, project, "index.html", "<h1>x</h1>")
