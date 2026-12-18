@@ -4,11 +4,18 @@
 
    Edit mode: every pick paints at once from the server's preview, and a bar
    offers Cancel or Save; leaving the page without saving puts the saved theme
-   back. "Reset to default" drops the choices and keeps the theme underneath. */
+   back. "Reset to default" drops the choices and keeps the theme underneath.
+
+   Only the latest action may paint: each pick, Cancel, Save, Reset and leaving
+   the page starts a new turn, and an answer for an older turn is dropped. The
+   saved theme is put back from the shell's own copy (the theme query), so
+   Cancel works without a request. Choices are locked while Save or Reset is
+   writing, so no pick can be lost under the answer. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { api } from '../../api/client.js'
+import { themeQueries } from '../../hooks/queries.js'
 import * as themeService from '../../lib/themeService.js'
 import './CustomizationPage.css'
 
@@ -40,9 +47,16 @@ async function body(request) {
   return data
 }
 
-async function paintSaved() {
-  const theme = await body(api.theme.get())
-  themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
+// Arrow keys move the choice within a group (wrapping), Home and End jump to
+// its ends; only the chosen option is a Tab stop.
+function radioKeys(event, values, index, choose) {
+  const last = values.length - 1
+  const to = { ArrowRight: index + 1, ArrowDown: index + 1, ArrowLeft: index - 1, ArrowUp: index - 1, Home: 0, End: last }[event.key]
+  if (to === undefined) return
+  event.preventDefault()
+  const next = to > last ? 0 : to < 0 ? last : to
+  choose(values[next])
+  event.currentTarget.parentElement?.children[next]?.focus()
 }
 
 export default function CustomizationPage({ appearanceToggle, themeMode }) {
@@ -52,10 +66,19 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   const [draft, setDraft] = useState({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const previewTurn = useRef(0)
+  const turnRef = useRef(0)
   const dirtyRef = useRef(false)
   const dirty = !same(draft, saved)
   dirtyRef.current = dirty
+  const newTurn = () => ++turnRef.current
+  const isCurrent = (turn) => turn === turnRef.current
+
+  // The saved theme, painted from the shell's own copy when it has one.
+  const restoreSaved = useCallback(async (turn) => {
+    const local = queryClient.getQueryData(themeQueries.keys.all)
+    const theme = local?.css ? local : await body(api.theme.get())
+    if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
+  }, [queryClient])
 
   useEffect(() => {
     let live = true
@@ -68,25 +91,27 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
     return () => { live = false }
   }, [])
 
-  // Leaving the page with an unsaved preview puts the saved theme back.
+  // Leaving the page drops any preview still on its way and, with an
+  // unsaved preview showing, puts the saved theme back.
   useEffect(() => () => {
-    if (dirtyRef.current) paintSaved().catch(() => {})
-  }, [])
+    const turn = ++turnRef.current
+    if (dirtyRef.current) restoreSaved(turn).catch(() => {})
+  }, [restoreSaved])
 
   const preview = useCallback(async (next) => {
-    const turn = ++previewTurn.current
+    const turn = ++turnRef.current
     setError('')
     try {
       if (same(next, saved)) {
-        await paintSaved()
+        await restoreSaved(turn)
         return
       }
       const theme = await body(api.theme.previewCustomization(next))
-      if (turn === previewTurn.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
+      if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
     } catch (err) {
-      if (turn === previewTurn.current) setError(err?.detail || 'Could not show this change.')
+      if (turn === turnRef.current) setError(err?.detail || 'Could not show this change.')
     }
-  }, [saved])
+  }, [saved, restoreSaved])
 
   // The light/dark switch repaints the saved theme; show the draft again in the new mode.
   const modeRef = useRef(themeMode)
@@ -97,12 +122,14 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   }, [themeMode, draft, preview])
 
   function pick(change) {
+    if (busy) return
     const next = { ...draft, ...change }
     setDraft(next)
     preview(next)
   }
 
   async function save() {
+    newTurn()
     setBusy(true)
     setError('')
     try {
@@ -118,16 +145,25 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   }
 
   async function cancel() {
-    previewTurn.current++
+    const turn = newTurn()
+    const draftBefore = draft
     setDraft(saved)
     setError('')
-    await paintSaved().catch(() => {})
+    try {
+      await restoreSaved(turn)
+    } catch {
+      // The preview is still painted: keep it as the draft so the bar stays.
+      if (isCurrent(turn)) {
+        setDraft(draftBefore)
+        setError('Could not put the saved look back. Check your connection and try again.')
+      }
+    }
   }
 
   async function reset() {
+    newTurn()
     setBusy(true)
     setError('')
-    previewTurn.current++
     try {
       const theme = await body(api.theme.resetCustomization())
       await themeService.adoptSavedTheme(queryClient, theme)
@@ -142,6 +178,9 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
 
   const accent = draft.accent || ''
   const hasSaved = !same(saved, {})
+  const locked = !choices || busy
+  const accentValues = ['', ...(choices?.accents || []).map(({ value }) => value)]
+  const pickAccent = (value) => pick({ accent: value })
 
   return (
     <div className="customize">
@@ -171,21 +210,26 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
             type="button"
             role="radio"
             aria-checked={!accent}
+            tabIndex={!accent ? 0 : -1}
             className="customize__swatch customize__swatch--theme"
-            onClick={() => pick({ accent: '' })}
-            disabled={!choices}
+            onClick={() => pickAccent('')}
+            onKeyDown={(event) => radioKeys(event, accentValues, 0, pickAccent)}
+            disabled={locked}
           >
             <span className="customize__dot customize__dot--theme" aria-hidden="true" />
             <span className="customize__swatch-label">Theme</span>
           </button>
-          {(choices?.accents || []).map(({ value, label }) => (
+          {(choices?.accents || []).map(({ value, label }, index) => (
             <button
               key={value}
               type="button"
               role="radio"
               aria-checked={accent === value}
+              tabIndex={accent === value ? 0 : -1}
               className="customize__swatch"
-              onClick={() => pick({ accent: value })}
+              onClick={() => pickAccent(value)}
+              onKeyDown={(event) => radioKeys(event, accentValues, index + 1, pickAccent)}
+              disabled={locked}
             >
               <span className="customize__dot" style={{ background: value }} aria-hidden="true" />
               <span className="customize__swatch-label">{label}</span>
@@ -197,6 +241,8 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
       {GROUPS.map((group) => {
         const current = draft[group.key] || groupDefault(group)
         const titleId = `customize-${group.key}-title`
+        const values = choices?.[group.key] || group.values
+        const choose = (value) => pick({ [group.key]: value })
         return (
           <section key={group.key} className="settings-group" aria-labelledby={titleId}>
             <div className="settings-group__head">
@@ -206,15 +252,17 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
               </div>
             </div>
             <div className="customize__seg" role="radiogroup" aria-labelledby={titleId}>
-              {(choices?.[group.key] || group.values).map((value) => (
+              {values.map((value, index) => (
                 <button
                   key={value}
                   type="button"
                   role="radio"
                   aria-checked={current === value}
+                  tabIndex={current === value ? 0 : -1}
                   className={`customize__seg-option${current === value ? ' customize__seg-option--active' : ''}`}
-                  onClick={() => pick({ [group.key]: value })}
-                  disabled={!choices}
+                  onClick={() => choose(value)}
+                  onKeyDown={(event) => radioKeys(event, values, index, choose)}
+                  disabled={locked}
                 >
                   {group.labels[value] || value}
                 </button>

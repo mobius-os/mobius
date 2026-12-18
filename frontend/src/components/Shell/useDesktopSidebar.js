@@ -131,11 +131,19 @@ export default function useDesktopSidebar(storage = globalThis.localStorage) {
     writeDesktopSidebarOpen(storage, value)
   }, [storage])
 
+  // A Customization sidebar choice (saved or only previewed) changes what is
+  // shown, never what is remembered: anything but "shown" folds the sidebar
+  // without writing, and "shown" brings back the owner's own open/closed
+  // state, so Cancel on a preview restores the sidebar as it was.
+  const followPref = useCallback((pref) => {
+    setOpenState(pref === 'shown' ? readDesktopSidebarOpen(storage) : false)
+  }, [storage])
+
   const setWidth = useCallback((nextWidth) => {
     const value = clampDesktopSidebarWidth(nextWidth)
     setWidthState(value)
     writeDesktopSidebarWidth(storage, value)
   }, [storage])
 
-  return { desktop, open, setOpen, width, setWidth }
+  return { desktop, open, setOpen, followPref, width, setWidth }
 }

@@ -108,3 +108,50 @@ def test_layout_choices_become_scales_and_shell_preferences(client, auth, shared
   assert not (shared / "customization.json").exists()
   assert client.put("/api/theme/customization", headers=auth,
                     json={"sidebar": "floating"}).status_code == 422
+
+
+@pytest.mark.parametrize("saved", [
+  '{"corners": []}', '{"accent": 5}', '{"sidebar": {"x": 1}}', '["round"]', '{not json',
+])
+def test_an_unusable_saved_file_falls_back_to_the_plain_theme(client, auth, shared, saved):
+  """A damaged customization.json is ignored at the read boundary: the theme,
+  its settings page and the web manifest (an effective-theme consumer) still load."""
+  from app.main import _resolve_static_dir
+  (shared / "customization.json").write_text(saved)
+  assert theme_custom.read(os.environ["DATA_DIR"]) == {}
+  res = client.get("/api/theme", headers=auth)
+  assert res.status_code == 200, res.text
+  assert "Möbius customization" not in res.json()["css"]
+  page = client.get("/api/theme/customization", headers=auth)
+  assert page.status_code == 200, page.text
+  assert page.json()["customization"] == {}
+  manifest_path = _resolve_static_dir() / "manifest.webmanifest"
+  created = not manifest_path.is_file()
+  if created:
+    manifest_path.write_text('{"name":"Mobius"}', encoding="utf-8")
+  try:
+    assert client.get("/manifest.webmanifest").status_code == 200
+  finally:
+    if created:
+      manifest_path.unlink()
+
+
+@pytest.mark.parametrize("mode", ["dark", "light"])
+@pytest.mark.parametrize("accent", list(theme_custom.ACCENTS))
+def test_status_fills_keep_their_own_label_under_any_offered_accent(client, auth, shared, mode, accent):
+  """A light accent turns --accent-fg dark; danger and green buttons keep the
+  label their fill was derived for, at 4.5:1 or better."""
+  from app import theme
+  (shared / "theme-mode").write_text(mode)
+  css = client.post("/api/theme/customization/preview", headers=auth,
+                    json={"accent": accent}).json()["css"]
+  rule = css[css.index("Möbius customization"):]
+
+  def last(name, text):
+    return text.rsplit(f"{name}:", 1)[1].split(";")[0].strip()
+
+  for status in ("danger", "green"):
+    label = theme._parse_css_rgb(last(f"--{status}-fg", rule))
+    fill = theme._parse_css_rgb(last(f"--{status}-fill", css))
+    assert label and fill, (status, rule)
+    assert theme._rgb_contrast(label, fill) >= 4.5, (status, accent, mode)

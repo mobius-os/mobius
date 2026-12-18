@@ -59,6 +59,9 @@ _CHOICE_KEYS = {
 
 _HEX_RE = re.compile(r"#[0-9a-f]{6}")
 _ACCENT_ROLES = ("--accent-text", "--accent-fill", "--accent-fill-hover", "--accent-fg")
+# Status fills keep the label the theme paired them with: a light accent turns
+# --accent-fg dark, which must not reach a danger or green button.
+_STATUS_FG = ("--danger-fg", "--green-fg")
 # Specificity above a theme's own strengthened `:root:root:root:root` variable blocks.
 _SELECTOR = ":root:root:root:root:root"
 FILE_NAME = "customization.json"
@@ -73,12 +76,22 @@ def path(data_dir: str) -> Path:
 
 
 def clean(values: dict | None) -> dict:
-  """Only the known keys, each checked; a missing or default value is left out."""
+  """Only the known keys, each checked; a missing or default value is left out.
+
+  Also the boundary for the saved file, which may hold anything: a value that
+  is not one of the offered strings raises InvalidCustomization, never a
+  TypeError, so `read` can fall back.
+  """
   values = values or {}
+  if not isinstance(values, dict):
+    raise InvalidCustomization("Customization must be a set of choices.")
+  for key in ("accent", "corners", *_CHOICE_KEYS):
+    if values.get(key) is not None and not isinstance(values[key], str):
+      raise InvalidCustomization("Pick one of the offered choices.")
   out = {}
   accent = values.get("accent")
   if accent not in (None, ""):
-    accent = str(accent).strip().lower()
+    accent = accent.strip().lower()
     if not _HEX_RE.fullmatch(accent):
       raise InvalidCustomization("Pick one of the accent colours.")
     out["accent"] = accent
@@ -98,10 +111,14 @@ def clean(values: dict | None) -> dict:
 
 
 def read(data_dir: str) -> dict:
-  """The saved choices, or {} when there are none or the file is unusable."""
+  """The saved choices, or {} when there are none or the file is unusable.
+
+  InvalidCustomization and JSONDecodeError are both ValueErrors, so a damaged
+  file never stops the theme or the web manifest from being served.
+  """
   try:
     return clean(json.loads(path(data_dir).read_text(encoding="utf-8")))
-  except (OSError, ValueError, AttributeError):
+  except (OSError, ValueError):
     return {}
 
 
@@ -132,8 +149,13 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
   accent = values.get("accent")
   if accent:
     scanned = theme._scan_theme_css(owner_css)
-    declared = {k: v for k, v in (scanned[0] if scanned else {}).items()
-                if not k.startswith("--accent")}
+    own = scanned[0] if scanned else {}
+    declared = {k: v for k, v in own.items() if not k.startswith("--accent")}
+    # The label the theme's own status fills were derived for, before the
+    # owner's accent changes --accent-fg. Written as hex only: the owner's own
+    # text never enters this rule.
+    own_fg = theme._parse_css_rgb(own.get("--accent-fg", ""))
+    status_fg = theme._to_hex(own_fg) if own_fg else theme.theme_role_vars(own, mode)["--accent-fg"]
     declared["--accent"] = accent
     roles = theme.theme_role_vars(declared, mode)
     lines += [
@@ -142,6 +164,7 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
       f"--accent-dim: color-mix(in srgb, {accent} 14%, transparent)",
     ]
     lines += [f"{name}: {roles[name]}" for name in _ACCENT_ROLES if name in roles]
+    lines += [f"{name}: {status_fg}" for name in _STATUS_FG]
   lines += [f"{name}: {value}" for name, value in CORNERS.get(values.get("corners"), {}).items()]
   if values.get("text") in TEXT_SCALE:
     lines.append(f"--m-chat-text-scale: {TEXT_SCALE[values['text']]}")

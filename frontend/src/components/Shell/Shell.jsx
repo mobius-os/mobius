@@ -343,6 +343,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     desktop: desktopSidebarMode,
     open: desktopSidebarOpen,
     setOpen: setDesktopSidebarOpen,
+    followPref: followDesktopSidebarPref,
     width: desktopSidebarWidth,
     setWidth: setDesktopSidebarWidth,
   } = useDesktopSidebar(workspaceStorage)
@@ -473,14 +474,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     const h = Math.round(el.clientHeight)
     primeContentRect({ w, h })
   }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect, railless])
-  // A new sidebar choice other than "shown" folds the sidebar away now.
+  // A new sidebar choice (saved or previewed) folds the sidebar away, or for
+  // "shown" brings back the remembered open/closed state; it never writes it.
   const sidebarPrefRef = useRef(sidebarPref)
   useEffect(() => {
     if (sidebarPrefRef.current === sidebarPref) return
     sidebarPrefRef.current = sidebarPref
     setSidebarPeek(false)
-    if (sidebarPref !== 'shown' && desktopSidebarOpen) setDesktopSidebarOpen(false)
-  }, [sidebarPref, desktopSidebarOpen, setDesktopSidebarOpen])
+    followDesktopSidebarPref(sidebarPref)
+  }, [sidebarPref, followDesktopSidebarPref])
   // The peek closes when the pointer leaves it, on a press outside it, or Escape.
   useEffect(() => {
     if (!peekActive) return undefined
