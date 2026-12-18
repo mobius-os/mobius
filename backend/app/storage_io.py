@@ -132,16 +132,21 @@ def require_parent_folders(target: Path) -> None:
 
 
 def path_identity(path: Path) -> str:
-  """An opaque name for the file or folder at ``path`` now, not for the path.
-
-  A rename keeps it; anything else put at the path has another, and so does
-  a file a save replaced. A move confirmed after a question carries it back
+  """An opaque name for the item at ``path`` as it is now: this file or
+  folder, unchanged. A move confirmed after a question carries it back
   (``require_same_source``), so the confirmation moves only the item the
-  person was asked about.
+  person was asked about, as it was then.
+
+  Its inode alone would not do: the filesystem gives a freed inode to a new
+  file or folder, so a save that replaced the file, or a folder removed and
+  made again, could come back with the same one. The change time (set by
+  the system on every write, rename or new entry inside a folder, and never
+  by a caller) tells them apart; an item changed in any way, even renamed
+  away and back, asks again.
   """
   found = os.lstat(path)
   kind = stat.S_IFMT(found.st_mode)
-  return hashlib.sha256(f"{found.st_dev}:{found.st_ino}:{kind}".encode()).hexdigest()[:32]
+  return hashlib.sha256(f"{found.st_dev}:{found.st_ino}:{kind}:{found.st_ctime_ns}".encode()).hexdigest()[:32]
 
 
 class ParentFolderMissing(FileNotFoundError):
