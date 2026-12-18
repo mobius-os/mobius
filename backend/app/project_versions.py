@@ -113,7 +113,7 @@ def _project_lock(project_id: str, *, exclusive: bool) -> Iterator[Path]:
 def keep(project_id: str, content: bytes) -> str:
   """Keep one version durably and return its revision.
 
-  Idempotent: an existing blob only has its kept time refreshed. Raises
+  Idempotent: refresh a good copy's kept time; replace a damaged one. Raises
   ``OverflowError`` for content larger than the file API accepts and
   ``OSError`` when the store cannot be written; callers that keep before
   writing therefore fail before changing anything."""
@@ -122,7 +122,8 @@ def keep(project_id: str, content: bytes) -> str:
   revision = revision_of(content)
   blob = _blob_path(project_id, revision)
   with _project_lock(project_id, exclusive=False):
-    if blob.is_file():
+    # Merely finding the file does not mean a rollback can read it.
+    if blob.is_file() and read(project_id, revision) is not None:
       os.utime(blob)
       return revision
     # atomic_write fsyncs the file before its rename; the folder fsync makes

@@ -311,6 +311,26 @@ def test_a_damaged_kept_version_is_never_served_as_the_version_it_names(client, 
   assert project_versions.read(project_id, revision) is None
 
 
+@pytest.mark.parametrize("damage", ["truncated", "wrong content"])
+def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeypatch, damage):
+  import zlib
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  revision = _save(client, auth, project_id, "notes.txt", "old\n", None)
+  blob = project_versions._blob_path(project_id, revision)
+  blob.write_bytes(blob.read_bytes()[:-2] if damage == "truncated" else zlib.compress(b"other\n"))
+  assert project_versions.read(project_id, revision) is None
+
+  def fail_record(*args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail_record)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("notes.txt", b"new\n", revision))
+  assert (root / "notes.txt").read_bytes() == b"old\n"
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
 def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "named\n")
   orphan_old = project_versions.keep(project_id, b"orphan old\n")
