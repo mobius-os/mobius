@@ -249,6 +249,39 @@ def test_refresh_malformed_override_falls_back_to_defaults(skills_dir, monkeypat
   assert len(seen) == len(ci.normalize_sources(ci.CATALOG_SOURCES))
 
 
+def test_overlapping_refreshes_share_the_fresh_result_then_apply_changed_sources(
+  skills_dir, monkeypatch,
+):
+  scanned = []
+  changed = {**_SRC, "repo": "o/updated"}
+
+  async def scenario():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def scan(client, source):
+      scanned.append(source["repo"])
+      if len(scanned) == 1:
+        started.set()
+        await release.wait()
+      return {"source": source, "skills": [], "error": None}
+
+    monkeypatch.setattr(ci, "_scan_source", scan)
+    first = asyncio.create_task(ci.refresh(sources=[_SRC]))
+    await started.wait()
+    again = asyncio.create_task(ci.refresh(sources=[_SRC]))
+    updated = asyncio.create_task(ci.refresh(sources=[changed]))
+    # Queue both requests before letting the original scan finish.
+    release.set()
+    return await asyncio.gather(first, again, updated)
+
+  results = asyncio.run(scenario())
+  target = skills_dir / ci.INDEX_FILENAME
+  assert ci.is_fresh(target, ci.source_fingerprint([changed]))
+  assert scanned == ["o/r", "o/updated"]
+  assert [r["refreshed"] for r in results] == [True, False, True]
+
+
 def test_refresh_survives_a_failing_source(skills_dir, monkeypatch):
   async def explode(client, url, max_bytes, _hops=0):
     raise RuntimeError("github down")

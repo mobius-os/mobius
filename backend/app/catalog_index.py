@@ -57,6 +57,7 @@ CATALOG_SOURCES: list[dict] = [
 _MAX_SOURCES = 12
 _MAX_SKILLS_PER_SOURCE = 500
 _FETCH_CONCURRENCY = 8
+_refresh_lock = asyncio.Lock()
 _DESC_MAX_CHARS = 160
 
 # Same field shapes the installer accepts (routes/skills.py).
@@ -278,6 +279,13 @@ async def refresh(force: bool = False, sources: list[dict] | None = None) -> dic
   the freshness gate skipped the scan.
   """
   src_list = normalize_sources(sources) or normalize_sources(CATALOG_SOURCES)
+  # All source lists share one output file. Check freshness inside the lock
+  # so simultaneous opens share a scan and later source changes win.
+  async with _refresh_lock:
+    return await _refresh_index(src_list, force)
+
+
+async def _refresh_index(src_list: list[dict], force: bool) -> dict:
   fingerprint = source_fingerprint(src_list)
   target = index_path()
   if not force and is_fresh(target, fingerprint):
