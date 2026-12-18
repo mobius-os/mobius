@@ -1,11 +1,10 @@
-/* The setup link a model row's provider logo offers (ui/ModelOption `setup`). */
 import { providerSetupTarget } from './providerRegistry.jsx'
 
 /**
- * The setup link a provider's logo offers in the model picker, or null when
- * this host cannot open it (an embedded chat passes neither handler). A
- * built-in opens its Settings page; an app provider opens its app, where it
- * is connected.
+ * The setup link a provider's logo offers in a model row (ui/ModelOption
+ * `setup`), or null when this host cannot open it (an embedded chat passes
+ * neither handler). A built-in opens its Settings page; an app provider opens
+ * its app, where it is connected.
  */
 export function providerSetupLink(providerId, label, { onOpenProviderSettings, onOpenProviderApp } = {}) {
   const target = providerSetupTarget(providerId)

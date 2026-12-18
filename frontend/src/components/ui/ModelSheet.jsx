@@ -7,12 +7,18 @@ import ModelOption from './ModelOption.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './ModelSheet.css'
 
+// The "none" row's mark, in the logo's place.
+function NoneMark() {
+  return <span aria-hidden="true">—</span>
+}
+
 /**
  * Bottom-sheet model picker shared by Settings (background agents) and
- * the Setup wizard. Its rows are the chat picker's (ModelOption), so a model
- * reads the same wherever it is chosen. Replaces the native `<select>` those surfaces used
+ * the Setup wizard. Replaces the native `<select>` those surfaces used
  * to render, so the model list looks and orders identically on every
- * device instead of deferring to the OS picker wheel.
+ * device instead of deferring to the OS picker wheel. Each row is the chat
+ * picker's own (ModelOption), so a model reads the same wherever it is
+ * chosen.
  *
  * Dumb by design: the caller resolves `groups` (each
  * `{ key, label, Logo, models: [{ id, name }] }`, already ordered) so
@@ -32,11 +38,6 @@ import './ModelSheet.css'
  * a model pick so the owner can set effort in the same interaction;
  * without it, picking a model closes the sheet as before.
  */
-// The "none" row's mark, in the logo's place.
-function NoneMark() {
-  return <span aria-hidden="true">—</span>
-}
-
 export default function ModelSheet({
   open,
   onClose,
