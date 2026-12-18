@@ -10,7 +10,8 @@
    entry is pushed again. Explicit steps (the menu button, the drawer's own
    Back buttons) only change the level, and the entry is released once none is
    left. A wide screen keeps its sidebar in view, so widening releases the
-   entry without changing the level, and nothing is pushed while wide. */
+   entry without changing the level (with Settings or the finder above it, the
+   shell steps over it later), and nothing is pushed while wide. */
 import { useEffect, useRef } from 'react'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 

@@ -32,7 +32,8 @@ export function HistoryDismissProvider({
 /**
  * Returns the paired open/close operations for one conditionally rendered
  * surface. Opening pushes its sentinel before the surface paints; closing
- * consumes that same sentinel through the shell's navigation owner.
+ * consumes that same sentinel through the shell's navigation owner, or, with
+ * another entry above it, retires it so the Back that reaches it steps over it.
  */
 export function useHistoryDismiss(onDismiss) {
   const historyDismiss = useContext(HistoryDismissContext)

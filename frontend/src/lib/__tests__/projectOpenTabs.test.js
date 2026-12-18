@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  clearProjectOpenTabs, forgetProjectOpenTabs, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs,
+  clearProjectOpenTabs, forgetProjectOpenTabs, hasProjectPlace, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs,
 } from '../projectOpenTabs.js'
 
 function memoryStorage() {
@@ -35,6 +35,30 @@ test('a project with nothing open forgets its entry rather than keeping an empty
   rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null }, storage)
   assert.equal(storage.values.size, 0)
   assert.deepEqual(readProjectOpenTabs(key, storage), { tabs: [], activeTab: '', files: null, drawer: false })
+})
+
+test('a phone’s drawer left in front with nothing open is kept, so a reload shows the drawer again', () => {
+  const storage = memoryStorage()
+  const key = projectOpenTabsKey('project-1')
+  rememberProjectOpenTabs(key, { tabs: ['chat:7'], activeTab: 'chat:7', files: null, drawer: true }, storage)
+  rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: true }, storage)
+  const restored = readProjectOpenTabs(key, storage)
+  assert.deepEqual(restored, { tabs: [], activeTab: '', files: null, drawer: true })
+  assert.equal(hasProjectPlace(restored), true, 'a place came back, so the project does not start over')
+  assert.equal(hasProjectPlace(readProjectOpenTabs(projectOpenTabsKey('never-opened'), storage)), false)
+})
+
+test('a restore over the bound keeps the file in front, even when it was opened last', () => {
+  const storage = memoryStorage()
+  const key = projectOpenTabsKey('project-1')
+  const files = Array.from({ length: 51 }, (_, index) => `file:notes/${index + 1}.md`)
+  rememberProjectOpenTabs(key, { tabs: files, activeTab: 'file:notes/51.md', files: null }, storage)
+  const restored = readProjectOpenTabs(key, storage)
+  assert.equal(restored.tabs.length, 50, 'still bounded')
+  assert.equal(restored.activeTab, 'file:notes/51.md', 'the file in front comes back in front')
+  assert.deepEqual(restored.tabs, [...files.slice(0, 49), 'file:notes/51.md'], 'after the others, in their order')
+  rememberProjectOpenTabs(key, { tabs: files, activeTab: 'file:notes/2.md', files: null }, storage)
+  assert.deepEqual(readProjectOpenTabs(key, storage).tabs, files.slice(0, 50), 'one in front within the bound changes nothing')
 })
 
 test('a member’s copy of a project id never reads the owner’s own project of that id', () => {

@@ -139,6 +139,20 @@ test('widening an open project releases its Back step without leaving the level 
   assert.equal(history.deadBacks, 0)
 })
 
+test('widening under the finder leaves no Back step that does nothing', () => {
+  const project = openProject()
+  let finderClosed = 0
+  project.history.open(() => { finderClosed += 1 })
+  project.resize({ phone: false })
+  assert.equal(project.level(), 'screen', 'widening took no step')
+  project.history.back()
+  assert.equal(finderClosed, 1, 'the first Back closes the finder')
+  assert.deepEqual(project.history.entries, [], 'and the shell steps over the project’s released entry')
+  project.history.back()
+  assert.equal(project.history.left, 1, 'the next Back leaves the project')
+  assert.equal(project.history.deadBacks, 0)
+})
+
 test('narrowing again puts the Back step back', () => {
   const project = openProject({ phone: false })
   project.resize({ phone: true })

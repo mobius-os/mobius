@@ -631,6 +631,75 @@ test('a back gesture on a healthy engine dismisses exactly once', async () => {
   assert.equal(engine.currentKind, 'base')
 })
 
+// A surface released while another sits above it (a phone project widened
+// under its finder) cannot take its entry out of history. The Back that
+// exposes that entry must step over it, not spend a Back on no change.
+const settled = () => new Promise(resolve => setTimeout(resolve, 0))
+for (const [path, options] of [
+  ['Navigation API', {}],
+  ['popstate fallback', { navigationApi: false }],
+]) {
+  test(`${path}: Back steps over an entry closed beneath another surface, and only that entry`, async () => {
+    const engine = sessionHistory(options)
+    const { result } = await mountNavigation(engine)
+    const calls = []
+    result.current.openHistoryDismiss(() => calls.push('beneath'))
+    const released = result.current.openHistoryDismiss(() => calls.push('released'))
+    result.current.openHistoryDismiss(() => calls.push('above'))
+    const depth = engine.depth
+
+    result.current.closeHistoryDismiss(released)
+    assert.deepEqual(calls, ['released'])
+    assert.equal(engine.pendingTraversals, 0, 'the surface above keeps its entry')
+    assert.equal(engine.depth, depth)
+
+    engine.userBack()
+    assert.deepEqual(calls, ['released', 'above'], 'the first Back closes the surface above')
+    await settled()
+    engine.settle()
+    assert.equal(engine.depth, depth - 2, 'and also steps over the released entry')
+    assert.deepEqual(calls, ['released', 'above'], 'the entry beneath it is not consumed')
+
+    engine.userBack()
+    assert.deepEqual(calls, ['released', 'above', 'beneath'], 'the next Back reaches the surface beneath')
+    assert.equal(engine.currentKind, 'base')
+  })
+
+  test(`${path}: closing the surface above also steps over an entry released beneath it`, async () => {
+    const engine = sessionHistory(options)
+    const { result } = await mountNavigation(engine)
+    const calls = []
+    const released = result.current.openHistoryDismiss(() => calls.push('released'))
+    const above = result.current.openHistoryDismiss(() => calls.push('above'))
+    result.current.closeHistoryDismiss(released)
+    result.current.closeHistoryDismiss(above)
+    engine.settle()
+    await settled()
+    engine.settle()
+    assert.deepEqual(calls, ['released', 'above'])
+    assert.equal(engine.currentKind, 'base', 'no Back is left that changes nothing')
+  })
+
+  test(`${path}: a surface opened before the step over keeps its own entry`, async () => {
+    const engine = sessionHistory(options)
+    const { result } = await mountNavigation(engine)
+    const calls = []
+    const released = result.current.openHistoryDismiss(() => calls.push('released'))
+    result.current.openHistoryDismiss(() => calls.push('above'))
+    result.current.closeHistoryDismiss(released)
+    engine.userBack()
+    result.current.openHistoryDismiss(() => calls.push('newer'))
+    await settled()
+    assert.equal(engine.pendingTraversals, 0, 'the newer surface is not consumed')
+    assert.equal(engine.currentKind, 'dismissible')
+    engine.userBack()
+    assert.deepEqual(calls, ['released', 'above', 'newer'])
+    await settled()
+    engine.settle()
+    assert.equal(engine.currentKind, 'base', 'the released entry is stepped over once exposed')
+  })
+}
+
 for (const navigationApi of [true, false]) {
   test(`retained file navigation reconstructs Forward without changing transient dialogs (${navigationApi})`, async () => {
     const engine = sessionHistory({ navigationApi })

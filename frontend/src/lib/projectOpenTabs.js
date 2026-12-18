@@ -25,20 +25,33 @@ export function readProjectOpenTabs(key, storage = sessionStore()) {
   let saved
   try { saved = JSON.parse(storage?.getItem(key) || 'null') } catch { return EMPTY }
   if (!saved || typeof saved !== 'object') return EMPTY
-  const tabs = Array.isArray(saved.tabs)
-    ? [...new Set(saved.tabs.filter(id => typeof id === 'string' && TAB_ID.test(id)))].slice(0, MAX_TABS)
+  const valid = Array.isArray(saved.tabs)
+    ? [...new Set(saved.tabs.filter(id => typeof id === 'string' && TAB_ID.test(id)))]
     : []
+  // The item in front stays within the bound, in its place after the others.
+  const active = valid.includes(saved.activeTab) ? saved.activeTab : ''
+  const tabs = valid.indexOf(active) >= MAX_TABS
+    ? [...valid.slice(0, MAX_TABS - 1), active]
+    : valid.slice(0, MAX_TABS)
   return {
     tabs,
-    activeTab: tabs.includes(saved.activeTab) ? saved.activeTab : (tabs[0] || ''),
+    activeTab: active || tabs[0] || '',
     files: saved.files === 'files' || saved.files === 'changes' ? saved.files : null,
     drawer: saved.drawer === true,
   }
 }
 
+/** Whether a saved place holds anything to return to. A phone's drawer in
+ *  front with nothing open counts: a reload shows that drawer again. A place
+ *  that came back means the project was already opened in this browser tab,
+ *  so it does not start a new chat. */
+export function hasProjectPlace({ tabs, files, drawer }) {
+  return tabs.length > 0 || !!files || drawer === true
+}
+
 export function rememberProjectOpenTabs(key, { tabs, activeTab, files, drawer = false }, storage = sessionStore()) {
   try {
-    if (!tabs.length && !files) storage?.removeItem(key)
+    if (!hasProjectPlace({ tabs, files, drawer })) storage?.removeItem(key)
     else storage?.setItem(key, JSON.stringify({ tabs, activeTab, files, drawer }))
   } catch { /* storage full or disabled: a reload opens the project fresh */ }
 }

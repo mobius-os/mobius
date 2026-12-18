@@ -17,7 +17,7 @@ import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
-import { projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
+import { hasProjectPlace, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
 import { ChangesCount } from './ProjectChangeDiff.jsx'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
@@ -232,6 +232,7 @@ export default function ProjectWorkspace({
     setRequestedFile(null)
     setDrawerOpen(false)
     setFilesIn(false)
+    openedOnChatRef.current = false
   }, [project.id])
   // A file the shell asks to open (a project opened on its main file) opens as
   // its tab, and so does a chat or result it asks for, in front of a phone's
@@ -245,7 +246,8 @@ export default function ProjectWorkspace({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { if (requestedTab?.tab) showTab(requestedTab.tab) }, [requestedTab?.key])
   useEffect(() => {
-    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: !!compact && drawerOpen })
+    // Until the layout is measured, a restored drawer is still in front.
+    rememberProjectOpenTabs(openTabsKey, { tabs, activeTab, files: filesIn ? filesView : null, drawer: compact !== false && drawerOpen })
   }, [openTabsKey, tabs, activeTab, filesIn, filesView, compact, drawerOpen])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
@@ -276,11 +278,10 @@ export default function ProjectWorkspace({
   // untouched blank, or a new one. Only the focused project does: one merely
   // visible beside a focused pane (a restored split) waits until the owner
   // focuses it, and the chat opens here without moving focus. That is decided
-  // once, when it first comes to the front: a project that came back with
-  // open items, or opened on one, does not start a chat when the last one
-  // closes.
-  const openedOnChatRef = useRef(false)
-  useEffect(() => { openedOnChatRef.current = false }, [project.id])
+  // once, when it first comes to the front: a project that opened on an item
+  // does not start a chat when the last one closes, and one whose place a
+  // reload brought back (even an empty drawer) decided before the reload.
+  const openedOnChatRef = useRef(hasProjectPlace(restored))
   useEffect(() => {
     if (!inFront || openedOnChatRef.current) return
     openedOnChatRef.current = true

@@ -241,3 +241,57 @@ test('with two projects side by side, Ctrl+P opens only the focused one’s find
   history.back()
   assert.equal(finders(), 0, 'one Back returns to the workspace')
 })
+
+test('a reload after closing the last item from the drawer comes back on the empty drawer, without starting a chat', () => withSaved({ tabs: ['chat:7'], activeTab: 'chat:7', files: null }, saved => {
+  let started = 0
+  const onStartChat = () => { started += 1 }
+  const { container } = openRestored({ onStartChat })
+  click(button(container, 'Project menu'))
+  click(button(container, 'Close Plan the launch'))
+  assert.ok(drawerShown(container), 'closing from the drawer leaves the drawer open')
+  assert.deepEqual(JSON.parse(saved.get('mobius:project-open:project-1')), { tabs: [], activeTab: '', files: null, drawer: true })
+  unmountAll()
+  const reloaded = openRestored({ onStartChat })
+  assert.ok(drawerShown(reloaded.container), 'the reload shows the drawer again')
+  assert.equal(openGroup(reloaded.container), null, 'with nothing open')
+  assert.equal(started, 0, 'and starts no chat')
+}))
+
+// The shell passes `inFront` only to the focused project (workspacePlacement).
+function openFresh({ inFront, onStartChat }) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [])
+  const workspace = focused => h(ProjectWorkspace, {
+    project: PROJECT,
+    inFront: focused,
+    visible: true,
+    onStartChat,
+    chatActions: {},
+    renderChat: chatId => h('div', { className: 'test-chat' }, chatId),
+  })
+  const mounted = mount(workspace(inFront), { wrap: node => h(QueryClientProvider, { client }, node) })
+  return { ...mounted, focus: () => mounted.rerender(workspace(true)) }
+}
+
+test('a project visible beside the focused one starts no chat until it is focused', async () => {
+  let started = 0
+  const view = openFresh({ inFront: false, onStartChat: async () => { started += 1; return { id: 9 } } })
+  assert.equal(started, 0, 'it waits')
+  view.focus()
+  await act(async () => {})
+  assert.equal(started, 1, 'focused, it opens on a chat')
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['9'])
+})
+
+test('a focused project with nothing open starts one chat and shows it as its own item', async () => {
+  let started = 0
+  const view = openFresh({ inFront: true, onStartChat: async () => { started += 1; return { id: 9 } } })
+  await act(async () => {})
+  assert.equal(started, 1)
+  assert.deepEqual(view.container.querySelectorAll('.test-chat').map(node => node.textContent), ['9'], 'the chat is the project’s item in front')
+  click(button(view.container, 'Project menu'))
+  click(button(view.container, 'Close New chat'))
+  await act(async () => {})
+  assert.equal(started, 1, 'closing it starts no other')
+})
