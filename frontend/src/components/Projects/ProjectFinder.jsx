@@ -24,7 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import {
-  handOverClosedTyping, keepTypingUntilSaved, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping, textRevision,
+  handOverClosedTyping, keepTypingUntilSaved, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping, textRevision, typingHandedOver,
   typingLeftUnsaved,
 } from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
@@ -366,6 +366,8 @@ export default function ProjectFinder({
   const [pdfData, setPdfData] = useState(null)
   const [fileError, setFileError] = useState('')
   const [fileLoading, setFileLoading] = useState(false)
+  // Counts handovers the shown file waited for, to open it once each settles.
+  const [handoverSettled, setHandoverSettled] = useState(0)
   const [editing, setEditing] = useState(false)
   const [viewSelection, setViewSelection] = useState(null)
   const [highlighted, setHighlighted] = useState(null)
@@ -403,11 +405,13 @@ export default function ProjectFinder({
   // newest save of a file owns it: an older one still running (this editor's,
   // a left file's draft, typing a closed editor left) stops before writing
   // again, rejecting with `save_superseded`.
-  const persistText = useCallback(async (path, text, base, baseRevision) => {
+  // `kept`: { yieldOnClash } for typing a closed editor left
+  // (`keepTypingUntilSaved`).
+  const persistText = useCallback(async (path, text, base, baseRevision, kept = null) => {
     const typedFrom = typedFromRef.current[path] || (baseRevision ? { revision: baseRevision, text: base } : null)
     const result = await saveAsFileOwner(source.id, path, signal => (
-      saveTypedText(source, { path, text, base, baseRevision, typedFrom, signal })
-    ))
+      saveTypedText(source, { path, text, base, baseRevision, typedFrom, signal, yieldOnClash: !!kept?.yieldOnClash })
+    ), { keptTyping: !!kept })
     if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
     return result
   }, [source])
@@ -430,19 +434,20 @@ export default function ProjectFinder({
     void keepTypingUntilSaved({
       sourceId: source.id, path, typing,
       // At the path the file has now: a rename meanwhile carries the typing.
-      save: (kept, at) => persistText(at, kept.content, kept.baseline, kept.revision),
+      save: (kept, at, order) => persistText(at, kept.content, kept.baseline, kept.revision, order),
     }).then(outcome => {
       if (outcome === 'saved') void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
     })
   }, [persistText, queryClient, source])
   const keepLeftTypingRef = useRef(keepLeftTyping)
   keepLeftTypingRef.current = keepLeftTyping
-  // A closed Finder's co-edited typing still being handed over: the store
-  // owns it from the moment the Finder closes (`handOverClosedTyping`).
+  // Co-edited typing still being handed over: the store owns it from the
+  // moment the handover starts, the Finder closing or the session ending
+  // (`handOverClosedTyping`), until an open editor takes it.
   const handOverLeftTyping = useCallback(path => {
     const end = handOverClosedTyping({
       sourceId: source.id, path,
-      save: (kept, at) => persistText(at, kept.content, kept.baseline, kept.revision),
+      save: (kept, at, order) => persistText(at, kept.content, kept.baseline, kept.revision, order),
     })
     return typing => end(typing).then(outcome => {
       if (outcome === 'saved') void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
@@ -498,32 +503,39 @@ export default function ProjectFinder({
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
     if (handoff.mounted) setLivePending(false)
+    // Typing handed back unconfirmed has an owner from this moment, before
+    // anything is awaited: the handover the Finder's closing started, or one
+    // started now. The Finder may close during the wait below, and then only
+    // the store still holds the typing.
+    const unconfirmed = handoff.pending && handoff.text !== handoff.base
+    const started = handOverRef.current?.path === path ? handOverRef.current : null
+    if (started) handOverRef.current = null
+    const handOver = started || (unconfirmed ? { path, end: handOverLeftTypingRef.current(path) } : null)
+    // What the store keeps once the handover ends: nothing when an open
+    // editor took the typing, or the server confirmed it all.
+    let toKeep = null
     try {
       if (handoff.base === handoff.text && !handoff.mounted) return
       const baseRevision = await textRevision(handoff.base)
-      if (handoff.mounted && liveFileRef.current?.selected === path) {
-        setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
-        return
-      }
-      if (!handoff.pending) return
       const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
       // The Finder closed: the store keeps the typing until it saves, and
       // offers it back when the file opens again.
       if (closedRef.current) {
-        const handOver = handOverRef.current?.path === path ? handOverRef.current : null
-        if (!handOver) { keepLeftTypingRef.current(path, draft); return }
-        handOverRef.current = null
-        void handOver.end({ ...draft, typedFrom: typedFromRef.current[path] || null })
+        if (unconfirmed) toKeep = { ...draft, typedFrom: typedFromRef.current[path] || null }
         return
       }
+      if (handoff.mounted && liveFileRef.current?.selected === path) {
+        setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
+        // Held here at once, so closing before the next render keeps it.
+        const shown = liveFileRef.current
+        liveFileRef.current = { ...shown, content: handoff.text, baseline: handoff.base, revision: baseRevision, dirty: shown.editing && handoff.text !== handoff.base }
+        return
+      }
+      if (!handoff.pending) return
       setDrafts(current => ({ ...current, [path]: draft }))
       saveDraftInBackground(path, draft)
     } finally {
-      // Ended with nothing left unconfirmed.
-      if (handOverRef.current?.path === path) {
-        void handOverRef.current.end(null)
-        handOverRef.current = null
-      }
+      if (handOver) void handOver.end(toKeep)
     }
   }, [saveDraftInBackground, setDrafts])
   const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
@@ -675,14 +687,31 @@ export default function ProjectFinder({
       loadedFileRef.current = null
       return undefined
     }
-    // Typing a closed editor left here unsaved comes back like a kept draft.
+    // Typing still being handed over for this file opens with it, once
+    // handed over: typing in the file before then would be newer work made
+    // without it (lib/projectTextSave.js, `typingHandedOver`).
+    const handedOver = draftsRef.current[selected] ? null : typingHandedOver(source.id, selected)
+    if (handedOver) {
+      let waiting = true
+      loadedFileRef.current = null
+      setFileKind('none'); setContent(''); setBaseline(''); setRevision(null); setRemoteChange(null)
+      setPdfData(null); replaceObjectUrl(null); setFileError(''); setEditing(false); setFileLoading(true)
+      void handedOver.then(() => {
+        if (!waiting) return
+        setFileLoading(false)
+        setHandoverSettled(count => count + 1)
+      })
+      return () => { waiting = false }
+    }
+    // Typing a closed editor left here unsaved comes back like a kept draft;
+    // typing that waits for a choice beside a newer version, with that choice.
     const kept = draftsRef.current[selected] ? null : takeKeptTyping(source.id, selected)
     if (kept?.typedFrom) noteTypedFrom(selected, kept.typedFrom.revision, kept.typedFrom.text)
     const draft = draftsRef.current[selected] || kept
     if (draft) {
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
-      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.latest || null)
       setPdfData(null); replaceObjectUrl(null)
       loadedFileRef.current = selected
       // A restored draft is already being edited: no later plain load may
@@ -747,7 +776,7 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, noteTypedFrom])
+  }, [source, selected, handoverSettled, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, noteTypedFrom])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
   useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })

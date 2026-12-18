@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 
 import {
   handOverClosedTyping, keepTypingUntilSaved, lettingGoOfTyping, saveAsFileOwner, saveTypedText, takeInNewerText, takeKeptTyping,
-  typingLeftUnsaved,
+  typingHandedOver, typingLeftUnsaved,
 } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
@@ -461,5 +461,90 @@ test('typing kept for a file renamed meanwhile follows it to its new name', asyn
   assert.deepEqual(takeKeptTyping('project-1', 'docs/notes.md'), typing, 'offered back when the renamed file opens')
   wait.next()
   assert.equal(await outcome, 'taken')
+  assert.equal(unloadAsks(), false)
+})
+
+// A file renamed from notes.md to docs/notes.md on the server, where an
+// editor saves at the new name; the first save of typing kept for the old
+// name is held in flight until `release()`, then told of the rename.
+function renamedServer(text) {
+  const server = fakeServer('docs/notes.md', text)
+  const write = server.source.writeFile
+  const held = {}
+  server.source.writeFile = (target, ...rest) => {
+    if (target !== 'notes.md') return write(target, ...rest)
+    return new Promise(resolve => {
+      held.release = () => resolve(json({ detail: { code: 'file_revision_conflict', current_path: 'docs/notes.md' } }, 409))
+    })
+  }
+  return { server, held }
+}
+
+// Saves as ProjectFinder does for each: an editor's typing, and typing a
+// closed editor left (`keepTypingUntilSaved`), at the path it has now.
+const editorSave = (server, path, typing) => saveAsFileOwner('project-1', path, signal => saveTypedText(server.source, {
+  path, text: typing.content, base: typing.baseline, baseRevision: typing.revision, typedFrom: typing.typedFrom, signal,
+}))
+const keptSave = server => (kept, at, order) => saveAsFileOwner('project-1', at, signal => saveTypedText(server.source, {
+  path: at, text: kept.content, base: kept.baseline, baseRevision: kept.revision, typedFrom: kept.typedFrom, signal,
+  yieldOnClash: !!order?.yieldOnClash,
+}), { keptTyping: true })
+
+for (const [lines, older, newer, combined] of [
+  ['the same line', 'one older\n', 'one newer\n', null],
+  ['other lines', 'one\ntwo\n', 'one newer\n', 'one newer\ntwo\n'],
+]) {
+  test(`typing that follows a rename never writes over a newer save there (${lines})`, async () => {
+    const { server, held } = renamedServer('one\n')
+    const { typing } = leftTyping(server, 'one\n', older)
+    const outcome = keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save: keptSave(server), sleep: async () => {} })
+    await settle()
+    // The renamed file is opened (nothing kept there yet) and a newer edit saves.
+    assert.equal(takeKeptTyping('project-1', 'docs/notes.md'), null)
+    const revision = revisionOf('one\n')
+    await editorSave(server, 'docs/notes.md', { content: newer, baseline: 'one\n', revision, typedFrom: { revision, text: 'one\n' } })
+    // The old save then learns of the rename, and the typing follows it.
+    held.release()
+    if (combined) {
+      // On other lines it combines beneath the newer save.
+      assert.equal(await outcome, 'saved')
+      assert.equal(server.files['docs/notes.md'], combined)
+      return
+    }
+    // On the same lines it waits beside the newer save for a choice.
+    assert.equal(await outcome, 'kept')
+    assert.equal(server.files['docs/notes.md'], newer)
+    const kept = takeKeptTyping('project-1', 'docs/notes.md')
+    assert.equal(kept.content, older)
+    assert.deepEqual(kept.latest, { content: newer, revision: revisionOf(newer) })
+    assert.equal(unloadAsks(), false)
+  })
+}
+
+test('typing kept before an editor saved its file still wins the same lines over a save made before it', async () => {
+  // An editor's save that started before the typing was left is older: the
+  // typing replaces its lines as the newest typing, as before.
+  const server = fakeServer('notes.md', 'one\n')
+  const revision = revisionOf('one\n')
+  await editorSave(server, 'notes.md', { content: 'one earlier\n', baseline: 'one\n', revision, typedFrom: { revision, text: 'one\n' } })
+  const { typing } = leftTyping(server, 'one\n', 'one later\n')
+  assert.equal(await keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save: keptSave(server), sleep: async () => {} }), 'saved')
+  assert.equal(server.files['notes.md'], 'one later\n')
+})
+
+test('a file whose typing is still being handed over says when it has been', async () => {
+  assert.equal(typingHandedOver('project-1', 'notes.md'), null)
+  const end = handOverClosedTyping({ sourceId: 'project-1', path: 'notes.md', save: async () => {} })
+  const other = handOverClosedTyping({ sourceId: 'project-1', path: 'other.md', save: async () => {} })
+  assert.equal(typingHandedOver('project-2', 'notes.md'), null, 'another project’s file of that name does not wait')
+  let handedOver = false
+  void typingHandedOver('project-1', 'notes.md').then(() => { handedOver = true })
+  await other(null)
+  await settle()
+  assert.equal(handedOver, false, 'another file’s handover ending is not this one’s')
+  await end(null)
+  await settle()
+  assert.equal(handedOver, true)
+  assert.equal(typingHandedOver('project-1', 'notes.md'), null)
   assert.equal(unloadAsks(), false)
 })
