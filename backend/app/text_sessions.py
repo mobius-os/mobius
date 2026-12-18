@@ -312,6 +312,14 @@ def _load(project_id: str, root: Path, path: str) -> Session:
     raise SessionUnavailable("This file cannot be edited together.")
   text, style = to_session(start.decode("utf-8"))
   version, checkpoint_revision = (checkpoint.version, checkpoint.revision) if checkpoint is not None else (0, disk_revision)
+  # A checkpoint whose text is not kept (a refused one names the file it
+  # left standing, too large to keep then) no longer says which text its
+  # version stands for. The session starts one version past it, with
+  # nothing to catch up from, so every editor gets the whole text again
+  # (``pull``'s reset) and none applies typing at a stale position.
+  forget_versions = checkpoint is not None and base is None and not pending
+  if forget_versions:
+    version += 1
   authors: dict = {}
   for row_version, changes, actor_key, display_name in pending:
     text = apply_changes(text, changes)
@@ -321,7 +329,7 @@ def _load(project_id: str, root: Path, path: str) -> Session:
   session = Session(
     project_id, root, path, text, version, checkpoint_revision,
     checkpoint.version if checkpoint is not None else 0,
-    log_from=(oldest - 1) if oldest is not None else version, line_break=style,
+    log_from=version if forget_versions or oldest is None else oldest - 1, line_break=style,
   )
   session.feed_cursor = feed_cursor
   if pending:

@@ -208,8 +208,8 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
                 taken is not None and workspace_files.file_revision(taken) != write.replaces):
               raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
           if not write.deletes:
-            storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
-            landed.append(_Mutation(index))
+            written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+            landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
         with SessionLocal() as db:
           recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
           db.commit()
@@ -233,9 +233,11 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
 class _Mutation:
   """One change a landing attempt made to the project's folder: what it
   took from the write's source path (``taken``, now in the attempt's
-  folder), or else the file it wrote at the write's path."""
+  folder), or else the file it wrote at the write's path (``published``:
+  that file's device and inode)."""
   index: int
   taken: Path | None = None
+  published: tuple[int, int] | None = None
 
 
 def _takes_away(write: Write) -> bool:
@@ -267,7 +269,9 @@ def _undo(
       if mutation.taken is not None:
         restored = attempt.put_back(mutation.taken, sources[mutation.index])
       else:
-        restored = _unwrite(write, targets[mutation.index], modes[mutation.index], links[mutation.index], attempt)
+        restored = _unwrite(
+          write, targets[mutation.index], modes[mutation.index], links[mutation.index], mutation.published, attempt,
+        )
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
       restored = False
@@ -276,15 +280,25 @@ def _undo(
   return stranded
 
 
-def _unwrite(write: Write, target: Path, mode: int, link: Path | None, attempt: project_versions.Attempt) -> bool:
-  """Take back the file a failed attempt wrote, if the path still holds
-  exactly it, and put back what it replaced. A later write there (a direct
-  one) is left standing. False when an original could not go back."""
-  ours = attempt.take(target)
-  if ours is None:
-    return True  # removed since: nothing of this attempt stands there
-  if workspace_files.file_revision(ours) != project_versions.revision_of(write.content):
-    return attempt.put_back(ours, target)
+def _unwrite(
+  write: Write, target: Path, mode: int, link: Path | None, published: tuple[int, int] | None,
+  attempt: project_versions.Attempt,
+) -> bool:
+  """Take back the file a failed attempt published at ``target`` (that very
+  file, by device and inode, never another with the same bytes) and put
+  back what it replaced. Anything else there now (a direct edit since) goes
+  back and stands. True only when the path is as it was before the attempt:
+  its original back, or none to put back. False when the original could not
+  go back (something else holds the path, or no copy of it is left); it
+  then stays kept, in the store or in the attempt's folder, which the
+  caller does not discard (``RollbackIncomplete``)."""
+  here = attempt.take(target)
+  if here is not None:
+    found = os.lstat(here)
+    if (found.st_dev, found.st_ino) != published:
+      # A later edit: it stands, and the original cannot go back over it.
+      back = attempt.put_back(here, target)
+      return back and (write.moves_from is not None or write.replaces is None)
   replaced = None if write.moves_from else write.replaces
   if replaced is None:
     return True

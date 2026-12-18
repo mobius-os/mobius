@@ -49,6 +49,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 import stat
 import uuid
 from dataclasses import dataclass, replace
@@ -313,6 +314,11 @@ class FolderRemoval:
   # What the folder still holds, at most ``REMAINING_SHOWN`` paths; empty
   # when the folder is gone.
   remaining: list[str]
+  # Paths of entries put in a disposable entry's place since the scan that
+  # the delete took and could not put back: each is kept on the server
+  # (``project_versions.Attempt``) for ``UNREFERENCED_GRACE_S``, never
+  # discarded with what the delete was approved to remove.
+  stranded: list[str]
 
 
 # What a scan found at a path: (device, inode, file type). A removal acts
@@ -370,24 +376,51 @@ def _scan_folder(root: Path, folder: Path) -> _FolderScan:
   return scan
 
 
-def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) -> None:
+def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) -> list[Path]:
   """Remove the disposable entries a folder's scan found. Each is moved into
-  a private attempt (``project_versions.Attempt``) and removed only when it
-  is the object scanned; anything put in its place since goes back and
-  stays (the folder delete then reports what remains)."""
+  a private attempt (``project_versions.Attempt``); from then on the attempt
+  holds it, and settles it by an explicit outcome. The object scanned is
+  owned and removed. Anything put in its place since goes back and stays
+  (the folder delete then reports what remains); one that cannot go back,
+  because something took the path again or the move failed, is stranded:
+  it stays in the attempt, which is then never discarded whole. Returns the
+  stranded entries' paths."""
   attempt = project_versions.Attempt(project_id)
-  stranded = []
+  owned: list[Path] = []
+  stranded: list[Path] = []
   for entry, identity in entries:
     try:
       taken = attempt.take(entry)
-      if taken is not None and _identity(taken) != identity and not attempt.put_back(taken, entry):
-        stranded.append(entry)
     except OSError:
-      continue  # it stays, and is reported as what remains
-  if stranded:
-    log.error("a folder delete could not put back %s; it stays in %s", stranded, attempt.folder)
-    return
-  attempt.discard()
+      continue  # untouched: it stays, and is reported as what remains
+    if taken is None:
+      continue
+    try:
+      scanned = _identity(taken) == identity
+    except OSError:
+      scanned = False  # not known to be the object scanned: it goes back
+    if scanned:
+      owned.append(taken)
+      continue
+    try:
+      returned = attempt.put_back(taken, entry)
+    except OSError:
+      returned = False
+    if not returned:
+      stranded.append(entry)
+  if not stranded:
+    attempt.discard()
+    return []
+  log.error("a folder delete could not put back %s; it stays in %s", stranded, attempt.folder)
+  for taken in owned:
+    try:
+      if taken.is_dir() and not taken.is_symlink():
+        shutil.rmtree(taken)
+      else:
+        taken.unlink()
+    except OSError:
+      pass  # removed with the attempt's folder by the sweep
+  return stranded
 
 
 def remove_folder(
@@ -399,7 +432,9 @@ def remove_folder(
   and the folders left empty. Anything else stays, and so does the folder
   holding it (``FolderRemoval.remaining``): a file edited since the scan
   (``_remove_files``), anything added or put in an entry's place since, or
-  an entry that could not be removed. A member's delete of a folder holding
+  an entry that could not be removed. Something put in a disposable entry's
+  place that could not be put back is kept, never discarded, and named
+  (``FolderRemoval.stranded``). A member's delete of a folder holding
   a file too large to keep (``project_writes.TooLargeToKeep``), even one
   that grew so since the scan, or more than ``MEMBER_FOLDER_DELETE_MAX``
   files (``TooManyToKeep``) removes nothing.
@@ -420,13 +455,15 @@ def remove_folder(
       path=file_path, content=None, base_revision=revision, expected_revision=revision, check_expected=True,
     ))
   outcomes = _remove_files(project_id, root, changes, actor_key, display_name)
-  _remove_disposable(project_id, scan.disposable)
+  stranded = _remove_disposable(project_id, scan.disposable)
   for empty in reversed(scan.folders):
     try:
       empty.rmdir()
     except OSError:
       pass  # not empty: it stays, holding what it holds
-  return FolderRemoval(outcomes, _remaining(root, folder))
+  return FolderRemoval(
+    outcomes, _remaining(root, folder), [entry.relative_to(root).as_posix() for entry in stranded],
+  )
 
 
 # How many times a folder delete starts its changeset again after a file in

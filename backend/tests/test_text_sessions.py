@@ -278,6 +278,52 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_kept_and_its_typist_told(
   assert (root / "n.txt").read_bytes() == b"x" * 64
 
 
+def test_an_editor_reconnecting_after_a_refused_checkpoint_gets_the_whole_text_and_edits_it_in_place(
+  live, auth, db, monkeypatch,
+):
+  """A refused checkpoint names a file too large to keep, so once the file
+  is small again its text at that version is unknown. The session rebuilt
+  then never reuses the version for other text: an editor still at it gets
+  the whole text (a reset), its stale push is not accepted, and its next
+  edit lands where it was typed."""
+  from app import project_versions
+  from app.routes.projects import _project_root
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  client = live
+  project, _member, mo_token = _shared(client, auth)
+  root = _project_root(db.get(models.Project, project))
+  db.rollback()
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
+    assert _until(mo, "push-result")["version"] == 1
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+    (root / "n.txt").write_bytes(b"x" * 64)
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+    assert session.closed
+  # The file is small again, with other text of the same length.
+  (root / "n.txt").write_text("uno\ndos\n")
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    doc = _open(mo, mo_token)
+    assert doc["text"] == "uno\ndos\n"
+    assert doc["version"] > 1
+    # The editor that was at version 1 catches up: the whole text, not "nothing new".
+    mo.send_text(json.dumps({"type": "pull", "version": 1}))
+    reset = _until(mo, "reset")
+    assert (reset["version"], reset["text"]) == (doc["version"], "uno\ndos\n")
+    # Typing sent on top of version 1 is not taken as typed on this text.
+    _push(mo, 1, [4, [3, "DOS"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is False
+    # Rebased on the whole text, the edit lands where it was typed.
+    _push(mo, doc["version"], [4, [3, "DOS"], 1], "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    [session] = text_sessions._sessions.values()
+    client.portal.call(_checkpoint_now, session)
+  assert (root / "n.txt").read_text() == "uno\nDOS\n"
+
+
 def test_typing_refused_at_the_write_itself_is_kept_like_a_refusal_at_the_decision(live, auth, db, monkeypatch):
   """A file can grow past what can be kept after the checkpoint's decision
   and before the write keeps what it replaces: the write's own refusal keeps

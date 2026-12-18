@@ -3388,18 +3388,27 @@ async def delete_project_file(
                    "Delete smaller folders inside it, or ask the project owner to delete it. Nothing was changed.",
         "path": exc.path,
       }) from None
-    if removal.remaining:
+    if removal.remaining or removal.stranded:
       # Something in it changed or was added meanwhile, or could not be
-      # removed: that stays, and so does the folder. Only the files removed
-      # are published as removed.
+      # removed: that stays, and so does the folder. Something put in place
+      # of a dependency folder that could not be put back is kept on the
+      # server and named. Only the files removed are published as removed.
       _publish_landed(db, project.id, removal.outcomes)
       removed = sum(outcome.result == project_mutations.APPLIED for outcome in removal.outcomes)
+      held = (
+        f"it still holds {', '.join(removal.remaining)}, which changed or appeared meanwhile or could not be removed"
+        if removal.remaining else "the rest of it was removed"
+      )
+      kept = (
+        f" {', '.join(removal.stranded)} appeared meanwhile and could not be put back where it was: "
+        "it is kept on the server for 7 days."
+        if removal.stranded else ""
+      )
       raise HTTPException(status_code=409, detail={
         "code": "folder_partly_deleted",
         "message": f"{path} was only partly deleted: {removed} {'file' if removed == 1 else 'files'} in it "
-                   f"{'was' if removed == 1 else 'were'} deleted, but it still holds "
-                   f"{', '.join(removal.remaining)}, which changed or appeared meanwhile or could not be removed.",
-        "path": path, "remaining": removal.remaining, "removed": removed,
+                   f"{'was' if removed == 1 else 'were'} deleted, but {held}.{kept}",
+        "path": path, "remaining": removal.remaining, "removed": removed, "stranded": removal.stranded,
       })
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded. The
