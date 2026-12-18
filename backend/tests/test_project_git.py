@@ -635,6 +635,26 @@ def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, 
   assert "new earlier" not in diff["patch"]
 
 
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_untracked_text_stays_text_when_the_read_cuts_a_utf8_character(tmp_path, monkeypatch, cut):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_text("one\n🌿\n")
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 4 + cut)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert diff["truncated"] and not diff["binary"]
+  assert diff["changed_lines"] == [1] and "+one\n" in diff["patch"]
+  stats = project_git.project_status(tmp_path)["line_stats"]
+  assert stats["truncated"] and stats["additions"] == 1
+
+  source.write_bytes(b"one\n\xffmore")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+  source.write_bytes(b"one\n\xf0")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+
+
 def _change_rows(db, project_id: str, path: str) -> list[models.ProjectChange]:
   db.expire_all()
   return db.query(models.ProjectChange).filter_by(
