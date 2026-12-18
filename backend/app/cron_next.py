@@ -165,7 +165,13 @@ def next_fire(
       # 00:00" to an instant already behind us.
       moment = max(_start_of_next_day(local), moment + _MINUTE)
     elif local.hour not in schedule.hours:
-      moment += timedelta(minutes=60 - local.minute)
+      boundary = moment + timedelta(minutes=60 - local.minute)
+      # A clock change inside this hour can expose matching minutes before
+      # the projected boundary. Only skip the hour on a stable offset.
+      if boundary.astimezone(zone).utcoffset() == local.utcoffset():
+        moment = boundary
+      else:
+        moment += _MINUTE
     elif local.minute not in schedule.minutes:
       moment += _MINUTE
     else:
