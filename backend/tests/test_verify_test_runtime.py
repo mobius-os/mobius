@@ -975,10 +975,16 @@ def test_stable_release_offers_only_a_proven_commit_of_stable():
   promote = image_workflow.split("\n  promote-main:\n", 1)[1]
   assert "github.ref == 'refs/heads/main'" in promote.split("\n    needs:", 1)[0]
   # A stable commit is published only when the merge queue tested it as merged.
+  # The decision is stable-release.py's, per required check: the run's own
+  # conclusion also counts jobs that never hold a merge back.
   publish = image_workflow.split("\n  publish:\n", 1)[1].split("\n  host-helper-adoption:\n", 1)[0]
-  assert "if: github.ref == 'refs/heads/stable'" in publish
-  assert "runs?head_sha=$GITHUB_SHA&event=merge_group&status=success" in publish
-  assert publish.index("event=merge_group") < publish.index("docker/build-push-action")
+  tested = publish.split("      - name: Require that stable received a tested merge\n", 1)[1]
+  tested = tested.split("\n      - ", 1)[0]
+  assert "if: github.ref == 'refs/heads/stable'" in tested
+  assert "run: python3 scripts/stable-release.py tested" in tested
+  assert "status=success" not in publish
+  gate = publish.index("stable-release.py tested")
+  assert publish.index("actions/checkout") < gate < publish.index("docker/build-push-action")
   # The proof names the digest that passed, after the launcher proof.
   prove = image_workflow.split("\n  prove:\n", 1)[1].split("\n  promote-main:\n", 1)[0]
   assert "needs: [publish, host-helper-adoption]" in prove

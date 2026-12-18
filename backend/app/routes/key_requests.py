@@ -169,10 +169,9 @@ async def _save_key_card(
         raise HTTPException(
           status_code=503, detail="Could not save the key card; retry the same request.",
         ) from exc
-      # The key card bars the chat; open requests are hidden until it settles.
+      # The key card bars the chat; open requests are hidden until it settles
+      # (the card's commit publishes that).
       publish_owner_input_changed(chat_id, "question", question_id=question_id)
-      from app.chat import publish_owner_requests_changed
-      publish_owner_requests_changed(chat_id)
       return _receipt("waiting_for_owner", question_id)
 
 

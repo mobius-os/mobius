@@ -1296,7 +1296,7 @@ def _listed_chat_handoffs(db, chat_ids):
   from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import waiting_chat_ids
+  from app.owner_input_requests import owner_waiting_chat_ids
 
   parked = db.query(models.ChatRun.chat_id).filter(
     models.ChatRun.chat_id.in_(chat_ids),
@@ -1307,7 +1307,7 @@ def _listed_chat_handoffs(db, chat_ids):
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids), include_muted=True)
+    | {r.chat_id for r in parked} | owner_waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids
@@ -1329,7 +1329,7 @@ def _chat_handoff(db, chat) -> dict:
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import shows_owner_requests
+  from app.owner_input_requests import owner_waiting as shown_requests_wait
   from app.questions import owner_waiting
   if chat is None:
     return {"kind": "none", "reason": None}
@@ -1337,7 +1337,7 @@ def _chat_handoff(db, chat) -> dict:
   running = is_chat_running(chat.id)
   live = project_handoff(
     owner_input=owner_waiting(
-      chat.pending_question_id, shows_owner_requests(db, chat.id), running=running,
+      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
@@ -1810,8 +1810,14 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
   return await sheets._describe_status(ask, action, chat_approval=True)
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize) -> dict:
-  """Spend an approved card through the guarded path the owner's own button uses."""
+async def _apply_chat_action(db, principal, approval, action, body, identity, authorize,
+                             *, expected_base_sha=None) -> dict:
+  """Spend an approval through the guarded path the owner's own button uses.
+
+  `approval` is what the saved receipt names: an answered card, or a use of the
+  owner's standing grant (standing_pull_grants.py). `expected_base_sha` makes a
+  merge refuse when the target branch is no longer the tip that was reviewed.
+  """
   cwd = Path(get_settings().data_dir) / "platform"
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -1820,7 +1826,6 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       authorize()
       _parent(db, row, principal)
 
-    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
     if action == "repair-scope":
       if scope_identity(row) != identity:
         raise HTTPException(409, "The review run or its GitHub account changed. Nothing was recorded.")
@@ -1836,7 +1841,8 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
     return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
-                                               pr_job=pr_job, expected_identity=identity)
+                                               pr_job=pr_job, expected_identity=identity,
+                                               expected_base_sha=expected_base_sha)
   return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
@@ -1935,7 +1941,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if burned != 1:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  return await _apply_chat_action(db, principal, approval_id, intent.action, body,
+  approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
+  return await _apply_chat_action(db, principal, approval, intent.action, body,
                                   row.spec_json["github_identity"], authorize)
 
 
@@ -2155,7 +2162,14 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence.")
     cwd = Path(get_settings().data_dir) / "platform"
     await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    await asyncio.to_thread(reviews.assert_current_base, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+    # A receipt is evidence about the exact (head, base) its reviewer was given,
+    # so a target branch that moved meanwhile does not refuse it: refusing left
+    # no base this reviewer could ever name, because only the owning review may
+    # adopt the new one. It cannot authorize a merge of the new base: the
+    # all-clear and merge paths still prove the live tip equals the receipt's
+    # base, and an observed advance requires a fresh reviewer (given this
+    # verdict as context) before any merge.
+    moved_to = await asyncio.to_thread(reviews.moved_base_tip, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     # Serialize the final admission with Stop, not the remote preflight. A
     # reviewer can finish after a successful parent turn, but not after Stop.
     async with chat_queue.get_transition_lock(row.chat_id):
@@ -2182,10 +2196,14 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
         "scope": body.scope, "tests": body.tests, "tests_passed": body.tests_passed,
         "review_chat_id": principal.chat_id, "review_run_id": principal.run_id,
         "delegation_id": child.id}
+      moved = {} if moved_to is None else {"base_moved": (
+        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
+        "needs a fresh independent review against it.")}
       if existing:
         if any(existing[k] != receipt[k] for k in receipt if k != "id"):
           raise HTTPException(409, "This independent review execution already recorded different evidence.")
-        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row)}
+        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row), **moved}
       if any(r.get("delegation_id") == child.id and r.get("head_sha") == body.head_sha
              and r.get("base_sha") == body.reviewed_base_sha for r in receipts):
         raise HTTPException(409, "This reviewer delegation already reported on this head and base. "
@@ -2195,7 +2213,7 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
-      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row)}
+      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
 class RepairCheckout(PullIdentity):
@@ -2593,7 +2611,7 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       raise HTTPException(409, "The repair or its target branch changed since it was proposed. Nothing was pushed. "
                                "Discard it, or ask the agent to rebuild it on the current base: "
                                "its new proposal replaces this one.")
-    decided = {"pushed_by": "chat", "chat_approval": approval} if approval else {"pushed_by": "owner"}
+    decided = {"pushed_by": approval["source"], "chat_approval": approval} if approval else {"pushed_by": "owner"}
     receipt = {**attempt, **validation, "state": "pushing", **decided, "decided_at": reviews.utc_now_iso()}
     return await repair_actions.publish_attempt(db, row, target, validation, receipt, owner,
       gh=_gh, cwd=cwd, authorize=owner.authorize)
@@ -2602,9 +2620,10 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 def _repair_resume_note(target, attempt) -> str:
   pr = f"{target['repo']}#{target['number']}"
   return {
-    "pushed": (f"The owner pushed your repair of {pr}; its head is now {attempt['head_sha'][:12]}. Start a fresh "
-               "independent review of that exact head through /reviewers before reporting. Never merge or mark it "
-               "ready for review without the owner's own tap or their approval card for that exact action."),
+    "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
+               f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
+               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap, "
+               "their approval card for that exact action, or their standing approval where it covers it."),
     "push_unknown": (f"The owner pushed your repair of {pr}, but GitHub did not confirm it. Do not push again: "
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "

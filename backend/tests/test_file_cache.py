@@ -259,3 +259,25 @@ def test_periodic_release_claims_no_drop_when_the_counter_only_grew(
   monkeypatch.setattr(file_cache, "reclaim_background_work_cache", lambda _path: None)
 
   assert file_cache.reclaim_accumulated_cache(tmp_path)["observed_drop_bytes"] == 0
+
+
+def test_resident_bytes_counts_the_pages_a_freshly_written_file_holds(tmp_path):
+  whole_pages = tmp_path / "whole.bin"
+  whole_pages.write_bytes(b"x" * (3 * mmap.PAGESIZE))
+  partial_page = tmp_path / "partial.bin"
+  partial_page.write_bytes(b"x" * (mmap.PAGESIZE + 10))
+
+  assert file_cache.resident_bytes(whole_pages) == 3 * mmap.PAGESIZE
+  assert file_cache.resident_bytes(partial_page) == mmap.PAGESIZE + 10  # never past the file
+
+
+def test_resident_bytes_is_zero_for_an_empty_file_and_unknown_for_anything_else(tmp_path):
+  empty = tmp_path / "empty.bin"
+  empty.write_bytes(b"")
+  link = tmp_path / "link.bin"
+  link.symlink_to(empty)
+
+  assert file_cache.resident_bytes(empty) == 0
+  assert file_cache.resident_bytes(tmp_path / "missing.bin") is None
+  assert file_cache.resident_bytes(link) is None
+  assert file_cache.resident_bytes(tmp_path) is None

@@ -5,12 +5,28 @@ import { assistantAnchorKey, messageKey } from '../../lib/chatDetailCache.js'
 import { assistantReplyRoot, isHiddenReplyCarrier, projectSteerContinuationMessage, projectSteerPrefixMessage } from './steerContinuity.js'
 import { splitSteerMarkdown } from './markdown/steerMarkdownRange.js'
 
+/** A row key no other row in this render uses. Two rows with one React key
+ * are not reconciled: React keeps the stale node and adds another copy of the
+ * row on every render until the list remounts. */
+function uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }) {
+  if (row.index === activeIndex && activeKey) return activeKey
+  const ownKey = messageKey(row.message, offset + row.index)
+  const preferred = displayKeys.get(row.message.id) || ownKey
+  let key = usedKeys.has(preferred) ? ownKey : preferred
+  if (usedKeys.has(key)) key = `${ownKey}:${offset + row.index}`
+  usedKeys.add(key)
+  return key
+}
+
 /** Groups retain every source row/index, including the invisible delivery carriers.
  * Only a committed hidden steer can connect two explicit same-run identities. */
 const EMPTY_NOTES = Object.freeze([])
 
 export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), activeIndex = -1, activeKey, displayKeys = new Map(), previousGroups = null } = {}) {
   const groups = new Map()
+  // The active row keeps its scroll-anchor key; any other row that would
+  // repeat a key falls back to its own identity.
+  const usedKeys = new Set(activeIndex >= 0 && activeKey ? [activeKey] : [])
   const previousByKey = new Map()
   if (previousGroups) {
     for (const old of previousGroups.values()) previousByKey.set(old.rows[0].key, old)
@@ -41,8 +57,7 @@ export function assistantReplyGroups(messages, { offset = 0, slots = new Map(), 
     const lastVisibleIndex = rows.findLast(row => !row.message.hidden)?.index ?? -1
     const keyedRows = rows.map(row => ({
       ...row,
-      key: row.index === activeIndex && activeKey ? activeKey
-        : displayKeys.get(row.message.id) || messageKey(row.message, offset + row.index),
+      key: uniqueRowKey(row, { offset, activeIndex, activeKey, displayKeys, usedKeys }),
       anchorKey: assistantAnchorKey(offset + row.index),
     }))
     // Physical indices shift on prepend, but the persisted message and its

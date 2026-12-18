@@ -466,6 +466,31 @@ test('the caret at the end stays in view when the box shrinks or a draft is rest
   expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
 })
 
+test('a reader scroll is not undone by a caret reveal already queued for that frame', async ({ page }) => {
+  await page.setViewportSize({ width: 412, height: 915 })
+  await open(page)
+  await page.evaluate(() => window.composerFixture.replace('A restored line of the draft.\n'.repeat(40) + 'the end'))
+  await expect.poll(() => caretInView(page)).toBe(true)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  // The content grows while the caret is followed, so the composer queues a
+  // reveal for the next frame. In that same frame, before the reveal runs, the
+  // reader scrolls to the top and the box shrinks. This observer is created
+  // after the composer's, so it runs after the reveal was queued.
+  await page.evaluate(() => new Promise(resolve => {
+    const content = document.querySelector('.cm-content')
+    const observer = new ResizeObserver(() => {
+      observer.disconnect()
+      document.querySelector('.cm-scroller').scrollTop = 0
+      document.querySelector('.chat').style.setProperty('--composer-room', '400px')
+      resolve()
+    })
+    observer.observe(content)
+    content.style.minHeight = `${content.offsetHeight + 20}px`
+  }))
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await page.locator('.chat__markdown-input .cm-scroller').evaluate(element => element.scrollTop)).toBe(0)
+})
+
 test('a reader scroll down past a near-top caret survives a same-frame shrink', async ({ page }) => {
   await page.setViewportSize({ width: 412, height: 915 })
   await open(page)

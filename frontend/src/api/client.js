@@ -1007,6 +1007,18 @@ export const api = {
         apiFetch('/auth/shell-install-pass/revoke', { method: 'POST', signal, timeoutMs })
       ),
     },
+    // One-use sign-in the desktop app carries into a locally hosted
+    // workspace's fresh window. The native window can't copy a cookie into the
+    // webview the way iOS can, so the opaque pass travels in the body. The
+    // caller owns the deadline: its signal also bounds the body read, which
+    // apiFetch's own timeoutMs would not.
+    desktopSignIn: {
+      redeem: (pass, { signal } = {}) => apiFetch('/auth/desktop-sign-in/redeem', {
+        method: 'POST',
+        body: JSON.stringify({ pass }),
+        signal,
+      }),
+    },
     setup: {
       status: () => apiFetch('/auth/setup/status'),
       create: (payload) => apiFetch('/auth/setup', {
@@ -1103,10 +1115,11 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/input-requests/mute`,
       { method: 'POST', body: JSON.stringify(body) },
     ),
-    // Restart now on one restart request, at the revision shown.
-    ownerRestart: (chatId, requestId, revision) => apiFetch(
+    // Restart now on one restart request, at the revision shown; while the
+    // block is pinned, at the reply it is pinned at (`answerSiteRunId`).
+    ownerRestart: (chatId, requestId, revision, { answerSiteRunId } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/input-requests/${encodeURIComponent(requestId)}/restart`,
-      { method: 'POST', body: JSON.stringify({ revision }) },
+      { method: 'POST', body: JSON.stringify({ revision, ...(answerSiteRunId ? { answer_site_run_id: answerSiteRunId } : {}) }) },
     ),
     activity: (chatId, { before, limit = 50, ...options } = {}) => apiFetch(
       `/chats/${encodeURIComponent(chatId)}/activity?${new URLSearchParams({ limit, ...(before ? { before } : {}) })}`,

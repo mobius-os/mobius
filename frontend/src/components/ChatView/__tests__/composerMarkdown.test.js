@@ -163,3 +163,12 @@ test('ordered list labels stay readable to screen readers; bullets are decoratio
     globalThis.document = previous
   }
 })
+
+test('a line followed by a lone dash or equals stays plain text while a list is being started', () => {
+  for (const text of ['Things to check:\n-', 'Title\n===']) {
+    const spans = presentation(text)
+    assert.ok(!spans.some(span => /cm-md-heading/.test(span.class ?? '')), text)
+    assert.ok(!hidden(spans).length, text)
+  }
+  assert.ok(presentation('# Title\nbody').some(span => /cm-md-heading-1/.test(span.class ?? '')))
+})

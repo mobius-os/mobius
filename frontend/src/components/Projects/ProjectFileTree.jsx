@@ -3,6 +3,7 @@
 import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import Download from 'lucide-react/dist/esm/icons/download.mjs'
 import Ellipsis from 'lucide-react/dist/esm/icons/ellipsis.mjs'
@@ -125,6 +126,9 @@ function TreeRow({ entry, depth, open, tree }) {
   const [mode, setMode] = useState(null) // 'rename' | 'move' | null
   const [value, setValue] = useState('')
   const menuRef = useRef(null)
+  // Window-scoped by design (PaneHost.jsx): the row action menu is placed by
+  // on-screen coordinates and may extend past the pane. Resolves to the body.
+  const windowHost = useOverlayHost('window').host
   const isDir = entry.type === 'directory'
   const active = !isDir && entry.path === tree.selected
   const annotation = gitAnnotationForEntry(tree.gitChanges, entry)
@@ -249,7 +253,7 @@ function TreeRow({ entry, depth, open, tree }) {
           {artifactType && <button type="button" role="menuitem" onClick={() => { setMenu(null); tree.onBuildAs(entry.path, artifactType) }}><Hammer size={14} /> Build as {artifactType.name}</button>}
           {!tree.readOnly && <button type="button" role="menuitem" className="project-menu__danger" onClick={() => { setMenu(null); tree.onDelete(entry.path, entry) }}><Trash2 size={14} /> Delete</button>}
         </div>,
-        document.body,
+        windowHost,
       )}
     </div>
   )

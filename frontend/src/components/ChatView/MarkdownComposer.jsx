@@ -157,14 +157,20 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     // it; a scroll they made away from it, up or down, to read is respected.
     let boxHeight = view.scrollDOM.clientHeight
     let lastScrollTop = view.scrollDOM.scrollTop
-    const caretIsVisible = () => {
+    // Keep following only while the caret is in view. Reading its coordinates
+    // makes CodeMirror run its pending measurements first, among them a reveal
+    // queued before the reader's scroll; stop following before that read, or
+    // the reveal undoes the very scroll being checked.
+    const followWhileCaretVisible = () => {
+      followCaretRef.current = false
       const caret = view.coordsAtPos(view.state.selection.main.head)
-      if (!caret) return false
+      if (!caret) return
       const box = view.scrollDOM.getBoundingClientRect()
-      return caret.bottom <= box.bottom + 1 && caret.top >= box.top - 1
+      followCaretRef.current = caret.bottom <= box.bottom + 1 && caret.top >= box.top - 1
     }
-    const onScroll = () => {
+    const onScroll = event => {
       const scroller = view.scrollDOM
+      if (event.target !== scroller) return
       // Resize can move the viewport without reader input, but a reader scroll
       // and a resize can land in the same frame. A resize only clamps the
       // scroller up as the box grows and never moves it on its own while the
@@ -172,11 +178,14 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
       // whether they scrolled up to earlier text or down past the caret. The
       // caret-visibility check below then keeps following only when it holds.
       if (scroller.clientHeight === boxHeight || Math.abs(scroller.scrollTop - lastScrollTop) > 1) {
-        followCaretRef.current = caretIsVisible()
+        followWhileCaretVisible()
       }
       lastScrollTop = scroller.scrollTop
     }
-    view.scrollDOM.addEventListener('scroll', onScroll, { passive: true })
+    // Capture on the editor's root so this runs before CodeMirror's own scroll
+    // listener on the scroller, which measures at once and so would run a
+    // pending reveal before this scroll is seen.
+    view.dom.addEventListener('scroll', onScroll, { capture: true, passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null
       : new ResizeObserver(() => {
         syncComposerTallState(view.contentDOM, view.dom.offsetHeight)
@@ -185,8 +194,8 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
         // position here as well so a deliberate same-frame scroll in either
         // direction wins; a grow that merely clamps the scroller leaves the
         // caret in view, so that guard keeps the follow.
-        if (Math.abs(view.scrollDOM.scrollTop - lastScrollTop) > 1 && !caretIsVisible()) {
-          followCaretRef.current = false
+        if (followCaretRef.current && Math.abs(view.scrollDOM.scrollTop - lastScrollTop) > 1) {
+          followWhileCaretVisible()
         }
         if (height === boxHeight && !followCaretRef.current) return
         boxHeight = height
@@ -197,7 +206,7 @@ export default function MarkdownComposer({ inputRef, value, onChange, onInputInt
     // initial reveal. Follow its measured content size, not a retry timer.
     observer?.observe(view.contentDOM)
     return () => {
-      view.scrollDOM.removeEventListener('scroll', onScroll)
+      view.dom.removeEventListener('scroll', onScroll, { capture: true })
       observer?.disconnect()
       detach()
       if (inputRef.current === view.contentDOM) inputRef.current = null

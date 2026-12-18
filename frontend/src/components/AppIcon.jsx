@@ -29,7 +29,7 @@ export default function AppIcon({ item, label, className = '', size = 128 }) {
   return (
     <span
       className={`app-icon${className ? ` ${className}` : ''}${displayedUrl ? ' is-image' : ''}`}
-      style={{ '--app-color': item?.background_color || item?.theme_color || 'var(--accent)' }}
+      style={{ '--app-color': item?.background_color || item?.theme_color || 'var(--accent-fill, var(--accent))' }}
       aria-hidden="true"
     >
       <span>{appInitials(label)}</span>

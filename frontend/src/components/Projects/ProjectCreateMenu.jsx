@@ -10,6 +10,7 @@ import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
@@ -39,6 +40,8 @@ export default function ProjectCreateMenu({
   label = 'Create project',
   showLabel = false,
 }) {
+  // The New project dialog is a document-wide modal, like the drawer's install sheet.
+  const windowHost = useOverlayHost('window').host
   const [open, setOpen] = useState(false)
   const [busyKey, setBusyKey] = useState(null)
   const [error, setError] = useState('')
@@ -460,7 +463,7 @@ export default function ProjectCreateMenu({
             </div>
           </section>
         </div>,
-        document.body,
+        windowHost,
       )}
     </div>
   )

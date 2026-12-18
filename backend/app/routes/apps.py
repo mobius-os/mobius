@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session, defer
 from app import chat_writer
 from app import (
   activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
-  app_cron, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
+  app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
   settled, source_dirs, store_listing_source, workspace_files,
@@ -2973,6 +2973,9 @@ class AppBadgeRequest(BaseModel):
   # The app's state revision captured with the count. A report not newer than
   # the stored revision is stale and ignored; omit it to reset the ordering.
   revision: int | None = Field(default=None, ge=0, le=app_badge.MAX_BADGE_INTEGER)
+  # What the count means. An unknown kind is refused rather than shown under
+  # the wrong label; a Möbius from before kinds ignores the field.
+  kind: app_badge.BadgeKind = "unread"
 
 
 @router.put(
@@ -2985,7 +2988,7 @@ async def set_app_badge(
   db: Session = Depends(get_db),
   principal: Principal = Depends(get_principal_or_public_service),
 ):
-  """Report the unread count shown on the app's sidebar row (0 clears it).
+  """Report the count shown on the app's sidebar row (0 clears it).
 
   The owner or the app itself may report, including its service while
   answering a public request: unread items usually arrive that way (another
@@ -3034,7 +3037,9 @@ async def set_app_badge(
     recheck_app_identity(db, app_id, expected_nonce)
     if live_app(db, app_id, populate=True) is None:
       raise HTTPException(status_code=404, detail="App not found.")
-    report = app_badge.apply_report(db, app_id, body.count, body.revision)
+    report = app_badge.apply_report(
+      db, app_id, body.count, body.revision, body.kind,
+    )
     db.commit()
     return report
 
@@ -3044,7 +3049,8 @@ async def set_app_badge(
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "app_activity", "appId": str(app_id)})
   return {
-    "count": report.count, "revision": report.revision, "applied": report.applied,
+    "count": report.count, "revision": report.revision, "kind": report.kind,
+    "applied": report.applied,
   }
 
 
@@ -3737,6 +3743,8 @@ async def delete_app(
       resolved_source = _resolve_app_source_dir(app_source_dir)
       async with fs_locks.source_dir_lock(str(resolved_source)):
         await settled.run_settled(_drop_cron_only, resolved_source)
+      # The deleted app's schedule is not active: recovery starts a new interval.
+      cron_activation.clear_activation(app_cron.schedule_state_dir(app_id))
     except Exception:
       log.exception(
         "App %s was deleted but its source cron could not be disabled",

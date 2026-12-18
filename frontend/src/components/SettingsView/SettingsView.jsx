@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowLeft, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -32,6 +32,7 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
@@ -264,7 +265,6 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
-  previewHostRef,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -1284,8 +1284,10 @@ export default function SettingsView({
 
         <SharedFoldersSummary onOpen={() => openDetailPage(SHARED_FOLDERS_PAGE)} />
 
+        <SidebarSettings />
+
         <PlatformUpdates active={active} refreshToken={refreshToken} onOpenChat={onOpenChat}
-          previewHostRef={previewHostRef} inertBoundaryRef={settingsBoundaryRef} />
+          inertBoundaryRef={settingsBoundaryRef} />
 
         <section className="settings-group" aria-labelledby="settings-session-title">
           <div className="settings-group__head">
@@ -1294,7 +1296,8 @@ export default function SettingsView({
             </div>
           </div>
           <div className="settings-list">
-            <div className="settings-item">
+            <div className="settings-item settings-item--icon-row">
+              <span className="settings-item__icon" aria-hidden="true"><Desktop width={18} height={18} /></span>
               <span className="settings-item__body">
                 <span className="settings-item__title">{onLeaveSharedAccess ? 'Shared access' : 'This device'}</span>
                 {signOutConfirm && !signingOut && (

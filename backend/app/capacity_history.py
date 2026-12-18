@@ -7,10 +7,10 @@ forecast (rate-of-change / time-to-exhaustion), and de-duplicated alerting so a
 threshold cross does not storm the owner.
 
 Persistence is a capped JSONL ring under ``{data_dir}/logs`` with high-water
-trim — cheap, restart-durable, no schema migration. Writes are best-effort
-(swallow ``OSError``) and strictly capped, so the monitor can never amplify the
-very pressure it watches by growing an unbounded history during a disk-full
-event. ``oom_diagnostics`` reuses this same ring idiom for OOM events.
+trim (``jsonl_ring``) — cheap, restart-durable, no schema migration. Writes are
+best-effort (swallow ``OSError``) and strictly capped, so the monitor can never
+amplify the very pressure it watches by growing an unbounded history during a
+disk-full event.
 
 Alert suppression is a pure tier-transition rule: notify only when the tier
 ESCALATES (cross-down to a worse tier); the 8/5/2 GiB tier bands give inherent
@@ -24,12 +24,12 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from app.capacity import TIER_RANK
+from app.jsonl_ring import append_capped_jsonl, read_jsonl_records
 
 _HISTORY_HIGH_WATER = 2200
 _HISTORY_TRIM_TARGET = 2000
@@ -53,53 +53,14 @@ def record_sample(data_dir: str | Path, sample: dict[str, Any]) -> bool:
   ``data_free_bytes``. Returns True when the append succeeded, False on any
   OSError (the monitor keeps running regardless).
   """
-  path = _history_path(data_dir)
-  line = json.dumps(sample, separators=(",", ":"), default=str)
-  try:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-      f.write(line + "\n")
-  except OSError:
-    return False
-  # Amortized trim: only rewrite when we cross the high-water mark.
-  try:
-    if _line_count(path) > _HISTORY_HIGH_WATER:
-      _trim(path)
-  except OSError:
-    pass
-  return True
-
-
-def _line_count(path: Path) -> int:
-  with open(path, encoding="utf-8") as f:
-    return sum(1 for _ in f)
-
-
-def _trim(path: Path) -> None:
-  with open(path, encoding="utf-8") as f:
-    retained = deque(f, maxlen=_HISTORY_TRIM_TARGET)
-  staging = path.with_name(f".{path.name}.tmp")
-  with open(staging, "w", encoding="utf-8") as f:
-    f.writelines(retained)
-  os.replace(staging, path)
+  return append_capped_jsonl(
+    _history_path(data_dir), sample,
+    high_water=_HISTORY_HIGH_WATER, trim_target=_HISTORY_TRIM_TARGET,
+  )
 
 
 def load_samples(data_dir: str | Path, *, limit: int | None = None) -> list[dict]:
-  path = _history_path(data_dir)
-  samples: list[dict] = []
-  try:
-    with open(path, encoding="utf-8") as f:
-      for line in f:
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          samples.append(json.loads(line))
-        except ValueError:
-          continue
-  except OSError:
-    return []
-  return samples[-limit:] if limit else samples
+  return read_jsonl_records(_history_path(data_dir), limit=limit)
 
 
 def forecast(
