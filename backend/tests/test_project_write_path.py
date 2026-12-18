@@ -242,6 +242,36 @@ def test_an_edit_made_before_a_rename_lands_on_the_renamed_file(client, auth, db
   assert not (root / "notes.txt").exists()
 
 
+@pytest.mark.parametrize("destination", ["unrelated\n", "old\n"])
+def test_move_after_deletion_never_edits_a_taken_destination(client, auth, db, destination):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _apply(db, project_id, pm.Change("old.txt", None, base))
+  _save(client, auth, project_id, "new.txt", destination, None)
+  with pytest.raises(pm.MoveBlocked, match="new.txt"):
+    _apply(
+      db, project_id,
+      pm.Change("sibling.txt", b"other\n", None),
+      pm.Change("new.txt", b"edited\n", base, from_path="old.txt"),
+    )
+  assert (root / "new.txt").read_text() == destination
+  assert not (root / "sibling.txt").exists()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_retry_of_a_move_to_a_free_name_stays_harmless(client, auth, db, deleted):
+  project_id = _project(client, auth)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  if deleted:
+    _apply(db, project_id, pm.Change("old.txt", None, base))
+  move = pm.Change("new.txt", b"edited\n", base, from_path="old.txt")
+  _, (first,) = _apply(db, project_id, move)
+  _, (again,) = _apply(db, project_id, move)
+  assert (first.result, again.result) == (pm.APPLIED, pm.UNCHANGED)
+  assert (_root(db, project_id) / "new.txt").read_bytes() == b"edited\n"
+
+
 def test_a_repeated_change_is_harmless(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "v1\n")
   change = pm.Change(path="notes.txt", content=b"v2\n", base_revision=_rev("v1\n"))

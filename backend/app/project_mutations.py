@@ -151,13 +151,17 @@ def apply_changes(
   moved: dict[int, str] = {}
   for change in changes:
     moving = None
+    missing_source = False
     if change.from_path is not None:
       if change.content is None:
         raise ValueError("a move carries the file's content")
       # The file being moved, wherever it is now: it goes on from there.
       source = _now_at(project_id, root, replace(change, path=change.from_path))
-      if source != change.path and _exists(root, source):
-        moving = source
+      if source != change.path:
+        if _exists(root, source):
+          moving = source
+        else:
+          missing_source = True
       change = replace(change, from_path=None)
     else:
       # The file the change was made on, wherever it is now. A strict change
@@ -203,6 +207,10 @@ def apply_changes(
     if current == revision and not moving and executable == current_executable:
       plans.append((change, UNCHANGED, None))
       continue
+    # A missing source can come back at a free name. Unless this was a
+    # no-op retry above, a file already there is not the one being moved.
+    if missing_source and current is not None:
+      raise MoveBlocked(change.path)
     # The file moved on from what the change was made from (or both sides
     # created it): combine. A file removed since simply comes back.
     if current is not None and current != base and current != revision:
