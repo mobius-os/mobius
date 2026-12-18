@@ -112,11 +112,17 @@ class IgnoreRules:
         out.append("(?:.*/)?")
         index += 3
         continue
-      if pattern.startswith("**", index):
-        out.append(".*")
-        index += 2
+      if char == "*":
+        start = index
+        while index < len(pattern) and pattern[index] == "*":
+          index += 1
+        # A trailing /** covers the whole subtree. Repeated stars
+        # inside a filename, as in src/**.txt, stay in that folder.
+        subtree = (index == len(pattern) and index - start >= 2
+                   and start > 0 and pattern[start - 1] == "/")
+        out.append(".*" if subtree else "[^/]*")
         continue
-      out.append("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char))
+      out.append("[^/]" if char == "?" else re.escape(char))
       index += 1
     body = "".join(out)
     return re.compile(("^" if anchored else "^(?:.*/)?") + body + "$")
