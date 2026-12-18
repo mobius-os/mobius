@@ -377,10 +377,10 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 
 /* Assistant rows use align-items:flex-start so ordinary prose stays only as
    wide as its contents. An image-only reply has no intrinsic text width,
-   though, and a percentage-sized rail would otherwise collapse to 0px (or to
-   the width of a short lead-in sentence). Stretch only gallery-bearing reply
-   blocks so the rail can use the transcript's available width. */
-.chat__text--assistant:has(.md-image-gallery) {
+   though, and a percentage-sized rail or scene would otherwise collapse to
+   0px (or to the width of a short lead-in sentence). Stretch only gallery-
+   and scene-bearing reply blocks so they can use the transcript's width. */
+.chat__text--assistant:has(.md-image-gallery, .md-orbit) {
   align-self: stretch;
   width: 100%;
 }
@@ -645,6 +645,68 @@ ol.md-list ol.md-list ol.md-list { list-style: lower-roman; }
 @media (max-width: 32rem) {
   .md-app-card { min-height: 12rem; }
   .md-app-card__visual { height: 7.5rem; min-height: 7.5rem; }
+}
+
+.md-orbit {
+  position: relative;
+  min-width: 0;
+  margin: 0.125rem 0.5rem;
+  overflow: hidden;
+  border-radius: 0.875rem;
+  background: var(--surface);
+}
+.md-orbit canvas, .md-orbit--loading {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2 / 1;
+  min-height: 12.5rem;
+  max-height: 21rem;
+  touch-action: pan-y;
+  cursor: grab;
+}
+.md-orbit canvas:active { cursor: grabbing; }
+.md-orbit__stage:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Scene backdrops can be fixed colours, so a notice brings its own surface. */
+.md-orbit__notice {
+  margin: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+}
+.md-orbit__notice--over {
+  position: absolute;
+  inset: auto 0 0;
+}
+.md-orbit__notice button {
+  margin-left: 0.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.md-orbit--tree {
+  background: radial-gradient(ellipse at 50% 42%, #182925, #080e13 76%);
+}
+.md-orbit--ball {
+  background: radial-gradient(ellipse at 50% 38%, color-mix(in srgb, var(--accent) 10%, var(--surface)), var(--surface) 72%);
+}
+.md-orbit--tree canvas, .md-orbit--tree.md-orbit--loading {
+  height: clamp(18rem, 55svh, 33rem);
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+}
+.md-orbit--ball canvas, .md-orbit--ball.md-orbit--loading {
+  height: clamp(16rem, 45svh, 26rem);
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
 }
 
 /* Native generated pictures share Markdown's full-size viewer, not upload thumbs.
