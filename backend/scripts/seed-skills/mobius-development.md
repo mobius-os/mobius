@@ -40,6 +40,13 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   the commit holding the old copies at
   `refs/mobius/platform-set-aside/retired-<time>-<release>` (the three most
   recently retired stay).
+- **The served clone stays on `main`.** `/data/platform` is the running
+  source, and updates start only from `main`: they refuse while another branch
+  is checked out. Do branch work (contribution branches, reviews,
+  experiments) in a separate worktree (`git -C /data/platform worktree add
+  <dir> <branch>`) or the checkouts `scripts/upstream-prep.sh` and Contribute
+  create, and remove it when done. Never `git checkout` or `git switch`
+  another branch in the served clone itself.
 - **Owner-input settlement.** The chat access check and the request's exact id
   and revision (`owner_input_requests.offered`) are the authority boundary; any
   participant that can read the chat may answer a question, and only the owner

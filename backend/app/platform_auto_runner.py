@@ -162,13 +162,17 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
     return await _finish_prepared(session_factory, schedule, unfinished)
   if unfinished or status["state"] == "conflict":
     return RunResult("skipped_unfinished")
+  # With no release offered there is nothing to review: a review refuses a
+  # work branch, which neither an owed restart nor "no update" is affected by.
+  if not status["available"]:
+    if _owes_restart(status, owed_restart):
+      return RunResult(None, pending=pending_step("restart", owed_restart))
+    return RunResult("no_update")
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=target, image_digest=digest,
   )
   if not preview["available"]:
-    # Only a restart this schedule owes for an installed release is retried.
-    # Other pending work (an agent's committed edits) keeps its own restart card.
-    if status["needs_restart"] and owed_restart and owed_restart == status["installed_release_sha"]:
+    if _owes_restart(status, owed_restart):
       return RunResult(None, pending=pending_step("restart", owed_restart))
     return RunResult("no_update")
   plan = _plan(preview)
@@ -182,6 +186,15 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
   with session_factory() as db:
     result = await platform_update.apply_platform_update(db, **plan)
   return await _after_apply(session_factory, schedule, plan, result)
+
+
+def _owes_restart(status: dict, owed_restart: str | None) -> bool:
+  """Only a restart this schedule owes for an installed release is retried.
+  Other pending work (an agent's committed edits) keeps its own restart card."""
+  return bool(
+    status["needs_restart"] and owed_restart
+    and owed_restart == status["installed_release_sha"]
+  )
 
 
 async def _finish_prepared(

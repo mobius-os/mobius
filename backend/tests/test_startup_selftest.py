@@ -42,10 +42,15 @@ def test_smoke_resolves_real_provider_configuration_offline(db, tmp_path, monkey
     db.commit()
     provider_id = f"app-{app.id}"
     expected.add(provider_id)
+    # Save a bound choice without warming the registry before startup.
+    provider = providers.AppModelProvider(
+      app.id, app.capability_contract["model_provider"], install_id=app.install_id,
+    )
     settings_path = tmp_path / "shared" / "agent-settings.json"
     settings_path.parent.mkdir()
     settings_path.write_text(json.dumps({
       "provider": provider_id, "model": "smoke-model",
+      "model_installation": provider.model_installation,
       "background_agents": {"providers": [{
         "provider": provider_id, "model": "smoke-model", "enabled": True,
       }]},
