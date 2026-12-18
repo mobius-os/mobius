@@ -9,7 +9,7 @@ const model = { id: 'ft-base', label: 'Base', model_installation: 'current' }
 
 async function openChat(t, {
   savedModel = model.id, models = [model], hiddenIds = [], held = false, allowSettings = true,
-  picker = false, locked = true,
+  picker = false, locked = true, lifecycle = false,
 } = {}) {
   const page = await shell.browser.newPage()
   t.after(() => page.close())
@@ -27,6 +27,7 @@ async function openChat(t, {
   const state = { refuseSave: true, prefWrites: 0 }
   const operations = ['chat:read', 'chat:send', 'models:read']
   if (allowSettings) operations.push('chat:settings')
+  if (lifecycle) operations.push('chat:lifecycle')
   await page.route(shell.origin + '/api/**', route => {
     const req = route.request()
     const path = new URL(req.url()).pathname
@@ -50,6 +51,13 @@ async function openChat(t, {
       if (state.refuseSave) return reply({ detail: 'Save failed' }, 503)
       state.choice = req.postDataJSON()
       return reply({ ...state.choice, effective: { model: state.choice.agent_settings_json.model } })
+    }
+    if (path === '/api/chats/retained/provider-switch') {
+      if (!lifecycle) return reply({ detail: 'Handoff not permitted' }, 403)
+      state.choice = req.postDataJSON()
+      chat.provider = state.choice.provider
+      chat.agent_settings_json = state.choice.agent_settings_json
+      return reply({ protocol: 'provider-switch-v1', ...state.choice, effective: chat.agent_settings_json })
     }
     if (path === '/api/chats/retained/messages') {
       const body = req.postDataJSON()
@@ -251,10 +259,54 @@ for (const picker of [false, true]) {
   })
 }
 
-test('a switchable embed still offers other providers after a held send refusal', { skip: shell.skip }, async t => {
-  const { sendHeld, rows } = await openChat(t, { picker: true, locked: false, held: true })
+const switchable = { picker: true, locked: false, held: true, savedModel: 'retired' }
+
+test('a held send without handoff permission offers only the current provider', { skip: shell.skip }, async t => {
+  const chat = await openChat(t, { ...switchable, hiddenIds: [model.id] })
+  await chat.sendHeld.click()
+  await chat.reveal.click()
+  assert.match(await chat.rows.innerText(), /Base/)
+  await confirmThenResend(chat, model, ['queue'])
+})
+
+test('recovery can reveal hidden choices across permitted providers', { skip: shell.skip }, async t => {
+  const chat = await openChat(t, { ...switchable, lifecycle: true, hiddenIds: [model.id, 'other'] })
+  await chat.sendHeld.click()
+  await chat.reveal.click()
+  assert.equal(await chat.rows.count(), 2)
+  await confirmThenResend(chat, model, ['queue'])
+})
+
+test('an empty provider and no permission to switch leave actionable guidance', { skip: shell.skip }, async t => {
+  const { menu, rows, reveal, sendHeld, sends } = await openChat(t, { ...switchable, models: [] })
+  await sendHeld.click()
+  await menu.getByText('No models available. Open Tuning Lab to add a model.').waitFor()
+  assert.equal(await rows.count(), 0)
+  assert.equal(await reveal.count(), 0)
+  assert.equal(await sendHeld.isVisible(), true)
+  assert.deepEqual(sends, ['queue'])
+})
+
+test('a permitted handoff needs confirmation and still leaves the queue held', { skip: shell.skip }, async t => {
+  const { page, sendHeld, rows, menu, sends, state } = await openChat(t, {
+    ...switchable, lifecycle: true, hiddenIds: [model.id],
+  })
   await sendHeld.click()
   const other = rows.filter({ hasText: 'Other model' })
   await other.waitFor()
   assert.equal(await other.isEnabled(), true)
+  await other.click()
+  const confirm = menu.getByRole('button', { name: 'Switch provider' })
+  await confirm.waitFor()
+  assert.equal(state.choice, undefined)
+  await confirm.click()
+  await confirm.waitFor({ state: 'hidden' })
+  assert.equal(state.choice.provider, 'codex')
+  assert.equal(state.choice.agent_settings_json.model, 'other')
+  assert.equal(await menu.getByText('Choose a model before sending your message.').count(), 0)
+  assert.deepEqual(sends, ['queue'])
+  await page.keyboard.press('Escape')
+  await sendHeld.click()
+  await sendHeld.waitFor({ state: 'hidden' })
+  assert.deepEqual(sends, ['queue', 'queue'])
 })

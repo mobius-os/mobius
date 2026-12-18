@@ -94,6 +94,7 @@ export default function ComposerPopover({
   // flag with a `messages.some(m => m.role === 'assistant')`
   // check and passes the result down.
   hasAssistantTurns,
+  canHandoff,
   autoResumeEnabled,
   autoResumeSaving,
   autoResumeError,
@@ -138,9 +139,13 @@ export default function ComposerPopover({
     modelSelectionRequest,
     composerInputRef,
   )
-  const recoveryOnly = selectingModel && (
-    !showPicker || (embedded && chatInfo?.provider_switch_locked === true)
-  )
+  // After a reply, changing providers requires a handoff, not just a settings save.
+  let recoveryScope = null
+  if (selectingModel && (embedded || !showPicker)) {
+    const currentOnly = !showPicker || chatInfo?.provider_switch_locked
+      || (hasAssistantTurns && !canHandoff)
+    recoveryScope = currentOnly ? 'current' : 'all'
+  }
   // Each context row is offered by the chat's owner (ChatView), which leaves
   // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
@@ -482,8 +487,8 @@ export default function ComposerPopover({
                   autoResumeSaving={autoResumeSaving}
                   autoResumeError={autoResumeError}
                   onAutoResumeChange={onAutoResumeChange}
-                  recoveryOnly={recoveryOnly}
-                  onChange={recoveryOnly ? change => {
+                  recoveryScope={recoveryScope}
+                  onChange={recoveryScope ? change => {
                     onChangeChatInfo(change)
                     if (change.effective?.model) setOpen(false)
                   } : onChangeChatInfo}

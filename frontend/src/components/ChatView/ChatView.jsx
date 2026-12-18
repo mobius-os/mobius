@@ -7386,6 +7386,7 @@ export default function ChatView({
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
                 chatInfo={showPicker || canRecoverModel ? chatInfo : null}
                 showPicker={showPicker}
+                canHandoff={canCondense}
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}

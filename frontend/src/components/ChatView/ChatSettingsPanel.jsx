@@ -89,6 +89,7 @@ import {
 } from './providerSwitch.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
+  configuredProviderOrder,
   mobiusOutOfCredit,
   resolveProviderAvailability,
   visibleProviderModels,
@@ -138,7 +139,7 @@ export default function ChatSettingsPanel({
   chat,
   provider,
   effective,
-  recoveryOnly = false,
+  recoveryScope,
   hasAssistantTurns,
   autoResumeEnabled = false,
   autoResumeSaving = false,
@@ -543,10 +544,11 @@ export default function ChatSettingsPanel({
 
   // Closing the popover unmounts this panel. Revealing choices never edits preferences.
   const [revealedProvider, setRevealedProvider] = useState(null)
-  const hiddenIds = recoveryOnly && revealedProvider === provider ? null : prefs?.hidden_ids
+  const currentOnly = recoveryScope === 'current'
+  const hiddenIds = recoveryScope && revealedProvider === provider ? null : prefs?.hidden_ids
   const providerOrder = useMemo(
-    () => recoveryOnly ? [provider] : providerOrderFor(registry),
-    [recoveryOnly, provider, registry],
+    () => currentOnly ? [provider] : providerOrderFor(registry),
+    [currentOnly, provider, registry],
   )
   const selectedProvider = pendingSwitch?.provider ?? draftProvider
   const selectedModel = pendingSwitch?.model ?? draftModel
@@ -584,11 +586,16 @@ export default function ChatSettingsPanel({
   ), [providerOrder, displayedByProvider, availability.configuredProviders, draftProvider, draftModel, prefs?.recent_ids])
 
   const currentProviderConfigured = availability.configuredProviders.has(draftProvider)
-  const needsChoice = dataReady && (recoveryOnly ? currentProviderConfigured : !selectedModel)
-  const recoveryModelCount = catalogProviders(registry)?.[provider]?.length ?? 0
-  // A restored failed choice stays visible for retry, even if it is hidden.
-  const showRecoveryHelp = needsChoice && recoveryOnly && (
-    orderedRows.length === 0 || (holdingFailedSave && orderedRows.length < recoveryModelCount)
+  // A disconnected provider may retain a disabled row. Only count choices we can save.
+  const connected = configuredProviderOrder(providerOrder, availability.configuredProviders)
+  const hasVisibleChoice = connected.some(pid => displayedByProvider[pid].length > 0)
+  const hasHiddenChoices = connected.some(pid =>
+    displayedByProvider[pid].length < (catalogProviders(registry)?.[pid]?.length ?? 0),
+  )
+  const needsChoice = dataReady && (currentOnly || !selectedModel) && (!recoveryScope || hasVisibleChoice)
+  // A restored failed choice can be the only visible row. Keep alternatives reachable.
+  const showRecoveryHelp = dataReady && recoveryScope && (currentProviderConfigured || hasHiddenChoices) && (
+    !hasVisibleChoice || (holdingFailedSave && hasHiddenChoices)
   )
   const currentProviderLabel = providerInfoFor(draftProvider, providerStatusQuery.data).label
   const allowanceUsageLabel = providerUsage?.allowanceSummary
@@ -691,7 +698,7 @@ export default function ChatSettingsPanel({
         && !currentProviderConfigured && (
           <div className="csp__availability-warning" role="status">
             <span>
-              {!recoveryOnly && availability.configuredProviders.size > 0
+              {(recoveryScope ? hasVisibleChoice : availability.configuredProviders.size > 0)
                 ? `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it, or choose a connected provider.' : 'Choose a connected provider or reconnect it in Settings.'}`
                 : `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it.' : 'Connect a provider in Settings.'}`}
             </span>
@@ -699,7 +706,7 @@ export default function ChatSettingsPanel({
       )}
       {showRecoveryHelp && (
         <div className="csp__availability-warning" role="status">
-          {recoveryModelCount > 0 ? (
+          {hasHiddenChoices ? (
             <>
               <span>Revealing models won’t change your settings.</span>
               <button type="button" onClick={() => setRevealedProvider(provider)}>
@@ -726,7 +733,7 @@ export default function ChatSettingsPanel({
         )
         const rowEfforts = modelEfforts(info.efforts, m)
         const isPendingRow = pendingSwitch?.model === m.id && pendingSwitch?.provider === pid
-        const isSelected = !recoveryOnly && selectedProvider === pid
+        const isSelected = !currentOnly && selectedProvider === pid
           && selectedCatalogModel(registry, pid, selectedModel) === m.id
           && (!pid.startsWith('app-') || (m.model_installation && m.model_installation === selectedInstallation))
         return (
