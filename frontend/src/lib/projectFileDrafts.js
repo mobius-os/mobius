@@ -142,12 +142,13 @@ function bounded(drafts, now, first = []) {
   return kept
 }
 
-// Drops what the bounds no longer keep (and unreadable records), never one
-// of `written`, this write's own.
-function prune(storage, now, written = []) {
+// Drops what the bounds no longer keep (and unreadable records), keeping
+// first the records named in `first` (keys): a write's new versions and the
+// earlier copies it still reserves.
+function prune(storage, now, first = []) {
   const all = records(storage)
-  const first = all.map(record => record.draft).filter(draft => draft && written.includes(draft.key))
-  const kept = new Set(bounded(all.map(record => record.draft).filter(Boolean), now, first).map(draft => draft.key))
+  const ahead = all.map(record => record.draft).filter(draft => draft && first.includes(draft.key))
+  const kept = new Set(bounded(all.map(record => record.draft).filter(Boolean), now, ahead).map(draft => draft.key))
   remove(storage, all.filter(record => !kept.has(record.key)).map(record => record.key))
 }
 
@@ -227,20 +228,34 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
         at: now, writer, session: own, key: `${KEPT_FILE_DRAFT_PREFIX}${writer}:${(count += 1)}`,
       }))
       const earlier = path => [written.get(path)?.key, adopted.get(path)].filter(Boolean)
-      const replaced = new Set(changed.flatMap(([path]) => earlier(path)))
-      const others = records(store).map(record => record.draft).filter(draft => draft && !replaced.has(draft.key))
-      const admitted = new Set(bounded(others, now, versions))
-      const done = []
+      // One retention decision for writing and pruning: a file's earlier
+      // copy stays reserved until its new version is written, so a new
+      // version is written only if it fits the bounds beside every version
+      // already written here and every copy still reserved; one that does
+      // not fit waits, its own earlier copy reserved in turn. Pruning then
+      // keeps the same versions and copies first, so it never removes the
+      // only copy of a file whose new version was refused.
+      let standing = records(store).map(record => record.draft).filter(Boolean)
+      const pending = new Set(changed.map(([path]) => path))
+      const reserved = except => [...pending].filter(path => path !== except)
+        .flatMap(path => standing.filter(kept => earlier(path).includes(kept.key) && fresh(kept, now)))
+      const landed = []
       versions.forEach((version, index) => {
         const [path, typing] = changed[index]
+        const replaced = new Set(earlier(path))
+        const others = standing.filter(kept => !replaced.has(kept.key))
+        const first = [...landed, version, ...reserved(path)]
+        const kept = bounded(others, now, first)
         const { key, ...draft } = version
-        if (!admitted.has(version) || !put(store, key, draft)) return
-        remove(store, earlier(path))
+        if (!first.every(wanted => kept.includes(wanted)) || !put(store, key, draft)) return
+        remove(store, [...replaced])
+        standing = others
+        pending.delete(path)
+        landed.push(version)
         written.set(path, { draft: typing, key })
         adopted.delete(path)
-        done.push(key)
       })
-      prune(store, now, done)
+      prune(store, now, [...landed, ...reserved(null)].map(kept => kept.key))
     },
   }
 }

@@ -454,3 +454,51 @@ test('a new version too large to keep leaves the earlier copy of that file kept'
   keeper.flush()
   assert.equal(keptIn(storage, 'project-1', 'a.md').content, 'v1\nkept\n')
 })
+
+// A kept 800,000-character draft of a.md and a tiny one of b.md, then new
+// versions of both, written in `order`.
+function keptBigAndTiny(t, storage) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const keeper = keeperFor('project-1', storage)
+  const bigA = draft(`v1\n${'a'.repeat(800_000)}\n`)
+  keeper.note({ 'a.md': bigA, 'b.md': draft('v1\nb\n') })
+  keeper.flush()
+  t.mock.timers.tick(1_000)
+  return { keeper, bigA }
+}
+
+for (const order of [['a.md', 'b.md'], ['b.md', 'a.md']]) {
+  test(`a version written beside a refused replacement never prunes that file’s only copy (full storage, ${order.join(' then ')})`, t => {
+    const storage = memoryStorage()
+    const { keeper, bigA } = keptBigAndTiny(t, storage)
+    // Room to stage b.md's new version, never a.md's.
+    storage.limit = storage.used() + 300_000
+    const next = { 'a.md': draft(`v1\n${'A'.repeat(450_000)}\n`), 'b.md': draft(`v1\n${'B'.repeat(250_000)}\n`) }
+    keeper.note(Object.fromEntries(order.map(path => [path, next[path]])))
+    keeper.flush()
+    // a.md's write is refused, so its earlier copy stays reserved; b.md's
+    // new version cannot be kept beside it within the bounds, so it waits.
+    assert.equal(keptIn(storage, 'project-1', 'a.md').content, bigA.content)
+    assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'v1\nb\n')
+  })
+
+  test(`a version written beside a replacement the bounds refuse never prunes that file’s only copy (${order.join(' then ')})`, t => {
+    const storage = memoryStorage()
+    const { keeper, bigA } = keptBigAndTiny(t, storage)
+    const next = { 'a.md': draft('x'.repeat(MAX_KEPT_CHARS)), 'b.md': draft(`v1\n${'B'.repeat(250_000)}\n`) }
+    keeper.note(Object.fromEntries(order.map(path => [path, next[path]])))
+    keeper.flush()
+    assert.equal(keptIn(storage, 'project-1', 'a.md').content, bigA.content)
+    assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'v1\nb\n')
+  })
+}
+
+test('a version that fits beside a refused replacement’s reserved copy is written, and both are kept', t => {
+  const storage = memoryStorage()
+  const { keeper, bigA } = keptBigAndTiny(t, storage)
+  const smallB = draft(`v1\n${'B'.repeat(150_000)}\n`)
+  keeper.note({ 'a.md': draft('x'.repeat(MAX_KEPT_CHARS)), 'b.md': smallB })
+  keeper.flush()
+  assert.equal(keptIn(storage, 'project-1', 'a.md').content, bigA.content)
+  assert.equal(keptIn(storage, 'project-1', 'b.md').content, smallB.content)
+})
