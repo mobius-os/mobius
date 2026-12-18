@@ -1580,6 +1580,66 @@ test('online getWithVersion pairs the server value with its version, not a queue
   assert.equal(await s.pendingCount(), 1)
 })
 
+test('a versioned read before drain does not overwrite the queued value or its confirmation', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'draft.json'
+  server.seed(path, { n: 1 })
+  const before = await s.getWithVersion(path)
+  server.setOnline(false)
+  const write = await s.durableWrite(path, { n: 2 }, { ifMatch: before.version })
+  assert.equal(write.durability, 'queued')
+
+  server.setOnline(true)
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  assert.deepEqual(server.serverValue(path), { n: 2 })
+  server.setOnline(false)
+  const local = await s.getWithVersion(path)
+  assert.deepEqual(local.value, { n: 2 })
+  server.setOnline(true)
+  assert.equal(local.version, (await s.getWithVersion(path)).version)
+  assert.ok(local.version)
+})
+
+test('draining a delete during a versioned read cannot resurrect the old value offline', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'removed.json'
+  server.seed(path, { n: 1 })
+  await s.getWithVersion(path)
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  const fetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = fetch })
+  globalThis.fetch = async (url, opts) => {
+    const response = await fetch(url, opts)
+    if ((opts?.method || 'GET') === 'GET') await s._drain()
+    return response
+  }
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.get(path), null)
+})
+
+test('a reconnect blob probe cannot undo a pending deletion after drain', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'attachment.bin'
+  await s.setBlob(path, new Blob(['before']))
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  assert.equal(await s.getBlob(path), null)
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.getBlob(path), null)
+})
+
 test('getWithVersion bypasses a plain-read HTTP cache before CAS', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
