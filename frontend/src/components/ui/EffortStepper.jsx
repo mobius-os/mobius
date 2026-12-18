@@ -28,7 +28,8 @@ export default function EffortStepper({
   const selected = efforts[selectedIndex] || efforts[0]
   return (
     <div className={`effort-stepper${disabled ? ' effort-stepper--disabled' : ''}`}>
-      <div className="effort-stepper__track" role="radiogroup" aria-label={ariaLabel}>
+      <div className="effort-stepper__track" role="radiogroup" aria-label={ariaLabel}
+        style={{ '--effort-stops': efforts.length }}>
         {efforts.map((effort, index) => (
           <button
             key={effort.value}

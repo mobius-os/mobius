@@ -11,6 +11,46 @@ import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.
 // and stops; duration therefore scales with distance instead of making long manual
 // titles accelerate.
 const TITLE_CYCLE_MS_PER_PX = 1000 / 14.4
+// Mouse hover on any clipped title slides it to its end at 40px/s, so the
+// duration is shift / 40 seconds. Written to CSS variables on the DOM node, with
+// no React render.
+const TITLE_HOVER_PX_PER_S = 40
+
+// One observer for every tab title in the app (not one per tab): when a title's
+// width changes because the strip or a pane resized, its fade and hover distance
+// are measured again. Touch has no hover to correct them, so this must not wait
+// for the pointer.
+let titleClipObserver = null
+function watchTitleClip(title) {
+  if (!title || typeof ResizeObserver === 'undefined') return undefined
+  titleClipObserver ||= new ResizeObserver(entries => {
+    for (const entry of entries) measureTitleClip(entry.target)
+  })
+  titleClipObserver.observe(title)
+  return () => titleClipObserver.unobserve(title)
+}
+
+// Measures one title and marks it clipped (drives the right-edge fade and the
+// hover slide). Returns the clipped distance in px, 0 when the whole title fits.
+export function measureTitleClip(title) {
+  const text = title?.firstElementChild
+  if (!text) return 0
+  const shift = Math.ceil(text.scrollWidth - title.clientWidth)
+  if (shift > 3) {
+    title.dataset.clipped = 'true'
+    title.style.setProperty('--tab-hover-shift', `-${shift}px`)
+    title.style.setProperty('--tab-hover-duration', `${(shift / TITLE_HOVER_PX_PER_S).toFixed(2)}s`)
+    // Leaving eases back in about 200ms, a little longer for long travel so the
+    // per-frame step stays small.
+    title.style.setProperty('--tab-return-duration', `clamp(200ms, ${shift * 2}ms, 400ms)`)
+    return shift
+  }
+  delete title.dataset.clipped
+  title.style.removeProperty('--tab-hover-shift')
+  title.style.removeProperty('--tab-hover-duration')
+  title.style.removeProperty('--tab-return-duration')
+  return 0
+}
 
 function paneDomToken(value) {
   return encodeURIComponent(String(value))
@@ -92,6 +132,9 @@ export function PaneTab({
     const title = titleRef.current
     if (!title) return undefined
     const text = title.firstElementChild
+    // A new activation may cycle again; hover waits for a running cycle to end.
+    delete title.dataset.cycled
+    delete title.dataset.hoverReady
     const clear = () => {
       delete title.dataset.overflow
       title.style.removeProperty('--tab-title-shift')
@@ -123,6 +166,14 @@ export function PaneTab({
     }
   }, [active, focused, label, tab.kind])
 
+  // Marks clipped titles so they show the edge fade: measured when the label
+  // changes, and again whenever the title's width changes (the shared observer).
+  // pointerenter re-measures too, right before the hover slide starts.
+  useLayoutEffect(() => {
+    measureTitleClip(titleRef.current)
+  }, [label])
+  useLayoutEffect(() => watchTitleClip(titleRef.current), [])
+
   // A tab activated from outside the strip (drawer/history restore) must not stay
   // clipped beyond an overflow edge. Browser focus already handles keyboard
   // navigation; this covers state-driven activation without a React state loop.
@@ -148,6 +199,20 @@ export function PaneTab({
         // when the splits flag is on so a flag-off build carries no drag hooks.
         data-drag-key={dragKey}
         onClick={onActivate}
+        // The one-shot cycle is finished: drop its animation for good (CSS keys on
+        // data-cycled) so neither hover nor leaving can restart it. Hover is enabled
+        // two frames later: removing the animation and applying the hover state in
+        // one style pass would skip the transition and make the title jump.
+        onAnimationEnd={(e) => {
+          if (e.animationName !== 'shell-tab-title-cycle') return
+          const title = titleRef.current
+          if (!title) return
+          title.setAttribute('data-cycled', 'true')
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (title.isConnected && title.dataset.cycled) title.setAttribute('data-hover-ready', 'true')
+          }))
+        }}
+        onPointerEnter={(e) => { if (e.pointerType === 'mouse') measureTitleClip(titleRef.current) }}
         // Middle-click closes the tab (standard browser-tab convention), routed
         // through the SAME onClose the ✕ button uses — identical semantics (undo
         // slot, history retargeting); no parallel close path. auxclick is the
