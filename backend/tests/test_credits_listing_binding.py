@@ -382,6 +382,27 @@ def test_a_booking_that_does_not_name_its_whole_call_is_not_another_call(
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 
+@pytest.mark.parametrize("body, booked", [
+  (CHARGE, {"listing_id": "not-a-uuid"}),
+  (CHARGE, {"listing_id": LISTING.upper()}),
+  (CHARGE, {"app": "not a slug"}),
+  (CHARGE, {"charge_id": "not-a-uuid"}),
+  (NO_LISTING, {"seller": "not.a.handle"}),
+  (NO_LISTING, {"action": "not a slug", "seller": "cy"}),
+])
+def test_a_malformed_booking_cannot_prove_payment_or_a_key_conflict(
+  client, auth, db, bound, body, booked,
+):
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  path = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[path] = _booking(**booked)
+  bound.calls.clear()
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [("GET", path)]
+
+
 def test_a_listing_booking_whose_seller_has_no_handle_is_still_recovered(client, auth, db, bound):
   # A listing-bound call is named by its listing; the seller's handle may since
   # have been cleared without changing which call the key paid for.

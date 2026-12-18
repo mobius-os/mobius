@@ -691,14 +691,22 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
     if error.code in ("charge_not_found", "not_found"):
       return None
     raise
+
+  def field(name: str, pattern: re.Pattern[str]) -> str:
+    value = booked.get(name)
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+      raise _charge_outcome_unknown()
+    return value
+
   status = booked.get("status")
-  # The booked call is read as a whole before it is compared: only a complete
-  # call that differs proves the key paid for another one.
-  named = ("listing_id" if listing_id is not None else "seller", "app", "action")
-  booked_call = tuple(booked.get(name) for name in named)
-  if not isinstance(booked.get("charge_id"), str) or status not in (_STANDING, *_REVERSED) \
-      or not all(isinstance(part, str) and part for part in booked_call):
+  if status not in (_STANDING, *_REVERSED):
     raise _charge_outcome_unknown()
+  field("charge_id", _UUID)
+  # Only a valid, complete identity can prove the key paid for another call.
+  booked_call = (
+    field("listing_id", _UUID) if listing_id is not None else field("seller", _HANDLE),
+    field("app", _SLUG), field("action", _SLUG),
+  )
   if booked_call != (listing_id if listing_id is not None else seller, app, action):
     raise CreditsUnavailable("That key was used for a different call.", status=409,
                              code="idempotency_conflict")
