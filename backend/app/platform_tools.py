@@ -46,6 +46,8 @@ READ_MESSAGE_TOOL_NAME = "read_agent_message"
 CLAIM_WORK_TOOL_NAME = "claim_agent_work"
 FINISH_WORK_TOOL_NAME = "finish_agent_work"
 READ_CLAIM_TOOL_NAME = "read_work_claim"
+# Continues any result cut into pages (goal plans, notes, claim texts).
+READ_MORE_TOOL_NAME = "read_more"
 SPAWN_AGENT_TOOL_NAME = "spawn_agent"
 MESSAGE_AGENT_TOOL_NAME = "message_agent"
 STOP_AGENT_TOOL_NAME = "stop_agent"
@@ -85,12 +87,14 @@ OWNER_CONTROL_TOOL_NAMES = (
   NOTIFY_OWNER_TOOL_NAME,
   OPEN_ITEM_TOOL_NAME,
   *APP_BUILD_TOOL_NAMES,
+  READ_MORE_TOOL_NAME,
 )
 DELEGATED_CONTROL_TOOL_NAMES = (
   *HELPER_TOOL_NAMES, ASK_PARENT_TOOL_NAME, *PEER_TOOL_NAMES,
   *WORK_OWNERSHIP_TOOL_NAMES, READ_GOAL_TOOL_NAME,
   UPDATE_GOAL_TASKS_TOOL_NAME,
   *APP_BUILD_TOOL_NAMES,
+  READ_MORE_TOOL_NAME,
 )
 CONTROL_TOOL_NAMES = (*OWNER_CONTROL_TOOL_NAMES, *PEER_TOOL_NAMES)
 # A confined app agent gets exactly the control tools its declared agent tools
