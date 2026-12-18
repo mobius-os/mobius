@@ -963,10 +963,12 @@ def _untracked_diff(
       "patch": "",
       "truncated": truncated,
     }
-  count = 0 if not text else len(text.splitlines())
+  # Git counts LF-delimited lines. Other separators are file content.
+  lines = text.removesuffix("\n").split("\n") if text else []
+  count = len(lines)
   return {
     "status": status,
-    "patch_lines": text.splitlines(),
+    "patch_lines": lines,
     "additions": count,
     "deletions": 0,
     "changed_lines": list(range(1, min(count, _LINE_LIMIT) + 1)),
@@ -1049,7 +1051,7 @@ def project_file_diff(
   additions = deletions = 0
   changed_lines: list[int] = []
   number = None
-  for line in text.splitlines():
+  for line in text.split("\n"):
     match = _HUNK_RE.match(line)
     if match:
       number = int(match.group("new_start"))
