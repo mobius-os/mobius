@@ -15,7 +15,7 @@ const {
 const { default: ChatModelsList } = await vite.ssrLoadModule(
   '/src/components/SettingsView/ChatModelsList.jsx',
 )
-const { modelQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
+const { appQueries, modelQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 
 after(() => vite.close())
 
@@ -55,8 +55,24 @@ test('accepted app providers extend the same model order and metadata', () => {
   }), order)
   const info = providerInfoFor('app-12', {'app-12': {name: 'DeepSeek'}})
   assert.equal(info.label, 'DeepSeek')
-  assert.match(renderToStaticMarkup(React.createElement(info.Logo)), />D</)
   assert.deepEqual(info.efforts.map(item => item.value), ['low', 'medium', 'high'])
+})
+
+test("an app provider's mark is its app's icon, with initials until it loads", () => {
+  const renderLogo = (apps) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } })
+    if (apps) client.setQueryData(appQueries.list.key, apps)
+    const { Logo } = providerInfoFor('app-12', {'app-12': {name: 'OpenRouter'}})
+    return renderToStaticMarkup(
+      React.createElement(QueryClientProvider, { client }, React.createElement(Logo)),
+    )
+  }
+  const withIcon = renderLogo([{ id: 12, name: 'OpenRouter', icon_url: '/api/apps/12/icon?v=3' }])
+  assert.match(withIcon, /src="\/api\/apps\/12\/icon\?v=3&amp;size=64"/)
+  assert.match(withIcon, />OP</)
+  // Before the app list arrives the mark is still the app's initials.
+  assert.match(renderLogo(null), />OP</)
+  assert.doesNotMatch(renderLogo(null), /<img/)
 })
 
 test('Möbius exposes the provider mark through its rendered metadata', () => {
