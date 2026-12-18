@@ -33,6 +33,29 @@ test('a read that started before the hold cannot release it', () => {
   assert.equal(held.settle('notes.md', null, held.readStarts('notes.md')), 'released')
 })
 
+test('overlapping reads: one refreshing the hold\'s message leaves the other free to release it', () => {
+  const held = heldTyping()
+  held.hold('notes.md', 'No room.')
+  // A change event and the change check both read the file at once.
+  const first = held.readStarts('notes.md')
+  const second = held.readStarts('notes.md')
+  // The first answers from before the typing landed; the second from after.
+  assert.equal(held.settle('notes.md', { type: 'held', code: 'unwritten' }, first), 'held')
+  assert.equal(held.settle('notes.md', null, second), 'released')
+  assert.doesNotThrow(() => held.check('notes.md'))
+})
+
+test('a new hold while a read is under way still outlasts that read', () => {
+  const held = heldTyping()
+  held.hold('notes.md', 'No room.')
+  const started = held.readStarts('notes.md')
+  assert.equal(held.settle('notes.md', STORAGE_LOW, held.readStarts('notes.md')), 'held')
+  // The session holds anew (a new handoff) before the read answers.
+  held.hold('notes.md', 'Still no room.')
+  assert.equal(held.settle('notes.md', null, started), 'held')
+  assert.throws(() => held.check('notes.md'), error => error.message === 'Still no room.')
+})
+
 test('the session\'s own message replaces the one the hold began with', () => {
   const held = heldTyping()
   held.hold('notes.md', 'No room.')

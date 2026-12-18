@@ -728,10 +728,15 @@ export default function ProjectFinder({
       // The session says whether it still holds typing it has not written,
       // whatever this file's view: once it does not, typing on top saves as
       // usual, merged with this version below like any change from elsewhere.
-      if ('held' in data && heldRef.current.settle(selectedAtStart, data.held, heldAtStart) === 'released') {
+      const hold = 'held' in data ? heldRef.current.settle(selectedAtStart, data.held, heldAtStart) : null
+      if (hold === 'released') {
         failedTextRef.current = null
         setNotSaved(current => (current?.path === selectedAtStart && current.held ? null : current))
       }
+      // Still held: the file lacks the session's typing this editor's text
+      // sits on, so taking the file in now would read as that typing removed.
+      // The read that finds the hold ended takes it in.
+      if (hold === 'held') return
       if (nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
       if (!force && savingRef.current) return
@@ -799,18 +804,25 @@ export default function ProjectFinder({
     let timer = null
     let delay = PROJECT_CHANGES_ACTIVE_MS
     const handleChanges = async (changes, truncated = false) => {
-      if (!active || (!truncated && (!changes || changes.length === 0))) return false
-      await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
+      if (!active) return false
+      const changed = truncated || (changes?.length ?? 0) > 0
       const selectedNow = liveFileRef.current?.selected
+      // A held file is read again at every check, changed or not: its
+      // session's typing can land with no change left to hear of (already in
+      // the file when an earlier change was read), and only a read says the
+      // hold ended (lib/heldTyping.js).
+      const held = !!(selectedNow && heldRef.current.of(selectedNow))
+      if (!changed && !held) return false
+      if (changed) await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
       if (
         selectedNow
-        && (truncated || changes.some(change => (
+        && (held || truncated || (changes || []).some(change => (
           !change?.path
           || change.path === selectedNow
           || change.prior_path === selectedNow
         )))
       ) {
-        const selectedChange = changes.find(change => (
+        const selectedChange = (changes || []).find(change => (
           !change?.path
           || change.path === selectedNow
           || change.prior_path === selectedNow
@@ -819,7 +831,7 @@ export default function ProjectFinder({
           await refreshSelectedFromRemote({ change: selectedChange })
         } catch { /* the completion-scheduled poll retries */ }
       }
-      return true
+      return changed
     }
     const schedule = (wait = delay) => {
       if (!active) return
