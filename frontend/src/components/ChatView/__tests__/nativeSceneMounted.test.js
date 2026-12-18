@@ -20,14 +20,16 @@ let vite, http, browser, viteCache, origin
 before(async () => {
   if (skip) return
   viteCache = await mkdtemp(join(tmpdir(), 'native-scene-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
   http = createHttpServer(async (req, res) => {
     if (req.url.startsWith('/fixture')) {
       res.writeHead(200, { 'Content-Type': 'text/html' })
       res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
     } else vite.middlewares(req, res)
   })
+  // Vite's browser client connects even with HMR off. Keep it on this
+  // fixture's random port instead of competing with other tests on 24678.
+  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
+    server: { middlewareMode: true, hmr: false, ws: { server: http } }, appType: 'custom', logLevel: 'error' })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${http.address().port}`
   browser = await launch()
