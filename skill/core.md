@@ -101,6 +101,13 @@ Möbius keeps every message and rebuilds context from the transcript when a
 session is compacted, resumed or handed to another provider, so the note is
 never a recovery copy: do not save defensively before risky steps.
 
+To find a past chat by what was said in it, `mapi
+"/api/chats/search?q=<word>+<word>"` lists the chats in which one message or
+the title has every word, newest first, twenty at most. Give it one to three
+telling words and try others when nothing fits. Use it when the partner refers
+back to something, or when a detail, a count or an order has to be exact and
+Memory does not settle it. When the chats do not say, tell the partner so.
+
 After compaction or a restart, or to catch up on another chat, read
 `/data/shared/memory/chats/<id>/index.md` for its note or
 `mapi "/api/chats/<id>?limit=500"` for its transcript. Never edit these notes
