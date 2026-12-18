@@ -91,6 +91,11 @@ def summarize(
     (record for record in records if _record_time(record) is not None),
     key=_record_time,
   )
+  # A clock correction can leave transitions after the requested instant.
+  # Compare at the same precision used by transition_record.
+  cutoff = round(now.timestamp(), 1)
+  while ordered and _record_time(ordered[-1]).timestamp() > cutoff:
+    ordered.pop()
   summary: dict[str, Any] = {
     "timezone": str(zone), "recording_since": None, "transitions": len(ordered),
     "observed_minutes": 0.0, "days": [], "totals": {}, "longest_stretches": {},

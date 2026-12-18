@@ -168,8 +168,11 @@ def _as_files_stand(root: Path, stored: dict[str, int]) -> dict[str, int]:
 
 def _counts_after(
   root: Path, actor_key: str, writes: tuple[project_writes.Write, ...], before: dict[str, int],
+  size_of: Callable[[str], int] | None = None,
 ) -> dict[str, int]:
-  """What members will have added to each file once ``writes`` land."""
+  """What members will have added to each file once ``writes`` land, from
+  each file's size before they do (``size_of``; by default as it stands)."""
+  size_of = size_of or (lambda path: _size(root, path))
   by_member = actor_key.startswith("member:")
   after = dict(before)
   # Sizes as the changeset leaves them, write by write: a later write to a
@@ -178,7 +181,7 @@ def _counts_after(
   sizes: dict[str, int] = {}
   for write in writes:
     source = write.moves_from or write.path
-    replaced = sizes[source] if source in sizes else _size(root, source)
+    replaced = sizes[source] if source in sizes else size_of(source)
     had = min(after.pop(source, 0), replaced)
     sizes[source] = 0
     after.pop(write.path, None)
@@ -206,8 +209,22 @@ def _left_by_failure(
   return {path: count for path, count in kept.items() if count > 0}
 
 
+class Landed:
+  """What landing tells ``counted`` once it has landed: ``left_out``, the
+  writes (by their place in the changeset) it left out because there was
+  no room to keep the large file each replaces or removes."""
+
+  def __init__(self) -> None:
+    self.left_out: frozenset[int] = frozenset()
+
+  def report(self, results: list[Any]) -> list[Any]:
+    """Note ``project_writes.land_many``'s results, and return them."""
+    self.left_out = frozenset(index for index, result in enumerate(results) if result is None)
+    return results
+
+
 @contextlib.contextmanager
-def counted(project_id: str, root: Path, actor_key: str, landing: project_writes.Landing) -> Iterator[None]:
+def counted(project_id: str, root: Path, actor_key: str, landing: project_writes.Landing) -> Iterator[Landed]:
   """Admit and count one planned changeset around its landing, under the
   project's source lock. A member's is refused (``StorageRefused``) when it
   would take what members added to the project past
@@ -218,7 +235,9 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
   that adds nothing. What it adds is stored before it lands, and what it
   frees only once it has, so a removal stores nothing first. Should it fail,
   every file it left as it was counts as before, and every file it left
-  changed keeps the charge (``_left_by_failure``)."""
+  changed keeps the charge (``_left_by_failure``). Landing reports the
+  writes it left out (``Landed.report``): what is stored then is what the
+  rest added, as their files stood before."""
   by_member = actor_key.startswith("member:")
   writes = landing.writes
   stored = _stored(project_id)
@@ -246,13 +265,17 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
     }
     if charged != stored:
       _store(project_id, charged)
+    landed = Landed()
     try:
-      yield
+      yield landed
     except BaseException:
       left = _left_by_failure(root, stored, charged, sizes_before)
       if left != charged:
         _give_back(project_id, left)
       raise
+    if landed.left_out:
+      made = tuple(write for index, write in enumerate(writes) if index not in landed.left_out)
+      after = _counts_after(root, actor_key, made, before, size_of=sizes_before.__getitem__)
     if after != charged:
       _give_back(project_id, after)
 

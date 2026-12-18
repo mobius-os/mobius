@@ -653,7 +653,7 @@ async def _write_checkpoint(session: Session) -> None:
     # checkpoint once there is room.
     _hold(session, exc.code, exc.message)
     return
-  if outcome.result == pm.REFUSED:
+  if outcome.result in (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM):
     return
   # Landed: released before anyone hears of the write, so an editor that
   # reads the file on hearing of it is told nothing is held any more.
