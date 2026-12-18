@@ -138,12 +138,12 @@ class IgnoreRules:
       return cls()
     return cls(target.read_text("utf-8", errors="replace"))
 
-  def ignores(self, path: str) -> bool:
-    """Whether ``path`` (a file) or any folder containing it is ignored."""
+  def ignores(self, path: str, *, folder: bool = False) -> bool:
+    """Whether a file or folder, or any of its parents, is ignored."""
     parts = path.split("/")
     for depth in range(1, len(parts) + 1):
       candidate = "/".join(parts[:depth])
-      is_folder = depth < len(parts)
+      is_folder = folder or depth < len(parts)
       ignored = False
       for pattern, negate, folder_only in self._rules:
         if folder_only and not is_folder:
@@ -229,7 +229,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         continue
       if is_folder:
         # Prune whole excluded folders (node_modules, .git, ignored builds).
-        if eligible(path + "/x") and not rules.ignores(path + "/x"):
+        if eligible(path + "/x") and not rules.ignores(path, folder=True):
           stack.append(Path(entry.path))
         continue
       if not is_file or not included(path, rules):
