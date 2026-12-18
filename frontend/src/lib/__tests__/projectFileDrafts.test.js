@@ -3,41 +3,55 @@
    forgotten once saved or discarded, written and offered back only under the
    sign-in it was typed in, cleared with the owner's other drafts at sign-out,
    and offered back on reopening combined with what was saved meanwhile, or
-   beside it. */
+   beside it. Each version is a record of its own, so tabs writing at once
+   never lose each other's. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   KEPT_DRAFT_MAX_AGE_MS,
-  KEPT_FILE_DRAFTS_KEY,
+  KEPT_FILE_DRAFT_PREFIX,
   MAX_KEPT_CHARS,
   MAX_KEPT_DRAFTS,
   endGuestFileDrafts,
   fileDraftKeeper,
   forgetGuestFileDrafts,
   guestDraftSession,
+  guestFileTextToCopy,
   keptFileDraft,
-  keptFileTextToCopy,
   reopenFileDraft,
   reopenKeptDraft,
 } from '../projectFileDrafts.js'
 import { clearOwnerDraftStorage } from '../ownerDraftStorage.js'
 
+// A browser storage holding at most `limit` characters in all; `beforeWrite`
+// runs just before a write lands, as another tab's work can.
 function memoryStorage({ limit = Infinity } = {}) {
   const values = new Map()
   return {
     values,
+    limit,
     writes: 0,
+    beforeWrite: null,
+    used: () => [...values.values()].reduce((total, value) => total + value.length, 0),
     get length() { return values.size },
     key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
     setItem(key, value) {
-      if (String(value).length > limit) throw new Error('QuotaExceededError')
+      const pending = this.beforeWrite
+      this.beforeWrite = null
+      pending?.()
+      if (this.used() - (values.get(key)?.length ?? 0) + String(value).length > this.limit) throw new Error('QuotaExceededError')
       this.writes += 1
       values.set(key, String(value))
     },
     removeItem: key => values.delete(key),
   }
 }
+
+// Every kept draft in `storage`, as written.
+const stored = storage => [...storage.values.entries()]
+  .filter(([key]) => key.startsWith(KEPT_FILE_DRAFT_PREFIX))
+  .map(([, value]) => JSON.parse(value))
 
 const draft = (content, baseline = 'v1\n', revision = 'r1') => ({ content, baseline, revision })
 // Typing kept, and read back, under one sign-in (the owner's, here).
@@ -110,11 +124,11 @@ test('kept drafts are bounded: the newest win by count, size and age', t => {
   const newer = keeperFor('project-2', storage)
   newer.note(many)
   newer.flush()
-  assert.equal(JSON.parse(storage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.length, MAX_KEPT_DRAFTS)
+  assert.equal(stored(storage).length, MAX_KEPT_DRAFTS)
   assert.equal(keptIn(storage, 'project-1', 'oldest.md'), null)
 
   // One file too large to keep is not kept, and does not push others out.
-  storage.removeItem(KEPT_FILE_DRAFTS_KEY)
+  storage.values.clear()
   const small = keeperFor('project-3', storage)
   small.note({ 'small.md': draft('small') })
   small.flush()
@@ -138,7 +152,7 @@ test('kept drafts are bounded: the newest win by count, size and age', t => {
 
 test('a full browser storage drops the oldest drafts until the newer ones fit', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-  const storage = memoryStorage({ limit: 400 })
+  const storage = memoryStorage({ limit: 500 })
   const older = keeperFor('project-1', storage)
   older.note({ 'old.md': draft('o'.repeat(120)) })
   older.flush()
@@ -151,7 +165,7 @@ test('a full browser storage drops the oldest drafts until the newer ones fit', 
 })
 
 test('a draft too large for the storage left leaves what was kept before', () => {
-  const storage = memoryStorage({ limit: 300 })
+  const storage = memoryStorage({ limit: 400 })
   const before = keeperFor('project-1', storage)
   before.note({ 'a.md': draft('kept') })
   before.flush()
@@ -171,8 +185,14 @@ test('broken or blocked storage never stops the editor', () => {
   none.note({ 'a.md': draft('typing') })
   assert.doesNotThrow(() => none.flush())
   const garbled = memoryStorage()
-  garbled.setItem(KEPT_FILE_DRAFTS_KEY, '{not json')
+  garbled.setItem(`${KEPT_FILE_DRAFT_PREFIX}old`, '{not json')
   assert.equal(keptIn(garbled, 'project-1', 'a.md'), null)
+  // An unreadable record goes at the next write.
+  const next = keeperFor('project-1', garbled)
+  next.note({ 'a.md': draft('typing') })
+  next.flush()
+  assert.equal(garbled.getItem(`${KEPT_FILE_DRAFT_PREFIX}old`), null)
+  assert.equal(keptIn(garbled, 'project-1', 'a.md').content, 'typing')
 })
 
 test('reopening a file forgets a kept version it already holds, and keeps the other files’', () => {
@@ -192,7 +212,7 @@ test('signing out clears kept file typing with the owner’s other drafts', () =
   keeper.flush()
   local.setItem('mobius:theme', 'dark')
   clearOwnerDraftStorage([local])
-  assert.equal(local.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(stored(local), [])
   assert.equal(local.getItem('mobius:theme'), 'dark')
 })
 
@@ -235,7 +255,7 @@ test('a guest’s typing is bound to the project and membership of their pass, w
   assert.equal(guestDraftSession('not-a-pass'), 'guest')
 })
 
-test('a guest’s end screen lists only the ended session’s typing; Done forgets the project’s guest typing only', () => {
+test('a guest’s ended session lists only its own typing; Done forgets the project’s guest typing only', () => {
   const tab = memoryStorage()
   const keepAs = (session, scope, path, content) => {
     const keeper = keeperFor(scope, tab, () => session)
@@ -247,12 +267,12 @@ test('a guest’s end screen lists only the ended session’s typing; Done forge
   // An earlier guest of the same project in this tab, and another project.
   keepAs(guestDraftSession(guestPass('project-9', 'm0')), 'member:project-9', 'notes/plan.md', 'someone else’s plan')
   keepAs(guestDraftSession(guestPass('project-7', 'm5')), 'member:project-7', 'other.md', 'another project')
-  assert.deepEqual(endGuestFileDrafts(mine, tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
-  // The end screen reloaded: the project's ended session is all that is left.
-  assert.deepEqual(keptFileTextToCopy('project-9', tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  assert.deepEqual(endGuestFileDrafts('project-9', guestDraftSession(mine), tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  // The same project's earlier guest is forgotten; another project's stays.
+  assert.deepEqual(stored(tab).map(entry => entry.content).sort(), ['another project', 'my plan'])
   forgetGuestFileDrafts('project-9', tab)
-  assert.deepEqual(keptFileTextToCopy('project-9', tab), [])
-  assert.deepEqual(keptFileTextToCopy('project-7', tab), [{ path: 'other.md', label: 'File', text: 'another project' }])
+  assert.deepEqual(guestFileTextToCopy(guestDraftSession(mine), tab), [])
+  assert.deepEqual(guestFileTextToCopy(guestDraftSession(guestPass('project-7', 'm5')), tab), [{ path: 'other.md', label: 'File', text: 'another project' }])
 })
 
 test('only the sign-in a draft was typed under gets it back', () => {
@@ -278,12 +298,73 @@ test('a keeper writes nothing once its sign-in ends, so a pending edit cannot co
   session = null
   clearOwnerDraftStorage([storage])
   keeper.flush()
-  assert.equal(storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(stored(storage), [])
   // Signed in again on the same page: still not this keeper's sign-in.
   session = 'signed-in'
   keeper.note({ 'a.md': draft('v1\nfirst, private, more') })
   keeper.flush()
-  assert.equal(storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(stored(storage), [])
+})
+
+test('a keeper that never saw the sign-out writes nothing under the next sign-in', () => {
+  const storage = memoryStorage()
+  let session = 'owner:first'
+  const keeper = keeperFor('project-1', storage, () => session)
+  keeper.note({ 'a.md': draft('v1\nfirst') })
+  keeper.flush()
+  // Another tab signed out (clearing drafts) and in again between two of
+  // this page's writes.
+  clearOwnerDraftStorage([storage])
+  session = 'owner:second'
+  keeper.note({ 'a.md': draft('v1\nfirst, private') })
+  keeper.flush()
+  assert.deepEqual(stored(storage), [])
+})
+
+test('two tabs writing at the same moment keep both tabs’ drafts, of one file or of two', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const tabA = keeperFor('project-1', storage)
+  const tabB = keeperFor('project-1', storage)
+  tabA.note({ 'a.md': draft('v1\nfrom A\n') })
+  tabB.note({ 'a.md': draft('v1\nfrom B\n'), 'b.md': draft('v1\nB’s other file\n') })
+  // B's write lands after A read what was kept and before A's write lands.
+  storage.beforeWrite = () => tabB.flush()
+  tabA.flush()
+  assert.deepEqual(stored(storage).map(entry => entry.content).sort(), ['v1\nB’s other file\n', 'v1\nfrom A\n', 'v1\nfrom B\n'])
+  // And the other way round, as both replace their own versions.
+  t.mock.timers.tick(1_000)
+  tabA.note({ 'a.md': draft('v1\nfrom A, more\n') })
+  tabB.note({ 'a.md': draft('v1\nfrom B, more\n'), 'b.md': draft('v1\nB’s other file, more\n') })
+  storage.beforeWrite = () => tabA.flush()
+  tabB.flush()
+  assert.deepEqual(stored(storage).map(entry => entry.content).sort(), ['v1\nB’s other file, more\n', 'v1\nfrom A, more\n', 'v1\nfrom B, more\n'])
+})
+
+test('a full storage that takes one file’s new version but not another’s keeps the earlier copy of the one refused', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const storage = memoryStorage()
+  const keeper = keeperFor('project-1', storage)
+  const big = draft('v1\nbig, kept\n')
+  keeper.note({ 'big.md': big })
+  keeper.flush()
+  t.mock.timers.tick(1_000)
+  keeper.note({ 'big.md': big, 'small.md': draft('v1\ns\n') })
+  keeper.flush()
+  // Full now, but for a little room: enough for a slightly longer small file
+  // once its own earlier copy goes, never for the big file's new version.
+  storage.limit = storage.used() + 20
+  t.mock.timers.tick(1_000)
+  keeper.note({ 'small.md': draft('v1\nsm\n'), 'big.md': draft(`v1\n${'b'.repeat(5_000)}\n`) })
+  keeper.flush()
+  assert.equal(keptIn(storage, 'project-1', 'small.md').content, 'v1\nsm\n')
+  assert.equal(keptIn(storage, 'project-1', 'big.md').content, 'v1\nbig, kept\n')
+  // In the other order too.
+  t.mock.timers.tick(1_000)
+  keeper.note({ 'big.md': draft(`v1\n${'b'.repeat(5_001)}\n`), 'small.md': draft('v1\nsma\n') })
+  keeper.flush()
+  assert.equal(keptIn(storage, 'project-1', 'small.md').content, 'v1\nsma\n')
+  assert.equal(keptIn(storage, 'project-1', 'big.md').content, 'v1\nbig, kept\n')
 })
 
 test('two tabs typing in one file keep both versions; each forgets only its own', t => {
@@ -329,7 +410,7 @@ test('a reopened version is replaced by the typing that continues it, and the ol
   t.mock.timers.tick(1_000)
   reload.note({ 'a.md': draft('v1\nnewer tab, more\n') })
   reload.flush()
-  const versions = () => JSON.parse(storage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.map(entry => entry.content).sort()
+  const versions = () => stored(storage).map(entry => entry.content).sort()
   assert.deepEqual(versions(), ['v1\nnewer tab, more\n', 'v1\nolder tab\n'])
   // Saved: the reopened version goes; the other tab's is offered next time.
   reload.note({})

@@ -60,7 +60,7 @@ const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDens
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
 const { reportUnsavedText, unsavedTextSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedText.js')
-const { KEPT_FILE_DRAFTS_KEY, fileDraftKeeper } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
+const { KEPT_FILE_DRAFT_PREFIX, fileDraftKeeper } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
 const { beginEphemeralAuth, setEphemeralAuthSession } = await vite.ssrLoadModule('/src/api/client.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -342,7 +342,14 @@ const guestPass = ({ project = 'project-9', member = 'm1' } = {}) => (
 function installGuestTab({ pass = guestPass(), path = '/shared/project/project-9' } = {}) {
   const memory = () => {
     const values = new Map()
-    return { values, getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, String(value)), removeItem: key => values.delete(key) }
+    return {
+      values,
+      get length() { return values.size },
+      key: index => [...values.keys()][index] ?? null,
+      getItem: key => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, String(value)),
+      removeItem: key => values.delete(key),
+    }
   }
   const listeners = new Map()
   const saved = { window: globalThis.window, sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, document: globalThis.document, __shareSession: globalThis.__shareSession }
@@ -369,6 +376,12 @@ function installGuestTab({ pass = guestPass(), path = '/shared/project/project-9
   }
 }
 
+// The text of every file draft kept in `storage`.
+const keptTexts = storage => [...storage.values.entries()]
+  .filter(([key]) => key.startsWith(KEPT_FILE_DRAFT_PREFIX))
+  .map(([, value]) => JSON.parse(value).content)
+  .sort()
+
 // Typing kept in this tab while a session (`pass`) was signed in.
 function keepGuestTyping(path, content, { pass = guestPass(), scope = 'member:project-9' } = {}) {
   setEphemeralAuthSession(pass, null)
@@ -386,7 +399,7 @@ test('when a guest’s session ends, the end screen offers their file typing too
   // whose kept copy is older than what its editor holds.
   keepGuestTyping('notes/plan.md', 'my plan')
   keepGuestTyping('open.md', 'older typing')
-  assert.equal(globalThis.localStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(keptTexts(globalThis.localStorage), [])
   reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the open file' }])
   const view = renderHook(() => ProjectShare())
   try {
@@ -401,23 +414,83 @@ test('when a guest’s session ends, the end screen offers their file typing too
     rescue().props.onDone()
     view.rerender()
     assert.equal(rescue(), undefined)
-    assert.equal(globalThis.sessionStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+    assert.deepEqual(keptTexts(globalThis.sessionStorage), [])
   } finally {
     view.unmount()
     tab.restore()
   }
 })
 
-test('a guest’s end screen reloaded still offers the file typing kept in the tab', () => {
-  beginEphemeralAuth()
-  const tab = installGuestTab({ pass: null })
-  keepGuestTyping('notes/plan.md', 'my plan')
+const rescueOf = view => elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
+
+// The end screen is reloaded: no pass, no editors, the same tab storage.
+function reloadEndScreen() {
   const view = renderHook(() => ProjectShare())
+  return { view, drafts: rescueOf(view)?.props.drafts ?? [] }
+}
+
+test('a guest’s end screen reloaded after expiry offers the text as it was when the session ended, newer than the last kept copy', () => {
+  beginEphemeralAuth()
+  const tab = installGuestTab()
+  keepGuestTyping('open.md', 'older typing')
+  keepGuestTyping('notes/plan.md', 'my plan')
+  // Typed after the last pause: only the open editor holds it.
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing' }])
+  const view = renderHook(() => ProjectShare())
+  tab.listeners.get('mobius:ephemeral-auth-expired')()
+  reportUnsavedText('guest-finder', [])
+  view.unmount()
+  const expected = [
+    { path: 'open.md', label: 'File', text: 'newest typing' },
+    { path: 'notes/plan.md', label: 'File', text: 'my plan' },
+  ]
+  const reloaded = reloadEndScreen()
   try {
-    const rescue = elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
-    assert.deepEqual(rescue.props.drafts, [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+    assert.deepEqual(reloaded.drafts, expected)
+    rescueOf(reloaded.view).props.onDone()
+  } finally { reloaded.view.unmount() }
+  // Done: a later reload offers nothing.
+  const again = reloadEndScreen()
+  try {
+    assert.deepEqual(again.drafts, [])
+    assert.deepEqual(keptTexts(globalThis.sessionStorage), [])
   } finally {
-    view.unmount()
+    again.view.unmount()
+    tab.restore()
+  }
+})
+
+test('a guest’s end screen reloaded after Leave offers the text they had open', async () => {
+  beginEphemeralAuth()
+  const tab = installGuestTab()
+  keepGuestTyping('open.md', 'older typing')
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'last words' }])
+  const view = renderHook(() => ProjectShare())
+  const workspace = elementsOf(view.result.current).find(element => element.type?.name === 'SharedProjectWorkspace')
+  await workspace.props.exit.onClick()
+  await flush()
+  reportUnsavedText('guest-finder', [])
+  view.unmount()
+  const reloaded = reloadEndScreen()
+  try {
+    assert.deepEqual(reloaded.drafts, [{ path: 'open.md', label: 'File', text: 'last words' }])
+  } finally {
+    reloaded.view.unmount()
+    tab.restore()
+  }
+})
+
+test('an end screen that cannot tell which session ended offers no one’s kept typing', () => {
+  beginEphemeralAuth()
+  // Typing a guest of this project kept in the tab, but no record of a
+  // session ending here.
+  const tab = installGuestTab({ pass: null })
+  keepGuestTyping('notes/plan.md', 'a guest’s plan')
+  const reloaded = reloadEndScreen()
+  try {
+    assert.deepEqual(reloaded.drafts, [])
+  } finally {
+    reloaded.view.unmount()
     tab.restore()
   }
 })
@@ -435,8 +508,7 @@ test('a guest’s end screen offers only their own session’s typing: not an ea
     const rescue = () => elementsOf(view.result.current).find(element => element.type === UnsavedTextToCopy)
     assert.deepEqual(rescue().props.drafts, [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
     rescue().props.onDone()
-    const left = JSON.parse(globalThis.sessionStorage.getItem(KEPT_FILE_DRAFTS_KEY)).drafts.map(draft => draft.content)
-    assert.deepEqual(left, ['another project'])
+    assert.deepEqual(keptTexts(globalThis.sessionStorage), ['another project'])
   } finally {
     view.unmount()
     tab.restore()

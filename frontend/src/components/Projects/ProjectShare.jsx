@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
 import { confirmDialog } from '../../lib/confirmDialog.js'
-import { endGuestFileDrafts, forgetGuestFileDrafts, keptFileTextToCopy } from '../../lib/projectFileDrafts.js'
+import {
+  endGuestFileDrafts, forgetGuestFileDrafts, guestDraftSession, guestFileTextToCopy,
+} from '../../lib/projectFileDrafts.js'
 import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
@@ -49,16 +51,54 @@ function adoptHandedAccess(projectId) {
   } catch { /* the tab falls back to the ordinary expired-session screen */ }
 }
 
-// The text a guest still has unsaved as their session (its access `token`)
-// ends: what the open editors hold, and file typing that session kept in this
-// tab (lib/projectFileDrafts.js) that none holds, such as a file not reopened
+// The text a guest still has unsaved as their session ends: what the open
+// editors held (`open`), and file typing that session kept in this tab
+// (lib/projectFileDrafts.js) that none held, such as a file not reopened
 // since a reload. An Instructions draft and a file's typing can be for the
 // same file, so each is told apart by its label too.
 const unsavedKeyOf = entry => `${entry.label}\u0000${entry.path}`
-function unsavedTextToCopy(token) {
-  const open = unsavedTextSnapshot()
+function unsavedTextToCopy(open, kept) {
   const held = new Set(open.map(unsavedKeyOf))
-  return [...open, ...endGuestFileDrafts(token).filter(entry => !held.has(unsavedKeyOf(entry)))]
+  return [...open, ...kept.filter(entry => !held.has(unsavedKeyOf(entry)))]
+}
+
+// The session that ended in this tab, so a reload of the end screen lists
+// exactly its text: its identity, and the open editors' text as it was at
+// the end, newer than what was last kept and gone from memory on a reload.
+function endedKey(projectId) {
+  return `mobius:project-ended:${projectId}`
+}
+
+// The guest's session (its access `token`, '' when unknown) ended: the text
+// to copy. Written here, once, rather than by the editors, which stop
+// writing as their access ends.
+function endSession(projectId, token) {
+  const session = token ? guestDraftSession(token) : null
+  const open = unsavedTextSnapshot()
+  if (!projectId) return open
+  try {
+    sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open }))
+  } catch {
+    // Too large for this tab's storage: a reload lists the session's kept
+    // typing, as last written.
+    try { sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open: [] })) } catch { /* ignore */ }
+  }
+  return unsavedTextToCopy(open, session ? endGuestFileDrafts(projectId, session) : [])
+}
+
+// Done with the end screen: the project's guest text in this tab goes.
+function forgetEndedSession(projectId) {
+  forgetGuestFileDrafts(projectId)
+  try { sessionStorage.removeItem(endedKey(projectId)) } catch { /* ignore */ }
+}
+
+// The end screen reloaded: the ended session's text, and nothing when it is
+// not known which session ended.
+function endedSessionText(projectId) {
+  let ended = null
+  try { ended = JSON.parse(sessionStorage.getItem(endedKey(projectId)) || 'null') } catch { /* unreadable */ }
+  if (!Array.isArray(ended?.open)) return []
+  return unsavedTextToCopy(ended.open, ended.session ? guestFileTextToCopy(ended.session) : [])
 }
 
 function releaseSplash() {
@@ -113,8 +153,8 @@ export default function ProjectShare() {
         setEphemeralAuthSession(token, null)
         setPhase('workspace')
       } else {
-        // Typing kept in this tab outlives a reload of the end screen.
-        setLeftBehind(keptFileTextToCopy(initialProjectId))
+        // The ended session's text outlives a reload of the end screen.
+        setLeftBehind(endedSessionText(initialProjectId))
         setPhase('expired')
       }
     } else {
@@ -123,18 +163,24 @@ export default function ProjectShare() {
     releaseSplash()
   }, [initialProjectId])
 
+  // Taken before the project's screen goes, while its editors still hold
+  // their text, and only once: every request that meets the ended session
+  // reports it, and a later report comes after the screen is gone.
+  const endedRef = useRef(false)
+  function end() {
+    if (endedRef.current) return
+    endedRef.current = true
+    setLeftBehind(endSession(projectId, projectId ? dropSessionPass(projectId) : ''))
+    setPhase('expired')
+  }
+  const endRef = useRef(end)
+  endRef.current = end
+
   useEffect(() => {
-    const expired = () => {
-      const token = projectId ? dropSessionPass(projectId) : ''
-      // Taken before the project's screen goes, while its drafts still exist,
-      // and only once: every request that meets the ended session reports it,
-      // and a later report comes after the screen (and its drafts) are gone.
-      setLeftBehind(current => (current.length ? current : unsavedTextToCopy(token)))
-      setPhase('expired')
-    }
+    const expired = () => endRef.current()
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
-  }, [projectId])
+  }, [])
 
   // The unsaved text lives only in this tab now: closing or reloading it asks.
   const holdingText = leftBehind.length > 0
@@ -174,9 +220,8 @@ export default function ProjectShare() {
       confirmLabel: 'Leave',
       tone: 'danger',
     }))) return
-    setLeftBehind(unsavedTextToCopy(dropSessionPass(projectId)))
+    end()
     clearEphemeralAuthSession()
-    setPhase('expired')
   }
 
   if (phase === 'boot') return <div className="project-share project-share--center" aria-busy="true" />
@@ -203,7 +248,7 @@ export default function ProjectShare() {
         <p>Project access</p><h1>This session has ended</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
-      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetGuestFileDrafts(projectId); setLeftBehind([]) }} />}
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetEndedSession(projectId); setLeftBehind([]) }} />}
     </main>
   )
 

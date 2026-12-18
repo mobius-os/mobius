@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import { clearToken } from '../../api/client.js'
 import { clearOwnerDraftStorage } from '../../lib/ownerDraftStorage.js'
-import { KEPT_FILE_DRAFTS_KEY, keptFileDraft } from '../../lib/projectFileDrafts.js'
+import { KEPT_FILE_DRAFT_PREFIX, keptFileDraft } from '../../lib/projectFileDrafts.js'
 import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import useKeptFileDrafts, { KEEP_TYPING_AFTER_MS } from '../useKeptFileDrafts.js'
 
@@ -52,6 +52,13 @@ function installBrowser(t) {
 }
 
 const typing = (content, baseline = 'v1\n', revision = 'r1') => ({ content, baseline, revision })
+// Every kept draft's text in the owner's storage, whoever's sign-in it is for.
+const keptTexts = () => {
+  const storage = globalThis.localStorage
+  return Array.from({ length: storage.length }, (_, index) => storage.key(index))
+    .filter(key => key.startsWith(KEPT_FILE_DRAFT_PREFIX))
+    .map(key => JSON.parse(storage.getItem(key)).content)
+}
 const kept = path => keptFileDraft('project-1', path, { storage: globalThis.localStorage })
 
 test('a file starting unsaved typing is kept at once; more typing is kept after a pause', t => {
@@ -109,7 +116,7 @@ test('nothing unsaved: nothing is kept and the browser does not ask', t => {
   const browser = installBrowser(t)
   const view = renderHook(unsaved => useKeptFileDrafts('project-1', unsaved), {})
   assert.equal(browser.window.listeners.has('beforeunload'), false)
-  assert.equal(globalThis.localStorage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(keptTexts(), [])
   view.unmount()
 })
 
@@ -146,12 +153,28 @@ test('typing still pending when the owner’s session ends is not written back a
   // drafts (clearExplicitOwnerSession, clearExpiredOwnerSession).
   clearToken()
   clearOwnerDraftStorage()
-  assert.equal(browser.storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(keptTexts(), [])
   // The pause ends, then the expiry's own reload hides and leaves the page.
   t.mock.timers.tick(KEEP_TYPING_AFTER_MS)
   browser.document.visibilityState = 'hidden'
   browser.document.fire('visibilitychange')
   browser.window.fire('pagehide')
   view.unmount()
-  assert.equal(browser.storage.getItem(KEPT_FILE_DRAFTS_KEY), null)
+  assert.deepEqual(keptTexts(), [])
+})
+
+test('typing pending when another tab signs out and in again is not written under the new sign-in', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const browser = installBrowser(t)
+  const view = renderHook(unsaved => useKeptFileDrafts('project-1', unsaved), { 'a.md': typing('v1\na') })
+  view.rerender({ 'a.md': typing('v1\nprivate words') })
+  // Another tab signs out (clearing the owner's drafts) and signs in again
+  // before this page writes anything more: it never sees the signed-out
+  // moment.
+  clearOwnerDraftStorage()
+  browser.storage.setItem('token', 'another-sign-in')
+  t.mock.timers.tick(KEEP_TYPING_AFTER_MS)
+  browser.window.fire('pagehide')
+  view.unmount()
+  assert.deepEqual(keptTexts(), [])
 })

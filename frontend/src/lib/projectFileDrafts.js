@@ -13,19 +13,25 @@
 // version, and the one it reopened, so two tabs typing in one file never
 // erase each other's. A version is forgotten once saved or discarded.
 //
+// Every version is a storage record of its own, written once under a key no
+// other version uses, then removed whole. Tabs share the owner's storage with
+// no lock between them, so a read, change and write of one shared value
+// could lose another tab's write made in between; a record only its writer
+// writes cannot be.
+//
 // Whose: each draft belongs to the sign-in it was typed under (`session`).
-// An editor stops writing once that sign-in ends, and only that sign-in's
-// drafts are offered back. The owner's storage keeps them across visits, and
-// the key starts with `draft:` so signing out clears it with the owner's
-// other drafts (ownerDraftStorage.js). A link guest's typing stays in their
-// tab, marked with the project and membership of their access, and their end
-// screen lists only theirs (ProjectShare.jsx).
+// An editor stops writing once that sign-in ends or changes, and only that
+// sign-in's drafts are offered back. The owner's storage keeps them across
+// visits, and the keys start with `draft:` so signing out clears them with
+// the owner's other drafts (ownerDraftStorage.js). A link guest's typing
+// stays in their tab, marked with the project and membership of their
+// access, and their end screen lists only theirs (ProjectShare.jsx).
 
 import { getToken, isEphemeralAuth } from '../api/client.js'
 import { mergeText } from './textMerge.js'
 import { localStore } from './workspaceStorage.js'
 
-export const KEPT_FILE_DRAFTS_KEY = 'draft:project-files'
+export const KEPT_FILE_DRAFT_PREFIX = 'draft:project-file:'
 // Bounds: the newest drafts win. A file too large to keep is still protected
 // while its editor stays open.
 export const MAX_KEPT_DRAFTS = 20
@@ -57,19 +63,50 @@ export function guestDraftSession(token) {
     : 'guest'
 }
 
-// The sign-in typing is kept for now, or null when signed out. The owner's
-// storage, and a shared-browser grant's, already belong to that sign-in alone.
+// Tells one owner credential from another without keeping the credential.
+function fingerprint(text) {
+  let first = 0x9e3779b9
+  let second = 0x85ebca6b
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    first = Math.imul(first ^ code, 2654435761)
+    second = Math.imul(second ^ code, 1597334677)
+  }
+  first = Math.imul(first ^ (first >>> 16), 2246822507) ^ Math.imul(second ^ (second >>> 13), 3266489909)
+  second = Math.imul(second ^ (second >>> 16), 2246822507) ^ Math.imul(first ^ (first >>> 13), 3266489909)
+  return `${(second >>> 0).toString(36)}${(first >>> 0).toString(36)}`
+}
+
+// The sign-in typing is kept for now, or null when signed out. A shared-browser
+// session keeps its identity when its credential is renewed; the owner's
+// credential lasts the whole sign-in, so a sign-in in another tab (even one
+// this page never saw signed out) is a different one.
 function draftSession() {
   const token = getToken()
   if (!token) return null
-  return isEphemeralAuth() ? guestDraftSession(token) : 'signed-in'
+  if (isEphemeralAuth()) return guestDraftSession(token)
+  const claims = tokenClaims(token)
+  if (claims?.browser_grant) return `shared:${claims.browser_grant}:${claims.browser_session ?? ''}`
+  return `owner:${fingerprint(token)}`
 }
 
-function readAll(storage) {
+const isDraft = value => typeof value?.content === 'string' && typeof value.baseline === 'string'
+  && typeof value.path === 'string' && Number.isFinite(value.at)
+
+// Every kept record in `storage`, as { key, draft }; draft is null where the
+// record is unreadable (the bounds drop it).
+function records(storage) {
+  const found = []
   try {
-    const parsed = JSON.parse(storage?.getItem(KEPT_FILE_DRAFTS_KEY) || 'null')
-    return Array.isArray(parsed?.drafts) ? parsed.drafts : []
-  } catch { return [] }
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index)
+      if (!key?.startsWith(KEPT_FILE_DRAFT_PREFIX)) continue
+      let draft = null
+      try { draft = JSON.parse(storage.getItem(key)) } catch { /* unreadable */ }
+      found.push({ key, draft: isDraft(draft) ? { ...draft, key } : null })
+    }
+  } catch { /* storage unavailable */ }
+  return found
 }
 
 const fresh = (draft, now) => now - draft.at <= KEPT_DRAFT_MAX_AGE_MS
@@ -77,55 +114,62 @@ const fresh = (draft, now) => now - draft.at <= KEPT_DRAFT_MAX_AGE_MS
 // The drafts that may still be offered back: the session's, within the age
 // bound, newest first.
 function liveDrafts(storage, session, now = Date.now()) {
-  return readAll(storage)
-    .filter(draft => draft.session === session && fresh(draft, now))
+  return records(storage).map(record => record.draft)
+    .filter(draft => draft?.session === session && fresh(draft, now))
     .sort((a, b) => b.at - a.at)
+}
+
+function remove(storage, keys) {
+  for (const key of keys) {
+    try { if (key) storage.removeItem(key) } catch { /* storage unavailable */ }
+  }
 }
 
 const sizeOf = draft => draft.content.length + draft.baseline.length
 
-// Newest first, within the bounds.
-function bounded(drafts, now) {
+// The drafts the bounds keep: `first` (a write's new versions) ahead of the
+// rest, then the newest.
+function bounded(drafts, now, first = []) {
   const kept = []
   let chars = 0
-  for (const draft of [...drafts].sort((a, b) => b.at - a.at)) {
-    if (!fresh(draft, now) || kept.length >= MAX_KEPT_DRAFTS) continue
-    if (chars + sizeOf(draft) > MAX_KEPT_CHARS) continue
+  const rest = drafts.filter(draft => !first.includes(draft)).sort((a, b) => b.at - a.at)
+  for (const draft of [...first, ...rest]) {
+    if (!fresh(draft, now) || kept.length >= MAX_KEPT_DRAFTS || chars + sizeOf(draft) > MAX_KEPT_CHARS) continue
     kept.push(draft)
     chars += sizeOf(draft)
   }
   return kept
 }
 
-// `drafts` newest first. A full storage drops the oldest until the newer ones
-// fit; when none fits, what was kept before stays.
-function writeAll(storage, drafts) {
-  if (!drafts.length) {
-    try { storage.removeItem(KEPT_FILE_DRAFTS_KEY) } catch { /* storage unavailable */ }
-    return
-  }
-  for (let count = drafts.length; count > 0; count -= 1) {
-    try {
-      storage.setItem(KEPT_FILE_DRAFTS_KEY, JSON.stringify({ drafts: drafts.slice(0, count) }))
-      return
-    } catch { /* full: try without the oldest */ }
-  }
+// Drops what the bounds no longer keep (and unreadable records), never one
+// of `written`, this write's own.
+function prune(storage, now, written = []) {
+  const all = records(storage)
+  const first = all.map(record => record.draft).filter(draft => draft && written.includes(draft.key))
+  const kept = new Set(bounded(all.map(record => record.draft).filter(Boolean), now, first).map(draft => draft.key))
+  remove(storage, all.filter(record => !kept.has(record.key)).map(record => record.key))
 }
 
-// One editor's draft of one file, as written at one moment.
-const sameVersion = (draft, version) => !!version
-  && draft.path === version.path && draft.writer === version.writer && draft.at === version.at
-
-// Replaces the drafts `replaces` picks with `added`. A new version that does
-// not fit the bounds leaves the one it would have replaced.
-function update(storage, replaces, added, now) {
-  if (!storage) return
-  const all = readAll(storage)
-  const replaced = all.filter(replaces)
-  let next = bounded([...all.filter(draft => !replaces(draft)), ...added], now)
-  const refused = new Set(added.filter(draft => !next.includes(draft)).map(draft => draft.path))
-  if (refused.size) next = bounded([...next, ...replaced.filter(draft => refused.has(draft.path))], now)
-  writeAll(storage, next)
+// Writes one record. A full storage makes room by dropping the oldest drafts
+// older than this one, other than `spared`; when even that is not enough,
+// they are put back and nothing changes. Whether it was written.
+function put(storage, key, draft, spared) {
+  const value = JSON.stringify(draft)
+  try { storage.setItem(key, value); return true } catch { /* full */ }
+  const older = records(storage)
+    .filter(record => !spared.has(record.key) && (!record.draft || record.draft.at < draft.at))
+    .sort((a, b) => (a.draft?.at ?? -Infinity) - (b.draft?.at ?? -Infinity))
+  const dropped = []
+  for (const record of older) {
+    let raw = null
+    try { raw = storage.getItem(record.key); storage.removeItem(record.key) } catch { break }
+    dropped.push([record.key, raw])
+    try { storage.setItem(key, value); return true } catch { /* still full */ }
+  }
+  for (const [droppedKey, raw] of dropped) {
+    try { if (raw != null) storage.setItem(droppedKey, raw) } catch { /* storage unavailable */ }
+  }
+  return false
 }
 
 let writers = 0
@@ -133,18 +177,17 @@ const newWriter = () => `${Math.random().toString(36).slice(2, 10)}-${(writers +
 
 /**
  * Offers back the newest kept draft of one file still worth offering, given
- * the file as it is now (`latest`: { content, revision }): { kept, reopened },
- * where `reopened` is what to show (`reopenKeptDraft`) and `kept` the version
- * to `adopt`. Versions the file already holds are forgotten on the way.
- * null when there is nothing to offer.
+ * the file as it is now (`latest`: { content, revision }, or null when it is
+ * no longer text): { kept, reopened }, where `reopened` is what to show
+ * (`reopenKeptDraft`) and `kept` the version to `adopt`. Versions the file
+ * already holds are forgotten on the way. null when there is nothing to offer.
  */
 export function reopenFileDraft(scope, path, latest, { storage = draftStorage(), session = draftSession() } = {}) {
   if (!session) return null
-  const now = Date.now()
-  for (const kept of liveDrafts(storage, session, now).filter(draft => draft.scope === scope && draft.path === path)) {
+  for (const kept of liveDrafts(storage, session).filter(draft => draft.scope === scope && draft.path === path)) {
     const reopened = reopenKeptDraft(kept, latest)
     if (reopened) return { kept, reopened }
-    update(storage, draft => draft.scope === scope && sameVersion(draft, kept), [], now)
+    remove(storage, [kept.key])
   }
   return null
 }
@@ -161,35 +204,58 @@ export function keptFileDraft(scope, path, { storage = draftStorage(), session =
  * { [path]: { content, baseline, revision } }; `flush()` writes what changed
  * and forgets each version it kept, or `adopt`ed (`reopenFileDraft`), of a
  * file that is no longer unsaved (saved, or discarded). Other versions
- * (another tab's, a file not reopened yet) are left alone. Once its sign-in
- * ends it writes nothing more: signing out clears the storage after it.
+ * (another tab's, a file not reopened yet) are left alone. A new version
+ * replaces the earlier one only once it is written: one the bounds or a full
+ * storage refuse leaves the earlier copy kept. Once its sign-in ends or
+ * changes it writes nothing more: signing out clears the storage after it.
  */
 export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
   const writer = newWriter()
+  let count = 0
   // Cleared for good once the sign-in it was created under ends.
   let own = session()
   let noted = {}
-  // Per file: the draft last written, and the stored version reopened here.
+  // Per file: the typing last written and its record, and the record
+  // reopened here.
   const written = new Map()
   const adopted = new Map()
-  const mine = paths => draft => draft.scope === scope && paths.has(draft.path)
-    && (draft.writer === writer || sameVersion(draft, adopted.get(draft.path)))
   return {
     scope,
     note(unsaved) { noted = unsaved },
-    adopt(path, version) { adopted.set(path, version) },
+    adopt(path, version) { adopted.set(path, version.key) },
     flush() {
       if (own && session() !== own) own = null
-      if (!own) return
+      const store = storage()
+      if (!own || !store) return
       const forgotten = [...new Set([...written.keys(), ...adopted.keys()])].filter(path => !Object.hasOwn(noted, path))
-      const kept = Object.entries(noted).filter(([path, draft]) => written.get(path) !== draft)
-      if (!forgotten.length && !kept.length) return
-      const now = Date.now()
-      update(storage(), mine(new Set([...forgotten, ...kept.map(([path]) => path)])), kept.map(([path, draft]) => ({
-        scope, path, content: draft.content, baseline: draft.baseline, revision: draft.revision ?? null, at: now, writer, session: own,
-      })), now)
+      const changed = Object.entries(noted).filter(([path, draft]) => written.get(path)?.draft !== draft)
+      if (!forgotten.length && !changed.length) return
+      remove(store, forgotten.flatMap(path => [written.get(path)?.key, adopted.get(path)]))
       for (const path of forgotten) { written.delete(path); adopted.delete(path) }
-      for (const [path, draft] of kept) written.set(path, draft)
+
+      const now = Date.now()
+      const versions = changed.map(([path, draft]) => ({
+        scope, path, content: draft.content, baseline: draft.baseline, revision: draft.revision ?? null,
+        at: now, writer, session: own, key: `${KEPT_FILE_DRAFT_PREFIX}${writer}:${(count += 1)}`,
+      }))
+      const earlier = path => [written.get(path)?.key, adopted.get(path)].filter(Boolean)
+      const replaced = new Set(changed.flatMap(([path]) => earlier(path)))
+      const others = records(store).map(record => record.draft).filter(draft => draft && !replaced.has(draft.key))
+      const admitted = new Set(bounded(others, now, versions))
+      const done = []
+      versions.forEach((version, index) => {
+        const [path, typing] = changed[index]
+        const { key, ...draft } = version
+        // Making room never drops the earlier copy of another file this
+        // write has not reached yet: its own new version may not fit.
+        const spared = new Set([...replaced].filter(candidate => !earlier(path).includes(candidate)))
+        if (!admitted.has(version) || !put(store, key, draft, spared)) return
+        remove(store, earlier(path))
+        written.set(path, { draft: typing, key })
+        adopted.delete(path)
+        done.push(key)
+      })
+      prune(store, now, done)
     },
   }
 }
@@ -210,11 +276,14 @@ export function combineWithLatest(typing, latest) {
  * combined line by line, offered only where they changed different lines;
  * Combine computes it again from the typing then), keep it as a new file, or
  * load the latest. Never combined unasked: a draft whose save reached the
- * file just before the page went may already be in it.
+ * file just before the page went may already be in it. A file that is no
+ * longer text (`latest` null) offers only keeping it as a new file or loading
+ * the latest (`replaced`).
  */
 export function reopenKeptDraft(kept, latest) {
-  if (kept.content === latest.content) return null
   const draft = { content: kept.content, baseline: kept.baseline, revision: kept.revision }
+  if (!latest) return { ...draft, changedElsewhere: { replaced: true } }
+  if (kept.content === latest.content) return null
   if (kept.baseline === latest.content) return draft
   return {
     ...draft,
@@ -227,31 +296,25 @@ export function reopenKeptDraft(kept, latest) {
 
 const toCopy = draft => ({ path: draft.path, label: 'File', text: draft.content })
 // The sessions of one project's link guests share `guest:<project>:`.
-const ofGuestsOf = projectId => draft => fresh(draft, Date.now()) && !!draft.session?.startsWith(`guest:${projectId}:`)
+const ofGuestsOf = projectId => draft => !!draft?.session?.startsWith(`guest:${projectId}:`)
 
-/**
- * A link guest's session (its access `token`) ended: the file typing it kept
- * in this tab, to copy. The same project's typing from any other guest
- * session in this tab is forgotten, so a reload of the end screen lists
- * exactly this (`keptFileTextToCopy`).
- */
-export function endGuestFileDrafts(token, storage = draftStorage()) {
-  const session = guestDraftSession(token)
-  const drafts = liveDrafts(storage, session)
-  const project = tokenClaims(token)?.project_id
-  if (project) {
-    const guests = ofGuestsOf(project)
-    update(storage, draft => guests(draft) && draft.session !== session, [], Date.now())
-  }
-  return drafts.map(toCopy)
+/** The file typing one link guest's session (`guestDraftSession`) kept in this tab, newest first, to copy. */
+export function guestFileTextToCopy(session, storage = draftStorage()) {
+  return liveDrafts(storage, session).map(toCopy)
 }
 
-/** The file typing a link guest's ended session left in this tab for `projectId`, as its reloaded end screen lists it. */
-export function keptFileTextToCopy(projectId, storage = draftStorage()) {
-  return readAll(storage).filter(ofGuestsOf(projectId)).sort((a, b) => b.at - a.at).map(toCopy)
+/**
+ * A link guest's session of `projectId` ended: the file typing it kept in
+ * this tab, to copy. The same project's typing from any other guest session
+ * in this tab is forgotten.
+ */
+export function endGuestFileDrafts(projectId, session, storage = draftStorage()) {
+  const others = records(storage).map(record => record.draft).filter(draft => ofGuestsOf(projectId)(draft) && draft.session !== session)
+  remove(storage, others.map(draft => draft.key))
+  return guestFileTextToCopy(session, storage)
 }
 
 /** Done with the end screen: the project's guest typing in this tab goes. */
 export function forgetGuestFileDrafts(projectId, storage = draftStorage()) {
-  update(storage, ofGuestsOf(projectId), [], Date.now())
+  remove(storage, records(storage).map(record => record.draft).filter(ofGuestsOf(projectId)).map(draft => draft.key))
 }

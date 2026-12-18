@@ -4,7 +4,8 @@
    member's new role keeps the open file and its typing, and one who can no
    longer edit keeps the text to copy, with nothing sent. A rename, or a
    replacement by a file that is not text, never drops the typing or its
-   choice. (A plain text file:
+   choice, whether it is open then or opened after. A member who can no
+   longer edit is never offered a recovery that writes. (A plain text file:
    a Markdown preview needs a DOM this suite does not have.) */
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -64,6 +65,7 @@ function fileSource({ id = 'project-1', readOnly = false, liveSync = false } = {
     gitDiff: async () => json({ available: false }),
     readFile: async path => {
       server.reads.push(path)
+      if (server.unavailable) return new Response(null, { status: 503 })
       const file = server.files[path]
       if (!file) return new Response(null, { status: 404 })
       // A file that is not text (bytes that are not UTF-8) comes back raw.
@@ -328,5 +330,67 @@ test('a reopened draft renamed elsewhere keeps waiting for its choice at its new
     await new Promise(resolve => setTimeout(resolve, 800))
     await settle()
     assert.deepEqual(server.writes, [], 'not combined or saved unasked')
+  } finally { finder.view.unmount() }
+})
+
+test('typing kept for a file since replaced by one that is not text opens beside the same choice, and saves nothing', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  server.files['notes.txt'] = { bytes: new Uint8Array([0xff, 0xfe, 0x00]), revision: 'b1' }
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /This file was replaced elsewhere/)
+    assert.ok(finder.button('Keep as a new file'))
+    assert.ok(finder.button('Load latest'))
+    finder.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [])
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content, 'one\ntwo\nmine\n')
+  } finally { finder.view.unmount() }
+})
+
+test('Load latest on a replaced file keeps the typing and its choice until the latest version can be read', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  server.files['notes.txt'] = { bytes: new Uint8Array([0xff, 0xfe, 0x00]), revision: 'b1' }
+  const finder = openFinder()
+  try {
+    await settle()
+    server.unavailable = true
+    finder.button('Load latest').props.onClick()
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nmine\n', 'the typing stays')
+    assert.match(finder.text(), /This file was replaced elsewhere/)
+    assert.match(finder.text(), /Couldn’t load the latest version/)
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content, 'one\ntwo\nmine\n')
+    // Read again once the server answers: the typing goes only now.
+    server.unavailable = false
+    finder.button('Load latest').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.doesNotMatch(finder.text(), /replaced elsewhere/)
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
+  } finally { finder.view.unmount() }
+})
+
+test('a viewer’s kept typing beside a newer version offers Copy and Discard, never a recovery that writes', async () => {
+  keepEarlierTyping('one\nmine\n', { scope: 'member:project-1' })
+  server.files['notes.txt'] = { content: 'one\ntwo\nthree\n', revision: 'r2' }
+  const finder = openFinder(fileSource({ id: 'member:project-1', readOnly: true }))
+  try {
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\nmine\n')
+    assert.match(finder.text(), /You can no longer edit this file/)
+    assert.ok(finder.button('Copy'))
+    assert.ok(finder.button('Discard'))
+    assert.equal(finder.button('Keep as a new file'), undefined)
+    assert.equal(finder.button('Combine'), undefined)
+    finder.button('Discard').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.deepEqual(server.writes, [])
   } finally { finder.view.unmount() }
 })
