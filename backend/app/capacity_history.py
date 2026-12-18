@@ -75,12 +75,19 @@ def forecast(
   observations spanning a minimum interval — never a fabricated rate from one
   or two points.
   """
-  pts = [
-    (float(s["ts"]), float(s["data_free_bytes"]))
-    for s in samples
-    if isinstance(s.get("ts"), (int, float))
-    and isinstance(s.get("data_free_bytes"), (int, float))
-  ]
+  # A resize is a step in free space, not a change in consumption. Fit
+  # only the current volume size and the time since the last clock rollback.
+  pts: list[tuple[float, float]] = []
+  total = None
+  for sample in samples:
+    ts, free = sample.get("ts"), sample.get("data_free_bytes")
+    if not isinstance(ts, (int, float)) or not isinstance(free, (int, float)):
+      continue
+    size = sample.get("data_total_bytes")
+    if pts and (ts < pts[-1][0] or size != total):
+      pts.clear()
+    total = size
+    pts.append((float(ts), float(free)))
   if len(pts) < min_samples:
     return {"status": "insufficient_history", "samples_used": len(pts)}
   t0 = pts[0][0]

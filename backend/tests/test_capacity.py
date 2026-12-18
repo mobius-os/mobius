@@ -252,6 +252,35 @@ def test_ring_trims_at_high_water(tmp_path, monkeypatch):
 # --- capacity_history.py: forecast ------------------------------------------
 
 
+def test_growth_does_not_hide_ongoing_consumption():
+  samples = [
+    {"ts": i * 300, "data_total_bytes": total * GIB, "data_free_bytes": (total - i - 3) * GIB}
+    for i, total in enumerate([8, 8, 8, 16, 16, 16])
+  ]
+  result = capacity_history.forecast(samples)
+  assert result["time_to_exhaustion_seconds"] == pytest.approx(2400)
+  assert result["samples_used"] == 3
+
+
+def test_resize_starts_a_new_window_even_after_a_missing_read():
+  old = [{"ts": i * 300, "data_total_bytes": 16 * GIB, "data_free_bytes": 9 * GIB}
+         for i in range(3)]
+  gap = {"ts": 900, "data_total_bytes": None, "data_free_bytes": None}
+  new = {"ts": 1200, "data_total_bytes": 8 * GIB, "data_free_bytes": GIB}
+  result = capacity_history.forecast([*old, gap, new])
+  assert result == {"status": "insufficient_history", "samples_used": 1}
+
+
+def test_clock_rollback_does_not_mix_overlapping_measurements():
+  samples = [
+    {"ts": t, "data_free_bytes": (12 - i) * GIB}
+    for i, t in enumerate([0, 300, 600, 900, 600, 900, 1200])
+  ]
+  result = capacity_history.forecast(samples)
+  assert result["time_to_exhaustion_seconds"] == pytest.approx(1800)
+  assert result["samples_used"] == 3
+
+
 def test_forecast_insufficient_history():
   assert capacity_history.forecast([])["status"] == "insufficient_history"
   two = [{"ts": 0, "data_free_bytes": 10}, {"ts": 600, "data_free_bytes": 9}]
