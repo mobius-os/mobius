@@ -330,7 +330,12 @@ def _ended(pending: PendingStep, status: dict) -> RunResult:
 
 async def _await_quiet(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
   target, chat_id = pending["target_sha"], pending["chat_id"]
-  if not status["needs_restart"] and status["unfinished_update"] is None:
+  unfinished = status["unfinished_update"]
+  if unfinished is not None:
+    if (unfinished["stage"] != "finish" or unfinished["action"] != "restart"
+        or unfinished["target_sha"] != target):
+      return RunResult("needs_help", target, chat_id)
+  elif not status["needs_restart"] or status["installed_release_sha"] != target:
     return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
@@ -351,6 +356,8 @@ async def _await_agent(session_factory, schedule, pending: PendingStep, status: 
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
+    if unfinished["target_sha"] != target:
+      return RunResult("needs_help", target, chat_id)
     return await _finish_prepared(session_factory, schedule, unfinished, chat_id)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)

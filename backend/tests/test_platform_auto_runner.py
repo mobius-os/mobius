@@ -179,6 +179,37 @@ def test_restart_is_postponed_after_two_quiet_hours_never_come(world):
   assert result.outcome == "restart_postponed" and result.pending is None
 
 
+@pytest.mark.parametrize("unfinished", [
+  None,
+  {"stage": "resolve", "action": "replace", "target_sha": PLAN["target_sha"]},
+  {"stage": "settling", "action": "none", "target_sha": PLAN["target_sha"]},
+  {"stage": "finish", "action": "replace", "target_sha": PLAN["target_sha"]},
+  {"stage": "finish", "action": "restart", "target_sha": "3" * 40},
+])
+def test_waiting_restart_does_not_start_a_different_step(world, unfinished):
+  state, calls = world
+  state["status"] = _status(needs_restart=True, installed_release_sha="3" * 40,
+                            unfinished_update=unfinished)
+  pending = record.pending_step("restart", PLAN["target_sha"], "original")
+  record.write_state({"schedule": _schedule(), "pending": pending})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert ("restart",) not in calls
+
+
+def test_waiting_restart_accepts_the_matching_prepared_release(world):
+  state, _ = world
+  state["status"] = _status(installed_release_sha=PLAN["current_sha"], unfinished_update={
+    "stage": "finish", "action": "restart", "target_sha": PLAN["target_sha"],
+  })
+  assert _advance(record.pending_step("restart", PLAN["target_sha"])).pending["stage"] == "restarting"
+
+
 def test_quiet_chats_start_the_restart(world):
   state, calls = world
   state["status"] = _status(needs_restart=True)
@@ -494,6 +525,19 @@ def test_an_agent_prepared_container_update_is_replaced(world, monkeypatch):
 
   assert len(rebuilds) == 1
   assert result.pending["stage"] == "container" and result.pending["chat_id"] == "resolver-chat"
+
+
+@pytest.mark.parametrize("action", ["restart", "replace"])
+def test_agent_wait_does_not_finish_another_release(world, monkeypatch, action):
+  rebuilds = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  state, _ = world
+  state["status"] = _status(unfinished_update={**_PREPARED_REPLACE, "action": action})
+  pending = record.pending_step("agent", "3" * 40, "original")
+  result = asyncio.run(runner.advance_pending(_OwnerSession, {"schedule": _schedule(), "pending": pending}))
+
+  assert rebuilds == []
+  assert result == runner.RunResult("needs_help", "3" * 40, "original")
 
 
 def _stopped_for_owner(outcome: str) -> dict:
