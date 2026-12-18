@@ -1853,6 +1853,40 @@ def _followed_release(repo: Path) -> FollowedRelease:
   return FollowedRelease(release, None, digest)
 
 
+class ReleaseBaseline(NamedTuple):
+  """What this instance follows and the official code it runs, for Settings."""
+
+  channel: str | None
+  # ``FollowedRelease.waiting``: why the channel offers nothing now.
+  waiting: str | None
+  # The release the channel follows; None when this clone knows none.
+  followed_sha: str | None
+  # The newest official commit the checkout contains, and its commit time.
+  # Local changes are measured from it, so an update that is only available
+  # never counts as one.
+  installed_sha: str | None
+  installed_committed_at: str | None
+  # The newest finished Stable release the last check proved, and its name.
+  stable_sha: str | None
+  stable_version: str | None
+
+
+def release_baseline(repo: Path = PLATFORM_REPO) -> ReleaseBaseline:
+  """The followed release and the installed official commit. Fetch-free."""
+  with _status_ref_reads():
+    followed = _followed_release(repo)
+    installed = _official_source_within(repo, followed.sha)
+    return ReleaseBaseline(
+      channel=followed_channel(),
+      waiting=followed.waiting,
+      followed_sha=followed.sha,
+      installed_sha=installed,
+      installed_committed_at=_commit_timestamp(repo, installed),
+      stable_sha=_rev(repo, _STABLE_RELEASE_REF) or None,
+      stable_version=_stable_release_version(repo),
+    )
+
+
 def release_image_digest(target_sha: str, repo: Path = PLATFORM_REPO) -> str | None:
   """The proven image digest the followed Stable release carries, when
   ``target_sha`` is that release; None on Main and for any other target.
