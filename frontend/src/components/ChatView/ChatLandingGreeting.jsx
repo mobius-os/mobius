@@ -21,16 +21,15 @@ export default function ChatLandingGreeting({ onSuggestion = null, draft = '' })
         </button>
       )}
       {suggestions.length > 0 && (
-        <div className="chat__empty-suggestions" role="list" aria-label="Suggestions">
+        <div className="chat__empty-suggestions" role="group" aria-label="Suggestions">
           {suggestions.map(suggestion => (
             <button
               key={suggestion.id}
               type="button"
               className="chat__quick-action-chip"
-              role="listitem"
               onClick={() => onSuggestion(suggestion.prompt)}
             >
-              {suggestion.label}
+              <span className="chat__empty-suggestion-label">{suggestion.label}</span>
             </button>
           ))}
         </div>

@@ -641,7 +641,8 @@ test("a project's new chat offers its template's starter prompts and keeps its m
     ],
   }))
   assert.match(page, /<button type="button" class="chat__empty-action">Open PDF<\/button>/)
-  assert.match(page, /class="chat__empty-suggestions" role="list" aria-label="Suggestions"><button type="button" class="chat__quick-action-chip" role="listitem">Outline a chapter<\/button>/)
+  // Each starter is a real button (no role overriding it) in a labelled group.
+  assert.match(page, /<div class="chat__empty-suggestions" role="group" aria-label="Suggestions"><button type="button" class="chat__quick-action-chip"><span class="chat__empty-suggestion-label">Outline a chapter<\/span><\/button><\/div>/)
   // The landing is the chat: the result and its source stay closed until asked for.
   assert.doesNotMatch(page, /project-finder|artifact-workspace/)
 })

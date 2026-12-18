@@ -130,6 +130,76 @@ export function typingLeftUnsaved({ shown, drafts, coEditedPath = null }) {
   return left
 }
 
+// Typing an editor closed on before it saved, per file (`sourceId` and path),
+// kept here until a save lands. A closed editor can neither show a failed
+// save nor keep the text, so the typing must outlive it: a failure that looks
+// temporary (an unreachable or busy server) is retried after each of
+// `KEPT_TYPING_RETRY_MS`, and showing the file again hands the typing back to
+// an editor (`takeKeptTyping`), whose autosave and errors own it from then on.
+// Kept for the page's life; a reload starts without it.
+const keptTyping = new Map()
+const KEPT_TYPING_RETRY_MS = [2000, 10000, 30000, 60000]
+const keptTypingKey = (sourceId, path) => `${sourceId}\n${path}`
+
+function saveMayWorkLater(cause) {
+  return !cause?.code && !(cause?.status < 500)
+}
+
+/**
+ * Keeps `typing` ({ content, baseline, revision, typedFrom }) until
+ * `save(typing)` resolves, retrying a failure that looks temporary. Resolves
+ * to 'saved', 'taken' (an editor took the typing back, or newer typing for
+ * the file replaced it) or 'kept' (still here for the file's next editor).
+ */
+export async function keepTypingUntilSaved({
+  sourceId, path, typing, save,
+  retryDelays = KEPT_TYPING_RETRY_MS,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  const key = keptTypingKey(sourceId, path)
+  keptTyping.set(key, typing)
+  for (let attempt = 0; ; attempt += 1) {
+    if (keptTyping.get(key) !== typing) return 'taken'
+    try {
+      await save(typing)
+      if (keptTyping.get(key) === typing) keptTyping.delete(key)
+      return 'saved'
+    } catch (cause) {
+      if (!saveMayWorkLater(cause) || attempt >= retryDelays.length) return 'kept'
+    }
+    await sleep(retryDelays[attempt])
+  }
+}
+
+/** Hands an editor showing `path` the typing a closed editor left there unsaved, once; or null. */
+export function takeKeptTyping(sourceId, path) {
+  const key = keptTypingKey(sourceId, path)
+  const typing = keptTyping.get(key) || null
+  keptTyping.delete(key)
+  return typing
+}
+
+/**
+ * Lets go of files whose typing may still be saving (closing a file's tab,
+ * leaving the project): waits up to `patienceMs` for their saves, then asks
+ * (`confirm(paths)`) about any still unsaved. Resolves true to go ahead. A
+ * request another navigation has overtaken (`stillWanted()` turned false)
+ * is dropped: it neither asks nor goes ahead.
+ */
+export async function lettingGoOfTyping({
+  paths, unsaved, confirm, stillWanted = () => true, patienceMs = 3000, stepMs = 150,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+}) {
+  const left = () => paths.filter(path => unsaved().has(path))
+  for (let waited = 0; waited < patienceMs && left().length && stillWanted(); waited += stepMs) {
+    await sleep(stepMs)
+  }
+  if (!stillWanted()) return false
+  const remaining = left()
+  if (!remaining.length) return true
+  return (await confirm(remaining)) && stillWanted()
+}
+
 /** The revision the server gives a text: the SHA-256 of its UTF-8 bytes, as hex. */
 export async function textRevision(text) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))

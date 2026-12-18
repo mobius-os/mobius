@@ -2,7 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
-import { saveTypedText, takeInNewerText, typingLeftUnsaved } from '../projectTextSave.js'
+import {
+  keepTypingUntilSaved, lettingGoOfTyping, saveTypedText, takeInNewerText, takeKeptTyping, typingLeftUnsaved,
+} from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -187,4 +189,119 @@ test('an editor closed before its autosave ran still hands over the shown file a
   assert.deepEqual(typingLeftUnsaved({ shown: { ...shown, dirty: false }, drafts: {} }), [])
   assert.deepEqual(typingLeftUnsaved({ shown, drafts: {}, coEditedPath: 'notes.md' }), [])
   assert.deepEqual(typingLeftUnsaved({ shown: null, drafts: null }), [])
+})
+
+// A server that answers 503 while `down`, as one restarting or overloaded does.
+function flakyServer(path, text) {
+  const server = fakeServer(path, text)
+  const healthy = server.source.writeFile
+  server.down = true
+  server.source.writeFile = (...args) => (server.down ? json({ detail: 'Service unavailable' }, 503) : healthy(...args))
+  return server
+}
+
+function leftTyping(server, opened, typed) {
+  const revision = revisionOf(opened)
+  const typing = { content: typed, baseline: opened, revision, typedFrom: { revision, text: opened } }
+  const save = kept => saveTypedText(server.source, { path: 'notes.md', text: kept.content, base: kept.baseline, baseRevision: kept.revision, typedFrom: kept.typedFrom })
+  return { typing, save }
+}
+
+test('typing left by a closed editor survives a failed save and comes back when the file is reopened', async () => {
+  const server = flakyServer('notes.md', 'one\n')
+  const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
+  const outcome = await keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, retryDelays: [] })
+  assert.equal(outcome, 'kept')
+  assert.equal(server.files['notes.md'], 'one\n')
+  // Reopening the file hands the typing to its editor, once; another
+  // project's file of the same name has none.
+  assert.equal(takeKeptTyping('project-2', 'notes.md'), null)
+  assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing)
+  assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
+  // The editor's own save then lands it once the server is back.
+  server.down = false
+  await save(typing)
+  assert.equal(server.files['notes.md'], 'one\ntwo\n')
+})
+
+test('typing left by a closed editor is saved by a retry once the server recovers, then let go', async () => {
+  const server = flakyServer('notes.md', 'one\n')
+  const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
+  const waits = []
+  const outcome = await keepTypingUntilSaved({
+    sourceId: 'project-1', path: 'notes.md', typing, save,
+    retryDelays: [2000, 10000],
+    sleep: async ms => { waits.push(ms); if (waits.length === 2) server.down = false },
+  })
+  assert.equal(outcome, 'saved')
+  assert.deepEqual(waits, [2000, 10000])
+  assert.equal(server.files['notes.md'], 'one\ntwo\n')
+  assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
+})
+
+test('an editor that takes left typing back stops the background retries', async () => {
+  const server = flakyServer('notes.md', 'one\n')
+  const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
+  const outcome = await keepTypingUntilSaved({
+    sourceId: 'project-1', path: 'notes.md', typing, save,
+    retryDelays: [2000, 10000],
+    sleep: async () => { assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing) },
+  })
+  assert.equal(outcome, 'taken')
+  assert.equal(server.writes.length, 0)
+})
+
+test('left typing that clashes with a newer edit is kept for its editor rather than retried', async () => {
+  const server = fakeServer('notes.md', 'one\n')
+  let attempts = 0
+  const refused = Object.assign(new Error('This file changed elsewhere on the same lines.'), { code: 'file_changed' })
+  const typing = { content: 'mine\n', baseline: 'one\n', revision: revisionOf('one\n'), typedFrom: null }
+  const outcome = await keepTypingUntilSaved({
+    sourceId: 'project-1', path: 'notes.md', typing,
+    save: async () => { attempts += 1; throw refused },
+    retryDelays: [0, 0], sleep: async () => {},
+  })
+  assert.equal(outcome, 'kept')
+  assert.equal(attempts, 1)
+  assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing)
+  assert.equal(server.files['notes.md'], 'one\n')
+})
+
+test('letting go of files waits for their saves and asks only about typing still unsaved', async () => {
+  const unsaved = new Set(['a.md', 'b.md'])
+  const asked = []
+  const confirm = async paths => { asked.push(paths); return true }
+  // Saves that finish while it waits: no question.
+  const settled = await lettingGoOfTyping({ paths: ['a.md'], unsaved: () => unsaved, confirm, sleep: async () => { unsaved.delete('a.md') } })
+  assert.equal(settled, true)
+  assert.deepEqual(asked, [])
+  // Typing that still can't save asks, and the answer decides.
+  const stuck = await lettingGoOfTyping({ paths: ['b.md'], unsaved: () => unsaved, confirm: async paths => { asked.push(paths); return false }, sleep: async () => {} })
+  assert.equal(stuck, false)
+  assert.deepEqual(asked, [['b.md']])
+})
+
+test('leaving a project that another navigation overtook neither asks nor goes ahead', async () => {
+  const unsaved = new Set(['a.md'])
+  let asked = 0
+  // Back pressed while it waited for a save: no question, no navigation,
+  // even though the save then landed.
+  let wanted = true
+  const overtakenWhileWaiting = await lettingGoOfTyping({
+    paths: ['a.md'], unsaved: () => unsaved, stillWanted: () => wanted,
+    confirm: async () => { asked += 1; return true },
+    sleep: async () => { wanted = false; unsaved.delete('a.md') },
+  })
+  assert.equal(overtakenWhileWaiting, false)
+  assert.equal(asked, 0)
+  // Back pressed while the question was open: its answer is not acted on.
+  unsaved.add('a.md')
+  wanted = true
+  const overtakenWhileAsking = await lettingGoOfTyping({
+    paths: ['a.md'], unsaved: () => unsaved, stillWanted: () => wanted,
+    confirm: async () => { asked += 1; wanted = false; return true },
+    sleep: async () => {},
+  })
+  assert.equal(overtakenWhileAsking, false)
+  assert.equal(asked, 1)
 })

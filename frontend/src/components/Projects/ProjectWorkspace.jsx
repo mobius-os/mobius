@@ -12,6 +12,7 @@ import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
 import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
+import { lettingGoOfTyping } from '../../lib/projectTextSave.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -281,17 +282,17 @@ export default function ProjectWorkspace({
   // mid-edit (closing one's tab, leaving the project) waits briefly for that
   // save; only typing that still can't save asks (`ask` words the question
   // for the files left).
-  async function lettingGoOfFiles(paths, ask) {
-    const unsaved = () => paths.filter(path => unsavedRef.current.has(path))
-    for (let waited = 0; waited < 3000 && unsaved().length; waited += 150) {
-      await new Promise(resolve => setTimeout(resolve, 150))
-    }
-    const left = unsaved()
-    return !left.length || confirmDialog({
-      title: left.length === 1
-        ? `“${left[0].split('/').pop()}” hasn’t saved its last edit`
-        : `${left.length} files haven’t saved their last edits`,
-      ...ask(left), tone: 'danger',
+  function lettingGoOfFiles(paths, ask, stillWanted) {
+    return lettingGoOfTyping({
+      paths,
+      unsaved: () => unsavedRef.current,
+      stillWanted,
+      confirm: left => confirmDialog({
+        title: left.length === 1
+          ? `“${left[0].split('/').pop()}” hasn’t saved its last edit`
+          : `${left.length} files haven’t saved their last edits`,
+        ...ask(left), tone: 'danger',
+      }),
     })
   }
 
@@ -305,12 +306,20 @@ export default function ProjectWorkspace({
   }
 
   // All projects closes the project (Standard shows one screen), so it lets
-  // go of its files as closing their tabs does.
+  // go of its files as closing their tabs does. Typing left unsaved goes on
+  // trying to save once the editor closes (ProjectFinder). A leave that
+  // another navigation overtook while it waited (Back, another screen) is
+  // dropped: it neither asks nor goes to All projects.
+  const leaveAttemptRef = useRef(0)
+  useEffect(() => () => { leaveAttemptRef.current += 1 }, [inFront, visible])
   async function leaveProject() {
+    const attempt = ++leaveAttemptRef.current
     if (await lettingGoOfFiles([...unsavedRef.current], left => ({
-      message: `Leave anyway? ${left.length === 1 ? 'That last edit' : 'Those edits'} may be lost.`,
-      confirmLabel: 'Leave without saving',
-    }))) onBack?.()
+      message: left.length === 1
+        ? 'Leave anyway? It’s kept until it saves: opening the file again brings it back.'
+        : 'Leave anyway? They’re kept until they save: opening the files again brings them back.',
+      confirmLabel: 'Leave',
+    }), () => leaveAttemptRef.current === attempt)) onBack?.()
   }
 
   function removeTab(id) {

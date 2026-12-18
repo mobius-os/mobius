@@ -23,7 +23,9 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText, takeInNewerText, textRevision, typingLeftUnsaved } from '../../lib/projectTextSave.js'
+import {
+  keepTypingUntilSaved, saveTypedText, takeInNewerText, takeKeptTyping, textRevision, typingLeftUnsaved,
+} from '../../lib/projectTextSave.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -414,13 +416,23 @@ export default function ProjectFinder({
     }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
   }, [dropDrafts, persistText, queryClient, source])
   // Closing altogether (the project left, or the screen it was on replaced
-  // before a pause's save ran) leaves every file at once: its typing saves
-  // in the background too, rather than going with the editor.
-  const saveDraftInBackgroundRef = useRef(saveDraftInBackground)
-  saveDraftInBackgroundRef.current = saveDraftInBackground
+  // before a pause's save ran) leaves every file at once. Its typing is kept
+  // outside the editor until it saves (`keepTypingUntilSaved`); showing the
+  // file again before then brings it back.
+  const keepLeftTyping = useCallback((path, draft) => {
+    const typing = { ...draft, typedFrom: typedFromRef.current[path] || null }
+    void keepTypingUntilSaved({
+      sourceId: source.id, path, typing,
+      save: kept => persistText(path, kept.content, kept.baseline, kept.revision),
+    }).then(outcome => {
+      if (outcome === 'saved') void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
+    })
+  }, [persistText, queryClient, source])
+  const keepLeftTypingRef = useRef(keepLeftTyping)
+  keepLeftTypingRef.current = keepLeftTyping
   useEffect(() => () => {
     const left = typingLeftUnsaved({ shown: liveFileRef.current, drafts: draftsRef.current, coEditedPath: liveUpRef.current })
-    for (const [path, draft] of left) saveDraftInBackgroundRef.current(path, draft)
+    for (const [path, draft] of left) keepLeftTypingRef.current(path, draft)
   }, [])
 
   // Co-editing (lib/liveDocument.js): while the open file's session is up,
@@ -606,7 +618,10 @@ export default function ProjectFinder({
       loadedFileRef.current = null
       return undefined
     }
-    const draft = draftsRef.current[selected]
+    // Typing a closed editor left here unsaved comes back like a kept draft.
+    const kept = draftsRef.current[selected] ? null : takeKeptTyping(source.id, selected)
+    if (kept?.typedFrom) noteTypedFrom(selected, kept.typedFrom.revision, kept.typedFrom.text)
+    const draft = draftsRef.current[selected] || kept
     if (draft) {
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
@@ -675,7 +690,7 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground])
+  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, noteTypedFrom])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
   useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
