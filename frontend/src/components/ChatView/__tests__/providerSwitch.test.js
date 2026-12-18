@@ -39,6 +39,17 @@ test('staged cross-provider switch uses target Low default but preserves explici
   clearProviderSwitch(chatId)
 })
 
+test('a provider switch retries the installation originally picked, not a replacement', () => {
+  const request = {
+    chatId: 'target-installation', sourceProvider: 'claude', provider: 'app-8',
+    model: 'ft-model', installation: 'original', switchId: 'switch-app',
+  }
+  stageProviderSwitch(request.chatId, request)
+  const pending = getProviderSwitchState(request.chatId).request
+  assert.equal(providerSwitchPayload(pending).expected_model_installation, 'original')
+  clearProviderSwitch(request.chatId)
+})
+
 test('providerSwitchPayload carries the incoming model and stable request id', () => {
   const payload = providerSwitchPayload({
     provider: 'codex',

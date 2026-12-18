@@ -410,11 +410,13 @@ def _over(top, backdrop) -> str:
 def _composed_states():
   user = _rule("index.css", ".chat__text--user")
   chat = "components/ChatView/ChatView.css"
-  settings_btn = _rule("components/SettingsView/settingsButtons.css", ".settings__btn")
-  settings_hover = _rule("components/SettingsView/settingsButtons.css",
-                         '.settings__btn:hover:not(:disabled):not([aria-disabled="true"])')
+  # Settings' buttons are drawn by the shell's one Button (ui/Button.css).
+  settings_btn = _rule("components/ui/Button.css", ".settings__btn")
+  settings_hover = _rule("components/ui/Button.css",
+                         '.settings__btn:where(:hover:not(:disabled):not([aria-disabled="true"]))')
   keys_danger = _rule("components/SettingsView/KeysSection.css", ".settings__btn.settings-keys__danger")
-  pa_btn = _rule("components/ProviderAuth/ProviderAuth.css", ".pa__btn")
+  # The provider sign-in action is the shell's one Button, filled.
+  pa_btn = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   amount_on = _rule("components/SettingsView/WalletSection.css", ".settings__btn.credits__amount-choice--on")
   sheet_selected = _rule("components/ui/ModelSheet.css", ".model-sheet__row--sel,\n.model-sheet__row--sel:hover:not(:disabled)")
   sheet_row = _rule("components/ui/ModelSheet.css", ".model-sheet__row")
@@ -433,7 +435,8 @@ def _composed_states():
   update_primary = _rule("components/NotificationsView/NotificationsView.css", ".notifications__update-action--primary")
   update_badge = _rule("components/NotificationsView/NotificationsView.css", ".notifications__update-badge")
   install_primary = _rule("components/Drawer/InstallSheet.css", ".is__btn--primary")
-  share_primary = _rule("components/Drawer/ShareAppSheet.css", ".sas__btn--primary")
+  # The share sheet's main action is the shell's one Button, filled.
+  share_primary = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
   peer_kind = _rule(chat, ".chat__peer-kind--request,\n.chat__peer-kind--finding,\n.chat__peer-kind--handoff")
   suggested = _rule("components/ChatView/SharedFolderUploadPrompt.css", ".upload-folder-prompt__share")
   badges = [
@@ -474,7 +477,7 @@ def _composed_states():
      "var(--surface)"),
     ("provider sign-in primary", _prop(pa_btn, "color"), _prop(pa_btn, "background"), "var(--bg)"),
     ("provider sign-in primary hover", _prop(pa_btn, "color"),
-     _prop(_rule("components/ProviderAuth/ProviderAuth.css", ".pa__btn:hover:not(:disabled)"), "background"),
+     _prop(settings_hover, "background"),
      "var(--bg)"),
     ("selected model-sheet row", _prop(sheet_row, "color"), _prop(sheet_selected, "background"), "var(--surface)"),
     ("queued message open in the composer", _prop(queued_label, "color"), _prop(queued_row, "background"), "var(--surface)"),

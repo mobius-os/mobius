@@ -4,6 +4,7 @@
    `confirmDialog` (lib/confirmDialog.js); this file only draws it. */
 import { useId, useRef } from 'react'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
+import Button from './Button.jsx'
 import './ConfirmDialog.css'
 
 export default function ConfirmDialog({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', tone, onAnswer }) {
@@ -19,9 +20,9 @@ export default function ConfirmDialog({ title, message, confirmLabel = 'Confirm'
         <h2 id={titleId} className="confirm-dialog__title">{title}</h2>
         {message && <p id={messageId} className="confirm-dialog__message">{message}</p>}
         <div className="confirm-dialog__actions">
-          <button type="button" ref={cancelRef} className="confirm-dialog__button" onClick={() => onAnswer(false)}>{cancelLabel}</button>
-          <button type="button" className={`confirm-dialog__button confirm-dialog__button--primary${tone === 'danger' ? ' is-danger' : ''}`}
-            onClick={() => onAnswer(true)}>{confirmLabel}</button>
+          <Button ref={cancelRef} variant="outline" className="confirm-dialog__button" onClick={() => onAnswer(false)}>{cancelLabel}</Button>
+          <Button color={tone === 'danger' ? 'danger' : undefined} className="confirm-dialog__button"
+            onClick={() => onAnswer(true)}>{confirmLabel}</Button>
         </div>
       </div>
     </div>

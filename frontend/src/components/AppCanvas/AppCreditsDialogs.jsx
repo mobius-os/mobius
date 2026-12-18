@@ -18,6 +18,7 @@ import {
   armPay, armingWait, paymentAmount, pressCounts, restartArming, startArming,
 } from '../../lib/creditsPayment.js'
 import AppIcon from '../AppIcon.jsx'
+import Button from '../ui/Button.jsx'
 
 function now() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -118,7 +119,7 @@ export function AppCreditsPaymentDialog({
             <p className={refusal.failed ? 'app-consent__error' : 'app-consent__meta'}
               role="alert">{refusal.message}</p>
             <div className="app-consent__actions">
-              <button type="button" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</button>
+              <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</Button>
             </div>
           </>
         ) : (
@@ -126,15 +127,15 @@ export function AppCreditsPaymentDialog({
             <p className="app-consent__meta">Nothing is paid until you confirm.</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
-              <button type="button" className="app-consent__btn" ref={cancelRef}
-                onClick={onCancel} disabled={busy}>Cancel</button>
+              <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef}
+                onClick={onCancel} disabled={busy}>Cancel</Button>
               {/* Off while arming without `disabled`, which would swallow the
                   presses that must restart the wait. */}
-              <button type="button" className="app-consent__btn app-consent__btn--primary"
+              <Button size="lg" className="app-consent__btn"
                 onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                 disabled={busy} aria-disabled={pay.armed ? undefined : true}>
                 {busy ? 'Paying…' : `Pay ${figure} in credits`}
-              </button>
+              </Button>
             </div>
           </>
         )}
