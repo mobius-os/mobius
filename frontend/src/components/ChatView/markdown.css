@@ -170,10 +170,11 @@
   background: color-mix(in srgb, var(--muted) 45%, transparent);
 }
 
+/* Automatic width: the table fills the chat and its columns wrap to fit, so
+   only a table whose unbreakable content is wider than the chat scrolls. */
 .md-table {
   border-collapse: collapse;
   font-size: 13px;
-  width: max-content;
   min-width: 100%;
 }
 
@@ -188,11 +189,10 @@
 }
 
 .md-table-cell {
-  /* Bound prose without squeezing short columns or letting unbroken code
-     spill over its neighbours: min-content keeps those spans inside the cell. */
-  display: inline-block;
-  vertical-align: top;
-  width: max-content;
+  /* The cap only limits how much width a prose column asks for, so long prose
+     cannot squeeze short columns; a narrow chat still wraps every column below
+     it. min-content keeps unbroken code inside its own cell. A fixed cell
+     width here would make every prose column 32ch wide even on a phone. */
   max-width: 32ch;
   min-width: min-content;
 }
