@@ -134,12 +134,31 @@ export function typingLeftUnsaved({ shown, drafts, coEditedPath = null }) {
 // kept here until a save lands. A closed editor can neither show a failed
 // save nor keep the text, so the typing must outlive it: a failure that looks
 // temporary (an unreachable or busy server) is retried after each of
-// `KEPT_TYPING_RETRY_MS`, and showing the file again hands the typing back to
-// an editor (`takeKeptTyping`), whose autosave and errors own it from then on.
-// Kept for the page's life; a reload starts without it.
+// `KEPT_TYPING_RETRY_MS`, then every `KEPT_TYPING_RETRY_EVERY_MS` while the
+// page stays open, and showing the file again hands the typing back to an
+// editor (`takeKeptTyping`), whose autosave and errors own it from then on.
+// It lives only in this page, so while any is kept, closing or reloading the
+// page asks first (`beforeunload`).
 const keptTyping = new Map()
-const KEPT_TYPING_RETRY_MS = [2000, 10000, 30000, 60000]
+const KEPT_TYPING_RETRY_MS = [2000, 10000, 30000]
+const KEPT_TYPING_RETRY_EVERY_MS = 60000
 const keptTypingKey = (sourceId, path) => `${sourceId}\n${path}`
+
+function askBeforeUnload(event) {
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+// The leave question is registered exactly while the store holds typing.
+function updateKeptTyping(change) {
+  const wasHolding = keptTyping.size > 0
+  change(keptTyping)
+  const holding = keptTyping.size > 0
+  const page = globalThis.window
+  if (!page?.addEventListener || holding === wasHolding) return
+  if (holding) page.addEventListener('beforeunload', askBeforeUnload)
+  else page.removeEventListener('beforeunload', askBeforeUnload)
+}
 
 function saveMayWorkLater(cause) {
   return !cause?.code && !(cause?.status < 500)
@@ -147,27 +166,30 @@ function saveMayWorkLater(cause) {
 
 /**
  * Keeps `typing` ({ content, baseline, revision, typedFrom }) until
- * `save(typing)` resolves, retrying a failure that looks temporary. Resolves
- * to 'saved', 'taken' (an editor took the typing back, or newer typing for
- * the file replaced it) or 'kept' (still here for the file's next editor).
+ * `save(typing)` resolves, retrying a failure that looks temporary for as
+ * long as the page is open. Resolves to 'saved', 'taken' (an editor took the
+ * typing back, or newer typing for the file replaced it) or 'kept' (a
+ * refusal retrying cannot fix, such as a clash: still here for the file's
+ * next editor).
  */
 export async function keepTypingUntilSaved({
   sourceId, path, typing, save,
   retryDelays = KEPT_TYPING_RETRY_MS,
+  retryEvery = KEPT_TYPING_RETRY_EVERY_MS,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
   const key = keptTypingKey(sourceId, path)
-  keptTyping.set(key, typing)
+  updateKeptTyping(kept => kept.set(key, typing))
   for (let attempt = 0; ; attempt += 1) {
     if (keptTyping.get(key) !== typing) return 'taken'
     try {
       await save(typing)
-      if (keptTyping.get(key) === typing) keptTyping.delete(key)
+      if (keptTyping.get(key) === typing) updateKeptTyping(kept => kept.delete(key))
       return 'saved'
     } catch (cause) {
-      if (!saveMayWorkLater(cause) || attempt >= retryDelays.length) return 'kept'
+      if (!saveMayWorkLater(cause)) return 'kept'
     }
-    await sleep(retryDelays[attempt])
+    await sleep(attempt < retryDelays.length ? retryDelays[attempt] : retryEvery)
   }
 }
 
@@ -175,7 +197,7 @@ export async function keepTypingUntilSaved({
 export function takeKeptTyping(sourceId, path) {
   const key = keptTypingKey(sourceId, path)
   const typing = keptTyping.get(key) || null
-  keptTyping.delete(key)
+  updateKeptTyping(kept => kept.delete(key))
   return typing
 }
 

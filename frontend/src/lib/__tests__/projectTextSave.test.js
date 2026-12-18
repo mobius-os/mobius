@@ -207,48 +207,90 @@ function leftTyping(server, opened, typed) {
   return { typing, save }
 }
 
+// The page the kept typing lives in: whether closing or reloading it would
+// ask first, as the browser decides from its `beforeunload` listeners.
+globalThis.window = new EventTarget()
+function unloadAsks() {
+  const event = new Event('beforeunload', { cancelable: true })
+  globalThis.window.dispatchEvent(event)
+  return event.defaultPrevented
+}
+
+// A retry wait the test ends by hand (`next()`), recording each delay asked for.
+function heldSleep() {
+  const waits = []
+  let release = null
+  return {
+    waits,
+    sleep: ms => { waits.push(ms); return new Promise(resolve => { release = resolve }) },
+    next: () => release?.(),
+  }
+}
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
 test('typing left by a closed editor survives a failed save and comes back when the file is reopened', async () => {
   const server = flakyServer('notes.md', 'one\n')
   const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
-  const outcome = await keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, retryDelays: [] })
-  assert.equal(outcome, 'kept')
+  const wait = heldSleep()
+  const outcome = keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, sleep: wait.sleep })
+  await settle()
+  assert.equal(wait.waits.length, 1, 'the failed save waits to retry')
   assert.equal(server.files['notes.md'], 'one\n')
   // Reopening the file hands the typing to its editor, once; another
   // project's file of the same name has none.
   assert.equal(takeKeptTyping('project-2', 'notes.md'), null)
   assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing)
   assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
-  // The editor's own save then lands it once the server is back.
+  // The retry then stands down, and the editor's own save lands it once the server is back.
+  wait.next()
+  assert.equal(await outcome, 'taken')
   server.down = false
   await save(typing)
   assert.equal(server.files['notes.md'], 'one\ntwo\n')
 })
 
-test('typing left by a closed editor is saved by a retry once the server recovers, then let go', async () => {
+test('typing left by a closed editor keeps being retried past the listed delays until the server recovers', async () => {
   const server = flakyServer('notes.md', 'one\n')
   const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
   const waits = []
   const outcome = await keepTypingUntilSaved({
     sourceId: 'project-1', path: 'notes.md', typing, save,
-    retryDelays: [2000, 10000],
-    sleep: async ms => { waits.push(ms); if (waits.length === 2) server.down = false },
+    retryDelays: [2000, 10000], retryEvery: 60000,
+    sleep: async ms => { waits.push(ms); if (waits.length === 6) server.down = false },
   })
   assert.equal(outcome, 'saved')
-  assert.deepEqual(waits, [2000, 10000])
+  assert.deepEqual(waits, [2000, 10000, 60000, 60000, 60000, 60000])
   assert.equal(server.files['notes.md'], 'one\ntwo\n')
   assert.equal(takeKeptTyping('project-1', 'notes.md'), null)
 })
 
-test('an editor that takes left typing back stops the background retries', async () => {
+test('closing or reloading the page asks first exactly while typing is kept', async () => {
+  assert.equal(unloadAsks(), false)
+  // Kept through a failed save: the page asks; once it saves, it no longer does.
   const server = flakyServer('notes.md', 'one\n')
   const { typing, save } = leftTyping(server, 'one\n', 'one\ntwo\n')
-  const outcome = await keepTypingUntilSaved({
-    sourceId: 'project-1', path: 'notes.md', typing, save,
-    retryDelays: [2000, 10000],
-    sleep: async () => { assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing) },
-  })
-  assert.equal(outcome, 'taken')
-  assert.equal(server.writes.length, 0)
+  const wait = heldSleep()
+  const saved = keepTypingUntilSaved({ sourceId: 'project-1', path: 'notes.md', typing, save, sleep: wait.sleep })
+  await settle()
+  assert.equal(unloadAsks(), true)
+  server.down = false
+  wait.next()
+  assert.equal(await saved, 'saved')
+  assert.equal(unloadAsks(), false)
+  // Two files kept: taking one back still leaves the other to protect.
+  server.down = true
+  const first = heldSleep()
+  const second = heldSleep()
+  const a = keepTypingUntilSaved({ sourceId: 'project-1', path: 'a.md', typing, save, sleep: first.sleep })
+  const b = keepTypingUntilSaved({ sourceId: 'project-1', path: 'b.md', typing, save, sleep: second.sleep })
+  await settle()
+  assert.equal(unloadAsks(), true)
+  takeKeptTyping('project-1', 'a.md')
+  assert.equal(unloadAsks(), true)
+  takeKeptTyping('project-1', 'b.md')
+  assert.equal(unloadAsks(), false)
+  first.next(); second.next()
+  assert.deepEqual(await Promise.all([a, b]), ['taken', 'taken'])
 })
 
 test('left typing that clashes with a newer edit is kept for its editor rather than retried', async () => {
@@ -259,11 +301,14 @@ test('left typing that clashes with a newer edit is kept for its editor rather t
   const outcome = await keepTypingUntilSaved({
     sourceId: 'project-1', path: 'notes.md', typing,
     save: async () => { attempts += 1; throw refused },
-    retryDelays: [0, 0], sleep: async () => {},
+    sleep: async () => {},
   })
   assert.equal(outcome, 'kept')
   assert.equal(attempts, 1)
+  // Still protected from a reload until its editor takes it back.
+  assert.equal(unloadAsks(), true)
   assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing)
+  assert.equal(unloadAsks(), false)
   assert.equal(server.files['notes.md'], 'one\n')
 })
 

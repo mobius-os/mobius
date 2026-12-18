@@ -306,21 +306,30 @@ export default function ProjectWorkspace({
   }
 
   // All projects closes the project (Standard shows one screen), so it lets
-  // go of its files as closing their tabs does. Typing left unsaved goes on
-  // trying to save once the editor closes (ProjectFinder). A leave that
-  // another navigation overtook while it waited (Back, another screen) is
-  // dropped: it neither asks nor goes to All projects.
+  // go of its files as closing their tabs does. Typing left unsaved stays
+  // with the open editor (Builder) or, once the editor closes, is kept and
+  // retried until it saves (ProjectFinder, `keepTypingUntilSaved`); either
+  // way it lives only in this page, so closing or reloading the page asks
+  // first. A leave that another navigation overtook while it waited (Back,
+  // another screen) is dropped: it neither asks nor goes to All projects.
   const leaveAttemptRef = useRef(0)
   useEffect(() => () => { leaveAttemptRef.current += 1 }, [inFront, visible])
   async function leaveProject() {
     const attempt = ++leaveAttemptRef.current
     if (await lettingGoOfFiles([...unsavedRef.current], left => ({
       message: left.length === 1
-        ? 'Leave anyway? It’s kept until it saves: opening the file again brings it back.'
-        : 'Leave anyway? They’re kept until they save: opening the files again brings them back.',
+        ? 'Leave anyway? It’s kept while Möbius stays open and comes back when you open the file. Closing or reloading Möbius asks first.'
+        : 'Leave anyway? They’re kept while Möbius stays open and come back when you open the files. Closing or reloading Möbius asks first.',
       confirmLabel: 'Leave',
     }), () => leaveAttemptRef.current === attempt)) onBack?.()
   }
+  const holdingTyping = unsavedFiles.size > 0
+  useEffect(() => {
+    if (!holdingTyping) return undefined
+    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [holdingTyping])
 
   function removeTab(id) {
     setTabs(current => {
