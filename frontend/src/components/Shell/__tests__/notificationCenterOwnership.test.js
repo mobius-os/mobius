@@ -44,3 +44,13 @@ test('closed bell hover styling only applies to precise pointing devices', () =>
     /\.notification-bell:hover/,
   )
 })
+
+// The open bell's filled square sits 4px inside its 44px hit area, so it never
+// touches the header line or the Notifications panel (Armin, 17 Dec 2026).
+test('the open bell draws its square inside the hit area', () => {
+  const css = readFileSync(new URL('../../NotificationBell/NotificationBell.css', import.meta.url), 'utf8')
+  const body = css.slice(css.indexOf('.notification-bell--active {'), css.indexOf('}', css.indexOf('.notification-bell--active {')))
+  assert.match(body, /background-clip:\s*content-box/)
+  assert.match(body, /padding:\s*4px/)
+  assert.match(css, /\.notification-bell\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px;/)
+})

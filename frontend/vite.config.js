@@ -190,6 +190,13 @@ export default defineConfig({
               name: 'codemirror',
               test: /[\\/]node_modules[\\/](?:@codemirror|@lezer|codemirror|style-mod|w3c-keyname|crelt)[\\/]/,
             },
+            // Recents preferences are shared with lazy Settings, but the
+            // drawer needs them on first paint. Keep them with their eager
+            // consumer rather than fragmenting the first download.
+            {
+              name: 'drawer',
+              test: /[\\/]src[\\/]components[\\/]Drawer[\\/](?:Drawer\.jsx|recentsByDate\.js|drawerInformationArchitecture\.js)$/,
+            },
             // How peer notes read (PeerNoteBody) and their card model are
             // shared by several first-paint chunks and a few lazy ones. Left
             // alone, each became its own tiny first-paint chunk; grouped, they

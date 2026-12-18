@@ -68,7 +68,8 @@ async def tick(session_factory) -> None:
     if slot is None:
       await _catch_up_finished(state)
       return
-    await asyncio.to_thread(claim_slot, slot)
+    if not await asyncio.to_thread(claim_slot, slot, state):
+      return  # A save or another tick won the race. Re-evaluate next minute.
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
   await _settle(session_factory, state, result)
 
@@ -82,8 +83,9 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
     res = result
-    if (res.pending and res.pending["stage"] in ("restart", "agent")
-        and not state["schedule"].enabled):
+    if (res.pending and not state["schedule"].enabled
+        and (res.pending["stage"] in ("restart", "agent")
+             or (res.pending["stage"] == "restarting" and not was_restarting))):
       # The owner turned the schedule off during the run: hand the waiting
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
@@ -162,13 +164,17 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
     return await _finish_prepared(session_factory, schedule, unfinished)
   if unfinished or status["state"] == "conflict":
     return RunResult("skipped_unfinished")
+  # With no release offered there is nothing to review: a review refuses a
+  # work branch, which neither an owed restart nor "no update" is affected by.
+  if not status["available"]:
+    if _owes_restart(status, owed_restart):
+      return RunResult(None, pending=pending_step("restart", owed_restart))
+    return RunResult("no_update")
   preview = await asyncio.to_thread(
     platform_update.platform_update_preview, target_sha=target, image_digest=digest,
   )
   if not preview["available"]:
-    # Only a restart this schedule owes for an installed release is retried.
-    # Other pending work (an agent's committed edits) keeps its own restart card.
-    if status["needs_restart"] and owed_restart and owed_restart == status["installed_release_sha"]:
+    if _owes_restart(status, owed_restart):
       return RunResult(None, pending=pending_step("restart", owed_restart))
     return RunResult("no_update")
   plan = _plan(preview)
@@ -182,6 +188,15 @@ async def _run_update(session_factory, schedule: AutoUpdateSchedule, owed_restar
   with session_factory() as db:
     result = await platform_update.apply_platform_update(db, **plan)
   return await _after_apply(session_factory, schedule, plan, result)
+
+
+def _owes_restart(status: dict, owed_restart: str | None) -> bool:
+  """Only a restart this schedule owes for an installed release is retried.
+  Other pending work (an agent's committed edits) keeps its own restart card."""
+  return bool(
+    status["needs_restart"] and owed_restart
+    and owed_restart == status["installed_release_sha"]
+  )
 
 
 async def _finish_prepared(
@@ -315,7 +330,12 @@ def _ended(pending: PendingStep, status: dict) -> RunResult:
 
 async def _await_quiet(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
   target, chat_id = pending["target_sha"], pending["chat_id"]
-  if not status["needs_restart"] and status["unfinished_update"] is None:
+  unfinished = status["unfinished_update"]
+  if unfinished is not None:
+    if (unfinished["stage"] != "finish" or unfinished["action"] != "restart"
+        or unfinished["target_sha"] != target):
+      return RunResult("needs_help", target, chat_id)
+  elif not status["needs_restart"] or status["installed_release_sha"] != target:
     return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
@@ -336,6 +356,8 @@ async def _await_agent(session_factory, schedule, pending: PendingStep, status: 
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
+    if unfinished["target_sha"] != target:
+      return RunResult("needs_help", target, chat_id)
     return await _finish_prepared(session_factory, schedule, unfinished, chat_id)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)

@@ -351,7 +351,23 @@ def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared)
   assert _direct_changes(db, shared["project"]) == [".gitignore"]
 
 
-def test_a_partial_scan_records_nothing_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
+def test_direct_edits_in_data_and_build_folders_are_followed_and_credentials_are_not(client, auth, db, shared):
+  root = _root(db, shared["project"])
+  for folder in ("data", "build", "uploads", ".ssh"):
+    (root / folder).mkdir()
+  watch = _watched(db, shared["project"])
+  (root / "data/survey.csv").write_text("a,b\n")
+  (root / "build/main.pdf").write_text("%PDF\n")
+  (root / "uploads/photo.txt").write_text("photo\n")
+  (root / "results.db").write_text("rows\n")
+  (root / ".ssh/config").write_text("Host x\n")
+  (root / "key.pem").write_text("KEY\n")
+  assert _scan(watch) == 4
+  assert sorted(_direct_changes(db, shared["project"])) == [
+    "build/main.pdf", "data/survey.csv", "results.db", "uploads/photo.txt"]
+
+
+def test_a_partial_scan_records_no_removal_and_says_so_once(client, auth, db, shared, monkeypatch, caplog):
   from app import project_scan
   root = _root(db, shared["project"])
   watch = _watched(db, shared["project"])
@@ -375,3 +391,44 @@ def test_a_direct_edit_reaches_the_owners_open_views_at_once(client, auth, db, s
   assert [(event["type"], event["change"]["path"]) for event in published] == [
     ("project_file_changed", "story.md"),
   ]
+
+
+def test_past_the_file_cap_edits_to_followed_files_still_reach_members(client, auth, db, shared, monkeypatch):
+  # Build output that pushes a project past the cap must not stop its source
+  # edits from syncing. Removals, and files the cap may have hidden all
+  # along, wait for a complete scan, which takes the hidden ones as there.
+  from app import project_scan
+  root = _root(db, shared["project"])
+  (root / "build").mkdir()
+  for index in range(10):
+    (root / f"build/page{index}.html").write_text("<p/>\n")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 4)
+  watch = _watched(db, shared["project"])
+  assert watch.baseline and not watch.whole and "notes.txt" in watch.known
+  (root / "notes.txt").write_text("edited directly\n")
+  (root / "src/app.js").unlink()
+  assert _scan(watch) == 1
+  assert _direct_changes(db, shared["project"]) == ["notes.txt"]
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 2000)
+  assert _scan(watch) == 1
+  assert _direct_changes(db, shared["project"]) == ["notes.txt", "src/app.js"]
+  assert watch.whole
+
+
+def test_past_the_file_cap_edits_to_nested_followed_files_still_reach_members(client, auth, db, shared, monkeypatch):
+  # Build output added later can fill the cap before the walk reaches a
+  # source folder followed since the project was under it.
+  from app import project_scan
+  root = _root(db, shared["project"])
+  (root / "app").mkdir()
+  (root / "app/source.py").write_text("x = 1\n")
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", 6)
+  watch = _watched(db, shared["project"])
+  assert watch.whole and "app/source.py" in watch.known
+  (root / "build").mkdir()
+  for index in range(10):
+    (root / f"build/page{index}.html").write_text("<p/>\n")
+  (root / "app/source.py").write_text("x = 2\n")
+  assert "app/source.py" not in project_scan.scan(root).files  # the walk stops in build/ first
+  _scan(watch)
+  assert "app/source.py" in _direct_changes(db, shared["project"])

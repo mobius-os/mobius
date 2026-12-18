@@ -882,6 +882,7 @@ def _validate_update_plan(
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
+  require_update_branch(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -970,6 +971,72 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
     "rev-parse", "--abbrev-ref", "HEAD", repo=repo, check=False,
   ).stdout.strip()
   return name == "HEAD"
+
+
+# What the owner reads wherever an update refuses because of the served
+# checkout: Settings' review and Apply, Finish, and the rebuild confirmation.
+SOURCE_OFF_MAIN_MESSAGE = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "can't install safely. Ask an agent in chat to switch it back to main "
+  "(your work on that branch is kept), then review the update again."
+)
+# A detached served checkout needs no switch: the updater reattaches it to main
+# and keeps its commits. Switching it by hand would leave them on no branch.
+MAIN_HELD_ELSEWHERE_MESSAGE = (
+  "Möbius's own source can't return to its main branch because another "
+  "working copy has main open, so this update can't install safely. Ask an "
+  "agent in chat to free main in that other copy without discarding its "
+  "changes, then review the update again. Leave Möbius's own source as it "
+  "is: the update moves it back to main and keeps its work."
+)
+SOURCE_REFUSAL_MESSAGES = {
+  "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
+  "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+}
+
+
+def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse to start an update while another branch is checked out.
+
+  The served source has one writable branch, ``LOCAL_BRANCH``. The swap that
+  installs a prepared update carries working edits through
+  ``app_git.commit_local``, which refuses any other branch, and for an image
+  update that swap runs only after the container was replaced: every boot of
+  the new image then refuses until someone checks the branch out again. Refuse
+  while nothing has changed instead. A detached HEAD at a commit is accepted
+  because the updater reattaches it to ``LOCAL_BRANCH`` itself
+  (``_reattach_detached_head``), unless another worktree has that branch
+  checked out: Git then refuses the reattachment, and the refusal has its own
+  code because the remedy is to free that branch, not to switch the served
+  checkout (which would strand its detached commits). The attached branch is read
+  with ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
+  """
+  proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
+  if proc.returncode == 0:
+    if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
+      return
+  elif proc.returncode == 1 and _rev(repo, "HEAD"):
+    if not _branch_held_by_a_worktree(repo, LOCAL_BRANCH):
+      return  # detached at a commit that can be reattached
+    raise PlatformUpdateError("platform_main_held_elsewhere")
+  raise PlatformUpdateError("platform_source_off_main")
+
+
+def _branch_held_by_a_worktree(repo: Path, branch: str) -> bool:
+  """Whether a worktree of ``repo`` has ``branch`` checked out, which makes Git
+  refuse to check it out anywhere else. A worktree whose folder is gone holds
+  it too until it is pruned. An unreadable list counts as held. The list is
+  read as NUL-separated bytes: worktree paths are raw filesystem bytes, which
+  need not decode as text."""
+  proc = subprocess.run(
+    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+    capture_output=True, check=False, timeout=_GIT_TIMEOUT,
+    env=_scrubbed_git_env(repo),
+  )
+  return proc.returncode != 0 or (
+    b"branch refs/heads/" + os.fsencode(branch) in proc.stdout.split(b"\0")
+  )
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:
@@ -1818,6 +1885,40 @@ def _followed_release(repo: Path) -> FollowedRelease:
   if waiting:
     return FollowedRelease(installed, waiting)
   return FollowedRelease(release, None, digest)
+
+
+class ReleaseBaseline(NamedTuple):
+  """What this instance follows and the official code it runs, for Settings."""
+
+  channel: str | None
+  # ``FollowedRelease.waiting``: why the channel offers nothing now.
+  waiting: str | None
+  # The release the channel follows; None when this clone knows none.
+  followed_sha: str | None
+  # The newest official commit the checkout contains, and its commit time.
+  # Local changes are measured from it, so an update that is only available
+  # never counts as one.
+  installed_sha: str | None
+  installed_committed_at: str | None
+  # The newest finished Stable release the last check proved, and its name.
+  stable_sha: str | None
+  stable_version: str | None
+
+
+def release_baseline(repo: Path = PLATFORM_REPO) -> ReleaseBaseline:
+  """The followed release and the installed official commit. Fetch-free."""
+  with _status_ref_reads():
+    followed = _followed_release(repo)
+    installed = _official_source_within(repo, followed.sha)
+    return ReleaseBaseline(
+      channel=followed_channel(),
+      waiting=followed.waiting,
+      followed_sha=followed.sha,
+      installed_sha=installed,
+      installed_committed_at=_commit_timestamp(repo, installed),
+      stable_sha=_rev(repo, _STABLE_RELEASE_REF) or None,
+      stable_version=_stable_release_version(repo),
+    )
 
 
 def release_image_digest(target_sha: str, repo: Path = PLATFORM_REPO) -> str | None:
@@ -4367,6 +4468,18 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
   _record_update_activation(repo, record["prepared"], record["target"])
 
 
+def restart_swaps_prepared_update() -> bool:
+  """Whether the next restart installs a prepared update: one that needs no new
+  image is swapped in at shutdown (``swap_in_prepared_update``), and one whose
+  image is already running by that image's boot
+  (``settle_prepared_update_for_this_image``)."""
+  record = read_prepared_update()
+  return bool(
+    record is not None and record["state"] == "prepared"
+    and (not record["requires_image"] or frozen_image_sha() == record["target"])
+  )
+
+
 def swap_in_prepared_update(
   *, cutover: bool, repo: Path = PLATFORM_REPO,
 ) -> bool:
@@ -4532,6 +4645,9 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
+    # The swap this replacement leads to needs main; a work branch checked
+    # out since the update was prepared would refuse it on every boot.
+    require_update_branch(repo)
     if require_followed_release:
       channel = followed_channel()
       proven = release_image_digest(target_sha, repo)
@@ -4668,6 +4784,7 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
   image = frozen_image_sha()
   with _reconcile_flock():
     recovery = boot_guard_clean_served_tree(repo)
+    _release_work_branch_hold()
     outcome = _settle_update_record(repo, image)
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
@@ -4697,6 +4814,8 @@ def _settle_update_record(repo: Path, image: str | None) -> str:
   on_image = not record["requires_image"] or image == record["target"]
   if record["state"] == "prepared":
     if record["requires_image"] and on_image:
+      if _work_branch_holds_the_swap(repo, record):
+        return "waiting"
       return activate_prepared_update_for_this_image(repo, record)
     return "waiting"
   if not on_image:
@@ -5121,6 +5240,76 @@ def _refresh_trusted_hooks(repo: Path) -> str | None:
   if error == "":
     return "refreshed"
   return f"error:{error}" if error else None
+
+
+# What the served source shows while a work branch holds an image update:
+# written as the rollback receipt, which every release's Settings and
+# scheduled runner already read.
+_HELD_FOR_WORK_BRANCH = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "was not installed. Ask an agent in chat to switch it back to main (your "
+  "work on that branch is kept), then restart to finish it."
+)
+
+
+def _work_branch_holds_the_swap(repo: Path, record: PreparedUpdate) -> bool:
+  """Whether this boot must leave a prepared update for a later restart
+  because a work branch is checked out.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``). Restart
+  admission refuses while the branch is off it, but the branch can change
+  after admission: during the drain, or before a host-replaced container
+  boots. Refusing here would refuse every boot of this image, so the boot
+  serves the source as it is and the update stays prepared.
+
+  That source is the previous release, which cannot know why its update did
+  not install, and would offer restarting again and again. So the boot also
+  writes the rollback receipt, as a returned update does (``_settle_reverted``):
+  the previous release then shows the update as needing repair, hands the
+  instruction to Ask Möbius, and its scheduled runner reports it. The next
+  boot clears it (``_release_work_branch_hold``) unless the branch still holds
+  the update, and the swap clears it when it installs (``_finish_swap``).
+  """
+  try:
+    require_update_branch(repo)
+  except PlatformUpdateError:
+    log.warning(
+      "platform boot: a work branch is checked out, so the prepared update "
+      "waits for a restart from %s", LOCAL_BRANCH,
+    )
+    try:
+      _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
+    except OSError:
+      # The receipt only explains the hold; the boot must not fail over it.
+      log.warning("platform boot: could not write the work-branch receipt", exc_info=True)
+    return True
+  return False
+
+
+# The receipt is a commit id, a newline and the sentence; anything larger is
+# not one this boot wrote.
+_HOLD_RECEIPT_LIMIT = 64 + 1 + len(_HELD_FOR_WORK_BRANCH.encode("utf-8"))
+
+
+def _release_work_branch_hold() -> None:
+  """Drop a receipt only ``_work_branch_holds_the_swap`` wrote; a returned
+  update's receipt stays until its own owner clears it.
+
+  Best effort and bounded: this only tidies a notice, and it runs on every
+  boot, so an unreadable, oversized or unknown receipt is left alone and no
+  read, decode or removal error may stop the boot."""
+  try:
+    if not ROLLED_BACK_FLAG.is_file():
+      return
+    with ROLLED_BACK_FLAG.open("rb") as receipt:
+      data = receipt.read(_HOLD_RECEIPT_LIMIT + 1)
+    if len(data) > _HOLD_RECEIPT_LIMIT:
+      return
+    _target, _, error = data.decode("utf-8").partition("\n")
+    if error.strip() == _HELD_FOR_WORK_BRANCH:
+      ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  except (OSError, ValueError):
+    log.warning("platform boot: left the rollback receipt as it is", exc_info=True)
 
 
 def activate_prepared_update_for_this_image(
@@ -6907,6 +7096,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
+  # Finish leads to the swap, which needs main: say so before the owner confirms.
+  require_update_branch(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -7054,6 +7245,10 @@ def platform_update_preview(
       target_sha=target_sha,
       image_digest=image_digest,
     )
+    # Say so at review rather than letting Apply refuse a plan the owner
+    # already approved. Nothing to do leaves a work branch alone.
+    if preview["actionable"]:
+      require_update_branch(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(

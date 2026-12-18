@@ -53,7 +53,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import agent_relay, auth, models, settled
+from app import agent_relay, auth, models, remote_project_access, settled
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 from app.deps import (
@@ -734,15 +734,17 @@ async def accept_received_invite(
   row.responded_at = now
   row.remote_project_id = access.project.id
   row.access_token_sealed = _seal(access.access_token)
-  row.access_expires_at = _naive_utc(access.expires_at)
+  row.access_expires_at = remote_project_access.access_until(_naive_utc(access.expires_at), now)
   row.invite_secret_sealed = None
   row.redeem_key_sealed = None
+  # A new membership: nothing the host's relay was allowed before carries over.
+  agent_relay.drop_grant(db, row.from_host, str(access.project.id))
   db.commit()
   if row.remote_project:
     # The guest's agent there runs on their own subscription, through this
     # Möbius. A host that can't be reached now is registered later
     # (``remote_project_access``).
-    await agent_relay.register_with_host(row.from_host, row.remote_project_id, access.access_token)
+    await agent_relay.register_with_host(row.id, row.from_host, row.remote_project_id, access.access_token)
   return _accepted(db, row, now)
 
 
@@ -849,12 +851,9 @@ def remove_received_invite(
   db: Session = Depends(get_db),
 ):
   row = _row(db, invite_id)
-  host, remote_project_id = row.from_host, row.remote_project_id
   db.delete(row)
-  db.flush()
-  if remote_project_id:
-    # The host's relay secret for this project stops working with it, and so
-    # do the tickets of runs still in progress there.
-    agent_relay.forget_grant(db, host, str(remote_project_id))
+  # The relay secret the host holds under this invitation stops working with
+  # it, and so do the tickets of runs still in progress there.
+  agent_relay.forget_grant(db, invite_id)
   db.commit()
   return Response(status_code=204)

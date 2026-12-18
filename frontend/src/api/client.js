@@ -596,6 +596,9 @@ export async function apiFetch(requestPath, options = {}) {
   // confirmed and cleared against THAT credential, not whatever is stored by the
   // time the response lands.
   const ownerTokenAtSend = ephemeralAuthEnabled ? null : getToken()
+  // Likewise the scoped session: a refusal of a pass this document has since
+  // replaced (a renewed project pass) says nothing about the current one.
+  const ephemeralGenerationAtSend = ephemeralSessionGeneration
 
   // Opt-in timeout: callers that must not hang forever (e.g. the background
   // reconcile poll and message fetches — see ChatView) pass `timeoutMs`.
@@ -648,8 +651,13 @@ export async function apiFetch(requestPath, options = {}) {
     removeCallerAbort?.()
   }
 
-  if (res.status === 401 && sentCredential && !setupSession.isInProgress()) {
+  // The setup wizard's grace covers only the owner's own sign-in: a scoped
+  // session's refusal always ends it, even in a tab that once ran setup.
+  if (res.status === 401 && sentCredential && (ephemeralAuthEnabled || !setupSession.isInProgress())) {
     if (ephemeralAuthEnabled) {
+      // Handed back like any other error status: it neither ends the live
+      // session nor is replayed with it.
+      if (ephemeralGenerationAtSend !== ephemeralSessionGeneration) return res
       clearEphemeralAuthSession()
       window.dispatchEvent(new CustomEvent('mobius:ephemeral-auth-expired'))
       window.dispatchEvent(new CustomEvent('mobius:chat-embed-auth-expired'))
@@ -1473,6 +1481,17 @@ export const api = {
     redeemInvite: (payload) => apiFetch('/projects/invites/redeem', {
       method: 'POST', body: JSON.stringify(payload),
     }),
+    // A member's own pass (routes/project_member_access). The shared page
+    // waits for a renewal before it opens, so an unanswered one gives up:
+    // the deadline covers reading the new pass too, not only the headers.
+    renewMemberAccess: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/renew`,
+      { method: 'POST', signal: AbortSignal.timeout(10_000) },
+    ),
+    leaveProject: (projectId) => apiFetch(
+      `/projects/${encodeURIComponent(projectId)}/member-access/leave`,
+      { method: 'POST', timeoutMs: 15_000 },
+    ),
     collaboration: (projectId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/collaboration`,
     ),
@@ -1558,8 +1577,8 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ shared }) },
     ),
     agents: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agents`),
-    // Every agent on the project and the notes between them: the owner and
-    // every member see the same.
+    // Every agent on the project and the notes between them; another
+    // person's unshared chat appears only as theirs.
     agentNetwork: (projectId) => apiFetch(`/projects/${encodeURIComponent(projectId)}/agent-network`),
     agentMessages: (projectId, chatId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/agent-messages?chat_id=${encodeURIComponent(chatId)}`,
@@ -1721,9 +1740,7 @@ export const api = {
     // sandboxed srcDoc). The owner token is NEVER placed in a URL a sandboxed
     // artifact could read from window.location.
     // `no-cache` revalidates every read: a rebuild rewrites the same output
-    // path, and the response carries no Cache-Control, so the browser's
-    // heuristic cache otherwise keeps showing the previous build after reload.
-    // An unchanged file still costs only a 304.
+    // path (the server also sends `private, no-cache`).
     artifactOutput: (projectId, artifactId, path, { signal } = {}) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/output/${path.split('/').map(encodeURIComponent).join('/')}`,
       { signal, cache: 'no-cache' },
@@ -2068,6 +2085,15 @@ export const api = {
     saveAutoUpdate: (schedule) => apiFetch('/platform/auto-update', {
       method: 'PUT',
       body: JSON.stringify(schedule),
+    }),
+    // The release channel, the running version and its local changes.
+    version: () => apiFetch('/platform/version'),
+    versionDiff: ({ head, comparison, tree }) => apiFetch(
+      `/platform/version/diff?${new URLSearchParams({ head, comparison, tree })}`,
+    ),
+    chooseChannel: (channel) => apiFetch('/platform/channel', {
+      method: 'PUT',
+      body: JSON.stringify({ channel }),
     }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {

@@ -493,6 +493,11 @@ def update_settings(
           # Legacy owner settings still submit provider + model together. Keep
           # that picker choice atomic for live model ids outside KNOWN_MODELS.
           current["provider"] = body.provider
+        if "model" in body.agent_settings.model_fields_set:
+          current.pop("model_installation", None)
+          installation = providers.model_installation(current.get("provider"))
+          if current.get("model") and installation:
+            current["model_installation"] = installation
       if body.background_agents is not None:
         current["background_agents"] = _keep_unselectable_background_rows(
           data_dir,
@@ -550,17 +555,13 @@ async def list_model_registry(
   the model-picker preference projection is also read-only for apps.
   """
   data_dir = get_app_settings().data_dir
-  registry = await providers.list_models(data_dir, force_refresh=refresh)
-  defaults = {pid: model for pid, model in providers.DEFAULT_BACKGROUND_MODELS.items()
-              if pid in registry and model and pid != "mobius"}
-  replacements = {}
-  if "mobius" in registry:
-    snapshot = providers.PROVIDERS["mobius"].registry_snapshot()
-    registry["mobius"] = snapshot["models"]
-    if snapshot["default"]:
-      defaults["mobius"] = snapshot["default"]
-    replacements["mobius"] = snapshot["replacements"]
-  return ModelRegistryResponse(providers=registry, defaults=defaults, replacements=replacements)
+  registry = await providers.model_registry_snapshot(data_dir, force_refresh=refresh)
+  if not registry.app_models_current:
+    # Let the picker's bounded read retry run instead of caching stale rows.
+    raise HTTPException(503, "The model list could not be refreshed. Please retry.")
+  return ModelRegistryResponse(
+    providers=registry.models, defaults=registry.defaults, replacements=registry.replacements,
+  )
 
 
 owner_router = APIRouter(prefix="/api/owner", tags=["owner"])
