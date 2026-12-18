@@ -84,6 +84,12 @@ let startedAt = 0
 // as the server's Stop leaves it for a runner that was still working.
 let stopping = false
 window.stopCalls = 0
+// `window.holdFinalStopRead = true` holds back the response of the last of
+// Stop's confirmation reads (they start over about five seconds; the last
+// one starts after four) until `window.releaseFinalStopRead()`, as a slow
+// network does: the response says what the runtime read when it was made.
+let stoppedAt = 0
+const FINAL_STOP_READ_AFTER_MS = 4000
 
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
@@ -328,6 +334,7 @@ async function serve(path, options) {
     window.stopCalls += 1
     if (running) {
       stopping = true
+      stoppedAt = Date.now()
       live?.enqueue(encode({ assistant_message_id: runId, type: 'done', cost_usd: 0 }))
       live?.close()
       live = null
@@ -342,7 +349,15 @@ async function serve(path, options) {
   if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
     owner_requests: [], owner_requests_version: 0, running: false })
   if (path === `/api/chats/${CHAT}`) return json(detail())
-  if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
+  if (path === `/api/chats/${CHAT}/runtime`) {
+    const answer = json(runtime())
+    if (window.holdFinalStopRead && stopping && Date.now() - stoppedAt > FINAL_STOP_READ_AFTER_MS) {
+      window.holdFinalStopRead = false
+      window.finalStopReadHeld = true
+      await new Promise(release => { window.releaseFinalStopRead = release })
+    }
+    return answer
+  }
   if (path === `/api/chats/${CHAT}/stream`) return running && !stopping ? runStream() : new Response(null, { status: 204 })
   return shellRead(path) || json({})
 }

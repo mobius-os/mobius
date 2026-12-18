@@ -808,6 +808,28 @@ for (const [label, query] of [['', ''], [' in a Goal chat', '&goal=1']]) {
   })
 }
 
+// The run closes after Stop's last confirmation read was answered "runner
+// gone, run still open", but before that answer reaches Stop: both end signals
+// arrive meanwhile, and the answer is older than the close. Stop must not
+// settle on it: once it lets go, the run is read afresh and the saved reply comes.
+test('a run that closes while Stop\'s last confirmation answer is in flight still brings its saved reply (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '', async page => {
+    await page.evaluate(() => { window.turn.start('run-late'); window.turn.text('Checking every link in the notes. ') })
+    await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
+    const stop = page.getByRole('button', { name: 'Stop' })
+    await stop.waitFor()
+    await watchStop(page)
+    await page.evaluate(() => { window.holdFinalStopRead = true })
+    await stop.click()
+    await page.waitForFunction(() => window.finalStopReadHeld, null, { timeout: 20000 })
+    await page.evaluate(tail => window.turn.stopped(`Checking every link in the notes. ${tail}`), SAVED_TAIL)
+    await page.evaluate(() => window.releaseFinalStopRead())
+    await page.waitForFunction(tail => document.body.textContent.includes(tail), SAVED_TAIL, { timeout: 10000 })
+    await followsPartial(page)
+    assert.deepEqual(await stopFrames(page), [true, false], 'Stop, once gone, never returns')
+  })
+})
+
 // The run closes while Stop is still confirming, so both end signals arrive
 // in that window. Stop reads only the runtime for them; the saved reply, which
 // differs from what streamed, is then read once the stop is confirmed.
