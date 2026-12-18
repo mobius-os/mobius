@@ -10,7 +10,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { shellHistory } from './dismissibleHistoryModel.mjs'
 
 // The workspace measures itself; every fake element is 0 px wide, so it is a phone.
-globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
 // Nothing here needs the server; requests simply never answer.
 globalThis.fetch = () => new Promise(() => {})
 // Files, once restored, mounts the finder, which keeps timers on `window`.

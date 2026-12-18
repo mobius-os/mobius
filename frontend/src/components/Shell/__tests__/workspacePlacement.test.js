@@ -897,7 +897,9 @@ test('only the focused project opens on a chat, and it does so without taking fo
   const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
   // A project merely visible beside a focused pane (a restored split) waits.
   assert.match(shellSource, /inFront=\{covering\}/)
-  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current \|\| tabs\.length/)
+  // Decided once, when it first comes to the front: open items then (or an
+  // entry it opened on) mean no chat starts, even after the last one closes.
+  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current\) return\s*openedOnChatRef\.current = true\s*if \(tabs\.length \|\| entryFile \|\| requestedTab\) return/)
   assert.match(workspaceSource, /const chat = await onStartChat\?\.\(\)[^]*?openTab\(`chat:\$\{chat\.id\}`\)/)
   // The starting chat opens as the project's own tab: no navigation, no focus.
   assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
