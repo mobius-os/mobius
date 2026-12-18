@@ -43,7 +43,7 @@ function button(container, label) {
 }
 
 function selectedModel(container) {
-  return container.querySelectorAll('.csp-row__model-button')
+  return container.querySelectorAll('.model-option__button')
     .find(node => node.getAttribute('aria-pressed') === 'true')?.textContent || ''
 }
 
