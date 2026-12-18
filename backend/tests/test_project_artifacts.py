@@ -253,6 +253,24 @@ def test_build_missing_source_records_error_not_500(client, auth, db):
   assert art["source_missing"] is True
 
 
+def test_builder_is_stopped_and_reaped_when_logging_fails(tmp_path, monkeypatch):
+  from unittest.mock import AsyncMock, Mock
+
+  proc = Mock(pid=123, communicate=AsyncMock())
+  kill = Mock()
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+  monkeypatch.setattr(os, "killpg", kill)
+  monkeypatch.setattr(
+    project_builders, "_drain_to_log", AsyncMock(side_effect=OSError("log full")),
+  )
+  with pytest.raises(OSError, match="log full"):
+    asyncio.run(project_builders._run_confined(
+      ["build"], script=Path("build"), root=tmp_path, env={}, log_path=tmp_path / "log",
+    ))
+  kill.assert_called_once_with(proc.pid, project_builders.signal.SIGKILL)
+  proc.communicate.assert_awaited_once_with()
+
+
 def test_stale_building_reads_error_and_allows_rebuild(
   client, auth, db, monkeypatch,
 ):

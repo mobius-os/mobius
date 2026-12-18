@@ -713,7 +713,7 @@ async def _run_confined(
       raise RuntimeError(
         f"project builder timed out after {_BUILD_TIMEOUT_SECS}s",
       )
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, OSError):
       await _stop(proc)
       raise
   if proc.returncode:
@@ -723,7 +723,9 @@ async def _run_confined(
 async def _stop(proc: asyncio.subprocess.Process) -> None:
   with contextlib.suppress(ProcessLookupError):
     os.killpg(proc.pid, signal.SIGKILL)
-  await proc.wait()
+  # A log write may have failed with stdout still full. Drain the
+  # remaining pipe after killing the group so the transport can close.
+  await proc.communicate()
 
 
 def _provider_script_env(
