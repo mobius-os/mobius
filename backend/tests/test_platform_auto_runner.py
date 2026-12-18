@@ -224,6 +224,29 @@ def test_tick_runs_a_due_time_once_and_notifies_its_outcome(world, monkeypatch):
   assert ("notify", "checks_failed") in calls
 
 
+@pytest.mark.parametrize("change", ["disable", "reschedule", "handled"])
+def test_tick_drops_a_slot_superseded_before_claim(world, monkeypatch, change):
+  _, calls = world
+  record.write_state({"schedule": _schedule(), "last_handled": None})
+  slot = record.now() - timedelta(minutes=1)
+  saved = {}
+
+  def due(*_):
+    # The tick has read the old schedule but has not yet claimed the slot.
+    if change == "handled":
+      record.update_state(lambda state: state.update(last_handled=record.iso(slot)))
+    else:
+      record.save_schedule(_schedule(enabled=change != "disable", time="09:30"))
+    saved.update(record.read_state())
+    return slot
+
+  monkeypatch.setattr(runner, "due_slot", due)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state() == saved
+  assert calls == []
+
+
 def test_saving_a_time_already_past_today_does_not_start_a_run(world):
   schedule = AutoUpdateSchedule(enabled=True, frequency="daily", time="00:00", timezone="UTC")
 
