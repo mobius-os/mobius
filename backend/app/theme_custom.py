@@ -141,6 +141,44 @@ def clear(data_dir: str) -> bool:
     return False
 
 
+_ROOT_PART_RE = re.compile(
+  r"((?::root)+)(?:\[data-theme=(?P<q>['\"]?)(?P<mode>dark|light)(?P=q)\])?((?::root)*)"
+)
+
+
+def _root_values(owner_css: str, mode: str) -> tuple[dict[str, str], set[str]]:
+  """(what each custom property resolves to at the root, every custom
+  property the theme declares anywhere).
+
+  Unlike the plain-:root scan, a stronger root selector the theme uses for
+  its variables (`:root:root`, `:root[data-theme="light"]`) counts with its
+  real weight: !important first, then specificity, then the later rule.
+  Conditions, layers and other selectors are left out; their names are in
+  the second set, so a caller can tell "declared somewhere" from "absent".
+  """
+  from app import theme
+
+  nodes, exact = theme._parse_css(theme._GENERATED_BLOCK_RE.sub(" ", owner_css or ""))
+  if not exact:
+    return {}, set()
+  ranked: dict[str, tuple[tuple[bool, int, int], str]] = {}
+  order = 0
+  for node in nodes:
+    if node.body is None:
+      continue
+    for part in node.head.split(","):
+      m = _ROOT_PART_RE.fullmatch(part.strip(theme._CSS_WS))
+      if not m or m.group("mode") not in (None, mode):
+        continue
+      weight = part.count(":root") + (1 if m.group("mode") else 0)
+      for name, value, _node in theme._custom_declarations(node.body):
+        order += 1
+        key = (bool(theme._IMPORTANT_RE.search(value)), weight, order)
+        if name not in ranked or key > ranked[name][0]:
+          ranked[name] = (key, theme._IMPORTANT_RE.sub("", value).strip(theme._CSS_WS))
+  return {name: value for name, (_key, value) in ranked.items()}, theme._custom_names(nodes)
+
+
 def css_for(values: dict, owner_css: str, mode: str) -> str:
   """The rule laid over `owner_css` (the theme as saved, in `mode`)."""
   from app import theme  # theme imports this module
@@ -148,12 +186,13 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
   lines = []
   accent = values.get("accent")
   if accent:
-    scanned = theme._scan_theme_css(owner_css)
-    own = scanned[0] if scanned else {}
+    own, declared_anywhere = _root_values(owner_css, mode)
     declared = {k: v for k, v in own.items() if not k.startswith("--accent")}
-    # The label the theme's own status fills were derived for, before the
-    # owner's accent changes --accent-fg. Written as hex only: the owner's own
-    # text never enters this rule.
+    # The label the theme's own status fills are painted with, before the
+    # owner's accent changes --accent-fg: the theme's effective --accent-fg,
+    # else the default worked out for it. A theme that names its own status
+    # label keeps it (nothing is written). Written as hex only: the owner's
+    # own text never enters this rule.
     own_fg = theme._parse_css_rgb(own.get("--accent-fg", ""))
     status_fg = theme._to_hex(own_fg) if own_fg else theme.theme_role_vars(own, mode)["--accent-fg"]
     declared["--accent"] = accent
@@ -164,7 +203,8 @@ def css_for(values: dict, owner_css: str, mode: str) -> str:
       f"--accent-dim: color-mix(in srgb, {accent} 14%, transparent)",
     ]
     lines += [f"{name}: {roles[name]}" for name in _ACCENT_ROLES if name in roles]
-    lines += [f"{name}: {status_fg}" for name in _STATUS_FG]
+    lines += [f"{name}: {status_fg}" for name in _STATUS_FG
+              if name not in declared_anywhere or "--accent-fg" in own.get(name, "")]
   lines += [f"{name}: {value}" for name, value in CORNERS.get(values.get("corners"), {}).items()]
   if values.get("text") in TEXT_SCALE:
     lines.append(f"--m-chat-text-scale: {TEXT_SCALE[values['text']]}")

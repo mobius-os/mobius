@@ -155,3 +155,54 @@ def test_status_fills_keep_their_own_label_under_any_offered_accent(client, auth
     fill = theme._parse_css_rgb(last(f"--{status}-fill", css))
     assert label and fill, (status, rule)
     assert theme._rgb_contrast(label, fill) >= 4.5, (status, accent, mode)
+
+
+# A light theme whose variables sit in a stronger `:root:root` block: pale
+# status fills paired with a dark label, as a theme author may write them.
+PALE_STATUS = (":root { --bg: #ffffff; --surface: #f6f6f6; --surface-2: #eeeeee; --text: #111111; }\n"
+               ":root:root { --accent-fg: #111111; --danger-fill: #fecaca; --green-fill: #bbf7d0; }\n")
+
+
+def _effective(name, css):
+  """What `name` resolves to across the plain and doubled root blocks of `css`."""
+  value = None
+  for head in (":root {", ":root:root {", ":root:root:root:root:root {"):
+    for block in css.split(head)[1:]:
+      body = block.split("}", 1)[0]
+      if f"{name}:" in body:
+        value = body.rsplit(f"{name}:", 1)[1].split(";")[0].strip()
+  return value
+
+
+@pytest.mark.parametrize("own_label", [False, True])
+@pytest.mark.parametrize("accent", list(theme_custom.ACCENTS))
+def test_status_labels_follow_a_custom_theme_cascade(client, auth, shared, accent, own_label):
+  """The status label the theme paints on its own fills survives any accent,
+  whether it comes from the theme's --accent-fg in a stronger root block or
+  from the theme's own --danger-fg / --green-fg (which is then left alone)."""
+  from app import theme
+  own = PALE_STATUS
+  if own_label:
+    own = own.replace("--accent-fg: #111111;", "--danger-fg: #1f1f1f; --green-fg: #1f1f1f;")
+  (shared / "theme.css").write_text(own)
+  (shared / "theme-mode").write_text("light")
+  css = client.post("/api/theme/customization/preview", headers=auth,
+                    json={"accent": accent}).json()["css"]
+  rule = css[css.index("Möbius customization"):]
+  for status in ("danger", "green"):
+    if own_label:
+      assert f"--{status}-fg" not in rule, (status, rule)
+    label = theme._parse_css_rgb(_effective(f"--{status}-fg", css) or "")
+    fill = theme._parse_css_rgb(_effective(f"--{status}-fill", css) or "")
+    assert label and fill, (status, rule)
+    assert theme._rgb_contrast(label, fill) >= 4.5, (status, accent, theme._to_hex(label))
+
+
+def test_root_values_weigh_stronger_root_selectors():
+  values, anywhere = theme_custom._root_values(
+    ":root { --a: #111111; --b: #222222 !important; }\n"
+    ":root:root { --a: #333333; --b: #444444; }\n"
+    ':root[data-theme="dark"] { --c: #555555; }\n'
+    "@media (min-width: 1px) { :root { --d: #666666; } }\n", "light")
+  assert values == {"--a": "#333333", "--b": "#222222"}
+  assert {"--c", "--d"} <= anywhere

@@ -41,6 +41,10 @@ let themeTransitionToken = 0
 let nextThemeTransitionOrigin = null
 let lastThemeSignature = null
 let lastThemeBg = null
+// Each paint takes a number; only the latest may touch the DOM. A View
+// Transition runs its DOM update later, so a paint made in between (Cancel
+// putting the saved theme back) must not be painted over by the older one.
+let latestPaint = 0
 
 function signatureForTheme(css, bg, mode) {
   return JSON.stringify([css || '', bg || '', mode || inferMode(bg) || ''])
@@ -199,15 +203,23 @@ function runThemeTransition(mutateDom, options = {}) {
  * The same library code paints the app-frame's pre-paint
  * IIFE, so the shell and the iframe can never drift.
  *
+ * Options: `animate: false` paints in one step; `preview: true` marks a
+ * Customization preview (customizationPrefs.js keeps the saved choices
+ * apart); `shouldPaint()` is asked again at the moment of painting.
+ *
  * Kept as a named export so existing callers (useTheme's apply effect,
  * toggleTheme below, tests) don't have to change their call shape.
  */
 export function applyThemeToDom(css, bg, mode, options = {}) {
   const signature = signatureForTheme(css, bg, mode)
+  const paint = ++latestPaint
   const mutateDom = () => {
+    // Decided when the DOM changes, not when the paint was asked for: a newer
+    // paint wins, and `shouldPaint` lets the caller withdraw (an older turn).
+    if (paint !== latestPaint || (options.shouldPaint && !options.shouldPaint())) return
     applyTheme({ css, bg, mode })
     // Sidebar and density choices ride in the theme (customizationPrefs.js).
-    syncCustomizationPrefs()
+    syncCustomizationPrefs(globalThis.document, { preview: Boolean(options.preview) })
     lastThemeSignature = signature
     lastThemeBg = bg || null
     themeAppliedOnce = true

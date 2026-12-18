@@ -7,6 +7,13 @@
 //   choices stay locked until Save answers;
 // - Cancel puts the saved theme back from the shell's own copy, without the
 //   network; with no copy and no network the preview stays, with its bar.
+// Round two:
+// - a preview whose View Transition paints after Cancel is dropped at paint time;
+// - a newly saved theme (the light/dark switch's answer) shows the unsaved
+//   preview again on top of it;
+// - Save or Reset still on its way when the page is left and reopened keeps
+//   the reopened page locked, then shows what was saved, and the next Save
+//   starts from it.
 // And each choice group moves with the arrow keys, one Tab stop per group.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -83,17 +90,20 @@ function intercept(page) {
   }
 }
 
-async function open({ seed = true } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 })
+const CHOICES = {
+  accents: ACCENTS, corners: ['sharp', 'default', 'round'],
+  sidebar: ['shown', 'icons', 'hidden', 'auto'], text: ['default', 'large'],
+  density: ['comfortable', 'compact'], chat_width: ['normal', 'wide'],
+}
+const answerChoices = async (take, customization = {}) => json(await take('GET', '/api/theme/customization'), { customization, ...CHOICES })
+
+async function open({ seed = true, width = 1280, pane = 0 } = {}) {
+  const context = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 1 })
   const page = await context.newPage()
   page.on('pageerror', (error) => process.stderr.write(`Browser exception: ${error.stack}\n`))
   const take = intercept(page)
-  await page.goto(`${origin}/shell/?seed=${seed ? 1 : 0}`)
-  await json(await take('GET', '/api/theme/customization'), {
-    customization: {}, accents: ACCENTS, corners: ['sharp', 'default', 'round'],
-    sidebar: ['shown', 'icons', 'hidden', 'auto'], text: ['default', 'large'],
-    density: ['comfortable', 'compact'], chat_width: ['normal', 'wide'],
-  })
+  await page.goto(`${origin}/shell/?seed=${seed ? 1 : 0}&pane=${pane}`)
+  await answerChoices(take)
   await page.getByRole('radio', { name: 'Cyan' }).waitFor({ timeout: 60000 })
   return { context, page, take }
 }
@@ -104,6 +114,13 @@ async function paintedSoon(page, name) {
 }
 const settle = (page) => page.waitForTimeout(300)
 const bar = (page) => page.getByRole('region', { name: 'Unsaved changes' })
+// Leave Customization, then open it again as a new visit (two renders, so the
+// page really unmounts in between).
+async function reopen(page) {
+  await page.evaluate(() => window.__leave())
+  await page.waitForFunction(() => !document.querySelector('.customize'))
+  await page.evaluate(() => window.__open())
+}
 
 test('leaving while a preview is on its way keeps the saved theme', { skip }, async () => {
   const { context, page, take } = await open()
@@ -208,3 +225,114 @@ test('arrow keys move the choice within a group, one Tab stop each', { skip }, a
     assert.equal(await page.getByRole('radio', { name: 'Round' }).getAttribute('aria-checked'), 'true')
   } finally { await context.close() }
 })
+
+test('a preview whose View Transition paints after Cancel never lands', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    // Hold every View Transition's DOM update until the test lets it run.
+    await page.evaluate(() => {
+      window.__held = []
+      document.startViewTransition = (update) => {
+        window.__held.push(update)
+        return { finished: new Promise(() => {}), ready: new Promise(() => {}) }
+      }
+    })
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await page.waitForFunction(() => window.__held.length === 1)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await paintedSoon(page, 'saved')
+    await page.evaluate(() => window.__held.forEach((update) => update()))
+    await settle(page)
+    assert.equal(await painted(page), 'saved')
+    assert.equal(await bar(page).count(), 0)
+  } finally { await context.close() }
+})
+
+test('a newly saved theme (the light/dark switch) shows the unsaved preview again over it', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await page.evaluate(() => window.__adopt({ css: ':root { --fixture: saved-light; }', bg: '#ffffff', mode: 'light' }))
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan-light', { bg: '#ffffff', mode: 'light' }))
+    await paintedSoon(page, 'cyan-light')
+    assert.equal(await bar(page).count(), 1)
+    assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'true')
+  } finally { await context.close() }
+})
+
+test('Save on its way when the page is left and reopened: locked, then the saved choices', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await page.getByRole('button', { name: 'Save' }).click()
+    const write = await take('PUT', '/api/theme/customization')
+    await reopen(page)
+    await answerChoices(take) // the reopened page reads before the write lands
+    await page.getByRole('radio', { name: 'Rose' }).waitFor()
+    assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), true)
+    await json(write, theme('saved-cyan', { customization: { accent: '#22d3ee' } }))
+    await paintedSoon(page, 'saved-cyan')
+    await page.waitForFunction(() => document.querySelector('[aria-label="Cyan"]')?.getAttribute('aria-checked') === 'true')
+    assert.equal(await page.getByRole('button', { name: 'Reset to defaults' }).isDisabled(), false)
+    assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), false)
+    // The next Save starts from what was saved.
+    await page.getByRole('radio', { name: 'Large' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('large'))
+    await page.getByRole('button', { name: 'Save' }).click()
+    const next = await take('PUT', '/api/theme/customization')
+    assert.deepEqual(JSON.parse(next.request().postData()), { accent: '#22d3ee', text: 'large' })
+    await json(next, theme('saved-large', { customization: { accent: '#22d3ee', text: 'large' } }))
+  } finally { await context.close() }
+})
+
+test('Reset on its way when the page is left and reopened: locked, then the defaults', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await page.getByRole('button', { name: 'Save' }).click()
+    await json(await take('PUT', '/api/theme/customization'), theme('saved-cyan', { customization: { accent: '#22d3ee' } }))
+    await page.waitForFunction(() => document.querySelector('[aria-label="Cyan"]')?.getAttribute('aria-checked') === 'true')
+    await page.getByRole('button', { name: 'Reset to defaults' }).click()
+    const write = await take('DELETE', '/api/theme/customization')
+    await reopen(page)
+    await answerChoices(take, { accent: '#22d3ee' })
+    await page.getByRole('radio', { name: 'Rose' }).waitFor()
+    assert.equal(await page.getByRole('radio', { name: 'Rose' }).isDisabled(), true)
+    await json(write, theme('saved', { customization: {} }))
+    await paintedSoon(page, 'saved')
+    await page.waitForFunction(() => document.querySelector('[aria-label="Theme\'s own accent"]')?.getAttribute('aria-checked') === 'true')
+    assert.equal(await page.getByRole('button', { name: 'Reset to defaults' }).isDisabled(), true)
+  } finally { await context.close() }
+})
+
+// The Sidebar row's four choices in a narrow Settings pane: Builder's 280px
+// minimum and a 320px phone wrap them two by two inside the card, in DOM
+// order; a 390px phone and a wide pane keep one row.
+for (const [label, options, rows] of [['a 280px pane', { pane: 280 }, 2], ['a 320px pane', { pane: 320 }, 2],
+  ['a 390px pane', { pane: 390 }, 1], ['a wide pane', {}, 1]]) {
+  test(`the Sidebar choices stay inside their card in ${label}`, { skip }, async () => {
+    const { context, page } = await open(options)
+    try {
+      const layout = await page.evaluate(() => {
+        const group = document.querySelector('[aria-labelledby="customize-sidebar-title"]')
+        const card = group.closest('.settings-list').getBoundingClientRect()
+        const boxes = [...group.children].map((option) => option.getBoundingClientRect())
+        return {
+          inside: boxes.every((box) => box.left >= card.left + 1 && box.right <= card.right - 1),
+          rows: new Set(boxes.map((box) => Math.round(box.top))).size,
+          order: boxes.every((box, i) => i === 0 || box.top > boxes[i - 1].top || box.left > boxes[i - 1].left),
+          minWidth: Math.min(...boxes.map((box) => box.width)),
+        }
+      })
+      assert.equal(layout.inside, true, JSON.stringify(layout))
+      assert.equal(layout.order, true)
+      assert.equal(layout.rows, rows, JSON.stringify(layout))
+      assert.ok(layout.minWidth >= 64, JSON.stringify(layout))
+    } finally { await context.close() }
+  })
+}

@@ -93,7 +93,7 @@
 .customize__seg {
   box-sizing: border-box;
   display: inline-grid;
-  /* One column per choice (two to four), each at least 64px, so four still fit a 320px phone. */
+  /* One column per choice (two to four), each at least 64px; four wrap in a narrow pane (below). */
   grid-auto-flow: column;
   grid-auto-columns: minmax(64px, 1fr);
   max-width: 100%;
@@ -105,7 +105,22 @@
   background: var(--m-seg-fill, var(--bg));
 }
 
+/* Four choices (Sidebar) need 264px; a narrow Settings pane (Builder's 280px
+   minimum, a 320px phone) has less inside the card, so they take two rows of
+   two. DOM order, and with it the arrow-key and Tab order, stays the same. */
+@container settings (max-width: 340px) {
+  .customize__seg:has(> :nth-child(4)) {
+    display: grid;
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 36px;
+    width: 100%;
+    height: auto;
+  }
+}
+
 .customize__seg-option {
+  min-width: 0;
   height: 100%;
   padding: 0 12px;
   border: 0;

@@ -1077,7 +1077,7 @@ export default function SettingsView({
     )
   } else if (customizationOpen) {
     subhead = <SettingsSubhead title="Customization" mark={<ColorTheme width={20} height={20} />} onBack={closeDetailPage} />
-    detailBody = <CustomizationPage appearanceToggle={appearanceToggle} themeMode={themeMode} />
+    detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />

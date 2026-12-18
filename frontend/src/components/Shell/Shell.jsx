@@ -223,6 +223,7 @@ import {
   PaneTab, panePanelDomId, paneTabDomId, scrollStripWheel, stripKeyDown,
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
+import { watchSidebarPeek } from './sidebarPeek.js'
 import { useCustomizationPref } from '../../lib/customizationPrefs.js'
 import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
 import useDesktopSidebar, {
@@ -476,34 +477,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [desktopSidebarReserved, desktopSidebarWidth, primeContentRect, railless])
   // A new sidebar choice (saved or previewed) folds the sidebar away, or for
   // "shown" brings back the remembered open/closed state; it never writes it.
+  // A preview is told apart from a saved choice, so Cancel can restore the
+  // open/closed state from before the preview (useDesktopSidebar).
+  const savedSidebarPref = useCustomizationPref('sidebar', { committed: true })
   const sidebarPrefRef = useRef(sidebarPref)
   useEffect(() => {
-    if (sidebarPrefRef.current === sidebarPref) return
+    if (sidebarPrefRef.current !== sidebarPref) setSidebarPeek(false)
     sidebarPrefRef.current = sidebarPref
-    setSidebarPeek(false)
-    followDesktopSidebarPref(sidebarPref)
-  }, [sidebarPref, followDesktopSidebarPref])
-  // The peek closes when the pointer leaves it, on a press outside it, or Escape.
-  useEffect(() => {
-    if (!peekActive) return undefined
-    let timer = 0
-    const inside = (target) => target?.closest?.('.drawer, .shell__bar, .shell__sidebar-handle')
-    const onMove = (event) => {
-      clearTimeout(timer)
-      if (!inside(event.target)) timer = setTimeout(() => setSidebarPeek(false), 250)
-    }
-    const onDown = (event) => { if (!inside(event.target)) setSidebarPeek(false) }
-    const onKey = (event) => { if (event.key === 'Escape') setSidebarPeek(false) }
-    document.addEventListener('pointermove', onMove)
-    document.addEventListener('pointerdown', onDown, true)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      clearTimeout(timer)
-      document.removeEventListener('pointermove', onMove)
-      document.removeEventListener('pointerdown', onDown, true)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [peekActive])
+    followDesktopSidebarPref(sidebarPref, savedSidebarPref)
+  }, [sidebarPref, savedSidebarPref, followDesktopSidebarPref])
+  // The peek closes when the pointer leaves it (at its own boundary, so an app
+  // frame cannot keep it open), on a press outside it, Escape, or focus moving
+  // into a frame (sidebarPeek.js).
+  useEffect(() => (peekActive ? watchSidebarPeek(() => setSidebarPeek(false)) : undefined), [peekActive])
   const closeDrawerRef = useRef(closeDrawer)
   closeDrawerRef.current = closeDrawer
   useEffect(() => {

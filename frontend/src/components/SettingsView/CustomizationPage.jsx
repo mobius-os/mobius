@@ -7,11 +7,17 @@
    back. "Reset to default" drops the choices and keeps the theme underneath.
 
    Only the latest action may paint: each pick, Cancel, Save, Reset and leaving
-   the page starts a new turn, and an answer for an older turn is dropped. The
+   the page starts a new turn, and an answer for an older turn is dropped,
+   checked again at the moment it paints (a View Transition paints later). The
    saved theme is put back from the shell's own copy (the theme query), so
-   Cancel works without a request. Choices are locked while Save or Reset is
-   writing, so no pick can be lost under the answer. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+   Cancel works without a request. Whenever that copy changes (the light/dark
+   switch, an edit elsewhere) an unsaved preview is shown again over it.
+
+   Save and Reset outlive the page: the saved choices and a write on its way
+   are kept here, outside the component, so leaving and reopening Customization
+   mid-write keeps the choices locked until the answer and then shows what was
+   saved. */
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { api } from '../../api/client.js'
@@ -66,12 +72,57 @@ function radioKeys(event, values, index, choose) {
   event.currentTarget.parentElement?.children[next]?.focus()
 }
 
-export default function CustomizationPage({ appearanceToggle, themeMode }) {
+// The saved choices and the Save or Reset on its way, shared by every visit
+// to the page (a write keeps going after the page closes).
+const writes = { pending: null, saved: null, count: 0, listeners: new Set(), done: new Set() }
+const onWritesChange = (listener) => {
+  writes.listeners.add(listener)
+  return () => writes.listeners.delete(listener)
+}
+const writing = () => writes.pending !== null
+const announce = () => writes.listeners.forEach((listener) => listener())
+
+// Sends one write, paints and adopts the theme it returns, and hands the saved
+// choices to whichever page is open by then.
+async function runWrite(queryClient, request) {
+  const write = (async () => {
+    const theme = await body(request())
+    await themeService.adoptSavedTheme(queryClient, theme)
+    return theme.customization || {}
+  })()
+  writes.pending = write
+  announce()
+  try {
+    const saved = await write
+    writes.saved = saved
+    writes.count += 1
+    writes.done.forEach((listener) => listener(saved))
+    return saved
+  } finally {
+    if (writes.pending === write) writes.pending = null
+    announce()
+  }
+}
+
+// Bumps whenever the shell's copy of the saved theme is replaced.
+function useSavedThemeRevision(queryClient) {
+  const revision = useRef(0)
+  const subscribe = useCallback((listener) => queryClient.getQueryCache().subscribe((event) => {
+    if (event?.type !== 'updated' || event.action?.type !== 'success') return
+    const key = event.query?.queryKey
+    if (JSON.stringify(key) !== JSON.stringify(themeQueries.keys.all)) return
+    revision.current += 1
+    listener()
+  }), [queryClient])
+  return useSyncExternalStore(subscribe, () => revision.current, () => 0)
+}
+
+export default function CustomizationPage({ appearanceToggle }) {
   const queryClient = useQueryClient()
   const [choices, setChoices] = useState(null)
   const [saved, setSaved] = useState({})
   const [draft, setDraft] = useState({})
-  const [busy, setBusy] = useState(false)
+  const busy = useSyncExternalStore(onWritesChange, writing, writing)
   const [error, setError] = useState('')
   const turnRef = useRef(0)
   const dirtyRef = useRef(false)
@@ -79,30 +130,44 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
   dirtyRef.current = dirty
   const newTurn = () => ++turnRef.current
   const isCurrent = (turn) => turn === turnRef.current
+  // Asked again when the paint lands, not only when the answer arrives.
+  const paintIf = (turn, extra) => ({ ...extra, shouldPaint: () => turn === turnRef.current })
 
   // The saved theme, painted from the shell's own copy when it has one.
   const restoreSaved = useCallback(async (turn) => {
     const local = queryClient.getQueryData(themeQueries.keys.all)
     const theme = local?.css ? local : await body(api.theme.get())
-    if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
+    if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, paintIf(turn))
   }, [queryClient])
 
   useEffect(() => {
     let live = true
+    const countAtOpen = writes.count
     body(api.theme.customization()).then((res) => {
       if (!live) return
       setChoices({ accents: res.accents || [], ...Object.fromEntries(GROUPS.map((g) => [g.key, res[g.key] || g.values])) })
-      setSaved(res.customization || {})
-      setDraft(res.customization || {})
+      // A write that finished after this request left may be newer than its answer.
+      const current = writes.count !== countAtOpen ? writes.saved : res.customization || {}
+      setSaved(current)
+      setDraft(current)
     }).catch(() => live && setError('Could not load Customization. Check your connection and try again.'))
     return () => { live = false }
   }, [])
 
+  // A Save or Reset finishing, from this visit or an earlier one, is what is
+  // saved now: the page shows it and the next write starts from it.
+  useEffect(() => {
+    const done = (current) => { setSaved(current); setDraft(current) }
+    writes.done.add(done)
+    return () => writes.done.delete(done)
+  }, [])
+
   // Leaving the page drops any preview still on its way and, with an
-  // unsaved preview showing, puts the saved theme back.
+  // unsaved preview showing, puts the saved theme back (a write on its way
+  // paints its own answer instead).
   useEffect(() => () => {
     const turn = ++turnRef.current
-    if (dirtyRef.current) restoreSaved(turn).catch(() => {})
+    if (dirtyRef.current && !writing()) restoreSaved(turn).catch(() => {})
   }, [restoreSaved])
 
   const preview = useCallback(async (next) => {
@@ -114,19 +179,21 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
         return
       }
       const theme = await body(api.theme.previewCustomization(next))
-      if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode)
+      if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, paintIf(turn, { preview: true }))
     } catch (err) {
       if (turn === turnRef.current) setError(err?.detail || 'Could not show this change.')
     }
   }, [saved, restoreSaved])
 
-  // The light/dark switch repaints the saved theme; show the draft again in the new mode.
-  const modeRef = useRef(themeMode)
+  // A new saved theme (the light/dark switch's answer, an edit elsewhere) is
+  // painted over the preview; show the unsaved choices again on top of it.
+  const savedRevision = useSavedThemeRevision(queryClient)
+  const revisionRef = useRef(savedRevision)
   useEffect(() => {
-    if (modeRef.current === themeMode) return
-    modeRef.current = themeMode
-    if (dirtyRef.current) preview(draft)
-  }, [themeMode, draft, preview])
+    if (revisionRef.current === savedRevision) return
+    revisionRef.current = savedRevision
+    if (dirtyRef.current && !writing()) preview(draft)
+  }, [savedRevision, draft, preview])
 
   function pick(change) {
     if (busy) return
@@ -135,21 +202,17 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
     preview(next)
   }
 
-  async function save() {
+  async function write(request, failure) {
     newTurn()
-    setBusy(true)
     setError('')
     try {
-      const theme = await body(api.theme.saveCustomization(draft))
-      await themeService.adoptSavedTheme(queryClient, theme)
-      setSaved(theme.customization || {})
-      setDraft(theme.customization || {})
+      await runWrite(queryClient, request)
     } catch (err) {
-      setError(err?.detail || 'Could not save. Check your connection and try again.')
-    } finally {
-      setBusy(false)
+      setError(err?.detail || failure)
     }
   }
+
+  const save = () => write(() => api.theme.saveCustomization(draft), 'Could not save. Check your connection and try again.')
 
   async function cancel() {
     const turn = newTurn()
@@ -167,21 +230,7 @@ export default function CustomizationPage({ appearanceToggle, themeMode }) {
     }
   }
 
-  async function reset() {
-    newTurn()
-    setBusy(true)
-    setError('')
-    try {
-      const theme = await body(api.theme.resetCustomization())
-      await themeService.adoptSavedTheme(queryClient, theme)
-      setSaved({})
-      setDraft({})
-    } catch (err) {
-      setError(err?.detail || 'Could not reset. Check your connection and try again.')
-    } finally {
-      setBusy(false)
-    }
-  }
+  const reset = () => write(() => api.theme.resetCustomization(), 'Could not reset. Check your connection and try again.')
 
   const accent = draft.accent || ''
   const hasSaved = !same(saved, {})
