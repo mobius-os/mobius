@@ -28,6 +28,7 @@
 // access, and their end screen lists only theirs (ProjectShare.jsx).
 
 import { getToken, isEphemeralAuth } from '../api/client.js'
+import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 import { mergeText } from './textMerge.js'
 import { localStore } from './workspaceStorage.js'
 
@@ -193,6 +194,10 @@ export function keptFileDraft(scope, path, { storage = draftStorage(), session =
  * changes it writes nothing more: signing out clears the storage after it.
  * `discard(path)` forgets that file's typing at once, before the editor
  * holding it goes, so its last write cannot keep what the owner discarded.
+ * `move(from, to)` carries the copies kept of a moved file or folder to its
+ * new path at once, before the typing is noted there: each stays the copy a
+ * new version replaces only once written, so a rename never leaves the file
+ * without one, and is found under the new path meanwhile.
  */
 export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
   const writer = newWriter()
@@ -208,6 +213,28 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
     scope,
     note(unsaved) { noted = unsaved },
     adopt(path, version) { adopted.set(path, version.key) },
+    move(from, to) {
+      const moving = [...new Set([...written.keys(), ...adopted.keys()])].filter(path => isAtOrUnder(path, from))
+      noted = Object.fromEntries(Object.entries(noted).map(([path, draft]) => [movedPath(path, from, to), draft]))
+      if (!moving.length) return
+      const store = own && session() === own ? storage() : null
+      // The record keeps its key and size: only the path it names changes.
+      const relabel = key => {
+        let kept = null
+        try { kept = JSON.parse(store.getItem(key)) } catch { /* unreadable */ }
+        if (isDraft(kept) && isAtOrUnder(kept.path, from)) put(store, key, { ...kept, path: movedPath(kept.path, from, to) })
+      }
+      for (const path of moving) {
+        const next = movedPath(path, from, to)
+        const mine = written.get(path)
+        const kept = adopted.get(path)
+        if (store) [mine?.key, kept].filter(Boolean).forEach(relabel)
+        written.delete(path)
+        adopted.delete(path)
+        if (mine) written.set(next, mine)
+        if (kept) adopted.set(next, kept)
+      }
+    },
     discard(path) {
       if (!Object.hasOwn(noted, path) && !written.has(path) && !adopted.has(path)) return
       noted = Object.fromEntries(Object.entries(noted).filter(([candidate]) => candidate !== path))

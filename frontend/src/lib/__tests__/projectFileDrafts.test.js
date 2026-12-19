@@ -578,3 +578,67 @@ test('a version that fits beside a refused replacement’s reserved copy is writ
   assert.equal(keptIn(storage, 'project-1', 'a.md').content, bigA.content)
   assert.equal(keptIn(storage, 'project-1', 'b.md').content, smallB.content)
 })
+
+// A file renamed with its typing: the keeper is told before the typing is
+// noted at the new path (ProjectFinder's followMove).
+function renameWithTyping(keeper, from, to, typing, at = to) {
+  keeper.move(from, to)
+  keeper.note({ [at]: typing })
+  keeper.flush()
+}
+
+test('a renamed file’s kept copy moves with it, and its new version replaces it once written', () => {
+  const storage = memoryStorage()
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'a.md': draft('kept') })
+  keeper.flush()
+  renameWithTyping(keeper, 'a.md', 'b.md', draft('kept, and more'))
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'kept, and more')
+  assert.equal(stored(storage).length, 1)
+})
+
+test('a rename whose new version the size bound refuses keeps the earlier copy, found at the new path, and another draft', () => {
+  const storage = memoryStorage()
+  const other = keeperFor('project-1', storage)
+  other.note({ 'big.md': draft('o'.repeat(820_000)) })
+  other.flush()
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'a.md': draft('k'.repeat(100_000)) })
+  keeper.flush()
+  renameWithTyping(keeper, 'a.md', 'b.md', draft('n'.repeat(240_000)))
+  // Reopening the renamed file finds the copy kept before the rename.
+  assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'k'.repeat(100_000))
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'big.md').content, 'o'.repeat(820_000))
+  const reopened = reopenFileDraft('project-1', 'b.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' })
+  assert.equal(reopened.reopened.content, 'k'.repeat(100_000))
+})
+
+test('a rename whose new version a full storage refuses keeps the earlier copy, found at the new path', () => {
+  const storage = memoryStorage({ limit: 2_000 })
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'notes/a.md': draft('kept before') })
+  keeper.flush()
+  // A folder rename carries the file inside it.
+  renameWithTyping(keeper, 'notes', 'docs', draft('x'.repeat(5_000)), 'docs/a.md')
+  assert.equal(keptIn(storage, 'project-1', 'docs/a.md').content, 'kept before')
+  assert.equal(keptIn(storage, 'project-1', 'notes/a.md'), null)
+  // Once the typing at the new path is saved, the copy goes.
+  keeper.note({})
+  keeper.flush()
+  assert.equal(stored(storage).length, 0)
+})
+
+test('a renamed file reopened from storage moves its reopened copy too', () => {
+  const storage = memoryStorage()
+  const before = keeperFor('project-1', storage)
+  before.note({ 'a.md': draft('kept') })
+  before.flush()
+  const keeper = keeperFor('project-1', storage)
+  keeper.adopt('a.md', reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }).kept)
+  keeper.note({ 'a.md': draft('kept') })
+  renameWithTyping(keeper, 'a.md', 'b.md', draft('x'.repeat(MAX_KEPT_CHARS)))
+  assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'kept')
+  assert.equal(stored(storage).length, 1)
+})

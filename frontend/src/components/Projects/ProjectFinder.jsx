@@ -259,8 +259,12 @@ export default function ProjectFinder({
     dropDrafts(path => !open.has(path))
   }, [dropDrafts, openFilesKey])
 
-  // A moved file or folder takes its open file and kept edits along.
+  // A moved file or folder takes its open file and kept edits along, its
+  // copies in browser storage first (`keptDraftsRef`), so they are never
+  // forgotten under the old path before the new one is written.
+  const keptDraftsRef = useRef(null)
   const followMove = useCallback((from, to) => {
+    keptDraftsRef.current?.move(from, to)
     const live = liveFileRef.current
     setDrafts(current => ({
       ...Object.fromEntries(Object.entries(current).map(([path, draft]) => [movedPath(path, from, to), draft])),
@@ -426,6 +430,7 @@ export default function ProjectFinder({
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
   const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
+  keptDraftsRef.current = keptDrafts
   // A file tab closed without saving forgets its typing here first: closing
   // the last one can take this editor away before it sees the tab go, and
   // what it keeps on the way out would bring the discarded typing back.
@@ -670,11 +675,14 @@ export default function ProjectFinder({
     }
     const draft = draftsRef.current[selected]
     if (draft) {
+      // The editor holds this file before its kept edit leaves the list, so
+      // the typing is never reported under the file shown before (a rename's
+      // old name), which would forget the copy kept under this one.
+      loadedFileRef.current = selected
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
       setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.waiting || null)
       setPdfData(null); replaceObjectUrl(null)
-      loadedFileRef.current = selected
       // A restored draft is already being edited: no later plain load may
       // inherit its pending edit.
       pendingEditRef.current = null

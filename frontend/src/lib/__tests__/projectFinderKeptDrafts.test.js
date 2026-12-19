@@ -429,3 +429,42 @@ test('a viewer’s kept typing beside a newer version offers Copy and Discard, n
     assert.deepEqual(server.writes, [])
   } finally { finder.view.unmount() }
 })
+
+test('a rename whose new typing the size bound refuses keeps the copy kept before, which reopening the renamed file finds', async () => {
+  // Kept from before at the old name, and another file's large draft.
+  keepEarlierTyping(`one\ntwo\n${'k'.repeat(100_000)}\n`)
+  const other = fileDraftKeeper('project-1', { storage: () => globalThis.localStorage })
+  other.note({ 'big.txt': { content: 'o'.repeat(820_000), baseline: '', revision: 'r1' } })
+  other.flush()
+  let finder
+  const onFilesMoved = (from, to) => finder.rerender({ file: to, openFiles: [to], onFilesMoved })
+  // A save that has not answered yet: the typing stays unsaved through the rename.
+  const source = { ...fileSource({ liveSync: true }), writeFile: () => new Promise(() => {}) }
+  finder = openFinder(source, { onFilesMoved })
+  try {
+    await settle()
+    assert.match(finder.text(), /Restored typing that hadn’t saved\./)
+    // More typing than fits beside the other draft (yet under the editor's
+    // large-file view), then a rename elsewhere.
+    finder.editor().props.onChange(`one\ntwo\n${'n'.repeat(190_000)}\n`)
+    await settle()
+    server.files['renamed.txt'] = server.files['notes.txt']
+    delete server.files['notes.txt']
+    projectChange({ path: 'renamed.txt', prior_path: 'notes.txt' })
+    await settle()
+    const renamed = () => finder.all().find(element => element.props.label === 'Edit renamed.txt')
+    for (let turn = 0; turn < 200 && !renamed(); turn += 1) await flush()
+    assert.equal(renamed()?.props.value, `one\ntwo\n${'n'.repeat(190_000)}\n`)
+  } finally { finder.view.unmount() }
+  const kept = keptFileDraft('project-1', 'renamed.txt', { storage: globalThis.localStorage })
+  assert.equal(kept?.content, `one\ntwo\n${'k'.repeat(100_000)}\n`)
+  assert.equal(keptFileDraft('project-1', 'big.txt', { storage: globalThis.localStorage })?.content, 'o'.repeat(820_000))
+  // Reopening the renamed file gives that typing back.
+  const reopened = openFinder(fileSource(), { file: 'renamed.txt', openFiles: ['renamed.txt'] })
+  try {
+    await settle()
+    const editor = reopened.all().find(element => element.props.label === 'Edit renamed.txt')
+    assert.equal(editor?.props.value, `one\ntwo\n${'k'.repeat(100_000)}\n`)
+    assert.match(reopened.text(), /Restored typing that hadn’t saved\./)
+  } finally { reopened.view.unmount() }
+})
