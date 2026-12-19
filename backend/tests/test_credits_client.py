@@ -28,7 +28,15 @@ class FakeService:
     key = (headers or {}).get("Authorization", "").removeprefix("Bearer ")
     if key in self.refused_keys:
       return httpx.Response(401, json=self.refused_keys[key], request=httpx.Request(method, url))
-    status, body = self.answers.get(path, (200, {"balance": "0.00", "currency": "usd"}))
+    if path.startswith("v2/charges/by-key/"):
+      default = (404, {"detail": {"code": "charge_not_found",
+                                  "message": "no charge is booked under that key"}})
+    else:
+      default = (200, {"balance": "0.00", "currency": "usd"})
+    answer = self.answers.get(path, default)
+    if isinstance(answer, Exception):
+      raise answer
+    status, body = answer
     return httpx.Response(status, json=body, request=httpx.Request(method, url))
 
 

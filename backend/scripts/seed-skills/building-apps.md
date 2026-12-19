@@ -1334,6 +1334,24 @@ earlier identical call — never the owner's balance. A refusal keeps only its
 `code`, `message` and the figures about your call (`required_micro`,
 `price_micro`, `max_price_micro`), never the owner's balance or spend cap.
 
+When the owner's Möbius has listing-bound Pay on (`credits_listing_binding`),
+send the `listing_id` from the price you showed along with the charge, and
+name each creator in `spend_credits` as
+`"seller:<authority>.<seller_ref>/<app>"` (or keep `"*/<app>"`): a handle
+alone no longer pays. `seller_ref` is the creator's credits account id and
+`<authority>` the first 32 hex digits of the SHA-256 of the credits service
+address (lowercase scheme and host, no default port, no trailing slash). A
+charge without `listing_id` then answers only a charge already booked under
+its key, so a retry whose answer was lost still learns it was paid, and
+otherwise 409 `listing_required`; outside that mode a `listing_id` answers 409
+`stable_listing_unavailable`. A retry with `listing_id` after Möbius restarted
+likewise answers the charge already booked for that listing under its key,
+even once the listing is withdrawn, without asking the owner again. A booking
+the service has since reversed answers 409 `charge_reversed`: do not unlock,
+and buy again only with a new key. If that lookup cannot tell, the charge
+answers 503 `charge_outcome_unknown` as above: keep the checkout pending and
+retry with the same key.
+
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:
 `GET /api/identity/credits/charges/<charge_id>` answers who paid, for which

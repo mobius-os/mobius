@@ -39,6 +39,7 @@ from app.deps import (
   get_credits_spender,
   reject_cross_site,
   spend_credits_allows,
+  stable_creator_can_be_paid,
 )
 
 router = APIRouter(
@@ -73,6 +74,8 @@ class _PriceRequest(BaseModel):
 
 
 class _ChargeRequest(BaseModel):
+  # The listing to pay, required with listing-bound Pay and refused without it.
+  listing_id: str | None = Field(default=None, min_length=36, max_length=36)
   seller: str = Field(min_length=1, max_length=40)
   app: str = Field(min_length=1, max_length=80)
   action: str = Field(min_length=1, max_length=80)
@@ -192,14 +195,48 @@ def charge_credits_for_call(
   The price is the seller's, read at the credits service, so the app cannot
   choose what a call costs; it can only refuse to pay more than it showed.
   It pays only the ``"<seller>/<app>"`` (or ``"*/<app>"``) entries the owner
-  allowed.
+  allowed. With listing-bound Pay the charge names a ``listing_id`` and pays
+  only a ``"seller:<id>/<app>"`` (or ``"*/<app>"``) entry; the handle it sends
+  is never who is paid. A handle-named retry then only reads back a charge
+  booked under its key before the cutover, and pays nothing; a listing-bound
+  one with no Pay held here reads back its booked charge before it is quoted.
   """
   if body.method != "credits":
     raise HTTPException(422, {
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
-  if not spend_credits_allows(app, body.seller, body.app):
+  # The permanent package id outlives reinstalls and slug changes; an
+  # owner-built app has none, so its row id stands in.
+  payer = f"package:{app.package_id}" if app.package_id else f"app:{app.id}"
+  # A payer may read its own charge; only an app that also manages the owner's
+  # credits may read the owner's balance the service returns alongside it.
+  manages = app_manages_credits(app)
+  key = credits_client.app_scoped_key(payer, body.idempotency_key)
+  stable = credits_client.listing_binding_enabled()
+  if stable and (body.listing_id is None or not credits_confirmations.holds(app.id, key)):
+    # A charge already booked under this key is read back, never quoted again:
+    # the owner's Pay lives in memory and a restart forgets it, and the listing
+    # may since have been withdrawn or repriced. Only a real miss goes on to the
+    # quote, the grant and Pay.
+    try:
+      booked = credits_client.booked_charge(
+        key, body.app, body.action, listing_id=body.listing_id, seller=body.seller)
+    except credits_client.CreditsUnavailable as error:
+      raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
+    if booked is not None:
+      return booked if manages else credits_client.payer_charge_view(booked)
+    if body.listing_id is None:
+      raise HTTPException(409, {
+        "code": "listing_required",
+        "message": "Choose a specific creator listing before Pay.",
+      })
+  if not stable and body.listing_id is not None:
+    raise HTTPException(409, {
+      "code": "stable_listing_unavailable",
+      "message": "Listing-bound Pay is not available.",
+    })
+  if not stable and not spend_credits_allows(app, body.seller, body.app):
     raise HTTPException(403, {
       "code": "seller_not_allowed",
       "message": (
@@ -207,23 +244,26 @@ def charge_credits_for_call(
         "permission does not list it."
       ),
     })
-  # The permanent package id outlives reinstalls and slug changes; an
-  # owner-built app has none, so its row id stands in.
-  payer = f"package:{app.package_id}" if app.package_id else f"app:{app.id}"
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
-    app_id=app.id, app_name=app.name,
-    key=credits_client.app_scoped_key(payer, body.idempotency_key),
-    seller=body.seller, priced_app=body.app, action=body.action,
+    app_id=app.id, app_name=app.name, key=key,
+    seller="" if stable else body.seller, priced_app=body.app, action=body.action,
     max_price_micro=body.max_price_micro,
-    describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro))
-  # A payer may read its own charge; only an app that also manages the owner's
-  # credits may read the owner's balance the service returns alongside it.
-  manages = app_manages_credits(app)
+    describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,
+                            listing_id=body.listing_id, paying_app=app),
+    listing_id=body.listing_id)
+  if stable and (not payment.binding or
+                 not stable_creator_can_be_paid(app, payment.binding.creator, payment.priced_app)):
+    # The grant is checked again at charge time: it may have changed since Pay.
+    raise _creator_not_allowed()
   try:
-    charged = credits_client.charge(
-      body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
-      payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
+    if payment.binding:
+      charged = credits_client.charge_bound(
+        payment.binding, payment.key, payment.price_micro, buyer_app=app.package_id or app.slug)
+    else:
+      charged = credits_client.charge(
+        body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
+        payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
   except credits_client.CreditsUnavailable as error:
     # A definite refusal charged nothing, so forget the confirmation and ask the
     # owner again next time. An unknown outcome may have charged: its retry must
@@ -235,17 +275,35 @@ def charge_credits_for_call(
   return charged if manages else credits_client.payer_charge_view(charged)
 
 
+def _creator_not_allowed() -> HTTPException:
+  return HTTPException(403, {
+    "code": "seller_not_allowed",
+    "message": "This app's spend_credits permission does not name this creator.",
+  })
+
+
 def _quote(seller: str, priced_app: str, action: str,
-           max_price_micro: int) -> credits_confirmations.Quote:
+           max_price_micro: int, *, listing_id: str | None = None,
+           paying_app: models.App | None = None) -> credits_confirmations.Quote:
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
   is asked to pay for it: an action the seller never priced (or switched off),
   a price that cannot be read, or a price above what the app agreed to pay.
+  A ``listing_id`` is read at the service, and a creator the paying app's
+  grant does not name is refused before the owner is asked.
   """
-  prices, pairing = credits_client.prices_for_confirmation(seller, priced_app)
-  listed = prices.get("prices") or []
-  match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
+  binding = None
+  if listing_id is not None:
+    match, binding = credits_client.listing_for_pay(listing_id, priced_app, action)
+    if paying_app is None or not stable_creator_can_be_paid(paying_app, binding.creator, priced_app):
+      raise _creator_not_allowed()
+    currency, pairing = binding.currency, binding.pairing
+  else:
+    prices, pairing = credits_client.prices_for_confirmation(seller, priced_app)
+    listed = prices.get("prices") or []
+    match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
+    currency = prices["currency"]
   if match is None or match.get("enabled") is False:
     raise HTTPException(404, {
       "code": "price_not_found",
@@ -266,7 +324,7 @@ def _quote(seller: str, priced_app: str, action: str,
     })
   return credits_confirmations.Quote(
     description=str(match.get("description") or ""), price_micro=price_micro,
-    currency=prices["currency"], pairing=pairing)
+    currency=currency, pairing=pairing, binding=binding)
 
 
 @router.get("/charges/{charge_id}")

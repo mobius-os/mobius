@@ -15,8 +15,11 @@ asked again (the same key) is still one question, so the owner is never asked
 twice for it.
 
 Questions live in memory: they are minutes long, and a restart only means
-the app's next retry asks again. Only the owner's human input answers a
-question (``routes/app_consent.py``), never an app or an agent.
+the app's next retry asks again. With listing-bound Pay that retry first reads
+back a charge already booked under its key, so a payment made before the
+restart is never asked for twice (``routes/credits.py``). Only the owner's
+human input answers a question (``routes/app_consent.py``), never an app or an
+agent.
 """
 
 from __future__ import annotations
@@ -47,6 +50,8 @@ class Quote:
   price_micro: int
   currency: str
   pairing: str
+  # The listing read for listing-bound Pay; None for a handle's price.
+  binding: credits_client.StableListing | None = None
 
 
 @dataclass
@@ -63,13 +68,18 @@ class Payment:
   currency: str
   price_micro: int
   pairing: str
+  listing_id: str | None = None
+  binding: credits_client.StableListing | None = None
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
 
   def view(self) -> dict:
     return {
       "id": self.id, "app_id": self.app_id, "app_name": self.app_name,
-      "seller": self.seller, "app": self.priced_app, "action": self.action,
+      # A listing-bound payment shows the handle its listing had when read.
+      "seller": self.binding.seller if self.binding else self.seller,
+      "app": self.priced_app, "action": self.action,
+      **({"listing_id": self.binding.listing_id} if self.binding else {}),
       "description": self.description, "max_price_micro": self.max_price_micro,
       "price_micro": self.price_micro,
       "currency": self.currency,
@@ -101,7 +111,8 @@ def _find(app_id: int, key: str) -> Payment | None:
 
 
 def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: str,
-            action: str, max_price_micro: int, describe) -> Payment:
+            action: str, max_price_micro: int, describe,
+            listing_id: str | None = None) -> Payment:
   """Return the confirmed payment for this charge, or refuse until it is.
 
   ``describe()`` returns the ``Quote`` the owner is asked to pay; it runs only
@@ -117,8 +128,8 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
       # the seller under a cancelled key never asks the owner again either.
       raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
     if payment is not None and (payment.seller, payment.priced_app, payment.action,
-                                payment.max_price_micro) != (
-                                  seller, priced_app, action, max_price_micro):
+                                payment.max_price_micro, payment.listing_id) != (
+                                  seller, priced_app, action, max_price_micro, listing_id):
       # The same key for a different payment: the owner never saw this one.
       _payments.pop(payment.id, None)
       payment = None
@@ -144,7 +155,8 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
                           max_price_micro=max_price_micro,
                           description=quote.description or action,
                           currency=quote.currency,
-                          price_micro=quote.price_micro, pairing=quote.pairing)
+                          price_micro=quote.price_micro, pairing=quote.pairing,
+                          listing_id=listing_id, binding=quote.binding)
         _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})
@@ -152,6 +164,13 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
     "code": "confirmation_required",
     "message": "Confirm this payment in Möbius.",
   })
+
+
+def holds(app_id: int, key: str) -> bool:
+  """Whether this app's charge under ``key`` has a question or answer here."""
+  with _lock:
+    _expire()
+    return _find(app_id, key) is not None
 
 
 def forget(payment: Payment) -> None:

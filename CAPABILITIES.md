@@ -136,6 +136,34 @@ and an address that is not a credits service answers 502 `not_found`, so
 neither reads as the caller's own sign-in failing.
 Balance, history and purchase reads refuse a shared-browser guest.
 
+**Listing-bound Pay.** When the operator turns on `credits_listing_binding`
+(off by default), a handle no longer names who is paid. A charge also sends
+the `listing_id` that came with the price the app showed, and the grant names
+the creator by durable id: `"seller:<authority>.<seller_ref>/<app>"`, where
+`seller_ref` is the creator's credits account id (the listing's `seller_ref`)
+and `<authority>` is the first 32 hex digits of the SHA-256 of the credits
+service address in its canonical spelling (lowercase scheme and host, no
+default port, no trailing slash). `"*/<app>"` still covers every creator. A
+charge without `listing_id` then pays nothing: it answers the charge already
+booked under that key before the switch (so a retry whose answer was lost
+still learns it was paid) or 409 `listing_required`. A charge with
+`listing_id` that has no Pay held for its key (its first ask, or a retry
+after Möbius restarted) also answers a charge already booked for that same
+listing under the key, even if the listing is no longer for sale, before it
+is quoted; only when nothing is booked does it go on to the quote, the grant
+and Pay. A booking for another call under the key answers 409
+`idempotency_conflict`, and one the service has since reversed in whole or
+part answers 409 `charge_reversed` (it no longer pays for the call; buying
+again takes a new key). A lookup that fails or answers unreadably answers 503
+`charge_outcome_unknown`: retry with the same key. Outside this mode a
+charge with `listing_id` answers 409 `stable_listing_unavailable`. The
+permission review names each such creator by their credits wallet alias and
+service host, read from the service; the alias is not the creator's
+mobius.you directory handle, which can change on its own. While the creators
+cannot be read (credits not connected, the service unreachable, or a creator
+from another service), the review stays open with the reason and cannot be
+allowed until they can.
+
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:
 `GET /api/identity/credits/charges/<charge_id>` answers who paid, for which

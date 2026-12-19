@@ -1827,6 +1827,18 @@ def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
   return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
 
 
+def stable_creator_can_be_paid(app: models.App, creator: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay a durable ``seller:`` creator.
+
+  The creator id names one account at one credits service, so a rename never
+  changes who the grant pays. ``"*/<app>"`` covers it as it covers a handle.
+  """
+  if app_consent.dormant(app):
+    return False
+  targets = spend_credits_targets(app)
+  return f"{creator}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
 def get_credits_spender(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),

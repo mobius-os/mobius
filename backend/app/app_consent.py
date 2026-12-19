@@ -672,34 +672,94 @@ def _agent_update(
   }
 
 
-def build_request(db: Session, app: models.App) -> dict[str, Any]:
-  """What the popup shows: only the rows not yet accepted, with context."""
+def creator_review_targets(app: models.App) -> list[str]:
+  """The ``seller:`` creators this review names, whose labels the service supplies."""
+  return sorted({
+    target for row in needed_rows(app) if row["id"] == "spend_credits"
+    for target in row.get("scope", []) if target.startswith("seller:")
+  })
+
+
+def _review_digest(rows: list[dict[str, Any]], labels: dict | None) -> str:
+  scope = request_digest(rows)
+  if not labels:
+    return scope
+  # The stable grant survives later renames, but this answer attests to the
+  # credits wallets and service shown on this review.
+  message = json.dumps([scope, sorted(labels.items())], separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
+  """A ``spend_credits`` row naming each creator by its trusted wallet label.
+
+  A ``seller:`` creator missing from ``labels`` could not be checked at the
+  credits service, so it is named as unverified, never by anything the app
+  sent.
+  """
+  names = []
+  for target in row["scope"]:
+    priced_app = target.partition("/")[2]
+    if target in labels:
+      alias, host, _pairing = labels[target]
+      names.append(f"the credits wallet @{alias} on {host} ({priced_app})")
+    elif target.startswith("seller:"):
+      names.append(f"a creator not yet verified ({priced_app})")
+    elif target.startswith("*/"):
+      names.append(_payee(target))
+    else:
+      names.append(f"{target} (legacy handle; not eligible for listing-bound Pay)")
+  return {**row, "text": "Its service can request Pay for: " + ", ".join(names) + "."}
+
+
+def build_request(db: Session, app: models.App, *, creator_labels: dict | None = None,
+                  creator_issue: dict | None = None) -> dict[str, Any]:
+  """What the popup shows: only the rows not yet accepted, with context.
+
+  ``creator_labels`` (``credits_client.creator_review_labels``) names each
+  ``seller:`` creator by the credits wallet the paired service knows now.
+  ``creator_issue`` (``{code, message}``) says why they could not be read:
+  the review still shows, as ``blocked``, and cannot be accepted until the
+  creators can be checked again.
+  """
   held = _holders(db, app)
+  rows = [
+    _agent_update(row, accepted_rows(app)) if row.get("group")
+    else {**row, "note": _note(row, held)}
+    for row in needed_rows(app)
+  ]
+  if creator_review_targets(app):
+    rows = [_creator_names(row, creator_labels or {}) if row["id"] == "spend_credits" else row
+            for row in rows]
   return {
     "app_id": app.id,
     "app_name": app.name,
     "app_description": app.description,
-    "digest": request_digest(current_rows(app)),
+    "digest": _review_digest(current_rows(app), creator_labels),
     "is_update": accepted_rows(app) is not None,
-    "rows": [
-      _agent_update(row, accepted_rows(app)) if row.get("group")
-      else {**row, "note": _note(row, held)}
-      for row in needed_rows(app)
-    ],
+    "rows": rows,
     "baseline": BASELINE,
+    **({"blocked": creator_issue} if creator_issue else {}),
   }
 
 
-def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
+def accept(app: models.App, digest: str, *, via: str = "owner",
+           creator_labels: dict | None = None) -> bool:
   """Record acceptance if the digest still names the app's current request.
 
   The owner's one-by-one answers about optional connections survive it, except
   for a connection the request now asks for outright: accepting the request
   answers that one. An optional connection allowed only because an earlier
   version asked for it outright keeps that yes as its own answer, since the
-  new record no longer holds the row it came from."""
+  new record no longer holds the row it came from.
+
+  A review naming ``seller:`` creators needs ``creator_labels`` for exactly
+  those creators, read again now: a wallet alias or service changed since the
+  review was shown changes the digest, so the owner reviews the new label."""
   rows = current_rows(app)
-  if digest != request_digest(rows):
+  if set(creator_labels or {}) != set(creator_review_targets(app)):
+    return False
+  if digest != _review_digest(rows, creator_labels):
     return False
   answers = _answers(app)
   inherited = {

@@ -104,7 +104,9 @@ export function AppCreditsPaymentDialog({
           <li className="app-consent__row">
             <div>
               <strong>{payment.description || payment.action}</strong>
-              <span>By @{payment.seller} · in {name}</span>
+              {/* A listing-bound payment names the seller's credits wallet,
+                  which is not their mobius.you directory handle. */}
+              <span>{payment.listing_id ? 'Credits wallet' : 'By'} @{payment.seller} · in {name}</span>
             </div>
           </li>
           <li className="app-consent__row">

@@ -1,0 +1,738 @@
+"""Listing-bound Pay: a payment names a listing, and a grant names a creator by id.
+
+With ``credits_listing_binding`` a charge pays the listing it names, and the
+owner's ``spend_credits`` grant names the creator by their durable account id
+at one credits service (``seller:<authority>.<seller_ref>/<app>``), so renaming
+or reusing a handle never changes who is paid. Without the setting, Pay works
+by handle exactly as before.
+"""
+
+import hashlib
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from app import app_consent, credits_client, credits_confirmations, models
+from app.config import get_settings
+from app.manifest_contract import ManifestContractError, validate_manifest_contract
+from tests.test_app_capabilities import _manifest
+from tests.test_credits_client import FakeService, _as
+
+SERVICE_URL = "https://www.mobius.you/credits"
+AUTHORITY = hashlib.sha256(SERVICE_URL.encode()).hexdigest()[:32]
+ANA = "11111111-2222-4333-8444-555555555555"
+CY = "99999999-8888-4777-8666-555555555555"
+LISTING = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+CHARGE_ID = "12345678-1234-4567-89ab-123456789abc"
+CREATOR = f"seller:{AUTHORITY}.{ANA}"
+GRANT = f"{CREATOR}/prompts"
+CHARGE = {"listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run",
+          "idempotency_key": "run-00000001", "max_price_micro": 500_000}
+NO_LISTING = {k: v for k, v in CHARGE.items() if k != "listing_id"}
+
+
+@pytest.fixture(autouse=True)
+def fresh_questions():
+  credits_confirmations.clear()
+  yield
+  credits_confirmations.clear()
+
+
+@pytest.fixture
+def service(monkeypatch, tmp_path):
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  fake = FakeService()
+  monkeypatch.setattr(credits_client.httpx, "request", fake)
+  return fake
+
+
+@pytest.fixture
+def paired(service):
+  credits_client.pair(SERVICE_URL + "/", "mbc_example_key")
+  return service
+
+
+@pytest.fixture
+def bound(monkeypatch, paired):
+  """A paired service that supports listing-bound Pay, selling ana's listing."""
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", True)
+  _listing(paired)
+  _creator(paired)
+  return paired
+
+
+def _listing(service, **fields):
+  service.answers[f"v2/listings/{LISTING}"] = (200, {
+    "listing_id": LISTING, "seller": "ana", "seller_ref": ANA, "app": "prompts",
+    "action": "run", "price_micro": 400_000, "price": "0.40",
+    "description": "Run: Meeting notes", "enabled": True, "currency": "eur", **fields})
+
+
+def _creator(service, ref=ANA, handle="ana"):
+  service.answers[f"v2/creators/{ref}"] = (200, {"seller_ref": ref, "seller": handle})
+
+
+def _payer(db, slug, *, grants=(GRANT,), store=True, **data):
+  """An app whose owner reviewed and accepted its ``spend_credits`` grant."""
+  row = models.App(
+    slug=slug, source_dir=f"/tmp/mobius-tests/{slug}", name=slug, description="",
+    jsx_source="export default function App(){}", compiled_path="/tmp/app.js",
+    manifest_url=f"https://store.example/{slug}/mobius.json" if store else None,
+    capability_contract={"data": {"spend_credits": list(grants), **data}},
+  )
+  if store:
+    labels = credits_client.creator_review_labels(app_consent.creator_review_targets(row))
+    view_digest = app_consent._review_digest(app_consent.current_rows(row), labels)
+    assert app_consent.accept(row, view_digest, creator_labels=labels)
+  db.add(row)
+  db.commit()
+  db.refresh(row)
+  return row
+
+
+def _calls(service, path):
+  return [c for c in service.calls if c["url"].endswith(f"/api/billing/{path}")]
+
+
+def _ask_and_pay(client, auth, app, headers, body=CHARGE):
+  held = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert held.status_code == 409, held.text
+  assert held.json()["detail"]["code"] == "confirmation_required"
+  waiting = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"]
+  assert len(waiting) == 1
+  paid = client.post(f"/api/apps/{app.id}/credits-charges/{waiting[0]['id']}",
+                     json={"pay": True}, headers=auth)
+  assert paid.status_code == 200 and paid.json()["state"] == "confirmed"
+  return waiting[0]
+
+
+# --- Paying a listing ----------------------------------------------------------
+
+
+def test_listing_bound_pay_quotes_and_charges_the_listing_through_v2(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING,
+                                       "amount_micro": 400_000, "balance_micro": 9})
+
+  shown = _ask_and_pay(client, auth, app, headers)
+  assert (shown["seller"], shown["listing_id"], shown["app"], shown["price"], shown["currency"]) == (
+    "ana", LISTING, "prompts", "0.40", "eur")
+  assert not _calls(bound, "v2/charges")
+
+  charged = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert charged.status_code == 200, charged.text
+  # A spend-only app still sees only its own charge, never the balance.
+  assert charged.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000}
+  [sent] = _calls(bound, "v2/charges")
+  assert sent["json"] == {
+    "listing_id": LISTING, "price_micro": 400_000, "buyer_app": "payer",
+    "idempotency_key": credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"]),
+  }
+  # Neither the handle's prices nor the handle-named charge was ever used.
+  assert not [c for c in bound.calls if "/prices/" in c["url"]]
+  assert not _calls(bound, "charges")
+
+
+def test_a_rename_does_not_change_who_is_paid(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  # Ana renamed herself, and someone else took the name "ana": the listing,
+  # read by its id, still names her account, so the grant still pays her.
+  _listing(bound, seller="ana-renamed")
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING})
+  shown = _ask_and_pay(client, auth, app, headers)
+  assert shown["seller"] == "ana-renamed"
+  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
+  assert _calls(bound, "v2/charges")[0]["json"]["listing_id"] == LISTING
+
+
+def test_a_listing_of_another_creator_is_refused_whatever_its_handle(client, auth, db, bound):
+  app = _payer(db, "payer")
+  # The listing now belongs to another account that took the handle "ana".
+  _listing(bound, seller_ref=CY)
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert refused.status_code == 403 and refused.json()["detail"]["code"] == "seller_not_allowed"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "v2/charges")
+
+
+def test_listing_bound_pay_needs_the_stable_grant(client, auth, db, bound):
+  # A handle grant for the same seller does not cover a listing-bound payment.
+  handle_only = _payer(db, "handle-only", grants=("ana/prompts",))
+  refused = client.post("/api/identity/credits/charges", json=CHARGE,
+                        headers=_as(db, handle_only, "private"))
+  assert refused.status_code == 403 and refused.json()["detail"]["code"] == "seller_not_allowed"
+  assert client.get(f"/api/apps/{handle_only.id}/credits-charges",
+                    headers=auth).json()["payments"] == []
+  # A marketplace's any-creator grant covers whoever listed the app.
+  market = _payer(db, "market", grants=("*/prompts",))
+  held = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, market, "private"))
+  assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required"
+
+
+def test_a_revoked_grant_refuses_an_already_confirmed_payment(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  # The owner then accepts an update that no longer names Ana.
+  app.capability_contract = {"data": {"spend_credits": ["*/notes"]}}
+  assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
+  db.commit()
+  refused = client.post("/api/identity/credits/charges", json=CHARGE,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 403 and refused.json()["detail"]["code"] == "seller_not_allowed"
+  assert not _calls(bound, "v2/charges")
+
+
+def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
+  client, auth, db, paired, monkeypatch,
+):
+  handle_app = _payer(db, "legacy", grants=("ana/prompts",))
+  paired.calls.clear()
+  refused = client.post("/api/identity/credits/charges", json=CHARGE,
+                        headers=_as(db, handle_app, "private"))
+  assert refused.status_code == 409
+  assert refused.json()["detail"]["code"] == "stable_listing_unavailable"
+
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", True)
+  stable_app = _payer(db, "stable", grants=("*/prompts",))
+  key = credits_client.app_scoped_key(f"app:{stable_app.id}", CHARGE["idempotency_key"])
+  paired.answers[f"v2/charges/by-key/{key}"] = (404, {"detail": {
+    "code": "charge_not_found", "message": "no charge is booked under that key"}})
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                        headers=_as(db, stable_app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
+  # Only the read-only lookup: nothing was put to the owner or charged.
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in paired.calls] == [
+    ("GET", f"v2/charges/by-key/{key}")]
+  assert client.get(f"/api/apps/{stable_app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+# --- A handle-named charge booked before the cutover ----------------------------
+
+
+def _booked_key(app):
+  return credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+
+
+def _booking(**fields):
+  """The service's by-key answer: the replayed charge, the call it paid for,
+  and how much of it still stands."""
+  return (200, {
+    "charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40", "seller_micro": 360_000,
+    "platform_micro": 40_000, "balance_micro": 9, "balance": "0.000009", "replayed": True,
+    "listing_id": LISTING, "seller": "ana", "app": "prompts", "action": "run",
+    "status": "charged", "reversed_micro": 0, **fields})
+
+
+def test_a_handle_retry_after_the_cutover_reads_back_its_booked_charge(client, auth, db, bound):
+  # The charge was booked by handle before listing-bound Pay was turned on and
+  # its answer was lost; the app retries the same request with the same key.
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  bound.calls.clear()
+  recovered = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                          headers=_as(db, app, "private"))
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40",
+                              "replayed": True}
+  # Read back only: no question for the owner, and no charge of either kind sent.
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [
+    ("GET", f"v2/charges/by-key/{_booked_key(app)}")]
+
+
+@pytest.mark.parametrize("booked", [{"seller": "cy"}, {"app": "notes"}, {"action": "edit"}])
+def test_a_handle_retry_naming_another_call_than_its_booking_is_refused(
+  client, auth, db, bound, booked,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(**booked)
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "idempotency_conflict"
+
+
+def test_a_handle_retry_against_a_service_without_the_lookup_is_listing_required(
+  client, auth, db, bound,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (404, {"detail": "Not Found"})
+  refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+# --- A booking whose answer was lost ---------------------------------------------
+
+
+def _lose_the_answer_and_restart(client, auth, app, headers, bound):
+  """The owner pays, the wallet books the charge, its answer never arrives, and
+  a restart then forgets the owner's Pay."""
+  _ask_and_pay(client, auth, app, headers)
+  bound.answers["v2/charges"] = httpx.ReadTimeout("no answer")
+  lost = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
+  credits_confirmations.clear()
+  bound.calls.clear()
+
+
+def test_a_listing_retry_after_a_restart_reads_back_its_paid_charge_without_a_new_quote(
+  client, auth, db, bound,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer_and_restart(client, auth, app, headers, bound)
+  # The creator has since stopped selling: a new quote would be refused.
+  _listing(bound, enabled=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+
+  recovered = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40",
+                              "replayed": True}
+  # Read back only: no quote, no question for the owner, and no charge sent.
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [
+    ("GET", f"v2/charges/by-key/{_booked_key(app)}")]
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+def test_a_listing_payment_with_nothing_booked_is_quoted_and_asked_once(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING})
+  _ask_and_pay(client, auth, app, headers)
+  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
+  # Only the first ask looks for a booking; the held question and Pay do not.
+  assert len(_calls(bound, f"v2/charges/by-key/{_booked_key(app)}")) == 1
+  assert len(_calls(bound, "v2/charges")) == 1
+
+
+@pytest.mark.parametrize("booked", [
+  {"listing_id": "aaaaaaaa-bbbb-4ccc-8ddd-000000000000"}, {"app": "notes"}, {"action": "edit"},
+])
+def test_a_listing_retry_naming_another_call_than_its_booking_is_refused(
+  client, auth, db, bound, booked,
+):
+  app = _payer(db, "payer")
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(**booked)
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "idempotency_conflict"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "v2/charges") and not _calls(bound, f"v2/listings/{LISTING}")
+
+
+@pytest.mark.parametrize("body", [CHARGE, NO_LISTING])
+@pytest.mark.parametrize("status", ["reversed", "partially_reversed"])
+def test_a_reversed_booking_is_never_recovered_as_paid(client, auth, db, bound, body, status):
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(
+    status=status, reversed_micro=400_000 if status == "reversed" else 100_000)
+  refused = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "charge_reversed"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("body", [CHARGE, NO_LISTING])
+@pytest.mark.parametrize("answer", [
+  httpx.ConnectTimeout("no answer"), (503, "Server down"), (500, {"detail": "boom"}),
+  (429, {"detail": {"code": "rate_limited"}}), (403, {"detail": "Forbidden"}),
+  (429, {"detail": {"code": "charge_not_found"}}), (404, "unreadable"),
+  (200, "not a receipt"), (200, {"listing_id": LISTING, "status": "charged"}),
+  (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run"}),
+  (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "app": "prompts", "action": "run",
+         "status": "refunded"}),
+])
+def test_a_lookup_that_cannot_tell_keeps_the_same_key_retry_signal(
+  client, auth, db, bound, body, answer,
+):
+  # Whether the earlier payment was booked is unknown, so the app keeps its
+  # checkout pending under the same key; nothing is asked or charged meanwhile.
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = answer
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("body, field", [
+  (CHARGE, "listing_id"), (CHARGE, "app"), (CHARGE, "action"),
+  (NO_LISTING, "seller"), (NO_LISTING, "app"), (NO_LISTING, "action"),
+])
+@pytest.mark.parametrize("unreadable", ["absent", None, ""])
+def test_a_booking_that_does_not_name_its_whole_call_is_not_another_call(
+  client, auth, db, bound, body, field, unreadable,
+):
+  # Missing a part of its call, the booking cannot prove the key paid for
+  # another one, so the app keeps its checkout pending under the same key.
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  status, booking = _booking()
+  if unreadable == "absent":
+    del booking[field]
+  else:
+    booking[field] = unreadable
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (status, booking)
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("body, booked", [
+  (CHARGE, {"listing_id": "not-a-uuid"}),
+  (CHARGE, {"listing_id": LISTING.upper()}),
+  (CHARGE, {"app": "not a slug"}),
+  (CHARGE, {"charge_id": "not-a-uuid"}),
+  (NO_LISTING, {"seller": "not.a.handle"}),
+  (NO_LISTING, {"action": "not a slug", "seller": "cy"}),
+])
+def test_a_malformed_booking_cannot_prove_payment_or_a_key_conflict(
+  client, auth, db, bound, body, booked,
+):
+  app = _payer(db, "payer", grants=(GRANT, "ana/prompts"), store=False)
+  path = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[path] = _booking(**booked)
+  bound.calls.clear()
+  unknown = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in bound.calls] == [("GET", path)]
+
+
+def test_a_listing_booking_whose_seller_has_no_handle_is_still_recovered(client, auth, db, bound):
+  # A listing-bound call is named by its listing; the seller's handle may since
+  # have been cleared without changing which call the key paid for.
+  app = _payer(db, "payer")
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(seller=None)
+  recovered = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert recovered.status_code == 200, recovered.text
+  assert recovered.json()["charge_id"] == CHARGE_ID and recovered.json()["replayed"] is True
+  assert not _calls(bound, "v2/charges")
+
+
+def test_an_older_service_without_v2_never_falls_back_to_the_handle(client, auth, db, bound):
+  app = _payer(db, "payer", grants=("*/prompts",))
+  bound.answers[f"v2/listings/{LISTING}"] = (404, {"detail": "Not Found"})
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert refused.status_code == 502 and refused.json()["detail"]["code"] == "not_found"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not [c for c in bound.calls if "/prices/" in c["url"]]
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("fields", [
+  {"listing_id": "aaaaaaaa-bbbb-4ccc-8ddd-000000000000"}, {"app": "notes"}, {"action": "edit"},
+  {"seller_ref": "not-a-uuid"}, {"seller": "Ana!"}, {"currency": "EURO"}, {"enabled": False},
+  {"seller_ref": None},
+])
+def test_a_listing_that_does_not_match_the_payment_is_never_put_to_the_owner(
+  client, auth, db, bound, fields,
+):
+  app = _payer(db, "payer", grants=("*/prompts",))
+  _listing(bound, **fields)
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert refused.status_code == 502 and refused.json()["detail"]["code"] == "listing_unverified"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+@pytest.mark.parametrize("answer", [(503, "Server down"), (200, "not a receipt"),
+                                    (200, {"charge_id": CHARGE_ID, "listing_id": CY}),
+                                    (200, {"listing_id": LISTING, "charge_id": ""}),
+                                    (200, {"listing_id": LISTING, "charge_id": "not-a-uuid"}),
+                                    (200, {"listing_id": LISTING})])
+def test_an_unknown_bound_charge_outcome_keeps_the_confirmation_for_replay(
+  client, auth, db, bound, answer,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  bound.answers["v2/charges"] = answer
+  unknown = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+  first = _calls(bound, "v2/charges")[-1]["json"]
+
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": True})
+  retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert retried.status_code == 200 and retried.json()["replayed"] is True
+  assert _calls(bound, "v2/charges")[-1]["json"] == first
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+def test_a_definite_bound_refusal_forgets_the_confirmation(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  bound.answers["v2/charges"] = (409, {"detail": {"code": "price_changed", "message": "changed"}})
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "price_changed"
+  again = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert again.json()["detail"]["code"] == "confirmation_required"
+
+
+def test_a_payment_confirmed_under_another_pairing_is_never_charged(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  credits_client.pair(SERVICE_URL, "mbc_another_key")
+  refused = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "pairing_changed"
+  assert not _calls(bound, "v2/charges")
+  # The confirmation stays rather than turning into a fresh question.
+  again = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert again.json()["detail"]["code"] == "pairing_changed"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+def test_another_listing_under_the_same_key_is_a_new_question():
+  def quote():
+    return credits_confirmations.Quote("Run", 1, "usd", "pairing-1")
+
+  terms = dict(app_id=1, app_name="a", key="k", seller="", priced_app="prompts",
+               action="run", max_price_micro=5, describe=quote)
+  with pytest.raises(HTTPException):
+    credits_confirmations.require(**terms, listing_id=LISTING)
+  [first] = credits_confirmations.waiting(1)
+  with pytest.raises(HTTPException):
+    credits_confirmations.require(**terms, listing_id=CY)
+  [second] = credits_confirmations.waiting(1)
+  assert second["id"] != first["id"]
+
+
+# --- Reviewing a creator by id ---------------------------------------------------
+
+
+def _store_app(db, slug, grants):
+  row = models.App(
+    name=slug.title(), description="", jsx_source="", compiled_path="", source_dir=f"/tmp/{slug}",
+    slug=slug, manifest_url=f"https://example.test/{slug}/mobius.json",
+    capability_contract={"data": {"spend_credits": list(grants)}},
+  )
+  db.add(row)
+  db.commit()
+  db.refresh(row)
+  return row
+
+
+def test_consent_names_creators_by_wallet_alias_and_an_alias_change_asks_again(client, auth, db, bound):
+  app = _store_app(db, "payer", [GRANT, "*/notes", "bo/tools"])
+  view = client.get(f"/api/apps/{app.id}/consent", headers=auth)
+  assert view.status_code == 200, view.text
+  [row] = [r for r in view.json()["rows"] if r["id"] == "spend_credits"]
+  assert "the credits wallet @ana on www.mobius.you (prompts)" in row["text"]
+  assert "any creator's notes" in row["text"]
+  assert "bo/tools (legacy handle; not eligible for listing-bound Pay)" in row["text"]
+  assert CREATOR not in row["text"]
+  # The digest binds the names shown, not only the grant.
+  assert view.json()["digest"] != app_consent.request_digest(app_consent.current_rows(app))
+
+  # The wallet alias changes before the owner answers: the answer no longer matches.
+  _creator(bound, handle="ana-renamed")
+  stale = client.post(f"/api/apps/{app.id}/consent", json={"digest": view.json()["digest"]},
+                      headers=auth)
+  assert stale.status_code == 409 and stale.json()["detail"]["code"] == "consent_changed"
+
+  fresh = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
+  [row] = [r for r in fresh["rows"] if r["id"] == "spend_credits"]
+  assert "the credits wallet @ana-renamed on www.mobius.you" in row["text"]
+  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": fresh["digest"]},
+                         headers=auth)
+  assert accepted.status_code == 200, accepted.text
+
+  # The accepted grant names the id, so a later alias change asks nothing.
+  _creator(bound, handle="ana-again")
+  assert client.get(f"/api/apps/{app.id}/consent", headers=auth).json()["status"] == "accepted"
+
+
+def test_accepting_needs_labels_for_exactly_the_creators_asked(db, bound):
+  app = _store_app(db, "payer", [GRANT])
+  rows = app_consent.current_rows(app)
+  labels = credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+  # Without the labels, the plain request digest no longer accepts it.
+  assert not app_consent.accept(app, app_consent.request_digest(rows))
+  assert not app_consent.accept(app, app_consent._review_digest(rows, labels))
+  other = {f"seller:{AUTHORITY}.{CY}/prompts": ("cy", "www.mobius.you", "p")}
+  assert not app_consent.accept(app, app_consent._review_digest(rows, other), creator_labels=other)
+  assert app_consent.accept(app, app_consent._review_digest(rows, labels), creator_labels=labels)
+
+
+@pytest.mark.parametrize("target", [
+  f"seller:{'0' * 32}.{ANA}/prompts",  # a creator at another credits service
+  f"seller:{AUTHORITY}{ANA}/prompts",
+])
+def test_a_creator_from_another_service_is_never_named(client, auth, db, bound, target):
+  app = _store_app(db, "payer", [target])
+  view = _blocked_review(client, auth, app, "seller_authority_changed")
+  assert target not in view["text"]
+  assert not _calls(bound, f"v2/creators/{ANA}")
+  refused = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=auth)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "seller_authority_changed"
+  assert app_consent.status(db.get(models.App, app.id)) == "required"
+
+
+def _blocked_review(client, auth, app, code):
+  """The review is still shown, naming why it cannot be allowed."""
+  view = client.get(f"/api/apps/{app.id}/consent", headers=auth)
+  assert view.status_code == 200, view.text
+  body = view.json()
+  assert body["status"] == "required" and body["blocked"]["code"] == code
+  assert body["blocked"]["message"]
+  [row] = [r for r in body["rows"] if r["id"] == "spend_credits"]
+  assert "a creator not yet verified (prompts)" in row["text"]
+  return {"digest": body["digest"], "text": row["text"]}
+
+
+@pytest.mark.parametrize(("answer", "code"), [
+  ((404, {"detail": "Not Found"}), "not_found"),
+  ((200, {"seller_ref": CY, "seller": "cy"}), "seller_unverified"),
+  ((200, {"seller_ref": ANA, "seller": "Not A Handle"}), "seller_unverified"),
+])
+def test_a_creator_whose_wallet_cannot_be_verified_is_never_shown(
+  client, auth, db, bound, answer, code,
+):
+  app = _store_app(db, "payer", [GRANT])
+  bound.answers[f"v2/creators/{ANA}"] = answer
+  view = _blocked_review(client, auth, app, code)
+  assert "Not A Handle" not in view["text"] and "@cy" not in view["text"]
+  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]},
+                         headers=auth)
+  assert accepted.status_code == 502
+  assert app_consent.status(db.get(models.App, app.id)) == "required"
+
+
+def test_a_creator_grant_cannot_be_reviewed_without_listing_bound_pay(client, auth, db, paired):
+  app = _store_app(db, "payer", [GRANT])
+  _blocked_review(client, auth, app, "stable_listing_unavailable")
+  assert not paired.calls[1:]  # only the pairing's own check
+
+
+def test_an_unpaired_wallet_keeps_the_review_open_until_credits_are_connected(
+  client, auth, db, bound,
+):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client._credentials_path().unlink()
+  view = _blocked_review(client, auth, app, "not_paired")
+  refused = client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]}, headers=auth)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "not_paired"
+
+  # Connected again, the review names the creator and can be allowed.
+  credits_client.pair(SERVICE_URL, "mbc_example_key")
+  fresh = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
+  assert "blocked" not in fresh
+  accepted = client.post(f"/api/apps/{app.id}/consent", json={"digest": fresh["digest"]},
+                         headers=auth)
+  assert accepted.status_code == 200, accepted.text
+
+
+# --- The credits service's namespace ---------------------------------------------
+
+
+@pytest.mark.parametrize("spelling", [
+  "https://WWW.Mobius.You/credits", "https://www.mobius.you:443/credits",
+  "HTTPS://www.mobius.you/credits/",
+])
+def test_an_equivalent_service_address_keeps_the_creator_namespace(db, bound, spelling):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client.pair(spelling, "mbc_example_key")
+  labels = credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+  assert list(labels) == [GRANT]
+
+
+@pytest.mark.parametrize("other", [
+  "https://www.mobius.you:8443/credits", "https://www.mobius.you/other-credits",
+  "https://credits.example/credits",
+])
+def test_a_different_service_address_is_another_namespace(db, bound, other):
+  app = _store_app(db, "payer", [GRANT])
+  credits_client.pair(other, "mbc_example_key")
+  with pytest.raises(credits_client.CreditsUnavailable) as refused:
+    credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+  assert refused.value.code == "seller_authority_changed"
+
+
+# --- Seller receipts -------------------------------------------------------------
+
+
+RECEIPT = {"charge_id": CHARGE_ID, "listing_id": LISTING, "seller": "someone-else", "buyer": "bo",
+           "app": "prompts", "action": "run", "amount_micro": 400_000}
+
+
+def test_seller_receipts_use_v2_with_no_handle_fallback(bound):
+  bound.answers[f"v2/seller-receipts/{CHARGE_ID}"] = (200, RECEIPT)
+  bound.calls.clear()
+  # The service proves the sale was to this wallet; the handle is not compared.
+  assert credits_client.own_sale_receipt(CHARGE_ID, ["prompts"]) == RECEIPT
+  assert [c["url"].split("/api/billing/")[1] for c in bound.calls] == [
+    f"v2/seller-receipts/{CHARGE_ID}"]
+
+  with pytest.raises(credits_client.CreditsUnavailable) as refused:
+    credits_client.own_sale_receipt(CHARGE_ID, ["notes"])
+  assert refused.value.code == "charge_not_found"
+
+  # Another seller's sale is not found at the service; nothing else is tried.
+  bound.answers[f"v2/seller-receipts/{CHARGE_ID}"] = (
+    404, {"detail": {"code": "charge_not_found", "message": "no such charge"}})
+  bound.answers[f"charges/{CHARGE_ID}"] = (200, {**RECEIPT, "seller": "ana"})
+  bound.answers["balance"] = (200, {"handle": "ana"})
+  bound.calls.clear()
+  with pytest.raises(credits_client.CreditsUnavailable) as refused:
+    credits_client.own_sale_receipt(CHARGE_ID, ["prompts"])
+  assert refused.value.code == "charge_not_found"
+  assert [c["url"].split("/api/billing/")[1] for c in bound.calls] == [
+    f"v2/seller-receipts/{CHARGE_ID}"]
+
+
+# --- The manifest ------------------------------------------------------------------
+
+
+def test_the_manifest_accepts_a_creator_named_by_id():
+  validate_manifest_contract(_manifest(permissions={"spend_credits": [GRANT, "ana/notes"]}))
+
+
+@pytest.mark.parametrize("target", [
+  f"seller:{AUTHORITY[:31]}.{ANA}/prompts", f"seller:{AUTHORITY.upper()}.{ANA}/prompts",
+  f"seller:{AUTHORITY}.{LISTING.upper()}/prompts", f"seller:{AUTHORITY}/{ANA}/prompts",
+  f"seller:{AUTHORITY}.{ANA}", f"seller:{AUTHORITY}.{ANA}/../x", f"seller:.{ANA}/prompts",
+])
+def test_the_manifest_refuses_a_malformed_creator_id(target):
+  with pytest.raises(ManifestContractError, match="spend_credits"):
+    validate_manifest_contract(_manifest(permissions={"spend_credits": [target]}))
+
+
+# --- With the setting off ------------------------------------------------------------
+
+
+def test_without_the_setting_pay_and_review_work_by_handle_as_before(client, auth, db, paired):
+  assert get_settings().credits_listing_binding is False
+  paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "description": "Run", "price_micro": 400_000}]})
+  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000})
+  app = _store_app(db, "payer", ["ana/prompts"])
+  view = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
+  assert view["digest"] == app_consent.request_digest(app_consent.current_rows(app))
+  [row] = [r for r in view["rows"] if r["id"] == "spend_credits"]
+  assert row["text"].endswith("to: ana/prompts.")
+  assert client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]},
+                     headers=auth).status_code == 200
+
+  legacy = {k: v for k, v in CHARGE.items() if k != "listing_id"}
+  db.refresh(app)
+  headers = _as(db, app, "private")
+  shown = _ask_and_pay(client, auth, app, headers, legacy)
+  assert shown["seller"] == "ana" and "listing_id" not in shown
+  assert client.post("/api/identity/credits/charges", json=legacy, headers=headers).status_code == 200
+  [sent] = _calls(paired, "charges")
+  assert sent["json"]["seller"] == "ana" and "listing_id" not in sent["json"]
+  assert not [c for c in paired.calls if "/v2/" in c["url"]]
+
+  paired.answers[f"charges/{CHARGE_ID}"] = (200, {**RECEIPT, "seller": "ana"})
+  paired.answers["balance"] = (200, {"handle": "ana"})
+  assert credits_client.own_sale_receipt(CHARGE_ID, ["prompts"])["seller"] == "ana"
+  assert not [c for c in paired.calls if "/v2/" in c["url"]]
