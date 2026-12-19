@@ -33,9 +33,9 @@ Line breaks: editors hold lines joined by "\\n". A file using one other style
 ("\\r\\n" or "\\r") is held that way and written back in its own style; a file
 mixing styles is held exactly as it is (``to_session``).
 
-A checkpoint the write path refuses (a member's typing over a file grown
-too large to keep a version of since, by a direct write) leaves the file as
-it stands: the typing is kept as an edit that file replaced, and each person
+A checkpoint the write path refuses (the typing, combined with what was
+added to the file directly since, would be larger than any version) leaves
+the file as it stands: the typing is kept as an edit that file replaced, and each person
 who typed it gets the usual note, from which it can be brought back
 (``edit_clashes.record_unwritten``). The session then ends, since the file is
 no longer one to edit together.
@@ -614,18 +614,17 @@ async def _write_checkpoint(session: Session) -> None:
   # typing stays theirs whoever is credited: an app source it lands in waits
   # for the owner's review (``app_source_review``).
   with_member_edits = any(key.startswith("member:") for key in session.authors)
-  try:
-    _txn, [outcome] = await pm.apply_changeset(
-      project_id=session.project_id, root=session.root, actor_key=actor_key, display_name=display_name,
-      changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision,
-                         with_member_edits=with_member_edits)],
-      check_author=False,
-    )
-  except project_writes.TooLargeToKeep:
-    outcome = None  # the same refusal, met by the write itself (it grew since the decision)
-  if outcome is None or outcome.result == pm.REFUSED:
+  _txn, [outcome] = await pm.apply_changeset(
+    project_id=session.project_id, root=session.root, actor_key=actor_key, display_name=display_name,
+    changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision,
+                       with_member_edits=with_member_edits)],
+    check_author=False,
+  )
+  if outcome.result == pm.REFUSED:
     await asyncio.to_thread(_keep_refused, session, content)
     _fail(session)
+    return
+  if outcome.result in (pm.BLOCKED, pm.NO_ROOM):
     return
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:

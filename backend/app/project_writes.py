@@ -5,24 +5,26 @@ back) changes a file *and* records a change row, a clash, and the clash's
 history. ``land_many`` does it in this order, under the caller's source lock:
 
 1. Keep every version involved (``project_versions``): the one each file
-   holds now, the one written, and a clash's base. Each write names the
-   version its caller decided on (``Write.replaces``); the file must still
-   be exactly that, or nothing lands (``ChangedMeanwhile``). A file too large
-   to keep is linked into the attempt's own folder instead
-   (``project_versions.Attempt``), and a member's write may not replace or
-   remove one at all (``TooLargeToKeep``). Nothing has changed yet; a
+   holds now (whole, when it is too large for a version: ``keep_original``),
+   the one written, and a clash's base. Each write names the version its
+   caller decided on (``Write.replaces``); the file must still be exactly
+   that, or nothing lands (``ChangedMeanwhile``). A write whose large
+   original there is no room to keep is left out of the changeset (its slot
+   in the result is None); the rest goes on. Nothing has changed yet; a
    failure here changes nothing.
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. A file removed (deleted, or
-   a move's old path) is moved into the attempt's folder, and only removed
-   when what was moved is the regular file of the version decided on;
-   anything else (an edit since, a folder or a link put there) goes back
-   untouched and nothing lands (``ChangedMeanwhile``). If a write or the
-   commit fails, every mutation that landed is undone, newest first, and
-   nothing is put back over something that took its place meanwhile. When
-   an original cannot go back so, the changeset fails as
-   ``RollbackIncomplete``: that original stays kept (in the store, or in
-   the attempt's folder) for ``project_versions.UNREFERENCED_GRACE_S``.
+   a move's old path) is moved into the attempt's folder
+   (``project_versions.Attempt``), and only removed when what was moved is
+   the regular file of the version decided on; anything else (an edit
+   since, a folder or a link put there) goes back untouched and nothing
+   lands (``ChangedMeanwhile``). If a write or the commit fails, every
+   mutation that landed is undone, newest first, and nothing is put back
+   over something that took its place meanwhile; a large file goes back as
+   its own original, and the originals of files that are as they were are
+   dropped. When an original cannot go back so, the changeset fails as
+   ``RollbackIncomplete``: that original stays kept (in the store, among the
+   large originals, or in the attempt's folder).
 3. For a clash, tell the person whose edit was replaced.
 
 A crash during step 2 can leave a file newer than the change log says.
@@ -108,36 +110,15 @@ class ChangedMeanwhile(RuntimeError):
   and its edit is never written over unchecked."""
 
 
-class TooLargeToKeep(Exception):
-  """A member's write would replace or remove a file too large to keep a
-  version of (``project_versions.MAX_VERSION_BYTES``; only a direct write
-  makes one): nothing of it lands, since nothing a member does may be
-  unrecoverable."""
-
-  def __init__(self, path: str):
-    super().__init__(
-      f"{path} is too large to keep a copy of, so only the project owner can replace or delete it. "
-      "Nothing was changed.",
-    )
-    self.path = path
-
-
 class RollbackIncomplete(RuntimeError):
   """A changeset failed and could not be wholly undone: something took the
-  place of a file it had to put back. Each original not put back stays kept
-  (in the version store, or in the attempt's folder beside it) for
-  ``project_versions.UNREFERENCED_GRACE_S``."""
+  place of a file it had to put back. Each original not put back stays kept:
+  in the version store, among the large originals, or in the attempt's
+  folder beside them (swept after ``project_versions.UNREFERENCED_GRACE_S``)."""
 
   def __init__(self, paths: list[str]):
     super().__init__(f"could not put back {', '.join(paths)}")
     self.paths = paths
-
-
-def keeps_what_it_replaces(actor_key: str) -> bool:
-  """Whether this author's writes may replace only versions that are kept: a
-  member's. The owner and her agents may replace a file too large to keep,
-  as from her own terminal."""
-  return actor_key.startswith("member:")
 
 
 _locks: dict[str, threading.Lock] = {}
@@ -160,71 +141,93 @@ def consistent(project_id: str, read: Callable[[], T]) -> T:
 
 
 def land(write: Write) -> Landed:
-  return land_many([write])[0]
+  landed = land_many([write])[0]
+  if landed is None:
+    raise project_versions.NoRoomToKeep(f"no room to keep {write.path} before it is replaced")
+  return landed
 
 
-def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed]:
+def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = True) -> list[Landed | None]:
   """One changeset of writes (and removals and moves) to one project's
   files (see the module docstring). All writes share one project and root.
+  Returns what each write landed as, in order; None for one left out
+  because there is no room to keep the large file it replaces or removes.
   ``builds=False``: an agent's step mid-turn, which refreshes screens but
   leaves rebuilding results to the turn's end (``append_project_change``)."""
+  txn_id = txn_id or str(uuid.uuid4())
+  slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
+  kept: list[project_versions.Kept | None] = []
+  try:
+    for index, write in enumerate(writes):
+      source = _target(write.root, write.moves_from or write.path)
+      try:
+        held = project_versions.keep_original(write.project_id, source, txn_id=txn_id, path=write.path)
+      except project_versions.NoRoomToKeep:
+        continue  # decided here, where the space is taken, not by an earlier estimate
+      slots.append(index)
+      kept.append(held)
+      if (held.revision if held else None) != write.replaces:
+        raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+      if not write.deletes:
+        project_versions.keep(write.project_id, write.content)
+  except BaseException:
+    _discard_originals([writes[index] for index in slots], kept)
+    raise
+  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds)
+  result: list[Landed | None] = [None] * len(writes)
+  for index, done in zip(slots, landed):
+    result[index] = done
+  return result
+
+
+def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,
+               builds: bool) -> list[Landed]:
+  """Steps 2 and 3 for writes whose originals are kept (``kept``, in order)."""
   if not writes:
     return []
-  txn_id = txn_id or str(uuid.uuid4())
   project_id = writes[0].project_id
   targets = [_target(write.root, write.path) for write in writes]
   sources = [_target(write.root, write.moves_from) if write.moves_from else target
              for write, target in zip(writes, targets)]
   modes = [_mode(source) for source in sources]
+  originals = [held.original if held else None for held in kept]
   # This attempt's own folder: a retry of the same request is another
   # attempt, and never discards what this one holds.
   attempt = project_versions.Attempt(project_id)
-  links: list[Path | None] = [None] * len(writes)
   landed: list[_Mutation] = []
-  try:
-    for index, (write, source) in enumerate(zip(writes, sources)):
-      if project_versions.keep_file(write.project_id, source) != write.replaces:
-        raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-      if write.replaces is not None and not project_versions.holds(write.project_id, write.replaces):
-        if keeps_what_it_replaces(write.actor_key):
-          raise TooLargeToKeep(write.path)
-        if not _takes_away(write):
-          links[index] = attempt.link(source)
-          if workspace_files.file_revision(links[index]) != write.replaces:
-            raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-      if not write.deletes:
-        project_versions.keep(write.project_id, write.content)
-    at = now_naive_utc()
-    with _lock(project_id):
-      try:
-        for index, (write, target, source) in enumerate(zip(writes, targets, sources)):
-          if _takes_away(write):
-            # A direct write takes no lock: what is removed is exactly what
-            # was taken here, checked after taking it.
-            taken = attempt.take(source)
-            if taken is not None:
-              landed.append(_Mutation(index, taken=taken))
-            if (taken is None and write.moves_from) or (
-                taken is not None and workspace_files.file_revision(taken) != write.replaces):
-              raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
-          if not write.deletes:
-            written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
-            landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
-        with SessionLocal() as db:
-          recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
-          db.commit()
-      except BaseException:
-        stranded = _undo(landed, writes, targets, sources, modes, links, attempt)
-        if stranded:
-          log.error("a failed changeset in %s could not put back %s; what it holds stays in %s",
-                    project_id, ", ".join(stranded), attempt.folder)
-          raise RollbackIncomplete(stranded)
-        raise
-  except RollbackIncomplete:
-    raise
-  except BaseException:
-    attempt.discard()
-    raise
+  at = now_naive_utc()
+  with _lock(project_id):
+    try:
+      for index, (write, target, source) in enumerate(zip(writes, targets, sources)):
+        if _takes_away(write):
+          # A direct write takes no lock: what is removed is exactly what
+          # was taken here, checked after taking it.
+          taken = attempt.take(source)
+          if taken is not None:
+            landed.append(_Mutation(index, taken=taken))
+          if (taken is None and write.moves_from) or (
+              taken is not None and workspace_files.file_revision(taken) != write.replaces):
+            raise ChangedMeanwhile(f"{write.path} changed while it was being {'deleted' if write.deletes else 'moved'}")
+        if not write.deletes:
+          written = storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
+          landed.append(_Mutation(index, published=(written.st_dev, written.st_ino)))
+      with SessionLocal() as db:
+        recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
+        db.commit()
+    except BaseException:
+      stranded = _undo(landed, writes, targets, sources, modes, originals, attempt)
+      # A large original of a file that is as it was would stay linked to
+      # it; one that could not go back is all that is left of its file.
+      _discard_originals(
+        [write for index, write in enumerate(writes) if index not in stranded],
+        [held for index, held in enumerate(kept) if index not in stranded],
+      )
+      if stranded:
+        log.error("a failed changeset in %s could not put back %s; what it holds stays in %s",
+                  project_id, ", ".join(stranded.values()), attempt.folder)
+        raise RollbackIncomplete(list(stranded.values())) from None
+      attempt.discard()
+      raise
   attempt.discard()
   return [_settle(write, write.replaces, at, row) for write, row in zip(writes, recorded)]
 
@@ -255,14 +258,20 @@ def _mode(source: Path) -> int:
   return stat.S_IMODE(found.st_mode) if stat.S_ISREG(found.st_mode) else 0o644
 
 
+def _discard_originals(writes: list[Write], kept: list[project_versions.Kept | None]) -> None:
+  for write, held in zip(writes, kept):
+    if held is not None and held.original is not None:
+      project_versions.discard_original(write.project_id, held.original)
+
+
 def _undo(
   landed: list[_Mutation], writes: list[Write], targets: list[Path], sources: list[Path], modes: list[int],
-  links: list[Path | None], attempt: project_versions.Attempt,
-) -> list[str]:
+  originals: list[Path | None], attempt: project_versions.Attempt,
+) -> dict[int, str]:
   """Undo what a failed attempt changed, newest first, never replacing
-  anything that took a path's place meanwhile. Returns the paths whose
-  original could not be put back."""
-  stranded: list[str] = []
+  anything that took a path's place meanwhile. Returns the writes (by
+  their place) whose original could not be put back, with its path."""
+  stranded: dict[int, str] = {}
   for mutation in reversed(landed):
     write = writes[mutation.index]
     try:
@@ -270,18 +279,19 @@ def _undo(
         restored = attempt.put_back(mutation.taken, sources[mutation.index])
       else:
         restored = _unwrite(
-          write, targets[mutation.index], modes[mutation.index], links[mutation.index], mutation.published, attempt,
+          write, targets[mutation.index], modes[mutation.index], originals[mutation.index], mutation.published,
+          attempt,
         )
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
       restored = False
     if not restored:
-      stranded.append(write.moves_from if mutation.taken is not None and write.moves_from else write.path)
+      stranded[mutation.index] = write.moves_from if mutation.taken is not None and write.moves_from else write.path
   return stranded
 
 
 def _unwrite(
-  write: Write, target: Path, mode: int, link: Path | None, published: tuple[int, int] | None,
+  write: Write, target: Path, mode: int, original: Path | None, published: tuple[int, int] | None,
   attempt: project_versions.Attempt,
 ) -> bool:
   """Take back the file a failed attempt published at ``target`` (that very
@@ -291,8 +301,9 @@ def _unwrite(
   back and stands. True only when the path is as it was before the attempt:
   its original back, or none to put back. False when the original could not
   go back (something else holds the path, or no copy of it is left); it
-  then stays kept, in the store or in the attempt's folder, which the
-  caller does not discard (``RollbackIncomplete``)."""
+  then stays kept, in the store or among the large originals
+  (``original``, which goes back itself), and the caller keeps it
+  (``RollbackIncomplete``)."""
   here = attempt.take(target)
   if here is not None:
     found = os.lstat(here)
@@ -305,12 +316,12 @@ def _unwrite(
   replaced = None if write.moves_from else write.replaces
   if replaced is None:
     return True
-  if link is None:
+  if original is None:
     content = project_versions.read(write.project_id, replaced)
     if content is None:
       return False
-    link = attempt.write(content, mode)
-  return attempt.put_back(link, target)
+    original = attempt.write(content, mode)
+  return attempt.put_back(original, target)
 
 
 def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:

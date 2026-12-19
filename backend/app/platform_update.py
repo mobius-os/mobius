@@ -973,13 +973,26 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
   return name == "HEAD"
 
 
-# What the owner reads wherever an update refuses for that reason: Settings'
-# review and Apply, and the rebuild confirmation.
+# What the owner reads wherever an update refuses because of the served
+# checkout: Settings' review and Apply, Finish, and the rebuild confirmation.
 SOURCE_OFF_MAIN_MESSAGE = (
   "Möbius's own source is on a work branch instead of main, so this update "
   "can't install safely. Ask an agent in chat to switch it back to main "
   "(your work on that branch is kept), then review the update again."
 )
+# A detached served checkout needs no switch: the updater reattaches it to main
+# and keeps its commits. Switching it by hand would leave them on no branch.
+MAIN_HELD_ELSEWHERE_MESSAGE = (
+  "Möbius's own source can't return to its main branch because another "
+  "working copy has main open, so this update can't install safely. Ask an "
+  "agent in chat to free main in that other copy without discarding its "
+  "changes, then review the update again. Leave Möbius's own source as it "
+  "is: the update moves it back to main and keeps its work."
+)
+SOURCE_REFUSAL_MESSAGES = {
+  "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
+  "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+}
 
 
 def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
@@ -992,8 +1005,11 @@ def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
   the new image then refuses until someone checks the branch out again. Refuse
   while nothing has changed instead. A detached HEAD at a commit is accepted
   because the updater reattaches it to ``LOCAL_BRANCH`` itself
-  (``_reattach_detached_head``). The attached branch is read with
-  ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  (``_reattach_detached_head``), unless another worktree has that branch
+  checked out: Git then refuses the reattachment, and the refusal has its own
+  code because the remedy is to free that branch, not to switch the served
+  checkout (which would strand its detached commits). The attached branch is read
+  with ``symbolic-ref``: an unborn (orphan) branch is attached too, although
   ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
   """
   proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
@@ -1001,8 +1017,26 @@ def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
     if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
       return
   elif proc.returncode == 1 and _rev(repo, "HEAD"):
-    return  # detached at a commit
+    if not _branch_held_by_a_worktree(repo, LOCAL_BRANCH):
+      return  # detached at a commit that can be reattached
+    raise PlatformUpdateError("platform_main_held_elsewhere")
   raise PlatformUpdateError("platform_source_off_main")
+
+
+def _branch_held_by_a_worktree(repo: Path, branch: str) -> bool:
+  """Whether a worktree of ``repo`` has ``branch`` checked out, which makes Git
+  refuse to check it out anywhere else. A worktree whose folder is gone holds
+  it too until it is pruned. An unreadable list counts as held. The list is
+  read as NUL-separated bytes: worktree paths are raw filesystem bytes, which
+  need not decode as text."""
+  proc = subprocess.run(
+    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+    capture_output=True, check=False, timeout=_GIT_TIMEOUT,
+    env=_scrubbed_git_env(repo),
+  )
+  return proc.returncode != 0 or (
+    b"branch refs/heads/" + os.fsencode(branch) in proc.stdout.split(b"\0")
+  )
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:

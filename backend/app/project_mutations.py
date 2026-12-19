@@ -17,13 +17,14 @@ source lock, by one rule:
   replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
   an edit of a file someone removed brings it back (``applied``);
-- a member's write over a file too large to keep a version of
-  (``project_versions.MAX_VERSION_BYTES``; only a direct write makes one) is
-  ``refused``, and a member's removal of one refuses the whole changeset
-  (``project_writes.TooLargeToKeep``, decided by the write path on the very
-  file it removes): nothing a member does is unrecoverable. The owner and
-  her agents may, as from her own terminal. Should the file grow that large
-  after this decision, the write path refuses the changeset all the same.
+- content larger than any version, alone or combined with what was added
+  since, is not written (``refused``);
+- a write that would lose what stands at its path is not made (``blocked``):
+  a folder where the file goes, or a file where one of its folders goes;
+- a file too large for a version is replaced or removed only once it is
+  kept whole as a backup (``project_versions.keep_original``); when keeping
+  it would take the disk below its low-space line, that change is not made
+  (``no_room``) and the rest of the changeset still lands.
 
 A folder delete (``remove_folder``) is a changeset of its files' removals,
 so each is kept and recorded like a single delete.
@@ -59,8 +60,8 @@ from app import file_checks, fs_locks, project_activity, project_versions, proje
 
 log = logging.getLogger(__name__)
 
-APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
-  "applied", "merged", "clash", "unchanged", "kept", "refused",
+APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM = (
+  "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked", "no_room",
 )
 
 
@@ -135,15 +136,8 @@ class TooManyToKeep(Exception):
     self.path, self.count = path, count
 
 
-def may_replace(actor_key: str, target: Path) -> bool:
-  """Whether this author may replace or remove ``target`` (an existing
-  regular file). Any author may when its version can be kept; only the
-  owner and her agents when it is too large to keep. ``project_writes``
-  decides the same on the version a write actually replaces."""
-  return (
-    not project_writes.keeps_what_it_replaces(actor_key)
-    or os.lstat(target).st_size <= project_versions.MAX_VERSION_BYTES
-  )
+def _is_member(actor_key: str) -> bool:
+  return actor_key.startswith("member:")
 
 
 def _may_still_write(project_id: str, actor_key: str) -> bool:
@@ -213,6 +207,11 @@ def apply_changes(
         change = replace(change, path=now_at)
         moved[id(change)] = original
     target = workspace_files.resolve_path(root, moving or change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+    if change.content is not None and _would_lose(root, change.path):
+      # Before a move's taken-name check: a move whose new name is a folder
+      # is reported as one change, never split into a removal and a write.
+      plans.append((change, BLOCKED, None))
+      continue
     if moving and workspace_files.resolve_path(
       root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES,
     ).exists():
@@ -224,9 +223,9 @@ def apply_changes(
       raise ExpectedRevisionChanged(change.path, change.expected_revision, current)
     base = change.opened_revision or change.base_revision
     if change.content is None:
-      # A removal is never refused here, one file of a changeset at a time:
-      # the write path refuses a member's removal of a file too large to
-      # keep for the whole changeset, so a folder delete removes nothing.
+      # A removal is never refused here: a file too large for a version is
+      # kept whole first, and one there is no room to keep so is left out
+      # by the write path (``no_room``).
       if current is None:
         plans.append((change, UNCHANGED, None))
       elif current in (change.base_revision, change.expected_revision) and change.base_revision is not None:
@@ -239,8 +238,7 @@ def apply_changes(
       else:
         plans.append((change, KEPT, None))  # an edit made since stays
       continue
-    if len(change.content) > project_versions.MAX_VERSION_BYTES or (
-        current is not None and not may_replace(actor_key, target)):
+    if len(change.content) > project_versions.MAX_VERSION_BYTES:
       plans.append((change, REFUSED, None))
       continue
     revision = project_versions.revision_of(change.content)
@@ -265,6 +263,11 @@ def apply_changes(
         if merged == ours and not moving and executable == current_executable:
           plans.append((change, UNCHANGED, None))
           continue
+        if len(merged) > project_versions.MAX_VERSION_BYTES:
+          # Combined with what was added since, it is larger than any
+          # version: refused like content that is (``refused``).
+          plans.append((change, REFUSED, None))
+          continue
         landed, result = merged, (APPLIED if merged == change.content else MERGED)
       else:
         # The change lands as the newer edit. It is a clash when it replaces
@@ -283,11 +286,17 @@ def apply_changes(
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
-    if result in (UNCHANGED, KEPT, REFUSED):
+    if result in (UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM):
       target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
       outcomes.append(Outcome(change.path, result, workspace_files.file_revision(target), moved_from=moved.get(id(change))))
       continue
     done = next(landed_writes)
+    if done is None:
+      # No room to keep the large file it replaces or removes: not made.
+      target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+      outcomes.append(Outcome(change.path, NO_ROOM, workspace_files.file_revision(target),
+                              moved_from=moved.get(id(change))))
+      continue
     outcomes.append(Outcome(
       change.path, result, done.revision,
       content=content if content is not None and content != change.content else None,
@@ -441,21 +450,19 @@ def remove_folder(
   (``_remove_files``), anything added or put in an entry's place since, or
   an entry that could not be removed. Something put in a disposable entry's
   place that could not be put back is kept, never discarded, and named
-  (``FolderRemoval.stranded``). A member's delete of a folder holding
-  a file too large to keep (``project_writes.TooLargeToKeep``), even one
-  that grew so since the scan, or more than ``MEMBER_FOLDER_DELETE_MAX``
-  files (``TooManyToKeep``) removes nothing.
+  (``FolderRemoval.stranded``). A file too large for a version is kept
+  whole first, and stays when there is no room to keep it so
+  (``no_room``). A member's delete of a folder holding more than
+  ``MEMBER_FOLDER_DELETE_MAX`` files (``TooManyToKeep``) removes nothing.
   The caller holds the project's source lock."""
   folder = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
   scan = _scan_folder(root, folder)
-  if project_writes.keeps_what_it_replaces(actor_key) and len(scan.files) > MEMBER_FOLDER_DELETE_MAX:
+  if _is_member(actor_key) and len(scan.files) > MEMBER_FOLDER_DELETE_MAX:
     raise TooManyToKeep(path, len(scan.files))
   changes: list[Change] = []
   for target in scan.files:
     file_path = target.relative_to(root).as_posix()
     revision = workspace_files.file_revision(target)
-    if revision is not None and not may_replace(actor_key, target):
-      raise project_writes.TooLargeToKeep(file_path)
     # Strict: a file changed since this scan stops the changeset before
     # anything lands, and is then left out (below).
     changes.append(Change(
@@ -482,8 +489,7 @@ def _remove_files(
   project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
 ) -> list[Outcome]:
   """Land a folder's strict removals as one changeset. A file changed since
-  the scan is left out, and stays, unless it grew too large to keep a version
-  of: a member's delete then removes nothing (``TooLargeToKeep``). A file
+  the scan is left out, and stays. A file
   changed while the changeset lands (``project_writes.ChangedMeanwhile``,
   everything put back) is found by the next attempt. A changeset that could
   not be wholly put back (``project_writes.RollbackIncomplete``) is never
@@ -495,9 +501,6 @@ def _remove_files(
         project_id=project_id, root=root, changes=changes, actor_key=actor_key, display_name=display_name,
       )[1]
     except ExpectedRevisionChanged as exc:
-      target = workspace_files.resolve_path(root, exc.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-      if exc.current is not None and not may_replace(actor_key, target):
-        raise project_writes.TooLargeToKeep(exc.path) from None
       changes = [change for change in changes if change.path != exc.path]
     except project_writes.ChangedMeanwhile:
       attempts += 1
@@ -517,6 +520,17 @@ def _remaining(root: Path, folder: Path) -> list[str]:
     if len(found) >= REMAINING_SHOWN:
       break
   return found[:REMAINING_SHOWN] or [folder.relative_to(root).as_posix()]
+
+
+def _would_lose(root: Path, path: str) -> bool:
+  """Whether writing a file at ``path`` would lose what stands there (see
+  ``BLOCKED``)."""
+  folder = root.resolve()
+  for name in path.split("/")[:-1]:
+    folder = folder / name
+    if os.path.lexists(folder) and not folder.is_dir():
+      return True
+  return (folder / path.split("/")[-1]).is_dir()
 
 
 def _exists(root: Path, path: str) -> bool:

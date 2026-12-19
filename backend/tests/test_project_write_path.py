@@ -218,20 +218,38 @@ def test_a_folder_delete_runs_off_the_event_loop(client, auth, db, monkeypatch):
   assert on_loop == [False]
 
 
-def test_a_folder_delete_that_cannot_keep_a_copy_is_refused_and_changes_nothing(client, auth, db, monkeypatch):
+def test_a_member_folder_delete_keeps_a_file_too_large_for_a_version_whole(client, auth, db, monkeypatch):
+  """A file too large for a version goes with its folder, kept whole as a
+  backup its change row names, so nothing a member deletes is lost."""
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "media").mkdir()
   (root / "media" / "notes.md").write_text("small\n")
   (root / "media" / "clip.bin").write_bytes(b"x" * 64)
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+  assert _original(db, project_id, "media/clip.bin").read_bytes() == b"x" * 64
+
+
+def test_a_member_folder_delete_leaves_a_file_there_is_no_room_to_keep_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
   response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
   assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "too_large_to_keep"
-  assert response.json()["detail"]["path"] == "media/clip.bin"
-  assert (root / "media" / "notes.md").read_text() == "small\n"
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["media/clip.bin"], 1)
+  assert not (root / "media" / "notes.md").exists()
   assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
-  assert len(_rows(db, project_id)) == before
+  assert _originals_kept(project_id) == []
 
 
 def test_the_owner_may_delete_a_folder_holding_a_file_too_large_to_keep(client, auth, db, monkeypatch):
@@ -246,27 +264,45 @@ def test_the_owner_may_delete_a_folder_holding_a_file_too_large_to_keep(client, 
   assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
 
 
-def test_a_member_may_not_delete_or_replace_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+def test_a_save_that_would_combine_into_more_than_a_version_is_refused_and_changes_nothing(
+  client, auth, db, monkeypatch,
+):
+  """Combined with what was added to the file since, a save larger than any
+  version is refused, as content that large alone is, rather than failing
+  to keep what it would write."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\ntwo\n")
+  grown = b"one\ntwo\n" + b"x" * 64 + b"\n"
+  (root / "notes.txt").write_bytes(grown)  # added to directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"one\nTWO\n", base_revision=_rev("one\ntwo\n"),
+  ))
+  assert outcome.result == pm.REFUSED
+  assert (root / "notes.txt").read_bytes() == grown
+
+
+def test_a_member_may_delete_or_replace_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "clip.bin").write_bytes(b"x" * 64)
-  current = hashlib.sha256(b"x" * 64).hexdigest()
+  (root / "other.bin").write_bytes(b"z" * 64)
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-  deleted = client.delete(f"/api/projects/{project_id}/file?path=clip.bin", headers=mo)
-  assert deleted.status_code == 409, deleted.text
-  assert deleted.json()["detail"]["code"] == "too_large_to_keep"
   replaced = client.put(
     f"/api/projects/{project_id}/file?path=clip.bin", headers=mo,
-    json={"content": "y", "expected_revision": current},
+    json={"content": "y", "expected_revision": hashlib.sha256(b"x" * 64).hexdigest()},
   )
-  assert replaced.status_code == 409, replaced.text
-  assert replaced.json()["detail"]["code"] == "too_large_to_keep"
-  assert (root / "clip.bin").read_bytes() == b"x" * 64
-  # The owner (whose disk it is) still may.
-  _txn, [outcome] = _apply(db, project_id, pm.Change(path="clip.bin", content=None, base_revision=current))
-  assert outcome.result == pm.APPLIED and not (root / "clip.bin").exists()
+  assert replaced.status_code == 200, replaced.text
+  deleted = client.delete(f"/api/projects/{project_id}/file?path=other.bin", headers=mo)
+  assert deleted.status_code == 200, deleted.text
+  assert (root / "clip.bin").read_bytes() == b"y" and not (root / "other.bin").exists()
+  assert _original(db, project_id, "clip.bin").read_bytes() == b"x" * 64
+  assert _original(db, project_id, "other.bin").read_bytes() == b"z" * 64
 
 
-def test_a_member_may_not_bring_back_an_edit_over_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+def test_a_member_brings_back_an_edit_over_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
   from app import edit_clashes
   project_id, mo, root = _shared_file(client, auth, db, "colour = red\n")
   _save(client, mo, project_id, "notes.txt", "colour = green\n", _rev("colour = red\n"))
@@ -277,32 +313,41 @@ def test_a_member_may_not_bring_back_an_edit_over_a_file_too_large_to_keep(clien
   clash = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
   clash.state = edit_clashes.REPLACED
   db.commit()
-  (root / "notes.txt").write_bytes(b"x" * 64)  # since grown past what can be kept, directly
+  (root / "notes.txt").write_bytes(b"x" * 64)  # since grown past a version, directly
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
   response = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
-  assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "too_large_to_keep"
-  assert (root / "notes.txt").read_bytes() == b"x" * 64
+  assert response.status_code == 200, response.text
+  assert (root / "notes.txt").read_bytes() == b"colour = green\n"
+  assert _original(db, project_id, "notes.txt").read_bytes() == b"x" * 64
 
 
-def test_a_member_write_is_refused_at_the_write_when_the_file_grew_too_large_to_keep_after_the_check(
+def test_a_write_whose_file_grew_past_a_version_after_the_decision_changes_nothing_and_keeps_no_backup(
   client, auth, db, monkeypatch,
 ):
-  """The keep rule holds for the version a write actually replaces, not only
-  for the one its decision saw: a file grown past what can be kept in between
-  (only a direct write can) is refused whole, and nothing changes."""
+  """A write lands only over the version its decision saw: a file grown
+  past what a version holds in between (only a direct write can) stops it
+  before anything changes, and the whole copy kept of it is dropped."""
   project_id, mo, root = _shared_file(client, auth, db, "small\n")
   monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-  monkeypatch.setattr(pm, "may_replace", lambda _actor, _target: True)  # the decision saw it small
-  (root / "notes.txt").write_bytes(b"x" * 64)
-  for response in (
-    client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo),
-    client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
-               json={"content": "mine\n", "expected_revision": hashlib.sha256(b"x" * 64).hexdigest()}),
-  ):
+  real = project_writes.land_many
+
+  def grow_then_land(writes, *args, **kwargs):
+    (root / "notes.txt").write_bytes(b"x" * 64)
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", grow_then_land)
+  requests = (
+    lambda: client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo),
+    lambda: client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+                       json={"content": "mine\n", "expected_revision": _rev("small\n")}),
+  )
+  for send in requests:
+    (root / "notes.txt").write_text("small\n")
+    response = send()
     assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "too_large_to_keep"
+    assert response.json()["detail"]["code"] == "changed_meanwhile"
     assert (root / "notes.txt").read_bytes() == b"x" * 64
+    assert _originals_kept(project_id) == []
 
 
 def test_a_failed_owner_delete_puts_back_a_file_too_large_to_keep_with_its_mode(client, auth, db, monkeypatch):
@@ -352,8 +397,8 @@ def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_kee
   stands, unchanged: the same file with the bytes it wrote. A later direct
   edit there, a new file renamed into place or the same file written in
   place, stays, and then the original cannot go back: the changeset fails as
-  ``RollbackIncomplete`` and the original is kept (a file too large to keep
-  a version of, in the attempt's folder; else in the store), never
+  ``RollbackIncomplete`` and the original is kept (a file too large for a
+  version, among the large originals; else in the store), never
   discarded."""
   project_id, _mo, root = _shared_file(client, auth, db)
   original = b"x" * 64 if oversized else b"the original\n"
@@ -374,7 +419,8 @@ def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_kee
   assert failed.value.paths == ["clip.bin"]
   assert (root / "clip.bin").read_bytes() == b"a later edit\n"
   if oversized:
-    assert [path.read_bytes() for path in _attempt_files(project_id)] == [original]
+    kept = [folder / project_versions.ORIGINAL_NAME for folder in _originals_kept(project_id)]
+    assert [path.read_bytes() for path in kept] == [original]
   else:
     assert project_versions.read(project_id, _rev_bytes(original)) == original
 
@@ -501,11 +547,11 @@ def test_a_file_delete_never_removes_an_edit_made_after_its_copy_was_kept(client
   assert len(_rows(db, project_id)) == before
 
 
-def test_a_member_folder_delete_removes_nothing_when_a_file_grows_too_large_to_keep_after_the_scan(
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_scan_and_removes_the_rest(
   client, auth, db, monkeypatch,
 ):
-  """The size refusal stops the whole folder delete, wherever it is met:
-  neither the other files nor the dependency folders are removed."""
+  """A file changed after the scan, here grown past a version, is left out
+  and stays; the other files and the dependency folders go."""
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
   (root / "web" / "index.html").write_text("<p>hi</p>\n")
@@ -519,13 +565,11 @@ def test_a_member_folder_delete_removes_nothing_when_a_file_grows_too_large_to_k
     return real(**kwargs)
 
   monkeypatch.setattr(pm, "apply_changes", grow_then_apply)
-  before = len(_rows(db, project_id))
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 409, response.text
-  assert (response.json()["detail"]["code"], response.json()["detail"]["path"]) == ("too_large_to_keep", "web/clip.txt")
-  assert (root / "web" / "index.html").read_text() == "<p>hi</p>\n"
-  assert (root / "web" / "node_modules" / "dep" / "index.js").exists()
-  assert len(_rows(db, project_id)) == before
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
 
 
 def _attempt_files(project_id) -> list[Path]:
@@ -827,12 +871,12 @@ def test_a_file_put_in_place_of_a_dependency_folder_that_cannot_go_back_is_kept_
   assert not any(path.name == "lib.py" for path in kept[0].parent.rglob("*"))
 
 
-def test_a_member_folder_delete_removes_nothing_when_a_file_grows_too_large_to_keep_after_the_decision(
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_decision_and_removes_the_rest(
   client, auth, db, monkeypatch,
 ):
-  """A file that grows past what can be kept after the removals were
-  decided, before the write, stops the whole folder delete too: no sibling
-  and no dependency folder is removed, nothing is recorded."""
+  """A file that grows past a version after the removals were decided,
+  before the write, stops that attempt with nothing changed; the next one
+  leaves it out, and the rest goes. No whole copy of it is left behind."""
   project_id, mo, root = _shared_file(client, auth, db)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
   (root / "web" / "index.html").write_text("<p>hi</p>\n")
@@ -846,13 +890,12 @@ def test_a_member_folder_delete_removes_nothing_when_a_file_grows_too_large_to_k
     return real(writes, *args, **kwargs)
 
   monkeypatch.setattr(project_writes, "land_many", grow_then_land)
-  before = len(_rows(db, project_id))
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 409, response.text
-  assert (response.json()["detail"]["code"], response.json()["detail"]["path"]) == ("too_large_to_keep", "web/clip.txt")
-  assert (root / "web" / "index.html").read_text() == "<p>hi</p>\n"
-  assert (root / "web" / "node_modules" / "dep" / "index.js").exists()
-  assert len(_rows(db, project_id)) == before
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
+  assert _originals_kept(project_id) == []
 
 
 @pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
@@ -978,6 +1021,180 @@ def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, m
     )
   assert (root / "a.txt").read_text() == "a1\n"
   assert not (root / "b.txt").exists()
+
+
+# -- files too large for a version: kept whole as a backup -----------------------
+
+def _large_file(db, project_id, monkeypatch, mode=0o644):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  big = b"row,value\n" * 20
+  target = _root(db, project_id) / "data" / "big.csv"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(big)
+  os.chmod(target, mode)
+  return target, big, hashlib.sha256(big).hexdigest()
+
+
+def _original(db, project_id, path, *, nth=-1):
+  """The large original a change row of ``path`` names (the latest by default)."""
+  row = [row for row in _rows(db, project_id) if row.path == path][nth]
+  return project_versions.original_for(project_id, txn_id=row.txn_id, path=row.path, revision=row.base_revision)
+
+
+def _originals_kept(project_id):
+  folder = project_versions._originals(project_id)
+  return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def _on_another_volume(monkeypatch, free_bytes):
+  from app import resource_pressure
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": free_bytes}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def test_an_owner_upload_over_a_large_file_lands_and_keeps_the_original_to_restore(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  response = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  assert response.status_code == 200, response.text
+  assert target.read_bytes() == b"small\n"
+  [*_, last] = _rows(db, project_id)
+  assert (last.kind, last.path, last.base_revision) == ("file_saved", "data/big.csv", big_revision)
+  original = _original(db, project_id, "data/big.csv")
+  assert original.read_bytes() == big and original.stat().st_mode & 0o777 == 0o755
+  project_versions.restore_original(project_id, original, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert target.stat().st_nlink == 1  # the original itself, linked to nothing else
+
+
+def test_deleting_a_large_file_keeps_its_original_even_when_it_must_be_copied(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  response = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not target.exists()
+  assert _original(db, project_id, "data/big.csv").read_bytes() == big
+
+
+def test_a_large_file_is_never_replaced_or_removed_without_room_for_its_backup(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=150)
+  saved = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  removed = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  for response in (saved, removed):
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "no_room_for_backup"
+  assert target.read_bytes() == big
+  assert _originals_kept(project_id) == []
+  assert not [row for row in _rows(db, project_id) if row.path == "data/big.csv"]
+
+
+def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  inode = target.stat().st_ino
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
+  assert target.read_bytes() == big and target.stat().st_ino == inode
+  assert target.stat().st_nlink == 1 and _originals_kept(project_id) == []
+
+
+def test_two_large_files_with_the_same_bytes_are_each_put_back_as_they_were(client, auth, db, monkeypatch):
+  # Each keeps its own original: its own mode, and no link to the other or
+  # to a backup, so editing one later leaves the other alone.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  second = first.with_name("copy.csv")
+  second.write_bytes(big)
+  os.chmod(second, 0o644)
+  inodes = (first.stat().st_ino, second.stat().st_ino)
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id,
+           pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+           pm.Change(path="data/copy.csv", content=None, base_revision=big_revision))
+  assert (first.stat().st_ino, second.stat().st_ino) == inodes
+  assert [path.stat().st_mode & 0o777 for path in (first, second)] == [0o755, 0o644]
+  assert first.stat().st_nlink == 1 and second.stat().st_nlink == 1
+  with first.open("ab") as handle:
+    handle.write(b"appended\n")
+  assert second.read_bytes() == big
+
+
+def test_each_change_names_its_own_large_original_among_files_with_the_same_bytes(client, auth, db, monkeypatch):
+  # Two files with the same bytes but their own modes, each replaced by its
+  # own change: each change row leads back to its own file's original.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  second = first.with_name("copy.csv")
+  second.write_bytes(big)
+  os.chmod(second, 0o644)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
+  _apply(db, project_id, pm.Change(path="data/copy.csv", content=b"small too\n", base_revision=big_revision))
+  originals = [_original(db, project_id, path) for path in ("data/big.csv", "data/copy.csv")]
+  assert [original.stat().st_mode & 0o777 for original in originals] == [0o755, 0o644]
+  assert all(original.read_bytes() == big for original in originals)
+  project_versions.restore_original(project_id, originals[0], first)
+  assert first.read_bytes() == big and first.stat().st_mode & 0o777 == 0o755
+
+
+def test_no_room_for_one_large_backup_leaves_that_change_out_and_lands_the_rest(client, auth, db, monkeypatch):
+  # Each backup decides at the moment it takes the space: the first copy
+  # can use the room the second needed.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch)
+  second = first.with_name("other.csv")
+  second.write_bytes(big)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  room = iter([True, False])
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: next(room))
+  _txn, outcomes = _apply(
+    db, project_id,
+    pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+    pm.Change(path="data/other.csv", content=b"small too\n", base_revision=big_revision),
+    pm.Change(path="notes.txt", content=b"unrelated\n", base_revision=None),
+  )
+  assert [(o.path, o.result) for o in outcomes] == [
+    ("data/big.csv", pm.APPLIED), ("data/other.csv", pm.NO_ROOM), ("notes.txt", pm.APPLIED)]
+  assert first.read_bytes() == b"small\n" and second.read_bytes() == big
+  assert (_root(db, project_id) / "notes.txt").read_bytes() == b"unrelated\n"
+  assert _original(db, project_id, "data/big.csv").read_bytes() == big and len(_originals_kept(project_id)) == 1
+  assert [row.path for row in _rows(db, project_id)][-2:] == ["data/big.csv", "notes.txt"]
+
+
+def test_large_originals_are_swept_after_the_grace_even_when_a_change_names_them(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, _big, old_revision = _large_file(db, project_id, monkeypatch)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=old_revision))
+  target.write_bytes(b"fresh,value\n" * 20)
+  fresh_revision = hashlib.sha256(target.read_bytes()).hexdigest()
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small again\n", base_revision=fresh_revision))
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(_original(db, project_id, "data/big.csv", nth=-2).parent, (long_ago, long_ago))
+  project_versions.sweep()
+  assert _original(db, project_id, "data/big.csv", nth=-2) is None
+  assert _original(db, project_id, "data/big.csv").read_bytes() == b"fresh,value\n" * 20
 
 
 # -- the version store ---------------------------------------------------------------

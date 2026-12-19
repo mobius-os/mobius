@@ -241,11 +241,17 @@ def _refused_typing_note(client, project, token):
   return notes.json()["notes"]
 
 
-def test_typing_over_a_file_grown_too_large_to_keep_is_kept_and_its_typist_told(live, auth, db, monkeypatch):
-  """A member's checkpoint the write path refuses (the file grew too large to
-  keep a version of, written directly) never writes over the file and never
-  loses the typing: it is kept, its typist gets the replaced-edit note, the
-  session ends, and recovery has nothing left to write."""
+# The file grown directly since the typing, past what a version holds: the
+# typing combines with it into text too large to write (``REFUSED``).
+GROWN = b"one\ntwo\n" + b"x" * 64 + b"\n"
+
+
+def test_typing_that_would_combine_into_a_file_too_large_is_kept_and_its_typist_told(live, auth, db, monkeypatch):
+  """A member's checkpoint the write path refuses (combined with what was
+  added to the file directly, it would be larger than any version) never
+  writes over the file and never loses the typing: it is kept, its typist
+  gets the replaced-edit note, the session ends, and recovery has nothing
+  left to write."""
   from app import project_versions
   from app.routes.projects import _project_root
   monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
@@ -258,16 +264,16 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_kept_and_its_typist_told(
     _open(mo, mo_token)
     _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
     assert _until(mo, "push-result")["ok"] is True
-    # The file grows past what can be kept, written directly.
+    # The file grows past what a version holds, written directly.
     monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-    (root / "n.txt").write_bytes(b"x" * 64)
+    (root / "n.txt").write_bytes(GROWN)
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
     assert session.closed
     with pytest.raises(WebSocketDisconnect) as ended:
       _until(mo, "never")
     assert ended.value.code == text_sessions.CLOSE_SESSION_ENDED
-  assert (root / "n.txt").read_bytes() == b"x" * 64
+  assert (root / "n.txt").read_bytes() == GROWN
   assert project_versions.read(project, _rev("one\nTWO\n")) == b"one\nTWO\n"
   [note] = _refused_typing_note(client, project, mo_token)
   assert note["path"] == "n.txt"
@@ -275,14 +281,15 @@ def test_typing_over_a_file_grown_too_large_to_keep_is_kept_and_its_typist_told(
   assert (clash.replaced_revision, clash.base_revision) == (_rev("one\nTWO\n"), _rev("one\ntwo\n"))
   db.rollback()
   assert client.portal.call(text_sessions.recover_unsaved) == 0
-  assert (root / "n.txt").read_bytes() == b"x" * 64
+  assert (root / "n.txt").read_bytes() == GROWN
 
 
 def test_an_editor_reconnecting_after_a_refused_checkpoint_gets_the_whole_text_and_edits_it_in_place(
   live, auth, db, monkeypatch,
 ):
-  """A refused checkpoint names a file too large to keep, so once the file
-  is small again its text at that version is unknown. The session rebuilt
+  """A refused checkpoint names the file it left standing, too large for a
+  version, so once the file is small again its text at that version is
+  unknown. The session rebuilt
   then never reuses the version for other text: an editor still at it gets
   the whole text (a reset), its stale push is not accepted, and its next
   edit lands where it was typed."""
@@ -299,7 +306,7 @@ def test_an_editor_reconnecting_after_a_refused_checkpoint_gets_the_whole_text_a
     _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
     assert _until(mo, "push-result")["version"] == 1
     monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-    (root / "n.txt").write_bytes(b"x" * 64)
+    (root / "n.txt").write_bytes(GROWN)
     [session] = text_sessions._sessions.values()
     client.portal.call(_checkpoint_now, session)
     assert session.closed
@@ -324,33 +331,6 @@ def test_an_editor_reconnecting_after_a_refused_checkpoint_gets_the_whole_text_a
   assert (root / "n.txt").read_text() == "uno\nDOS\n"
 
 
-def test_typing_refused_at_the_write_itself_is_kept_like_a_refusal_at_the_decision(live, auth, db, monkeypatch):
-  """A file can grow past what can be kept after the checkpoint's decision
-  and before the write keeps what it replaces: the write's own refusal keeps
-  the typing and tells its typist the same way, rather than failing the
-  session with the typing unaccounted for."""
-  from app import project_mutations, project_versions
-  from app.routes.projects import _project_root
-  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
-  client = live
-  project, _member, mo_token = _shared(client, auth)
-  root = _project_root(db.get(models.Project, project))
-  db.rollback()
-  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
-    _open(mo, mo_token)
-    _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
-    assert _until(mo, "push-result")["ok"] is True
-    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-    monkeypatch.setattr(project_mutations, "may_replace", lambda _actor, _target: True)  # the decision saw it small
-    (root / "n.txt").write_bytes(b"x" * 64)
-    [session] = text_sessions._sessions.values()
-    client.portal.call(_checkpoint_now, session)
-    assert session.closed
-  assert (root / "n.txt").read_bytes() == b"x" * 64
-  assert [note["path"] for note in _refused_typing_note(client, project, mo_token)] == ["n.txt"]
-  assert project_versions.read(project, _rev("one\nTWO\n")) == b"one\nTWO\n"
-
-
 def test_a_push_whose_turn_checkpoint_is_refused_is_not_accepted_into_the_ended_session(
   live, auth, db, monkeypatch,
 ):
@@ -370,7 +350,7 @@ def test_a_push_whose_turn_checkpoint_is_refused_is_not_accepted_into_the_ended_
     _push(mo, 0, [4, [3, "TWO"], 1], "mo-1")
     assert _until(mo, "push-result")["ok"] is True
     monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
-    (root / "n.txt").write_bytes(b"x" * 64)
+    (root / "n.txt").write_bytes(GROWN)
     [session] = text_sessions._sessions.values()
     session.last_change -= text_sessions.TURN_GAP_S  # the owner's push starts a new turn
     with pytest.raises(text_sessions.SessionClosed):
@@ -380,7 +360,7 @@ def test_a_push_whose_turn_checkpoint_is_refused_is_not_accepted_into_the_ended_
   versions = [row.version for row in db.query(models.TextSessionUpdate).filter_by(project_id=project, path="n.txt")]
   db.rollback()
   assert versions == [1]
-  assert (root / "n.txt").read_bytes() == b"x" * 64
+  assert (root / "n.txt").read_bytes() == GROWN
 
 
 def test_a_save_from_elsewhere_reaches_open_editors(live, auth):
