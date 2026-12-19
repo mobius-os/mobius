@@ -1,0 +1,212 @@
+/* Settings → Customization. Built from Settings' own groups, cards and rows:
+   Appearance, Conversation, and Sidebar and density, one card each. A choice
+   row stacks its title, its control and, where it helps, a small preview.
+   The segmented choices read the same --m-seg-* and corner tokens as the rest
+   of the kit, so Corner style shows on this page too. */
+.customize {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.customize .settings-group { margin-top: 0; }
+
+.settings-item.customize__row {
+  display: grid;
+  gap: 12px;
+  padding-block: 16px;
+}
+
+/* Accent: one round swatch per colour, a check on the chosen one. Each is a
+   44px target around a 32px colour. */
+.customize__swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+/* In a narrow Settings column the swatches share the row's width in equal
+   44px-or-wider columns (all seven fit one row at 360px): the row gives 8px of
+   its side padding to them, and its text keeps the inset every row has. */
+@container settings (max-width: 480px) {
+  .settings-item.customize__row--accent { padding-inline: 8px; }
+  .customize__row--accent > .settings-item__body,
+  .customize__row--accent > .customize__selected { padding-inline: 8px; }
+  .customize__swatches {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+    gap: 4px 0;
+    justify-items: center;
+  }
+}
+/* Rows there use 14px sides, so the text takes 6px back. */
+@container settings (max-width: 400px) {
+  .customize__row--accent > .settings-item__body,
+  .customize__row--accent > .customize__selected { padding-inline: 6px; }
+}
+
+.customize__swatch {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #ffffff;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.customize__swatch--light { color: #000000; }
+
+.customize__dot {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--swatch);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
+}
+/* "Theme": no colour of its own, the theme's accent stays. */
+.customize__swatch--theme { color: var(--bg); }
+.customize__swatch--theme .customize__dot { background: var(--muted); }
+
+.customize__swatch[aria-checked="true"] .customize__dot {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);
+}
+.customize__swatch:disabled { cursor: default; opacity: 0.6; }
+
+.customize__selected {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.customize__swatch:focus-visible,
+.customize__seg-option:focus-visible,
+.customize__reset:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Segmented choices: the same bordered track and thumb as before, read from
+   the --m-seg-* tokens like the light/dark switch. */
+.customize__seg {
+  box-sizing: border-box;
+  display: inline-grid;
+  /* One column per choice (two to four), each at least 64px; four wrap in a narrow pane (below). */
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(64px, 1fr);
+  max-width: 100%;
+  justify-self: start;
+  height: 44px;
+  padding: var(--m-seg-pad, 3px);
+  border: 1px solid var(--m-seg-line, var(--border));
+  border-radius: var(--m-radius-seg, 8px);
+  background: var(--m-seg-fill, var(--bg));
+}
+
+/* Four choices (Sidebar) need 264px; a narrow Settings pane (Builder's 280px
+   minimum, a 320px phone) has less inside the card, so they take two rows of
+   two. DOM order, and with it the arrow-key and Tab order, stays the same. */
+@container settings (max-width: 340px) {
+  .customize__seg:has(> :nth-child(4)) {
+    display: grid;
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: 36px;
+    width: 100%;
+    height: auto;
+  }
+}
+
+.customize__seg-option {
+  min-width: 0;
+  height: 100%;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--m-radius-seg-thumb, 5px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (hover: hover) and (pointer: fine) {
+  .customize__seg-option:hover:not(:disabled):not(.customize__seg-option--active) { color: var(--text); }
+}
+.customize__seg-option:disabled { cursor: default; }
+
+.customize__seg-option--active {
+  background: var(--m-seg-thumb, var(--surface-2));
+  color: var(--text);
+}
+
+/* Previews of the chosen text size and chat width. */
+.customize__preview {
+  display: grid;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.customize__preview--text { font-size: 15px; line-height: 1.5; }
+.customize__preview--text.is-large { font-size: calc(15px * 1.15); }
+.customize__preview-sub { color: var(--muted); font-size: 0.87em; }
+
+.customize__preview--width { gap: 8px; justify-items: center; }
+.customize__preview--width > span {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+  transition: width 200ms ease;
+}
+.customize__preview--width > span:nth-child(1) { width: 46%; }
+.customize__preview--width > span:nth-child(2) { width: 54%; }
+.customize__preview--width > span:nth-child(3) { width: 38%; }
+.customize__preview--width.is-wide > span:nth-child(1) { width: 60%; }
+.customize__preview--width.is-wide > span:nth-child(2) { width: 70%; }
+.customize__preview--width.is-wide > span:nth-child(3) { width: 49%; }
+@media (prefers-reduced-motion: reduce) { .customize__preview--width > span { transition: none; } }
+
+.customize__reset {
+  align-self: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .customize__reset:hover:not(:disabled) { color: var(--text); }
+}
+.customize__reset:disabled { cursor: default; opacity: 0.5; }
+
+/* Edit mode: the choices show live until Save or Cancel. */
+.customize__bar {
+  position: sticky;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.customize__bar-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.customize__bar .settings__btn {
+  align-self: center;
+}

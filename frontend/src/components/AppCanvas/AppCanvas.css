@@ -181,7 +181,7 @@
 .canvas-file-export__actions .canvas-file-export__primary.canvas-owner-confirm__caution {
   border-color: var(--danger-fill, var(--danger));
   background: var(--danger-fill, var(--danger));
-  color: var(--accent-fg);
+  color: var(--danger-fg, var(--status-fg, var(--accent-fg)));
 }
 
 @media (max-width: 480px) {

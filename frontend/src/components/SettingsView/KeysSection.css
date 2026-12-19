@@ -180,7 +180,7 @@
 .settings-keys-form--card { gap: 18px; padding: 18px; }
 .settings-keys-form__switches { display: grid; gap: 14px; padding: 14px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 
-.settings__btn.settings-keys__danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--accent-fg); }
+.settings__btn.settings-keys__danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--danger-fg, var(--status-fg, var(--accent-fg))); }
 /* Hover keeps the red fill: the shared Settings hover would put its grey fill
    under this button's light label. */
 @media (hover: hover) and (pointer: fine) {
