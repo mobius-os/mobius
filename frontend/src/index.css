@@ -115,6 +115,20 @@ body,
    --m-pad-page        a page's edge padding (16px)
    --m-gap             space between controls in a row (8px)
    --m-icon            an icon in a control (20px)
+   --m-dot-ring        the soft ring around a status dot (3px)
+   --m-dot-ring-mix    how much of the dot's own colour the ring carries (22%)
+
+   A status dot is a filled disc in its colour with that ring around it:
+   colour: <role>; background: currentColor;
+   box-shadow: 0 0 0 var(--m-dot-ring)
+     color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
+   A dot drawn over an icon mixes the ring into the colour under it instead
+   of transparent, so the icon never shows through the ring. Shape still
+   carries meaning where colour alone would not: the hollow "finished" ring
+   stays hollow and the "you are needed" diamond stays a diamond.
+   A marker's colour is the vivid role (--accent, --green, --danger,
+   --warning-fill), never a *-text role: those are darkened for reading on a
+   light page, which turns a small dot or diamond brown.
 
    Menus and dialogs have their own, read in ui/Menu.css and ui/Dialog.css:
    --m-radius-menu, --m-radius-menu-row, --m-menu-fill, --m-menu-line,
@@ -131,6 +145,8 @@ body,
     --m-pad-page: 16px;
     --m-gap: 8px;
     --m-icon: 20px;
+    --m-dot-ring: 3px;
+    --m-dot-ring-mix: 22%;
   }
 }
 

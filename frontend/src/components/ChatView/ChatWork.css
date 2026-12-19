@@ -57,6 +57,7 @@
 }
 
 .composer-popover__artifact-tile-dot::after {
+  color: var(--accent);
   background: var(--accent);
 }
 
@@ -68,9 +69,11 @@
   flex: 0 0 auto;
   width: 8px;
   height: 8px;
-  margin-right: 3px;
+  margin-right: 6px;
   border-radius: 50%;
+  color: var(--accent);
   background: var(--accent);
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 @media (max-width: 480px) {
