@@ -219,14 +219,36 @@ def _room_to_copy(size: int) -> bool:
   return int(status["facts"]["free_bytes"]) - size >= int(pressure["constrained_below_bytes"])
 
 
-def _link_or_copy(source: Path, dest: Path) -> None:
+def room_to_copy(size: int) -> bool:
+  """Whether keeping a large original of ``size`` bytes as a copy leaves
+  the data volume above its low-space line (``keep_original``)."""
+  return _room_to_copy(size)
+
+
+def links_into_store(source: Path) -> bool:
+  """Whether a large original of ``source`` is expected to be kept as a
+  link (``keep_original``), which takes no new room: it is on the volume
+  the store is on. Otherwise keeping it takes a copy of its full size."""
+  folder = _store_root()
+  while not folder.exists() and folder != folder.parent:
+    folder = folder.parent
+  try:
+    return os.stat(source, follow_symlinks=False).st_dev == folder.stat().st_dev
+  except OSError:
+    return False
+
+
+def _link_or_copy(source: Path, dest: Path, *, may_copy: bool = True) -> None:
   """``dest`` becomes ``source`` itself (a hard link) or, on another volume,
-  a durable copy with its mode and times."""
+  a durable copy with its mode and times. ``may_copy=False``: only a link
+  was planned, so a copy is refused (``NoRoomToKeep``)."""
   try:
     os.link(source, dest, follow_symlinks=False)
     return
   except OSError:
     pass
+  if not may_copy:
+    raise NoRoomToKeep("a link was planned, and a copy would take room nobody set aside")
   if not _room_to_copy(source.stat().st_size):
     raise NoRoomToKeep("not enough free space to keep a copy of the file")
   shutil.copy2(source, dest, follow_symlinks=False)
@@ -253,7 +275,7 @@ def _change_key(txn_id: str, path: str) -> str:
   return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
 
 
-def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> Kept | None:
+def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_copy: bool = True) -> Kept | None:
   """Keep the file a write is about to replace or remove, whatever its
   size; None when there is no regular file there. ``txn_id`` and ``path``
   are what the write's change row records.
@@ -261,8 +283,9 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> K
   A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
   A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
   (see the module docstring). Raises ``NoRoomToKeep`` when only a copy would do
-  and there is no room for it, and ``OSError`` when the store cannot be
-  written: the caller has changed nothing yet."""
+  and there is no room for it (or, with ``may_copy=False``, whenever only a
+  copy would do: a link was planned), and ``OSError`` when the store cannot
+  be written: the caller has changed nothing yet."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
@@ -279,7 +302,7 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> K
     # time is when the original was kept, whatever the file's own times.
     staging = Path(tempfile.mkdtemp(dir=originals, prefix=".keep-"))
     try:
-      _link_or_copy(target, staging / ORIGINAL_NAME)
+      _link_or_copy(target, staging / ORIGINAL_NAME, may_copy=may_copy)
       revision = workspace_files.file_revision(staging / ORIGINAL_NAME)
       if revision is None:  # something other than a file was swapped in
         shutil.rmtree(staging)

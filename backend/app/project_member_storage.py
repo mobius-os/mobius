@@ -45,7 +45,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from app import project_knowledge, project_writes, storage_io
+from app import project_knowledge, project_versions, project_writes, storage_io
 from app.config import get_settings
 from app.resource_pressure import GIB, MIB
 
@@ -87,6 +87,11 @@ def has_room_for(needed: int, *, disk_usage: Callable[[str | Path], Any] = shuti
   return room is None or needed <= room
 
 
+_LOW_ON_SPACE = (
+  "This Möbius is low on disk space, so it is not taking new content from collaborators. "
+  "Ask the project owner to free some space, then try again."
+)
+
 # Bytes admitted members' writes may still be putting on the volume (one
 # server process writes every project).
 _reserved = 0
@@ -104,11 +109,7 @@ def reserved(actor_key: str, needed: int) -> Iterator[None]:
     return
   with _reserving:
     if not has_room_for(_reserved + needed):
-      raise StorageRefused(
-        "storage_low",
-        "This Möbius is low on disk space, so it is not taking new content from collaborators. "
-        "Ask the project owner to free some space, then try again.",
-      )
+      raise StorageRefused("storage_low", _LOW_ON_SPACE)
     _reserved += needed
   try:
     yield
@@ -229,20 +230,29 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
   project's source lock. A member's is refused (``StorageRefused``) when it
   would take what members added to the project past
   ``MEMBER_PROJECT_MAX_BYTES``, or when what its plan puts on the volume
-  (``Landing.volume_bytes``), with this count, would leave less than the
-  reserve free (``reserved``). A removal always
-  passes the limit, so members can make room, and past it so does an edit
-  that adds nothing. What it adds is stored before it lands, and what it
-  frees only once it has, so a removal stores nothing first. Should it fail,
-  every file it left as it was counts as before, and every file it left
-  changed keeps the charge (``_left_by_failure``). Landing reports the
-  writes it left out (``Landed.report``): what is stored then is what the
-  rest added, as their files stood before."""
+  (``Landing.volume_bytes``, the large originals it copies included), with
+  this count, would leave less than the reserve free (``reserved``). A
+  removal always passes the limit, so members can make room, and past it so
+  does an edit that adds nothing.
+
+  Both limits apply to the writes the plan makes (``Landing.made``): a
+  member's changeset is held to its plan (``project_writes``), so a write
+  left out for want of room to keep its backup is left out before
+  admission, and no room it would have freed is counted on. A backup that
+  cannot be kept as planned when it lands refuses the whole changeset
+  (``StorageRefused``) before any file changes.
+
+  What it adds is stored before it lands, and what it frees only once it
+  has, so a removal stores nothing first. Should it fail, every file it left
+  as it was counts as before, and every file it left changed keeps the
+  charge (``_left_by_failure``). Landing reports the writes it left out
+  (``Landed.report``): what is stored then is what the rest added, as their
+  files stood before."""
   by_member = actor_key.startswith("member:")
   writes = landing.writes
   stored = _stored(project_id)
   before = _as_files_stand(root, stored)
-  after = _counts_after(root, actor_key, writes, before)
+  after = _counts_after(root, actor_key, landing.made(), before)
   total = sum(after.values())
   if by_member and total > MEMBER_PROJECT_MAX_BYTES and total > sum(before.values()):
     limit = MEMBER_PROJECT_MAX_BYTES
@@ -268,12 +278,14 @@ def counted(project_id: str, root: Path, actor_key: str, landing: project_writes
     landed = Landed()
     try:
       yield landed
-    except BaseException:
+    except BaseException as exc:
       left = _left_by_failure(root, stored, charged, sizes_before)
       if left != charged:
         _give_back(project_id, left)
+      if by_member and landing.held_to_plan and isinstance(exc, project_versions.NoRoomToKeep):
+        raise StorageRefused("storage_low", _LOW_ON_SPACE) from exc
       raise
-    if landed.left_out:
+    if landed.left_out != landing.left_out:
       made = tuple(write for index, write in enumerate(writes) if index not in landed.left_out)
       after = _counts_after(root, actor_key, made, before, size_of=sizes_before.__getitem__)
     if after != charged:

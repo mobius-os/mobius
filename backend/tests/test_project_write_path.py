@@ -323,6 +323,7 @@ def _on_another_volume(monkeypatch, free_bytes):
     raise OSError(18, "Invalid cross-device link")
 
   monkeypatch.setattr(os, "link", other_volume)
+  monkeypatch.setattr(project_versions, "links_into_store", lambda _source: False)
   monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
     "facts": {"free_bytes": free_bytes}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
   })
@@ -476,6 +477,89 @@ def test_a_member_change_left_out_for_want_of_room_counts_as_never_made(client, 
     ("mine.csv", pm.NO_ROOM), ("also.csv", pm.NO_ROOM), ("added.txt", pm.APPLIED)]
   assert (root / "mine.csv").exists() and (root / "also.csv").read_bytes() == b"a" * 200
   assert _counted(project_id) == {"mine.csv": 200, "also.csv": 200, "added.txt": 30}
+
+
+def test_a_removal_left_out_for_want_of_backup_room_frees_nothing_at_admission(client, auth, db, monkeypatch):
+  """Admission counts only the writes the plan makes: a member's removal
+  left out because there is no room to keep the large file it removes
+  frees nothing, so what it would have freed cannot let the rest in."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200, None)
+  _save(client, mo, project_id, "also.csv", "a" * 200, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 430)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  member = f"member:{_member_id(db, project_id)}"
+  changes = (
+    pm.Change(path="mine.csv", content=None, base_revision=_rev("m" * 200)),
+    pm.Change(path="new.txt", content=b"n" * 40, base_revision=None),
+  )
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id, *changes, actor=member, name="Mo")
+  assert refused.value.code == "project_storage_limit"
+  assert (root / "mine.csv").exists() and not (root / "new.txt").exists()
+  assert _counted(project_id) == {"mine.csv": 200, "also.csv": 200}
+  # With room to keep its backup, the removal frees its room, and the
+  # changeset lands within the limit.
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: True)
+  _txn, outcomes = _apply(db, project_id, *changes, actor=member, name="Mo")
+  assert [(o.path, o.result) for o in outcomes] == [("mine.csv", pm.APPLIED), ("new.txt", pm.APPLIED)]
+  assert _counted(project_id) == {"also.csv": 200, "new.txt": 40}
+  assert _original(db, project_id, "mine.csv").read_bytes() == b"m" * 200
+
+
+def test_a_member_change_reserves_the_backup_copy_of_a_large_file_it_replaces(client, auth, db, monkeypatch):
+  """A large original kept as a copy (the store is on another volume) is
+  part of what admission reserves: a member's change whose copy would take
+  the volume into the reserve is refused whole, before anything is kept
+  or written, even where the volume's own low-space line has room."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200_000, None)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), needed < 100_000)[1])
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id, pm.Change(path="mine.csv", content=b"s" * 10, base_revision=_rev("m" * 200_000)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert refused.value.code == "storage_low"
+  assert asked and asked[-1] >= 200_000
+  assert (root / "mine.csv").read_text() == "m" * 200_000
+  assert _originals_kept(project_id) == []
+  assert _counted(project_id) == {"mine.csv": 200_000}
+
+
+def test_a_member_change_whose_planned_backup_link_fails_is_refused_whole_and_copies_nothing(client, auth, db, monkeypatch):
+  """On the store's volume a member's plan keeps a large original as a
+  link, which takes no room. Should the link fail as it lands, no copy
+  admission never counted is made in its place: the whole changeset is
+  refused before any file changes."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200, None)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+
+  def too_many_links(*_args, **_kwargs):
+    raise OSError(31, "Too many links")
+
+  monkeypatch.setattr(os, "link", too_many_links)
+  copies: list[int] = []
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda size: (copies.append(size), True)[1])
+  recorded = len(_rows(db, project_id))
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id,
+           pm.Change(path="mine.csv", content=None, base_revision=_rev("m" * 200)),
+           pm.Change(path="new.txt", content=b"n" * 20, base_revision=None),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert refused.value.code == "storage_low"
+  assert copies == []
+  assert (root / "mine.csv").read_text() == "m" * 200 and not (root / "new.txt").exists()
+  assert _originals_kept(project_id) == []
+  assert _counted(project_id) == {"mine.csv": 200}
+  assert len(_rows(db, project_id)) == recorded
 
 
 def test_large_originals_are_swept_after_the_grace_even_when_a_change_names_them(client, auth, db, monkeypatch):
