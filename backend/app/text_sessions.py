@@ -600,7 +600,7 @@ async def _write_checkpoint(session: Session) -> None:
                        with_member_edits=with_member_edits)],
     check_author=False,
   )
-  if outcome.result == pm.REFUSED:
+  if outcome.result in (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM):
     return
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:

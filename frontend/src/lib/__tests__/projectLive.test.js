@@ -77,6 +77,53 @@ test('changes and touches after the first answer refresh what they name, and a d
   feed.stop()
 })
 
+test('when the pass a stream said hello with runs out after the page renewed it, the stream follows on with the current pass from its cursor', async () => {
+  const client = fakeClient()
+  const { sockets, FakeSocket } = fakeSockets()
+  const timers = []
+  let pass = 'pass-1'
+  const feed = followProject('p1', client, {
+    WebSocketImpl: FakeSocket, token: () => pass, setTimer: fn => timers.push(fn), clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  sockets[0].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  await settle()
+
+  // The page renewed its pass; the server ends the stream on the old one.
+  pass = 'pass-2'
+  sockets[0].frame({ type: 'ended' })
+  await sockets[0].onclose({ code: 4403 })
+  assert.equal(timers.length, 0, 'followed on at once, not after a back-off')
+  assert.equal(sockets.length, 2)
+  await sockets[1].onopen()
+  assert.deepEqual(sockets[1].sent, [{ type: 'hello', token: 'pass-2', after: 7 }])
+
+  // The current pass ending too means access ended: nothing follows.
+  sockets[1].frame({ type: 'changes', cursor: 7, changes: [], truncated: false })
+  sockets[1].frame({ type: 'ended' })
+  await sockets[1].onclose({ code: 4403 })
+  assert.equal(sockets.length, 2)
+  assert.equal(timers.length, 0)
+  feed.stop()
+})
+
+test('a member removed while the page held a renewed pass stops following when that pass is refused too', async () => {
+  const { sockets, FakeSocket } = fakeSockets()
+  const timers = []
+  let pass = 'pass-1'
+  const feed = followProject('p1', fakeClient(), {
+    WebSocketImpl: FakeSocket, token: () => pass, setTimer: fn => timers.push(fn), clearTimer: () => {},
+  })
+  await sockets[0].onopen()
+  pass = 'pass-2'
+  await sockets[0].onclose({ code: 4403 })
+  await sockets[1].onopen()
+  await sockets[1].onclose({ code: 4401 })
+  assert.equal(sockets.length, 2)
+  assert.equal(timers.length, 0, 'a refused pass is not retried')
+  feed.stop()
+})
+
 test('a reconnect reads chats, members and Results again, since only files resume from the cursor', async () => {
   const client = fakeClient()
   const { sockets, FakeSocket } = fakeSockets()
