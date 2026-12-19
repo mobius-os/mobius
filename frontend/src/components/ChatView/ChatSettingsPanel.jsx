@@ -72,7 +72,6 @@ import { apiFetch, chatPath } from '../../api/client.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
 import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.js'
-import EffortStepper from '../ui/EffortStepper.jsx'
 import { modelEfforts, modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
 import {
   beginProviderSwitch,
@@ -99,7 +98,8 @@ import { orderPickerModels } from '../../lib/modelPickerOrder.js'
 import { formatRoundedTokenCount } from './brainUsage.js'
 import { formatResetTime } from './resetTime.js'
 import { providerInfoFor, providerOrderFor } from './providerRegistry.jsx'
-import ModelPickerRow, { providerSetupLink } from './ModelPickerRow.jsx'
+import ModelOption from '../ui/ModelOption.jsx'
+import { providerSetupLink } from './providerSetupLinks.js'
 import Spinner from '../ui/Spinner.jsx'
 import './ChatSettingsPanel.css'
 import {
@@ -737,41 +737,35 @@ export default function ChatSettingsPanel({
           && selectedCatalogModel(registry, pid, selectedModel) === m.id
           && (!pid.startsWith('app-') || (m.model_installation && m.model_installation === selectedInstallation))
         return (
-            <div key={`${pid}-${m.id}`}>
-              <ModelPickerRow
-                Logo={info.Logo}
-                modelLabel={m.label}
-                subtitle={!providerConfigured
-                  ? `${info.label} · Not connected`
-                  : pid === 'mobius' && mobiusOutOfCredit(providerStatusQuery.data?.mobius)
-                    ? `${info.label} · No credit`
-                    : info.label}
-                setup={providerSetupLink(pid, info.label, { onOpenProviderSettings, onOpenProviderApp })}
-                selected={isSelected}
-                disabled={switchBusy || appCrossProvider || !providerConfigured}
-                title={appCrossProvider
-                  ? 'App chats keep their original provider. Create a new app chat to use this provider.'
-                  : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
-                onSelect={() => {
-                  if (!appCrossProvider) handlePickModel(m, pid, rowEfforts)
-                }}
-              />
-              {isSelected && !isPendingRow && (
-                // Indent aligns the stepper under the model title: logo
-                // padding 10 + icon 30 + model button padding 12 = 52.
-                <div className="csp-effort-indent">
-                  <EffortStepper
-                    efforts={rowEfforts}
-                    value={draftEffort}
-                    onChange={handleEffortChange}
-                    // Routine picker writes are optimistic and serialized, so
-                    // keep the shared control visually stable and available
-                    // while a save settles. A live provider switch or
-                    // disconnected provider remains genuinely unavailable.
-                    disabled={switchBusy || !providerConfigured}
-                  />
-                </div>
-              )}
+            <ModelOption
+              key={`${pid}-${m.id}`}
+              Logo={info.Logo}
+              label={m.label}
+              subtitle={!providerConfigured
+                ? `${info.label} · Not connected`
+                : pid === 'mobius' && mobiusOutOfCredit(providerStatusQuery.data?.mobius)
+                  ? `${info.label} · No credit`
+                  : info.label}
+              setup={providerSetupLink(pid, info.label, { onOpenProviderSettings, onOpenProviderApp })}
+              selected={isSelected}
+              disabled={switchBusy || appCrossProvider || !providerConfigured}
+              title={appCrossProvider
+                ? 'App chats keep their original provider. Create a new app chat to use this provider.'
+                : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
+              onSelect={() => {
+                if (!appCrossProvider) handlePickModel(m, pid, rowEfforts)
+              }}
+              // A pending provider switch asks for confirmation in the
+              // stepper's place.
+              efforts={isPendingRow ? [] : rowEfforts}
+              effort={draftEffort}
+              onEffortChange={handleEffortChange}
+              // Routine picker writes are optimistic and serialized, so keep
+              // the stepper visually stable and available while a save
+              // settles. A live provider switch or disconnected provider
+              // remains genuinely unavailable.
+              effortDisabled={switchBusy || !providerConfigured}
+            >
               {isPendingRow && (
                 <div className="csp__confirm" role="group" aria-label="Confirm provider switch">
                   <p className="csp__confirm-copy">
@@ -800,7 +794,7 @@ export default function ChatSettingsPanel({
                   )}
                 </div>
               )}
-            </div>
+            </ModelOption>
         )
       })}
       {onAutoResumeChange && (

@@ -3,15 +3,22 @@ import { createPortal } from 'react-dom'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { useOverlayHost } from './PaneHost.jsx'
-import EffortStepper from './EffortStepper.jsx'
+import ModelOption from './ModelOption.jsx'
 import { modelEfforts } from './modelEfforts.js'
 import './ModelSheet.css'
+
+// The "none" row's mark, in the logo's place.
+function NoneMark() {
+  return <span aria-hidden="true">—</span>
+}
 
 /**
  * Bottom-sheet model picker shared by Settings (background agents) and
  * the Setup wizard. Replaces the native `<select>` those surfaces used
  * to render, so the model list looks and orders identically on every
- * device instead of deferring to the OS picker wheel.
+ * device instead of deferring to the OS picker wheel. Each row is the chat
+ * picker's own (ModelOption), so a model reads the same wherever it is
+ * chosen.
  *
  * Dumb by design: the caller resolves `groups` (each
  * `{ key, label, Logo, models: [{ id, name }] }`, already ordered) so
@@ -121,17 +128,12 @@ export default function ModelSheet({
           </button>}
           {(!collapsible || expanded) && <div className={collapsible ? 'model-sheet__choices' : undefined}>
           {allowNone && (
-            <button
-              type="button"
-              className={`model-sheet__row${noneSelected ? ' model-sheet__row--sel' : ''}`}
-              onClick={() => { onNone?.(); onClose() }}
-            >
-              <span className="model-sheet__row-icon" aria-hidden="true">—</span>
-              <span className="model-sheet__row-main">
-                <span className="model-sheet__row-title">{noneLabel}</span>
-              </span>
-              {noneSelected && <span className="model-sheet__check" aria-hidden="true" />}
-            </button>
+            <ModelOption
+              Logo={NoneMark}
+              label={noneLabel}
+              selected={noneSelected}
+              onSelect={() => { onNone?.(); onClose() }}
+            />
           )}
           {(!groups || groups.length === 0) && (
             <div className="model-sheet__empty">No models available.</div>
@@ -148,38 +150,25 @@ export default function ModelSheet({
                 </div>}
                 {group.models.map((m) => {
                   const on = provider === group.key && model === m.id
-                  const disabled = !connected && !on
                   const rowEfforts = supportsEffort ? modelEfforts(efforts, m) : []
                   return (
-                    <div key={`${group.key}-${m.id}`}>
-                      <button
-                        type="button"
-                        className={`model-sheet__row${on ? ' model-sheet__row--sel' : ''}`}
-                        disabled={disabled}
-                        onClick={() => {
-                          onPick(group.key, m.id, m)
-                          if (rowEfforts.length === 0 && !onConfirm) onClose()
-                        }}
-                      >
-                        <span className="model-sheet__row-icon">{Logo && <Logo />}</span>
-                        <span className="model-sheet__row-main">
-                          <span className="model-sheet__row-title">{m.name || m.label || m.id}</span>
-                          <span className="model-sheet__row-id">{m.id}</span>
-                        </span>
-                        {on && <span className="model-sheet__check" aria-hidden="true" />}
-                      </button>
-                      {on && rowEfforts.length > 0 && (
-                        <div className="model-sheet__effort">
-                          <EffortStepper
-                            efforts={rowEfforts}
-                            value={effort}
-                            onChange={onEffortChange}
-                            disabled={!connected}
-                            ariaLabel="Reasoning effort"
-                          />
-                        </div>
-                      )}
-                    </div>
+                    <ModelOption
+                      key={`${group.key}-${m.id}`}
+                      Logo={Logo}
+                      label={m.name || m.label || m.id}
+                      subtitle={m.id}
+                      subtitleIsId
+                      selected={on}
+                      disabled={!connected && !on}
+                      onSelect={() => {
+                        onPick(group.key, m.id, m)
+                        if (rowEfforts.length === 0 && !onConfirm) onClose()
+                      }}
+                      efforts={rowEfforts}
+                      effort={effort}
+                      onEffortChange={onEffortChange}
+                      effortDisabled={!connected}
+                    />
                   )
                 })}
               </div>

@@ -1,10 +1,11 @@
 /* A model row's provider logo opens that provider's setup, separately from the
-   button that selects the model (ModelPickerRow.jsx). */
+   button that selects the model (ui/ModelOption.jsx, providerSetupLinks.js). */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import ModelPickerRow, { providerSetupHandlers, providerSetupLink } from '../ModelPickerRow.jsx'
+import ModelOption from '../../ui/ModelOption.jsx'
+import { providerSetupHandlers, providerSetupLink } from '../providerSetupLinks.js'
 import { providerSetupTarget } from '../providerRegistry.jsx'
 
 const Logo = () => createElement('svg', { 'aria-hidden': 'true' })
@@ -24,9 +25,9 @@ function row(props) {
     onOpenProviderSettings: page => opened.push(['settings', page]),
     onOpenProviderApp: appId => opened.push(['app', appId]),
   }
-  const element = ModelPickerRow({
+  const element = ModelOption({
     Logo,
-    modelLabel: 'Model A',
+    label: 'Model A',
     subtitle: 'Provider',
     onSelect: () => selections.push('Model A'),
     ...props({ handlers }),
@@ -58,7 +59,7 @@ test('the logo opens setup and the model button selects, without crossing over',
   model.onClick()
   assert.deepEqual(selections, ['Model A'])
   assert.deepEqual(opened, [['settings', 'claude']])
-  assert.match(html, /<button type="button" class="csp-row__model-button" aria-pressed="false">.*Model A.*Provider/)
+  assert.match(html, /<button type="button" class="model-option__button" aria-pressed="false">.*Model A.*Provider/)
 })
 
 test('a disconnected provider keeps its setup link while its model cannot be picked', () => {
@@ -90,7 +91,7 @@ test('without a way to navigate (embedded chats) the logo is plain, not a dead b
     const { element, html } = row(() => ({ setup }))
     assert.equal(buttons(element).length, 1, 'only the model button remains')
     assert.doesNotMatch(html, /setup in Settings|disabled=""/)
-    assert.match(html, /class="csp-row__icon-slot"/)
+    assert.match(html, /class="model-option__icon-slot"/)
   }
   // An app provider link needs the app opener; Settings alone is not enough.
   assert.equal(providerSetupLink('app-7', 'Provider', { onOpenProviderSettings: () => {} }), null)
@@ -99,7 +100,7 @@ test('without a way to navigate (embedded chats) the logo is plain, not a dead b
 test('a selected row marks the model button pressed', () => {
   const { element, html } = row(() => ({ selected: true }))
   assert.equal(buttons(element)[0]['aria-pressed'], true)
-  assert.match(html, /class="csp-row csp-row--selected"/)
+  assert.match(html, /class="model-option model-option--selected"/)
 })
 
 test('the picker wiring: an embedded chat gets no links; otherwise a link closes the picker first', () => {
