@@ -34,3 +34,72 @@ export function settingsKeyRequests(data) {
   return (data?.requests || []).filter(request => request.status === 'pending'
     && request.requester === 'agent')
 }
+
+const SPOT_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const SPOT_ID_RE = /^spot-[0-9]{1,9}$/
+// A spot is only a place: anything past these bounds is a frame's mistake,
+// not a reason to draw a card the owner cannot see.
+const SPOT_MAX_PX = 100000
+
+/**
+ * A live frame's ``moebius:key-spot`` message (runtime/keySpots.js) as
+ * ``{id, key, rect}`` (``rect`` null withdraws the spot), or null when it is
+ * not one. The frame's own words, so every field is checked.
+ */
+export function keySpotFromMessage(message) {
+  if (message?.type !== 'moebius:key-spot') return null
+  const { id, key, rect } = message
+  if (typeof id !== 'string' || !SPOT_ID_RE.test(id)) return null
+  if (typeof key !== 'string' || !SPOT_KEY_RE.test(key)) return null
+  if (rect === null) return { id, key, rect: null }
+  const number = value => Number.isFinite(value) && Math.abs(value) <= SPOT_MAX_PX
+  if (!rect || !number(rect.top) || !number(rect.left) || !number(rect.width) || rect.width <= 0) return null
+  return { id, key, rect: { top: rect.top, left: rect.left, width: rect.width } }
+}
+
+/**
+ * Where app ``requests`` (appKeyRequestsToShow, newest first) are asked, given
+ * the ``spots`` its live frame marked (``[{id, key, rect}]``): a request whose
+ * key has a spot is drawn in that spot, inside the app's page; any other is
+ * asked in the dialog over the app as before. While the dialog shows, it is
+ * the only question (it is modal), so the spots stay empty until it is answered.
+ * ``dialog`` is the request for the dialog (or null) and ``more`` how many
+ * follow it there; ``inSpots`` pairs each spotted request with its first spot.
+ * A spot the frame withdrew (``rect`` null: the owner moved to a page without
+ * it) still claims its key: that request waits, unasked, until the page shows
+ * a spot for it again, rather than following the owner as a dialog. The app
+ * that marked the spot owns where it is asked, and the app list still marks
+ * the app as waiting for the owner.
+ * ``holdDialog``: the app has only just come into view and may not have marked
+ * its spots yet, so a request without one waits rather than flashing up as
+ * the dialog before moving into its spot; spotted ones show meanwhile.
+ */
+export function placeAppKeyRequests(requests, spots, { holdDialog = false } = {}) {
+  const inSpots = []
+  const elsewhere = []
+  for (const request of requests) {
+    const spot = spots.find(candidate => candidate.key === request.key && candidate.rect)
+    if (spot) inSpots.push({ request, spot })
+    else if (!spots.some(candidate => candidate.key === request.key)) elsewhere.push(request)
+  }
+  if (elsewhere.length > 0 && !holdDialog) return { dialog: elsewhere[0], more: elsewhere.length - 1, inSpots: [] }
+  return { dialog: null, more: 0, inSpots }
+}
+
+// A card narrower than this can't show its sites and answers readably.
+export const KEY_SPOT_MIN_WIDTH = 280
+const KEY_SPOT_MARGIN = 8
+
+/**
+ * The card's box for a spot at ``rect`` (frame viewport pixels, which are the
+ * canvas's own: the frame fills it) in a canvas ``width`` pixels wide: the
+ * spot's top and left, as wide as the spot but never narrower than
+ * KEY_SPOT_MIN_WIDTH, and pulled back inside the canvas so it is never cut off
+ * at the sides. Its height is its own; the page makes room for it.
+ */
+export function keySpotCardBox(rect, width) {
+  const room = Math.max(0, width - 2 * KEY_SPOT_MARGIN)
+  const cardWidth = Math.min(Math.max(rect.width, KEY_SPOT_MIN_WIDTH), room)
+  const left = Math.min(Math.max(rect.left, KEY_SPOT_MARGIN), Math.max(KEY_SPOT_MARGIN, width - KEY_SPOT_MARGIN - cardWidth))
+  return { top: rect.top, left, width: cardWidth }
+}
