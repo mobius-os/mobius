@@ -64,7 +64,9 @@ const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModul
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
 const { default: ProjectShare, UnsavedTextToCopy } = await vite.ssrLoadModule('/src/components/Projects/ProjectShare.jsx')
-const { reportUnsavedKnowledge, unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { reportUnsavedText, unsavedTextSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedText.js')
+const { KEPT_FILE_DRAFT_PREFIX, fileDraftKeeper } = await vite.ssrLoadModule('/src/lib/projectFileDrafts.js')
+const { beginEphemeralAuth, setEphemeralAuthSession } = await vite.ssrLoadModule('/src/api/client.js')
 const { inviteDigest } = await vite.ssrLoadModule('/src/lib/projectGuestSession.js')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -244,6 +246,17 @@ async function settle(done) {
   for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
 }
 
+// A tab's own storage over `values`, as a browser's: it lists its entries.
+function tabStorage(values) {
+  return {
+    get length() { return values.size },
+    key: index => [...values.keys()][index] ?? null,
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: key => values.delete(key),
+  }
+}
+
 function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {}, storageFails = false, tab = null } = {}) {
   const values = new Map(Object.entries(stored).map(([key, value]) => [key, JSON.stringify(value)]))
   const listeners = new Map()
@@ -294,11 +307,7 @@ function openSharePage({ path = '/shared/project/project-9', hash = '', stored =
   // The tab's own storage: it outlives a reload of the same tab, so a test
   // reloads a tab by opening the page again with the same map.
   const tabValues = tab ?? new Map()
-  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: {
-    getItem: key => tabValues.get(key) ?? null,
-    setItem: (key, value) => tabValues.set(key, value),
-    removeItem: key => tabValues.delete(key),
-  } })
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: tabStorage(tabValues) })
   globalThis.document = {
     getElementById: () => null,
     visibilityState: 'visible',
@@ -709,8 +718,9 @@ test('a tab opened before passes were kept for the browser keeps its pass across
   try {
     await settle(() => reloaded.endedScreen())
     assert.deepEqual(reloaded.share.passes, ['fresh-pass'])
-    // Once the session ends the tab's copy goes too.
-    assert.equal(tab.size, 0)
+    // Once the session ends the tab's copy goes too; what the tab keeps is
+    // only which session ended, for its end screen.
+    assert.deepEqual([...tab.keys()], ['mobius:project-ended:project-9'])
   } finally {
     reloaded.close()
   }
@@ -970,13 +980,13 @@ test('a guest can leave a project that was deleted, from the screen that cannot 
 })
 
 test('unsaved Knowledge text is held by file, replaced on each report, and forgotten with []', () => {
-  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'one' }])
-  reportUnsavedKnowledge('b', [{ path: '.mobius/memory.md', label: 'Memory', text: 'notes' }])
-  reportUnsavedKnowledge('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'two' }])
-  assert.deepEqual(unsavedKnowledgeSnapshot().map(entry => entry.text).sort(), ['notes', 'two'])
-  reportUnsavedKnowledge('a', [])
-  reportUnsavedKnowledge('b', [])
-  assert.deepEqual(unsavedKnowledgeSnapshot(), [])
+  reportUnsavedText('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'one' }])
+  reportUnsavedText('b', [{ path: '.mobius/memory.md', label: 'Memory', text: 'notes' }])
+  reportUnsavedText('a', [{ path: 'AGENTS.md', label: 'Instructions', text: 'two' }])
+  assert.deepEqual(unsavedTextSnapshot().map(entry => entry.text).sort(), ['notes', 'two'])
+  reportUnsavedText('a', [])
+  reportUnsavedText('b', [])
+  assert.deepEqual(unsavedTextSnapshot(), [])
 })
 
 test('when a guest’s session ends, the end screen offers their unsaved Knowledge text to copy, and nothing else', async () => {
@@ -984,13 +994,13 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
   try {
     await flush()
     // The guest's Knowledge editor holds an unsaved draft when access is revoked.
-    reportUnsavedKnowledge('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
+    reportUnsavedText('guest-editor', [{ path: 'AGENTS.md', label: 'Instructions', text: 'my unsaved rules' }])
     const { all, listeners, view } = page
     assert.ok(page.workspace())
     // The request layer reports the revoked session.
     listeners.get('mobius:ephemeral-auth-expired')()
     // The workspace goes, and with it the editor's report.
-    reportUnsavedKnowledge('guest-editor', [])
+    reportUnsavedText('guest-editor', [])
     view.rerender()
     assert.equal(page.workspace(), undefined)
     assert.equal(page.kept(), null)
@@ -1011,4 +1021,193 @@ test('when a guest’s session ends, the end screen offers their unsaved Knowled
   } finally {
     page.close()
   }
+})
+
+// A link guest's pass names the project and membership it is for.
+const guestPass = ({ project = 'project-9', member = 'm1' } = {}) => (
+  `h.${Buffer.from(JSON.stringify({ project_id: project, project_member: member })).toString('base64url')}.s`
+)
+
+// The page of member m1 of project-9 in a guest's tab (`tab`, kept across
+// reloads): signed in with a pass kept for the browser that renews as the
+// same membership, or with no pass left (`signedIn: false`).
+const LATER = 4_102_444_800
+function openGuestPage({ tab = new Map(), signedIn = true, session = {} } = {}) {
+  return openSharePage({
+    tab,
+    stored: signedIn ? { [SESSION_KEY]: { token: signedPass('m1', LATER) } } : {},
+    session: { renew: async () => ok({ access_token: signedPass('m1', LATER + 60) }), ...session },
+  })
+}
+
+// The text of every file draft kept in a tab's storage.
+const keptTexts = tab => [...tab.entries()]
+  .filter(([key]) => key.startsWith(KEPT_FILE_DRAFT_PREFIX))
+  .map(([, value]) => JSON.parse(value).content)
+  .sort()
+
+// Typing kept in `tab` while a session (`pass`) was signed in. The project
+// page runs as a link guest (App.jsx), so typing is kept in the tab, never
+// in the owner's storage.
+function keepGuestTyping(tab, path, content, { pass = guestPass(), scope = 'member:project-9' } = {}) {
+  beginEphemeralAuth()
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, writable: true, value: tabStorage(tab) })
+  try {
+    setEphemeralAuthSession(pass, null)
+    const keeper = fileDraftKeeper(scope)
+    keeper.note({ [path]: { content, baseline: '', revision: 'r1' } })
+    keeper.flush()
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'sessionStorage', saved)
+    else delete globalThis.sessionStorage
+  }
+}
+
+const rescueOf = page => page.all().find(element => element.type === UnsavedTextToCopy)
+const offered = page => rescueOf(page)?.props.drafts ?? []
+
+// The page opened on its project, then the session ends there.
+async function endSessionOn(page) {
+  await settle(() => page.workspace())
+  assert.ok(page.workspace())
+  page.listeners.get('mobius:ephemeral-auth-expired')()
+  // The workspace goes, and with it the editors' reports.
+  reportUnsavedText('guest-finder', [])
+  page.view.rerender()
+}
+
+// The guest leaves from the page opened on its project.
+async function leaveFrom(page) {
+  await settle(() => page.workspace())
+  page.share.answers.push(true)
+  await page.workspace().props.exit.onClick()
+  await flush()
+  reportUnsavedText('guest-finder', [])
+  page.view.rerender()
+}
+
+test('when a guest’s session ends, the end screen offers their file typing too, open or kept in the tab, and Done forgets it', async () => {
+  const tab = new Map()
+  // Typing kept since a reload, in a file not reopened; and a file open now,
+  // whose kept copy is older than what its editor holds.
+  keepGuestTyping(tab, 'notes/plan.md', 'my plan')
+  keepGuestTyping(tab, 'open.md', 'older typing')
+  const page = openGuestPage({ tab })
+  try {
+    reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the open file' }])
+    await endSessionOn(page)
+    assert.deepEqual([...page.values.keys()], [])
+    assert.deepEqual(offered(page), [
+      { path: 'open.md', label: 'File', text: 'typing in the open file' },
+      { path: 'notes/plan.md', label: 'File', text: 'my plan' },
+    ])
+    rescueOf(page).props.onDone()
+    page.view.rerender()
+    assert.equal(rescueOf(page), undefined)
+    assert.deepEqual(keptTexts(tab), [])
+  } finally {
+    page.close()
+  }
+})
+
+test('a guest’s typing kept before their pass was renewed is still theirs when the session ends', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'notes/plan.md', 'typed under the first pass', { pass: signedPass('m1', LATER) })
+  const page = openGuestPage({ tab })
+  try {
+    await endSessionOn(page)
+    // The page renewed the pass as it opened: the same membership.
+    assert.deepEqual(page.share.passes, [signedPass('m1', LATER), signedPass('m1', LATER + 60)])
+    assert.deepEqual(offered(page), [{ path: 'notes/plan.md', label: 'File', text: 'typed under the first pass' }])
+  } finally {
+    page.close()
+  }
+})
+
+test('a guest’s end screen reloaded after expiry offers the text as it was when the session ended, newer than the last kept copy', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'open.md', 'older typing')
+  keepGuestTyping(tab, 'notes/plan.md', 'my plan')
+  const page = openGuestPage({ tab })
+  // Typed after the last pause: only the open editor holds it.
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing' }])
+  await endSessionOn(page)
+  page.close()
+  const reloaded = openGuestPage({ tab, signedIn: false })
+  try {
+    assert.ok(reloaded.endedScreen())
+    assert.deepEqual(offered(reloaded), [
+      { path: 'open.md', label: 'File', text: 'newest typing' },
+      { path: 'notes/plan.md', label: 'File', text: 'my plan' },
+    ])
+    rescueOf(reloaded).props.onDone()
+  } finally { reloaded.close() }
+  // Done: a later reload offers nothing.
+  const again = openGuestPage({ tab, signedIn: false })
+  try {
+    assert.deepEqual(offered(again), [])
+    assert.deepEqual(keptTexts(tab), [])
+  } finally {
+    again.close()
+  }
+})
+
+test('a guest who leaves is offered the typing they had not saved, and again after a reload', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'open.md', 'older typing')
+  const page = openGuestPage({ tab })
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'last words' }])
+  try {
+    await leaveFrom(page)
+    assert.ok(page.leftScreen())
+    assert.deepEqual(page.share.left, ['project-9'])
+    assert.deepEqual(offered(page), [{ path: 'open.md', label: 'File', text: 'last words' }])
+  } finally {
+    page.close()
+  }
+  const reloaded = openGuestPage({ tab, signedIn: false })
+  try {
+    assert.deepEqual(offered(reloaded), [{ path: 'open.md', label: 'File', text: 'last words' }])
+  } finally {
+    reloaded.close()
+  }
+})
+
+test('an end screen that cannot tell which session ended offers no one’s kept typing', () => {
+  // Typing a guest of this project kept in the tab, but no record of a
+  // session ending here.
+  const tab = new Map()
+  keepGuestTyping(tab, 'notes/plan.md', 'a guest’s plan')
+  const page = openGuestPage({ tab, signedIn: false })
+  try {
+    assert.ok(page.endedScreen())
+    assert.deepEqual(offered(page), [])
+  } finally {
+    page.close()
+  }
+})
+
+test('a guest’s end screen offers only their own session’s typing: not an earlier guest’s in this tab, nor another project’s', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'notes/plan.md', 'my plan')
+  keepGuestTyping(tab, 'notes/plan.md', 'an earlier guest’s plan', { pass: guestPass({ member: 'm0' }) })
+  keepGuestTyping(tab, 'other.md', 'another project', { pass: guestPass({ project: 'project-7', member: 'm5' }), scope: 'member:project-7' })
+  const page = openGuestPage({ tab })
+  try {
+    await endSessionOn(page)
+    assert.deepEqual(offered(page), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+    rescueOf(page).props.onDone()
+    assert.deepEqual(keptTexts(tab), ['another project'])
+  } finally {
+    page.close()
+  }
+})
+
+test('an Instructions draft and a file’s typing for the same file are both offered, each with its own field', () => {
+  const markup = renderToStaticMarkup(React.createElement(UnsavedTextToCopy, {
+    drafts: [{ path: 'AGENTS.md', label: 'Instructions', text: 'rules' }, { path: 'AGENTS.md', label: 'File', text: 'file typing' }],
+    onDone() {},
+  }))
+  assert.match(markup, /for="unsaved-0"[\s\S]*id="unsaved-0"[^>]*>rules<[\s\S]*for="unsaved-1"[\s\S]*id="unsaved-1"[^>]*>file typing</)
 })

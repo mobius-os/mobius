@@ -24,6 +24,8 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { combineWithLatest, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
+import useKeptFileDrafts from '../../hooks/useKeptFileDrafts.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -95,6 +97,25 @@ const HLJS_LANG = {
   sql: 'sql',
 }
 
+// What the changed-elsewhere card (`remoteChange`) says: the file went, was
+// replaced by one that is not text, or changed beside typing not saved yet.
+function changedElsewhereTitle(change) {
+  if (change.deleted) return 'This file was removed elsewhere'
+  if (change.replaced) return 'This file was replaced elsewhere'
+  return change.reopened ? 'This file changed since your unsaved typing' : 'This file changed elsewhere'
+}
+
+function changedElsewhereMessage(change) {
+  if (change.deleted) return 'Your text is still here. Keep it as a new file, or close it.'
+  if (change.replaced) return 'It can’t be edited as text any more. Your text is still here, not saved: keep it as a new file, or load the latest version.'
+  if (!change.reopened) return 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'
+  return change.combined != null
+    ? 'Your typing is back, not saved yet. Combine it with the latest version, keep it as a new file, or load the latest.'
+    : 'Your typing is back, not saved yet. The same lines changed since, so keep it as a new file, or load the latest version.'
+}
+
+const LATEST_UNAVAILABLE = 'Couldn’t load the latest version. Try again in a moment.'
+
 // Matches the `project-finder (min-width: 680px)` container query that shows
 // the side pane beside the file list.
 const FINDER_WIDE_MIN_PX = 680
@@ -125,7 +146,8 @@ export default function ProjectFinder({
   // front: `file` is its path (null while another tab is in front),
   // `onOpenFile(path)` opens or shows a file's tab, `openFiles` lists the file
   // tabs, and the explorer draws into the project's sidebar (`explorerNode`).
-  // Moves, deletes and unsaved edits are reported so the tabs follow them.
+  // Moves, deletes and unsaved edits are reported so the tabs follow them,
+  // and a tab closed without saving forgets its typing (`discardRef`).
   // Without `onOpenFile` the Finder is a page of its own: the tree beside the
   // one file it shows (a shared project, an app's source).
   file = null,
@@ -135,6 +157,7 @@ export default function ProjectFinder({
   onFilesMoved,
   onFilesRemoved,
   onUnsavedChange,
+  discardRef,
   // Inside a project, which level the sidebar shows: the tree ('files') or
   // the project's changes ('changes').
   explorerView = 'files',
@@ -236,14 +259,18 @@ export default function ProjectFinder({
     dropDrafts(path => !open.has(path))
   }, [dropDrafts, openFilesKey])
 
-  // A moved file or folder takes its open file and kept edits along.
+  // A moved file or folder takes its open file and kept edits along, its
+  // copies in browser storage first (`keptDraftsRef`), so they are never
+  // forgotten under the old path before the new one is written.
+  const keptDraftsRef = useRef(null)
   const followMove = useCallback((from, to) => {
+    keptDraftsRef.current?.move(from, to)
     const live = liveFileRef.current
     setDrafts(current => ({
       ...Object.fromEntries(Object.entries(current).map(([path, draft]) => [movedPath(path, from, to), draft])),
       // The shown file's edit moves with it and comes back at its new path.
       ...(live?.dirty && isAtOrUnder(live.selected, from)
-        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision } }
+        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision, waiting: live.waiting } }
         : {}),
     }))
     if (inProject) onFilesMoved?.(from, to)
@@ -375,9 +402,47 @@ export default function ProjectFinder({
   // "A file named … already exists here", from a new file or an upload; it
   // goes once another file opens or a new name is typed.
   const [existsError, setExistsError] = useState('')
-  useEffect(() => { setExistsError('') }, [selected])
+  // Typing kept from before (lib/projectFileDrafts.js) reopened this file.
+  const [reopenedDraft, setReopenedDraft] = useState(false)
+  // Text a member who can no longer edit copied (Copy shows "Copied" for it).
+  const [copiedText, setCopiedText] = useState(null)
+  useEffect(() => { setExistsError(''); setReopenedDraft(false) }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
-  liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
+  // The changed-elsewhere card whose typing saves only once a choice is made:
+  // a reopened draft (a save would combine it unasked), or text whose file
+  // was replaced by one that is not text. It goes with the typing to another
+  // file and back, and to a new name.
+  const waiting = remoteChange?.reopened || remoteChange?.replaced ? remoteChange : null
+  const saveWaits = !!waiting
+  liveFileRef.current = { selected, dirty, editing, revision, content, baseline, waiting }
+  // The file whose text the editor holds: just after a switch, `selected`
+  // already names the next one while the text is still the last one's.
+  const loadedFileRef = useRef(null)
+  // Typing not saved yet, by file, kept outside the screen until it saves
+  // (hooks/useKeptFileDrafts.js). Until a new file source has reset this
+  // editor (firstSourceRef), what it shows still belongs to the previous one.
+  const unsavedText = useMemo(() => {
+    if (firstSourceRef.current !== source.id) return {}
+    const kept = Object.fromEntries([...draftPaths].map(path => [path, draftsRef.current[path]]))
+    const shown = loadedFileRef.current
+    return dirty && shown ? { ...kept, [shown]: { content, baseline, revision } } : kept
+  }, [baseline, content, dirty, draftPaths, revision, source.id])
+  // Sends a save that is waiting for the typist's pause, now (autosave below).
+  const pendingSaveRef = useRef(null)
+  const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
+  keptDraftsRef.current = keptDrafts
+  // A file tab closed without saving forgets its typing here first: closing
+  // the last one can take this editor away before it sees the tab go, and
+  // what it keeps on the way out would bring the discarded typing back.
+  useEffect(() => {
+    if (!discardRef) return undefined
+    const discard = path => {
+      dropDrafts(candidate => candidate === path)
+      keptDrafts.discard(path)
+    }
+    discardRef.current = discard
+    return () => { if (discardRef.current === discard) discardRef.current = null }
+  }, [discardRef, dropDrafts, keptDrafts])
   const savingRef = useRef(false)
   const afterSaveTimer = useRef(null)
   // The text whose save just failed: autosave waits for more typing (or
@@ -448,7 +513,9 @@ export default function ProjectFinder({
     setDrafts(current => ({ ...current, [path]: draft }))
     saveDraftInBackground(path, draft)
   }, [saveDraftInBackground, setDrafts])
-  const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
+  // Typing waiting for a choice is not co-edited: the session would combine
+  // it unasked.
+  const liveDocument = !readOnly && !saveWaits && source.documentUrl && selected && !liveOffRef.current.has(selected)
     ? {
         url: source.documentUrl,
         token: projectDocumentToken,
@@ -476,7 +543,6 @@ export default function ProjectFinder({
   const unconfirmed = livePending && liveUpRef.current === selected
 
   const pendingEditRef = useRef(null)
-  const loadedFileRef = useRef(null)
 
   // An artifact request enters the editor in a kept tab; a draft in the shown
   // tab stays with its own tab.
@@ -577,16 +643,26 @@ export default function ProjectFinder({
   // and keep the previously-shown file until the new one arrives.
   useEffect(() => {
     // The file that was shown keeps its unsaved edit while another takes its
-    // place (another tab, the tree, Back); showing it again restores it. A
-    // closed tab's edit goes with the tab.
-    const previous = shownRef.current
+    // place (another tab, the tree, Back, a rename); showing it again restores
+    // it. A closed tab's edit goes with the tab.
+    // A file of another source (another project) is never kept here.
+    const previous = shownRef.current?.sourceId === source.id ? shownRef.current : null
     const settled = settledRef.current
     settledRef.current = null
+    // Only what this editor may do changed (a member's new role): the file,
+    // and any typing in it, stay as they are.
+    if (selected && previous?.selected === selected && loadedFileRef.current === selected) {
+      if (readOnly && !previous.dirty) setEditing(false)
+      return undefined
+    }
     if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
       && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
-      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision }
+      // Typing still waiting for its choice keeps waiting: a save now would
+      // combine it unasked, or write it over a file that is not text.
+      const { waiting } = previous
+      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision, waiting }
       setDrafts(current => ({ ...current, [previous.selected]: draft }))
-      saveDraftInBackground(previous.selected, draft)
+      if (!waiting) saveDraftInBackground(previous.selected, draft)
     }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
@@ -599,11 +675,14 @@ export default function ProjectFinder({
     }
     const draft = draftsRef.current[selected]
     if (draft) {
+      // The editor holds this file before its kept edit leaves the list, so
+      // the typing is never reported under the file shown before (a rename's
+      // old name), which would forget the copy kept under this one.
+      loadedFileRef.current = selected
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
-      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(null)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.waiting || null)
       setPdfData(null); replaceObjectUrl(null)
-      loadedFileRef.current = selected
       // A restored draft is already being edited: no later plain load may
       // inherit its pending edit.
       pendingEditRef.current = null
@@ -636,7 +715,31 @@ export default function ProjectFinder({
           }
           setRevision(data.revision || null); setRemoteChange(null)
           setPdfData(null); replaceObjectUrl(null)
+          // Typing kept from before (a reload, a closed project) comes back:
+          // as typing on the version it was typed on, or beside a newer one
+          // for a choice.
+          const { kept, reopened } = reopenFileDraft(source.id, selected, { content: data.content, revision: data.revision || null }) || {}
+          if (reopened) {
+            keptDrafts.adopt(selected, kept)
+            setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
+            setRemoteChange(reopened.changedElsewhere || null)
+            setEditing(true)
+            setReopenedDraft(!reopened.changedElsewhere)
+            pendingEditRef.current = null
+          }
         } else if (res.ok) {
+          // Typing kept from before, for a file since replaced by one that is
+          // not text, comes back unsaved for a choice, as it does while open.
+          const { kept, reopened } = reopenFileDraft(source.id, selected, null) || {}
+          if (reopened) {
+            loadedFileRef.current = selected
+            pendingEditRef.current = null
+            keptDrafts.adopt(selected, kept)
+            setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
+            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere)
+            setPdfData(null); replaceObjectUrl(null)
+            return
+          }
           const blob = await res.blob()
           if (!active) return
           const isPdf = blob.type === 'application/pdf' || selected.toLowerCase().endsWith('.pdf')
@@ -666,11 +769,15 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground])
+  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, keptDrafts])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
-  useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
+  useEffect(() => {
+    shownRef.current = { sourceId: source.id, selected, dirty, content, baseline, revision, waiting }
+  })
 
+  // Reads the shown file again. `force` (Load latest, Discard) replaces any
+  // typing with it. Resolves to whether the file shown is now that version.
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
     if (!snapshot?.selected) return
@@ -680,8 +787,9 @@ export default function ProjectFinder({
       if (liveFileRef.current?.selected !== selectedAtStart) return
       const movedTo = change?.prior_path === selectedAtStart ? change?.path || null : null
       if (movedTo) {
-        // Renamed: the file, and any typing not saved yet, go on at its new name.
-        setRemoteChange(null)
+        // Renamed: the file, and any typing not saved yet, go on at its new
+        // name; a reopened draft's choice goes with it (the new name shows it).
+        if (!liveFileRef.current?.waiting) setRemoteChange(null)
         followMoveRef.current(selectedAtStart, movedTo)
         return
       }
@@ -695,10 +803,16 @@ export default function ProjectFinder({
       // Co-edited: changes from elsewhere reach the editor through its session.
       if (liveUpRef.current === selectedAtStart) return
       const nextRevision = data.revision || null
-      if (nextRevision === liveFileRef.current?.revision) return
+      if (!force && nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
       if (!force && savingRef.current) return
       const live = liveFileRef.current
+      // A reopened draft waiting for its choice keeps waiting, beside the
+      // newest version.
+      if (!force && live?.dirty && live.waiting) {
+        setRemoteChange(reopenKeptDraft(live, { content: data.content, revision: nextRevision })?.changedElsewhere || null)
+        return
+      }
       if (!force && live?.dirty) {
         // Someone else's edit arrives while this editor has typing not saved
         // yet: take it in around the typing; autosave writes the combination.
@@ -724,11 +838,18 @@ export default function ProjectFinder({
       setPdfData(null)
       replaceObjectUrl(null)
       if (force) setEditing(false)
-      return
+      return true
     }
     if (!res.ok) throw new Error(`File refresh failed: ${res.status}`)
     const nextRevision = res.headers.get('etag')?.replaceAll('"', '') || null
-    if (nextRevision && nextRevision === liveFileRef.current?.revision) return
+    if (!force && nextRevision && nextRevision === liveFileRef.current?.revision) return
+    if (liveFileRef.current?.selected !== selectedAtStart) return
+    // Replaced by a file that is not text while this editor has typing not
+    // saved yet: the typing stays, unsaved and kept, for a choice.
+    if (!force && liveFileRef.current?.dirty) {
+      setRemoteChange({ replaced: true })
+      return
+    }
     const blob = await res.blob()
     if (liveFileRef.current?.selected !== selectedAtStart) return
     const isPdf = blob.type === 'application/pdf' || selectedAtStart.toLowerCase().endsWith('.pdf')
@@ -749,6 +870,8 @@ export default function ProjectFinder({
     setBaseline('')
     setRevision(nextRevision)
     setRemoteChange(null)
+    if (force) setEditing(false)
+    return true
   }, [noteTypedFrom, replaceObjectUrl, source])
 
   // The durable cursor repairs missed owner events and gives invited editors
@@ -973,7 +1096,7 @@ export default function ProjectFinder({
   // Writes this editor's typing into the file. Typing that continued while it
   // saved, and edits that arrived from others, are folded together.
   async function saveFile({ finish = false } = {}) {
-    if (fileKind !== 'text' || savingRef.current) return
+    if (fileKind !== 'text' || readOnly || saveWaits || savingRef.current) return
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
@@ -1011,18 +1134,34 @@ export default function ProjectFinder({
     }
   }
 
-  // No Save button: typing saves itself shortly after each pause.
+  // No Save button: typing saves itself shortly after each pause, or at once
+  // when the page is hidden (pendingSaveRef).
   useEffect(() => {
-    if (!dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
-    const timer = window.setTimeout(() => { void saveFile() }, AUTOSAVE_MS)
-    return () => window.clearTimeout(timer)
+    if (readOnly || !dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
+    const save = () => { window.clearTimeout(timer); void saveFile() }
+    const timer = window.setTimeout(save, AUTOSAVE_MS)
+    pendingSaveRef.current = save
+    return () => { window.clearTimeout(timer); pendingSaveRef.current = null }
     // saveFile reads the current render's state; the timer restarts with it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dirty, busy, saving, remoteChange, content])
+  }, [readOnly, dirty, busy, saving, remoteChange, content])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
 
+  // Load latest for a file replaced by one that is not text: the typing goes
+  // only once the replacement is shown; until then it stays, with its choice.
+  async function loadReplacement() {
+    if (!selected || busy) return
+    const path = selected
+    setBusy(true); setFileError('')
+    try {
+      if (await refreshSelectedFromRemote({ force: true })) delete typedFromRef.current[path]
+    } catch {
+      setFileError(LATEST_UNAVAILABLE)
+    } finally { setBusy(false) }
+  }
+
   async function saveConflictCopy() {
-    if (!selected || busy || saving) return
+    if (!selected || readOnly || busy || saving) return
     const slash = selected.lastIndexOf('/')
     const dir = slash >= 0 ? selected.slice(0, slash + 1) : ''
     const name = slash >= 0 ? selected.slice(slash + 1) : selected
@@ -1393,8 +1532,8 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
-                      <button type="button" disabled={saving} onClick={() => void saveFile({ finish: true })}>Done</button>
+                      <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : readOnly && dirty ? 'Not saved' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
+                      {!readOnly && <button type="button" disabled={saving || saveWaits} onClick={() => void saveFile({ finish: true })}>Done</button>}
                     </>
                   )}
                 </div>
@@ -1411,22 +1550,84 @@ export default function ProjectFinder({
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
-              {remoteChange && (
-                <div className="project-finder__conflict" role="alert">
+              {reopenedDraft && (
+                <p className="project-finder__notice" role="status">
+                  Restored typing that hadn’t saved.
+                </p>
+              )}
+              {readOnly && dirty && (
+                <div className="project-finder__conflict" role="status">
                   <div>
-                    <strong>{remoteChange.deleted ? 'This file was removed elsewhere' : 'This file changed elsewhere'}</strong>
-                    <span>{remoteChange.deleted
-                      ? 'Your text is still here. Keep it as a new file, or close it.'
-                      : 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'}</span>
+                    <strong>You can no longer edit this file</strong>
+                    <span>This text can’t be saved here. Copy it if you need it, then discard it.</span>
                   </div>
                   <div>
-                    <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
-                      Keep as a new file
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try { await navigator.clipboard.writeText(content); setCopiedText(content) } catch { /* still selectable in the editor */ }
+                      }}
+                    >
+                      {copiedText === content ? 'Copied' : 'Copy'}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        delete typedFromRef.current[selected]
+                        setContent(baseline)
+                        setEditing(false)
+                        setFileError('')
+                        void refreshSelectedFromRemote({ force: true }).catch(() => setFileError(LATEST_UNAVAILABLE))
+                      }}
+                    >
+                      Discard
+                    </button>
+                  </div>
+                </div>
+              )}
+              {/* Typing that can no longer be saved has its own card above:
+                  copy it or discard it. */}
+              {remoteChange && !(readOnly && dirty) && (
+                <div className="project-finder__conflict" role="alert">
+                  <div>
+                    <strong>{changedElsewhereTitle(remoteChange)}</strong>
+                    <span>{changedElsewhereMessage(remoteChange)}</span>
+                  </div>
+                  <div>
+                    {!readOnly && remoteChange.combined != null && (
+                      <button
+                        type="button"
+                        disabled={busy || saving}
+                        onClick={() => {
+                          // Combined from the typing as it is now: it may
+                          // have changed since the card opened.
+                          const combined = combineWithLatest({ content, baseline }, remoteChange.content)
+                          if (combined == null) {
+                            setRemoteChange({ ...remoteChange, combined: null })
+                            return
+                          }
+                          setContent(combined)
+                          setBaseline(remoteChange.content)
+                          setRevision(remoteChange.revision)
+                          setRemoteChange(null)
+                        }}
+                      >
+                        Combine
+                      </button>
+                    )}
+                    {!readOnly && (
+                      <button type="button" disabled={busy || saving} onClick={() => void saveConflictCopy()}>
+                        Keep as a new file
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={busy || saving}
                       onClick={() => {
+                        if (remoteChange.replaced) {
+                          void loadReplacement()
+                          return
+                        }
                         setRemoteChange(null)
                         setEditing(false)
                         if (remoteChange.deleted) {

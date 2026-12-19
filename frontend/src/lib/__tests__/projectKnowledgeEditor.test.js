@@ -23,7 +23,7 @@ const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
 const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
-const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { unsavedTextSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedText.js')
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
 
@@ -559,7 +559,7 @@ test('a new skill may not take the name an unsaved draft still belongs to', asyn
 
 test('the draft store keeps its unsaved text outside the screen until it is saved, discarded or closed', () => {
   // Only this store's text: other tests' editors may still be reporting.
-  const mine = () => unsavedKnowledgeSnapshot().filter(entry => entry.path === 'rescue/AGENTS.md')
+  const mine = () => unsavedTextSnapshot().filter(entry => entry.path === 'rescue/AGENTS.md')
   const view = renderHook(() => useKeptDrafts(null, () => 'Instructions'))
   try {
     view.result.current.updaterFor('rescue/AGENTS.md')({ text: 'my rules', revision: 'r1', base: 'v1' })
