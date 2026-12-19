@@ -2099,6 +2099,16 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
+    // Save the local changes summarised as head/comparison/tree, then run the
+    // official version they were made on; and the saved sets that keeps.
+    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
+      method: 'POST',
+      body: JSON.stringify({ head, comparison, tree }),
+    }),
+    savedChanges: () => apiFetch('/platform/version/saved'),
+    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
+    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
+    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

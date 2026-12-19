@@ -453,6 +453,9 @@ class PlatformStatus(TypedDict):
   # gap, reverting the local declaration for a local one.
   restart_blocker: NotRequired[PackageGap | None]
   release_channel: NotRequired[ReleaseChannelStatus]
+  # The saved changes a parked conflict is putting back (their name), so
+  # Settings says "Restoring your saved changes"; None for an update's.
+  restoring: NotRequired[str | None]
 
 
 class PlatformApplyResult(TypedDict):
@@ -3876,6 +3879,7 @@ def _merged_candidate(
   base: str,
   reconciliation: app_git.ReconciliationReceipt,
   resolved_working: tuple[str, str] | None = None,
+  source: str | None = None,
 ) -> ReconcileResult | _Candidate:
   """Turn one final-tree merge into a candidate on ``target``, or park it.
 
@@ -3887,6 +3891,8 @@ def _merged_candidate(
   ``resolved_working`` is a resolver's answer to an earlier working-edit
   conflict as ``(answer commit, the working commit it was resolved from)``.
   If live edits changed under that answer, they are merged afresh instead.
+  ``source`` names the commit whose units label the delta: the served tip,
+  or saved changes being restored onto it.
   """
   if merged.status == "conflict":
     return _park_net_conflict(
@@ -3895,7 +3901,7 @@ def _merged_candidate(
     )
   if not merged.merged_tree_oid:
     raise PlatformUpdateError("The local and upstream trees could not be merged.")
-  tip = _net_overlay_commit(repo, target, merged.merged_tree_oid, carried.served)
+  tip = _net_overlay_commit(repo, target, merged.merged_tree_oid, source or carried.served)
   dirty = None
   if resolved_working is not None:
     answer, answered_from = resolved_working
@@ -5905,6 +5911,8 @@ def _continue_parked_resolution(
     if _keep_candidate_edits(repo, worktree, baseline[0]):
       baseline[0] = _candidate_state(worktree)
 
+  if parked.get("restore"):
+    return _finish_parked_restore(repo, flag, parked, answer, keep_candidate, progress)
   if parked.get("stage") == "working":
     committed = str(parked.get("right") or "")
     resolved_working = (
@@ -6423,6 +6431,500 @@ def set_release_channel(channel: str, repo: Path = PLATFORM_REPO) -> None:
     platform_channel.write_channel(channel)
 
 
+# ── Return to a clean release, and saved changes ─────────────────────────────
+#
+# Return keeps the local changes as one set-aside ref, then installs the
+# official commit they were made on with the updater's own gates. Restore
+# merges a saved set back onto whatever runs then, as an update merges local
+# work onto a release, and parks a conflict for the same resolver. Nothing
+# prunes saved sets (``_pin_retired_local_copies`` drops only ``retired-*``):
+# the owner deletes them, and Return is refused while this many are kept.
+
+_SAVED_PREFIX = f"{_SET_ASIDE_PREFIX}/saved-"
+SAVED_CHANGES_LIMIT = 10
+# ``saved-<UTC time>-<channel>-<the official commit's first 8 digits>``.
+_SAVED_NAME = re.compile(r"saved-([0-9]{8}T[0-9]{12}Z)-(main|stable)-([0-9a-f]{8})")
+# Uncommitted files are saved as one ordinary unit, so Restore treats them
+# like any other local change and they come back committed.
+SAVED_UNCOMMITTED_UNIT = "set-aside-uncommitted"
+SAVED_UNCOMMITTED_SUBJECT = "Saved uncommitted changes"
+_saved_preview_cache: dict[tuple, list] = {}
+
+
+class SavedUnit(TypedDict):
+  subject: str
+  disposition: str
+  files: int
+  # What a restore would do with it now: put it back, nothing because the
+  # running code already has it, or stop at a conflict with that code.
+  state: Literal["restore", "included", "conflict"]
+
+
+class SavedChangeSet(TypedDict):
+  name: str
+  saved_at: str
+  channel: str
+  # The official commit the changes were made on; None when its short id
+  # no longer names exactly one commit the saved changes contain.
+  base_sha: str | None
+  sha: str
+  files: int
+  insertions: int
+  deletions: int
+  units: list[SavedUnit]
+  # ``included`` of the units are already in the running code.
+  status: Literal["ready", "partly", "included"]
+  included: int
+  conflict_paths: list[str]
+
+
+class ReturnResult(TypedDict):
+  saved: str
+  activation: PlatformActivationImpact | None
+
+
+class RestoreResult(TypedDict):
+  state: Literal["restored", "included", "conflict"]
+  restored: int
+  included: int
+  conflict_paths: list[str]
+  activation: PlatformActivationImpact | None
+
+
+@contextlib.contextmanager
+def _local_changes_lock(repo: Path):
+  """Hold the updater's lock without waiting for it, and refuse while an
+  update, a container replacement or an unfinished merge owns the source,
+  as a channel switch does."""
+  with contextlib.ExitStack() as held:
+    try:
+      held.enter_context(_reconcile_flock(blocking=False))
+    except PlatformUpdateError as exc:
+      raise PlatformUpdateError("local_changes_busy") from exc
+    if _update_in_progress(repo):
+      raise PlatformUpdateError("local_changes_update_in_progress")
+    from app import deployment_control  # it imports this module
+
+    if deployment_control.host_replacement_open():
+      raise PlatformUpdateError("local_changes_replacement_in_progress")
+    require_update_branch(repo)
+    if _unmerged_paths(repo):
+      raise PlatformUpdateError("local_changes_unfinished_merge")
+    yield
+
+
+def _activation_after(
+  repo: Path, head: str | None, release: str | None,
+) -> PlatformActivationImpact | None:
+  """What the finished change still owes, or None (read as "restart") when
+  that cannot be recorded: the change itself is done and must not read as
+  failed."""
+  try:
+    return _record_update_activation(repo, head, release, read_host=True)
+  except Exception:
+    log.warning("platform: could not record what the change owes", exc_info=True)
+    return None
+
+
+def _saved_refs(repo: Path) -> list[tuple[str, str]]:
+  """``(name, commit)`` of every saved set, newest first. Hand-made refs and
+  other set-aside refs are not saved sets."""
+  listed = _git(
+    "for-each-ref", "--sort=-refname", "--format=%(refname) %(objectname)",
+    f"{_SAVED_PREFIX}*", repo=repo, check=False,
+  ).stdout.split("\n")
+  found = []
+  for line in listed:
+    ref, _, commit = line.partition(" ")
+    name = ref.removeprefix(f"{_SET_ASIDE_PREFIX}/")
+    if _SAVED_NAME.fullmatch(name) and commit:
+      found.append((name, commit))
+  return found
+
+
+def _saved_commit(repo: Path, name: str) -> str:
+  commit = _rev(repo, f"{_SET_ASIDE_PREFIX}/{name}") if _SAVED_NAME.fullmatch(name) else ""
+  if not commit:
+    raise PlatformUpdateError("saved_changes_missing")
+  return commit
+
+
+def _saved_base(repo: Path, name: str, saved: str) -> str | None:
+  """The official commit a saved set was made on, from its name."""
+  short = _SAVED_NAME.fullmatch(name).group(3)
+  listed = _git("rev-parse", f"--disambiguate={short}", repo=repo, check=False).stdout.split()
+  found = [oid for oid in listed if _rev(repo, oid) == oid and _is_ancestor(repo, oid, saved)]
+  return found[0] if len(found) == 1 else None
+
+
+def _save_carried_changes(
+  repo: Path, carried: _Carried, *, tree: str, channel: str, installed: str,
+) -> tuple[str, str]:
+  """Keep the carried local changes under a new saved ref: ``(ref, commit)``.
+
+  The commit is the branch tip, plus one labelled commit of the uncommitted
+  files when there are any. Its tree must be ``tree``, the working tree the
+  owner read, or nothing is kept: a file written since would be removed
+  without being saved.
+  """
+  if _commit_tree_oid(repo, carried.pre) != tree:
+    raise PlatformUpdateError("version_changed")
+  saved = carried.served
+  if carried.working:
+    saved = app_git._run(
+      repo, "commit-tree", tree, "-p", carried.served, "-m",
+      app_git.overlay_message(
+        SAVED_UNCOMMITTED_SUBJECT, unit=SAVED_UNCOMMITTED_UNIT, disposition="local-only",
+      ),
+    ).stdout.strip()
+  stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+  ref = f"{_SAVED_PREFIX}{stamp}-{channel}-{installed[:8]}"
+  # An empty old value creates the ref only if it does not exist yet.
+  _git("update-ref", ref, saved, "", repo=repo)
+  if _commit_tree_oid(repo, ref) != tree:
+    _git("update-ref", "-d", ref, saved, repo=repo, check=False)
+    raise PlatformUpdateError("version_changed")
+  return ref, saved
+
+
+def _settle_failed_transition(repo: Path, pre: str) -> bool:
+  """After an exception past the carry: clear the checkout journal when the
+  served tree is provably back at ``pre``. False leaves it for boot recovery,
+  as a failed update pass does (``_reconcile_pass``)."""
+  _abort_interrupted(repo)
+  app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+  marked_pre, marked_tip = _read_reconcile_pre()
+  if marked_pre == pre and (
+    marked_tip is None or _checkout_matches_transition_target(repo, pre, marked_tip)
+  ):
+    _clear_reconcile_pre()
+  return not RECONCILE_PRE_FLAG.exists()
+
+
+def return_to_release(
+  repo: Path = PLATFORM_REPO, *, head: str, comparison: str, tree: str,
+) -> ReturnResult:
+  """Save the local changes, then run the official commit they were made on.
+
+  ``head``, ``comparison`` and ``tree`` are the summary the owner read
+  (``platform_version.version_view``); anything that moved since refuses.
+  Nothing is removed until the saved ref exists and holds exactly ``tree``.
+  The install is ``_finalize_update`` onto the installed commit, so it gets
+  the startup check, the frontend rebuild and the rollback of an update; a
+  failure returns every change, uncommitted files included, and drops the
+  saved ref again. Ignored files and nested checkouts with no commit stay.
+
+  It never installs anything newer: Update offers that afterwards. On Stable
+  it is refused while the running code is newer than the newest release,
+  which would mean older code on a newer database.
+  """
+  with _local_changes_lock(repo):
+    baseline = release_baseline(repo)
+    installed = baseline.installed_sha
+    if not installed or baseline.channel is None:
+      raise PlatformUpdateError("return_unavailable")
+    if baseline.waiting == "installed_not_in_release":
+      raise PlatformUpdateError("return_stable_newer")
+    if len(_saved_refs(repo)) >= SAVED_CHANGES_LIMIT:
+      raise PlatformUpdateError("saved_changes_full")
+    if _rev(repo, "HEAD") != head or installed != comparison:
+      raise PlatformUpdateError("version_changed")
+    if head == installed and tree == _commit_tree_oid(repo, installed):
+      raise PlatformUpdateError("return_nothing_to_save")
+    local = _local_branch(repo)
+    _reattach_detached_head(repo, local)
+    try:
+      carried = _carry_working_edits(repo, local)
+      _write_reconcile_pre(carried.pre)
+      ref, saved = _save_carried_changes(
+        repo, carried, tree=tree, channel=baseline.channel, installed=installed,
+      )
+    except BaseException as exc:
+      # Nothing moved yet: put the uncommitted files back as they were.
+      _clear_reconcile_pre()
+      _restore_working_edits(repo, local)
+      if isinstance(exc, PlatformUpdateError) or not isinstance(exc, Exception):
+        raise
+      log.warning("platform: saving local changes stopped: %r", exc)
+      raise PlatformUpdateError("local_changes_checkout_refused") from exc
+
+    def give_back(code: str) -> PlatformUpdateError:
+      # The checkout is back at the carried tip: return the uncommitted
+      # files and drop the saved set nobody needs.
+      _restore_working_edits(repo, local)
+      _git("update-ref", "-d", ref, saved, repo=repo, check=False)
+      return PlatformUpdateError(code)
+
+    try:
+      result = _finalize_update(
+        repo, local, pre=carried.pre, tip=installed, target=installed,
+        release=installed, progress=None,
+        reconciliation=app_git.ReconciliationReceipt(), overlay={"mode": "net"},
+      )
+    except Exception as exc:
+      log.warning("platform: return to %s stopped: %r", _short(installed), exc)
+      if _settle_failed_transition(repo, carried.pre) and _rev(repo, local) == carried.pre:
+        raise give_back("local_changes_checkout_refused") from exc
+      raise PlatformUpdateError("return_incomplete") from exc
+    if result.status == "rolled_back":
+      log.warning("platform: return to %s rolled back: %s", _short(installed), result.error)
+      # Nothing was updated, so Settings has no failed update to repair.
+      ROLLED_BACK_FLAG.unlink(missing_ok=True)
+      raise give_back("return_rolled_back")
+    if result.status != "updated":
+      raise PlatformUpdateError("return_incomplete")
+    return ReturnResult(
+      saved=ref.removeprefix(f"{_SET_ASIDE_PREFIX}/"),
+      activation=_activation_after(repo, installed, installed),
+    )
+
+
+def _saved_units(
+  repo: Path, saved: str, target: str, merged: app_git.MergeResult,
+) -> list[SavedUnit]:
+  """Each unit of a saved set, and what merging it onto ``target`` does with it."""
+  units = [unit for unit in app_git.overlay_units(repo, saved, target) if unit.paths]
+  paths = sorted({path for unit in units for path in unit.paths})
+  ours = app_git._path_entries(
+    repo, merged.merged_tree_oid or merged.local_oid or saved, paths,
+  )
+  theirs = app_git._path_entries(repo, target, paths)
+  conflicts = set(merged.conflict_paths)
+  return [
+    SavedUnit(
+      subject=unit.subject, disposition=unit.disposition, files=len(unit.paths),
+      state=(
+        "conflict" if conflicts.intersection(unit.paths)
+        else "included" if all(ours.get(path) == theirs.get(path) for path in unit.paths)
+        else "restore"
+      ),
+    )
+    for unit in units
+  ]
+
+
+def _describe_saved(repo: Path, name: str, saved: str, head: str) -> SavedChangeSet:
+  stamp, channel, _short_base = _SAVED_NAME.fullmatch(name).groups()
+  base = _saved_base(repo, name, saved)
+  files = insertions = deletions = 0
+  if base:
+    for line in _git("diff", "--numstat", base, saved, repo=repo).stdout.splitlines():
+      added, removed, _path = line.split("\t", 2)
+      files += 1
+      insertions += int(added) if added.isdigit() else 0
+      deletions += int(removed) if removed.isdigit() else 0
+  merged = _final_tree_merge(repo, saved, head)
+  units = _saved_units(repo, saved, head, merged)
+  included = sum(unit["state"] == "included" for unit in units)
+  return SavedChangeSet(
+    name=name,
+    saved_at=datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(
+      tzinfo=timezone.utc,
+    ).isoformat(timespec="seconds"),
+    channel=channel, base_sha=base, sha=saved,
+    files=files, insertions=insertions, deletions=deletions, units=units,
+    status=(
+      "included" if included == len(units) else "partly" if included else "ready"
+    ),
+    included=included,
+    conflict_paths=list(merged.conflict_paths),
+  )
+
+
+def saved_change_sets(repo: Path = PLATFORM_REPO) -> list[SavedChangeSet]:
+  """Every saved set, newest first, with what restoring it onto the running
+  code would do. A read: the merges it plans write no object to the
+  repository (``app_git.quarantined_objects``)."""
+  head = _rev(repo, "HEAD")
+  refs = _saved_refs(repo)
+  if not head or not refs:
+    return []
+  key = (str(repo), head, tuple(refs), _plan_evidence(repo))
+  if key not in _saved_preview_cache:
+    with app_git.quarantined_objects(repo):
+      described = [_describe_saved(repo, name, saved, head) for name, saved in refs]
+    _saved_preview_cache.clear()
+    _saved_preview_cache[key] = described
+  return _saved_preview_cache[key]
+
+
+def saved_change_count(repo: Path = PLATFORM_REPO) -> int:
+  return len(_saved_refs(repo))
+
+
+def saved_change_diff(name: str, repo: Path = PLATFORM_REPO) -> dict:
+  """One saved set as a file list and one bounded diff from where it was made."""
+  saved = _saved_commit(repo, name)
+  base = _saved_base(repo, name, saved) or _git(
+    "merge-base", saved, "HEAD", repo=repo,
+  ).stdout.strip()
+  diff, truncated = _preview_diff(repo, base, saved)
+  return {
+    "name": name, "base_sha": base, "files": _preview_files(repo, base, saved),
+    "files_truncated": False, "diff": diff or "", "diff_truncated": truncated,
+  }
+
+
+def restore_saved_changes(name: str, repo: Path = PLATFORM_REPO) -> RestoreResult:
+  """Put a saved set back on top of the running code, which stays installed.
+
+  Like an update's merge, with the saved set as the local side: its units
+  come back as labelled commits on the served tip, and pull requests that
+  merged since it was saved retire their unchanged copies
+  (``app_git.set_aside_merged_work``, never ``owner-choice:local``). Live
+  uncommitted edits are carried and come back uncommitted. The upstream
+  marker does not move. A conflict parks for the update resolver with
+  ``restore`` in its record (``_finish_parked_restore``). The saved set is
+  kept either way, until the owner deletes it.
+  """
+  with _local_changes_lock(repo):
+    saved = _saved_commit(repo, name)
+    local = _local_branch(repo)
+    _reattach_detached_head(repo, local)
+    try:
+      try:
+        carried = _carry_working_edits(repo, local)
+        _write_reconcile_pre(carried.pre)
+      except Exception as exc:
+        _clear_reconcile_pre()
+        log.warning("platform: restoring %s stopped: %r", name, exc)
+        raise PlatformUpdateError("local_changes_checkout_refused") from exc
+      outcome = _restore_onto_served(repo, local, name, saved, carried)
+    finally:
+      _restore_working_edits(repo, local)
+    if outcome["state"] == "restored":
+      # What the checkout holds once the carried edits are unwound.
+      outcome["activation"] = _activation_after(
+        repo, _rev(repo, local), recorded_upstream_sha(repo),
+      )
+    return outcome
+
+
+def _restore_onto_served(
+  repo: Path, local: str, name: str, saved: str, carried: _Carried,
+) -> RestoreResult:
+  target = carried.served
+  try:
+    merged = _final_tree_merge(repo, saved, target)
+    units = _saved_units(repo, saved, target, merged)
+    counts = {
+      "restored": sum(unit["state"] != "included" for unit in units),
+      "included": sum(unit["state"] == "included" for unit in units),
+    }
+    if merged.status == "clean" and merged.merged_tree_oid == _commit_tree_oid(repo, target):
+      _clear_reconcile_pre()
+      return RestoreResult(state="included", conflict_paths=[], activation=None, **counts)
+    outcome = _merged_candidate(
+      repo, carried, target, merged, right=target,
+      base=merged.merge_base_oid or _git("merge-base", saved, target, repo=repo).stdout.strip(),
+      reconciliation=merged.reconciliation, source=saved,
+    )
+    if isinstance(outcome, ReconcileResult):
+      _write_conflict_flag(target, outcome.conflict_paths, overlay={
+        **(outcome.overlay or {}), "restore": name, "saved": saved, "live": target,
+      })
+      return RestoreResult(
+        state="conflict", conflict_paths=outcome.conflict_paths, activation=None, **counts,
+      )
+    result = _finalize_update(
+      repo, local, pre=carried.pre, tip=outcome.tip, target=target, release=None,
+      progress=None, reconciliation=outcome.reconciliation, overlay=None,
+    )
+  except Exception as exc:
+    log.warning("platform: restoring %s stopped: %r", name, exc)
+    CONFLICT_FLAG.unlink(missing_ok=True)
+    if _settle_failed_transition(repo, carried.pre) and _rev(repo, local) == carried.pre:
+      raise PlatformUpdateError("local_changes_checkout_refused") from exc
+    raise PlatformUpdateError("restore_incomplete") from exc
+  if result.status == "rolled_back":
+    log.warning("platform: restoring %s rolled back: %s", name, result.error)
+    ROLLED_BACK_FLAG.unlink(missing_ok=True)
+    raise PlatformUpdateError("restore_rolled_back")
+  if result.status != "updated":
+    raise PlatformUpdateError("restore_incomplete")
+  return RestoreResult(state="restored", conflict_paths=[], activation=None, **counts)
+
+
+def _finish_parked_restore(
+  repo: Path, flag: dict, parked: dict, answer: str,
+  keep_candidate: Callable[[], None],
+  progress: Callable[[PlatformUpdatePhase], None] | None,
+) -> tuple[str, str | None]:
+  """Finish a parked restore on the live checkout, with the answer read
+  under the caller's lock (``_continue_parked_resolution``).
+
+  The answer, labelled with the saved set's units, is merged onto whatever
+  is served now exactly as the restore merged the saved set: live commits
+  made since it parked stay, live edits come back uncommitted, and nothing
+  installs a release or moves the upstream marker.
+  """
+  local = _local_branch(repo)
+  live = str(parked.get("live") or parked.get("served") or "")
+  if parked.get("stage") == "working":
+    committed = str(parked.get("right") or "")
+    resolved_working = (
+      _working_overlay_commit(repo, committed, answer), str(parked.get("pre")),
+    )
+  else:
+    committed = _net_overlay_commit(repo, live, answer, str(parked.get("saved") or ""))
+    resolved_working = None
+  _reattach_detached_head(repo, local)
+  carried = _carry_working_edits(repo, local)
+  try:
+    keep_candidate()  # A fresh conflict re-parks the candidate.
+    merged = replace(
+      app_git.merge_refs(repo, committed, carried.served, merge_base=live),
+      local_oid=committed,
+    )
+    outcome = _merged_candidate(
+      repo, carried, carried.served, merged, right=carried.served, base=live,
+      reconciliation=app_git.ReconciliationReceipt(),
+      resolved_working=resolved_working, source=committed,
+    )
+    if isinstance(outcome, ReconcileResult):
+      _write_conflict_flag(
+        carried.served, outcome.conflict_paths, flag.get("chat_id"),
+        overlay={
+          **(outcome.overlay or {}), "restore": parked["restore"],
+          "saved": committed, "live": carried.served,
+        },
+      )
+      return outcome.status, None
+    result = _finalize_update(
+      repo, local, pre=carried.pre, tip=outcome.tip, target=carried.served,
+      release=None, progress=progress, reconciliation=outcome.reconciliation,
+      overlay=None, keep_candidate=keep_candidate,
+    )
+  finally:
+    _restore_working_edits(repo, local)
+  if result.status == "rolled_back":
+    # Nothing was updated, so Settings has no failed update to repair; the
+    # saved set is kept to restore again.
+    ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  if result.status != "updated":
+    return result.status, result.error
+  release = recorded_upstream_sha(repo)
+  if flag.get("chat_id"):
+    _atomic_write_text(_completed_resolver_path(repo), json.dumps({
+      "target": release, "chat_id": flag["chat_id"],
+    }))
+  _record_update_activation(repo, _rev(repo, local), release)
+  return result.status, None
+
+
+def delete_saved_changes(name: str, repo: Path = PLATFORM_REPO) -> None:
+  """Delete one saved set for good. Refused while a restore of it is parked."""
+  with contextlib.ExitStack() as held:
+    try:
+      held.enter_context(_reconcile_flock(blocking=False))
+    except PlatformUpdateError as exc:
+      raise PlatformUpdateError("local_changes_busy") from exc
+    saved = _saved_commit(repo, name)
+    if ((_read_conflict_flag() or {}).get("overlay") or {}).get("restore") == name:
+      raise PlatformUpdateError("saved_changes_in_use")
+    _git("update-ref", "-d", f"{_SET_ASIDE_PREFIX}/{name}", saved, repo=repo)
+
+
 _UPDATE_STALL_HOURS = 6.0
 STALL_NOTIFIED_PATH = Path("/data/.platform-stall-notified")
 
@@ -6904,6 +7406,7 @@ def _read_platform_status(
   if conflict:
     flag = _read_conflict_flag() or {}
     paths = flag.get("paths") or _unmerged_paths(repo)
+    restoring = (flag.get("overlay") or {}).get("restore")
     return PlatformStatus(
       state=PlatformUpdateState.CONFLICT.value, available=False,
       needs_restart=restart_needed, activation=activation,
@@ -6920,13 +7423,15 @@ def _read_platform_status(
       upstream_checked_at=upstream_checked_at,
       seed_required=False,
       conflict_paths=paths, conflict_chat_id=flag.get("chat_id"),
-      newer_updates_available=newer_available,
+      # A restore installs no release, so none can be newer than it.
+      newer_updates_available=newer_available and not restoring,
       rollback_target_sha=None, rollback_error=None,
       recovery_refs=recovery_refs,
       unfinished_update=pending,
       local_overlay=local_overlay_summary(repo, local=local, target=target),
       restart_blocker=blocker,
       release_channel=release_channel,
+      restoring=restoring,
       )
 
   # A freshly published GHCR revision may not yet be in this clone's object
@@ -6977,6 +7482,7 @@ def _read_platform_status(
     local_overlay=local_overlay_summary(repo, local=local, target=target),
     restart_blocker=blocker,
     release_channel=release_channel,
+    restoring=None,
   )
 
 
@@ -7609,6 +8115,8 @@ def _overlay_finish_id(flag: dict, parked: dict, answer: str) -> str:
       "live", "worktree", "image_digest",
     )),
     "replay" if parked.get("replay") else "", answer,
+    # Only a restore adds its saved commit, so an update's id stays as it was.
+    *([str(parked.get("saved") or "")] if parked.get("restore") else []),
   ])
   return hashlib.sha256(material.encode()).hexdigest()
 
@@ -8258,6 +8766,24 @@ def _platform_conflict_resolver_message(
         "request a restart so the server loads the merged edits."
       )
     )
+  if overlay and overlay.get("restore"):
+    return (
+      "The owner is restoring saved changes onto the Möbius it runs now, and "
+      "both changed these paths: " + files + ". The running platform is "
+      "untouched, and the saved changes stay saved whatever happens here. In "
+      "the commands below, local is the saved changes and incoming is the "
+      "running code.\n\n"
+      f"Resolve the marked files in `{overlay.get('worktree')}`, keeping both "
+      "the running code and the intent of the saved changes.\n\n"
+      + review + "Stage the resolved files, then "
+      + _overlay_finish_instructions(str(overlay.get("target") or target_sha))
+      + "It puts your answer on the live checkout with the normal build and "
+      "import checks; no update is installed. If `result` is `conflict`, "
+      "newer live edits overlap your answer; re-read the CURRENT unmerged "
+      "paths and fresh markers in the candidate, then resolve and finish "
+      "again. When it is `updated`, request a restart so the server loads the "
+      "restored changes."
+    )
   if overlay and overlay.get("mode") == "net":
     opening = (
       "The platform update compared the final local source with the reviewed "
@@ -8381,7 +8907,8 @@ async def spawn_platform_conflict_chat(
   from app.chat_writer import create_chat
   from app.push import notify_owner
 
-  title = "Resolve platform update conflict"
+  restoring = bool((overlay or {}).get("restore"))
+  title = "Restore saved changes" if restoring else "Resolve platform update conflict"
   owner = db.query(models.Owner).first()
   if owner is None:
     return None
@@ -8413,8 +8940,12 @@ async def spawn_platform_conflict_chat(
   finally:
     try:
       notify_owner(
-        db, owner.id, title="Platform update needs conflict resolution",
-        body="The platform update conflicts with local edits. Opened a chat to resolve it.",
+        db, owner.id,
+        title="Restoring your saved changes" if restoring
+        else "Platform update needs conflict resolution",
+        body="Your saved changes overlap the running code. Opened a chat to resolve it."
+        if restoring else
+        "The platform update conflicts with local edits. Opened a chat to resolve it.",
         source_type="platform_conflict", source_id=chat_id,
         target=f"/shell/?chat={chat_id}",
       )
