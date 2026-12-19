@@ -7,16 +7,18 @@
    and name, and Settings at its end), so New chat sits where it does in the Möbius sidebar. */
 import { useContext, useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
+import X from 'lucide-react/dist/esm/icons/x.mjs'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
 import './ProjectNav.css'
 
 // One row: icon, label and a quiet count at its end. A row that opens a
-// window (`popup: 'dialog'`) says so to assistive tech.
+// window (`popup: 'dialog'`) says so to assistive tech. A row with `onClose`
+// (an open item on a phone) has a close button at its end.
 function NavRow({ item }) {
-  const { label, Icon, current, end, onClick, disabled, popup, className = '' } = item
-  return (
+  const { label, Icon, current, end, onClick, onClose, disabled, popup, className = '' } = item
+  const row = (
     <button
       type="button"
       className={`drawer__item project-nav__row${className ? ` ${className}` : ''}${current ? ' drawer__item--active' : ''}`}
@@ -29,6 +31,15 @@ function NavRow({ item }) {
       <span className="drawer__item-text">{label}</span>
       {end != null && end !== '' && <span className="drawer__item-count">{end}</span>}
     </button>
+  )
+  if (!onClose) return row
+  return (
+    <div className="drawer__row">
+      {row}
+      <button type="button" className="project-nav__close" aria-label={`Close ${label}`} title="Close" onClick={onClose}>
+        <X width={16} height={16} aria-hidden="true" />
+      </button>
+    </div>
   )
 }
 
@@ -43,7 +54,7 @@ export default function ProjectNav({
   headerAction = null,
   // The bottom row, where the Möbius sidebar keeps Settings.
   footer = null,
-  // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
+  // Rows at the top: [{ id, label, Icon, current, end, onClick, onClose, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
   artifacts = null,
@@ -66,7 +77,9 @@ export default function ProjectNav({
   const overlayOpen = !!overlay?.open
   useEffect(() => {
     if (!overlayOpen) return undefined
-    const onKey = event => { if (event.key === 'Escape') onCloseRef.current?.() }
+    // An Escape something in front already used (the finder's search, a
+    // dialog) closes only that.
+    const onKey = event => { if (event.key === 'Escape' && !event.defaultPrevented) onCloseRef.current?.() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [overlayOpen])

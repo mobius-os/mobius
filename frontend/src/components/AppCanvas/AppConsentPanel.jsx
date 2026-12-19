@@ -9,6 +9,7 @@ import { api } from '../../api/client.js'
 import { appQueries } from '../../hooks/queries.js'
 import AppIcon from '../AppIcon.jsx'
 import AppConsentAgents from './AppConsentAgents.jsx'
+import Button from '../ui/Button.jsx'
 import './AppConsentPanel.css'
 
 export default function AppConsentPanel({ appId, appName, request }) {
@@ -54,7 +55,7 @@ export default function AppConsentPanel({ appId, appName, request }) {
       <h2 className="app-consent__title">Access not granted</h2>
       <p className="app-consent__detail">{name} stays closed until you review and allow the access it requests. No changes were made.</p>
       <div className="app-consent__actions">
-        <button type="button" className="app-consent__btn app-consent__btn--primary" onClick={() => setDeclined(false)}>Review access</button>
+        <Button size="lg" className="app-consent__btn" onClick={() => setDeclined(false)}>Review access</Button>
       </div>
     </section></div>
   }
@@ -85,8 +86,8 @@ export default function AppConsentPanel({ appId, appName, request }) {
     <p className="app-consent__meta">{request?.baseline}</p>
     {error && <p className="app-consent__error" role="alert">{error}</p>}
     <div className="app-consent__actions">
-      <button type="button" className="app-consent__btn" onClick={() => setDeclined(true)} disabled={busy}>Not now</button>
-      <button type="button" className="app-consent__btn app-consent__btn--primary" onClick={allow} disabled={busy}>{busy ? 'Saving…' : 'Allow access'}</button>
+      <Button variant="outline" size="lg" className="app-consent__btn" onClick={() => setDeclined(true)} disabled={busy}>Not now</Button>
+      <Button size="lg" className="app-consent__btn" onClick={allow} disabled={busy}>{busy ? 'Saving…' : 'Allow access'}</Button>
     </div>
   </section></div>
 }

@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 
 export default function useModelSelectionPopover(
   modelSelectionRequest,
   composerInputRef,
 ) {
-  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState(null)
+  const setOpen = useCallback(open => setMode(open ? 'menu' : null), [])
   const wasInputFocusedRef = useRef(false)
   const handledRequestRef = useRef(modelSelectionRequest)
 
@@ -15,8 +16,8 @@ export default function useModelSelectionPopover(
     }
     handledRequestRef.current = modelSelectionRequest
     wasInputFocusedRef.current = document.activeElement === composerInputRef?.current
-    setOpen(true)
+    setMode('model')
   }, [composerInputRef, modelSelectionRequest])
 
-  return { open, setOpen, wasInputFocusedRef }
+  return { open: mode !== null, selectingModel: mode === 'model', setOpen, wasInputFocusedRef }
 }

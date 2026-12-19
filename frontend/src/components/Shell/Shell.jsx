@@ -76,6 +76,7 @@ import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/pr
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -1736,8 +1737,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   const [projectRenameId, setProjectRenameId] = useState(null)
   const [projectChatMeta, setProjectChatMeta] = useState({})
   // { projectId, tab, key }: the shell asking a project to show one of its
-  // own tabs ('chat:<id>' or 'artifact:<id>'), until the project takes it.
+  // own tabs ('chat:<id>' or 'artifact:<id>').
   const [projectTabRequest, setProjectTabRequest] = useState(null)
+  // A request is met once: its project shows it and lets it go, so closing
+  // what it opened and reopening the project returns to the saved place.
+  const handledProjectTabRequest = useCallback(request => {
+    setProjectTabRequest(current => settleTabRequest(current, request))
+  }, [])
   const projectChatLookup = useMemo(() => {
     const next = { ...projectChatMeta }
     for (const project of projects) {
@@ -5987,6 +5993,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
+                    onTabRequestHandled={handledProjectTabRequest}
                   />
                 ) : (
                   <ProjectWorkspace
@@ -6009,10 +6016,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                       paneId: paned?.paneId ?? null,
                     })}
                     requestedTab={String(projectTabRequest?.projectId) === String(project.id) ? projectTabRequest : null}
-                    onRequestedTabHandled={key => setProjectTabRequest(current => (current?.key === key ? null : current))}
                     visible={visible}
                     inFront={covering}
                     onBack={backToProjects}
+                    onTabRequestHandled={handledProjectTabRequest}
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
                     onRenameEnd={() => setProjectRenameId(null)}

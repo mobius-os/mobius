@@ -48,6 +48,12 @@ export default function MarkerCard({ icon, title, subtitle, children, defaultOpe
             setOpen(o => !o)
           }}
           aria-expanded={open}
+          // After a mouse or touch press the focus ring stays off (the browser
+          // would light it on the next Shift); Tab, or leaving the button,
+          // returns to keyboard behaviour.
+          onPointerDown={e => { e.currentTarget.dataset.pointer = '' }}
+          onKeyDown={e => { if (e.key === 'Tab') delete e.currentTarget.dataset.pointer }}
+          onBlur={e => { delete e.currentTarget.dataset.pointer }}
         >
           {label}
         </button>

@@ -862,13 +862,15 @@ test('leaving a project in Standard settles its typing, and a chat request opens
   // (projectTextSave keepTypingUntilSaved). All projects waits for a pending
   // save and asks before leaving typing that can't save, unless another
   // navigation overtook it (lettingGoOfTyping; both tested there).
-  assert.match(workspaceSource, /onAllProjects=\{onBack \? fromDrawer\(leaveProject\) : null\}/)
+  assert.match(workspaceSource, /onAllProjects=\{onBack \? leaveProject : null\}/)
   // A tab closed without saving lets its edit go before the Finder closes.
   assert.match(workspaceSource, /\(filesIn \|\| activeFile \|\| filePaths\.length > 0 \|\| unsavedFiles\.size > 0\) && \(/)
-  // The project reports a requested tab taken; the shell then drops that
-  // request, so a later plain entry opens the project fresh, not on that chat.
-  assert.match(workspaceSource, /openTab\(requestedTab\.tab\)\s*onRequestedTabHandled\?\.\(requestedTab\.key\)/)
-  assert.match(shellSource, /onRequestedTabHandled=\{key => setProjectTabRequest\(current => \(current\?\.key === key \? null : current\)\)\}/)
+  // The project reports a requested tab shown; the shell then drops that
+  // request (settleTabRequest), so a later plain entry returns to the
+  // project's own place, not to that chat.
+  assert.match(workspaceSource, /showTab\(requestedTab\.tab\)\s*onTabRequestHandled\?\.\(requestedTab\)/)
+  assert.match(shellSource, /setProjectTabRequest\(current => settleTabRequest\(current, request\)\)/)
+  assert.equal(shellSource.match(/onTabRequestHandled=\{handledProjectTabRequest\}/g)?.length, 2)
 })
 
 // Prop names of the first `<PaneChatView ... />` element in `source`.
@@ -926,11 +928,11 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
 
 test('only the focused project opens on a chat, and it does so without taking focus', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
   // A project merely visible beside a focused pane (a restored split) waits.
+  // What the project does with `inFront` (an unfocused project waits, a
+  // focused empty one opens its chat as its own item, a restored one whose
+  // last item closes starts nothing) is mounted in projectPhoneWorkspace.test.js.
   assert.match(shellSource, /inFront=\{covering\}/)
-  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current \|\| tabs\.length/)
-  assert.match(workspaceSource, /const chat = await onStartChat\?\.\(\)[^]*?openTab\(`chat:\$\{chat\.id\}`\)/)
   // The starting chat opens as the project's own tab: no navigation, no focus.
   assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
   const start = shellSource.indexOf('async function projectStartingChat(')
