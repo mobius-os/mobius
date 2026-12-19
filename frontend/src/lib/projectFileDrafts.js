@@ -19,6 +19,13 @@
 // could lose another tab's write made in between; a record only its writer
 // writes cannot be.
 //
+// The one change a record takes in place is a rename of its file (`move`):
+// the path it names. Every record is written with room for that (`room`,
+// spaces enough for a path of `PATH_ROOM`), so a rename rewrites it at the
+// same size, which a full storage still accepts: the record goes to its new
+// path whole, or (should even that fail) stays where it was, and is never
+// removed for it.
+//
 // Whose: each draft belongs to the sign-in it was typed under (`session`).
 // An editor stops writing once that sign-in ends or changes, and only that
 // sign-in's drafts are offered back. The owner's storage keeps them across
@@ -45,6 +52,8 @@ export const KEPT_FILE_DRAFT_PREFIX = 'draft:project-file:'
 export const MAX_KEPT_DRAFTS = 20
 export const MAX_KEPT_CHARS = 1_000_000
 export const KEPT_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
+// The longest path (as stored) a record keeps room for.
+export const PATH_ROOM = 1024
 
 function draftStorage() {
   if (isEphemeralAuth()) {
@@ -156,6 +165,24 @@ function put(storage, key, draft) {
   try { storage.setItem(key, JSON.stringify(draft)); return true } catch { return false }
 }
 
+// A new record, with room for its path to change (`PATH_ROOM`).
+function withRoom(draft) {
+  return { ...draft, room: ' '.repeat(Math.max(0, PATH_ROOM - JSON.stringify(draft.path).length)) }
+}
+
+// The record at `key`, renamed from `from` to `to`, rewritten at the size it
+// has, out of its own room. Another writer's record never changes but by a
+// rename, so rewriting it takes nothing that writer keeps.
+function renameRecord(storage, key, from, to) {
+  let text = null
+  let kept = null
+  try { text = storage.getItem(key); kept = JSON.parse(text) } catch { /* unreadable */ }
+  if (!isDraft(kept) || !isAtOrUnder(kept.path, from)) return
+  const renamed = { ...kept, path: movedPath(kept.path, from, to), room: '' }
+  renamed.room = ' '.repeat(Math.max(0, text.length - JSON.stringify(renamed).length))
+  put(storage, key, renamed)
+}
+
 let writers = 0
 const newWriter = () => `${Math.random().toString(36).slice(2, 10)}-${(writers += 1)}`
 
@@ -195,9 +222,11 @@ export function keptFileDraft(scope, path, { storage = draftStorage(), session =
  * `discard(path)` forgets that file's typing at once, before the editor
  * holding it goes, so its last write cannot keep what the owner discarded.
  * `move(from, to)` carries the copies kept of a moved file or folder to its
- * new path at once, before the typing is noted there: each stays the copy a
- * new version replaces only once written, so a rename never leaves the file
- * without one, and is found under the new path meanwhile.
+ * new path at once, before the typing is noted there, this editor's and any
+ * kept before: each is rewritten in place at its own size (`PATH_ROOM`), so
+ * a full storage still takes it, and stays the copy a new version replaces
+ * only once written. A rename never leaves the file without one, and it is
+ * found under the new path rather than the old one.
  */
 export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
   const writer = newWriter()
@@ -214,21 +243,23 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
     note(unsaved) { noted = unsaved },
     adopt(path, version) { adopted.set(path, version.key) },
     move(from, to) {
-      const moving = [...new Set([...written.keys(), ...adopted.keys()])].filter(path => isAtOrUnder(path, from))
       noted = Object.fromEntries(Object.entries(noted).map(([path, draft]) => [movedPath(path, from, to), draft]))
-      if (!moving.length) return
+      // Every record of this source and sign-in kept under the moved file
+      // or folder goes along: this editor's, and any kept before (another
+      // visit's, not reopened yet). Each keeps its key and size.
       const store = own && session() === own ? storage() : null
-      // The record keeps its key and size: only the path it names changes.
-      const relabel = key => {
-        let kept = null
-        try { kept = JSON.parse(store.getItem(key)) } catch { /* unreadable */ }
-        if (isDraft(kept) && isAtOrUnder(kept.path, from)) put(store, key, { ...kept, path: movedPath(kept.path, from, to) })
+      if (store) {
+        for (const { key, draft } of records(store)) {
+          if (draft?.scope === scope && draft.session === own && isAtOrUnder(draft.path, from)) {
+            renameRecord(store, key, from, to)
+          }
+        }
       }
+      const moving = [...new Set([...written.keys(), ...adopted.keys()])].filter(path => isAtOrUnder(path, from))
       for (const path of moving) {
         const next = movedPath(path, from, to)
         const mine = written.get(path)
         const kept = adopted.get(path)
-        if (store) [mine?.key, kept].filter(Boolean).forEach(relabel)
         written.delete(path)
         adopted.delete(path)
         if (mine) written.set(next, mine)
@@ -266,7 +297,7 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
         const replaced = new Set(earlier(path))
         const others = standing.filter(kept => !replaced.has(kept.key))
         const { key, ...draft } = version
-        if (!fits([...others, version]) || !put(store, key, draft)) return
+        if (!fits([...others, version]) || !put(store, key, withRoom(draft))) return
         remove(store, [...replaced])
         standing = [...others, version]
         written.set(path, { draft: typing, key })

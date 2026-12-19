@@ -21,6 +21,7 @@ import {
   keptFileDraft,
   reopenFileDraft,
   reopenKeptDraft,
+  PATH_ROOM,
 } from '../projectFileDrafts.js'
 import { clearOwnerDraftStorage } from '../ownerDraftStorage.js'
 
@@ -187,7 +188,8 @@ test('kept drafts are bounded by count, size and age, and what is kept stays', t
 
 test('a full browser storage keeps the drafts it holds and refuses a newer one that does not fit', t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-  const storage = memoryStorage({ limit: 500 })
+  // Room for one record (and the room it keeps for its path) only.
+  const storage = memoryStorage({ limit: 500 + PATH_ROOM })
   const older = keeperFor('project-1', storage)
   older.note({ 'old.md': draft('o'.repeat(120)) })
   older.flush()
@@ -220,7 +222,7 @@ test('a replacement a full storage refuses keeps the earlier copy, even while an
 })
 
 test('a draft too large for the storage left leaves what was kept before', () => {
-  const storage = memoryStorage({ limit: 400 })
+  const storage = memoryStorage({ limit: 400 + PATH_ROOM })
   const before = keeperFor('project-1', storage)
   before.note({ 'a.md': draft('kept') })
   before.flush()
@@ -456,7 +458,7 @@ test('a full storage that takes one file’s new version but not another’s kee
   keeper.flush()
   // Full now, but for a little room: enough for the small file's new version
   // beside its earlier copy, never for the big file's new version.
-  storage.limit = storage.used() + 400
+  storage.limit = storage.used() + 400 + PATH_ROOM
   t.mock.timers.tick(1_000)
   keeper.note({ 'small.md': draft('v1\nsm\n'), 'big.md': draft(`v1\n${'b'.repeat(5_000)}\n`) })
   keeper.flush()
@@ -641,4 +643,41 @@ test('a renamed file reopened from storage moves its reopened copy too', () => {
   renameWithTyping(keeper, 'a.md', 'b.md', draft('x'.repeat(MAX_KEPT_CHARS)))
   assert.equal(keptIn(storage, 'project-1', 'b.md').content, 'kept')
   assert.equal(stored(storage).length, 1)
+})
+
+test('a rename at a full storage still carries the kept copy to a longer name, and leaves nothing under the old one', () => {
+  const storage = memoryStorage()
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'a.md': draft('kept before') })
+  keeper.flush()
+  // Full to the last character: only a rewrite at the same size fits.
+  storage.limit = storage.used()
+  const longer = `notes/${'a-much-longer-name-'.repeat(20)}.md`
+  renameWithTyping(keeper, 'a.md', longer, draft('x'.repeat(5_000)))
+  assert.equal(keptIn(storage, 'project-1', longer).content, 'kept before')
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  // A new file at the old name, holding the same text, is offered nothing.
+  assert.equal(reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }), null)
+  const reopened = reopenFileDraft('project-1', longer, { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' })
+  assert.equal(reopened.reopened.content, 'kept before')
+})
+
+test('a folder moved before its kept drafts were reopened takes them along', () => {
+  const storage = memoryStorage()
+  const earlier = keeperFor('project-1', storage)
+  earlier.note({ 'notes/a.md': draft('a kept'), 'notes/b.md': draft('b kept'), 'other.md': draft('other kept') })
+  earlier.flush()
+  // Another visit, which reopened none of them, sees the folder move.
+  const keeper = keeperFor('project-1', storage)
+  keeper.move('notes', 'docs')
+  assert.equal(keptIn(storage, 'project-1', 'docs/a.md').content, 'a kept')
+  assert.equal(keptIn(storage, 'project-1', 'docs/b.md').content, 'b kept')
+  assert.equal(keptIn(storage, 'project-1', 'notes/a.md'), null)
+  assert.equal(keptIn(storage, 'project-1', 'other.md').content, 'other kept')
+  // Another project's drafts at the same path stay where they are.
+  const elsewhere = keeperFor('project-2', storage)
+  elsewhere.note({ 'notes/a.md': draft('elsewhere') })
+  elsewhere.flush()
+  keeper.move('notes', 'docs2')
+  assert.equal(keptIn(storage, 'project-2', 'notes/a.md').content, 'elsewhere')
 })
