@@ -125,6 +125,24 @@
 .project-nav__row:disabled { opacity: .5; cursor: default; }
 .project-nav__row .drawer__item-count { font-size: 12px; }
 .project-nav__group { display: flex; flex-direction: column; gap: 1px; margin-top: 10px; }
+/* An open item on a phone: its row (the Möbius sidebar's .drawer__row), and
+   a close button the row's height. */
+.project-nav .project-nav__close {
+  flex: 0 0 auto;
+  width: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  color: var(--muted);
+  background: transparent;
+  height: 100%;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .project-nav__close:hover { color: var(--text); background: var(--surface); }
+}
 
 /* Artifacts: the Möbius sidebar's Apps carousel (Drawer.css .drawer__apps-card,
    ui/IconStrip.css). */
