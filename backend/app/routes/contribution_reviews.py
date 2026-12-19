@@ -52,7 +52,7 @@ from app.github_connection import _github_connection_transaction
 router = APIRouter(tags=["contribution-reviews"])
 _log = logging.getLogger(__name__)
 APP_PREFIX = "/api/github/contributions"
-SCOPE = {"correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt"}
+SCOPE = set(reviews.REVIEW_SCOPE)
 # request_review_now: Contribute's Request review button. Retire the key once the Store's minimum Möbius includes
 # the release that added it, because the app then no longer needs to ask whether this platform has the route.
 # owner_confirm: the shell can confirm an action for an app (window.mobius.ownerGrant). The older owner_grant
@@ -167,6 +167,46 @@ class ReviewOutcome(PullIdentity):
     if self.blocked and (self.state != "needs_you" or self.publish):
       raise ValueError("blocked names why a review could not finish: send it as needs_you without publish.")
     return self
+
+
+class IndependentReviewOutcome(ReviewOutcome):
+  """A reviewer child's evidence: a wrong shape is named, never silently dropped.
+
+  Extras are kept so the route can refuse them once it knows the target (see
+  ``independent_unknown_keys``): echoing that target's own fields stays valid.
+  """
+  model_config = ConfigDict(extra="allow")
+
+  @field_validator("scope", mode="before")
+  @classmethod
+  def scope_is_the_six_names(cls, value):
+    expected = json.dumps(list(reviews.REVIEW_SCOPE))
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+      raise ValueError(f"scope must be a flat list of review-area names, not {type(value).__name__}: {expected}.")
+    unknown = [name for name in value if name not in SCOPE]
+    if unknown:
+      raise ValueError(f"scope has unknown names {unknown}; use only {expected}.")
+    return value
+
+
+def independent_unknown_keys(body, target) -> list[str]:
+  """Keys that are neither evidence fields nor an echo of the exact target."""
+  return sorted(set(body.model_extra or {}) - set(target))
+
+
+def independent_all_clear_gaps(body) -> list[str]:
+  """Why this all_clear is not full-diff, tested evidence; empty when it is."""
+  expected = json.dumps(list(reviews.REVIEW_SCOPE))
+  gaps = []
+  if not body.scope:
+    gaps.append(f"scope is empty; an all_clear lists all six areas: {expected}")
+  elif set(body.scope) != SCOPE:
+    gaps.append(f"scope is missing {sorted(SCOPE - set(body.scope))}; an all_clear lists all six: {expected}")
+  if body.tests_passed is not True:
+    gaps.append("tests_passed must be the JSON boolean true (failed or unclear tests mean needs_you)")
+  if not body.tests.strip():
+    gaps.append("tests must be one non-empty string naming the checks run and their evidence")
+  return gaps
 
 
 def _row(db, app_id, run_id, principal):
@@ -2091,6 +2131,78 @@ def _target(row, body):
   return target
 
 
+def _private_review_target(row, body):
+  """The action target, or the exact revision taken up for private review only."""
+  original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+  private = reviews.review_only_target(row, original) if original else None
+  if private is not None and private["head_sha"] == body.head_sha:
+    return private
+  return _target(row, body)
+
+
+@router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/review-only-revision",
+             dependencies=[Depends(reject_cross_site)])
+async def take_up_review_only_revision(app_id: int | None, run_id: str, body: SelectedPR,
+                                       db: Session = Depends(get_db),
+                                       principal: Principal = Depends(get_agent_run_principal)):
+  """Let the owning chat take up one changed PR version for private review only.
+
+  This does not amend the selected target, create a repair successor, or grant
+  any public action. Old findings and receipts stay attached to their heads.
+  """
+  row = _row(db, app_id, run_id, principal)
+  _parent(db, row, principal)
+
+  def current_item():
+    """The selected item and its outcome, refused while a public attempt is unresolved."""
+    if row.mode != "review_fix_merge":
+      raise HTTPException(403, "Only a scoped review (Review, fix & merge) may take up a changed revision.")
+    original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+    if original is None or original["base_ref"] != body.base_ref:
+      raise HTTPException(409, "Only one selected PR and its selected target branch may be refreshed.")
+    previous = (row.outcomes_json or {}).get(reviews.key(original), {})
+    if (_merge_attempted(previous) or reviews.ready_pending(previous)
+        or (previous.get("public_review") or {}).get("state") in {"posting", "unknown"}
+        or (previous.get("verdict_proposal") or {}).get("state") in {"posting", "unknown"}
+        or any(a.get("state") in {"pushing", "push_unknown"}
+               for a in previous.get("repair_attempts", []))):
+      raise HTTPException(409, "Reconcile this item's public attempt before taking up another revision.")
+    if body.head_sha == reviews.effective_target(row, original)["head_sha"]:
+      raise HTTPException(409, "This is already the selected or receipted successor head.")
+    return original, previous
+
+  async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
+    db.refresh(row)
+    original, _ = current_item()
+    # GitHub reads stay outside the conversation lock, which Stop also takes.
+    cwd = Path(get_settings().data_dir) / "platform"
+    _, pull = await asyncio.to_thread(reviews.moved_pull, _gh, cwd, original)  # unsettled: read-only (GitHub observation; no mutation)
+    live_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, original["repo"], original["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+    if pull.get("head", {}).get("sha") != body.head_sha or live_base != body.base_sha:
+      raise HTTPException(409, "The requested head and base are not the current PR revision. Refresh them.")
+    async with chat_queue.get_transition_lock(row.chat_id):
+      db.refresh(row)
+      _parent(db, row, principal)
+      original, previous = current_item()
+      revision = {"head_sha": body.head_sha, "base_sha": body.base_sha}
+      if previous.get("review_only_revision") == revision:
+        return {"run": _run_view(db, row)}
+      history = list(previous.get("review_only_history", []))
+      if previous.get("review_only_revision"):
+        history.append(previous["review_only_revision"])
+      reviews.save_outcome(db, row, reviews.key(original), {**previous,
+        "review_only_revision": revision, "review_only_history": history}, expected=previous)
+      return {"run": _run_view(db, row)}
+
+
+@router.post("/api/github/review-runs/{run_id}/review-only-revision",
+             dependencies=[Depends(reject_cross_site)])
+async def core_take_up_review_only_revision(run_id: str, body: SelectedPR,
+                                            db: Session = Depends(get_db),
+                                            principal: Principal = Depends(get_agent_run_principal)):
+  return await take_up_review_only_revision(None, run_id, body, db, principal)
+
+
 def _assert_independent_reviewer(row, child, target):
   # Trusted execution is the current delegation contract. Read-only is this
   # server-created task's instruction, not a retired execution permission mode.
@@ -2103,10 +2215,18 @@ def _assert_independent_reviewer(row, child, target):
     if s.get("delegation_id") == child.id and s.get("head_sha") == target["head_sha"]
     and s.get("base_sha") == target["base_sha"]), None)
   if step is None:
+    earlier = next((s for s in previous.get("reviewer_steps", [])
+      if s.get("delegation_id") == child.id and s.get("head_sha") == target["head_sha"]), None)
+    if earlier is not None and earlier.get("base_sha") != target["base_sha"]:
+      # The base advanced after this reviewer started, and only a fresh
+      # reviewer may judge the new base; say so instead of a bare refusal.
+      raise HTTPException(403, f"The target branch moved to {target['base_sha']} after this reviewer started "
+        f"on base {earlier.get('base_sha')}, so this reviewer can no longer record evidence. Do not retry or "
+        "rename the base: return your findings to the owning parent conversation, which calls /reviewers "
+        "again to start a fresh reviewer for the new base.")
     raise HTTPException(403, "Only the server-registered independent reviewer for this exact head and base may record evidence.")
   frozen = row.options_json or {}
-  expected_prompt = hashlib.sha256(reviews.independent_brief(row, target).encode("utf-8")).hexdigest()
-  if (child.prompt_sha256 != expected_prompt or child.provider != frozen.get("provider")
+  if (child.prompt_sha256 not in reviews.independent_brief_digests(row, target) or child.provider != frozen.get("provider")
       or child.model != frozen.get("model") or child.effort != frozen.get("reasoning_effort")
       or any(step.get(k) != getattr(child, k) for k in ("prompt_sha256", "provider", "model", "effort"))):
     raise HTTPException(409, "This child does not match the run-frozen independent review prompt and model.")
@@ -2142,7 +2262,7 @@ def _reviewer_root_allows_evidence(db, child):
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/independent-reviews",
              dependencies=[Depends(reject_cross_site)])
-async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcome,
+async def independent_review(app_id: int | None, run_id: str, body: IndependentReviewOutcome,
                              db: Session = Depends(get_db),
                              principal: Principal = Depends(get_agent_run_principal)):
   row = _row(db, app_id, run_id, principal)
@@ -2154,12 +2274,19 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
     db.refresh(row)
     if _review_stop_requested(row):
       raise HTTPException(409, "This review was stopped. No new evidence admitted.")
-    target = _target(row, body)
+    target = _private_review_target(row, body)
     _assert_independent_reviewer(row, child, target)
+    unknown = independent_unknown_keys(body, target)
+    if unknown:
+      raise HTTPException(422, f"Unknown keys {unknown}. Send only {list(reviews.INDEPENDENT_REPORT_KEYS)}, "
+        f"as in your brief; the six review areas go in scope as a flat list: {json.dumps(list(reviews.REVIEW_SCOPE))}.")
     if body.reviewed_base_sha != target["base_sha"]:
-      raise HTTPException(409, "Review evidence must name the exact target base.")
-    if body.state == "all_clear" and (set(body.scope) != SCOPE or body.tests_passed is not True or not body.tests.strip()):
-      raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence.")
+      raise HTTPException(409, f"Review evidence must name the exact target base: send reviewed_base_sha "
+        f"{target['base_sha']}, the base in your brief, and test against that base.")
+    gaps = independent_all_clear_gaps(body) if body.state == "all_clear" else []
+    if gaps:
+      raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence: "
+        + "; ".join(gaps) + ".")
     cwd = Path(get_settings().data_dir) / "platform"
     await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     # A receipt is evidence about the exact (head, base) its reviewer was given,
@@ -2182,7 +2309,7 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       db.refresh(row)
       if _review_stop_requested(row):
         raise HTTPException(409, "This review was stopped during preflight. No new evidence admitted.")
-      _assert_independent_reviewer(row, child, _target(row, body))
+      _assert_independent_reviewer(row, child, _private_review_target(row, body))
       active = db.query(models.ChatRun.id).filter_by(id=principal.run_id,
         chat_id=principal.chat_id, status="running").first()
       if not active or not _reviewer_root_allows_evidence(db, child):
@@ -2681,7 +2808,7 @@ async def core_decide_repair(run_id: str, body: RepairDecision, db: Session = De
 
 
 @router.post("/api/github/review-runs/{run_id}/independent-reviews", dependencies=[Depends(reject_cross_site)])
-async def core_independent_review(run_id: str, body: ReviewOutcome, db: Session = Depends(get_db), principal: Principal = Depends(get_agent_run_principal)):
+async def core_independent_review(run_id: str, body: IndependentReviewOutcome, db: Session = Depends(get_db), principal: Principal = Depends(get_agent_run_principal)):
   return await independent_review(None, run_id, body, db, principal)
 
 
@@ -2747,7 +2874,9 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
       await admission.enter_async_context(chat_queue.get_transition_lock(row.chat_id))
       db.refresh(row)
       _parent(db, row, principal)
-      target = _target(row, body)
+      target = _private_review_target(row, body)
+      # A review-only revision records evidence beside the item; its state and head stay.
+      review_only = target["head_sha"] != reviews.effective_target(row, original)["head_sha"]
       previous = row.outcomes_json.get(reviews.key(target), {})
       frozen = row.options_json or {}
       if not frozen.get("model"):
@@ -2788,7 +2917,7 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
           # Committed with the replacement, so the old reviewer can never report late.
           latch_cancelled(db, superseded)
         reviews.write_outcome(db, row, reviews.key(target), {**previous,
-          "state": "reviewing", "head_sha": target["head_sha"],
+          **({} if review_only else {"state": "reviewing", "head_sha": target["head_sha"]}),
           "reviewer_steps": [*previous.get("reviewer_steps", []), {
             "delegation_id": admitted.id, "head_sha": target["head_sha"], "base_sha": target["base_sha"],
             "prompt_sha256": admitted.prompt_sha256, "provider": admitted.provider, "model": admitted.model,

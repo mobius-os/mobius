@@ -999,6 +999,18 @@ def effective_target(row, original):
   return target
 
 
+def review_only_target(row, original):
+  """The changed revision the owning chat took up for private review, or None.
+
+  Kept apart from effective_target: repair, readiness and merge still target
+  only the selected head or a receipted repair successor.
+  """
+  revision = (row.outcomes_json or {}).get(key(original), {}).get("review_only_revision")
+  if not isinstance(revision, dict) or revision.get("head_sha") == effective_target(row, original)["head_sha"]:
+    return None
+  return {**original, "head_sha": revision["head_sha"], "base_sha": revision["base_sha"]}
+
+
 def _receipted_target(original, outcome):
   successor = outcome.get("successor")
   if successor is None:
@@ -1220,6 +1232,12 @@ verdict cannot be replaced by asking another. Continue only through a new repair
 When the target branch moves, call /reviewers again for the same head: the server
 observes the advance and starts a fresh reviewer briefed with the earlier verdict
 and exactly what the base gained, so it can check the interaction.
+If the owner explicitly asks this owning chat to examine an externally changed
+revision without adopting a repair or public action, POST {endpoint}/review-only-revision
+with repo, number, exact current head_sha, base_ref and exact current base_sha.
+Then POST /reviewers for that head and have its child report /independent-reviews.
+This only records private evidence; the old selection, findings and public-action
+boundaries remain unchanged. Never use its receipt to claim readiness or merge.
 The child must POST {endpoint}/independent-reviews with repo, number, head_sha,
 reviewed_base_sha, state, summary, scope, tests and tests_passed using its own
 run bearer {RUN_BEARER_NOTE}. This produces an independent_receipt_id. A repair author must never
@@ -1349,7 +1367,49 @@ def repair_scope_extension(target, item) -> list[str]:
   return list(matches[0]["files"])
 
 
+REVIEW_SCOPE = ("correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt")
+INDEPENDENT_REPORT_KEYS = ("repo", "number", "head_sha", "reviewed_base_sha", "state", "summary",
+                           "scope", "tests", "tests_passed")
+
+
+def _independent_report_instructions(row, target) -> str:
+  """The exact /independent-reviews body, so a reviewer's first POST is valid."""
+  example = {"repo": target["repo"], "number": target["number"], "head_sha": target["head_sha"],
+    "reviewed_base_sha": target["base_sha"], "state": "all_clear or needs_you",
+    "summary": "full-diff evidence, or the concrete findings", "scope": list(REVIEW_SCOPE),
+    "tests": "one string: checks run and exact evidence, or justified limitations",
+    "tests_passed": "true or false (a JSON boolean)"}
+  body = json.dumps({name: example[name] for name in INDEPENDENT_REPORT_KEYS}, indent=1)
+  return f"""POST {run_endpoint(row)}/independent-reviews with your own run bearer {RUN_BEARER_NOTE}.
+Send exactly this JSON, replacing only the state, summary, tests and tests_passed values. No
+other keys: scope stays a flat list of these six names and tests is a single string.
+{body}
+Write it to a file and send it curl-style (mapi takes curl arguments, not `mapi POST <path>`):
+mapi -X POST -H 'Content-Type: application/json' --data-binary @review.json {run_endpoint(row)}/independent-reviews
+Failed or unclear tests must not be all_clear. Return findings to the owning parent conversation."""
+
+
+# Reviewers admitted before the literal body above recorded this paragraph's
+# prompt hash; independent_brief_digests keeps them able to report. Remove it
+# once no reviewer admitted before that change can still be running.
+def _legacy_report_instructions(row, target) -> str:
+  return f"""POST {run_endpoint(row)}/independent-reviews with your own run bearer {RUN_BEARER_NOTE}:
+repo, number, head_sha, reviewed_base_sha, state all_clear or needs_you, summary,
+all six scope values, tests and tests_passed boolean. Failed or unclear tests
+must not be all_clear. Return findings to the owning parent conversation."""
+
+
 def independent_brief(row, target):
+  return _independent_brief(row, target, _independent_report_instructions(row, target))
+
+
+def independent_brief_digests(row, target) -> set[str]:
+  """Every server-written brief a registered reviewer of this exact target may hold."""
+  return {hashlib.sha256(_independent_brief(row, target, report(row, target)).encode("utf-8")).hexdigest()
+          for report in (_independent_report_instructions, _legacy_report_instructions)}
+
+
+def _independent_brief(row, target, report_instructions):
   frozen = row.options_json or {}
   return f"""Independent READ-ONLY full-diff review of {key(target)}.
 Exact target: {json.dumps(target, sort_keys=True)}
@@ -1364,10 +1424,7 @@ quota is in /sys/fs/cgroup/cpu.max and memory.max). Run only the focused tests
 for the changed files, one process at a time, and never `pytest -n` above 2:
 every xdist worker loads the whole app, so many workers exhaust memory and
 restart the instance for every chat.
-POST {run_endpoint(row)}/independent-reviews with your own run bearer {RUN_BEARER_NOTE}:
-repo, number, head_sha, reviewed_base_sha, state all_clear or needs_you, summary,
-all six scope values, tests and tests_passed boolean. Failed or unclear tests
-must not be all_clear. Return findings to the owning parent conversation.
+{report_instructions}
 {_re_review_section(row, target)}""".strip()
 
 
