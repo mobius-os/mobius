@@ -1,6 +1,7 @@
 import { trayHelpers } from './goalHelpers.js'
 import { LocalAnswersContext } from './localAnswersContext.js'
 import { ChatSurfaceHiddenContext } from './chatSurfaceHiddenContext.js'
+import ChatLandingGreeting from './ChatLandingGreeting.jsx'
 import OwnerRequestsPanel, { AnsweredBlock, AsideTrace, OWNER_REQUESTS_ROW_KEY } from './OwnerRequestsPanel.jsx'
 import { acceptedOwnerEnvelope, ownerEnvelope, retainNewerOwnerEnvelope } from '../../lib/ownerProjectionEnvelope.js'
 import {
@@ -6962,8 +6963,7 @@ export default function ChatView({
             )
           ) : (
             <div className="chat__empty">
-              <img className="chat__empty-glyph" src="/moebius.png" alt="" width="76" height="76" />
-              <p className="chat__empty-title">What's on your mind?</p>
+              <ChatLandingGreeting onSuggestion={restoreComposerText} draft={input} />
               {newChatStatusMessage && (
                 <>
                   <p className="chat__empty-sub" role="status">

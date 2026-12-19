@@ -9,9 +9,10 @@ import { api, jsonOrThrow } from '../../api/client.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectQueries } from '../../hooks/queries.js'
 import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
-import { buildProjectFileArtifact } from '../../lib/projectArtifacts.js'
+import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
-import { liveProjectChat, projectChatActionsFor } from '../../lib/projectChats.js'
+import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
+import { lettingGoOfTyping } from '../../lib/projectTextSave.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -23,6 +24,7 @@ import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
+import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import ProjectChatList from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
@@ -30,6 +32,8 @@ import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
 import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
+import ChatLandingGreeting from '../ChatView/ChatLandingGreeting.jsx'
+import { ChatLandingContext } from '../ChatView/chatLandingContext.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
@@ -74,16 +78,17 @@ export default function ProjectWorkspace({
   allowOpenInNewTab = true,
   // (chatId, { active }) => the shell's chat view for one of this project's chats.
   renderChat,
-  // { tab, key }: the shell asking this project to show one of its tabs.
+  // { tab, key }: the shell asking this project to show one of its tabs, once:
+  // the project reports it taken (`onRequestedTabHandled(key)`), so a later
+  // plain entry opens the project fresh rather than on that tab again.
   requestedTab = null,
+  onRequestedTabHandled,
   visible = true,
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
   onBack,
   // What Back says (ProjectNav `allProjectsLabel`).
   backLabel,
-  entryFile,
-  onEntryFileHandled,
   startRenaming = false,
   onRename,
   onRenameEnd,
@@ -117,7 +122,7 @@ export default function ProjectWorkspace({
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front.
   // A project the shell opens for a chat, result or file starts on that tab.
-  const firstTab = requestedTab?.tab || (entryFile?.path ? `file:${entryFile.path}` : '')
+  const firstTab = requestedTab?.tab || ''
   const [tabs, setTabs] = useState(() => (firstTab ? [firstTab] : []))
   const [activeTab, setActiveTab] = useState(firstTab)
   const tabsRef = useRef(tabs)
@@ -199,16 +204,13 @@ export default function ProjectWorkspace({
     setDrawerOpen(false)
     setFilesIn(false)
   }, [project.id])
-  // A file the shell asks to open (a project opened on its main file) opens as
-  // its tab, and so does a chat or result it asks for.
+  // A chat, result or file the shell asks for opens as its tab.
   useEffect(() => {
-    if (!entryFile?.path) return
-    openTab(`file:${entryFile.path}`)
-    onEntryFileHandled?.()
+    if (!requestedTab?.tab) return
+    openTab(requestedTab.tab)
+    onRequestedTabHandled?.(requestedTab.key)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entryFile?.key, entryFile?.path])
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => { if (requestedTab?.tab) openTab(requestedTab.tab) }, [requestedTab?.key])
+  }, [requestedTab?.key])
   // A result that was deleted closes its tab.
   const artifactIdsKey = artifactsQuery.isSuccess ? artifacts.map(row => String(row.id)).join('\n') : null
   useEffect(() => {
@@ -241,7 +243,7 @@ export default function ProjectWorkspace({
   const openedOnChatRef = useRef(false)
   useEffect(() => { openedOnChatRef.current = false }, [project.id])
   useEffect(() => {
-    if (!inFront || openedOnChatRef.current || tabs.length || entryFile || requestedTab) return
+    if (!inFront || openedOnChatRef.current || tabs.length || requestedTab) return
     openedOnChatRef.current = true
     void withChatCreation(async () => {
       const chat = await onStartChat?.()
@@ -276,22 +278,58 @@ export default function ProjectWorkspace({
     setTabs(current => (current.includes(id) ? current : [...current, id]))
     setActiveTab(id)
   }
-  // Typing saves itself a moment after each pause, so a file closed mid-edit
-  // waits briefly for that save; only one that still can't save asks.
+  // Typing saves itself a moment after each pause, so letting go of files
+  // mid-edit (closing one's tab, leaving the project) waits briefly for that
+  // save; only typing that still can't save asks (`ask` words the question
+  // for the files left).
+  function lettingGoOfFiles(paths, ask, stillWanted) {
+    return lettingGoOfTyping({
+      paths,
+      unsaved: () => unsavedRef.current,
+      stillWanted,
+      confirm: left => confirmDialog({
+        title: left.length === 1
+          ? `“${left[0].split('/').pop()}” hasn’t saved its last edit`
+          : `${left.length} files haven’t saved their last edits`,
+        ...ask(left), tone: 'danger',
+      }),
+    })
+  }
+
   async function closeTab(id) {
     const path = id.startsWith('file:') ? id.slice(5) : null
-    if (path && unsavedRef.current.has(path)) {
-      for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
-        await new Promise(resolve => setTimeout(resolve, 150))
-      }
-      if (unsavedRef.current.has(path) && !(await confirmDialog({
-        title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
-        message: 'Close it anyway? That last edit will be lost.',
-        confirmLabel: 'Close without saving', tone: 'danger',
-      }))) return
-    }
+    if (path && !(await lettingGoOfFiles([path], () => ({
+      message: 'Close it anyway? That last edit will be lost.',
+      confirmLabel: 'Close without saving',
+    })))) return
     removeTab(id)
   }
+
+  // All projects closes the project (Standard shows one screen), so it lets
+  // go of its files as closing their tabs does. Typing left unsaved stays
+  // with the open editor (Builder) or, once the editor closes, is kept and
+  // retried until it saves (ProjectFinder, `keepTypingUntilSaved`); either
+  // way it lives only in this page, so closing or reloading the page asks
+  // first. A leave that another navigation overtook while it waited (Back,
+  // another screen) is dropped: it neither asks nor goes to All projects.
+  const leaveAttemptRef = useRef(0)
+  useEffect(() => () => { leaveAttemptRef.current += 1 }, [inFront, visible])
+  async function leaveProject() {
+    const attempt = ++leaveAttemptRef.current
+    if (await lettingGoOfFiles([...unsavedRef.current], left => ({
+      message: left.length === 1
+        ? 'Leave anyway? It’s kept while Möbius stays open and comes back when you open the file. Closing or reloading Möbius asks first.'
+        : 'Leave anyway? They’re kept while Möbius stays open and come back when you open the files. Closing or reloading Möbius asks first.',
+      confirmLabel: 'Leave',
+    }), () => leaveAttemptRef.current === attempt)) onBack?.()
+  }
+  const holdingTyping = unsavedFiles.size > 0
+  useEffect(() => {
+    if (!holdingTyping) return undefined
+    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [holdingTyping])
 
   function removeTab(id) {
     setTabs(current => {
@@ -457,12 +495,25 @@ export default function ProjectWorkspace({
     }
     return artifacts.find(artifact => String(artifact.id) === id.slice(9))?.name || 'Artifact'
   }
-  // Nothing open: the same empty state a new Möbius chat shows.
+  // A new chat here greets as a new Möbius chat does, under the project's own
+  // mark and name, with its main result one tap away and its template's
+  // starter prompts as suggestions.
+  const mainArtifact = projectMainArtifact(project.template, artifacts)
+  const landing = {
+    mark: <ProjectIdentityIcon project={project} size={64} />,
+    name: project.name,
+    suggestions: (member ? [] : project.template?.actions || [])
+      .map(action => ({ id: action.id, label: action.name, prompt: action.prompt })),
+    primary: linkedApp ? { label: `Open ${linkedApp.name}`, onOpen: () => onOpenApp?.() }
+      : mainArtifact ? { label: `Open ${mainArtifact.name || artifactTypeName(mainArtifact)}`, onOpen: () => openTab(`artifact:${mainArtifact.id}`) }
+        : null,
+  }
+  // Nothing open yet: that greeting, before the project's chat arrives.
   const chatWaiting = (
     <div className="chat chat--empty project-tabs__waiting">
       <div className="chat__empty-wrap">
         <div className="chat__empty">
-          <p className="chat__empty-title">What’s on your mind?</p>
+          <ChatLandingGreeting />
           {canEdit && <button type="button" className="chat__empty-action" disabled={creatingChat} onClick={() => void createChat()}>{creatingChat ? 'Starting…' : 'Start a chat'}</button>}
         </div>
       </div>
@@ -471,9 +522,7 @@ export default function ProjectWorkspace({
 
   // Untouched blanks stay out of the list, as in the Möbius sidebar: New chat
   // reopens them.
-  const listedChats = chats
-    .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
-    .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  const listedChats = listedProjectChats(chats, liveChatById, pinnedChatIds)
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived. For a
   // member, My chats are their own and Shared chats those others shared (the
   // owner's included). For the owner, My chats are hers and Shared chats those
@@ -544,7 +593,7 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
-      onAllProjects={onBack ? fromDrawer(onBack) : null}
+      onAllProjects={onBack ? fromDrawer(leaveProject) : null}
       allProjectsLabel={backLabel}
       // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
@@ -636,6 +685,7 @@ export default function ProjectWorkspace({
           {error && <p className="projects-error" role="alert">{error}</p>}
           {canEdit && <ProjectClashes projectId={project.id} />}
 
+          <ChatLandingContext.Provider value={landing}>
           <div className="project-tabs__body">
             {!activeTab && chatWaiting}
             {activeTab === 'results' && (
@@ -652,8 +702,10 @@ export default function ProjectWorkspace({
               </div>
             )}
             {/* The open file tabs share one Finder; its tree is in the
-                sidebar while Files is stepped in. */}
-            {(filesIn || activeFile || filePaths.length > 0) && (
+                sidebar while Files is stepped in. It stays while it holds
+                unsaved typing, so a last tab closed without saving lets its
+                edit go before the Finder closes (closing saves what it holds). */}
+            {(filesIn || activeFile || filePaths.length > 0 || unsavedFiles.size > 0) && (
               <div className="project-workspace__view" hidden={!activeFile}>
                 <div className="project-workspace__files">
                   <ProjectFinder
@@ -714,6 +766,7 @@ export default function ProjectWorkspace({
               </div>
             ))}
           </div>
+          </ChatLandingContext.Provider>
         </div>
       </div>
       {compact && projectNav}

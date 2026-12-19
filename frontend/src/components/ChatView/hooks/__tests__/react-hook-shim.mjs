@@ -30,11 +30,23 @@ let _slots = []
 let _slotIndex = 0
 let _rerender = () => {}
 let _pendingEffects = []
+// State set while effects run renders once they all have, as React batches
+// it: rendering at once would run the rest of the earlier render's effects
+// after the new render's, with that earlier render's values.
+let _flushing = false
+let _renderQueued = false
+
+function _requestRender() {
+  if (_flushing) { _renderQueued = true; return }
+  _rerender()
+}
 
 export function __reset() {
   _slots = []
   _slotIndex = 0
   _pendingEffects = []
+  _flushing = false
+  _renderQueued = false
 }
 
 export function __setRerender(fn) {
@@ -63,7 +75,7 @@ export function useState(initial) {
   const slot = _slots[i]
   const setter = (next) => {
     slot.value = typeof next === 'function' ? next(slot.value) : next
-    _rerender()
+    _requestRender()
   }
   return [slot.value, setter]
 }
@@ -77,7 +89,7 @@ export function useReducer(reducer, initialArg, init) {
     }
     slot.dispatch = (action) => {
       slot.value = reducer(slot.value, action)
-      _rerender()
+      _requestRender()
     }
     _slots[i] = slot
   }
@@ -140,7 +152,7 @@ export function useSyncExternalStore(subscribe, getSnapshot) {
     const next = getSnapshot()
     if (Object.is(next, snapshotRef.current)) return
     snapshotRef.current = next
-    _rerender()
+    _requestRender()
   }), [getSnapshot, subscribe])
   return snapshotRef.current
 }
@@ -190,19 +202,24 @@ function _flushEffects() {
   // React completes the cleanup pass for all changed layout effects before
   // running any of their new setups. Interleaving each cleanup/setup masks
   // handoff races when an earlier effect needs a later effect's old bridge.
-  // Effects that call setState would
-  // re-trigger _rerender → run → another flush; the hooks tested here
-  // only mutate refs or re-set the same state inside effects, so the
-  // recursion concern is theoretical. If you hit it, gate _flushEffects
-  // behind a depth counter or move setState callers to
-  // useEffect-with-deferred-flush.
+  // State set by an effect renders once every effect of this render has
+  // run (`_requestRender`), and that render flushes its own effects.
   const toRun = _pendingEffects.splice(0)
-  for (const { slot } of toRun) {
-    if (typeof slot.cleanup === 'function') slot.cleanup()
+  _flushing = true
+  try {
+    for (const { slot } of toRun) {
+      if (typeof slot.cleanup === 'function') slot.cleanup()
+    }
+    for (const { slot, fn } of toRun) {
+      const cleanup = fn()
+      slot.cleanup = typeof cleanup === 'function' ? cleanup : null
+    }
+  } finally {
+    _flushing = false
   }
-  for (const { slot, fn } of toRun) {
-    const cleanup = fn()
-    slot.cleanup = typeof cleanup === 'function' ? cleanup : null
+  if (_renderQueued) {
+    _renderQueued = false
+    _rerender()
   }
 }
 

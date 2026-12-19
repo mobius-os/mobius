@@ -839,6 +839,38 @@ test('a project in front covers the Möbius strips and hosts its own chats as it
   assert.match(shellCss, /\.shell--project-open \.shell__tabstrip:not\(\.project-tabs__strip\)/)
 })
 
+test('opening a project or its result never switches the owner into Builder', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  // Both reveal their tab only in Builder (paneModel.revealInBuilder); in
+  // Standard, navigation alone sets the one screen.
+  for (const name of ['openProject', 'openArtifact']) {
+    const start = shellSource.indexOf(`function ${name}(`)
+    const body = shellSource.slice(start, shellSource.indexOf('\n  }\n', start))
+    assert.match(body, /resolve: current => paneModel\.revealInBuilder\(current, /, name)
+    assert.doesNotMatch(body, /setViewMode/, name)
+  }
+  // Every entry (the list, Recents, a new project) opens the project itself,
+  // which lands on its chat, never on a result or source file picked for it.
+  assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
+})
+
+test('leaving a project in Standard settles its typing, and a chat request opens the project once', () => {
+  const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
+  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  // Standard drops the project's screen on any route change (All projects,
+  // browser Back); the editor keeps what it still holds until it saves
+  // (projectTextSave keepTypingUntilSaved). All projects waits for a pending
+  // save and asks before leaving typing that can't save, unless another
+  // navigation overtook it (lettingGoOfTyping; both tested there).
+  assert.match(workspaceSource, /onAllProjects=\{onBack \? fromDrawer\(leaveProject\) : null\}/)
+  // A tab closed without saving lets its edit go before the Finder closes.
+  assert.match(workspaceSource, /\(filesIn \|\| activeFile \|\| filePaths\.length > 0 \|\| unsavedFiles\.size > 0\) && \(/)
+  // The project reports a requested tab taken; the shell then drops that
+  // request, so a later plain entry opens the project fresh, not on that chat.
+  assert.match(workspaceSource, /openTab\(requestedTab\.tab\)\s*onRequestedTabHandled\?\.\(requestedTab\.key\)/)
+  assert.match(shellSource, /onRequestedTabHandled=\{key => setProjectTabRequest\(current => \(current\?\.key === key \? null : current\)\)\}/)
+})
+
 // Prop names of the first `<PaneChatView ... />` element in `source`.
 function paneChatViewPropNames(source) {
   const start = source.indexOf('<PaneChatView')
