@@ -184,6 +184,7 @@
 .project-finder-side .project-finder__explorer-scroll::-webkit-scrollbar { display: none; }
 .project-finder-side .project-finder__bar { padding: 0 2px 0 4px; border: 0; }
 .project-finder-side .project-tree__row { min-height: 34px; border-radius: 8px; }
+@media (hover: none) { .project-finder-side .project-tree__row { min-height: 44px; } }
 /* The open file reads in medium weight; its name keeps a changed file's
    status colour, and is plain text otherwise. */
 .project-finder-side .project-tree__row--active .project-tree__name { font-weight: 500; }
@@ -197,12 +198,16 @@
 .project-name-row__prefix { flex: 0 1 auto; max-width: 45%; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
 .project-finder-side .project-tree__main { padding-left: calc(8px + var(--tree-depth, 0) * 14px); font-size: 14px; }
 .project-finder-side .project-finder__list { padding: 0 0 12px; }
-/* A phone's drawer keeps the desktop tree's look: compact rows and no ⋯ on
-   every row. A long press (or a focused row) brings the file actions. */
+/* The narrow drawer keeps the desktop tree's look for a mouse: compact rows,
+   and the ⋯ on hover or focus. On a touch screen, rows and every row's ⋯ are
+   a finger's size and the ⋯ stays in view; a long press opens the same file
+   actions. */
 .project-nav--overlay .project-finder-side .project-tree__row { min-height: 36px; -webkit-touch-callout: none; user-select: none; }
-.project-nav--overlay .project-finder-side .project-tree__menu-button { width: 32px; flex-basis: 32px; opacity: 0; }
-.project-nav--overlay .project-finder-side .project-tree__row:focus-within .project-tree__menu-button,
-.project-nav--overlay .project-finder-side .project-tree__menu-button[aria-expanded="true"] { opacity: 1; }
+.project-nav--overlay .project-finder-side .project-tree__menu-button { width: 32px; flex-basis: 32px; }
+@media (hover: none) {
+  .project-nav--overlay .project-finder-side .project-tree__row { min-height: 44px; }
+  .project-nav--overlay .project-finder-side .project-tree__menu-button { width: 44px; flex-basis: 44px; }
+}
 .project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
 
 /* Changes, one level in: branch and line counts on one row, every line on
