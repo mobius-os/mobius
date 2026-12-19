@@ -8,11 +8,21 @@ A key the owner created or merely lets the app borrow is never visible or
 writable here.
 
 What changed for callers: an app may still save, check and delete its own
-values, but no app token reads one back any more, including the app's own
-service and jobs. They borrow the key through ``/api/keys/use`` instead. The
-owner and the owner's top-level agents may still read, as before, but no
-longer write here: a value they write is the owner's key, which an app uses
-only by the owner's own grant, so they write through ``/api/keys/<name>``.
+values. An app token reads one back only when it is a key the app created
+itself and still owns — never a key the owner merely lets it borrow, and
+never another app's. That narrow read exists for a credential the vault
+cannot use on the app's behalf: a service-account or other private key the
+app must sign with in its own process (its only vault slot is one outbound
+header or query value, which cannot carry a signature). For every borrowable
+key an app still borrows through ``/api/keys/use`` and never reads. The read
+is served by the platform reading the value for the app, logged like the
+model-runtime read (``platform:app-<id>``), after this route has confirmed
+the app owns that exact key; the vault still refuses a bare app caller.
+
+The owner and the owner's top-level agents may still read any key here, as
+before, but no longer write: a value they write is the owner's key, which an
+app uses only by the owner's own grant, so they write through
+``/api/keys/<name>``.
 """
 
 from __future__ import annotations
@@ -126,18 +136,23 @@ async def get_secret(
   app_id: int, name: str,
   db: Session = Depends(get_db), principal: Principal = Depends(get_principal),
 ):
-  if principal.app_id is not None:
-    raise HTTPException(
-      status_code=403,
-      detail="Apps never read key values. Borrow the key through /api/keys/use "
-      "(see 'Keys' in the building-apps guide).",
-    )
-  # The same caller rule as /api/keys/{name}/value: a shared-browser guest or
-  # a delegated helper never reads a key, and the read is logged as the agent
-  # or owner it is.
-  caller = keys_routes.reader_caller(principal)
   app = _authorize_app(db, principal, app_id)
-  key = await _owned(app_id, app.install_id, name)
+  if principal.app_id is not None:
+    # The narrow app read: the platform reads the value for the app once this
+    # route has confirmed the app owns that exact key, logged as the platform
+    # acting for the app (the same caller the model-runtime read uses). The
+    # vault still refuses a bare app caller, so this is the only app path to a
+    # value, and only for a private-key credential the vault cannot wield on
+    # the app's behalf.
+    caller = f"platform:app-{int(app_id)}"
+  else:
+    # A shared-browser guest or a delegated helper never reads a key; refuse
+    # before any vault lookup. The read is logged as the owner or agent it is.
+    caller = keys_routes.reader_caller(principal)
+  # Only a key this app created and still owns is readable here; _owned returns
+  # 404 for a key it merely borrows or does not have, so the borrow boundary
+  # holds. _authorize_app already refused another app's token (wrong app_id).
+  key = await _owned(app_id, _install(principal, app), name)
   with keys_routes.vault_outcomes_as_http():
     value = (await key_vault.vault_call("GET", f"/keys/{key['name']}/value", caller=caller))["value"]
   return Response(content=value, media_type="text/plain", headers=_DEPRECATION)
