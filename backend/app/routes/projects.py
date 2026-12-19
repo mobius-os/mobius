@@ -3400,12 +3400,47 @@ async def delete_project_file(
       return {"ok": True}
     if not target.is_dir():
       raise HTTPException(404, "File not found.")
-    # A folder is removed whole, as before: nothing reads kept versions of
-    # files that no longer exist, and a dependency tree would only cost time
-    # under the lock and disk.
-    shutil.rmtree(target)
+    # Each file in the folder is kept and recorded through the write path,
+    # in a worker thread: a large folder must not stall the event loop.
+    actor, by = _change_actor(principal)
+    try:
+      removal = await settled.run_settled(
+        project_mutations.remove_folder, project_id=str(project.id), root=root, path=path,
+        actor_key=actor, display_name=by,
+      )
+    except project_mutations.TooManyToKeep as exc:
+      raise HTTPException(status_code=409, detail={
+        "code": "too_many_to_keep",
+        "message": f"{exc.path} holds {exc.count} files, more than a collaborator can delete at once "
+                   f"({project_mutations.MEMBER_FOLDER_DELETE_MAX}) with a copy of each kept. "
+                   "Delete smaller folders inside it, or ask the project owner to delete it. Nothing was changed.",
+        "path": exc.path,
+      }) from None
+    if removal.remaining or removal.stranded:
+      # Something in it changed or was added meanwhile, or could not be
+      # removed: that stays, and so does the folder. Something put in place
+      # of a dependency folder that could not be put back is kept on the
+      # server and named. Only the files removed are published as removed.
+      _publish_landed(db, project.id, removal.outcomes)
+      removed = sum(outcome.result == project_mutations.APPLIED for outcome in removal.outcomes)
+      held = (
+        f"it still holds {', '.join(removal.remaining)}, which changed or appeared meanwhile or could not be removed"
+        if removal.remaining else "the rest of it was removed"
+      )
+      kept = (
+        f" {', '.join(removal.stranded)} appeared meanwhile and could not be put back where it was: "
+        "it is kept on the server for 7 days."
+        if removal.stranded else ""
+      )
+      raise HTTPException(status_code=409, detail={
+        "code": "folder_partly_deleted",
+        "message": f"{path} was only partly deleted: {removed} {'file' if removed == 1 else 'files'} in it "
+                   f"{'was' if removed == 1 else 'were'} deleted, but {held}.{kept}",
+        "path": path, "remaining": removal.remaining, "removed": removed, "stranded": removal.stranded,
+      })
     # Recorded under the lock, so the direct-edit watcher
-    # (``project_direct_edits``) never sees the removal unrecorded.
+    # (``project_direct_edits``) never sees the removal unrecorded. The
+    # broadcast names the folder once rather than every file in it.
     project.updated_at = now_naive_utc()
     change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
     db.commit()

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -65,6 +66,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -77,6 +79,7 @@ log = logging.getLogger(__name__)
 
 STORE_DIRNAME = "project-versions"
 LOCK_NAME = ".lock"
+ASIDE_DIRNAME = "aside"
 # Long enough that a version replaced without a record naming it (a direct
 # write, a file that predates this store) is no longer the base of any edit
 # still on its way.
@@ -175,6 +178,73 @@ def keep_file(project_id: str, target: Path) -> str | None:
   if len(content) > MAX_VERSION_BYTES:
     return revision_of(content)
   return keep(project_id, content)
+
+
+class Attempt:
+  """One write attempt's private folder beside the store
+  (``ASIDE_DIRNAME/<random name>``). What the attempt takes from a project
+  (a file it removes, or what its rollback must check before putting an
+  original back) and the copies it may have to restore wait here until the
+  attempt settles. Only this attempt adds to its folder or removes it
+  (``discard``), so a later attempt of the same request can never discard
+  what this one holds. A folder left behind, by a crash or because an
+  original could not be put back, is removed by ``sweep``
+  ``UNREFERENCED_GRACE_S`` after its last change."""
+
+  def __init__(self, project_id: str):
+    self.folder = _project_dir(project_id) / ASIDE_DIRNAME / uuid.uuid4().hex
+    self._count = 0
+
+  def _slot(self) -> Path:
+    self.folder.mkdir(parents=True, exist_ok=True)
+    self._count += 1
+    return self.folder / str(self._count)
+
+  def take(self, path: Path) -> Path | None:
+    """Move whatever is at ``path`` (a file, a folder or a link) into this
+    attempt; None when nothing is there. Raises ``OSError`` with ``path``
+    untouched when it cannot be moved."""
+    slot = self._slot()
+    try:
+      os.rename(path, slot)
+    except FileNotFoundError:
+      return None
+    return slot
+
+  def write(self, content: bytes, mode: int) -> Path:
+    slot = self._slot()
+    storage_io.atomic_write(slot, content, mode=mode)
+    return slot
+
+  def put_back(self, slot: Path, path: Path) -> bool:
+    """Move ``slot`` to ``path`` unless something is there now: it never
+    replaces anything. False when ``path`` is taken (``slot`` stays)."""
+    storage_io.make_parent_folders(path)
+    try:
+      _rename_without_replacing(slot, path)
+    except FileExistsError:
+      return False
+    return True
+
+  def discard(self) -> None:
+    shutil.rmtree(self.folder, ignore_errors=True)
+
+
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
+
+
+def _rename_without_replacing(source: Path, target: Path) -> None:
+  """``rename`` that fails with ``FileExistsError`` instead of replacing
+  what is at ``target`` (Linux ``renameat2`` with ``RENAME_NOREPLACE``): the
+  check and the move are one step, so nothing created meanwhile is lost."""
+  libc = ctypes.CDLL(None, use_errno=True)
+  renameat2 = libc.renameat2
+  renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+  renameat2.restype = ctypes.c_int
+  if renameat2(_AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE) != 0:
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), str(target))
 
 
 def _originals(project_id: str) -> Path:
@@ -386,8 +456,14 @@ def sweep(*, now: float | None = None) -> SweepResult:
           shutil.rmtree(project_dir, ignore_errors=True)
           removed_projects += 1
         continue
+      for aside in (project_dir / ASIDE_DIRNAME).glob("*"):
+        try:
+          if aside.stat().st_mtime < cutoff:
+            shutil.rmtree(aside, ignore_errors=True)
+        except FileNotFoundError:
+          continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)
       for blob in project_dir.glob("*/*"):
-        if blob.parent.name == ORIGINALS_DIRNAME:
+        if blob.parent.name in (ASIDE_DIRNAME, ORIGINALS_DIRNAME):
           continue
         name = blob.name
         # An interrupted keep leaves only its temp file; it names nothing.
