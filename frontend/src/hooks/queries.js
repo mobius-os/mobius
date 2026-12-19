@@ -1,5 +1,5 @@
-import { createContext, useContext } from 'react'
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { createContext, useCallback, useContext, useSyncExternalStore } from 'react'
+import { hashKey, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, isSharedBrowserAuth } from '../api/client.js'
 import { appTokenRefreshInterval } from '../lib/appToken.js'
 import {
@@ -162,6 +162,23 @@ function useUninstalledAppsQuery() {
     staleTime: 0,
     refetchOnMount: 'always',
   })
+}
+
+const appsKeyHash = hashKey(appsKey)
+
+/** The apps list as the shell last reconciled it, read without becoming a
+ *  fetcher. Any `useQuery` observer installs its own query function on the
+ *  shared `['apps']` entry, so a later invalidation would skip the shell's
+ *  reconciliation (confirmed deletions, cleared activity). Small read-only
+ *  surfaces such as icons watch the cache instead; `undefined` until the
+ *  shell's list arrives. */
+function useCachedAppsList() {
+  const queryClient = useQueryClient()
+  const subscribe = useCallback(onChange => queryClient.getQueryCache().subscribe(
+    event => { if (event.query.queryHash === appsKeyHash) onChange() },
+  ), [queryClient])
+  const read = useCallback(() => queryClient.getQueryData(appsKey), [queryClient])
+  return useSyncExternalStore(subscribe, read, read)
 }
 
 function useAppsQuery({ reconcile, enabled = true, staleTime } = {}) {
@@ -806,6 +823,7 @@ export const appQueries = {
     key: appsKey,
     fetch: fetchApps,
     useQuery: useAppsQuery,
+    useCached: useCachedAppsList,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: appsKey }),
   },
   token: {
