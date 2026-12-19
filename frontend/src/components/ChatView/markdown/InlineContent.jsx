@@ -6,6 +6,7 @@ import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  privateChatImageLink,
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
 import ImageLightbox from './ImageLightbox.jsx'
@@ -96,6 +97,8 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
     }
     const projectDownload = projectFileDownloadTarget(href, location.origin, BASE)
     if (projectDownload) return <ProjectFileDownloadLink target={projectDownload} token={token} />
+    const privateImage = privateChatImageLink(href, location.origin, BASE)
+    if (privateImage) return <PrivateChatImageLink target={privateImage} token={token} />
     return (
       <a
         href={href}
@@ -171,6 +174,45 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
 
   // Fallback: render raw text.
   return token.raw || token.text || ''
+}
+
+export function PrivateChatImageLink({ target, token }) {
+  const mounted = useRef(false)
+  const [viewerSrc, setViewerSrc] = useState(null)
+  const [error, setError] = useState(false)
+  const historyDismiss = useHistoryDismiss(() => setViewerSrc(null))
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  async function open(event) {
+    if (!isPlainLeftClick(event)) return
+    event.preventDefault()
+    setError(false)
+    const param = await mediaTokenParam(target.chatId)
+    if (!mounted.current) return
+    if (!param) {
+      setError(true)
+      return
+    }
+    historyDismiss.open()
+    // Through apiUrl, like embedded images: a remote project's chat is served
+    // under its own API root, which is also where the token was minted.
+    setViewerSrc(chatMediaSrc(target.path, param))
+  }
+
+  return <>
+    <a href={target.path} target="_blank" rel="noopener noreferrer"
+      title={token.title || undefined} aria-haspopup="dialog" onClick={open}>
+      <InlineContent tokens={token.tokens} />
+    </a>
+    {error && <span role="alert"> Image unavailable. Try again.</span>}
+    {viewerSrc && <PanePortal>
+      <ImageLightbox src={viewerSrc} alt={token.text || 'Image'} onClose={historyDismiss.close} />
+    </PanePortal>}
+  </>
 }
 
 function ProjectFileDownloadLink({ target, token }) {
