@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef } from 'react'
 
-/** Retire either a fetched page or its delayed paint/quiet retry atomically. */
-export function cancelOlderPageWork({ pageRef, loadingOlderRef, followupRafRef, retryRef }) {
+/** Retire either a fetched page or its delayed paint/quiet retry atomically,
+ * for history pages in either direction. */
+export function cancelOlderPageWork({ pageRef, loadingRef, followupRafRef, retryRef }) {
   const page = pageRef.current
   if (page) {
     page.cancelled = true
@@ -12,7 +13,7 @@ export function cancelOlderPageWork({ pageRef, loadingOlderRef, followupRafRef, 
   followupRafRef.current = 0
   if (retryRef.current.timer) clearTimeout(retryRef.current.timer)
   retryRef.current.timer = 0
-  loadingOlderRef.current = false
+  loadingRef.current = false
 }
 
 export function olderPageIsCurrent({ page, pageRef, lifecycle, lifecycleRef, chatStale }) {
@@ -35,7 +36,7 @@ export default function usePaginationLifecycle({
   provisionalNewChat,
   searchAnchorKey,
   searchRevealId,
-  loadingOlderRef,
+  loadingRef,
   pageRef,
   followupRafRef,
   retryRef,
@@ -48,7 +49,7 @@ export default function usePaginationLifecycle({
       // Layout cleanup runs inside the commit that retires this activation, so
       // an old response cannot enter the new transcript before passive cleanup.
       lifecycleRef.current += 1
-      cancelOlderPageWork({ pageRef, loadingOlderRef, followupRafRef, retryRef })
+      cancelOlderPageWork({ pageRef, loadingRef, followupRafRef, retryRef })
       retryRef.current = { timer: 0, attempts: 0 }
     }
   }, [
@@ -58,7 +59,7 @@ export default function usePaginationLifecycle({
     provisionalNewChat,
     searchAnchorKey,
     searchRevealId,
-    loadingOlderRef,
+    loadingRef,
     pageRef,
     followupRafRef,
     retryRef,

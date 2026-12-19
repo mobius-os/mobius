@@ -35,15 +35,26 @@ export function olderHistoryRetryDelayMs(attempt) {
   return HISTORY_RETRY_DELAYS_MS[index]
 }
 
+function historyPrefetchDistance(viewportHeight) {
+  return Math.max(dpx(HISTORY_PREFETCH_MIN_PX), viewportHeight * HISTORY_PREFETCH_VIEWPORTS)
+}
+
 export function olderHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
   if (!scrollEl) return false
   const viewportHeight = Number(scrollEl.clientHeight) || 0
-  const prefetchDistance = Math.max(
-    dpx(HISTORY_PREFETCH_MIN_PX),
-    viewportHeight * HISTORY_PREFETCH_VIEWPORTS,
-  )
   return scrollEl.scrollHeight <= viewportHeight + 1
-    || (userDriven && scrollEl.scrollTop <= prefetchDistance)
+    || (userDriven && scrollEl.scrollTop <= historyPrefetchDistance(viewportHeight))
+}
+
+/** Mirror of olderHistoryShouldLoad for a window detached from the latest
+ * message: fill a page with no scroll range, otherwise prefetch newer rows
+ * only while the reader's own gesture approaches the loaded bottom. */
+export function newerHistoryShouldLoad(scrollEl, { userDriven = false } = {}) {
+  if (!scrollEl) return false
+  const viewportHeight = Number(scrollEl.clientHeight) || 0
+  const distanceToBottom = scrollEl.scrollHeight - viewportHeight - scrollEl.scrollTop
+  return scrollEl.scrollHeight <= viewportHeight + 1
+    || (userDriven && distanceToBottom <= historyPrefetchDistance(viewportHeight))
 }
 
 /** Historical rows are inserted because of the reader's own upward gesture.
