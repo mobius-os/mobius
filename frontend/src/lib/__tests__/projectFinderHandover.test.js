@@ -282,3 +282,69 @@ test('a newer version arriving while typing waits for its choice is offered besi
   assert.equal(server.files['notes.txt'], 'one\nTWO\nthree\n')
   assert.deepEqual(server.writes, [])
 })
+
+// Someone else changed the project's file: the open project hears of it.
+function fileChanged() {
+  globalThis.window.dispatchEvent(new CustomEvent('mobius:project-change', { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+}
+// A project's server checks combined saves: combined, the typing would win.
+const checkingSource = () => fileSource({ liveSync: true, keepVersion: async () => ({ ok: true }) })
+
+test('typing waiting for its choice still waits when its file is removed and comes back', async () => {
+  await keepClashedTyping()
+  const finder = openFinder({ source: checkingSource() })
+  try {
+    assert.ok(await until(() => finder.editor()?.props.value === 'one\nmine\n'))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await settle()
+    delete server.files['notes.txt']
+    fileChanged()
+    assert.ok(await until(() => /removed elsewhere/.test(finder.text())), 'the card says the file is gone')
+    // Back again, with other text on the line the typing changed.
+    server.files['notes.txt'] = 'one\nTHEIRS\n'
+    fileChanged()
+    assert.ok(await until(() => /changed elsewhere/.test(finder.text())), 'the card offers it')
+    await new Promise(resolve => setTimeout(resolve, 900))
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\nmine\n', 'not combined with it')
+    assert.equal(finder.editor().props.live, null)
+    assert.deepEqual(server.writes, [])
+    finder.button('Load latest').props.onClick()
+    await settle()
+  } finally { finder.view.unmount() }
+  assert.equal(server.files['notes.txt'], 'one\nTHEIRS\n')
+  assert.deepEqual(server.writes, [])
+})
+
+test('typing waiting for its choice over a removed file is kept for that choice when the project is left', async () => {
+  await keepClashedTyping()
+  const first = openFinder({ source: checkingSource() })
+  try {
+    assert.ok(await until(() => first.editor()?.props.value === 'one\nmine\n'))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await settle()
+    delete server.files['notes.txt']
+    fileChanged()
+    assert.ok(await until(() => /removed elsewhere/.test(first.text())))
+  } finally { first.view.unmount() }
+  await new Promise(resolve => setTimeout(resolve, 900))
+  assert.deepEqual(server.writes, [])
+  assert.equal(unloadAsks(), true, 'kept, and closing the page asks')
+  // The file comes back before the project is opened again.
+  server.files['notes.txt'] = 'one\nTHEIRS\n'
+  const second = openFinder({ source: checkingSource() })
+  try {
+    assert.ok(await until(() => second.editor()?.props.value === 'one\nmine\n'))
+    assert.ok(await until(() => /changed elsewhere/.test(second.text())), 'the card offers the file as it is now')
+    await new Promise(resolve => setTimeout(resolve, 900))
+    await settle()
+    assert.equal(second.editor()?.props.value, 'one\nmine\n')
+    assert.deepEqual(server.writes, [])
+    second.button('Load latest').props.onClick()
+    await settle()
+  } finally { second.view.unmount() }
+  await settle()
+  assert.equal(server.files['notes.txt'], 'one\nTHEIRS\n')
+  assert.deepEqual(server.writes, [])
+  assert.equal(unloadAsks(), false)
+})
