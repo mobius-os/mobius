@@ -306,6 +306,8 @@ test('Updates is a grouped list: the update row and the restart row, each with i
   assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
   assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
   assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
+  // The Version rows and the automatic update rows follow as rows of the same list.
+  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
   // Row notes collapse when there is nothing to say.
   assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
   assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
@@ -383,6 +385,17 @@ test('an outline button keeps its quiet hover instead of the filled one', () => 
   assert.ok(filled && outline, 'both hover rules exist')
   // Each weighs one class (the states sit in :where), so the later rule wins.
   assert.ok(outline.index > filled.index, 'the outline hover comes after the filled hover')
+})
+
+test('a tap outside the Update schedule or Release channel sheet only closes it', () => {
+  // Both are popover="auto" sheets; the browser hands the dismissing tap's
+  // click to whatever lies under the ::backdrop unless the guard holds it.
+  for (const name of ['AutomaticUpdatesRows.jsx', 'VersionRows.jsx']) {
+    const src = readFileSync(new URL(`../../components/SettingsView/${name}`, import.meta.url), 'utf8')
+    assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/, name)
+    assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/, name)
+    assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/, name)
+  }
 })
 
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
