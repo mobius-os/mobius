@@ -36,6 +36,9 @@ browser editor's strict check (the file must still be that revision, or the
 save is refused for the editor to combine and retry), kept so editors can
 show the combination before it lands.
 
+A project member's changeset that adds content is held to the room members
+are given (``project_member_storage``) before any of it lands.
+
 Callers hold the project's source lock (``apply_changes``) or let
 ``apply_changeset`` take it.
 """
@@ -155,7 +158,7 @@ def apply_changes(
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order. ``builds=False``: an agent's step mid-turn,
   whose results rebuild only when its turn ends (``project_writes.land_many``)."""
-  from app import edit_clashes
+  from app import edit_clashes, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
@@ -251,7 +254,9 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
     plans.append((change, result, landed))
-  landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  landing = project_writes.plan(writes)
+  with project_member_storage.counted(project_id, root, actor_key, landing) as count:
+    landed_list = count.report(project_writes.land_many(landing, txn_id, builds=builds))
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
