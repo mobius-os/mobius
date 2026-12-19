@@ -24,9 +24,6 @@ export default function WalletSection({
   // A finished purchase closes the amounts again.
   useEffect(() => { if (notice === 'paid') setBuying(false) }, [notice])
   const balance = summary?.balance
-  // With a balance, a summary error is from the payout read. A key without
-  // payout access gets neither earnings nor an error.
-  const payoutReadFailed = balance && !summary.earnings && summary.error
   const owed = typeof balance?.balance === 'string' && balance.balance.startsWith('-')
   const canBuy = Boolean(balance && terms?.amounts_cents?.length)
   const notices = {
@@ -90,23 +87,6 @@ export default function WalletSection({
             // A choice or waiver for one service never carries over to another.
             <WalletBuyForm key={terms.pairing} terms={terms} busy={busy} onBuy={onBuy} onCancel={() => { setBuying(false); addButton.current?.focus() }} />
           ) : null}
-          {payoutReadFailed && (
-            <div className="settings-item">
-              <span className="settings-item__body" role="status">
-                <span className="settings-item__title settings-item__title--wrap">We could not check your withdrawal status.</span>
-                <span className="settings-item__sub settings-item__sub--wrap">Checking again won’t start a withdrawal.</span>
-              </span>
-              <button
-                type="button"
-                className="settings__btn settings__btn--outline settings__btn--sm"
-                disabled={Boolean(earnings.busy)}
-                aria-busy={earnings.busy === 'check'}
-                onClick={earnings.onCheck}
-              >
-                {earnings.busy === 'check' ? 'Checking…' : 'Check again'}
-              </button>
-            </div>
-          )}
         </div>
         {notices[notice] && <p className="settings-message" role="status">{notices[notice]}</p>}
         {refusal && <p className="settings-message settings-message--error" role="alert">{refusal}</p>}

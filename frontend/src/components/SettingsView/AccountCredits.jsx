@@ -49,6 +49,25 @@ export default function AccountCredits({ wallet }) {
           }}
         />
       )}
+      {summary.retryWithdrawal && (
+        <div className="settings-list">
+          <div className="settings-item">
+            <span className="settings-item__body" role="status">
+              <span className="settings-item__title settings-item__title--wrap">We could not check your withdrawal status.</span>
+              <span className="settings-item__sub settings-item__sub--wrap">Checking again won’t start a withdrawal.</span>
+            </span>
+            <button
+              type="button"
+              className="settings__btn settings__btn--outline settings__btn--sm"
+              disabled={Boolean(wallet.earningsBusy)}
+              aria-busy={wallet.earningsBusy === 'check'}
+              onClick={wallet.checkWithdrawal}
+            >
+              {wallet.earningsBusy === 'check' ? 'Checking…' : 'Check again'}
+            </button>
+          </div>
+        </div>
+      )}
       {wallet.earningsNotice && <p className="settings-message" role="status">{wallet.earningsNotice}</p>}
       {wallet.earningsRefusal && <p className="settings-message settings-message--error" role="alert">{wallet.earningsRefusal}</p>}
       {/* Last on the page: it can run long, so nothing sits below it. */}

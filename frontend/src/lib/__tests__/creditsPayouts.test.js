@@ -22,7 +22,7 @@ const answer = (body, status = 200) => Response.json(body, { status })
 // failures where neither the balance nor the earnings panel may be present.
 async function openCredits(t, initial = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const server = { pairing: 'A', history: [], reads: [], posts: 0, ...initial }
+  const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, ...initial }
   let hook, close
   t.after(() => {
     close?.()
@@ -40,17 +40,19 @@ async function openCredits(t, initial = {}) {
   globalThis.document = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   globalThis.fetch = async (url, options) => {
     const { pathname, searchParams } = new URL(url, 'https://test.invalid')
+    server.methods.push(options?.method || 'GET')
     if (options?.method === 'POST') server.posts += 1
     const { pairing } = server
     const currency = pairing === 'A' ? 'gbp' : 'usd'
     if (pathname === '/api/identity/credits') {
       if (server.holdRead) await server.holdRead
       if (server.failure === 'summary') return answer({}, 503)
+      const outage = server.failure === 'outage'
       return answer({
         pairing, mode: 'customer',
-        error: server.failure === 'earnings' ? { code: '', message: 'Payouts timed out' } : null,
-        balance: server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
-        earnings: server.failure === 'earnings' ? null : {
+        error: outage || server.failure === 'earnings' ? { code: '', message: 'Payouts timed out' } : null,
+        balance: outage || server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
+        earnings: outage || server.failure === 'earnings' ? null : {
           withdrawal_unresolved: server.unresolved,
           connected: true, transfers_active: true, withdraw_available: true, earned: '5.00',
           withdrawable: '5.00', withdrawable_micro: 5_000_000, destination_ref: `opaque-${pairing}`,
@@ -89,27 +91,52 @@ async function openCredits(t, initial = {}) {
   }
 }
 
-test('a failed withdrawal check keeps a read-only retry until earnings return', async t => {
-  const { server, check, render } = await openCredits(t, { unresolved: true, history: [debit] })
-  assert.match(render(), />Check withdrawal</)
-  server.failure = 'earnings'
-  await check()
-  const failed = render()
-  assert.match(failed, /£2\.00 in credits available/)
-  assert.match(failed, /could not check your withdrawal status/)
-  assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
-  assert.match(failed, /Withdrawal debit/)
-  assert.doesNotMatch(failed, /Withdraw to Stripe|Keep as credits|…aaaa/)
+for (const failure of ['earnings', 'outage', 'summary']) {
+  test(`a failed withdrawal check keeps a read-only retry after ${failure} failure`, async t => {
+    const { server, check, render } = await openCredits(t, { unresolved: true, history: [debit] })
+    assert.match(render(), />Check withdrawal</)
+    server.failure = failure
+    await check()
+    const failed = render()
+    if (failure === 'earnings') assert.match(failed, /£2\.00 in credits available/)
+    if (failure === 'outage') assert.match(failed, /Balance unavailable/)
+    if (failure === 'summary') assert.match(failed, /Your credits could not be read/)
+    assert.match(failed, /could not check your withdrawal status/)
+    assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
+    assert.match(failed, /Withdrawal debit/)
+    assert.doesNotMatch(failed, /Withdraw to Stripe|Keep as credits|…aaaa/)
 
-  const retry = check()
-  assert.match(render(), /<button[^>]*disabled[^>]*>Checking…</)
-  await retry
+    const retry = check()
+    assert.match(render(), /<button[^>]*disabled[^>]*>Checking…</)
+    await retry
+    assert.match(render(), />Check again</)
+    server.failure = null
+    server.unresolved = false
+    await check()
+    assert.match(render(), />Withdraw to Stripe</)
+    assert.doesNotMatch(render(), /Check again|could not check/)
+    assert.deepEqual([...new Set(server.methods)], ['GET'])
+  })
+}
+
+test('a withdrawal retry cannot carry over to another wallet or a later unrelated outage', async t => {
+  const { server, check, render } = await openCredits(t, { unresolved: true })
+  server.failure = 'summary'
+  await check()
   assert.match(render(), />Check again</)
+  server.pairing = 'B'
+  server.failure = 'outage'
+  await check()
+  assert.doesNotMatch(render(), /Check again|…aaaa/)
   server.failure = null
   server.unresolved = false
-  await check()
-  assert.match(render(), />Withdraw to Stripe</)
-  assert.doesNotMatch(render(), /Check again|could not check/)
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.match(render(), /…bbbb/)
+  server.failure = 'summary'
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.doesNotMatch(render(), /Check again|…bbbb/)
   assert.equal(server.posts, 0)
 })
 
@@ -118,8 +145,12 @@ test('retrying a failed earnings read does not discard a completed withdrawal re
   server.failure = 'earnings'
   await withdraw()
   assert.match(render(), receipt)
-  await check()
-  assert.match(render(), receipt)
+  for (const failure of ['outage', 'summary', null]) {
+    server.failure = failure
+    await check()
+    assert.match(render(), receipt)
+    if (failure) assert.match(render(), />Check again</)
+  }
   assert.equal(server.posts, 1)
 })
 

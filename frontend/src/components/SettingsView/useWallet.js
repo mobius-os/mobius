@@ -89,11 +89,19 @@ export function useWallet({ queryClient, active }) {
     if (nextPairing) void restartHistory(queryClient, nextPairing)
     if (mine !== generation.current) return
     pairing.current = nextPairing
-    setSummary(last => ({
-      ...next,
-      activityCurrency: next.balance?.currency
-        || (last?.pairing === nextPairing ? last.activityCurrency : null),
-    }))
+    setSummary(last => {
+      const prior = nextPairing && last?.pairing === nextPairing ? last : null
+      // With a balance, an error and no earnings means the payout read failed.
+      // During a full outage keep only an existing check for this same wallet.
+      const hadCheck = prior?.retryWithdrawal
+        || (prior?.earnings?.withdrawal_unresolved && prior.earnings.withdraw_available)
+      const failed = !next.earnings && (next.error || next.mode === 'unknown')
+      return {
+        ...next,
+        activityCurrency: next.balance?.currency || prior?.activityCurrency || null,
+        retryWithdrawal: Boolean(nextPairing && failed && (next.balance || hadCheck)),
+      }
+    })
     // A fresh earnings read supersedes a provisional outcome, not a receipt.
     setEarningsResult(result => {
       if (!result || result.pairing !== nextPairing || (next.earnings && result.provisional)) return null
@@ -259,12 +267,13 @@ export function useWallet({ queryClient, active }) {
   // Checking a withdrawal still being confirmed only reads the wallet: the
   // service settles a pending withdrawal while reading, and never starts a
   // new one from a read, even when the old one settled meanwhile.
+  const checkPairing = summary?.retryWithdrawal ? summary.pairing : currentPairing
   const checkWithdrawal = useCallback(async () => {
-    if (!mounted.current || !currentPairing || pairing.current !== currentPairing) return
-    const request = { ...result, pairing: currentPairing, busy: 'check' }
+    if (!mounted.current || !checkPairing || pairing.current !== checkPairing) return
+    const request = { ...result, pairing: checkPairing, busy: 'check' }
     setEarningsResult(request)
     await refreshAfterAction(request)
-  }, [currentPairing, refreshAfterAction, result])
+  }, [checkPairing, refreshAfterAction, result])
 
   // A Möbius launched from mobius.you connects to its owner's own wallet: the
   // server asks the launcher for this installation's key, so nobody copies one.
