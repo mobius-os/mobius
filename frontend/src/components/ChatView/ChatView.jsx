@@ -7405,7 +7405,7 @@ export default function ChatView({
           onQueuedInComposerChange={setQueuedInComposer}
           provider={chatInfo?.provider}
           projectRef={chatInfo?.project || null}
-          leftButtons={
+          rightButtons={
             <BrainUsageButton
               // A hidden instance paints no gauge (a handoff cover still
               // does); it reads usage when it is shown again.

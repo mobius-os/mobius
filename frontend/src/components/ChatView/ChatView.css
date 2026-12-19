@@ -5803,3 +5803,58 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
     color: var(--text);
   }
 }
+
+/* ── Two levels (PR 1.4) ─────────────────────────────────────────────
+   Hamza, 17 Dec 2026: Brain moves inside the field, on the right, above
+   Send; both are smaller. The text keeps the left and starts at the top;
+   the right column holds two levels: Brain on top, the primary action
+   (Send, Stop, Steer or Mic) at the bottom. Visible size 32px; each control
+   keeps a 40px hit area through its ::after. */
+.chat__actions {
+  --composer-control: 32px;
+  flex-shrink: 0;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-height: calc(var(--composer-control) * 2 + 4px);
+}
+.chat__pill:has(> .chat__input-line > .chat__actions) .chat__input-line,
+.chat__input-line:has(> .chat__actions) { align-items: stretch; }
+.chat__actions .composer-plus { align-self: center; }
+.chat__actions .chat__plus,
+.chat__actions .chat__action {
+  position: relative;
+  width: var(--composer-control);
+  height: var(--composer-control);
+}
+.chat__actions .chat__plus::after,
+.chat__actions .chat__action::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+/* Inside the field Brain is a plain icon: no own pill, fill or lift. */
+.chat__actions .chat__plus {
+  background-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  border-color: transparent;
+}
+@media (hover: hover) {
+  .chat__actions .chat__plus:not(.chat__plus--active):hover {
+    background-color: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+}
+.chat__actions .chat__plus.chat__plus--active {
+  background-color: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat__actions .chat__plus svg { width: 26px; height: 26px; }
+.chat__actions .chat__action-glyph--send { width: 18px; height: 18px; }
+.chat__actions .chat__action-glyph--steer { width: 16px; height: 16px; }
+.chat__actions .chat__action-glyph--stop { width: 22px; height: 22px; }
+/* Brain now sits at the right edge: its panel opens leftwards. */
+.chat__actions .composer-popover { left: auto; right: 0; }
+.chat__actions .composer-plus__activity-dot { top: 2px; right: 2px; }

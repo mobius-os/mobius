@@ -198,8 +198,11 @@ test('the field and Brain share one see-through frost and one lift that only its
   ))
   assert.doesNotMatch(css, /\.chat__pill:focus-within \{[^}]*(border-color|box-shadow):/,
     'focus never adds a ring or recolours the border')
-  assert.doesNotMatch(css, /\.chat__plus\.chat__plus--active \{[^}]*background/,
+  assert.doesNotMatch(css, /(^|\n)\.chat__plus\.chat__plus--active \{[^}]*background/,
     'an open Brain keeps the composer fill so its gauges stay legible')
+  // Inside the field (PR 1.4) Brain has no pill of its own: the field's fill
+  // is behind it, and an open Brain adds only a light text-tone tint.
+  assert.match(css, /\.chat__actions \.chat__plus\.chat__plus--active \{\s*background-color: color-mix\(in srgb, var\(--text\) \d+%, transparent\);\s*\}/)
   assert.doesNotMatch(css, /\[data-theme="dark"\] \.chat__input-row/,
     'both themes derive the material from theme tokens, with no separate dark value')
   assert.doesNotMatch(css, /\.chat__input-row:has\(\.chat__pill:focus-within/,
