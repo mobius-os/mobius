@@ -427,7 +427,7 @@ def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) ->
   if not stranded:
     attempt.discard()
     return []
-  log.error("a folder delete could not put back %s; it stays in %s", stranded, attempt.folder)
+  log.error("a folder delete could not put back %s; it stays in %s", stranded, attempt.where())
   for taken in owned:
     try:
       if taken.is_dir() and not taken.is_symlink():

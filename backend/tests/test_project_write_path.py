@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1114,6 +1115,102 @@ def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth
     _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
   assert target.read_bytes() == big and target.stat().st_ino == inode
   assert target.stat().st_nlink == 1 and _originals_kept(project_id) == []
+
+
+@pytest.fixture
+def other_filesystem(tmp_path):
+  """A folder on another filesystem than the projects (a real one: renames
+  between them fail with ``EXDEV``), for the version store."""
+  for base in (Path("/dev/shm"), Path(tempfile.gettempdir()), Path("/tmp")):
+    try:
+      if base.is_dir() and os.access(base, os.W_OK) and base.stat().st_dev != tmp_path.stat().st_dev:
+        folder = Path(tempfile.mkdtemp(dir=base, prefix="store-"))
+        break
+    except OSError:
+      continue
+  else:
+    pytest.skip("no second filesystem to keep the store on")
+  yield folder
+  shutil.rmtree(folder, ignore_errors=True)
+
+
+def _store_on(monkeypatch, folder: Path, root: Path) -> None:
+  from app import resource_pressure
+  if folder.stat().st_dev == root.stat().st_dev:
+    pytest.skip("the projects are on the store's other filesystem")
+  monkeypatch.setattr(project_versions, "_store_root", lambda: folder)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": 10**9}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def _fail_recording(monkeypatch):
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_a_failed_overwrite_puts_the_original_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, large):
+  # Both ways across: the file the attempt published is taken back on the
+  # project's filesystem, and the original (a large one copied into the
+  # store, or a small one's kept version) comes back from the store's.
+  project_id = _project(client, auth)
+  if large:
+    target, original, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  else:
+    target = _root(db, project_id) / "data" / "run.sh"
+    target.parent.mkdir(exist_ok=True)
+    original = b"echo hi\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    revision = _rev_bytes(original)
+  _store_on(monkeypatch, other_filesystem, target)
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path=f"data/{target.name}", content=b"small\n", base_revision=revision))
+  assert target.read_bytes() == original and target.stat().st_mode & 0o777 == 0o755
+  assert sorted(os.listdir(target.parent)) == [target.name]  # nothing left beside it
+  assert _originals_kept(project_id) == []
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_failed_delete_or_move_puts_the_file_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  source.chmod(0o755)
+  text = source.read_bytes()
+  _store_on(monkeypatch, other_filesystem, root)
+  _fail_recording(monkeypatch)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and source.stat().st_mode & 0o777 == 0o755
+  assert not (root / "moved.txt").exists()
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "old.md").write_text("old\n")
+  (root / "web").mkdir()
+  (root / "web" / "a.md").write_text("a\n")
+  (root / "web" / "link").symlink_to("a.md")
+  _store_on(monkeypatch, other_filesystem, root)
+  _apply(db, project_id,
+         pm.Change(path="notes.txt", content=None, base_revision=_rev("line 1\nline 2\nline 3\n")),
+         pm.Change(path="new.md", content=b"old\n", base_revision=_rev("old\n"), from_path="old.md"))
+  pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert not (root / "notes.txt").exists() and not (root / "old.md").exists()
+  assert (root / "new.md").read_text() == "old\n"
+  assert not os.path.lexists(root / "web")
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
 
 
 def test_two_large_files_with_the_same_bytes_are_each_put_back_as_they_were(client, auth, db, monkeypatch):

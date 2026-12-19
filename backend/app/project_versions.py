@@ -74,6 +74,7 @@ from pathlib import Path
 
 from app import storage_io, workspace_files
 from app.config import get_settings
+from app.path_utils import NAME_MAX_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -189,11 +190,19 @@ class Attempt:
   (``discard``), so a later attempt of the same request can never discard
   what this one holds. A folder left behind, by a crash or because an
   original could not be put back, is removed by ``sweep``
-  ``UNREFERENCED_GRACE_S`` after its last change."""
+  ``UNREFERENCED_GRACE_S`` after its last change.
+
+  A project's files may be on another filesystem than the store, and a
+  rename never crosses filesystems: what this attempt takes from there
+  waits beside its own path instead (``_temp_beside``), and an original it
+  puts back from the store goes over as a copy on the destination's
+  filesystem, placed by the same no-replace step. Only an attempt left
+  behind leaves such a name in the project folder; ``where`` names it."""
 
   def __init__(self, project_id: str):
     self.folder = _project_dir(project_id) / ASIDE_DIRNAME / uuid.uuid4().hex
     self._count = 0
+    self._beside: list[Path] = []  # slots on another filesystem, beside their path
 
   def _slot(self) -> Path:
     self.folder.mkdir(parents=True, exist_ok=True)
@@ -209,6 +218,15 @@ class Attempt:
       os.rename(path, slot)
     except FileNotFoundError:
       return None
+    except OSError as exc:
+      if exc.errno != errno.EXDEV:
+        raise
+      slot = _temp_beside(path)
+      try:
+        _rename_without_replacing(path, slot)
+      except FileNotFoundError:
+        return None
+      self._beside.append(slot)
     return slot
 
   def write(self, content: bytes, mode: int) -> Path:
@@ -218,15 +236,52 @@ class Attempt:
 
   def put_back(self, slot: Path, path: Path) -> bool:
     """Move ``slot`` to ``path`` unless something is there now: it never
-    replaces anything. False when ``path`` is taken (``slot`` stays)."""
+    replaces anything. False when ``path`` is taken (``slot`` stays). A
+    slot on another filesystem than ``path`` (a file this attempt wrote, or
+    a large original in the store) is copied to a temp file beside
+    ``path`` first, and that copy is moved in by the same step; the slot
+    stays where it is."""
     storage_io.make_parent_folders(path)
     try:
       _rename_without_replacing(slot, path)
     except FileExistsError:
       return False
+    except OSError as exc:
+      if exc.errno != errno.EXDEV:
+        raise
+      temp = _temp_beside(path)
+      try:
+        _copy_durably(slot, temp)
+        _rename_without_replacing(temp, path)
+      except FileExistsError:
+        temp.unlink(missing_ok=True)
+        return False
+      except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+      return True
+    if slot in self._beside:
+      self._beside.remove(slot)
     return True
 
+  def drop(self, slot: Path) -> None:
+    """Remove what this attempt took into ``slot``: it is no longer needed."""
+    if slot.is_dir() and not slot.is_symlink():
+      shutil.rmtree(slot, ignore_errors=True)
+    else:
+      with contextlib.suppress(OSError):
+        slot.unlink()
+    if slot in self._beside:
+      self._beside.remove(slot)
+
+  def where(self) -> str:
+    """Where what this attempt still holds waits: its folder, and any
+    slots beside their paths."""
+    return ", ".join(str(place) for place in (self.folder, *self._beside))
+
   def discard(self) -> None:
+    for slot in list(self._beside):
+      self.drop(slot)
     shutil.rmtree(self.folder, ignore_errors=True)
 
 
@@ -272,12 +327,24 @@ def _link_or_copy(source: Path, dest: Path) -> None:
     pass
   if not _room_to_copy(source.stat().st_size):
     raise NoRoomToKeep("not enough free space to keep a copy of the file")
+  _copy_durably(source, dest)
+
+
+def _copy_durably(source: Path, dest: Path) -> None:
+  """``dest`` becomes a copy of ``source``, mode and times, on disk."""
   shutil.copy2(source, dest, follow_symlinks=False)
   fd = os.open(dest, os.O_RDONLY)
   try:
     os.fsync(fd)
   finally:
     os.close(fd)
+
+
+def _temp_beside(path: Path) -> Path:
+  """A fresh name beside ``path``, so on its filesystem, shaped like an
+  atomic write's temp file (``storage_io.is_atomic_write_temp_name``)."""
+  stem = os.fsencode(path.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "file"
+  return path.parent / f".{stem}.{os.urandom(4).hex()}.tmp"
 
 
 @dataclass(frozen=True)
@@ -363,7 +430,7 @@ def restore_original(project_id: str, original: Path, target: Path) -> None:
       if exc.errno != errno.EXDEV:
         raise
       # A name the direct-edit watcher passes over, like any atomic write.
-      temp = target.parent / f".{target.name[:200]}.{os.urandom(4).hex()}.tmp"
+      temp = _temp_beside(target)
       _link_or_copy(original, temp)
       try:
         os.replace(temp, target)
