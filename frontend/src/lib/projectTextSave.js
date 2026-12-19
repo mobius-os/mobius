@@ -135,15 +135,18 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
 /**
  * The typing an editor still holds when it closes altogether (its project
  * left, the screen it was on replaced), as [path, { content, baseline,
- * revision }] pairs to save in the background: the shown file's unsaved text
- * and every file's kept draft. `shown` is the editor's last state ({ selected,
- * dirty, content, baseline, revision }); a file being co-edited
- * (`coEditedPath`) is held by the server instead.
+ * revision, latest }] pairs to keep until saved (`keepTypingUntilSaved`): the
+ * shown file's unsaved text and every file's kept draft. `shown` is the
+ * editor's last state ({ selected, dirty, content, baseline, revision,
+ * latest }); a file being co-edited (`coEditedPath`) is held by the server
+ * instead. Typing waiting for a choice beside a newer version keeps that
+ * version (`latest`), so it is kept for the choice rather than saved.
  */
 export function typingLeftUnsaved({ shown, drafts, coEditedPath = null }) {
   const left = Object.entries(drafts || {})
   if (shown?.dirty && shown.selected && shown.selected !== coEditedPath) {
-    left.push([shown.selected, { content: shown.content, baseline: shown.baseline, revision: shown.revision }])
+    const typing = { content: shown.content, baseline: shown.baseline, revision: shown.revision }
+    left.push([shown.selected, shown.latest ? { ...typing, latest: shown.latest } : typing])
   }
   return left
 }
@@ -229,7 +232,7 @@ function saveMayWorkLater(cause) {
 }
 
 /**
- * Keeps `typing` ({ content, baseline, revision, typedFrom }) until
+ * Keeps `typing` ({ content, baseline, revision, typedFrom, latest }) until
  * `save(typing)` resolves, retrying a failure that looks temporary for as
  * long as the page is open. `save(typing, path, { yieldOnClash })` must save
  * as the file's owner (`saveAsFileOwner`, with `keptTyping`), so a retry
@@ -239,7 +242,9 @@ function saveMayWorkLater(cause) {
  * from `handOverClosedTyping`, or now), as after a rename or a late
  * handover. The older typing then combines beneath that save, and where
  * both changed the same lines it waits for a choice, with that newer
- * version (`latest`), instead of replacing it. Resolves to 'saved', 'taken'
+ * version (`latest`), instead of replacing it. Typing left while already
+ * waiting for that choice (it carries `latest`) is only kept: it saves only
+ * through the choice, in the editor that takes it back. Resolves to 'saved', 'taken'
  * (an editor took the typing back, or newer typing for the file replaced it)
  * or 'kept' (a refusal retrying cannot fix, such as a clash: still here for
  * the file's next editor).
@@ -253,6 +258,7 @@ export async function keepTypingUntilSaved({
   let at = path
   let key = fileKey(sourceId, at)
   updateKeptTyping(kept => kept.set(key, typing))
+  if (typing.latest) return 'kept'
   for (let attempt = 0; ; attempt += 1) {
     if (keptTyping.get(key) !== typing) return 'taken'
     try {

@@ -246,7 +246,7 @@ export default function ProjectFinder({
       ...Object.fromEntries(Object.entries(current).map(([path, draft]) => [movedPath(path, from, to), draft])),
       // The shown file's edit moves with it and comes back at its new path.
       ...(live?.dirty && isAtOrUnder(live.selected, from)
-        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision } }
+        ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision, latest: live.latest } }
         : {}),
     }))
     if (inProject) onFilesMoved?.(from, to)
@@ -382,7 +382,13 @@ export default function ProjectFinder({
   const [existsError, setExistsError] = useState('')
   useEffect(() => { setExistsError('') }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
-  liveFileRef.current = { selected, dirty, editing, revision, content, baseline }
+  // Kept typing that clashed with a newer save (`latest`) waits for a choice
+  // beside it: Keep as a new file, or Load latest. Until then nothing writes
+  // it (autosave, Done, a co-editing session), and it carries that choice
+  // wherever it goes: another file, a new name, the project left and opened
+  // again (lib/projectTextSave.js).
+  const awaitingChoice = remoteChange?.waiting ? { content: remoteChange.content, revision: remoteChange.revision } : null
+  liveFileRef.current = { selected, dirty, editing, revision, content, baseline, latest: awaitingChoice }
   const savingRef = useRef(false)
   const afterSaveTimer = useRef(null)
   // The text whose save just failed: autosave waits for more typing (or
@@ -538,7 +544,7 @@ export default function ProjectFinder({
       if (handOver) void handOver.end(toKeep)
     }
   }, [saveDraftInBackground, setDrafts])
-  const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected)
+  const liveDocument = !readOnly && source.documentUrl && selected && !liveOffRef.current.has(selected) && !awaitingChoice
     ? {
         url: source.documentUrl,
         token: projectDocumentToken,
@@ -674,9 +680,10 @@ export default function ProjectFinder({
     settledRef.current = null
     if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
       && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
-      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision }
+      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision, latest: previous.latest }
       setDrafts(current => ({ ...current, [previous.selected]: draft }))
-      saveDraftInBackground(previous.selected, draft)
+      // Typing waiting for its choice keeps waiting, unsaved.
+      if (!previous.latest) saveDraftInBackground(previous.selected, draft)
     }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
@@ -711,7 +718,7 @@ export default function ProjectFinder({
     if (draft) {
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
-      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.latest || null)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.latest ? { ...draft.latest, waiting: true } : null)
       setPdfData(null); replaceObjectUrl(null)
       loadedFileRef.current = selected
       // A restored draft is already being edited: no later plain load may
@@ -779,7 +786,7 @@ export default function ProjectFinder({
   }, [source, selected, handoverSettled, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, noteTypedFrom])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
-  useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
+  useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision, latest: awaitingChoice } })
 
   const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
     const snapshot = liveFileRef.current
@@ -809,6 +816,12 @@ export default function ProjectFinder({
       // A save in flight settles this itself (persistText combines on conflict).
       if (!force && savingRef.current) return
       const live = liveFileRef.current
+      // Typing waiting for its choice is not combined with anything unasked:
+      // the choice is offered beside the newest version instead.
+      if (!force && live?.dirty && live.latest) {
+        setRemoteChange({ content: data.content, revision: nextRevision, waiting: true })
+        return
+      }
       if (!force && live?.dirty) {
         // Someone else's edit arrives while this editor has typing not saved
         // yet: take it in around the typing; autosave writes the combination.
@@ -1085,6 +1098,8 @@ export default function ProjectFinder({
   async function saveFile({ finish = false } = {}) {
     if (fileKind !== 'text' || savingRef.current) return
     if (!dirty) { if (finish) setEditing(false); return }
+    // Typing waiting for its choice saves only through that choice.
+    if (awaitingChoice) return
     const path = selected
     const text = content
     savingRef.current = true

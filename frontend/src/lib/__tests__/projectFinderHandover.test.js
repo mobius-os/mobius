@@ -44,9 +44,10 @@ const revisionOf = async text => Array.from(
 // Each test has its own; a save still running from an earlier test reaches
 // that test's server.
 let server
-function fileSource() {
+function fileSource(extra = {}) {
   const server = currentServer()
   return {
+    ...extra,
     id: 'project-1',
     documentUrl: 'wss://example.test/projects/project-1/document',
     changes: async () => json({ cursor: 1, changes: [] }),
@@ -64,7 +65,8 @@ function fileSource() {
     writeFile: async (path, content, expected) => {
       server.writes.push({ path, content })
       if (server.down) return json({ detail: 'Service unavailable' }, 503)
-      if (await revisionOf(server.files[path]) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
+      const current = server.files[path]
+      if (current === undefined ? expected != null : await revisionOf(current) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
       server.files[path] = content
       return json({ ok: true, revision: await revisionOf(content) })
     },
@@ -75,17 +77,20 @@ function fileSource() {
 const currentServer = () => server
 
 beforeEach(() => {
+  // Typing an earlier test left kept goes with it.
+  takeKeptTyping('project-1', 'notes.txt')
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 }
-  server = { files: { 'notes.txt': 'one\ntwo\n' }, reads: [], writes: [], down: false }
+  server = { files: { 'notes.txt': 'one\ntwo\n', 'other.txt': 'other\n' }, reads: [], writes: [], down: false }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
 })
 
-function openFinder() {
-  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: fileSource(), file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {} }
+function openFinder({ source = fileSource(), ...extra } = {}) {
+  const props = { projectId: 'project-1', projectName: 'Notes', fileSource: source, file: 'notes.txt', openFiles: ['notes.txt'], onOpenFile() {}, ...extra }
   const view = renderHook(next => ProjectFinder(next), props)
   const all = () => elementsOf(view.result.current)
   return {
     view,
+    rerender: next => view.rerender({ ...props, ...next }),
     editor: () => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt'),
     text: () => all().filter(element => typeof element.props.children === 'string').map(element => element.props.children).join('\n'),
     button: label => all().find(element => element.type === 'button' && [element.props.children].flat().includes(label)),
@@ -170,4 +175,110 @@ test('kept typing that clashed with a newer save opens beside it for a choice, a
     assert.equal(finder.editor(), undefined)
   } finally { finder.view.unmount() }
   assert.equal(unloadAsks(), false)
+})
+
+// Typing a closed editor left, which clashed with a newer save of the same
+// lines: kept for a choice beside that newer version.
+async function keepClashedTyping() {
+  server.files['notes.txt'] = 'one\nTWO\n'
+  const latest = { content: 'one\nTWO\n', revision: await revisionOf('one\nTWO\n') }
+  const typing = { content: 'one\nmine\n', baseline: 'one\ntwo\n', revision: await revisionOf('one\ntwo\n'), typedFrom: null }
+  const outcome = await keepTypingUntilSaved({
+    sourceId: 'project-1', path: 'notes.txt', typing,
+    save: async () => { throw Object.assign(new Error('This file changed elsewhere on the same lines.'), { code: 'file_changed', latest }) },
+  })
+  assert.equal(outcome, 'kept')
+}
+
+test('typing waiting for its choice saves nothing on Done or on leaving, and comes back with the choice', async () => {
+  await keepClashedTyping()
+  const first = openFinder()
+  try {
+    assert.ok(await until(() => first.editor()?.props.value === 'one\nmine\n'))
+    assert.equal(first.editor().props.live, null, 'no co-editing session takes it in unasked')
+    // Done neither saves it nor leaves it.
+    first.button('Done').props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 900))
+    await settle()
+    assert.deepEqual(server.writes, [])
+    assert.equal(first.editor()?.props.value, 'one\nmine\n')
+    assert.match(first.text(), /This file changed elsewhere/)
+  } finally { first.view.unmount() }
+  // Back: the project is left without a choice. Nothing is written, and the
+  // typing is kept, with its choice, while the page stays open.
+  await new Promise(resolve => setTimeout(resolve, 900))
+  assert.deepEqual(server.writes, [])
+  assert.equal(server.files['notes.txt'], 'one\nTWO\n')
+  assert.equal(unloadAsks(), true, 'closing the page still asks')
+  // Opened again: the same typing, beside the same choice. Opening a file
+  // shows it, as the project's tabs do.
+  let second
+  second = openFinder({ onOpenFile: path => second.rerender({ file: path, openFiles: ['notes.txt', path] }) })
+  try {
+    assert.ok(await until(() => second.editor()?.props.value === 'one\nmine\n'))
+    assert.match(second.text(), /This file changed elsewhere/)
+    await new Promise(resolve => setTimeout(resolve, 900))
+    assert.deepEqual(server.writes, [])
+    // Keep as a new file: the typing goes to a copy; the file keeps the newer save.
+    second.button('Keep as a new file').props.onClick()
+    assert.ok(await until(() => server.writes.length === 1))
+    assert.match(server.writes[0].path, /^notes-draft-\d{6}\.txt$/)
+    assert.equal(server.writes[0].content, 'one\nmine\n')
+    assert.ok(await until(() => /notes-draft-\d{6}\.txt/.test(second.text())), 'the copy opens')
+  } finally { second.view.unmount() }
+  await settle()
+  assert.equal(server.files['notes.txt'], 'one\nTWO\n')
+  assert.equal(takeKeptTyping('project-1', 'notes.txt'), null)
+  assert.equal(unloadAsks(), false)
+})
+
+test('typing waiting for its choice goes to another file and back unsaved, still waiting', async () => {
+  await keepClashedTyping()
+  const finder = openFinder({ openFiles: ['notes.txt', 'other.txt'] })
+  try {
+    assert.ok(await until(() => finder.editor()?.props.value === 'one\nmine\n'))
+    finder.rerender({ file: 'other.txt' })
+    await settle()
+    await new Promise(resolve => setTimeout(resolve, 900))
+    assert.deepEqual(server.writes, [], 'switching away saves nothing in the background')
+    finder.rerender({ file: 'notes.txt' })
+    assert.ok(await until(() => finder.editor()?.props.value === 'one\nmine\n'))
+    assert.match(finder.text(), /This file changed elsewhere/)
+    await new Promise(resolve => setTimeout(resolve, 900))
+    assert.deepEqual(server.writes, [])
+    // Load latest: the newer version, with nothing written.
+    finder.button('Load latest').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+  } finally { finder.view.unmount() }
+  await settle()
+  assert.deepEqual(server.writes, [])
+  assert.equal(unloadAsks(), false)
+})
+
+test('a newer version arriving while typing waits for its choice is offered beside it, never combined', async () => {
+  await keepClashedTyping()
+  // A project's server checks combined saves, so the typing would win the
+  // lines both changed if it were combined.
+  const source = fileSource({ liveSync: true, keepVersion: async () => ({ ok: true }) })
+  const finder = openFinder({ source })
+  try {
+    assert.ok(await until(() => finder.editor()?.props.value === 'one\nmine\n'))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await settle()
+    // Someone saves again.
+    server.files['notes.txt'] = 'one\nTWO\nthree\n'
+    const reads = server.reads.length
+    globalThis.window.dispatchEvent(new CustomEvent('mobius:project-change', { detail: { projectId: 'project-1', change: { path: 'notes.txt' } } }))
+    assert.ok(await until(() => server.reads.length > reads), 'the file is read again')
+    await settle()
+    await new Promise(resolve => setTimeout(resolve, 900))
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\nmine\n', 'not combined unasked')
+    assert.deepEqual(server.writes, [])
+    finder.button('Load latest').props.onClick()
+    await settle()
+  } finally { finder.view.unmount() }
+  assert.equal(server.files['notes.txt'], 'one\nTWO\nthree\n')
+  assert.deepEqual(server.writes, [])
 })

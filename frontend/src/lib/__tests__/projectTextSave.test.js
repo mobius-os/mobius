@@ -192,6 +192,34 @@ test('an editor closed before its autosave ran still hands over the shown file a
   assert.deepEqual(typingLeftUnsaved({ shown: null, drafts: null }), [])
 })
 
+test('an editor closed on typing waiting for its choice hands it over with that choice', () => {
+  const latest = { content: 'theirs', revision: 'r3' }
+  const shown = { selected: 'notes.md', dirty: true, content: 'typed', baseline: 'saved', revision: 'r1', latest }
+  const drafts = { 'other.md': { content: 'kept', baseline: 'old', revision: 'r2', latest } }
+  assert.deepEqual(typingLeftUnsaved({ shown, drafts }), [
+    ['other.md', drafts['other.md']],
+    ['notes.md', { content: 'typed', baseline: 'saved', revision: 'r1', latest }],
+  ])
+})
+
+test('left typing already waiting for its choice is kept for it, never saved', async () => {
+  const server = fakeServer('notes.md', 'theirs\n')
+  let attempts = 0
+  const latest = { content: 'theirs\n', revision: revisionOf('theirs\n') }
+  const typing = { content: 'mine\n', baseline: 'one\n', revision: revisionOf('one\n'), typedFrom: null, latest }
+  const outcome = await keepTypingUntilSaved({
+    sourceId: 'project-1', path: 'notes.md', typing,
+    save: async () => { attempts += 1; return { saved: 'mine\n', revision: revisionOf('mine\n') } },
+    sleep: async () => {},
+  })
+  assert.equal(outcome, 'kept')
+  assert.equal(attempts, 0, 'no save is tried')
+  assert.equal(unloadAsks(), true)
+  assert.deepEqual(takeKeptTyping('project-1', 'notes.md'), typing, 'it comes back with its choice')
+  assert.equal(unloadAsks(), false)
+  assert.equal(server.files['notes.md'], 'theirs\n')
+})
+
 // A server that answers 503 while `down`, as one restarting or overloaded does.
 function flakyServer(path, text) {
   const server = fakeServer(path, text)
