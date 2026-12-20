@@ -216,7 +216,8 @@ test('genuine hidden failures have durable red drawer attention while restart pa
   // Accessible marker names and recovery/failure precedence are mounted in dependencyPresentation.test.js.
   const failureRule = drawerCss.match(/\.drawer__failure-dot\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(failureRule, /border-radius:\s*50%/)
-  assert.match(failureRule, /background:\s*var\(--danger\)/)
+  assert.match(failureRule, /color:\s*var\(--m-dot-danger, var\(--danger\)\)/)
+  assert.match(failureRule, /background:\s*currentColor/)
   assert.doesNotMatch(failureRule, /transform:/)
   assert.match(drawer, /recoveryLabel, failed, building, attentionDot/)
   const recoveryRule = drawerCss.match(/\.drawer__recovery-icon\s*\{[\s\S]*?\}/)?.[0] || ''
@@ -1107,9 +1108,9 @@ test('chat drawer indicators distinguish owner input, active work, waiting, and 
   )
   assert.match(drawerCss, /\.drawer__attention-diamond\s*\{[\s\S]*?transform:\s*rotate\(45deg\)/)
   assert.match(drawerCss, /\.drawer__owner-input-dot\s*\{[\s\S]*?var\(--warning\)/)
-  assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[\s\S]*?background:\s*var\(--accent\)/)
+  assert.match(drawerCss, /\.drawer__streaming-dot\s*\{[^}]*color:\s*var\(--m-dot-accent, var\(--accent\)\);[^}]*background:\s*currentColor/)
   assert.match(drawerCss, /\.drawer__waiting-icon\s*\{[\s\S]*?color:\s*var\(--accent\)/)
-  assert.match(drawerCss, /\.drawer__attention-dot\s*\{[\s\S]*?border:\s*1\.5px solid var\(--green\)/)
+  assert.match(drawerCss, /\.drawer__attention-dot\s*\{[^}]*color:\s*var\(--m-dot-green, var\(--green\)\);[^}]*border:\s*1\.5px solid currentColor/)
   assert.doesNotMatch(drawerCss, /\.drawer__contribution-pending/)
 })
 

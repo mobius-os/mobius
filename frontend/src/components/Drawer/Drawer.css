@@ -1058,8 +1058,8 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  color: var(--accent);
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
@@ -1095,9 +1095,10 @@
   margin-right: 2px;
   color: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
-/* Light: the same amber as on dark. The warning *text* role is darkened for
-   reading, which turned this small diamond brown; a marker takes the fill. */
-[data-theme="light"] .drawer__owner-input-dot { color: var(--warning-fill, var(--warning)); }
+/* Light: the marker amber (--m-dot-warning, index.css), dark enough for a
+   6px diamond on a normal and a selected row, without the brown of the
+   darkened warning *text* role. */
+[data-theme="light"] .drawer__owner-input-dot { color: var(--m-dot-warning); }
 
 /* "The latest background run FINISHED while you were elsewhere" — a
    different row state from the streaming dot above, and it has to stay
@@ -1115,9 +1116,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  color: var(--green);
+  color: var(--m-dot-green, var(--green));
   background: transparent;
-  border: 1.5px solid var(--green);
+  border: 1.5px solid currentColor;
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
@@ -1133,8 +1134,8 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  color: var(--danger);
-  background: var(--danger);
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor;
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
@@ -1174,8 +1175,8 @@
   height: 8px;
   margin-left: 8px;
   border-radius: 50%;
-  color: var(--accent);
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   /* The shared status-dot ring (--m-dot-ring in index.css). */
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
@@ -1267,8 +1268,8 @@
 /* The status-dot ring fills the 13px badge, mixed into its --bg fill. */
 .drawer__apps-card-dot--building::after,
 .drawer__apps-card-dot--new::after { box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--bg)); }
-.drawer__apps-card-dot--building::after { color: var(--accent); background: var(--accent); }
-.drawer__apps-card-dot--new::after { color: var(--green); border: 1.5px solid var(--green); }
+.drawer__apps-card-dot--building::after { color: var(--m-dot-accent, var(--accent)); background: currentColor; }
+.drawer__apps-card-dot--new::after { color: var(--m-dot-green, var(--green)); border: 1.5px solid currentColor; }
 .drawer__apps-card-dot--needs::after {
   width: 6.5px;
   height: 6.5px;
@@ -1276,7 +1277,7 @@
   transform: rotate(45deg);
   background: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
-[data-theme="light"] .drawer__apps-card-dot--needs::after { background: var(--warning-fill, var(--warning)); }
+[data-theme="light"] .drawer__apps-card-dot--needs::after { background: var(--m-dot-warning); }
 
 .drawer__apps-card-rename {
   display: flex;

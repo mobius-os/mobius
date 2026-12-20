@@ -116,7 +116,13 @@ body,
    --m-gap             space between controls in a row (8px)
    --m-icon            an icon in a control (20px)
    --m-dot-ring        the soft ring around a status dot (3px)
-   --m-dot-ring-mix    how much of the dot's own colour the ring carries (22%)
+   --m-dot-ring-mix    how much of the dot's own colour the ring carries
+                       (22%; 16% on a light page)
+   --m-dot-accent, --m-dot-green, --m-dot-danger, --m-dot-warning
+                       a marker's colour: the vivid role on a dark page; on
+                       a light page the role with 35% of --text, so a 6px
+                       dot keeps 3:1 against its ring and a selected row,
+                       and the "needs you" diamond stays amber (4.2:1+)
 
    A status dot is a filled disc in its colour with that ring around it:
    colour: <role>; background: currentColor;
@@ -126,9 +132,10 @@ body,
    of transparent, so the icon never shows through the ring. Shape still
    carries meaning where colour alone would not: the hollow "finished" ring
    stays hollow and the "you are needed" diamond stays a diamond.
-   A marker's colour is the vivid role (--accent, --green, --danger,
-   --warning-fill), never a *-text role: those are darkened for reading on a
-   light page, which turns a small dot or diamond brown.
+   A marker's colour is its --m-dot-* token, never a *-text role: those are
+   darkened for reading on a light page, which turns a small dot or diamond
+   brown, and never the raw vivid role on a light page, which is too pale
+   for a 6px shape next to its own ring.
 
    Menus and dialogs have their own, read in ui/Menu.css and ui/Dialog.css:
    --m-radius-menu, --m-radius-menu-row, --m-menu-fill, --m-menu-line,
@@ -147,6 +154,17 @@ body,
     --m-icon: 20px;
     --m-dot-ring: 3px;
     --m-dot-ring-mix: 22%;
+    --m-dot-accent: var(--accent);
+    --m-dot-green: var(--green);
+    --m-dot-danger: var(--danger);
+    --m-dot-warning: var(--warning-fill, var(--warning));
+  }
+  :where([data-theme="light"]) {
+    --m-dot-ring-mix: 16%;
+    --m-dot-accent: color-mix(in srgb, var(--accent) 65%, var(--text));
+    --m-dot-green: color-mix(in srgb, var(--green) 65%, var(--text));
+    --m-dot-danger: color-mix(in srgb, var(--danger) 65%, var(--text));
+    --m-dot-warning: color-mix(in srgb, var(--warning-fill, var(--warning)) 65%, var(--text));
   }
 }
 
