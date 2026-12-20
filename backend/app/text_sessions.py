@@ -590,13 +590,17 @@ async def _write_checkpoint(session: Session) -> None:
   display_name = ", ".join(name for name, _count in session.authors.values())[:256]
   # Typing is admitted per person as it arrives (``routes.project_documents``
   # checks access on every push), so the checkpoint carries only text its
-  # authors were allowed to type, whoever of them is its actor.
+  # authors were allowed to type, whoever of them is its actor. A member's
+  # typing stays theirs whoever is credited: an app source it lands in waits
+  # for the owner's review (``app_source_review``).
+  with_member_edits = any(key.startswith("member:") for key in session.authors)
   _txn, [outcome] = await pm.apply_changeset(
     project_id=session.project_id, root=session.root, actor_key=actor_key, display_name=display_name,
-    changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision)],
+    changes=[pm.Change(path=session.path, content=content, base_revision=session.checkpoint_revision,
+                       with_member_edits=with_member_edits)],
     check_author=False,
   )
-  if outcome.result == pm.REFUSED:
+  if outcome.result in (pm.REFUSED, pm.BLOCKED, pm.NO_ROOM):
     return
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:

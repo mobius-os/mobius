@@ -1163,6 +1163,72 @@ test('signal helper queues bounded structured events instead of overwriting a fi
   }
 })
 
+function queuedSignal(name, payload) {
+  const events = []
+  const previousWindow = globalThis.window
+  const previousDocument = globalThis.document
+  globalThis.window = new EventTarget()
+  globalThis.document = new EventTarget()
+  const signal = makeSignal('7', {
+    async _queueSignals(batch) { events.push(...batch) },
+  })
+  try {
+    signal(name, payload)
+    globalThis.window.dispatchEvent(new Event('pagehide'))
+    assert.equal(events.length, 1)
+    return events[0]
+  } finally {
+    signal._destroy()
+    globalThis.window = previousWindow
+    globalThis.document = previousDocument
+  }
+}
+
+test('signal field limits never leave half a Unicode character at the boundary', () => {
+  const short = 'a'.repeat(79) + '🌍'
+  const long = 'a'.repeat(499) + '🌍'
+  const event = queuedSignal(short, { [short]: long })
+  assert.ok(event.name.isWellFormed())
+  const [key] = Object.keys(event.payload)
+  assert.ok(key.isWellFormed())
+  assert.ok(event.payload[key].isWellFormed())
+  assert.ok(event.payload[key].startsWith('a'.repeat(499)))
+})
+
+test('signal keeps the first field when another key truncates to the same spelling', () => {
+  const key = 'a'.repeat(79)
+  const fitting = queuedSignal('sample', { [key]: 'kept', [key + '🌍']: 'other' })
+  assert.deepEqual(fitting.payload, { [key]: 'kept' })
+
+  const filler = 'é'.repeat(500)
+  const padding = 'x'.repeat(400)
+  const oversized = queuedSignal('sample', { filler, padding, [key]: 'kept', [key + '🌍']: 'b'.repeat(500) })
+  assert.deepEqual(oversized.payload, { filler, padding, [key]: 'kept' })
+})
+
+test('signal text from the caller with half a Unicode character stays valid', () => {
+  const half = '🌍'.slice(0, 1)
+  const event = queuedSignal(`clip-${half}-done`, { [`key-${half}-x`]: `${half}value` })
+  assert.equal(event.name, 'clip-\uFFFD-done')
+  assert.deepEqual(event.payload, { 'key-\uFFFD-x': '\uFFFDvalue' })
+})
+
+test('a trailing unmatched surrogate is replaced unless clipping split a pair', () => {
+  const high = '🌍'.slice(0, 1)
+  const event = queuedSignal(high, { [high]: 'tail' + high })
+  assert.equal(event.name, '\uFFFD')
+  assert.deepEqual(event.payload, { '\uFFFD': 'tail\uFFFD' })
+  const prefix = 'a'.repeat(79)
+  assert.equal(queuedSignal(prefix + high + 'x', {}).name, prefix + '\uFFFD')
+  assert.equal(queuedSignal(prefix + '🌍', {}).name, prefix)
+})
+
+test('signal size includes the six-byte server escape for ASCII DEL', () => {
+  const text = '\x7f'.repeat(500)
+  const { payload } = queuedSignal('sample', { first: text, second: text, last: 1 })
+  assert.deepEqual(payload, { first: text, last: 1 })
+})
+
 test('signal helper never queues an event above the server ASCII byte budget', async () => {
   const previousWindow = globalThis.window
   const previousDocument = globalThis.document

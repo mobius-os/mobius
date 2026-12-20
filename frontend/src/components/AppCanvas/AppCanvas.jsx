@@ -2215,49 +2215,55 @@ const AppCanvas = forwardRef(function AppCanvas({
   // in-app state) — only appId+version identify a frame. During a swap the
   // incoming frame keeps the same key when promoted (only its className flips),
   // so it is NOT reloaded at the moment it becomes visible.
+  //
+  // Every frame version sits in one stable branch. A dialog over the app (the
+  // key request) holds that branch inert, so a frame a swap adds while it is
+  // open is blocked too, without the dialog reopening.
   return (
     <div className="canvas-wrap" ref={canvasWrapRef}>
-      {frameVersions.map((v) => {
-        const isLive = v === swap.liveVersion
-        // The response CSP applies the opaque-origin sandbox. Keeping the
-        // element unsandboxed until navigation lets the shell worker serve
-        // this versioned document from CacheStorage while offline.
-        return (
-          <iframe
-            ref={frameRefCb(v)}
-            key={`${appId}-${v}`}
-            className={`canvas ${isLive ? 'canvas--live' : 'canvas--incoming'}${
-              isLive && intentHandoffPending ? ' canvas--intent-pending' : ''
-            }`}
-            src={appFrameRequestUrl(appId, v, frameRev)}
-            title={appName || 'Mini-app'}
-            // data-app-id marks the app's VISIBLE browsing context. Exactly one
-            // frame carries it (the live one) at every observable moment, so
-            // useNavigation's `iframe[data-app-id="…"]` selector always resolves
-            // the frame the user sees — even mid-swap. The hidden incoming frame
-            // withholds it, and so does an embedded transcript view.
-            data-app-id={isLive && navigationTarget ? appId : undefined}
-            data-frame-version={v}
-            // The app document is sandboxed to an opaque origin, so a bare
-            // `allow="feature"` (which targets only the src origin) never
-            // reaches it: delegated features must name `*`, which still
-            // reaches only this frame and what it nests. An explicit
-            // `fullscreen` entry overrides `allowFullScreen`, so it needs `*`
-            // too. `clipboard-write` stays bare because apps copy through the
-            // host clipboard broker. The motion sensors (accelerometer,
-            // gyroscope, magnetometer) let `devicemotion` and
-            // `deviceorientation` events reach the app; unlike camera and
-            // location they carry no shell-owned permission grant. `web-share *`
-            // lets an app open the device share sheet from a tap; the browser
-            // still requires that user gesture and shows its own sheet. Pointer
-            // lock is a sandbox flag in the frame's response CSP (backend
-            // `app_frame_csp`), not a feature.
-            allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
-            allowFullScreen
-            onLoad={() => handleFrameLoad(v)}
-          />
-        )
-      })}
+      <div className="canvas-frames">
+        {frameVersions.map((v) => {
+          const isLive = v === swap.liveVersion
+          // The response CSP applies the opaque-origin sandbox. Keeping the
+          // element unsandboxed until navigation lets the shell worker serve
+          // this versioned document from CacheStorage while offline.
+          return (
+            <iframe
+              ref={frameRefCb(v)}
+              key={`${appId}-${v}`}
+              className={`canvas ${isLive ? 'canvas--live' : 'canvas--incoming'}${
+                isLive && intentHandoffPending ? ' canvas--intent-pending' : ''
+              }`}
+              src={appFrameRequestUrl(appId, v, frameRev)}
+              title={appName || 'Mini-app'}
+              // data-app-id marks the app's VISIBLE browsing context. Exactly one
+              // frame carries it (the live one) at every observable moment, so
+              // useNavigation's `iframe[data-app-id="…"]` selector always resolves
+              // the frame the user sees — even mid-swap. The hidden incoming frame
+              // withholds it, and so does an embedded transcript view.
+              data-app-id={isLive && navigationTarget ? appId : undefined}
+              data-frame-version={v}
+              // The app document is sandboxed to an opaque origin, so a bare
+              // `allow="feature"` (which targets only the src origin) never
+              // reaches it: delegated features must name `*`, which still
+              // reaches only this frame and what it nests. An explicit
+              // `fullscreen` entry overrides `allowFullScreen`, so it needs `*`
+              // too. `clipboard-write` stays bare because apps copy through the
+              // host clipboard broker. The motion sensors (accelerometer,
+              // gyroscope, magnetometer) let `devicemotion` and
+              // `deviceorientation` events reach the app; unlike camera and
+              // location they carry no shell-owned permission grant. `web-share *`
+              // lets an app open the device share sheet from a tap; the browser
+              // still requires that user gesture and shows its own sheet. Pointer
+              // lock is a sandbox flag in the frame's response CSP (backend
+              // `app_frame_csp`), not a feature.
+              allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
+              allowFullScreen
+              onLoad={() => handleFrameLoad(v)}
+            />
+          )
+        })}
+      </div>
       <CameraPreviewLayer preview={cameraPreview} />
       {/* Host-painted media.call video. Covers exactly the frame's box, so tiles
           given in the app's CSS pixels move, resize, and clip with the frame;
