@@ -1314,7 +1314,11 @@ or a charge: the ledger's currency could not be read, so nothing was asked or
 charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 (the credits service refused the key; the owner needs to pair again).
 The key is scoped to your app, so another app's identical key never replays
-your charge.
+your charge. For an unpackaged app the scope is one installation. If an old
+charge cannot be attributed to this installation (`legacy_payment_unverified`),
+stop and tell the owner to check the wallet. Do not retry under a new key or
+deliver paid work. A wallet without booking lookup cannot clear a new local
+payment, even by handle.
 
 Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and

@@ -206,9 +206,12 @@ def charge_credits_for_call(
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
-  # The permanent package id outlives reinstalls and slug changes; an
-  # owner-built app has none, so its row id stands in.
-  payer = f"package:{app.package_id}" if app.package_id else f"app:{app.id}"
+  # A package survives reinstallation. A local app's slug and row number
+  # can both be reused after purge. Neither identifies a payment.
+  if not app.install_id:
+    raise HTTPException(503, {"code": "installation_unavailable",
+                              "message": "The app's installation identity is unavailable."})
+  payer = f"package:{app.package_id}" if app.package_id else f"install:{app.install_id}"
   # A payer may read its own charge; only an app that also manages the owner's
   # credits may read the owner's balance the service returns alongside it.
   manages = app_manages_credits(app)
@@ -216,7 +219,7 @@ def charge_credits_for_call(
   stable = credits_client.listing_binding_enabled()
   terms = dict(seller="" if stable else body.seller, priced_app=body.app, action=body.action,
                max_price_micro=body.max_price_micro, listing_id=body.listing_id)
-  held = credits_confirmations.held(app.id, key) if stable else None
+  held = credits_confirmations.held(app.install_id, key) if stable else None
   if stable and (body.listing_id is None or held is None or not held.matches(**terms)):
     # A charge already booked under this key is read back, never quoted again:
     # the owner's Pay lives in memory and a restart forgets it, and the listing
@@ -252,9 +255,10 @@ def charge_credits_for_call(
     })
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
-    app_id=app.id, app_name=app.name, key=key, **terms,
+    app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
     describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,
-                            listing_id=body.listing_id, paying_app=app))
+                            listing_id=body.listing_id, paying_app=app,
+                            idempotency_key=body.idempotency_key))
   if stable:
     _check_creator_grant(app, payment)
   try:
@@ -291,8 +295,8 @@ def _creator_not_allowed() -> HTTPException:
 
 
 def _quote(seller: str, priced_app: str, action: str,
-           max_price_micro: int, *, listing_id: str | None = None,
-           paying_app: models.App | None = None) -> credits_confirmations.Quote:
+           max_price_micro: int, *, listing_id: str | None,
+           paying_app: models.App, idempotency_key: str) -> credits_confirmations.Quote:
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
@@ -304,7 +308,7 @@ def _quote(seller: str, priced_app: str, action: str,
   binding = None
   if listing_id is not None:
     match, binding = credits_client.listing_for_pay(listing_id, priced_app, action)
-    if paying_app is None or not stable_creator_can_be_paid(paying_app, binding.creator, priced_app):
+    if not stable_creator_can_be_paid(paying_app, binding.creator, priced_app):
       raise _creator_not_allowed()
     currency, pairing = binding.currency, binding.pairing
   else:
@@ -330,6 +334,8 @@ def _quote(seller: str, priced_app: str, action: str,
       "message": "The creator's price is higher than this app agreed to pay.",
       "price_micro": price_micro, "max_price_micro": max_price_micro,
     })
+  if not paying_app.package_id:
+    credits_client.check_legacy_payment(paying_app.id, idempotency_key, pairing)
   return credits_confirmations.Quote(
     description=str(match.get("description") or ""), price_micro=price_micro,
     currency=currency, pairing=pairing, binding=binding)

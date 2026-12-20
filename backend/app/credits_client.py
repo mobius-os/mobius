@@ -272,12 +272,11 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     fields = detail if isinstance(detail, dict) else {}
     code = str(fields.get("code") or "")
     if lookup:
-      # Only a missing booking or an older service without the route is
-      # a miss. A refused lookup says nothing about a prior charge.
-      if response.status_code == 404 and (
-        code in ("charge_not_found", "not_found") or detail == "Not Found"
-      ):
+      # An absent route is not proof that a legacy charge was never made.
+      if response.status_code == 404 and code == "charge_not_found":
         raise CreditsUnavailable("No booking found.", status=404, code="charge_not_found")
+      if response.status_code == 404 and (code == "not_found" or detail == "Not Found"):
+        raise CreditsUnavailable("Booking lookup unavailable.", status=404, code="lookup_unavailable")
       raise _charge_outcome_unknown()
     message = str(fields.get("message") or "")
     extra = {key: value for key, value in fields.items() if key not in ("code", "message")}
@@ -684,6 +683,25 @@ def _payment_credentials(pairing: str | None) -> dict:
   return credentials
 
 
+def check_legacy_payment(app_id: int, idempotency_key: str, pairing: str) -> None:
+  """Only an explicit miss permits a new Pay under the installation key.
+
+  Old local charges used a reusable row number. A match cannot prove which
+  installation paid: never return its receipt or invite a second purchase.
+  """
+  credentials = _payment_credentials(pairing)
+  old_key = app_scoped_key(f"app:{app_id}", idempotency_key)
+  try:
+    _call("GET", f"{_BOOKED_CHARGE_PATH}{old_key}", credentials)
+  except CreditsUnavailable as error:
+    if error.code == "charge_not_found":
+      return
+    raise _charge_outcome_unknown() from error
+  raise CreditsUnavailable(
+    "This payment cannot be attributed to this installation. Check the wallet before continuing.",
+    status=409, code="legacy_payment_unverified")
+
+
 def booked_charge(scoped_key: str, app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None) -> dict | None:
   """The charge this owner already booked under ``scoped_key``, read back, or
@@ -711,7 +729,7 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", credentials)
   except CreditsUnavailable as error:
-    if error.code == "charge_not_found":
+    if error.code in ("charge_not_found", "lookup_unavailable"):
       return None
     raise
 

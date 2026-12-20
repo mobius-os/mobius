@@ -58,6 +58,7 @@ class Quote:
 class Payment:
   id: str
   app_id: int
+  install_id: str  # private; the integer app id can be reused after purge
   app_name: str
   key: str  # the app-scoped idempotency key, one payment's identity
   seller: str
@@ -112,15 +113,15 @@ def _expire() -> None:
       del _payments[pid]
 
 
-def _find(app_id: int, key: str) -> Payment | None:
-  payment = next((p for p in _payments.values() if p.app_id == app_id and p.key == key), None)
+def _find(install_id: str, key: str) -> Payment | None:
+  payment = next((p for p in _payments.values() if p.install_id == install_id and p.key == key), None)
   # A cancellation covers the whole key, even before a changed quote's booking lookup.
   if payment is not None and payment.state == DECLINED:
     raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
   return payment
 
 
-def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: str,
+def require(*, app_id: int, install_id: str, app_name: str, key: str, seller: str, priced_app: str,
             action: str, max_price_micro: int, describe,
             listing_id: str | None = None) -> Payment:
   """Return the confirmed payment for this charge, or refuse until it is.
@@ -132,7 +133,7 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
   """
   with _lock:
     _expire()
-    payment = _find(app_id, key)
+    payment = _find(install_id, key)
     if payment is not None and not payment.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
       listing_id=listing_id,
@@ -149,15 +150,16 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
     except credits_client.CreditsUnavailable as error:
       raise credits_client.as_http(error) from error
     with _lock:
-      payment = _find(app_id, key)
+      payment = _find(install_id, key)
       if payment is None:
-        if sum(p.app_id == app_id and p.state == WAITING for p in _payments.values()) \
+        if sum(p.install_id == install_id and p.state == WAITING for p in _payments.values()) \
             >= MAX_WAITING_PER_APP:
           raise HTTPException(429, {
             "code": "too_many_payments_waiting",
             "message": "This app already has payments waiting for you. Answer those first.",
           })
-        payment = Payment(id=secrets.token_hex(8), app_id=app_id, app_name=app_name, key=key,
+        payment = Payment(id=secrets.token_hex(8), app_id=app_id, install_id=install_id,
+                          app_name=app_name, key=key,
                           seller=seller, priced_app=priced_app, action=action,
                           max_price_micro=max_price_micro,
                           description=quote.description or action,
@@ -173,11 +175,11 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
   })
 
 
-def held(app_id: int, key: str) -> Payment | None:
+def held(install_id: str, key: str) -> Payment | None:
   """The terms held for this key, refusing a cancelled payment."""
   with _lock:
     _expire()
-    return _find(app_id, key)
+    return _find(install_id, key)
 
 
 def forget(payment: Payment) -> None:
@@ -186,11 +188,11 @@ def forget(payment: Payment) -> None:
     _payments.pop(payment.id, None)
 
 
-def waiting(app_id: int) -> list[dict]:
+def waiting(install_id: str) -> list[dict]:
   """The payments of one app still waiting for the owner, oldest first."""
   with _lock:
     _expire()
-    found = sorted((p for p in _payments.values() if p.app_id == app_id and p.state == WAITING),
+    found = sorted((p for p in _payments.values() if p.install_id == install_id and p.state == WAITING),
                    key=lambda p: p.at)
     return [p.view() for p in found]
 
@@ -201,7 +203,7 @@ def waiting(app_id: int) -> list[dict]:
 ANSWERED, GONE = "answered", "gone"
 
 
-def answer(app_id: int, payment_id: str, pay: bool) -> str:
+def answer(install_id: str, payment_id: str, pay: bool) -> str:
   """Record the owner's Pay or Cancel, returning ``ANSWERED``.
 
   A payment answered before (a second press, or another device) keeps that
@@ -212,7 +214,7 @@ def answer(app_id: int, payment_id: str, pay: bool) -> str:
   with _lock:
     _expire()
     payment = _payments.get(payment_id)
-    if payment is None or payment.app_id != app_id:
+    if payment is None or payment.install_id != install_id:
       return GONE
     if payment.state != WAITING:
       return payment.state
@@ -223,7 +225,7 @@ def answer(app_id: int, payment_id: str, pay: bool) -> str:
     # keeps refusing that key for the same window.
     payment.at = time.monotonic()
   from app.broadcast import get_system_broadcast
-  get_system_broadcast().publish({"type": "credits_charge_answered", "appId": str(app_id)})
+  get_system_broadcast().publish({"type": "credits_charge_answered", "appId": str(payment.app_id)})
   return ANSWERED
 
 

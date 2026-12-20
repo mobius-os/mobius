@@ -109,8 +109,18 @@ published price; the app cannot choose it, only decline a quote greater than
 its `max_price_micro`. Pay authorizes at most the quoted price and only on the
 credits connection that supplied it. A higher price needs fresh approval.
 Retrying the same idempotency key charges once; the key is scoped to the paying
-app before it reaches the service, so two apps
-that pick the same key never replay each other's charge. An upstream 5xx,
+app before it reaches the service. A packaged app keeps its package scope.
+Without a package, the scope is one installation, not its reusable row number
+or slug. Pending questions and answers always belong to one installation.
+Restoring from trash preserves it; purging and installing again does not.
+
+Before asking for Pay in either mode, an unpackaged app needs the wallet's
+by-key lookup to rule out a charge under its old numeric scope. If one exists,
+409 `legacy_payment_unverified` gives no receipt and starts no second payment:
+stop and check the wallet, do not rotate the key. If the lookup is unavailable
+(including an older service without it), the outcome remains unknown. Missing
+installation identity refuses checkout with 503 `installation_unavailable`.
+An upstream 5xx,
 transport failure or unreadable receipt on `/charges` answers 503
 `charge_outcome_unknown`: the charge may have been made. Retry with the same
 idempotency key, never a new one. The client never retries automatically.

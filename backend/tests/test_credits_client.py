@@ -54,7 +54,8 @@ def owner_pays(request, monkeypatch):
   def confirmed(**charge):
     credentials = credits_client.load_credentials()
     return credits_confirmations.Payment(
-      id="test", app_id=charge["app_id"], app_name=charge["app_name"],
+      id="test", app_id=charge["app_id"], install_id=charge["install_id"],
+      app_name=charge["app_name"],
       key=charge["key"], seller=charge["seller"], priced_app=charge["priced_app"],
       action=charge["action"], max_price_micro=charge["max_price_micro"],
       description="", currency="usd", price_micro=charge["max_price_micro"],
@@ -671,7 +672,7 @@ def test_only_an_app_service_with_spend_credits_can_charge(client, auth, db, pai
   assert paired.calls[-1]["json"] == {
     **CHARGE, "buyer_app": "granted",
     "idempotency_key": credits_client.app_scoped_key(
-      f"app:{granted.id}", CHARGE["idempotency_key"]),
+      f"install:{granted.install_id}", CHARGE["idempotency_key"]),
   }
 
 
