@@ -67,12 +67,26 @@ def read_transitions(data_dir: str | Path) -> list[dict[str, Any]]:
   return read_jsonl_records(transitions_path(data_dir))
 
 
-def last_recorded_state(data_dir: str | Path) -> tuple[bool, bool] | None:
-  """The state the newest record holds, or None when nothing is recorded."""
-  records = read_jsonl_records(transitions_path(data_dir), limit=1)
-  if not records:
+def _transition_time(record: dict[str, Any]) -> datetime | None:
+  """Only complete boolean verdicts can start or end a stretch."""
+  if not isinstance(record, dict) or isinstance(record.get("ts"), bool):
     return None
-  return tuple(bool(records[-1].get(key)) for key in VERDICTS)
+  if not all(isinstance(record.get(key), bool) for key in VERDICTS):
+    return None
+  return _record_time(record)
+
+
+def last_recorded_state(data_dir: str | Path, now: datetime) -> tuple[bool, bool] | None:
+  """Resume in time order, even after a clock correction. Last append wins ties."""
+  cutoff = round(now.timestamp(), 1)
+  latest = None
+  state = None
+  for record in read_transitions(data_dir):
+    at = _transition_time(record)
+    if at is not None and at.timestamp() <= cutoff and (latest is None or at >= latest):
+      latest = at
+      state = record["could_sleep"], record["could_sleep_ignoring_schedules"]
+  return state
 
 
 # --- the summary ---
@@ -88,9 +102,14 @@ def summarize(
 ) -> dict[str, Any]:
   """Minutes per local day that each verdict held, and its longest stretches."""
   ordered = sorted(
-    (record for record in records if _record_time(record) is not None),
+    filter(_transition_time, records),
     key=_record_time,
   )
+  # A clock correction can leave transitions after the requested instant.
+  # Compare at the same precision used by transition_record.
+  cutoff = round(now.timestamp(), 1)
+  while ordered and _record_time(ordered[-1]).timestamp() > cutoff:
+    ordered.pop()
   summary: dict[str, Any] = {
     "timezone": str(zone), "recording_since": None, "transitions": len(ordered),
     "observed_minutes": 0.0, "days": [], "totals": {}, "longest_stretches": {},

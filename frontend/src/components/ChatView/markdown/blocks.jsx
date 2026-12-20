@@ -154,9 +154,17 @@ export function CodeBlock({ token }) {
 
 /** A table that cannot fit even with wrapped cells scrolls sideways behind a
  * drawn bar. Native scrollbars cannot carry it: the shell hides them, and
- * iOS WebKit never paints styled ones in a page (WebKit bug 198858). */
-function useTableScrollbar() {
+ * iOS WebKit never paints styled ones in a page (WebKit bug 198858). Since it
+ * scrolls anyway, it also gets SCROLLING_TABLE, which gives its prose back a
+ * readable width instead of wrapping it to the longest word (markdown.css). */
+const SCROLLING_TABLE = 'md-table-wrap--scrolls'
+
+/** `content` is what the table shows (its token): a change to it can change
+ * whether the table fits without resizing its box, as when a streamed link
+ * closes and its long destination becomes a short label. */
+function useTableScrollbar(content) {
   const scrollRef = useRef(null)
+  const measureRef = useRef(null)
   const thumbRef = useRef(null)
   const dragRef = useRef(null)
   const [overflowing, setOverflowing] = useState(false)
@@ -170,19 +178,37 @@ function useTableScrollbar() {
     thumb.style.transform = `translateX(${offsetPercent}%)`
   }
 
-  useEffect(() => {
+  // Before paint, so a table that cannot fit is never first drawn squeezed.
+  useLayoutEffect(() => {
     const scroller = scrollRef.current
     if (!scroller || typeof ResizeObserver === 'undefined') return undefined
     const measure = () => {
+      // Whether the table fits is a question for the wrapping layout, so a
+      // widened table is measured without its readable width, which goes
+      // straight back with any scroll position the narrower table clamped.
+      // A changed answer reaches the class by a render: resizing the table in
+      // this callback would resize the observed scroller in the same loop.
+      const widened = scroller.classList.contains(SCROLLING_TABLE)
+      const scrollLeft = scroller.scrollLeft
+      scroller.classList.remove(SCROLLING_TABLE)
       setOverflowing(scroller.scrollWidth > scroller.clientWidth + 1)
+      if (widened) {
+        scroller.classList.add(SCROLLING_TABLE)
+        scroller.scrollLeft = scrollLeft
+      }
       sync()
     }
+    measureRef.current = measure
     const observer = new ResizeObserver(measure)
     observer.observe(scroller)
     if (scroller.firstElementChild) observer.observe(scroller.firstElementChild)
     measure()
-    return () => observer.disconnect()
+    return () => { observer.disconnect(); measureRef.current = null }
   }, [])
+
+  // A widened table keeps its box when its content changes, so no resize
+  // says it may fit now: measure the wrapping layout again before paint.
+  useLayoutEffect(() => { measureRef.current?.() }, [content])
 
   // Before paint, so a newly shown bar never flashes a full-width thumb.
   useLayoutEffect(sync, [overflowing])
@@ -201,10 +227,14 @@ function useTableScrollbar() {
 }
 
 export function Table({ token, onInternalNav, mediaDimensions }) {
-  const bar = useTableScrollbar()
+  const bar = useTableScrollbar(token)
   return (
     <div className="md-table-frame">
-      <div className="md-table-wrap" ref={bar.scrollRef} onScroll={bar.sync}>
+      <div
+        className={bar.overflowing ? `md-table-wrap ${SCROLLING_TABLE}` : 'md-table-wrap'}
+        ref={bar.scrollRef}
+        onScroll={bar.sync}
+      >
         <table className="md-table">
           <thead>
             <tr>
