@@ -348,3 +348,45 @@ test('typing waiting for its choice over a removed file is kept for that choice 
   assert.deepEqual(server.writes, [])
   assert.equal(unloadAsks(), false)
 })
+
+
+test('Keep as a new file settles the copied typing at once: leaving while the copy\u2019s refresh is pending writes nothing to the original', async () => {
+  await keepClashedTyping()
+  // The result refresh after the copy never finishes before the project is left.
+  const first = openFinder({ onSourceChanged: () => new Promise(() => {}) })
+  try {
+    assert.ok(await until(() => first.editor()?.props.value === 'one\nmine\n'))
+    first.button('Keep as a new file').props.onClick()
+    assert.ok(await until(() => server.writes.length === 1))
+    assert.match(server.writes[0].path, /^notes-draft-\d{6}\.txt$/)
+    await settle()
+  } finally { first.view.unmount() }
+  await new Promise(resolve => setTimeout(resolve, 2_500))
+  await settle()
+  assert.equal(server.writes.length, 1, 'only the copy was written')
+  assert.equal(server.files['notes.txt'], 'one\nTWO\n', 'the newer save stands')
+  assert.equal(takeKeptTyping('project-1', 'notes.txt'), null, 'the copy holds the typing; nothing is kept for the original')
+  assert.equal(unloadAsks(), false)
+})
+
+test('typing added after Keep as a new file copied the draft keeps waiting for its choice when the project is left', async () => {
+  await keepClashedTyping()
+  const first = openFinder({ onSourceChanged: () => new Promise(() => {}) })
+  try {
+    assert.ok(await until(() => first.editor()?.props.value === 'one\nmine\n'))
+    first.button('Keep as a new file').props.onClick()
+    assert.ok(await until(() => server.writes.length === 1))
+    await settle()
+    // More typing, after the copy took its text, before the refresh settles.
+    first.editor().props.onChange('one\nmine\nmore\n')
+    await settle()
+  } finally { first.view.unmount() }
+  await new Promise(resolve => setTimeout(resolve, 2_500))
+  await settle()
+  assert.equal(server.writes.length, 1, 'nothing is written to the original')
+  assert.equal(server.files['notes.txt'], 'one\nTWO\n')
+  const kept = takeKeptTyping('project-1', 'notes.txt')
+  assert.equal(kept?.content, 'one\nmine\nmore\n', 'the later typing is kept')
+  assert.equal(kept?.latest?.content, 'one\nTWO\n', 'beside the version it clashed with, for a choice')
+})
+

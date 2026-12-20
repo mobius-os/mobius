@@ -114,6 +114,16 @@ const FINDER_WIDE_MIN_PX = 680
 // project's tabs. On a page of its own it is the tree (mobile) or the tree
 // beside the file (desktop, container-query driven); showing a file opens one
 // history entry, so the browser Back button returns to the tree in-tab.
+// What leaving `path` keeps of its typing (`draft`), given what Keep as a
+// new file copied (`copied`): nothing when the copy holds exactly that text;
+// typing added since, waiting for its choice beside the version the copy
+// was made against, never saved unasked; otherwise the typing as it is.
+function leftAfterCopy(path, draft, copied) {
+  if (copied?.path !== path) return draft
+  if (draft.content === copied.content) return null
+  return { ...draft, latest: draft.latest || copied.latest || undefined }
+}
+
 export default function ProjectFinder({
   projectId,
   projectName,
@@ -200,8 +210,12 @@ export default function ProjectFinder({
   const liveFileRef = useRef(null)
   // The file that was shown, for keeping its edit when another takes its place.
   const shownRef = useRef(null)
-  // A shown file whose edit is already kept elsewhere (a saved copy).
-  const settledRef = useRef(null)
+  // A shown file whose typing Keep as a new file copied: { path, content,
+  // latest }. From the moment the copy is saved, the copy owns exactly that
+  // text, so leaving the file (another file, the project closed) never
+  // writes it to the original; typing added after it keeps waiting for its
+  // choice beside `latest`, unsaved (`leftAfterCopy`).
+  const copiedRef = useRef(null)
 
   const setDrafts = useCallback(update => {
     draftsRef.current = update(draftsRef.current)
@@ -479,7 +493,10 @@ export default function ProjectFinder({
   handOverLeftTypingRef.current = handOverLeftTyping
   useEffect(() => () => {
     const left = typingLeftUnsaved({ shown: liveFileRef.current, drafts: draftsRef.current, coEditedPath: liveUpRef.current })
-    for (const [path, draft] of left) keepLeftTypingRef.current(path, draft)
+    for (const [path, draft] of left) {
+      const kept = leftAfterCopy(path, draft, copiedRef.current)
+      if (kept) keepLeftTypingRef.current(path, kept)
+    }
   }, [])
 
   // Co-editing (lib/liveDocument.js): while the open file's session is up,
@@ -703,16 +720,17 @@ export default function ProjectFinder({
     // place (another tab, the tree, Back); showing it again restores it. A
     // closed tab's edit goes with the tab.
     const previous = shownRef.current
-    const settled = settledRef.current
+    const copied = copiedRef.current
     // A file shown anew waits for a choice only if its restored typing does.
     setChoiceWaits(false)
-    settledRef.current = null
-    if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
-      && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
-      const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision, latest: previous.latest }
+    copiedRef.current = null
+    const left = previous?.selected && previous.selected !== selected && previous.dirty
+      ? leftAfterCopy(previous.selected, previous, copied) : null
+    if (left && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
+      const draft = { content: left.content, baseline: left.baseline, revision: left.revision, latest: left.latest }
       setDrafts(current => ({ ...current, [previous.selected]: draft }))
       // Typing waiting for its choice keeps waiting, unsaved.
-      if (!previous.latest) saveDraftInBackground(previous.selected, draft)
+      if (!left.latest) saveDraftInBackground(previous.selected, draft)
     }
     if (!selected) {
       setFileKind('none'); setContent(''); setBaseline(''); setHighlighted(null)
@@ -1176,6 +1194,7 @@ export default function ProjectFinder({
   // No Save button: typing saves itself shortly after each pause.
   useEffect(() => {
     if (!dirty || busy || saving || remoteChange || choiceWaits || content === failedTextRef.current) return undefined
+    if (copiedRef.current?.path === selected) return undefined // the copy holds it; leaving settles it
     const timer = window.setTimeout(() => { void saveFile() }, AUTOSAVE_MS)
     return () => window.clearTimeout(timer)
     // saveFile reads the current render's state; the timer restarts with it.
@@ -1193,26 +1212,35 @@ export default function ProjectFinder({
     const suffix = dot > 0 ? name.slice(dot) : ''
     const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
     const target = `${dir}${stem}-draft-${stamp}${suffix}`
+    const original = selected
+    const copiedText = content
+    const latest = liveFileRef.current?.latest
+      || (remoteChange?.deleted ? { deleted: true } : remoteChange ? { content: remoteChange.content, revision: remoteChange.revision } : null)
     setBusy(true); setError('')
     try {
       await jsonOrThrow(
-        await source.writeFile(target, content, null),
+        await source.writeFile(target, copiedText, null),
         'Draft copy failed:',
       )
-      const original = selected
-      const removed = !!remoteChange?.deleted
-      setRemoteChange(null)
-      setChoiceWaits(false)
-      await refetchWorkspace()
-      await refreshOutputAfterSourceChange(target)
-      // The copy holds the draft now: the original's tab reloads the shared
-      // version, or closes when that file is gone.
-      settledRef.current = original
-      openFileAt(target)
-      if (removed) forgetRemoved(original)
     } catch (cause) {
       setError(cause?.message || 'Could not preserve the draft as a copy.')
-    } finally { setBusy(false) }
+      setBusy(false)
+      return
+    }
+    // The copy holds this text from now on, before anything else is awaited:
+    // the original's tab reloads the shared version, or closes when that
+    // file is gone, and leaving meanwhile writes none of it to the original.
+    copiedRef.current = { path: original, content: copiedText, latest }
+    const removed = !!remoteChange?.deleted
+    setRemoteChange(null)
+    setChoiceWaits(false)
+    try {
+      await refetchWorkspace()
+      await refreshOutputAfterSourceChange(target)
+    } catch { /* the copy is saved; the views catch up on their next refresh */ }
+    setBusy(false)
+    openFileAt(target)
+    if (removed) forgetRemoved(original)
   }
 
   function setCsvRows(rows) {
