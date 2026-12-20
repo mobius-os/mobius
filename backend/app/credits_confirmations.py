@@ -73,6 +73,12 @@ class Payment:
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
 
+  def matches(self, *, seller: str, priced_app: str, action: str, max_price_micro: int,
+              listing_id: str | None) -> bool:
+    """Only these exact terms can reuse this question or the owner's Pay."""
+    return (self.seller, self.priced_app, self.action, self.max_price_micro, self.listing_id) == (
+      seller, priced_app, action, max_price_micro, listing_id)
+
   def view(self) -> dict:
     return {
       "id": self.id, "app_id": self.app_id, "app_name": self.app_name,
@@ -107,7 +113,11 @@ def _expire() -> None:
 
 
 def _find(app_id: int, key: str) -> Payment | None:
-  return next((p for p in _payments.values() if p.app_id == app_id and p.key == key), None)
+  payment = next((p for p in _payments.values() if p.app_id == app_id and p.key == key), None)
+  # A cancellation covers the whole key, even before a changed quote's booking lookup.
+  if payment is not None and payment.state == DECLINED:
+    raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
+  return payment
 
 
 def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: str,
@@ -123,13 +133,10 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
   with _lock:
     _expire()
     payment = _find(app_id, key)
-    if payment is not None and payment.state == DECLINED:
-      # Checked before anything else about the charge: changing the price or
-      # the seller under a cancelled key never asks the owner again either.
-      raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
-    if payment is not None and (payment.seller, payment.priced_app, payment.action,
-                                payment.max_price_micro, payment.listing_id) != (
-                                  seller, priced_app, action, max_price_micro, listing_id):
+    if payment is not None and not payment.matches(
+      seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
+      listing_id=listing_id,
+    ):
       # The same key for a different payment: the owner never saw this one.
       _payments.pop(payment.id, None)
       payment = None
@@ -166,11 +173,11 @@ def require(*, app_id: int, app_name: str, key: str, seller: str, priced_app: st
   })
 
 
-def holds(app_id: int, key: str) -> bool:
-  """Whether this app's charge under ``key`` has a question or answer here."""
+def held(app_id: int, key: str) -> Payment | None:
+  """The terms held for this key, refusing a cancelled payment."""
   with _lock:
     _expire()
-    return _find(app_id, key) is not None
+    return _find(app_id, key)
 
 
 def forget(payment: Payment) -> None:

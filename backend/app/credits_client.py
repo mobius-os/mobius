@@ -676,8 +676,16 @@ def creator_review_labels(targets: list[str]) -> dict[str, tuple[str, str, str]]
 _STANDING, _REVERSED = "charged", ("partially_reversed", "reversed")
 
 
+def _payment_credentials(pairing: str | None) -> dict:
+  credentials = _paired()
+  if pairing is not None and credentials["pairing"] != pairing:
+    raise CreditsUnavailable("The credits connection changed since Pay was shown.",
+                             status=409, code=CHARGE_PAIRING_CHANGED)
+  return credentials
+
+
 def booked_charge(scoped_key: str, app: str, action: str, *,
-                  listing_id: str | None, seller: str) -> dict | None:
+                  listing_id: str | None, seller: str, pairing: str | None) -> dict | None:
   """The charge this owner already booked under ``scoped_key``, read back, or
   None when nothing is booked under it.
 
@@ -693,8 +701,15 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
   replay; a lookup that fails or answers unreadably, including a booking that
   does not name its whole call, is ``charge_outcome_unknown``.
   """
+  return _read_booking(_payment_credentials(pairing), scoped_key, app, action,
+                       listing_id=listing_id, seller=seller)
+
+
+def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
+                  listing_id: str | None, seller: str, replay_id: str | None = None) -> dict | None:
+  """Validate the booking, including the exact charge when reconciling a POST replay."""
   try:
-    booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", _paired())
+    booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", credentials)
   except CreditsUnavailable as error:
     if error.code == "charge_not_found":
       return None
@@ -709,13 +724,18 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
   status = booked.get("status")
   if status not in (_STANDING, *_REVERSED):
     raise _charge_outcome_unknown()
-  field("charge_id", _UUID)
+  charge_id = field("charge_id", _UUID)
   # Only a valid, complete identity can prove the key paid for another call.
   booked_call = (
     field("listing_id", _UUID) if listing_id is not None else field("seller", _HANDLE),
     field("app", _SLUG), field("action", _SLUG),
   )
-  if booked_call != (listing_id if listing_id is not None else seller, app, action):
+  expected_call = (listing_id if listing_id is not None else seller, app, action)
+  if replay_id is not None:
+    # Contradictory answers cannot prove either payment or a key conflict.
+    if charge_id != replay_id or booked_call != expected_call:
+      raise _charge_outcome_unknown()
+  elif booked_call != expected_call:
     raise CreditsUnavailable("That key was used for a different call.", status=409,
                              code="idempotency_conflict")
   if status != _STANDING:
@@ -726,23 +746,29 @@ def booked_charge(scoped_key: str, app: str, action: str, *,
 
 
 def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,
-                 buyer_app: str) -> dict:
+                 app: str, action: str, buyer_app: str) -> dict:
   """Pay the listing the owner confirmed, at its confirmed price.
 
   ``scoped_key`` is already ``app_scoped_key``'s. A service re-paired since the
   owner saw the payment refuses with ``pairing_changed`` and charges nothing.
   """
-  credentials = _paired()
-  if credentials["pairing"] != binding.pairing:
-    raise CreditsUnavailable("The credits connection changed since Pay was shown.",
-                             status=409, code=CHARGE_PAIRING_CHANGED)
+  credentials = _payment_credentials(binding.pairing)
   result = _call("POST", "v2/charges", credentials, {
     "listing_id": binding.listing_id, "idempotency_key": scoped_key,
     "price_micro": int(price_micro), "buyer_app": buyer_app})
   charge_id = result.get("charge_id")
   if (result.get("listing_id") != binding.listing_id
+      or not isinstance(result.get("replayed"), bool)
       or not isinstance(charge_id, str) or not _UUID.fullmatch(charge_id)):
     raise _charge_outcome_unknown()
+  if result["replayed"]:
+    # POST repeats the original receipt even after a refund. Read its current
+    # status under the same wallet and key, never a newly paired wallet.
+    booked = _read_booking(credentials, scoped_key, app, action, listing_id=binding.listing_id,
+                           seller=binding.seller, replay_id=charge_id)
+    if booked is None:
+      raise _charge_outcome_unknown()
+    return booked
   return result
 
 

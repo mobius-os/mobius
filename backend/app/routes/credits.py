@@ -199,7 +199,7 @@ def charge_credits_for_call(
   only a ``"seller:<id>/<app>"`` (or ``"*/<app>"``) entry; the handle it sends
   is never who is paid. A handle-named retry then only reads back a charge
   booked under its key before the cutover, and pays nothing; a listing-bound
-  one with no Pay held here reads back its booked charge before it is quoted.
+  one reads back its booked charge before any new quote, including a re-quote.
   """
   if body.method != "credits":
     raise HTTPException(422, {
@@ -214,14 +214,20 @@ def charge_credits_for_call(
   manages = app_manages_credits(app)
   key = credits_client.app_scoped_key(payer, body.idempotency_key)
   stable = credits_client.listing_binding_enabled()
-  if stable and (body.listing_id is None or not credits_confirmations.holds(app.id, key)):
+  terms = dict(seller="" if stable else body.seller, priced_app=body.app, action=body.action,
+               max_price_micro=body.max_price_micro, listing_id=body.listing_id)
+  held = credits_confirmations.held(app.id, key) if stable else None
+  if stable and (body.listing_id is None or held is None or not held.matches(**terms)):
     # A charge already booked under this key is read back, never quoted again:
     # the owner's Pay lives in memory and a restart forgets it, and the listing
     # may since have been withdrawn or repriced. Only a real miss goes on to the
     # quote, the grant and Pay.
+    if held and held.state == credits_confirmations.CONFIRMED:
+      _check_creator_grant(app, held)
     try:
       booked = credits_client.booked_charge(
-        key, body.app, body.action, listing_id=body.listing_id, seller=body.seller)
+        key, body.app, body.action, listing_id=body.listing_id, seller=body.seller,
+        pairing=held.pairing if held else None)
     except credits_client.CreditsUnavailable as error:
       raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
     if booked is not None:
@@ -246,20 +252,16 @@ def charge_credits_for_call(
     })
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
-    app_id=app.id, app_name=app.name, key=key,
-    seller="" if stable else body.seller, priced_app=body.app, action=body.action,
-    max_price_micro=body.max_price_micro,
+    app_id=app.id, app_name=app.name, key=key, **terms,
     describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,
-                            listing_id=body.listing_id, paying_app=app),
-    listing_id=body.listing_id)
-  if stable and (not payment.binding or
-                 not stable_creator_can_be_paid(app, payment.binding.creator, payment.priced_app)):
-    # The grant is checked again at charge time: it may have changed since Pay.
-    raise _creator_not_allowed()
+                            listing_id=body.listing_id, paying_app=app))
+  if stable:
+    _check_creator_grant(app, payment)
   try:
     if payment.binding:
       charged = credits_client.charge_bound(
-        payment.binding, payment.key, payment.price_micro, buyer_app=app.package_id or app.slug)
+        payment.binding, payment.key, payment.price_micro, app=payment.priced_app,
+        action=payment.action, buyer_app=app.package_id or app.slug)
     else:
       charged = credits_client.charge(
         body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
@@ -273,6 +275,12 @@ def charge_credits_for_call(
       credits_confirmations.forget(payment)
     raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
   return charged if manages else credits_client.payer_charge_view(charged)
+
+
+def _check_creator_grant(app: models.App, payment: credits_confirmations.Payment) -> None:
+  # The grant may have changed since Pay, including when a retry changes its terms.
+  if not payment.binding or not stable_creator_can_be_paid(app, payment.binding.creator, payment.priced_app):
+    raise _creator_not_allowed()
 
 
 def _creator_not_allowed() -> HTTPException:

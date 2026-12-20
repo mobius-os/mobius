@@ -114,7 +114,7 @@ def test_listing_bound_pay_quotes_and_charges_the_listing_through_v2(client, aut
   app = _payer(db, "payer")
   headers = _as(db, app, "private")
   bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING,
-                                       "amount_micro": 400_000, "balance_micro": 9})
+                                       "amount_micro": 400_000, "balance_micro": 9, "replayed": False})
 
   shown = _ask_and_pay(client, auth, app, headers)
   assert (shown["seller"], shown["listing_id"], shown["app"], shown["price"], shown["currency"]) == (
@@ -124,7 +124,7 @@ def test_listing_bound_pay_quotes_and_charges_the_listing_through_v2(client, aut
   charged = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert charged.status_code == 200, charged.text
   # A spend-only app still sees only its own charge, never the balance.
-  assert charged.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000}
+  assert charged.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False}
   [sent] = _calls(bound, "v2/charges")
   assert sent["json"] == {
     "listing_id": LISTING, "price_micro": 400_000, "buyer_app": "payer",
@@ -141,7 +141,7 @@ def test_a_rename_does_not_change_who_is_paid(client, auth, db, bound):
   # Ana renamed herself, and someone else took the name "ana": the listing,
   # read by its id, still names her account, so the grant still pays her.
   _listing(bound, seller="ana-renamed")
-  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING})
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": False})
   shown = _ask_and_pay(client, auth, app, headers)
   assert shown["seller"] == "ana-renamed"
   assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
@@ -172,7 +172,8 @@ def test_listing_bound_pay_needs_the_stable_grant(client, auth, db, bound):
   assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required"
 
 
-def test_a_revoked_grant_refuses_an_already_confirmed_payment(client, auth, db, bound):
+@pytest.mark.parametrize("ceiling", [500_000, 499_999])
+def test_a_revoked_grant_refuses_an_already_confirmed_payment(client, auth, db, bound, ceiling):
   app = _payer(db, "payer")
   headers = _as(db, app, "private")
   _ask_and_pay(client, auth, app, headers)
@@ -180,10 +181,11 @@ def test_a_revoked_grant_refuses_an_already_confirmed_payment(client, auth, db, 
   app.capability_contract = {"data": {"spend_credits": ["*/notes"]}}
   assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
   db.commit()
-  refused = client.post("/api/identity/credits/charges", json=CHARGE,
+  bound.calls.clear()
+  refused = client.post("/api/identity/credits/charges", json={**CHARGE, "max_price_micro": ceiling},
                         headers=_as(db, app, "private"))
   assert refused.status_code == 403 and refused.json()["detail"]["code"] == "seller_not_allowed"
-  assert not _calls(bound, "v2/charges")
+  assert not bound.calls
 
 
 def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
@@ -270,28 +272,159 @@ def test_a_handle_retry_against_a_service_without_the_lookup_is_listing_required
 # --- A booking whose answer was lost ---------------------------------------------
 
 
-def _lose_the_answer_and_restart(client, auth, app, headers, bound):
-  """The owner pays, the wallet books the charge, its answer never arrives, and
-  a restart then forgets the owner's Pay."""
+def _lose_the_answer(client, auth, app, headers, bound):
+  """The owner pays and the wallet books the charge, but its answer never arrives."""
   _ask_and_pay(client, auth, app, headers)
   bound.answers["v2/charges"] = httpx.ReadTimeout("no answer")
   lost = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
-  credits_confirmations.clear()
   bound.calls.clear()
+  # A POST replay has the original charge answer, not the current refund status.
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING,
+                                      "amount_micro": 400_000, "replayed": True})
 
 
-def test_a_listing_retry_after_a_restart_reads_back_its_paid_charge_without_a_new_quote(
-  client, auth, db, bound,
+@pytest.mark.parametrize("status, refunded", [("partially_reversed", 100_000), ("reversed", 400_000)])
+@pytest.mark.parametrize("include_status", [False, True])
+def test_held_retry_refuses_a_refund_just_as_after_restart(
+  client, auth, db, bound, status, refunded, include_status,
 ):
   app = _payer(db, "payer")
   headers = _as(db, app, "private")
-  _lose_the_answer_and_restart(client, auth, app, headers, bound)
+  _lose_the_answer(client, auth, app, headers, bound)
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[lookup] = _booking(status=status, reversed_micro=refunded)
+  if include_status:
+    bound.answers["v2/charges"][1]["status"] = status
+
+  for restart in (False, True):
+    if restart:
+      credits_confirmations.clear()
+    retry = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+    assert retry.status_code == 409, retry.text
+    assert retry.json()["detail"]["code"] == "charge_reversed"
+  assert len(_calls(bound, "v2/charges")) == 1
+  assert len(_calls(bound, lookup)) == 2
+
+
+@pytest.mark.parametrize("status, refunded", [("partially_reversed", 100_000), ("reversed", 400_000)])
+def test_changed_ceiling_cannot_requote_a_refunded_key(client, auth, db, bound, status, refunded):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[lookup] = _booking(status=status, reversed_micro=refunded)
+  changed = {**CHARGE, "max_price_micro": 499_999}
+  retry = client.post("/api/identity/credits/charges", json=changed, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "charge_reversed"
+  assert bound.calls == _calls(bound, lookup) and len(bound.calls) == 1
+  assert not credits_confirmations.waiting(app.id)
+
+
+def test_changed_ceiling_cannot_move_a_retry_to_another_wallet(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  credits_client.pair(SERVICE_URL, "mbc_another_key")
+  bound.calls.clear()
+  changed = {**CHARGE, "max_price_micro": 499_999}
+  retry = client.post("/api/identity/credits/charges", json=changed, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+  assert not bound.calls and not credits_confirmations.waiting(app.id)
+
+
+def test_changed_ceiling_does_not_override_a_decline(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  path = "/api/identity/credits/charges"
+  assert client.post(path, json=CHARGE, headers=headers).status_code == 409
+  [question] = credits_confirmations.waiting(app.id)
+  credits_confirmations.answer(app.id, question["id"], False)
+  bound.calls.clear()
+  retry = client.post(path, json={**CHARGE, "max_price_micro": 499_999}, headers=headers)
+  assert retry.status_code == 403 and retry.json()["detail"]["code"] == "payment_declined"
+  assert not bound.calls and not credits_confirmations.waiting(app.id)
+
+
+def test_changed_ceiling_requires_fresh_pay_only_after_a_booking_miss(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  changed = {**CHARGE, "max_price_micro": 499_999}
+  bound.answers[lookup] = httpx.ReadTimeout("no answer")
+  retry = client.post("/api/identity/credits/charges", json=changed, headers=headers)
+  assert retry.status_code == 503 and retry.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.id)
+  bound.answers[lookup] = (404, {"detail": {"code": "charge_not_found"}})
+  fresh = client.post("/api/identity/credits/charges", json=changed, headers=headers)
+  assert fresh.status_code == 409 and fresh.json()["detail"]["code"] == "confirmation_required"
+  [question] = credits_confirmations.waiting(app.id)
+  assert question["max_price_micro"] == changed["max_price_micro"]
+  assert not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("answer", [
+  (404, {"detail": {"code": "charge_not_found"}}), httpx.ReadTimeout("no answer"),
+  _booking(status=None), _booking(charge_id=CY), _booking(listing_id=CY),
+  _booking(app="notes"), _booking(action="edit"),
+])
+def test_held_retry_preserves_pay_when_the_replay_cannot_be_verified(client, auth, db, bound, answer):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[lookup] = answer
+  unknown = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert unknown.status_code == 503, unknown.text
+  assert unknown.json()["detail"]["code"] == "charge_outcome_unknown"
+
+  bound.answers[lookup] = _booking()
+  retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert retried.status_code == 200, retried.text
+  assert retried.json()["charge_id"] == CHARGE_ID and retried.json()["replayed"] is True
+  assert "balance_micro" not in retried.json()
+  first, second = _calls(bound, "v2/charges")
+  assert first["json"] == second["json"]
+  assert first["json"]["idempotency_key"] == _booked_key(app)
+  assert len(_calls(bound, lookup)) == 2
+
+
+def test_held_retry_reads_the_wallet_that_answered_the_post(client, auth, db, bound, monkeypatch):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[lookup] = _booking(status="reversed", reversed_micro=400_000)
+
+  def change_pairing_after_post(method, url, **kwargs):
+    response = bound(method, url, **kwargs)
+    if method == "POST":
+      credits_client._save_credentials(SERVICE_URL, "mbc_another_key")
+    return response
+
+  monkeypatch.setattr(credits_client.httpx, "request", change_pairing_after_post)
+  retry = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "charge_reversed"
+  [posted], [read] = _calls(bound, "v2/charges"), _calls(bound, lookup)
+  assert read["headers"] == posted["headers"]
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["restart", "changed-ceiling"])
+def test_a_listing_retry_reads_back_its_paid_charge_without_a_new_quote(
+  client, auth, db, bound, restart,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  if restart:
+    credits_confirmations.clear()
+  request = CHARGE if restart else {**CHARGE, "max_price_micro": 499_999}
   # The creator has since stopped selling: a new quote would be refused.
   _listing(bound, enabled=False)
   bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
 
-  recovered = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  recovered = client.post("/api/identity/credits/charges", json=request, headers=headers)
   assert recovered.status_code == 200, recovered.text
   assert recovered.json() == {"charge_id": CHARGE_ID, "amount_micro": 400_000, "amount": "0.40",
                               "replayed": True}
@@ -304,7 +437,7 @@ def test_a_listing_retry_after_a_restart_reads_back_its_paid_charge_without_a_ne
 def test_a_listing_payment_with_nothing_booked_is_quoted_and_asked_once(client, auth, db, bound):
   app = _payer(db, "payer")
   headers = _as(db, app, "private")
-  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING})
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": False})
   _ask_and_pay(client, auth, app, headers)
   assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
   # Only the first ask looks for a booking; the held question and Pay do not.
@@ -443,11 +576,15 @@ def test_a_listing_that_does_not_match_the_payment_is_never_put_to_the_owner(
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
-@pytest.mark.parametrize("answer", [(503, "Server down"), (200, "not a receipt"),
-                                    (200, {"charge_id": CHARGE_ID, "listing_id": CY}),
-                                    (200, {"listing_id": LISTING, "charge_id": ""}),
-                                    (200, {"listing_id": LISTING, "charge_id": "not-a-uuid"}),
-                                    (200, {"listing_id": LISTING})])
+@pytest.mark.parametrize("answer", [
+  (503, "Server down"), (200, "not a receipt"),
+  (200, {"charge_id": CHARGE_ID, "listing_id": CY, "replayed": False}),
+  (200, {"listing_id": LISTING, "charge_id": "", "replayed": False}),
+  (200, {"listing_id": LISTING, "charge_id": "not-a-uuid", "replayed": False}),
+  (200, {"listing_id": LISTING, "replayed": False}),
+  (200, {"listing_id": LISTING, "charge_id": CHARGE_ID}),
+  (200, {"listing_id": LISTING, "charge_id": CHARGE_ID, "replayed": "false"}),
+])
 def test_an_unknown_bound_charge_outcome_keeps_the_confirmation_for_replay(
   client, auth, db, bound, answer,
 ):
@@ -460,6 +597,7 @@ def test_an_unknown_bound_charge_outcome_keeps_the_confirmation_for_replay(
   first = _calls(bound, "v2/charges")[-1]["json"]
 
   bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": True})
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
   retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert retried.status_code == 200 and retried.json()["replayed"] is True
   assert _calls(bound, "v2/charges")[-1]["json"] == first
