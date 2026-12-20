@@ -1266,7 +1266,9 @@
       overflow: hidden;
       font-size: 0;
       border: 0;
-      background: var(--warning-fill, var(--warning));
+      /* Dot only, the one cue left: the contrast-safe role (5.8:1 on the stock
+         light bar), not the fill amber, which is 2.6:1 there. */
+      background: var(--warning);
     }
   }
 
