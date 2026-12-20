@@ -660,27 +660,59 @@ test('a queued retry shows the time left and how much of the wait has passed', (
   assert.equal(retryProgress(now, '2035-03-06T08:00:30Z', now).remaining, 'in a minute')
   assert.deepEqual(retryProgress(now - 60000, '2035-03-06T07:00:00Z', now), { remaining: 'now', fraction: null })
   assert.equal(retryProgress(null, null, now), null)
-  const block = { type: 'error', resumable: true, message: 'raw',
-    pause: { kind: 'usage_limit', check_at: new Date(Date.now() + 3600000).toISOString() } }
-  const html = renderToStaticMarkup(createElement(MsgContent, {
-    msg: { role: 'assistant', content: '', ts: Date.now() - 3600000, blocks: [block] },
+  // The bar starts when the run was parked (pause.parked_at), never at the
+  // reply's own timestamp: a 20-minute reply then a 5-minute wait starts at 0,
+  // not at 80% (Review Bot, #2732).
+  const queuedCard = (pause, ts) => renderToStaticMarkup(createElement(MsgContent, {
+    msg: { role: 'assistant', content: '', ts, blocks: [{ type: 'error', resumable: true, message: 'raw', pause }] },
     isLastMsg: true, onResume() {}, onChooseModel() {}, onAutoResumeChange() {},
     autoResumeAvailable: true, autoResumeEnabled: true, handoff: { kind: 'automatic' },
   }))
+  const checkSoon = new Date(Date.now() + 5 * 60000).toISOString()
+  const fresh = queuedCard({ kind: 'usage_limit', check_at: checkSoon, parked_at: new Date().toISOString() }, Date.now() - 20 * 60000)
+  assert.match(fresh, /class="chat__retry-progress" aria-hidden="true"><span style="transform:scaleX\(0(\.0\d*)?\)/,
+    'a wait that just began starts at the start, however long the reply ran')
+  const unknown = queuedCard({ kind: 'usage_limit', check_at: checkSoon }, Date.now() - 20 * 60000)
+  assert.doesNotMatch(unknown, /chat__retry-progress/, 'with no park time there is no bar')
+  assert.match(unknown, /class="chat__retry-next-left">in [45]m</, 'only the countdown')
+  const html = queuedCard({ kind: 'usage_limit', check_at: new Date(Date.now() + 3600000).toISOString(),
+    parked_at: new Date(Date.now() - 3600000).toISOString() }, Date.now() - 7200000)
   assert.match(html, /class="chat__retry-next-left">in (59m|1h)</, 'the time left sits beside the clock')
   assert.match(html, /class="chat__retry-progress" aria-hidden="true"><span style="transform:scaleX\(0\.[45]/,
-    'the bar starts at the parked message and ends at the retry')
+    'the bar starts at the park and ends at the retry')
   assert.match(css, /\.chat__retry-auto \{[^}]*min-height: 44px;/,
     'the auto-continue row is a full touch target')
+  assert.match(css, /\.chat__retry-auto > label \{[^}]*align-self: stretch;[^}]*min-height: 44px;/,
+    'the label fills the row, so a tap anywhere on it toggles the switch')
   assert.match(html, /class="m-notice chat__text--error chat__text--parked chat__text--limit chat__text--queued" data-tone="warning"/,
     'a limit card is a warning Notice')
   const mark = html.slice(html.indexOf('chat__lifecycle-icon'), html.indexOf('chat__error-status'))
   assert.match(mark, /<svg/, 'it keeps the warning mark')
   assert.doesNotMatch(html.slice(0, html.indexOf('chat__error-status')), /chat__retry-next/, 'the time lives in the retry panel, not beside the title')
-  assert.match(css, /:root \.chat__text--parked \+ \.chat__wait-history \{ margin-top: 0; \}/,
+  assert.match(css, /:root \.chat__text--limit \+ \.chat__wait-history \{ margin-top: 0; \}/,
     'a finished wait sits as close under the card as the card sits under the reply')
-  assert.match(css, /\.chat__text--parked \.chat__recovery-actions--pair \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/,
+  assert.match(css, /\.chat__text--limit \.chat__recovery-actions--pair \{\s*display: grid;\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/,
     'Try now and Switch provider share one width')
+})
+
+test('limit-card styling and mark stay on provider-limit cards (Review Bot, #2732)', () => {
+  // Every benign pause shares .chat__text--parked; the limit card's own rules
+  // key on .chat__text--limit, so a storage card's Continue anyway is untouched.
+  for (const rule of css.match(/^[^{}\n]*\.chat__(resume|recovery-action--auto|recovery-actions--pair|retry-next)\b[^{}\n]*\{/gm) || []) {
+    assert.doesNotMatch(rule, /\.chat__text--parked/, `limit-card rule on the shared pause class: ${rule}`)
+  }
+  // The warning mark is for a queued retry; a manual limit card keeps the clock.
+  const manual = renderToStaticMarkup(createElement(ErrorCard, {
+    block: { type: 'error', resumable: true, message: 'raw', pause: { kind: 'usage_limit', check_at: '2035-03-06T08:45:00Z' } },
+  }))
+  const queued = renderToStaticMarkup(createElement(ErrorCard, {
+    block: { type: 'error', resumable: true, message: 'raw', pause: { kind: 'usage_limit', check_at: '2035-03-06T08:45:00Z' } },
+    autoResume: true,
+  }))
+  const mark = (html) => html.slice(html.indexOf('chat__lifecycle-icon'), html.indexOf('chat__error-status'))
+  assert.notEqual(mark(manual), mark(queued), 'manual and queued limit cards carry different marks')
+  assert.match(errorCard, /icon=\{<LifecycleIcon>\{queued\s*\? <ExclamationMarkCircle[\s\S]*?: vm\.parked \|\| vm\.resourceWait\s*\? <Clock/,
+    'the clock stays on every card but the queued limit card')
 })
 
 test('under a provider-limit card the waits it blocks fold into one Activity line', async () => {
@@ -700,9 +732,9 @@ test('under a provider-limit card the waits it blocks fold into one Activity lin
 })
 
 test('a provider-limit card shows one primary action and finished waits read as history', () => {
-  assert.match(css, /\.chat__text--parked \.chat__resume \{[^}]*background: var\(--text\);[^}]*color: var\(--bg\);/,
+  assert.match(css, /\.chat__text--limit \.chat__resume \{[^}]*background: var\(--text\);[^}]*color: var\(--bg\);/,
     'Try now is the one filled action on a parked card')
-  assert.match(css, /\.chat__text--parked \.chat__recovery-action--auto,[\s\S]*?\{[^}]*width: auto;[^}]*border-color: transparent;/,
+  assert.match(css, /\.chat__text--limit \.chat__recovery-action--auto,[\s\S]*?\{[^}]*width: auto;[^}]*border-color: transparent;/,
     'auto-continue stays a quiet text choice on a phone too')
   assert.match(css, /\.chat__recovery-details summary \{\s*flex-direction: row-reverse;/,
     'Technical details starts on the title edge, its chevron after the label')

@@ -261,11 +261,12 @@ export default function ErrorCard({
       tone={vm.tone}
       className={vm.className + (vm.parked ? ' chat__text--limit' : '') + (queued ? ' chat__text--queued' : '')}
       noticeRef={cardRef}
-      // A provider-limit card carries the warning mark, not a clock: the
-      // retry panel below is where the time lives.
-      icon={<LifecycleIcon>{vm.parked
+      // A queued provider-limit card carries the warning mark, not a clock:
+      // its retry panel is where the time lives. Every other card keeps the
+      // shared Notice icons.
+      icon={<LifecycleIcon>{queued
         ? <ExclamationMarkCircle width={18} height={18} />
-        : vm.resourceWait
+        : vm.parked || vm.resourceWait
           ? <Clock width={18} height={18} />
           : vm.benign ? <Pause width={18} height={18} />
             : <Warning width={18} height={18} />}</LifecycleIcon>}
