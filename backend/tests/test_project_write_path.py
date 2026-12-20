@@ -1195,48 +1195,56 @@ def test_a_failed_delete_or_move_puts_the_file_back_when_the_store_is_on_another
   assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
 
 
-def _names_taken_beside(monkeypatch, target: Path, *, from_call: int = 1) -> Path:
+def _names_taken_beside(monkeypatch, target: Path) -> Path:
   """Someone else's file holds the first temp name a copy beside ``target``
-  would use: the next random name ``tempfile`` offers there, and (for the
-  ``from_call``-th call on) the name ``_temp_beside`` picks."""
+  would use: the next random name ``tempfile`` offers there."""
   import tempfile as tempfile_module
   theirs = target.with_name(f".{target.name}.aaaaaaaa.tmp")
   theirs.write_bytes(b"someone else's\n")
   random_names = tempfile_module._get_candidate_names()
 
   def names():
-    # Each temp file made tries the taken name first (one beside ``target``
-    # with the same stem then moves on); the rest are random, as usual.
+    # The temp file tries the taken name first; the rest are random, as usual.
     yield "aaaaaaaa"
     yield from random_names
 
   monkeypatch.setattr(tempfile_module, "_get_candidate_names", names)
-  real, calls = project_versions._temp_beside, []
-
-  def beside(path):
-    calls.append(path)
-    return theirs if path == target and len(calls) >= from_call else real(path)
-
-  monkeypatch.setattr(project_versions, "_temp_beside", beside)
   return theirs
 
 
-def test_a_copy_put_back_across_filesystems_never_writes_into_a_file_it_did_not_create(
+def _held(project_id) -> list[Path]:
+  """What write attempts hold on the projects' volume when the store is on
+  another one: in the hidden folder at the top of the data folder."""
+  from app.config import get_settings
+  holding = Path(get_settings().data_dir).resolve() / project_versions.HOLDING_DIRNAME / project_id
+  return [path for path in holding.rglob("*") if path.is_file()]
+
+
+def test_a_copy_put_back_across_filesystems_is_made_in_the_attempts_own_folder(
     client, auth, db, monkeypatch, other_filesystem):
-  # The rollback's copy goes into a temp file it creates itself: a file
-  # already at a temp name is left as it is.
+  # The rollback's copy of the original (from the store's filesystem) is
+  # made in the attempt's own folder on the project's filesystem, never
+  # beside the file, and moves in from there.
   project_id = _project(client, auth)
-  target = _root(db, project_id) / "data" / "run.sh"
+  root = _root(db, project_id)
+  target = root / "data" / "run.sh"
   target.parent.mkdir(exist_ok=True)
   target.write_bytes(b"echo hi\n")
   _store_on(monkeypatch, other_filesystem, target)
-  theirs = _names_taken_beside(monkeypatch, target, from_call=2)  # the first takes the published file
+  moved_in, real = [], project_versions._rename_without_replacing
+
+  def watch(source, dest):
+    moved_in.append(Path(source))
+    return real(source, dest)
+
+  monkeypatch.setattr(project_versions, "_rename_without_replacing", watch)
   _fail_recording(monkeypatch)
   with pytest.raises(RuntimeError, match="database unavailable"):
     _apply(db, project_id, pm.Change(path="data/run.sh", content=b"small\n", base_revision=_rev_bytes(b"echo hi\n")))
   assert target.read_bytes() == b"echo hi\n"
-  assert theirs.read_bytes() == b"someone else's\n"
-  assert sorted(os.listdir(target.parent)) == sorted([target.name, theirs.name])
+  assert sorted(os.listdir(target.parent)) == [target.name]
+  assert moved_in and all(root not in source.parents for source in moved_in)
+  assert _held(project_id) == []
 
 
 def test_a_large_original_restored_across_filesystems_never_writes_into_a_file_it_did_not_create(
@@ -1253,17 +1261,16 @@ def test_a_large_original_restored_across_filesystems_never_writes_into_a_file_i
   assert original.read_bytes() == big  # on another volume, the backup stays
 
 
-def test_an_original_left_beside_its_path_is_swept_with_its_attempt(
+def test_an_original_that_cannot_go_back_is_held_outside_the_project_through_renames_until_swept(
     client, auth, db, monkeypatch, other_filesystem):
-  # A delete whose file could not go back (something took its name) leaves
-  # the original beside it, on the project's filesystem. The attempt's
-  # record owns that slot: the sweep removes it after the grace, and leaves
-  # the file that took the name, and a temp-looking name it never recorded.
+  # A delete whose file could not go back (something took its name) holds
+  # the original in its own folder on the project's filesystem, outside the
+  # project: renaming the folder it came from changes nothing. The sweep
+  # removes it after the grace, and when that removal fails, the next
+  # sweep tries again.
   project_id, _mo, root = _shared_file(client, auth, db)
   (root / "media").mkdir()
   (root / "media" / "clip.bin").write_bytes(b"x" * 64)
-  stranger = root / "media" / ".notes.zzzzzzzz.tmp"
-  stranger.write_bytes(b"not the attempt's\n")
   _store_on(monkeypatch, other_filesystem, root)
 
   def take_the_name_and_fail(*_args, **_kwargs):
@@ -1273,15 +1280,79 @@ def test_an_original_left_beside_its_path_is_swept_with_its_attempt(
   monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
   with pytest.raises(project_writes.RollbackIncomplete):
     _apply(db, project_id, pm.Change(path="media/clip.bin", content=None, base_revision=_rev_bytes(b"x" * 64)))
-  [kept] = [path for path in (root / "media").iterdir() if path.name.startswith(".clip.bin.")]
+  [kept] = _held(project_id)
   assert kept.read_bytes() == b"x" * 64
+  assert sorted(path.name for path in (root / "media").iterdir()) == ["clip.bin"]
+  (root / "media").rename(root / "assets")
   project_versions.sweep()
   assert kept.read_bytes() == b"x" * 64  # within the grace
-  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
-  assert not kept.exists()
-  assert (root / "media" / "clip.bin").read_text() == "written meanwhile\n"
-  assert stranger.read_bytes() == b"not the attempt's\n"
-  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+  later = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  real, failures = shutil.rmtree, []
+
+  def fail_once(path, *args, **kwargs):
+    if not failures and Path(path).parent.name == project_id:
+      failures.append(path)
+      raise PermissionError("busy")
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", fail_once)
+  project_versions.sweep(now=later)
+  assert failures and kept.read_bytes() == b"x" * 64  # not removed: tried again next time
+  project_versions.sweep(now=later)
+  assert not kept.exists() and _held(project_id) == []
+  assert (root / "assets" / "clip.bin").read_text() == "written meanwhile\n"
+
+
+@pytest.mark.parametrize("store", ["same filesystem", "another filesystem"])
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_check_that_fails_after_a_file_was_taken_puts_it_back(
+    client, auth, db, monkeypatch, request, store, change):
+  # Once a delete or move has taken a file, everything after it (here: the
+  # check of what was taken) failing puts the file back where it was.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  text = source.read_bytes()
+  if store == "another filesystem":
+    _store_on(monkeypatch, request.getfixturevalue("other_filesystem"), root)
+  real = project_writes.workspace_files.file_revision
+
+  def unreadable_when_taken(path, *args, **kwargs):
+    if root not in Path(path).parents:
+      raise OSError(5, "Input/output error", str(path))
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes.workspace_files, "file_revision", unreadable_when_taken)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(OSError, match="Input/output error"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and not (root / "moved.txt").exists()
+  assert _held(project_id) == []
+  assert not list((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).rglob("*.txt"))
+
+
+def test_a_file_on_a_volume_with_no_room_outside_the_project_is_never_moved(client, auth, db, monkeypatch):
+  # The project's folder is a volume of its own: the only place on it is
+  # inside the project, so nothing there is moved for a delete (it fails,
+  # and changes nothing) or a folder delete (what it would take stays).
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "link").symlink_to("../notes.txt")
+  real = project_versions._device
+
+  def own_volume(path):
+    found = Path(os.path.realpath(path))
+    return -1 if found == root or root in found.parents else real(path)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  text = (root / "notes.txt").read_bytes()
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text)))
+  assert (root / "notes.txt").read_bytes() == text
+  removal = pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert removal.remaining == ["web/link"] and removal.stranded == []
+  assert os.readlink(root / "web" / "link") == "../notes.txt"
+  assert not [name for name in os.listdir(root) if name.startswith(".project")]
 
 
 def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(

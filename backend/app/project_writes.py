@@ -15,8 +15,8 @@ history. ``land_many`` does it in this order, under the caller's source lock:
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. A file removed (deleted, or
    a move's old path) is taken into the attempt (``project_versions.Attempt``:
-   its folder, or beside the file when the project is on another filesystem
-   than the store), and only removed when what was taken is
+   a private folder on the file's own volume, outside the project, made
+   before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
    lands (``ChangedMeanwhile``). If a write or the commit fails, every
@@ -114,9 +114,9 @@ class ChangedMeanwhile(RuntimeError):
 class RollbackIncomplete(RuntimeError):
   """A changeset failed and could not be wholly undone: something took the
   place of a file it had to put back. Each original not put back stays kept:
-  in the version store, among the large originals, or in the attempt: its
-  folder beside them (swept after ``project_versions.UNREFERENCED_GRACE_S``),
-  or, on another filesystem than the store, beside its own path."""
+  in the version store, among the large originals, or in the attempt's
+  private folder outside the project (swept
+  ``project_versions.UNREFERENCED_GRACE_S`` after the attempt began)."""
 
   def __init__(self, paths: list[str]):
     super().__init__(f"could not put back {', '.join(paths)}")
@@ -195,7 +195,7 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
   originals = [held.original if held else None for held in kept]
   # This attempt's own folder: a retry of the same request is another
   # attempt, and never discards what this one holds.
-  attempt = project_versions.Attempt(project_id)
+  attempt = project_versions.Attempt(project_id, writes[0].root)
   landed: list[_Mutation] = []
   at = now_naive_utc()
   with _lock(project_id):
@@ -323,7 +323,7 @@ def _unwrite(
     content = project_versions.read(write.project_id, replaced)
     if content is None:
       return False
-    original = attempt.write(content, mode)
+    original = attempt.write(content, mode, target)
   return attempt.put_back(original, target)
 
 

@@ -61,11 +61,9 @@ import ctypes
 import errno
 import fcntl
 import hashlib
-import json
 import logging
 import os
 import shutil
-import stat
 import tempfile
 import time
 import uuid
@@ -82,9 +80,8 @@ log = logging.getLogger(__name__)
 
 STORE_DIRNAME = "project-versions"
 LOCK_NAME = ".lock"
+# In a project's store folder: the write attempts on the store's volume (``Attempt``).
 ASIDE_DIRNAME = "aside"
-# In an attempt's folder: the slots it holds beside their paths (``Attempt``).
-BESIDE_RECORD = "beside.jsonl"
 # Long enough that a version replaced without a record naming it (a direct
 # write, a file that predates this store) is no longer the base of any edit
 # still on its way.
@@ -197,105 +194,103 @@ def keep_file(project_id: str, target: Path) -> str | None:
 
 
 class Attempt:
-  """One write attempt's private folder beside the store
-  (``ASIDE_DIRNAME/<random name>``). What the attempt takes from a project
-  (a file it removes, or what its rollback must check before putting an
-  original back) and the copies it may have to restore wait here until the
-  attempt settles. Only this attempt adds to its folder or removes it
-  (``discard``), so a later attempt of the same request can never discard
-  what this one holds. A folder left behind, by a crash or because an
-  original could not be put back, is removed by ``sweep``
-  ``UNREFERENCED_GRACE_S`` after its last change.
+  """One write attempt's private holding folder: what the attempt takes
+  from a project (a file it removes, or what its rollback must check before
+  putting an original back) and the copies it may have to restore wait
+  there until the attempt settles.
 
-  A project's files may be on another filesystem than the store, and a
-  rename never crosses filesystems: what this attempt takes from there
-  waits beside its own path instead (``_temp_beside``), and an original it
-  puts back from the store goes over as a copy on the destination's
-  filesystem (``_copy_beside``: a temp file this attempt creates itself),
-  placed by the same no-replace step. A slot beside its path is recorded in
-  the attempt's folder (``BESIDE_RECORD``: its name and the identity of what
-  was moved there) before the move, so an attempt left behind still owns
-  it: ``where`` names it, and ``sweep`` removes it with the attempt's
-  folder, only while that name still holds what the attempt put there."""
+  A thing is only ever moved within its own volume, by one rename, into a
+  folder this attempt made beforehand (``_holding_area``): in the store
+  when the file is on the store's volume, otherwise in a hidden folder
+  (``HOLDING_DIRNAME``) at the top of the file's volume within the data
+  folder, outside every project. So the attempt owns its folder before
+  anything moves, and once a rename succeeds there is nothing left to
+  record: what was moved is in the attempt's folder, and from then on only
+  the attempt's explicit outcome (put it back, drop it, or leave it) settles
+  it. Renaming or deleting project folders never reaches it. When the only
+  such place would be inside the project (the project, or the folder
+  holding the file, is a volume of its own), ``take`` refuses and nothing
+  moves.
 
-  def __init__(self, project_id: str):
-    self.folder = _project_dir(project_id) / ASIDE_DIRNAME / uuid.uuid4().hex
+  Only this attempt adds to its folders or removes them (``discard``), so a
+  later attempt of the same request can never discard what this one holds.
+  A folder left behind, by a crash or because an original could not be put
+  back, is removed by ``sweep`` ``UNREFERENCED_GRACE_S`` after the attempt
+  began (its name says when); a removal that fails is tried again at the
+  next sweep."""
+
+  def __init__(self, project_id: str, root: Path):
+    self.project_id = str(project_id)
+    self.root = Path(root)
+    self.name = f"{int(time.time())}-{uuid.uuid4().hex}"
+    self._folders: dict[int, Path] = {}  # by volume (device): this attempt's folder there
     self._count = 0
-    self._beside: list[Path] = []  # slots on another filesystem, beside their path
-    self._recorded: dict[Path, tuple[int, int]] = {}
 
-  def _slot(self) -> Path:
-    self.folder.mkdir(parents=True, exist_ok=True)
+  def _slot_on(self, device: int, folder: Path) -> Path:
+    """A fresh name in this attempt's folder on ``device`` (``folder``, the
+    one holding the path the slot is for, is on it). The attempt's folder
+    is made, and checked to be on that volume, first."""
+    held = self._folders.get(device)
+    if held is None:
+      area = _holding_area(self.project_id, folder, device, self.root)
+      area.mkdir(parents=True, exist_ok=True)
+      held = area / self.name
+      held.mkdir(mode=0o700)
+      if _device(held) != device:
+        held.rmdir()
+        raise OSError(errno.EXDEV, "no holding folder on the file's volume", str(folder))
+      self._folders[device] = held
     self._count += 1
-    return self.folder / str(self._count)
+    return held / str(self._count)
+
+  def _slot_for(self, path: Path) -> Path:
+    return self._slot_on(_device(path.parent), path.parent)
 
   def take(self, path: Path) -> Path | None:
     """Move whatever is at ``path`` (a file, a folder or a link) into this
     attempt; None when nothing is there. Raises ``OSError`` with ``path``
     untouched when it cannot be moved."""
-    slot = self._slot()
     try:
-      os.rename(path, slot)
+      device = _device(path.parent)
+    except FileNotFoundError:
+      return None  # its folder is gone, and so is the path
+    slot = self._slot_on(device, path.parent)
+    try:
+      os.rename(path, slot)  # within one volume: it moves, or nothing does
     except FileNotFoundError:
       return None
-    except OSError as exc:
-      if exc.errno != errno.EXDEV:
-        raise
-      slot = _temp_beside(path)
-      try:
-        self._record_beside(slot, os.lstat(path))
-        _rename_without_replacing(path, slot)
-      except FileNotFoundError:
-        return None
-      self._beside.append(slot)
-      moved = os.lstat(slot)
-      if (moved.st_dev, moved.st_ino) != self._recorded[slot]:
-        self._record_beside(slot, moved)  # swapped in between: what is there is what was taken
     return slot
 
-  def _record_beside(self, slot: Path, found: os.stat_result) -> None:
-    """Note, durably, that ``slot`` will hold the object ``found`` names."""
-    self._recorded[slot] = (found.st_dev, found.st_ino)
-    line = json.dumps({"slot": str(slot), "dev": found.st_dev, "ino": found.st_ino}) + "\n"
-    fd = os.open(self.folder / BESIDE_RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-      os.write(fd, line.encode())
-      os.fsync(fd)
-    finally:
-      os.close(fd)
-
-  def write(self, content: bytes, mode: int) -> Path:
-    slot = self._slot()
+  def write(self, content: bytes, mode: int, path: Path) -> Path:
+    """A new file of ``content`` in this attempt, on ``path``'s volume, to
+    be put back there (``put_back``)."""
+    slot = self._slot_for(path)
     storage_io.atomic_write(slot, content, mode=mode)
     return slot
 
   def put_back(self, slot: Path, path: Path) -> bool:
     """Move ``slot`` to ``path`` unless something is there now: it never
     replaces anything. False when ``path`` is taken (``slot`` stays). A
-    slot on another filesystem than ``path`` (a file this attempt wrote, or
-    a large original in the store) is copied to a temp file beside
-    ``path`` first, and that copy is moved in by the same step; the slot
-    stays where it is."""
+    slot on another volume than ``path`` (a large original in the store)
+    is first copied into this attempt's folder on ``path``'s volume, a file
+    the copy creates itself, and that copy is moved in by the same step;
+    the slot stays where it is."""
     storage_io.make_parent_folders(path)
     try:
       _rename_without_replacing(slot, path)
+      return True
     except FileExistsError:
       return False
     except OSError as exc:
       if exc.errno != errno.EXDEV:
         raise
-      temp, made = _copy_beside(slot, path)
-      try:
-        _rename_without_replacing(temp, path)
-      except FileExistsError:
-        _remove_own(temp, made)
-        return False
-      except BaseException:
-        _remove_own(temp, made)
-        raise
-      return True
-    if slot in self._beside:
-      self._beside.remove(slot)
+    copy = self._slot_for(path)
+    _copy_new(slot, copy)
+    try:
+      _rename_without_replacing(copy, path)
+    except FileExistsError:
+      self.drop(copy)
+      return False
     return True
 
   def drop(self, slot: Path) -> None:
@@ -305,18 +300,100 @@ class Attempt:
     else:
       with contextlib.suppress(OSError):
         slot.unlink()
-    if slot in self._beside:
-      self._beside.remove(slot)
 
   def where(self) -> str:
-    """Where what this attempt still holds waits: its folder, and any
-    slots beside their paths."""
-    return ", ".join(str(place) for place in (self.folder, *self._beside))
+    """Where what this attempt still holds waits: its folders."""
+    return ", ".join(str(folder) for folder in self._folders.values()) or "nowhere"
 
   def discard(self) -> None:
-    for slot in list(self._beside):
-      self.drop(slot)
-    shutil.rmtree(self.folder, ignore_errors=True)
+    for folder in self._folders.values():
+      shutil.rmtree(folder, ignore_errors=True)  # what is left goes with the sweep
+
+
+# On a volume other than the store's: the folder, at the top of that volume
+# within the data folder, that holds write attempts (``Attempt``).
+HOLDING_DIRNAME = ".project-attempts"
+
+
+def _device(path: Path) -> int:
+  return os.stat(path).st_dev
+
+
+def _volume_top(folder: Path, device: int) -> Path | None:
+  """The topmost folder within the data folder, on the way to ``folder``,
+  that is on ``device``; None when ``folder`` is outside the data folder."""
+  data = Path(get_settings().data_dir).resolve()
+  try:
+    parts = Path(os.path.realpath(folder)).relative_to(data).parts
+  except ValueError:
+    return None
+  for depth in range(len(parts) + 1):
+    candidate = data.joinpath(*parts[:depth])
+    if _device(candidate) == device:
+      return candidate
+  return None
+
+
+def _holding_area(project_id: str, folder: Path, device: int, root: Path) -> Path:
+  """Where a write attempt in ``project_id`` holds what it takes from
+  ``folder`` (on ``device``): on that volume, outside every project. Raises
+  ``OSError`` when there is no such place."""
+  store = _project_dir(project_id)
+  store.mkdir(parents=True, exist_ok=True)
+  if _device(store) == device:
+    return store / ASIDE_DIRNAME
+  top = _volume_top(folder, device)
+  project = Path(os.path.realpath(root))
+  if top is None or top == project or project in top.parents:
+    raise OSError(errno.EXDEV, "no place outside the project on the file's volume to hold it", str(folder))
+  return top / HOLDING_DIRNAME / _project_dir(project_id).name
+
+
+def _attempt_began(folder: Path) -> float:
+  """When the attempt that made ``folder`` began: its name says
+  (``Attempt``); for any other name, the folder's last change."""
+  began, _, _ = folder.name.partition("-")
+  return float(began) if began.isdigit() else folder.lstat().st_mtime
+
+
+def _sweep_attempts(area: Path, cutoff: float) -> None:
+  """Remove the attempt folders in ``area`` begun before ``cutoff``. One
+  that cannot be removed now (wholly) stays, and the next sweep tries
+  again."""
+  try:
+    folders = list(area.iterdir())
+  except FileNotFoundError:
+    return
+  for folder in folders:
+    try:
+      if _attempt_began(folder) < cutoff:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+      continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)
+    except OSError:
+      log.warning("Could not remove the write attempt %s; the next sweep tries again", folder, exc_info=True)
+
+
+def _holding_tops(db) -> set[Path]:
+  """The tops of every volume, other than the store's, where an attempt
+  may hold something (``_holding_area``): the data folder's and every
+  project's."""
+  from app import models
+  data = Path(get_settings().data_dir).resolve()
+  try:
+    store = _device(_store_root())
+  except OSError:
+    return set()
+  tops: set[Path] = set()
+  for folder in (data, *(data / root_path for (root_path,) in db.query(models.Project.root_path))):
+    try:
+      device = _device(folder)
+      top = _volume_top(folder, device)
+    except OSError:
+      continue
+    if top is not None and device != store:
+      tops.add(top)
+  return tops
 
 
 _RENAME_NOREPLACE = 1
@@ -378,30 +455,41 @@ def _temp_stem(path: Path) -> str:
   return os.fsencode(path.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "file"
 
 
-def _temp_beside(path: Path) -> Path:
-  """A fresh name beside ``path``, so on its filesystem, shaped like an
-  atomic write's temp file (``storage_io.is_atomic_write_temp_name``). Not
-  reserved: only a no-replace rename may put something there."""
-  return path.parent / f".{_temp_stem(path)}.{os.urandom(4).hex()}.tmp"
+def _copy_through(fd: int, source: Path) -> None:
+  """Copy ``source`` (bytes, mode and times, synced) into the new file
+  open as ``fd``, only through that handle; closes ``fd``."""
+  with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
+    shutil.copyfileobj(src, out, 1024 * 1024)
+    out.flush()
+    found = os.fstat(src.fileno())
+    os.fchmod(out.fileno(), found.st_mode & 0o7777)
+    os.utime(out.fileno(), ns=(found.st_atime_ns, found.st_mtime_ns))
+    os.fsync(out.fileno())
+
+
+def _copy_new(source: Path, dest: Path) -> None:
+  """Copy ``source`` to ``dest``, a file this call creates (in an
+  attempt's own folder)."""
+  fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+  try:
+    _copy_through(fd, source)
+  except BaseException:
+    with contextlib.suppress(OSError):
+      dest.unlink()
+    raise
 
 
 def _copy_beside(source: Path, path: Path) -> tuple[Path, tuple[int, int]]:
-  """Copy ``source`` (bytes, mode and times, synced) into a temp file this
-  call creates beside ``path``, on its filesystem: created exclusively, so
-  never a file someone else holds, and written only through its own handle.
-  Returns the temp file and its identity (``_remove_own``)."""
+  """Copy ``source`` into a temp file this call creates beside ``path``, on
+  its filesystem, to replace it at once (as ``storage_io.atomic_write``
+  does): created exclusively, so never a file someone else holds. Returns
+  the temp file and its identity (``_remove_own``)."""
   fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{_temp_stem(path)}.", suffix=".tmp")
   temp = Path(name)
   made = os.fstat(fd)
   made_id = (made.st_dev, made.st_ino)
   try:
-    with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
-      shutil.copyfileobj(src, out, 1024 * 1024)
-      out.flush()
-      found = os.fstat(src.fileno())
-      os.fchmod(out.fileno(), found.st_mode & 0o7777)
-      os.utime(out.fileno(), ns=(found.st_atime_ns, found.st_mtime_ns))
-      os.fsync(out.fileno())
+    _copy_through(fd, source)
   except BaseException:
     _remove_own(temp, made_id)
     raise
@@ -414,34 +502,6 @@ def _remove_own(path: Path, identity: tuple[int, int]) -> None:
     found = os.lstat(path)
     if (found.st_dev, found.st_ino) == identity:
       path.unlink()
-
-
-def _sweep_beside(attempt_folder: Path) -> None:
-  """Remove the slots an attempt left beside their paths (``Attempt``):
-  each only while its name still holds the object the attempt recorded."""
-  owned: dict[str, tuple[int, int]] = {}
-  try:
-    lines = (attempt_folder / BESIDE_RECORD).read_text().splitlines()
-  except OSError:
-    return
-  for line in lines:
-    try:
-      entry = json.loads(line)
-      owned[str(entry["slot"])] = (int(entry["dev"]), int(entry["ino"]))
-    except (ValueError, KeyError, TypeError):
-      continue  # a line a crash cut short names nothing
-  for slot, identity in owned.items():
-    try:
-      found = os.lstat(slot)
-    except OSError:
-      continue
-    if (found.st_dev, found.st_ino) != identity:
-      continue
-    if stat.S_ISDIR(found.st_mode):
-      shutil.rmtree(slot, ignore_errors=True)
-    else:
-      with contextlib.suppress(OSError):
-        os.unlink(slot)
 
 
 @dataclass(frozen=True)
@@ -635,15 +695,7 @@ def sweep(*, now: float | None = None) -> SweepResult:
         except OSError:
           log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
-      for aside in (project_dir / ASIDE_DIRNAME).glob("*"):
-        try:
-          record = aside / BESIDE_RECORD
-          changed = max(aside.stat().st_mtime, record.stat().st_mtime if record.exists() else 0.0)
-          if changed < cutoff:
-            _sweep_beside(aside)
-            shutil.rmtree(aside, ignore_errors=True)
-        except FileNotFoundError:
-          continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)
+      _sweep_attempts(project_dir / ASIDE_DIRNAME, cutoff)
       for blob in project_dir.glob("*/*"):
         if blob.parent.name in (ASIDE_DIRNAME, ORIGINALS_DIRNAME):
           continue
@@ -673,7 +725,30 @@ def sweep(*, now: float | None = None) -> SweepResult:
           continue
         shutil.rmtree(entry, ignore_errors=True)
         removed += 1
+  _sweep_holdings(cutoff)
   return SweepResult(removed, kept, removed_projects)
+
+
+def _sweep_holdings(cutoff: float) -> None:
+  """Remove the write attempts held on volumes other than the store's
+  (``_holding_area``) begun before ``cutoff``, every project's, and the
+  folders of projects that no longer exist once they are empty."""
+  from app import models
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    tops = _holding_tops(db)
+    existing = {str(project_id) for (project_id,) in db.query(models.Project.id)}
+  for top in tops:
+    try:
+      projects = list((top / HOLDING_DIRNAME).iterdir())
+    except OSError:
+      continue
+    for project in projects:
+      _sweep_attempts(project, cutoff)
+      if project.name not in existing:
+        with contextlib.suppress(OSError):
+          project.rmdir()
 
 
 async def supervise() -> None:

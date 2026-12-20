@@ -392,7 +392,7 @@ def _scan_folder(root: Path, folder: Path) -> _FolderScan:
   return scan
 
 
-def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) -> list[Path]:
+def _remove_disposable(project_id: str, root: Path, entries: list[tuple[Path, Identity]]) -> list[Path]:
   """Remove the disposable entries a folder's scan found. Each is moved into
   a private attempt (``project_versions.Attempt``); from then on the attempt
   holds it, and settles it by an explicit outcome. The object scanned is
@@ -401,7 +401,7 @@ def _remove_disposable(project_id: str, entries: list[tuple[Path, Identity]]) ->
   because something took the path again or the move failed, is stranded:
   it stays in the attempt, which is then never discarded whole. Returns the
   stranded entries' paths."""
-  attempt = project_versions.Attempt(project_id)
+  attempt = project_versions.Attempt(project_id, root)
   owned: list[Path] = []
   stranded: list[Path] = []
   for entry, identity in entries:
@@ -469,7 +469,7 @@ def remove_folder(
       path=file_path, content=None, base_revision=revision, expected_revision=revision, check_expected=True,
     ))
   outcomes = _remove_files(project_id, root, changes, actor_key, display_name)
-  stranded = _remove_disposable(project_id, scan.disposable)
+  stranded = _remove_disposable(project_id, root, scan.disposable)
   for empty in reversed(scan.folders):
     try:
       empty.rmdir()
