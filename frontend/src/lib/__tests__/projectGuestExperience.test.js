@@ -252,7 +252,11 @@ function tabStorage(values) {
     get length() { return values.size },
     key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, String(value)),
+    setItem: (key, value) => {
+      // A tab whose storage filled up (`values.full`) takes nothing more.
+      if (values.full) throw new Error('QuotaExceededError')
+      values.set(key, String(value))
+    },
     removeItem: key => values.delete(key),
   }
 }
@@ -1048,7 +1052,8 @@ const keptTexts = tab => [...tab.entries()]
 
 // Typing kept in `tab` while a session (`pass`) was signed in. The project
 // page runs as a link guest (App.jsx), so typing is kept in the tab, never
-// in the owner's storage.
+// in the owner's storage. Returns the editor that kept it (`writer`), which
+// an open editor reports with its text.
 function keepGuestTyping(tab, path, content, { pass = guestPass(), scope = 'member:project-9' } = {}) {
   beginEphemeralAuth()
   const saved = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
@@ -1058,6 +1063,7 @@ function keepGuestTyping(tab, path, content, { pass = guestPass(), scope = 'memb
     const keeper = fileDraftKeeper(scope)
     keeper.note({ [path]: { content, baseline: '', revision: 'r1' } })
     keeper.flush()
+    return keeper.writer
   } finally {
     if (saved) Object.defineProperty(globalThis, 'sessionStorage', saved)
     else delete globalThis.sessionStorage
@@ -1065,7 +1071,7 @@ function keepGuestTyping(tab, path, content, { pass = guestPass(), scope = 'memb
 }
 
 const rescueOf = page => page.all().find(element => element.type === UnsavedTextToCopy)
-const offered = page => rescueOf(page)?.props.drafts ?? []
+const offered = page => (rescueOf(page)?.props.drafts ?? []).map(({ path, label, text }) => ({ path, label, text }))
 
 // The page opened on its project, then the session ends there.
 async function endSessionOn(page) {
@@ -1092,10 +1098,10 @@ test('when a guest’s session ends, the end screen offers their file typing too
   // Typing kept since a reload, in a file not reopened; and a file open now,
   // whose kept copy is older than what its editor holds.
   keepGuestTyping(tab, 'notes/plan.md', 'my plan')
-  keepGuestTyping(tab, 'open.md', 'older typing')
+  const writer = keepGuestTyping(tab, 'open.md', 'older typing')
   const page = openGuestPage({ tab })
   try {
-    reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the open file' }])
+    reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the open file', writer }])
     await endSessionOn(page)
     assert.deepEqual([...page.values.keys()], [])
     assert.deepEqual(offered(page), [
@@ -1127,11 +1133,11 @@ test('a guest’s typing kept before their pass was renewed is still theirs when
 
 test('a guest’s end screen reloaded after expiry offers the text as it was when the session ended, newer than the last kept copy', async () => {
   const tab = new Map()
-  keepGuestTyping(tab, 'open.md', 'older typing')
+  const writer = keepGuestTyping(tab, 'open.md', 'older typing')
   keepGuestTyping(tab, 'notes/plan.md', 'my plan')
   const page = openGuestPage({ tab })
   // Typed after the last pause: only the open editor holds it.
-  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing' }])
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing', writer }])
   await endSessionOn(page)
   page.close()
   const reloaded = openGuestPage({ tab, signedIn: false })
@@ -1155,9 +1161,9 @@ test('a guest’s end screen reloaded after expiry offers the text as it was whe
 
 test('a guest who leaves is offered the typing they had not saved, and again after a reload', async () => {
   const tab = new Map()
-  keepGuestTyping(tab, 'open.md', 'older typing')
+  const writer = keepGuestTyping(tab, 'open.md', 'older typing')
   const page = openGuestPage({ tab })
-  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'last words' }])
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'last words', writer }])
   try {
     await leaveFrom(page)
     assert.ok(page.leftScreen())
@@ -1169,6 +1175,50 @@ test('a guest who leaves is offered the typing they had not saved, and again aft
   const reloaded = openGuestPage({ tab, signedIn: false })
   try {
     assert.deepEqual(offered(reloaded), [{ path: 'open.md', label: 'File', text: 'last words' }])
+  } finally {
+    reloaded.close()
+  }
+})
+
+test('a kept copy at the path another file is open at now is offered on its own: the path does not make them one', async () => {
+  const tab = new Map()
+  // Typing kept for a file that was moved away since (a remote rename this
+  // tab never saw), and the file now at that path, open with its own typing.
+  keepGuestTyping(tab, 'open.md', 'typing for the moved file')
+  const page = openGuestPage({ tab })
+  try {
+    reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'typing in the new file', writer: 'another-editor' }])
+    await endSessionOn(page)
+    assert.deepEqual(offered(page), [
+      { path: 'open.md', label: 'File', text: 'typing in the new file' },
+      { path: 'open.md', label: 'File', text: 'typing for the moved file' },
+    ])
+    // Each has its own field and Copy.
+    const keys = rescueOf(page).props.drafts.map(entry => entry.key ?? `${entry.label}:${entry.path}`)
+    assert.equal(new Set(keys).size, 2)
+  } finally {
+    page.close()
+  }
+})
+
+test('a guest’s end screen reloaded after their tab filled up still offers their kept typing', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'notes/plan.md', 'my plan')
+  const page = openGuestPage({ tab })
+  await settle(() => page.workspace())
+  // By the time the session ends, the tab has no room left for anything.
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing', writer: 'open-editor' }])
+  tab.full = true
+  await endSessionOn(page)
+  assert.deepEqual(offered(page), [
+    { path: 'open.md', label: 'File', text: 'newest typing' },
+    { path: 'notes/plan.md', label: 'File', text: 'my plan' },
+  ])
+  page.close()
+  const reloaded = openGuestPage({ tab, signedIn: false })
+  try {
+    // What only the open editor held is gone with the page; what was kept is not.
+    assert.deepEqual(offered(reloaded), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
   } finally {
     reloaded.close()
   }

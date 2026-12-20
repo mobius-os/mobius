@@ -84,6 +84,12 @@ async function leaveOutcome(pass) {
 function holdPass(pass, projectId, token, renewedAt = 0) {
   pass.current = { projectId, token, renewedAt, triedAt: 0 }
   setEphemeralAuthSession(token, null)
+  // Which session this tab holds, written as it starts, while the tab's
+  // storage has room: its end screen still knows it after a reload, however
+  // full the tab is by the time it ends (`endSession`).
+  try {
+    sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session: guestDraftSession(token), open: [] }))
+  } catch { /* no room even now: a reload of its end screen offers nothing */ }
 }
 
 // The session is over (ended, or left): an answer still on its way for the
@@ -106,17 +112,24 @@ async function renewHeldPass(pass) {
 // The text a guest still has unsaved as their session ends: what the open
 // editors held (`open`), and file typing that session kept in this tab
 // (lib/projectFileDrafts.js) that none held, such as a file not reopened
-// since a reload. An Instructions draft and a file's typing can be for the
-// same file, so each is told apart by its label too.
-const unsavedKeyOf = entry => `${entry.label}\u0000${entry.path}`
+// since a reload. A kept copy is left out only when it is an earlier copy of
+// an open editor's text: that editor wrote it for the same path, or reopened
+// it. A path alone never says so: a draft kept for a file moved elsewhere
+// can name the path another file is open at now, and is offered on its own.
+const supersedes = (open, kept) => (open.writer && open.writer === kept.writer && open.path === kept.path)
+  || (open.adopted && open.adopted === kept.key)
 function unsavedTextToCopy(open, kept) {
-  const held = new Set(open.map(unsavedKeyOf))
-  return [...open, ...kept.filter(entry => !held.has(unsavedKeyOf(entry)))]
+  return [...open, ...kept.filter(entry => !open.some(held => supersedes(held, entry)))]
 }
+// Tells entries apart on the end screen: a kept copy by its record, open
+// text by its label (an Instructions draft and a file's typing can be for
+// the same file) and path.
+const unsavedKeyOf = entry => entry.key ?? `${entry.label}\u0000${entry.path}`
 
-// The session that ended in this tab, so a reload of the end screen lists
-// exactly its text: its identity, and the open editors' text as it was at
-// the end, newer than what was last kept and gone from memory on a reload.
+// The guest session of this tab (`holdPass`), so a reload of its end screen
+// lists exactly its text: its identity, and once it ended, the open editors'
+// text as it was then, newer than what was last kept and gone from memory on
+// a reload.
 function endedKey(projectId) {
   return `mobius:project-ended:${projectId}`
 }
@@ -125,15 +138,14 @@ function endedKey(projectId) {
 // to copy. Written here, once, rather than by the editors, which stop
 // writing as their access ends. A renewed pass is the same session.
 function endSession(projectId, token) {
-  const session = token ? guestDraftSession(token) : null
   const open = unsavedTextSnapshot()
   if (!projectId) return open
+  const session = token ? guestDraftSession(token) : sessionHeld(projectId)
   try {
     sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open }))
   } catch {
-    // Too large for this tab's storage: a reload lists the session's kept
-    // typing, as last written.
-    try { sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open: [] })) } catch { /* ignore */ }
+    // Too large for this tab's storage: the session as it started stays
+    // (`holdPass`), and a reload lists its kept typing, as last written.
   }
   return unsavedTextToCopy(open, session ? endGuestFileDrafts(projectId, session) : [])
 }
@@ -144,11 +156,19 @@ function forgetEndedSession(projectId) {
   try { sessionStorage.removeItem(endedKey(projectId)) } catch { /* ignore */ }
 }
 
+function readEnded(projectId) {
+  try { return JSON.parse(sessionStorage.getItem(endedKey(projectId)) || 'null') } catch { return null }
+}
+
+// The session this tab held, as written when it started (`holdPass`).
+function sessionHeld(projectId) {
+  return readEnded(projectId)?.session || null
+}
+
 // The end screen reloaded: the ended session's text, and nothing when it is
 // not known which session ended.
 function endedSessionText(projectId) {
-  let ended = null
-  try { ended = JSON.parse(sessionStorage.getItem(endedKey(projectId)) || 'null') } catch { /* unreadable */ }
+  const ended = readEnded(projectId)
   if (!Array.isArray(ended?.open)) return []
   return unsavedTextToCopy(ended.open, ended.session ? guestFileTextToCopy(ended.session) : [])
 }

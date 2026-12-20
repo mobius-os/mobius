@@ -109,12 +109,14 @@ const HLJS_LANG = {
 function changedElsewhereTitle(change) {
   if (change.deleted) return 'This file was removed elsewhere'
   if (change.replaced) return 'This file was replaced elsewhere'
+  if (change.restored) return 'Restored typing that hasn’t saved'
   return change.reopened ? 'This file changed since your unsaved typing' : 'This file changed elsewhere'
 }
 
 function changedElsewhereMessage(change) {
   if (change.deleted) return 'Your text is still here. Keep it as a new file, or close it.'
   if (change.replaced) return 'It can’t be edited as text any more. Your text is still here, not saved: keep it as a new file, or load the latest version.'
+  if (change.restored) return 'This typing was kept in this browser for a file at this name. Save it to this file, keep it as a new file, or discard it.'
   if (!change.reopened) return 'The same lines changed elsewhere, so your text was not saved over them. Keep it as a new file, or load the latest version.'
   return change.combined != null
     ? 'Your typing is back, not saved yet. Combine it with the latest version, keep it as a new file, or load the latest.'
@@ -410,11 +412,9 @@ export default function ProjectFinder({
   // "A file named … already exists here", from a new file or an upload; it
   // goes once another file opens or a new name is typed.
   const [existsError, setExistsError] = useState('')
-  // Typing kept from before (lib/projectFileDrafts.js) reopened this file.
-  const [reopenedDraft, setReopenedDraft] = useState(false)
   // Text a member who can no longer edit copied (Copy shows "Copied" for it).
   const [copiedText, setCopiedText] = useState(null)
-  useEffect(() => { setExistsError(''); setReopenedDraft(false) }, [selected])
+  useEffect(() => { setExistsError('') }, [selected])
   const dirty = fileKind === 'text' && editing && content !== baseline
   // The changed-elsewhere card whose typing saves only once a choice is made:
   // a reopened draft (a save would combine it unasked), or text whose file
@@ -734,16 +734,15 @@ export default function ProjectFinder({
           }
           setRevision(data.revision || null); setRemoteChange(null)
           setPdfData(null); replaceObjectUrl(null)
-          // Typing kept from before (a reload, a closed project) comes back:
-          // as typing on the version it was typed on, or beside a newer one
-          // for a choice.
+          // Typing kept from before (a reload, a closed project) comes back,
+          // unsaved, for a choice: on the version it was typed on, or beside
+          // a newer one.
           const { kept, reopened } = reopenFileDraft(source.id, selected, { content: data.content, revision: data.revision || null }) || {}
           if (reopened) {
             keptDrafts.adopt(selected, kept)
             setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
-            setRemoteChange(reopened.changedElsewhere || null)
+            setRemoteChange(reopened.changedElsewhere)
             setEditing(true)
-            setReopenedDraft(!reopened.changedElsewhere)
             pendingEditRef.current = null
           }
         } else if (res.ok) {
@@ -1576,11 +1575,6 @@ export default function ProjectFinder({
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
-              {reopenedDraft && (
-                <p className="project-finder__notice" role="status">
-                  Restored typing that hadn’t saved.
-                </p>
-              )}
               {readOnly && dirty && (
                 <div className="project-finder__conflict" role="status">
                   <div>
@@ -1620,6 +1614,13 @@ export default function ProjectFinder({
                     <span>{changedElsewhereMessage(remoteChange)}</span>
                   </div>
                   <div>
+                    {!readOnly && remoteChange.restored && (
+                      // The person says this typing is for this file: it
+                      // saves itself from now on, like any typing.
+                      <button type="button" disabled={busy || saving} onClick={() => setRemoteChange(null)}>
+                        Save here
+                      </button>
+                    )}
                     {!readOnly && remoteChange.combined != null && (
                       <button
                         type="button"
@@ -1666,7 +1667,7 @@ export default function ProjectFinder({
                         setRevision(remoteChange.revision)
                       }}
                     >
-                      {remoteChange.deleted ? 'Close file' : 'Load latest'}
+                      {remoteChange.deleted ? 'Close file' : remoteChange.restored ? 'Discard' : 'Load latest'}
                     </button>
                   </div>
                 </div>

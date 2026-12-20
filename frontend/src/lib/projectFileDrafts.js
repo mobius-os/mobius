@@ -8,7 +8,12 @@
 // Each draft is kept by its file source (`scope`: a project, a member's view
 // of one, an app's source) and path, with the text it was typed on
 // (`baseline`, `revision`), so reopening it can tell whether the file changed
-// meanwhile (`reopenKeptDraft`). Every editor (a tab, a page load) keeps its
+// meanwhile (`reopenKeptDraft`). A path only says where the file was: the
+// file there now may be another one (renamed or moved elsewhere, then
+// replaced, even with the same text), and nothing in the browser can tell.
+// So a draft reopened from storage never saves itself: it comes back beside
+// the file for the person to choose (save it there, keep it as a new file,
+// or discard it), and is always theirs to copy. Every editor (a tab, a page load) keeps its
 // own version, marked with its `writer`: it replaces or forgets only that
 // version, and the one it reopened, so two tabs typing in one file never
 // erase each other's. A version is forgotten once saved or discarded.
@@ -19,16 +24,13 @@
 // could lose another tab's write made in between; a record only its writer
 // writes cannot be.
 //
-// The one change a record takes in place is a rename of its file (`move`):
-// the path it names. Every record is written with room for that (`room`,
-// spaces enough for a path of `PATH_ROOM`, and never less than a moved
-// mark), so a rename rewrites it at the same size, which a full storage
-// still accepts. A new path longer than that room, where the storage has
-// none to spare, is marked instead, in the same space: the record keeps its
-// old path and names its new one by a fixed-size mark (`to`, `pathMark`).
-// Either way the record is found under the new path and never again under
-// the old one, where another file may be by then; it is never removed for
-// a rename.
+// The one change a record takes in place is a rename this editor makes or
+// sees (`move`): the path it names, so the draft is offered at the file's new
+// name. Every record is written with room for that (`room`, spaces enough
+// for a path of `PATH_ROOM`), so a rename rewrites it at the same size, which
+// a full storage still accepts; a longer path is written when the storage has
+// room for it. A record is never removed for a rename: one that cannot be
+// renamed stays under its old path, where it is still only offered.
 //
 // Whose: each draft belongs to the sign-in it was typed under (`session`).
 // An editor stops writing once that sign-in ends or changes, and only that
@@ -58,9 +60,6 @@ export const MAX_KEPT_CHARS = 1_000_000
 export const KEPT_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 // The longest path (as stored) a record keeps room for.
 export const PATH_ROOM = 1024
-// What a moved mark (`"to":"<pathMark>"`) takes in a record, and so the room
-// every record keeps at least.
-const MARK_ROOM = 32
 
 function draftStorage() {
   if (isEphemeralAuth()) {
@@ -113,14 +112,6 @@ function draftSession() {
   if (claims?.browser_grant) return `shared:${claims.browser_grant}:${claims.browser_session ?? ''}`
   return `owner:${fingerprint(token)}`
 }
-
-// A fixed-size mark for a path: the new path of a record too large to
-// rename in place.
-const pathMark = path => fingerprint(`path:${path}`).padStart(14, '0')
-
-// Whether a record is kept for `path`: its own path, or once marked moved,
-// only the path its mark names.
-const isFor = (draft, path) => (draft.to ? draft.to === pathMark(path) : draft.path === path)
 
 const isDraft = value => typeof value?.content === 'string' && typeof value.baseline === 'string'
   && typeof value.path === 'string' && Number.isFinite(value.at)
@@ -182,34 +173,23 @@ function put(storage, key, draft) {
 
 // A new record, with room for its path to change (`PATH_ROOM`).
 function withRoom(draft) {
-  return { ...draft, room: ' '.repeat(Math.max(MARK_ROOM, PATH_ROOM - JSON.stringify(draft.path).length)) }
+  return { ...draft, room: ' '.repeat(Math.max(0, PATH_ROOM - JSON.stringify(draft.path).length)) }
 }
 
-// `record`, rewritten at `size` out of its own room; whether it fit.
-function rewriteAt(storage, key, record, size) {
-  const spare = size - JSON.stringify({ ...record, room: '' }).length
-  return spare >= 0 && put(storage, key, { ...record, room: ' '.repeat(spare) })
-}
-
-// The record at `key`, renamed from `from` to `to`, rewritten at the size it
-// has, out of its own room: with its new path, or, when that does not fit,
-// marked as moved there (`isFor`). Another writer's record never changes
-// but by a rename, so rewriting it takes nothing that writer keeps.
+// The record at `key`, renamed from `from` to `to`: rewritten at the size it
+// has, out of its own room, or else at the size its new path takes, when the
+// storage has room for that. Neither: it stays as it is. Another writer's
+// record never changes but by a rename, so rewriting it takes nothing that
+// writer keeps.
 function renameRecord(storage, key, from, to) {
   let text = null
   let kept = null
   try { text = storage.getItem(key); kept = JSON.parse(text) } catch { /* unreadable */ }
-  if (!isDraft(kept)) return
-  if (kept.to) {
-    // Marked: only the file its mark names can move it on, to a new mark.
-    if (kept.to === pathMark(from)) rewriteAt(storage, key, { ...kept, to: pathMark(to) }, text.length)
-    return
-  }
-  if (!isAtOrUnder(kept.path, from)) return
-  const next = movedPath(kept.path, from, to)
-  if (!rewriteAt(storage, key, { ...kept, path: next }, text.length)) {
-    rewriteAt(storage, key, { ...kept, to: pathMark(next) }, text.length)
-  }
+  if (!isDraft(kept) || !isAtOrUnder(kept.path, from)) return
+  const renamed = { ...kept, path: movedPath(kept.path, from, to), room: '' }
+  const spare = text.length - JSON.stringify(renamed).length
+  if (spare >= 0 && put(storage, key, { ...renamed, room: ' '.repeat(spare) })) return
+  put(storage, key, withRoom(renamed))
 }
 
 let writers = 0
@@ -224,7 +204,7 @@ const newWriter = () => `${Math.random().toString(36).slice(2, 10)}-${(writers +
  */
 export function reopenFileDraft(scope, path, latest, { storage = draftStorage(), session = draftSession() } = {}) {
   if (!session) return null
-  for (const kept of liveDrafts(storage, session).filter(draft => draft.scope === scope && isFor(draft, path))) {
+  for (const kept of liveDrafts(storage, session).filter(draft => draft.scope === scope && draft.path === path)) {
     const reopened = reopenKeptDraft(kept, latest)
     if (reopened) return { kept, reopened }
     remove(storage, [kept.key])
@@ -234,7 +214,7 @@ export function reopenFileDraft(scope, path, latest, { storage = draftStorage(),
 
 /** The newest kept draft of one file, as { content, baseline, revision, at }, or null. */
 export function keptFileDraft(scope, path, { storage = draftStorage(), session = draftSession() } = {}) {
-  const draft = session && liveDrafts(storage, session).find(candidate => candidate.scope === scope && isFor(candidate, path))
+  const draft = session && liveDrafts(storage, session).find(candidate => candidate.scope === scope && candidate.path === path)
   return draft ? { content: draft.content, baseline: draft.baseline, revision: draft.revision, at: draft.at } : null
 }
 
@@ -252,11 +232,11 @@ export function keptFileDraft(scope, path, { storage = draftStorage(), session =
  * holding it goes, so its last write cannot keep what the owner discarded.
  * `move(from, to)` carries the copies kept of a moved file or folder to its
  * new path at once, before the typing is noted there, this editor's and any
- * kept before: each is rewritten in place at its own size (`PATH_ROOM`, or
- * marked moved when the new path is longer than that), so a full storage
- * still takes it, and stays the copy a new version replaces only once
- * written. A rename never leaves the file without one, and it is found
- * under the new path, never again under the old one.
+ * kept before (`renameRecord`), and each stays the copy a new version
+ * replaces only once written: a rename never leaves the file without one.
+ * `writer` names this keeper's records and `adoptedKey(path)` the record it
+ * reopened for a file, so the guest's end screen can tell a kept copy of
+ * text an open editor holds from another (ProjectShare.jsx).
  */
 export function fileDraftKeeper(scope, { storage = draftStorage, session = draftSession } = {}) {
   const writer = newWriter()
@@ -270,6 +250,8 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
   const adopted = new Map()
   const keeper = {
     scope,
+    writer,
+    adoptedKey: path => adopted.get(path) ?? null,
     note(unsaved) { noted = unsaved },
     adopt(path, version) { adopted.set(path, version.key) },
     move(from, to) {
@@ -280,7 +262,7 @@ export function fileDraftKeeper(scope, { storage = draftStorage, session = draft
       const store = own && session() === own ? storage() : null
       if (store) {
         for (const { key, draft } of records(store)) {
-          if (draft?.scope === scope && draft.session === own && (draft.to || isAtOrUnder(draft.path, from))) {
+          if (draft?.scope === scope && draft.session === own && isAtOrUnder(draft.path, from)) {
             renameRecord(store, key, from, to)
           }
         }
@@ -348,22 +330,26 @@ export function combineWithLatest(typing, latest) {
 /**
  * What reopening a file with a kept draft shows, given the file as it is now
  * (`latest`: { content, revision }), or null when there is nothing to offer
- * (the file already holds the draft). On the version it was typed on, the
- * draft comes back as typing, and saves itself like any other. Once the file
- * changed since, it comes back unsaved, beside the newer version
- * (`changedElsewhere`), for a choice: combine them (`combined`, the two
- * combined line by line, offered only where they changed different lines;
- * Combine computes it again from the typing then), keep it as a new file, or
- * load the latest. Never combined unasked: a draft whose save reached the
- * file just before the page went may already be in it. A file that is no
- * longer text (`latest` null) offers only keeping it as a new file or loading
- * the latest (`replaced`).
+ * (the file already holds the draft). The draft comes back unsaved, for a
+ * choice (`changedElsewhere`, with `reopened`): it is kept by path alone,
+ * which the file there now may only share (see the top of this file), so it
+ * never saves itself. On the version it was typed on (`restored`): save it
+ * here, keep it as a new file, or discard it. Once the file changed since,
+ * beside the newer version: combine them (`combined`, the two combined line
+ * by line, offered only where they changed different lines; Combine computes
+ * it again from the typing then), keep it as a new file, or load the latest.
+ * Never combined unasked: a draft whose save reached the file just before
+ * the page went may already be in it. A file that is no longer text
+ * (`latest` null) offers only keeping it as a new file or loading the latest
+ * (`replaced`).
  */
 export function reopenKeptDraft(kept, latest) {
   const draft = { content: kept.content, baseline: kept.baseline, revision: kept.revision }
   if (!latest) return { ...draft, changedElsewhere: { replaced: true } }
   if (kept.content === latest.content) return null
-  if (kept.baseline === latest.content) return draft
+  if (kept.baseline === latest.content) {
+    return { ...draft, changedElsewhere: { content: latest.content, revision: latest.revision, reopened: true, restored: true } }
+  }
   return {
     ...draft,
     changedElsewhere: {
@@ -373,7 +359,8 @@ export function reopenKeptDraft(kept, latest) {
   }
 }
 
-const toCopy = draft => ({ path: draft.path, label: 'File', text: draft.content })
+// The record's key and writer tell it from text an open editor holds (`fileDraftKeeper`).
+const toCopy = draft => ({ path: draft.path, label: 'File', text: draft.content, key: draft.key, writer: draft.writer ?? null })
 // The sessions of one project's link guests share `guest:<project>:`.
 const ofGuestsOf = projectId => draft => !!draft?.session?.startsWith(`guest:${projectId}:`)
 

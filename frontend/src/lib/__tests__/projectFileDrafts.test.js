@@ -273,9 +273,12 @@ test('signing out clears kept file typing with the owner’s other drafts', () =
   assert.equal(local.getItem('mobius:theme'), 'dark')
 })
 
-test('a draft reopened on the version it was typed on comes back as typing', () => {
+test('a draft reopened on the version it was typed on comes back unsaved, for a choice: kept by path alone, it never saves itself', () => {
   const reopened = reopenKeptDraft(draft('v1\nmine\n'), { content: 'v1\n', revision: 'r1' })
-  assert.deepEqual(reopened, { content: 'v1\nmine\n', baseline: 'v1\n', revision: 'r1' })
+  assert.deepEqual(reopened, {
+    content: 'v1\nmine\n', baseline: 'v1\n', revision: 'r1',
+    changedElsewhere: { content: 'v1\n', revision: 'r1', reopened: true, restored: true },
+  })
 })
 
 test('a draft reopened after others saved other lines waits beside their version, offering both combined', () => {
@@ -324,12 +327,15 @@ test('a guest’s ended session lists only its own typing; Done forgets the proj
   // An earlier guest of the same project in this tab, and another project.
   keepAs(guestDraftSession(guestPass('project-9', 'm0')), 'member:project-9', 'notes/plan.md', 'someone else’s plan')
   keepAs(guestDraftSession(guestPass('project-7', 'm5')), 'member:project-7', 'other.md', 'another project')
-  assert.deepEqual(endGuestFileDrafts('project-9', guestDraftSession(mine), tab), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  const ended = endGuestFileDrafts('project-9', guestDraftSession(mine), tab)
+  assert.deepEqual(ended.map(({ path, label, text }) => ({ path, label, text })), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  // Each names its record and the editor that kept it (ProjectShare.jsx).
+  assert.ok(ended[0].key.startsWith(KEPT_FILE_DRAFT_PREFIX) && ended[0].writer)
   // The same project's earlier guest is forgotten; another project's stays.
   assert.deepEqual(stored(tab).map(entry => entry.content).sort(), ['another project', 'my plan'])
   forgetGuestFileDrafts('project-9', tab)
   assert.deepEqual(guestFileTextToCopy(guestDraftSession(mine), tab), [])
-  assert.deepEqual(guestFileTextToCopy(guestDraftSession(guestPass('project-7', 'm5')), tab), [{ path: 'other.md', label: 'File', text: 'another project' }])
+  assert.deepEqual(guestFileTextToCopy(guestDraftSession(guestPass('project-7', 'm5')), tab).map(entry => entry.text), ['another project'])
 })
 
 test('only the sign-in a draft was typed under gets it back', () => {
@@ -662,31 +668,48 @@ test('a rename at a full storage still carries the kept copy to a longer name, a
   assert.equal(reopened.reopened.content, 'kept before')
 })
 
-test('a rename past any record’s room at a full storage marks the kept copy moved: found under the new name, never the old one', () => {
-  const storage = memoryStorage()
-  const keeper = keeperFor('project-1', storage)
+test('chained moves of a file and its folder carry the kept copy each time, at a full storage too', () => {
+  for (const full of [false, true]) {
+    const storage = memoryStorage()
+    const keeper = keeperFor('project-1', storage)
+    keeper.note({ 'a.md': draft('kept before') })
+    keeper.flush()
+    if (full) storage.limit = storage.used()
+    const nested = `deep/${'n'.repeat(400)}/a.md`
+    keeper.move('a.md', nested)
+    // An ordinary rename first, then a longer one, then the folder.
+    keeper.move(nested, 'b.md')
+    keeper.move('b.md', nested)
+    keeper.move('deep', 'deeper')
+    const final = nested.replace(/^deep\//, 'deeper/')
+    assert.equal(keptIn(storage, 'project-1', final)?.content, 'kept before', full ? 'full storage' : 'room to spare')
+    for (const earlier of ['a.md', nested, 'b.md']) assert.equal(keptIn(storage, 'project-1', earlier), null)
+    assert.equal(stored(storage).length, 1)
+  }
+})
+
+test('a rename past a record’s room is written when the storage has room; at a full storage the copy stays where it was, offered there only for a choice', () => {
+  const longest = `deep/${'n'.repeat(PATH_ROOM + 100)}.md`
+  const roomy = memoryStorage()
+  const keeper = keeperFor('project-1', roomy)
   keeper.note({ 'a.md': draft('kept before') })
   keeper.flush()
-  storage.limit = storage.used()
-  // Longer than the room any record keeps for its path (the server takes
-  // paths up to 2,048 characters).
-  const longest = `deep/${'n'.repeat(PATH_ROOM + 100)}.md`
-  renameWithTyping(keeper, 'a.md', longest, draft('x'.repeat(5_000)))
-  assert.equal(keptIn(storage, 'project-1', longest).content, 'kept before')
-  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
-  // A new file at the old name, holding the same text, is offered nothing.
-  assert.equal(reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }), null)
-  const reopened = reopenFileDraft('project-1', longest, { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' })
-  assert.equal(reopened.reopened.content, 'kept before')
-  assert.equal(stored(storage).length, 1)
-  // Another visit renames the file again: the marked copy follows it.
-  const later = keeperFor('project-1', storage)
-  later.move(longest, 'short.md')
-  assert.equal(keptIn(storage, 'project-1', 'short.md').content, 'kept before')
-  assert.equal(keptIn(storage, 'project-1', longest), null)
-  // A folder move elsewhere leaves it where it is.
-  later.move('deep', 'deeper')
-  assert.equal(keptIn(storage, 'project-1', 'short.md').content, 'kept before')
+  keeper.move('a.md', longest)
+  assert.equal(keptIn(roomy, 'project-1', longest).content, 'kept before')
+  assert.equal(keptIn(roomy, 'project-1', 'a.md'), null)
+
+  const full = memoryStorage()
+  const another = keeperFor('project-1', full)
+  another.note({ 'a.md': draft('kept before') })
+  another.flush()
+  full.limit = full.used()
+  another.move('a.md', longest)
+  // Nothing is removed for a rename: the copy stays under its old name, and
+  // a file there now (even with the same text) gets it back only to choose.
+  assert.equal(keptIn(full, 'project-1', 'a.md').content, 'kept before')
+  const { reopened } = reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage: full, session: 'signed-in' })
+  assert.equal(reopened.content, 'kept before')
+  assert.deepEqual(reopened.changedElsewhere, { content: 'v1\n', revision: 'r1', reopened: true, restored: true })
 })
 
 test('a folder moved before its kept drafts were reopened takes them along', () => {

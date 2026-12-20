@@ -124,7 +124,10 @@ test('a link guest’s end screen can still read the typing while the editor hol
   installBrowser(t)
   const mine = () => unsavedTextSnapshot().filter(entry => entry.path === 'rescue/plan.md')
   const view = renderHook(unsaved => useKeptFileDrafts('member:project-9', unsaved), { 'rescue/plan.md': typing('my plan') })
-  assert.deepEqual(mine(), [{ path: 'rescue/plan.md', label: 'File', text: 'my plan' }])
+  const keeper = view.result.current
+  // With the editor that holds it, so the end screen offers its kept copy
+  // once, and any other kept copy too (ProjectShare.jsx).
+  assert.deepEqual(mine(), [{ path: 'rescue/plan.md', label: 'File', text: 'my plan', writer: keeper.writer, adopted: null }])
   view.rerender({})
   assert.deepEqual(mine(), [])
   view.rerender({ 'rescue/plan.md': typing('again') })

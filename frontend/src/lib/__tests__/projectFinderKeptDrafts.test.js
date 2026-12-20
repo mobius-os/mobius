@@ -1,6 +1,8 @@
 /* The project file editor gives back typing it kept from before (a reload, a
-   closed project, a phone discarding the tab): as typing when the file has
-   not changed since, beside the newer version for a choice when it has. A
+   closed project, a phone discarding the tab), always for a choice, never
+   saved by itself: kept by path alone, it may meet another file at that path
+   now. On the version it was typed on: Save here, keep it as a new file, or
+   discard it; beside a newer version: combine, keep it, or load the latest. A
    member's new role keeps the open file and its typing, and one who can no
    longer edit keeps the text to copy, with nothing sent. A rename, or a
    replacement by a file that is not text, never drops the typing or its
@@ -114,14 +116,49 @@ function keepEarlierTyping(content, { baseline = 'one\ntwo\n', revision = 'r1', 
 
 const settle = async () => { for (let turn = 0; turn < 6; turn += 1) await flush() }
 
-test('typing kept from before comes back as typing when the file has not changed since', async () => {
+test('typing kept from before comes back on the unchanged file for a choice, and saves once Save here says it belongs', async () => {
   keepEarlierTyping('one\ntwo\nmine\n')
   const finder = openFinder()
   try {
     await settle()
     assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
-    assert.match(finder.text(), /Restored typing that hadn’t saved\./)
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
     assert.doesNotMatch(finder.text(), /changed since/)
+    assert.ok(finder.button('Keep as a new file'))
+    assert.ok(finder.button('Discard'))
+    await new Promise(resolve => setTimeout(resolve, 800))
+    await settle()
+    assert.deepEqual(server.writes, [], 'nothing saves before the choice')
+    finder.button('Save here').props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 800))
+    await settle()
+    assert.deepEqual(server.writes.map(({ content, expected }) => ({ content, expected })), [{ content: 'one\ntwo\nmine\n', expected: 'r1' }])
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null, 'saved, so no longer kept')
+  } finally { finder.view.unmount() }
+})
+
+test('typing kept for a file moved away meets a new file with the same text at that name, and is never saved into it unasked', async () => {
+  // Kept for notes.txt, which was then moved elsewhere (a move this browser
+  // never saw); a new notes.txt holds the very text the typing began from.
+  keepEarlierTyping('one\ntwo\nmine\n')
+  server.files['notes.txt'] = { content: 'one\ntwo\n', revision: 'r9' }
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.equal(finder.editor().props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    finder.editor().props.onSave()
+    finder.button('Done')?.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [])
+    // Theirs to copy or keep: Discard leaves the new file as it is.
+    finder.button('Discard').props.onClick()
+    await settle()
+    assert.equal(finder.editor(), undefined)
+    assert.deepEqual(server.writes, [])
+    assert.equal(server.files['notes.txt'].content, 'one\ntwo\n')
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null, 'discarded, so no longer kept')
   } finally { finder.view.unmount() }
 })
 
@@ -443,7 +480,7 @@ test('a rename whose new typing the size bound refuses keeps the copy kept befor
   finder = openFinder(source, { onFilesMoved })
   try {
     await settle()
-    assert.match(finder.text(), /Restored typing that hadn’t saved\./)
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
     // More typing than fits beside the other draft (yet under the editor's
     // large-file view), then a rename elsewhere.
     finder.editor().props.onChange(`one\ntwo\n${'n'.repeat(190_000)}\n`)
@@ -465,6 +502,6 @@ test('a rename whose new typing the size bound refuses keeps the copy kept befor
     await settle()
     const editor = reopened.all().find(element => element.props.label === 'Edit renamed.txt')
     assert.equal(editor?.props.value, `one\ntwo\n${'k'.repeat(100_000)}\n`)
-    assert.match(reopened.text(), /Restored typing that hadn’t saved\./)
+    assert.match(reopened.text(), /Restored typing that hasn’t saved/)
   } finally { reopened.view.unmount() }
 })

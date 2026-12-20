@@ -27,7 +27,11 @@ export default function useKeptFileDrafts(scope, unsaved, onHidden) {
   const pathsRef = useRef('')
   useEffect(() => {
     keeper.note(unsaved)
-    reportUnsavedText(owner, Object.entries(unsaved).map(([path, draft]) => ({ path, label: 'File', text: draft.content })))
+    // With the records this editor's text supersedes, so the guest's end
+    // screen offers those copies once, and every other kept copy too.
+    reportUnsavedText(owner, Object.entries(unsaved).map(([path, draft]) => ({
+      path, label: 'File', text: draft.content, writer: keeper.writer, adopted: keeper.adoptedKey(path),
+    })))
     const paths = Object.keys(unsaved).sort().join('\n')
     if (paths !== pathsRef.current) {
       pathsRef.current = paths
