@@ -6,20 +6,24 @@
    offers Cancel or Save; leaving the page without saving puts the saved theme
    back. "Reset to default" drops the choices and keeps the theme underneath.
 
-   Only the latest action may paint: each pick, Cancel, Save, Reset and leaving
-   the page starts a new turn, and an answer for an older turn is dropped,
-   checked again at the moment it paints (a View Transition paints later). The
-   saved theme is put back from the shell's own copy (the theme query), so
-   Cancel works without a request. Whenever that copy changes (the light/dark
-   switch, an edit elsewhere) an unsaved preview is shown again over it.
+   Only the latest action may paint: each pick, Cancel, Save, Reset and
+   putting the saved theme back takes a new turn, and an answer for an older
+   turn is dropped, checked again at the moment it paints (a View Transition
+   paints later). The turns live here, outside the component, so putting the
+   saved theme back outlives the page that asked for it: leaving a page that
+   shows the saved choices takes no turn, and only a newer action, or a newer
+   saved theme in the shell's copy, supersedes it. The saved theme is put back
+   from that copy (the theme query), so Cancel works without a request.
+   Whenever that copy changes (the light/dark switch, an edit elsewhere) an
+   unsaved preview is shown again over it.
 
-   Save and Reset outlive the page: the saved choices and a write on its way
-   are kept here, outside the component, so leaving and reopening Customization
-   mid-write keeps the choices locked until the answer and then shows what was
-   saved. A refused write settles the screen too: the page that asked keeps
-   its choices, their preview and the unsaved bar with the reason; a page
-   opened after it, or no page at all, gets the saved theme painted back, and
-   the next visit shows the reason. */
+   Save and Reset outlive the page too: the saved choices and a write on its
+   way are kept here, so leaving and reopening Customization mid-write keeps
+   the choices locked until the answer and then shows what was saved. A
+   refused write settles the screen: the page that asked, with its unsaved
+   choices still open, keeps them, their preview and the bar with the reason;
+   otherwise the saved theme is painted back here and the reason stays here
+   until the next action, so every visit until then shows it. */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
@@ -78,24 +82,42 @@ function radioKeys(event, values, index, choose) {
 // The saved choices and the Save or Reset on its way, shared by every visit
 // to the page (a write keeps going after the page closes).
 const writes = { pending: null, saved: null, count: 0, listeners: new Set(), done: new Set(), failed: new Set(), error: '' }
+// The latest action that may paint, shared by every visit (see the top).
+const paints = { turn: 0 }
+const takeTurn = () => ++paints.turn
+const isLatest = (turn) => turn === paints.turn
 const onWritesChange = (listener) => {
   writes.listeners.add(listener)
   return () => writes.listeners.delete(listener)
 }
 const writing = () => writes.pending !== null
 const announce = () => writes.listeners.forEach((listener) => listener())
+const refusal = () => writes.error
+// A new action answers the last refusal.
+function clearRefusal() {
+  if (!writes.error) return
+  writes.error = ''
+  announce()
+}
 
-// The saved theme: the shell's own copy when it has one, else the server's.
-async function savedTheme(queryClient) {
-  const local = queryClient.getQueryData(themeQueries.keys.all)
-  return local?.css ? local : body(api.theme.get())
+// Paints the saved theme for `turn`: the shell's own copy when it has one,
+// else the server's. Asked again when the paint lands: a newer action wins,
+// and so does a newer saved theme in the shell's copy (the shell paints that
+// one itself). Throws when neither copy can be had.
+async function putSavedBack(queryClient, turn = takeTurn()) {
+  const copy = queryClient.getQueryData(themeQueries.keys.all)
+  const theme = copy?.css ? copy : await body(api.theme.get())
+  const current = () => isLatest(turn) && queryClient.getQueryData(themeQueries.keys.all) === copy
+  if (current()) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, { shouldPaint: current })
 }
 
 // Sends one write, paints and adopts the theme it returns, and hands the saved
-// choices to whichever page is open by then. A refusal goes to the open page;
-// with none open, the saved theme is painted back here and the reason waits
-// for the next visit. Never throws: both outcomes are settled here.
+// choices to whichever page is open by then. A refusal stays with the page
+// that still shows its unsaved choices; otherwise the saved theme is painted
+// back here and the reason kept for whichever page shows it. Never throws:
+// both outcomes are settled here.
 async function runWrite(queryClient, request, failure) {
+  takeTurn()
   const write = (async () => {
     const theme = await body(request())
     await themeService.adoptSavedTheme(queryClient, theme)
@@ -112,14 +134,10 @@ async function runWrite(queryClient, request, failure) {
     return saved
   } catch (err) {
     const reason = err?.detail || failure
-    if (writes.failed.size) writes.failed.forEach((listener) => listener(reason))
-    else {
+    const kept = [...writes.failed].some((keeps) => keeps(reason))
+    if (!kept) {
       writes.error = reason
-      const theme = await savedTheme(queryClient).catch(() => null)
-      // A page opened meanwhile settles it itself (it reads writes.error).
-      if (theme && !writes.failed.size) {
-        themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, { shouldPaint: () => !writes.failed.size })
-      }
+      putSavedBack(queryClient).catch(() => {})
     }
     return null
   } finally {
@@ -147,21 +165,14 @@ export default function CustomizationPage({ appearanceToggle }) {
   const [saved, setSaved] = useState({})
   const [draft, setDraft] = useState({})
   const busy = useSyncExternalStore(onWritesChange, writing, writing)
-  const [error, setError] = useState('')
-  const turnRef = useRef(0)
+  const refused = useSyncExternalStore(onWritesChange, refusal, refusal)
+  const [ownError, setError] = useState('')
+  const error = ownError || refused
   const dirtyRef = useRef(false)
   const dirty = !same(draft, saved)
   dirtyRef.current = dirty
-  const newTurn = () => ++turnRef.current
-  const isCurrent = (turn) => turn === turnRef.current
-  // Asked again when the paint lands, not only when the answer arrives.
-  const paintIf = (turn, extra) => ({ ...extra, shouldPaint: () => turn === turnRef.current })
 
-  // The saved theme, painted from the shell's own copy when it has one.
-  const restoreSaved = useCallback(async (turn) => {
-    const theme = await savedTheme(queryClient)
-    if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, paintIf(turn))
-  }, [queryClient])
+  const restoreSaved = useCallback((turn) => putSavedBack(queryClient, turn), [queryClient])
 
   useEffect(() => {
     let live = true
@@ -185,43 +196,40 @@ export default function CustomizationPage({ appearanceToggle }) {
     return () => writes.done.delete(done)
   }, [])
 
-  // A refused Save or Reset, from this visit or one that has since closed:
-  // show the reason. This page's own unsaved choices keep their preview and
-  // bar; a page that shows the saved choices paints the saved theme back.
+  // A refused Save or Reset: a page still showing its unsaved choices keeps
+  // them, their preview and the bar, with the reason. Otherwise the store
+  // paints the saved theme back and keeps the reason (shown above).
   useEffect(() => {
-    const failed = (reason) => {
+    const keeps = (reason) => {
+      if (!dirtyRef.current) return false
       setError(reason)
-      if (!dirtyRef.current) restoreSaved(++turnRef.current).catch(() => {})
+      return true
     }
-    writes.failed.add(failed)
-    if (writes.error) {
-      const reason = writes.error
-      writes.error = ''
-      failed(reason)
-    }
-    return () => writes.failed.delete(failed)
-  }, [restoreSaved])
+    writes.failed.add(keeps)
+    return () => writes.failed.delete(keeps)
+  }, [])
 
-  // Leaving the page drops any preview still on its way and, with an
-  // unsaved preview showing, puts the saved theme back (a write on its way
-  // paints its own answer instead).
+  // Leaving the page with an unsaved preview showing puts the saved theme
+  // back, which also drops any preview still on its way (a write on its way
+  // paints its own answer instead). A page showing the saved choices takes no
+  // turn: a Cancel or a refusal still putting the saved theme back finishes.
   useEffect(() => () => {
-    const turn = ++turnRef.current
-    if (dirtyRef.current && !writing()) restoreSaved(turn).catch(() => {})
+    if (dirtyRef.current && !writing()) restoreSaved().catch(() => {})
   }, [restoreSaved])
 
   const preview = useCallback(async (next) => {
-    const turn = ++turnRef.current
+    const turn = takeTurn()
     setError('')
+    clearRefusal()
     try {
       if (same(next, saved)) {
         await restoreSaved(turn)
         return
       }
       const theme = await body(api.theme.previewCustomization(next))
-      if (turn === turnRef.current) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, paintIf(turn, { preview: true }))
+      if (isLatest(turn)) themeService.applyThemeToDom(theme.css, theme.bg, theme.mode, { preview: true, shouldPaint: () => isLatest(turn) })
     } catch (err) {
-      if (turn === turnRef.current) setError(err?.detail || 'Could not show this change.')
+      if (isLatest(turn)) setError(err?.detail || 'Could not show this change.')
     }
   }, [saved, restoreSaved])
 
@@ -243,23 +251,24 @@ export default function CustomizationPage({ appearanceToggle }) {
   }
 
   async function write(request, failure) {
-    newTurn()
     setError('')
+    clearRefusal()
     await runWrite(queryClient, request, failure)
   }
 
   const save = () => write(() => api.theme.saveCustomization(draft), 'Could not save. Check your connection and try again.')
 
   async function cancel() {
-    const turn = newTurn()
+    const turn = takeTurn()
     const draftBefore = draft
     setDraft(saved)
     setError('')
+    clearRefusal()
     try {
       await restoreSaved(turn)
     } catch {
       // The preview is still painted: keep it as the draft so the bar stays.
-      if (isCurrent(turn)) {
+      if (isLatest(turn)) {
         setDraft(draftBefore)
         setError('Could not put the saved look back. Check your connection and try again.')
       }

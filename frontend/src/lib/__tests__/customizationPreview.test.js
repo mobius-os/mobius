@@ -16,6 +16,8 @@
 //   starts from it.
 // Round three: a refused Save settles the paint as well as the lock, after
 // Back, after a reopen, and on the same visit.
+// Round four: putting the saved theme back outlives the page that asked for
+// it (a refusal on a reopened page, Cancel), and only a newer action wins.
 // And each choice group moves with the arrow keys, one Tab stop per group.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -352,6 +354,84 @@ test('Save refused on the same visit: the choices, their preview and the bar sta
     assert.equal(await bar(page).count(), 1)
     assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'true')
     assert.equal(await page.getByRole('button', { name: 'Save' }).isDisabled(), false)
+  } finally { await context.close() }
+})
+
+// Holds every View Transition's DOM update until `release` lets them run.
+const holdPaints = (page) => page.evaluate(() => {
+  window.__held = []
+  document.startViewTransition = (update) => {
+    window.__held.push(update)
+    return { finished: new Promise(() => {}), ready: new Promise(() => {}) }
+  }
+})
+const heldPaints = (page, count) => page.waitForFunction((count) => window.__held.length >= count, count)
+const release = (page) => page.evaluate(() => { const held = window.__held.splice(0); held.forEach((update) => update()) })
+
+test('Save refused on a reopened page left before its rollback paints: the saved theme still lands, the reason waits', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await page.getByRole('button', { name: 'Save' }).click()
+    const write = await take('PUT', '/api/theme/customization')
+    await reopen(page)
+    await answerChoices(take)
+    await page.getByRole('radio', { name: 'Rose' }).waitFor()
+    await holdPaints(page)
+    await refuse(write)
+    await reason(page).waitFor()
+    await heldPaints(page, 1)
+    assert.equal(await painted(page), 'cyan', 'the rollback is held in its View Transition')
+    await page.evaluate(() => window.__leave())
+    await page.waitForFunction(() => !document.querySelector('.customize'))
+    await release(page)
+    await settle(page)
+    assert.equal(await painted(page), 'saved', 'leaving the page does not drop the rollback')
+    await page.evaluate(() => window.__open())
+    await answerChoices(take)
+    await reason(page).waitFor()
+    assert.equal(await bar(page).count(), 0)
+    assert.equal(await page.getByRole('radio', { name: 'Cyan' }).getAttribute('aria-checked'), 'false')
+  } finally { await context.close() }
+})
+
+test('Cancel, then Back before its paint lands: the saved theme still lands', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await holdPaints(page)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await heldPaints(page, 1)
+    await page.evaluate(() => window.__leave())
+    await page.waitForFunction(() => !document.querySelector('.customize'))
+    await release(page)
+    await settle(page)
+    assert.equal(await painted(page), 'saved')
+  } finally { await context.close() }
+})
+
+test('a rollback still on its way gives way to a newer pick on the next visit', { skip }, async () => {
+  const { context, page, take } = await open()
+  try {
+    await page.getByRole('radio', { name: 'Cyan' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('cyan'))
+    await paintedSoon(page, 'cyan')
+    await holdPaints(page)
+    await page.getByRole('button', { name: 'Cancel' }).click()
+    await heldPaints(page, 1)
+    await reopen(page)
+    await answerChoices(take)
+    await page.getByRole('radio', { name: 'Rose' }).click()
+    await json(await take('POST', '/api/theme/customization/preview'), theme('rose'))
+    await heldPaints(page, 2)
+    await release(page)
+    await settle(page)
+    assert.equal(await painted(page), 'rose', 'the older rollback never paints over the newer pick')
+    assert.equal(await bar(page).count(), 1)
   } finally { await context.close() }
 })
 
