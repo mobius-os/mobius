@@ -662,6 +662,33 @@ test('a rename at a full storage still carries the kept copy to a longer name, a
   assert.equal(reopened.reopened.content, 'kept before')
 })
 
+test('a rename past any record’s room at a full storage marks the kept copy moved: found under the new name, never the old one', () => {
+  const storage = memoryStorage()
+  const keeper = keeperFor('project-1', storage)
+  keeper.note({ 'a.md': draft('kept before') })
+  keeper.flush()
+  storage.limit = storage.used()
+  // Longer than the room any record keeps for its path (the server takes
+  // paths up to 2,048 characters).
+  const longest = `deep/${'n'.repeat(PATH_ROOM + 100)}.md`
+  renameWithTyping(keeper, 'a.md', longest, draft('x'.repeat(5_000)))
+  assert.equal(keptIn(storage, 'project-1', longest).content, 'kept before')
+  assert.equal(keptIn(storage, 'project-1', 'a.md'), null)
+  // A new file at the old name, holding the same text, is offered nothing.
+  assert.equal(reopenFileDraft('project-1', 'a.md', { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' }), null)
+  const reopened = reopenFileDraft('project-1', longest, { content: 'v1\n', revision: 'r1' }, { storage, session: 'signed-in' })
+  assert.equal(reopened.reopened.content, 'kept before')
+  assert.equal(stored(storage).length, 1)
+  // Another visit renames the file again: the marked copy follows it.
+  const later = keeperFor('project-1', storage)
+  later.move(longest, 'short.md')
+  assert.equal(keptIn(storage, 'project-1', 'short.md').content, 'kept before')
+  assert.equal(keptIn(storage, 'project-1', longest), null)
+  // A folder move elsewhere leaves it where it is.
+  later.move('deep', 'deeper')
+  assert.equal(keptIn(storage, 'project-1', 'short.md').content, 'kept before')
+})
+
 test('a folder moved before its kept drafts were reopened takes them along', () => {
   const storage = memoryStorage()
   const earlier = keeperFor('project-1', storage)
