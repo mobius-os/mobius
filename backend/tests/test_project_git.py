@@ -641,6 +641,38 @@ def test_deleted_project_file_has_a_diff_but_unknown_paths_remain_404(client, au
   assert client.get(f"/api/projects/{project['id']}/git/diff?path=missing.txt", headers=auth).status_code == 404
 
 
+def test_line_stats_are_partial_when_the_change_limit_omits_new_files(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  for name in ("a", "b"):
+    (tmp_path / name).write_text("one\ntwo\n")
+  monkeypatch.setattr(project_git, "_CHANGE_LIMIT", 1)
+
+  status = project_git.project_status(tmp_path)
+  assert status["counts"]["untracked"] == 2
+  assert status["line_stats"]["additions"] == 2
+  assert status["line_stats"]["truncated"]
+
+
+def test_line_stats_are_partial_when_status_stops_at_a_record_boundary(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  for name in ("a", "b"):
+    (tmp_path / name).write_text("new\n")
+  run_git = project_git._run_git
+
+  def bounded(cwd, *args, **kwargs):
+    if args[0] == "status":
+      kwargs["limit"] = len(b"?? a\0")
+    return run_git(cwd, *args, **kwargs)
+
+  monkeypatch.setattr(project_git, "_run_git", bounded)
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"]
+  assert status["line_stats"]["additions"] == 1
+  assert status["line_stats"]["truncated"]
+
+
 def test_new_file_stat_reads_are_bounded_and_report_partial_counts(tmp_path, monkeypatch):
   _git(tmp_path, 'init', '-b', 'main')
   (tmp_path / 'base').write_text('base')
