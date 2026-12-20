@@ -167,13 +167,24 @@ def keep_file(project_id: str, target: Path) -> str | None:
   try:
     if target.is_symlink() or not target.is_file():
       return None
-    if target.stat().st_size > MAX_VERSION_BYTES:
+    size = target.stat().st_size
+    if size > MAX_VERSION_BYTES:
       return workspace_files.file_revision(target)
-    content = target.read_bytes()
+    with target.open("rb") as source:
+      # A direct writer can grow the file after the size check. Hash
+      # the rest on the same handle without buffering the whole file.
+      content = source.read(size + 1)
+      if len(content) > size:
+        extra = source.read(MAX_VERSION_BYTES - size)
+        if len(content) + len(extra) > MAX_VERSION_BYTES:
+          digest = hashlib.sha256(content)
+          digest.update(extra)
+          for chunk in iter(lambda: source.read(128 * 1024), b""):
+            digest.update(chunk)
+          return digest.hexdigest()
+        content += extra
   except OSError:
     return None
-  if len(content) > MAX_VERSION_BYTES:
-    return revision_of(content)
   return keep(project_id, content)
 
 

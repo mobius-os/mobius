@@ -505,6 +505,44 @@ def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, a
   assert project_versions.read(project_id, named) == b"named\n"
 
 
+@pytest.mark.parametrize("grown", [b"old plus", b"old and still growing"])
+def test_a_growing_file_is_kept_only_up_to_the_limit(tmp_path, monkeypatch, grown):
+  import io
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "growing.txt"
+  target.write_bytes(b"old")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 8)
+  reads = []
+
+  class Reader(io.BytesIO):
+    def read(self, size=-1):
+      reads.append(size)
+      return super().read(size)
+
+  original = Path.open
+
+  def opened(path, *args, **kwargs):
+    if path == target:
+      return Reader(grown)
+    return original(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, "open", opened)
+  revision = project_versions.keep_file("growing", target)
+  assert revision == hashlib.sha256(grown).hexdigest()
+  assert reads and all(0 < size <= 128 * 1024 for size in reads)
+  expected = grown if len(grown) <= project_versions.MAX_VERSION_BYTES else None
+  assert project_versions.read("growing", revision) == expected
+
+
+def test_a_file_exactly_at_the_version_limit_is_kept(tmp_path, monkeypatch):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 4)
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "exact.txt"
+  target.write_bytes(b"fits")
+  revision = project_versions.keep_file("exact", target)
+  assert project_versions.read("exact", revision) == b"fits"
+
+
 def test_a_version_named_only_as_a_replaced_base_outlives_the_grace(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "base\n")
   _save(client, auth, project_id, "notes.txt", "next\n", _rev("base\n"))
