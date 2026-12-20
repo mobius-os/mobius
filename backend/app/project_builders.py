@@ -710,10 +710,9 @@ async def _run_confined(
       start_new_session=True,
     )
     try:
-      await asyncio.wait_for(
-        _drain_to_log(proc.stdout, log_file), timeout=_BUILD_TIMEOUT_SECS,
-      )
-      await asyncio.wait_for(proc.wait(), timeout=_BUILD_TIMEOUT_SECS)
+      async with asyncio.timeout(_BUILD_TIMEOUT_SECS):
+        await _drain_to_log(proc.stdout, log_file)
+        await proc.wait()
     except asyncio.TimeoutError:
       await _stop(proc)
       raise RuntimeError(
