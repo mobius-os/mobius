@@ -977,6 +977,38 @@ def test_interrupted_rebuild_keeps_last_good_output_and_allows_retry(
   )
 
 
+def test_rebuild_stays_successful_if_old_output_cleanup_fails(client, auth, db, monkeypatch):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_bytes((root / source).read_bytes())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  project_id = project["id"]
+  root = _project_root(db, project_id)
+  site = root / "artifacts" / "site"
+  asyncio.run(project_builders.run_build(project_id, "site"))
+  (root / "index.html").write_text("replacement")
+  remove = project_builders.remove_entry
+
+  def busy(folder, name):
+    if name == "output-previous" and (site / name).exists():
+      raise OSError("old output busy")
+    remove(folder, name)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(project_builders, "remove_entry", busy)
+    asyncio.run(project_builders.run_build(project_id, "site"))
+  assert (site / "output/index.html").read_text() == "replacement"
+  assert (site / "output-previous").exists()
+  entry = _artifact(client, auth, project_id, "site")
+  assert (entry["status"], entry["out_of_date"]) == ("ok", False)
+
+  asyncio.run(project_builders.run_build(project_id, "site"))
+  assert not (site / "output-previous").exists()
+  assert _artifact(client, auth, project_id, "site")["status"] == "ok"
+
+
 def test_source_edit_during_build_leaves_successful_output_out_of_date(
   client, auth, db, monkeypatch,
 ):

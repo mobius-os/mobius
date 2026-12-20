@@ -943,7 +943,12 @@ def _publish_build_output(staged: Path, artifact_fd: int) -> None:
     if exists("output-previous") and not exists("output"):
       move("output-previous", "output")
     raise
-  remove_entry(artifact_fd, "output-previous")
+  try:
+    remove_entry(artifact_fd, "output-previous")
+  except OSError:
+    # The new output is already served. The next build retries cleanup
+    # before moving it aside.
+    log.warning("Could not remove previous build output", exc_info=True)
 
 
 async def run_build(project_id: str, artifact_id: str) -> None:
