@@ -171,6 +171,24 @@ def test_artifact_crud_validates_and_confines(client, auth):
   ).status_code == 404
 
 
+@pytest.mark.parametrize("size", [7, 8, 9, 20])
+def test_builder_log_marks_only_discarded_output(tmp_path, monkeypatch, size):
+  monkeypatch.setattr(project_builders, "_LOG_MAX_BYTES", 8)
+  monkeypatch.setattr(project_builders, "_LOG_CHUNK", 4)
+
+  async def drain():
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"x" * size)
+    stream.feed_eof()
+    with (tmp_path / "log").open("wb") as handle:
+      await project_builders._drain_to_log(stream, handle)
+    assert stream.at_eof()
+
+  asyncio.run(drain())
+  marker = b"\n...build log truncated...\n" if size > 8 else b""
+  assert (tmp_path / "log").read_bytes() == b"x" * min(size, 8) + marker
+
+
 def test_build_selection_reuses_only_the_same_source_and_builder(client, auth):
   project = _make_project(client, auth)
   url = f"/api/projects/{project['id']}/artifacts"

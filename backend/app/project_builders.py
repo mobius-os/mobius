@@ -582,13 +582,13 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
     chunk = await stream.read(_LOG_CHUNK)
     if not chunk:
       break
-    if written >= _LOG_MAX_BYTES:
+    if truncated:
       continue
     remaining = _LOG_MAX_BYTES - written
     log_file.write(chunk[:remaining])
     log_file.flush()
     written += min(remaining, len(chunk))
-    if written >= _LOG_MAX_BYTES and not truncated:
+    if len(chunk) > remaining:
       truncated = True
       log_file.write(b"\n...build log truncated...\n")
       log_file.flush()
