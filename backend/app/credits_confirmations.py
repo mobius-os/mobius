@@ -27,6 +27,7 @@ from __future__ import annotations
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -122,14 +123,13 @@ def _find(install_id: str, key: str) -> Payment | None:
 
 
 def require(*, app_id: int, install_id: str, app_name: str, key: str, seller: str, priced_app: str,
-            action: str, max_price_micro: int, describe,
-            listing_id: str | None = None) -> Payment:
-  """Return the confirmed payment for this charge, or refuse until it is.
+            action: str, max_price_micro: int, describe: Callable[[], Quote | dict],
+            listing_id: str | None = None) -> Payment | dict:
+  """Return a confirmed payment or an existing receipt, never both.
 
-  ``describe()`` returns the ``Quote`` the owner is asked to pay; it runs only
-  when a new question is raised. Its refusal (an ``HTTPException``, or the
-  credits service unreachable) refuses the charge before the owner is asked:
-  a payment whose price could not be read is never put to them.
+  Only resolve a new quote after checking expiry under the lock. A receipt
+  means the wallet already booked the charge: no new question is needed.
+  Service failures propagate to the route for permission-aware filtering.
   """
   with _lock:
     _expire()
@@ -142,10 +142,9 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, seller: st
       return original
     original_state = original.state if original else None
   if needs_quote:
-    try:
-      quote = describe()
-    except credits_client.CreditsUnavailable as error:
-      raise credits_client.as_http(error) from error
+    quote = describe()
+    if isinstance(quote, dict):
+      return quote
     with _lock:
       payment = _find(install_id, key)
       # Replace only after a successful quote on the same wallet. A failed

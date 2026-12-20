@@ -121,7 +121,7 @@ confirmed charge keeps its original key.
 Before a new Pay in either mode, including packaged apps, the wallet's
 by-key lookup must rule out a charge under the old numeric scope. This
 check precedes a missing-listing or changed-price refusal. A numeric match returns
-409 `legacy_payment_unverified` gives no receipt and starts no second payment:
+409 `legacy_payment_unverified`, gives no receipt and starts no second payment:
 stop and check the wallet, do not rotate the key. If the lookup is unavailable
 (including an older service without it), the outcome remains unknown. Missing
 installation identity refuses checkout with 503 `installation_unavailable`.

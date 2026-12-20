@@ -1132,3 +1132,52 @@ def test_wallet_change_during_lookup_does_not_replace_the_original_pay(client, a
   assert original.state == credits_confirmations.CONFIRMED
   assert not credits_confirmations.waiting(app.install_id)
   assert all("/by-key/" in c["url"] for c in bound.calls)
+
+
+@pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("manager", [True, False])
+def test_quote_refusal_only_shows_wallet_figures_to_a_manager(
+  client, auth, db, bound, monkeypatch, listing, manager,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",),
+               credits_manage=manager)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  path = f"v2/listings/{LISTING}" if listing else "prices/ana?app_slug=prompts"
+  public = {"code": "insufficient_credits", "message": "Refused", "required_micro": 400_000}
+  private = {"available_micro": 1, "spend_cap_micro": 2, "spent_micro": 1}
+  bound.answers[path] = (409, {"detail": {**public, **private}})
+  answer = client.post("/api/identity/credits/charges", json=CHARGE if listing else NO_LISTING,
+                       headers=_as(db, app, "private"))
+  assert answer.status_code == 409
+  assert answer.json()["detail"] == ({**public, **private} if manager else public)
+  assert not credits_confirmations.waiting(app.install_id)
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("packaged", [True, False])
+def test_confirmation_expiring_mid_retry_recovers_the_booking(
+  client, auth, db, bound, monkeypatch, packaged,
+):
+  from types import SimpleNamespace
+
+  app = _payer(db, "payer")
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  key = (credits_client.app_scoped_key("package:pkg-payer", CHARGE["idempotency_key"])
+         if packaged else _booked_key(app))
+  lookup = f"v2/charges/by-key/{key}"
+  bound.answers[lookup] = _booking()
+  held = credits_confirmations.held(app.install_id, key)
+  expiry = held.at + credits_confirmations.CONFIRM_SECONDS
+  # Live when selecting the wallet, expired when deciding whether to quote.
+  clock = iter([expiry - 0.001])
+  monkeypatch.setattr(credits_confirmations, "time",
+                      SimpleNamespace(monotonic=lambda: next(clock, expiry + 0.001)))
+  answer = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert answer.status_code == 200, answer.text
+  assert answer.json()["replayed"] is True and answer.json()["charge_id"] == CHARGE_ID
+  assert bound.calls == _calls(bound, lookup) and len(bound.calls) == 1
+  assert not credits_confirmations.waiting(app.install_id)

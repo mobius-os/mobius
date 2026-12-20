@@ -206,6 +206,16 @@ def charge_credits_for_call(
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
+  # Apply the same payer view to lookup, quote and charge, including refusals.
+  manages = app_manages_credits(app)
+  try:
+    charged = _pay_or_recover(app, body)
+  except credits_client.CreditsUnavailable as error:
+    raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
+  return charged if manages else credits_client.payer_charge_view(charged)
+
+
+def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
   # A package survives reinstallation. A local app's slug and row number
   # can both be reused after purge. Neither identifies a payment.
   if not app.install_id:
@@ -213,9 +223,6 @@ def charge_credits_for_call(
                               "message": "The app's installation identity is unavailable."})
   installation = f"install:{app.install_id}"
   payer = f"package:{app.package_id}" if app.package_id else installation
-  # A payer may read its own charge; only an app that also manages the owner's
-  # credits may read the owner's balance the service returns alongside it.
-  manages = app_manages_credits(app)
   key = credits_client.app_scoped_key(payer, body.idempotency_key)
   stable = credits_client.listing_binding_enabled()
   terms = dict(seller="" if stable else body.seller, priced_app=body.app, action=body.action,
@@ -249,39 +256,54 @@ def charge_credits_for_call(
   pairing = held.pairing if held else None
   recover = stable or bool(app.package_id)
   read_only = stable and body.listing_id is None
-  if recover and (read_only or not held or key != keys[0] or not held.matches(**terms)):
+
+  def lookup(wallet: str | None):
     if stable and held and held.state == credits_confirmations.CONFIRMED:
       _check_creator_grant(app, held)
-    try:
-      booked, pairing = credits_client.booked_charge(
-        keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
-        seller=body.seller, pairing=pairing, read_only=read_only)
-    except credits_client.CreditsUnavailable as error:
-      raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
+    return credits_client.booked_charge(
+      keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
+      seller=body.seller, pairing=wallet, read_only=read_only)
+
+  # A handle retry after cutover is read-only. After package adoption, check
+  # both identities even when we still hold the original installation's Pay.
+  check_first = read_only or key != keys[0]
+  if check_first:
+    booked, pairing = lookup(pairing)
     if booked is not None:
-      return booked if manages else credits_client.payer_charge_view(booked)
+      return booked
     if read_only:
       raise HTTPException(409, {
         "code": "listing_required",
         "message": "Choose a specific creator listing before Pay.",
       })
-  # Nothing is charged until the owner has seen this payment and pressed Pay.
+
+  def quote_or_receipt() -> credits_confirmations.Quote | dict:
+    # Decide here, not from held(): the confirmation can expire before
+    # require() decides a quote is needed. Never open Pay for a booked key.
+    wallet = pairing
+    if recover and not check_first:
+      booked, wallet = lookup(pairing)
+      if booked is not None:
+        return booked
+    return _quote(body.seller, body.app, body.action, body.max_price_micro,
+                  listing_id=body.listing_id, paying_app=app,
+                  pairing=wallet, legacy_key=None if recover else legacy_key)
+
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
-    describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,
-                            listing_id=body.listing_id, paying_app=app,
-                            pairing=pairing, legacy_key=None if recover else legacy_key))
+    describe=quote_or_receipt)
+  if isinstance(payment, dict):
+    return payment
   if stable:
     _check_creator_grant(app, payment)
   try:
     if payment.binding:
-      charged = credits_client.charge_bound(
+      return credits_client.charge_bound(
         payment.binding, payment.key, payment.price_micro, app=payment.priced_app,
         action=payment.action, buyer_app=app.package_id or app.slug)
-    else:
-      charged = credits_client.charge(
-        body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
-        payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
+    return credits_client.charge(
+      body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
+      payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
   except credits_client.CreditsUnavailable as error:
     # A definite refusal charged nothing, so forget the confirmation and ask the
     # owner again next time. An unknown outcome may have charged: its retry must
@@ -289,8 +311,7 @@ def charge_credits_for_call(
     # this confirmation rather than silently start the same charge elsewhere.
     if error.code not in (credits_client.CHARGE_OUTCOME_UNKNOWN, credits_client.CHARGE_PAIRING_CHANGED):
       credits_confirmations.forget(payment)
-    raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
-  return charged if manages else credits_client.payer_charge_view(charged)
+    raise
 
 
 def _check_creator_grant(app: models.App, payment: credits_confirmations.Payment) -> None:
