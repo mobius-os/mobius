@@ -791,11 +791,7 @@
   overflow: auto;
   visibility: hidden;
   padding: 6px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--surface);
   color: var(--text);
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.38);
   scrollbar-width: none;
   pointer-events: auto;
 }
@@ -816,7 +812,6 @@
   align-items: center;
   padding: 8px 10px;
   border: 0;
-  border-radius: 8px;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -998,7 +993,7 @@
 .drawer__item--projects,
 .drawer__item--settings {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* Desktop's collapsed rail and expanded drawer are two presentations of the

@@ -11,13 +11,29 @@ combined from their common base (``project_mutations``).
 
 Contract for writers (callers hold the project's source lock):
 
-- ``keep_file(project_id, target)`` before replacing or deleting a file, and
+- ``keep_original(project_id, target, ...)`` before replacing or deleting a file, and
   ``keep(project_id, content)`` (or ``keep_file`` after writing) for every
   revision a record names. Every revision a ``ProjectChange`` or clash
-  names is therefore readable with ``read``.
+  names is therefore readable with ``read``, except a large original (below),
+  which ``original_for`` finds from its change row for its grace.
 - Blobs are written (fsynced, renamed, folder fsynced) before the record that
   names them commits, so a crash leaves at worst an orphan, never a record
   that points at nothing.
+
+A file too large for a version (over ``MAX_VERSION_BYTES``; data folders
+hold such files) is kept whole instead, just before a write replaces or
+removes it (``keep_original``): the original file itself, in a folder of its
+own under ``originals/`` (two files with the same bytes but their own modes
+and times are two originals), linked when it can be (the write then renames
+over it or removes it, so the link costs no space the file did not use) and
+copied, mode and all, when it cannot. Such an original is a backup for
+``UNREFERENCED_GRACE_S`` after it was kept, whatever records name it, not
+history: it can be put back (``restore_original``). The change row of the
+write names its revision as its ``base_revision``, and its transaction and
+path name this file's own original among others with the same bytes
+(``original_for``). A linked original is the file itself, so a process that
+still holds the file open and writes to it after the change writes into the
+backup; without it those writes would go to a file no name reaches.
 
 Keys are the SHA-256 content revisions the file API already uses
 (``workspace_files.file_revision``). The store lives outside every project
@@ -41,11 +57,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import hashlib
 import logging
 import os
 import shutil
+import tempfile
 import time
 import zlib
 from collections.abc import Iterator
@@ -67,6 +85,14 @@ SWEEP_INTERVAL_S = 6 * 3600
 SWEEP_STARTUP_DELAY_S = 120
 # Versions are bounded by what the file API accepts at all.
 MAX_VERSION_BYTES = workspace_files.WRITE_MAX
+# Larger files a write replaced or removed, kept whole (``keep_original``).
+ORIGINALS_DIRNAME = "originals"
+ORIGINAL_NAME = "file"
+
+
+class NoRoomToKeep(OSError):
+  """Keeping a large original would need a copy that takes the data volume
+  below its low-space line (``resource_pressure``)."""
 
 
 def _store_root() -> Path:
@@ -134,9 +160,10 @@ def keep(project_id: str, content: bytes) -> str:
 
 def keep_file(project_id: str, target: Path) -> str | None:
   """Keep the file's current content and return its revision; None when
-  there is no regular file there. A file larger than any project version
-  (only a process writing the folder directly can make one) is not kept,
-  but its revision is still returned so callers record the truth."""
+  there is no regular file there. A file larger than any project version is
+  not kept here (a write that replaces it keeps it whole first:
+  ``keep_original``), but its revision is still returned so callers record
+  the truth."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
@@ -148,6 +175,142 @@ def keep_file(project_id: str, target: Path) -> str | None:
   if len(content) > MAX_VERSION_BYTES:
     return revision_of(content)
   return keep(project_id, content)
+
+
+def _originals(project_id: str) -> Path:
+  return _project_dir(project_id) / ORIGINALS_DIRNAME
+
+
+def _room_to_copy(size: int) -> bool:
+  """Whether copying ``size`` bytes leaves the data volume above the line
+  below which it counts as low on space (the line agent copies respect)."""
+  from app.resource_pressure import disk_status
+  status = disk_status(get_settings().data_dir)
+  pressure = status["pressure"]
+  if pressure.get("state") == "unknown":
+    return True
+  return int(status["facts"]["free_bytes"]) - size >= int(pressure["constrained_below_bytes"])
+
+
+def _link_or_copy(source: Path, dest: Path) -> None:
+  """``dest`` becomes ``source`` itself (a hard link) or, on another volume,
+  a durable copy with its mode and times."""
+  try:
+    os.link(source, dest, follow_symlinks=False)
+    return
+  except OSError:
+    pass
+  if not _room_to_copy(source.stat().st_size):
+    raise NoRoomToKeep("not enough free space to keep a copy of the file")
+  shutil.copy2(source, dest, follow_symlinks=False)
+  fd = os.open(dest, os.O_RDONLY)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+
+
+@dataclass(frozen=True)
+class Kept:
+  """What ``keep_original`` kept of a file a write is about to replace or
+  remove: its revision, and for a file too large for a version, the
+  original itself (this file's own, whatever other files hold the same
+  bytes), which ``restore_original`` or ``discard_original`` takes."""
+  revision: str
+  original: Path | None = None
+
+
+def _change_key(txn_id: str, path: str) -> str:
+  """What names a large original after the change row of its write: the
+  row's transaction and path."""
+  return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
+
+
+def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> Kept | None:
+  """Keep the file a write is about to replace or remove, whatever its
+  size; None when there is no regular file there. ``txn_id`` and ``path``
+  are what the write's change row records.
+
+  A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
+  A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
+  (see the module docstring). Raises ``NoRoomToKeep`` when only a copy would do
+  and there is no room for it, and ``OSError`` when the store cannot be
+  written: the caller has changed nothing yet."""
+  try:
+    if target.is_symlink() or not target.is_file():
+      return None
+    size = target.stat().st_size
+  except OSError:
+    return None
+  if size <= MAX_VERSION_BYTES:
+    revision = keep_file(project_id, target)
+    return Kept(revision) if revision is not None else None
+  originals = _originals(project_id)
+  with _project_lock(project_id, exclusive=False):
+    originals.mkdir(exist_ok=True)
+    # Kept in a folder of its own, renamed into place whole: the folder's
+    # time is when the original was kept, whatever the file's own times.
+    staging = Path(tempfile.mkdtemp(dir=originals, prefix=".keep-"))
+    try:
+      _link_or_copy(target, staging / ORIGINAL_NAME)
+      revision = workspace_files.file_revision(staging / ORIGINAL_NAME)
+      if revision is None:  # something other than a file was swapped in
+        shutil.rmtree(staging)
+        return None
+      kept = originals / f"{revision}.{_change_key(txn_id, path)}.{os.urandom(8).hex()}"
+      os.rename(staging, kept)
+    except BaseException:
+      shutil.rmtree(staging, ignore_errors=True)
+      raise
+    _fsync_dir(originals)
+  return Kept(revision, kept / ORIGINAL_NAME)
+
+
+def original_for(project_id: str, *, txn_id: str | None, path: str | None, revision: str | None) -> Path | None:
+  """The large original (``keep_original``) a change row names by its
+  ``txn_id``, ``path`` and ``base_revision``, or None when none is kept (any
+  more). Only a retry that reuses a transaction id for the same path and
+  original keeps two; the later one is the one its row names."""
+  if not (txn_id and path and revision and workspace_files.REVISION_RE.fullmatch(revision)):
+    return None
+  pattern = f"{revision}.{_change_key(txn_id, path)}.*/{ORIGINAL_NAME}"
+  found = [kept for kept in _originals(project_id).glob(pattern) if kept.is_file()]
+  return max(found, key=lambda kept: kept.parent.stat().st_mtime, default=None)
+
+
+def restore_original(project_id: str, original: Path, target: Path) -> None:
+  """Put a large original (``keep_original``) back at ``target``: its
+  bytes, mode and times. On the store's volume the original itself
+  moves back, so no file is left linked to it or to another; on another
+  volume it is copied, and the backup stays as it is. Raises
+  ``NoRoomToKeep`` when only a copy would do and there is no room for it,
+  and ``OSError`` when it is not kept (any more). Callers hold the
+  project's source lock."""
+  with _project_lock(project_id, exclusive=False):
+    try:
+      os.replace(original, target)
+    except OSError as exc:
+      if exc.errno != errno.EXDEV:
+        raise
+      # A name the direct-edit watcher passes over, like any atomic write.
+      temp = target.parent / f".{target.name[:200]}.{os.urandom(4).hex()}.tmp"
+      _link_or_copy(original, temp)
+      try:
+        os.replace(temp, target)
+      except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    else:
+      with contextlib.suppress(OSError):
+        original.parent.rmdir()
+    _fsync_dir(target.parent)
+
+
+def discard_original(project_id: str, original: Path) -> None:
+  """Drop a large original whose write was never made: still linked to the
+  live file, it would change with it."""
+  with _project_lock(project_id, exclusive=False):
+    shutil.rmtree(original.parent, ignore_errors=True)
 
 
 def read(project_id: str, revision: str | None) -> bytes | None:
@@ -198,7 +361,8 @@ def _remove(blob: Path) -> None:
 
 
 def sweep(*, now: float | None = None) -> SweepResult:
-  """Remove blobs no retained record names and nobody kept recently."""
+  """Remove blobs no retained record names and nobody kept recently, and
+  large originals kept longer ago than the grace."""
   from app import models
   from app.database import SessionLocal
 
@@ -223,6 +387,8 @@ def sweep(*, now: float | None = None) -> SweepResult:
           removed_projects += 1
         continue
       for blob in project_dir.glob("*/*"):
+        if blob.parent.name == ORIGINALS_DIRNAME:
+          continue
         name = blob.name
         # An interrupted keep leaves only its temp file; it names nothing.
         temp = storage_io.is_atomic_write_temp_name(name)
@@ -237,6 +403,18 @@ def sweep(*, now: float | None = None) -> SweepResult:
           removed += 1
         except OSError:
           continue
+      originals = project_dir / ORIGINALS_DIRNAME
+      for entry in originals.iterdir() if originals.is_dir() else ():
+        # A backup for the grace, named or not; an interrupted keep's
+        # staging folder goes after the same time.
+        try:
+          if entry.stat().st_mtime >= cutoff:
+            kept += 1
+            continue
+        except OSError:
+          continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
   return SweepResult(removed, kept, removed_projects)
 
 

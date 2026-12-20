@@ -4,13 +4,15 @@ Every reader that looks at a project as a whole (today the file checks
 after a combination, ``file_checks``) has to agree on which paths take
 part. The rules:
 
-- Only project files: Share a copy's exclusions (``project_copies.eligible``:
-  version control, dependencies, build output, saved data, credentials),
-  except the project's own ``.mobius/`` folder, which everyone working on
-  the project reads and edits; symbolic links never; nothing over the file
-  API's 10 MB write limit; and nothing the project's root ``.gitignore``
-  excludes. A path that is (or becomes) excluded simply stops taking part;
-  becoming excluded never deletes anything.
+- Only project files: everything the people working on the project share,
+  including its saved data, uploads, build output and its own ``.mobius/``
+  folder, but never version control, dependencies and caches, credentials
+  (``eligible``), or the managed ``artifacts/`` folder at the root; symbolic
+  links never; nothing over the file API's 10 MB write limit; and nothing the
+  project's root ``.gitignore`` excludes. Share a copy has its own, stricter
+  rule for a snapshot handed to a stranger (``project_copies.eligible``). A
+  path that is (or becomes) excluded simply stops taking part; becoming
+  excluded never deletes anything.
 - A scan tracks at most ``MAX_TRACKED_FILES`` files. Beyond it the scan is
   partial (``complete`` is False), and a partial scan never implies that a
   file was deleted.
@@ -26,14 +28,23 @@ import os
 import re
 from stat import S_ISREG
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from app import workspace_files
-from app.routes import project_copies
+from app.credential_files import is_credential_file
+from app.project_git import PROJECT_VISIBILITY
 
-# Project knowledge (memory, skills, references) is part of what a
-# collaborator works with, unlike a copy handed to a stranger.
-EXCLUDED = project_copies.EXCLUDED - {".mobius"}
+# Folders never shared at any depth: version control, dependencies and caches,
+# and credentials. Saved data, uploads, build output and chats are ordinary
+# project files to the people working on it; a project keeps generated output
+# out with its .gitignore.
+EXCLUDED = frozenset({
+  ".git", ".hg", ".svn",
+  "node_modules", "__pycache__", ".venv", "venv",
+  ".ssh", ".aws", ".env", "credentials", "cli-auth", "app-secrets", ".vault",
+})
+# A .pem file can hold a private key.
+_CREDENTIAL_SUFFIXES = (".pem",)
 
 MAX_FILE_BYTES = workspace_files.WRITE_MAX
 MAX_TRACKED_FILES = 2000
@@ -158,7 +169,16 @@ class IgnoreRules:
 def eligible(path: str) -> bool:
   """Whether a project-relative path may ever be one of the project's files
   (``.gitignore`` aside)."""
-  return project_copies.eligible(path, EXCLUDED)
+  rel = PurePosixPath(path)
+  if (not path or len(path) > 2048 or path != rel.as_posix() or rel.is_absolute()
+      or any(ord(char) < 32 or ord(char) == 127 or char in ":\\" for char in path)
+      or any(part in {".", ".."} for part in rel.parts) or PROJECT_VISIBILITY.hides(rel)):
+    return False
+  for part in rel.parts:
+    lower = part.lower()
+    if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(_CREDENTIAL_SUFFIXES):
+      return False
+  return not is_credential_file(rel.name)
 
 
 def included(path: str, rules: IgnoreRules) -> bool:
@@ -167,25 +187,56 @@ def included(path: str, rules: IgnoreRules) -> bool:
 
 
 class RevisionCache:
-  """Remembers file revisions by (size, mtime) so a scan rereads only what
+  """Remembers file revisions by identity and metadata so a scan rereads only what
   changed. One per root; bounded by the tracked-file cap."""
 
   def __init__(self):
-    self._known: dict[str, tuple[int, int, str]] = {}
+    self._known: dict[str, tuple[tuple[int, ...], str]] = {}
 
   def revision(self, path: str, target: Path, stat: os.stat_result) -> str | None:
-    key = (stat.st_size, stat.st_mtime_ns)
+    # Copies can preserve both size and mtime. Detect replacements by
+    # identity and in-place rewrites by the filesystem change time.
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     known = self._known.get(path)
-    if known is not None and known[:2] == key:
-      return known[2]
+    if known is not None and known[0] == key:
+      return known[1]
     revision = workspace_files.file_revision(target)
     if revision is not None:
-      self._known[path] = (*key, revision)
+      self._known[path] = (key, revision)
     return revision
 
   def retain(self, paths) -> None:
     for path in set(self._known) - set(paths):
       self._known.pop(path, None)
+
+
+def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None = None) -> dict[str, str]:
+  """The revisions of the given files, looked at one by one as a scan would
+  see each (no link, nothing excluded or ignored at any level, nothing over
+  the size limit), for at most ``MAX_TRACKED_FILES`` of them. A file not
+  seen so is left out: unknown, never gone. For a reader that already
+  follows these files when the walk stops at the cap before reaching them."""
+  import stat as stat_mode
+  found: dict[str, str] = {}
+  for path in list(paths)[:MAX_TRACKED_FILES]:
+    parts = path.split("/")
+    folders = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
+    if not included(path, rules) or any(not eligible(f"{folder}/x") or rules.ignores(f"{folder}/x")
+                                        for folder in folders):
+      continue
+    try:
+      if not all(stat_mode.S_ISDIR(os.lstat(root / folder).st_mode) for folder in folders):
+        continue  # a folder of it is a link (or not a folder now)
+      info = os.lstat(root / path)
+      if not stat_mode.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+        continue
+      revision = (cache.revision(path, root / path, info) if cache is not None
+                  else workspace_files.file_revision(root / path))
+    except OSError:
+      continue
+    if revision is not None:
+      found[path] = revision
+  return found
 
 
 def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | None = None) -> Scan:
@@ -258,7 +309,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         files[path] = revision
         if stat.st_mode & 0o111:
           executable.add(path)
-  if cache is not None and complete:
+  # This is only a hash cache: eviction never means a file is gone.
+  # Keep it bounded even when each partial walk sees different files.
+  if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
               frozenset(executable))

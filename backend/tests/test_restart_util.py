@@ -25,6 +25,11 @@ def _unready_boots(monkeypatch, tmp_path):
   """Keep every restart away from the instance's real boot record."""
   record = tmp_path / "unready-boots.json"
   monkeypatch.setattr(platform_boot, "UNREADY_BOOTS", record)
+  # Admission asks whether a prepared update waits for this restart.
+  from app import platform_update
+  monkeypatch.setattr(
+    platform_update, "PREPARED_UPDATE_PATH", tmp_path / "prepared-update.json",
+  )
   return record
 
 
@@ -209,6 +214,36 @@ def test_admission_falls_back_to_served_strict_check_on_old_image(monkeypatch, t
     assert exc.detail["gap"] == {**_GAP, "blocking": True}
   else:
     raise AssertionError("the old image's strict rule was not predicted")
+
+
+def test_a_restart_that_installs_a_prepared_update_refuses_a_work_branch(
+  monkeypatch, tmp_path,
+):
+  """The swap needs main: at shutdown it would leave the update behind, and in
+  the update image's own boot every boot would refuse. A plain restart, and
+  the prepare step's check of its own frozen copy, install nothing."""
+  from app import platform_update
+
+  monkeypatch.setenv("MOBIUS_PLATFORM_DIR", str(tmp_path / "platform"))
+  _write_probe_fixture(tmp_path / "platform", broken=False)
+  installs = [True]
+  monkeypatch.setattr(
+    platform_update, "restart_swaps_prepared_update", lambda: installs[0],
+  )
+
+  def off_main(*_a, **_kw):
+    raise platform_update.PlatformUpdateError("platform_source_off_main")
+
+  monkeypatch.setattr(platform_update, "require_update_branch", off_main)
+
+  with pytest.raises(ru.RestartSourceInvalid) as refused:
+    ru.validate_restart_source()
+  assert refused.value.detail == {"reason": "platform_source_off_main"}
+  assert "work branch" in str(refused.value) and "kept" in str(refused.value)
+
+  ru.validate_restart_source(tmp_path / "platform")
+  installs[0] = False
+  ru.validate_restart_source()
 
 
 def test_last_chance_restart_preflight_does_not_drain_invalid_source(

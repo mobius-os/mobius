@@ -1,6 +1,7 @@
 /** One next action for updating Möbius, with visible versions and a direct restart control. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
+import { DownloadCircle, Reload } from '@openai/apps-sdk-ui/components/Icon'
 import { platformUpdateStatusLabel, platformActivationLevel, platformPackageWarning, platformUpdateStall, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import { rebuildIsActive, rebuildAwaitingHostHelper, rebuildStatusLine } from '../../lib/containerRebuild.js'
 import { containerVersionIdentity, platformVersionIdentity } from '../../lib/platformVersionIdentity.js'
@@ -10,6 +11,7 @@ import useUpdateAgentChoice from './useUpdateAgentChoice.jsx'
 import UpdateReviewModal from './UpdateReviewModal.jsx'
 import { UpdateRepairFailedNote, useUpdateRepair } from './UpdateRepairAction.jsx'
 import AutomaticUpdatesRows from './AutomaticUpdatesRows.jsx'
+import VersionRows from './VersionRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import { usePaneHost } from '../ui/PaneHost.jsx'
@@ -21,8 +23,13 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
   const update = usePlatformUpdates({ active, refreshToken, onOpenChat, chooseAgent })
   const automatic = <AutomaticUpdatesRows active={active} />
+  // A check or an install can change what the instance follows or runs.
+  const { platform } = update
+  const versionKey = platform && [platform.checked_target_sha, platform.contained_upstream_sha,
+    platform.release_channel?.channel, platform.release_channel?.version].join(':')
+  const versionRows = <VersionRows active={active} refreshKey={versionKey} onChosen={update.refreshStatus} />
   return <><PlatformUpdatesView update={update} active={active} onOpenChat={onOpenChat}
-    inertBoundaryRef={inertBoundaryRef} automatic={automatic} />{agentPicker}</>
+    inertBoundaryRef={inertBoundaryRef} versionRows={versionRows} automatic={automatic} />{agentPicker}</>
 }
 
 // Rendered with the real controller hook in Settings; an injected snapshot lets
@@ -30,7 +37,7 @@ export default function PlatformUpdates({ active, refreshToken, onOpenChat, iner
 // The update's repair chat previews in the pane Settings renders in
 // (PaneHost.jsx), or in `previewHostRef` when given; outside any pane, opening
 // it navigates to the chat instead.
-export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, automatic = null }) {
+export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBoundaryRef, previewHostRef: previewHostRefProp, versionRows = null, automatic = null }) {
   const paneHostRef = usePaneHost()
   const previewHostRef = previewHostRefProp || paneHostRef
   const { platform, cachedPlatform, rebuild, version, phase, busy } = update
@@ -161,7 +168,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         </div>
       </div>
       <div className="settings-list platform-updates">
-        <div className="settings-item platform-updates__row">
+        <div className="settings-item settings-item--icon-row platform-updates__row">
+          <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
             <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
             <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
@@ -260,7 +268,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           {!review && update.notice && <p className="platform-updates__description" role="status">{update.notice}</p>}
           {!review && !repairReason && update.error && <Alert color="danger" variant="soft" description={update.error} />}
         </div>
-        <div className="settings-item platform-updates__row">
+        <div className="settings-item settings-item--icon-row platform-updates__row">
+          <span className="settings-item__icon" aria-hidden="true"><Reload width={18} height={18} /></span>
           <span className="settings-item__body">
             <span className="settings-item__title">Restart</span>
             <span className="settings-item__sub settings-item__sub--wrap">Briefly pauses active chats</span>
@@ -274,6 +283,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         <div className="settings-item-panel platform-updates__notes">
           {confirmRestart === 'dedicated' && <p className="platform-updates__description" role="status">Restarting briefly pauses active chats. This page will reconnect automatically. Confirm within 4 seconds, or let this prompt expire.</p>}
         </div>
+        {versionRows}
         {automatic}
       </div>
       {review && (
