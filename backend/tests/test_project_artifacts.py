@@ -88,6 +88,37 @@ def test_provider_script_env_exposes_only_runtime_and_project_values(
   assert "GH_TOKEN" not in env
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_source_name_is_not_itself_an_output_template(client, auth, db, monkeypatch, legacy):
+  async def copy_builder(*, root, source, output_dir, log_path):
+    (output_dir / source).write_bytes((root / source).read_bytes())
+
+  monkeypatch.setitem(project_builders.BUILDERS, "website", copy_builder)
+  project = _make_project(client, auth)
+  source = "about-{stem}.html"
+  _write_file(client, auth, project, source, "<h1>About</h1>")
+  created = client.post(
+    f"/api/projects/{project['id']}/artifacts", headers=auth,
+    json={"id": "site", "name": "Site", "builder": "website", "source": source},
+  )
+  assert created.status_code == 201
+  if legacy:
+    # A previous build registered its twice-expanded path before failing.
+    row = db.get(models.Project, project["id"])
+    row.artifacts_json[0]["output_rel"] = "artifacts/site/output/about-about-{stem}.html"
+    flag_modified(row, "artifacts_json")
+    db.commit()
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+  built = _artifact(client, auth, project["id"], "site")
+  assert built["status"] == "ok" and built["has_output"]
+  assert built["output_rel"] == f"artifacts/site/output/{source}"
+
+
+def test_output_tokens_expand_once_even_when_the_filename_contains_one():
+  declaration = {"output": "{stem}/{source}"}
+  assert project_builders.output_entry(declaration, "a{stem}.md") == "a{stem}/a{stem}.md"
+
+
 def test_artifact_crud_validates_and_confines(client, auth):
   project = _make_project(client, auth)
   _write_file(client, auth, project, "index.html", "<h1>Hi</h1>")
