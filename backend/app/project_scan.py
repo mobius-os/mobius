@@ -106,7 +106,7 @@ class IgnoreRules:
         line = line[1:]
       line = line.replace("\\ ", " ")
       folder_only = line.endswith("/")
-      line = line.strip("/") if folder_only else line
+      line = line.rstrip("/") if folder_only else line
       anchored = line.startswith("/") or "/" in line
       line = line.lstrip("/")
       if not line:
