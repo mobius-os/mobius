@@ -243,6 +243,10 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
       db, agent=None, automatic=True,
     )
   chat_id = chat["chat_id"]
+  # Returning a bound chat starts no new turn. Only a fresh chat needs
+  # confirmation that its first turn actually started.
+  if chat["created"] and not chat["started"]:
+    return RunResult("needs_help", target, chat_id)
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 
 

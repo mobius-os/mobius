@@ -124,14 +124,14 @@ def _read_all_records() -> list[dict[str, Any]]:
   path = _store_path()
   records: list[dict[str, Any]] = []
   try:
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("rb") as f:
       for line in f:
         line = line.strip()
         if not line:
           continue
         try:
-          rec = json.loads(line)
-        except json.JSONDecodeError:
+          rec = json.loads(line.decode("utf-8"))
+        except ValueError:  # Invalid UTF-8 or JSON on this line only.
           continue
         if isinstance(rec, dict) and isinstance(rec.get("id"), str):
           records.append(rec)
@@ -169,8 +169,13 @@ def _append(record: dict[str, Any]) -> None:
   line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
   with _write_lock:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-      f.write(line + "\n")
+    with path.open("a+b") as f:
+      # Preserve the tail, but never let a torn write consume the next record.
+      if f.tell():
+        f.seek(-1, 2)
+        if f.read(1) != b"\n":
+          line = "\n" + line
+      f.write((line + "\n").encode("utf-8"))
       f.flush()
 
 
@@ -206,12 +211,26 @@ def _coerce_due_at(
   return resolved
 
 
+def _is_pending(record: dict[str, Any]) -> bool:
+  # Validate after folding: a damaged latest record must not resurrect
+  # an earlier reminder or prevent other chats from being dispatched.
+  return (
+    record.get("status") == "pending"
+    and type(record.get("due_at")) is int
+    and type(record.get("created_at")) is int
+    and all(
+      isinstance(record.get(key), str) and record[key].strip()
+      for key in ("id", "chat_id", "note")
+    )
+  )
+
+
 def count_pending(chat_id: str) -> int:
   """Returns the number of live (pending) reminders for one chat."""
   latest = _fold_latest(_read_all_records())
   return sum(
     1 for r in latest.values()
-    if r.get("chat_id") == chat_id and r.get("status") == "pending"
+    if r.get("chat_id") == chat_id and _is_pending(r)
   )
 
 
@@ -269,10 +288,10 @@ def list_pending(chat_id: str | None = None) -> list[dict[str, Any]]:
   latest = _fold_latest(_read_all_records())
   out = [
     r for r in latest.values()
-    if r.get("status") == "pending"
+    if _is_pending(r)
     and (chat_id is None or r.get("chat_id") == chat_id)
   ]
-  out.sort(key=lambda r: r.get("due_at", 0))
+  out.sort(key=lambda r: r["due_at"])
   return out
 
 
@@ -286,7 +305,7 @@ def list_due(now: int | None = None) -> list[dict[str, Any]]:
   now = int(time.time()) if now is None else int(now)
   out = [
     r for r in list_pending()
-    if int(r.get("due_at", 0)) <= now
+    if r["due_at"] <= now
   ]
   return out
 

@@ -106,7 +106,7 @@ class IgnoreRules:
         line = line[1:]
       line = line.replace("\\ ", " ")
       folder_only = line.endswith("/")
-      line = line.strip("/") if folder_only else line
+      line = line.rstrip("/") if folder_only else line
       anchored = line.startswith("/") or "/" in line
       line = line.lstrip("/")
       if not line:
@@ -187,20 +187,22 @@ def included(path: str, rules: IgnoreRules) -> bool:
 
 
 class RevisionCache:
-  """Remembers file revisions by (size, mtime) so a scan rereads only what
+  """Remembers file revisions by identity and metadata so a scan rereads only what
   changed. One per root; bounded by the tracked-file cap."""
 
   def __init__(self):
-    self._known: dict[str, tuple[int, int, str]] = {}
+    self._known: dict[str, tuple[tuple[int, ...], str]] = {}
 
   def revision(self, path: str, target: Path, stat: os.stat_result) -> str | None:
-    key = (stat.st_size, stat.st_mtime_ns)
+    # Copies can preserve both size and mtime. Detect replacements by
+    # identity and in-place rewrites by the filesystem change time.
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
     known = self._known.get(path)
-    if known is not None and known[:2] == key:
-      return known[2]
+    if known is not None and known[0] == key:
+      return known[1]
     revision = workspace_files.file_revision(target)
     if revision is not None:
-      self._known[path] = (*key, revision)
+      self._known[path] = (key, revision)
     return revision
 
   def retain(self, paths) -> None:
@@ -307,7 +309,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         files[path] = revision
         if stat.st_mode & 0o111:
           executable.add(path)
-  if cache is not None and complete:
+  # This is only a hash cache: eviction never means a file is gone.
+  # Keep it bounded even when each partial walk sees different files.
+  if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
               frozenset(executable))

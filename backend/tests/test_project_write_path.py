@@ -1360,6 +1360,44 @@ def test_a_sweep_goes_on_when_a_set_aside_folder_disappears_while_it_runs(client
   assert project_versions.read(project_id, orphan) is None
 
 
+@pytest.mark.parametrize("grown", [b"old plus", b"old and still growing"])
+def test_a_growing_file_is_kept_only_up_to_the_limit(tmp_path, monkeypatch, grown):
+  import io
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "growing.txt"
+  target.write_bytes(b"old")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 8)
+  reads = []
+
+  class Reader(io.BytesIO):
+    def read(self, size=-1):
+      reads.append(size)
+      return super().read(size)
+
+  original = Path.open
+
+  def opened(path, *args, **kwargs):
+    if path == target:
+      return Reader(grown)
+    return original(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, "open", opened)
+  revision = project_versions.keep_file("growing", target)
+  assert revision == hashlib.sha256(grown).hexdigest()
+  assert reads and all(0 < size <= 128 * 1024 for size in reads)
+  expected = grown if len(grown) <= project_versions.MAX_VERSION_BYTES else None
+  assert project_versions.read("growing", revision) == expected
+
+
+def test_a_file_exactly_at_the_version_limit_is_kept(tmp_path, monkeypatch):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 4)
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "exact.txt"
+  target.write_bytes(b"fits")
+  revision = project_versions.keep_file("exact", target)
+  assert project_versions.read("exact", revision) == b"fits"
+
+
 def test_a_version_named_only_as_a_replaced_base_outlives_the_grace(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "base\n")
   _save(client, auth, project_id, "notes.txt", "next\n", _rev("base\n"))
@@ -1377,6 +1415,41 @@ def test_keeping_a_version_again_restarts_its_grace(client, auth):
   project_versions.keep(project_id, b"reused\n")
   project_versions.sweep()
   assert project_versions.read(project_id, revision) == b"reused\n"
+
+
+@pytest.mark.parametrize("failure", ["stat", "remove"])
+def test_failed_project_cleanup_is_not_counted_and_does_not_stop_the_sweep(
+  client, tmp_path, monkeypatch, failure,
+):
+  import shutil
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  first = project_versions._project_dir("first")
+  revision = project_versions.keep("first", b"one")
+  project_versions.keep("second", b"two")
+  unreadable = project_versions._blob_path("first", revision)
+  original_stat, original_remove = Path.stat, shutil.rmtree
+
+  def stat(path, **kwargs):
+    if path == unreadable:
+      raise OSError("read failed")
+    return original_stat(path, **kwargs)
+
+  def remove(path, **kwargs):
+    if path == first:
+      if kwargs.get("ignore_errors"):
+        return
+      raise OSError("remove failed")
+    return original_remove(path, **kwargs)
+
+  if failure == "stat":
+    monkeypatch.setattr(Path, "stat", stat)
+  else:
+    monkeypatch.setattr(shutil, "rmtree", remove)
+  now = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  result = project_versions.sweep(now=now)
+  assert result.removed_projects == 1
+  assert first.exists()
+  assert not project_versions._project_dir("second").exists()
 
 
 def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace(client, auth, db):
