@@ -212,6 +212,18 @@ export function reopenFileDraft(scope, path, latest, { storage = draftStorage(),
   return null
 }
 
+/**
+ * Every file one source's kept drafts are for, newest first, as { path, key,
+ * writer }, so the editor can list typing it has not reopened: a draft whose
+ * file was moved or removed where this browser never saw it is found there,
+ * not only by opening a file at its old path.
+ */
+export function keptFileDraftPaths(scope, { storage = draftStorage(), session = draftSession() } = {}) {
+  if (!session) return []
+  return liveDrafts(storage, session).filter(draft => draft.scope === scope)
+    .map(draft => ({ path: draft.path, key: draft.key, writer: draft.writer ?? null }))
+}
+
 /** The newest kept draft of one file, as { content, baseline, revision, at }, or null. */
 export function keptFileDraft(scope, path, { storage = draftStorage(), session = draftSession() } = {}) {
   const draft = session && liveDrafts(storage, session).find(candidate => candidate.scope === scope && candidate.path === path)
@@ -341,11 +353,13 @@ export function combineWithLatest(typing, latest) {
  * Never combined unasked: a draft whose save reached the file just before
  * the page went may already be in it. A file that is no longer text
  * (`latest` null) offers only keeping it as a new file or loading the latest
- * (`replaced`).
+ * (`replaced`); a file that is not there any more (`latest.missing`), keeping
+ * it as a new file or closing it (`deleted`).
  */
 export function reopenKeptDraft(kept, latest) {
   const draft = { content: kept.content, baseline: kept.baseline, revision: kept.revision }
   if (!latest) return { ...draft, changedElsewhere: { replaced: true } }
+  if (latest.missing) return { ...draft, changedElsewhere: { deleted: true, reopened: true } }
   if (kept.content === latest.content) return null
   if (kept.baseline === latest.content) {
     return { ...draft, changedElsewhere: { content: latest.content, revision: latest.revision, reopened: true, restored: true } }

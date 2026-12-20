@@ -137,6 +137,60 @@ test('typing kept from before comes back on the unchanged file for a choice, and
   } finally { finder.view.unmount() }
 })
 
+test('Keep as a new file on restored typing: Done and the save shortcut write nothing to the original while the copy\u2019s refresh is pending', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  // The result refresh after the copy never finishes.
+  const finder = openFinder(fileSource(), { onSourceChanged: () => new Promise(() => {}) })
+  try {
+    await settle()
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.equal(server.writes.length, 1)
+    assert.match(server.writes[0].path, /^notes-draft-\d{6}\.txt$/)
+    // Still on the original, its card gone, the switch not done yet.
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    finder.editor().props.onChange('one\ntwo\nmine\nmore\n')
+    await settle()
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes.map(write => write.path), [server.writes[0].path], 'only the copy was written')
+    assert.equal(server.files['notes.txt'].content, 'one\ntwo\n')
+  } finally { finder.view.unmount() }
+})
+
+test('typing kept under a name no file has any more is listed, and opens to keep as a new file, never written there', async () => {
+  // Kept for notes.txt, which was then moved to a long name while the
+  // storage was full: the copy could not follow and stays under notes.txt.
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const moved = `deep/${'n'.repeat(1_070)}.txt`
+  server.files[moved] = server.files['notes.txt']
+  delete server.files['notes.txt']
+  // A Finder page of its own (a shared project): the tree is beside the file.
+  const finder = openFinder(fileSource(), { file: null, openFiles: undefined, onOpenFile: undefined })
+  try {
+    await settle()
+    assert.match(finder.text(), /Unsaved typing kept in this browser/)
+    finder.button('notes.txt').props.onClick()
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /This file was removed elsewhere/)
+    finder.editor().props.onSave()
+    finder.button('Done')?.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [], 'nothing recreates the old name unasked')
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.equal(server.writes.length, 1)
+    assert.match(server.writes[0].path, /^notes-draft-\d{6}\.txt$/)
+    assert.equal(server.writes[0].content, 'one\ntwo\nmine\n')
+  } finally { finder.view.unmount() }
+})
+
 test('typing kept for a file moved away meets a new file with the same text at that name, and is never saved into it unasked', async () => {
   // Kept for notes.txt, which was then moved elsewhere (a move this browser
   // never saw); a new notes.txt holds the very text the typing began from.

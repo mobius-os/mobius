@@ -253,8 +253,9 @@ function tabStorage(values) {
     key: index => [...values.keys()][index] ?? null,
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => {
-      // A tab whose storage filled up (`values.full`) takes nothing more.
-      if (values.full) throw new Error('QuotaExceededError')
+      // A tab whose storage filled up (`values.full`) takes nothing more,
+      // and one with little room left refuses what `values.refuses` names.
+      if (values.full || values.refuses?.(key, String(value))) throw new Error('QuotaExceededError')
       values.set(key, String(value))
     },
     removeItem: key => values.delete(key),
@@ -1218,6 +1219,27 @@ test('a guest’s end screen reloaded after their tab filled up still offers the
   const reloaded = openGuestPage({ tab, signedIn: false })
   try {
     // What only the open editor held is gone with the page; what was kept is not.
+    assert.deepEqual(offered(reloaded), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
+  } finally {
+    reloaded.close()
+  }
+})
+
+test('a guest’s end screen reloaded after a tab full from the start still offers their kept typing, once the ending makes room for its session', async () => {
+  const tab = new Map()
+  keepGuestTyping(tab, 'notes/plan.md', 'my plan')
+  // Already full as the page opens: which session this tab holds is not written then.
+  tab.refuses = key => key.startsWith('mobius:project-ended:')
+  const page = openGuestPage({ tab })
+  await settle(() => page.workspace())
+  assert.equal([...tab.keys()].some(key => key.startsWith('mobius:project-ended:')), false)
+  // The ending frees room for the session, not for the open editor's large text.
+  reportUnsavedText('guest-finder', [{ path: 'open.md', label: 'File', text: 'newest typing', writer: 'open-editor' }])
+  tab.refuses = (_key, value) => value.includes('newest typing')
+  await endSessionOn(page)
+  page.close()
+  const reloaded = openGuestPage({ tab, signedIn: false })
+  try {
     assert.deepEqual(offered(reloaded), [{ path: 'notes/plan.md', label: 'File', text: 'my plan' }])
   } finally {
     reloaded.close()

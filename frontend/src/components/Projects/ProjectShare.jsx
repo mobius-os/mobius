@@ -144,8 +144,11 @@ function endSession(projectId, token) {
   try {
     sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open }))
   } catch {
-    // Too large for this tab's storage: the session as it started stays
-    // (`holdPass`), and a reload lists its kept typing, as last written.
+    // Too large for this tab's storage: at least which session ended, so a
+    // reload lists its kept typing, as last written. The ending may have
+    // freed room for that (its pass is gone); if not, the session as it
+    // started stays (`holdPass`).
+    try { sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open: [] })) } catch { /* ignore */ }
   }
   return unsavedTextToCopy(open, session ? endGuestFileDrafts(projectId, session) : [])
 }

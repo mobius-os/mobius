@@ -24,7 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
-import { combineWithLatest, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
+import { combineWithLatest, keptFileDraftPaths, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
 import useKeptFileDrafts from '../../hooks/useKeptFileDrafts.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -222,7 +222,11 @@ export default function ProjectFinder({
   const liveFileRef = useRef(null)
   // The file that was shown, for keeping its edit when another takes its place.
   const shownRef = useRef(null)
-  // A shown file whose edit is already kept elsewhere (a saved copy).
+  // A file whose typing Keep as a new file copied: { path, content, waiting }.
+  // From the moment the copy is saved, the copy owns exactly that text, so
+  // no save writes it, or typing added since, to the original (`saveFile`);
+  // typing added since keeps the choice it had (`waiting`) when the file is
+  // left.
   const settledRef = useRef(null)
 
   const setDrafts = useCallback(update => {
@@ -438,6 +442,13 @@ export default function ProjectFinder({
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
   const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
+  // Typing kept in this browser from before that this editor holds in no
+  // file yet: listed by its file, so a draft whose file was moved or removed
+  // where this browser never saw it is still found (opening a file that is
+  // gone offers its typing to keep as a new file).
+  const keptElsewhere = useMemo(() => [...new Set(keptFileDraftPaths(source.id)
+    .filter(draft => draft.writer !== keptDrafts.writer && draft.path !== selected && !draftPaths.has(draft.path))
+    .map(draft => draft.path))], [source.id, keptDrafts, selected, draftPaths])
   keptDraftsRef.current = keptDrafts
   // A file tab closed without saving forgets its typing here first: closing
   // the last one can take this editor away before it sees the tab go, and
@@ -674,11 +685,13 @@ export default function ProjectFinder({
       if (readOnly && !previous.dirty) setEditing(false)
       return undefined
     }
-    if (previous?.selected && previous.selected !== selected && previous.dirty && previous.selected !== settled
+    const copied = settled?.path === previous?.selected ? settled : null
+    if (previous?.selected && previous.selected !== selected && previous.dirty && previous.content !== copied?.content
       && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
       // Typing still waiting for its choice keeps waiting: a save now would
-      // combine it unasked, or write it over a file that is not text.
-      const { waiting } = previous
+      // combine it unasked, or write it over a file that is not text. Typing
+      // added after a copy waits for the choice it had before.
+      const waiting = previous.waiting || copied?.waiting || null
       const draft = { content: previous.content, baseline: previous.baseline, revision: previous.revision, waiting }
       setDrafts(current => ({ ...current, [previous.selected]: draft }))
       if (!waiting) saveDraftInBackground(previous.selected, draft)
@@ -717,6 +730,20 @@ export default function ProjectFinder({
       try {
         const res = await source.readFile(selected, { signal: controller.signal })
         if (!active) return
+        if (res.status === 404) {
+          // Typing kept for a file that is not here any more: it comes back,
+          // unsaved, to keep as a new file or close.
+          const { kept, reopened } = reopenFileDraft(source.id, selected, { missing: true }) || {}
+          if (reopened) {
+            loadedFileRef.current = selected
+            pendingEditRef.current = null
+            keptDrafts.adopt(selected, kept)
+            setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
+            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere)
+            setPdfData(null); replaceObjectUrl(null)
+            return
+          }
+        }
         if (res.status === 404 && selectedChangeRef.current?.status === 'deleted') {
           setFileKind('deleted'); setContent(''); setBaseline(''); setRevision(null); setRemoteChange(null)
           setPdfData(null); replaceObjectUrl(null)
@@ -1115,6 +1142,8 @@ export default function ProjectFinder({
   // saved, and edits that arrived from others, are folded together.
   async function saveFile({ finish = false } = {}) {
     if (fileKind !== 'text' || readOnly || saveWaits || savingRef.current) return
+    // The text a copy holds is never written to the original (`settledRef`).
+    if (settledRef.current?.path === selected) return
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
@@ -1156,6 +1185,7 @@ export default function ProjectFinder({
   // when the page is hidden (pendingSaveRef).
   useEffect(() => {
     if (readOnly || !dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
+    if (settledRef.current?.path === selected) return undefined // the copy holds it (saveFile)
     const save = () => { window.clearTimeout(timer); void saveFile() }
     const timer = window.setTimeout(save, AUTOSAVE_MS)
     pendingSaveRef.current = save
@@ -1188,20 +1218,26 @@ export default function ProjectFinder({
     const suffix = dot > 0 ? name.slice(dot) : ''
     const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
     const target = `${dir}${stem}-draft-${stamp}${suffix}`
+    const copiedText = content
     setBusy(true); setError('')
     try {
       await jsonOrThrow(
-        await source.writeFile(target, content, null),
+        await source.writeFile(target, copiedText, null),
         'Draft copy failed:',
       )
       const original = selected
       const removed = !!remoteChange?.deleted
+      // The copy holds this text from now on, before anything else is
+      // awaited: the original's tab reloads the shared version, or closes
+      // when that file is gone, and no save meanwhile writes to it.
+      settledRef.current = { path: original, content: copiedText, waiting: remoteChange }
+      // Nor is it kept in the browser to be offered back: the copy has it.
+      keptDrafts.discard(original)
       setRemoteChange(null)
-      await refetchWorkspace()
-      await refreshOutputAfterSourceChange(target)
-      // The copy holds the draft now: the original's tab reloads the shared
-      // version, or closes when that file is gone.
-      settledRef.current = original
+      try {
+        await refetchWorkspace()
+        await refreshOutputAfterSourceChange(target)
+      } catch { /* the copy is saved; the views catch up on their next refresh */ }
       openFileAt(target)
       if (removed) forgetRemoved(original)
     } catch (cause) {
@@ -1426,6 +1462,15 @@ export default function ProjectFinder({
   ) : (
     <div className="project-finder__explorer-scroll">
       {overview}
+
+      {keptElsewhere.length > 0 && (
+        <div className="project-finder__notice project-finder__kept" role="status">
+          <span>Unsaved typing kept in this browser</span>
+          {keptElsewhere.map(path => (
+            <button type="button" key={path} onClick={() => openFileAt(path)}>{path}</button>
+          ))}
+        </div>
+      )}
 
       {!inProject && (
         <div className="project-finder__explorer-head">
