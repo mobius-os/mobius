@@ -1764,8 +1764,8 @@ class AgentRelayTicket(Base):
   """One run's right to relay model requests through this Möbius.
 
   The host asks for it with the grant's secret; a model request presents it.
-  It is bound to one run and provider, expires, and carries a request cap so
-  a leaked ticket cannot run forever."""
+  It is bound to one run and provider, expires, and carries a request cap and
+  a token budget, so a leaked ticket cannot run forever or spend without bound."""
 
   __tablename__ = "agent_relay_tickets"
 
@@ -1777,6 +1777,8 @@ class AgentRelayTicket(Base):
   run = Column(String(64), nullable=False)
   provider = Column(String(16), nullable=False)
   requests = Column(Integer, nullable=False, default=0, server_default="0")
+  # Tokens its requests have counted against ``agent_relay.TICKET_MAX_TOKENS``.
+  tokens_used = Column(Integer, nullable=False, default=0, server_default="0")
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
 

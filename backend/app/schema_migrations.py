@@ -8510,6 +8510,21 @@ def _retire_saved_copy_sessions(eng) -> None:
       UPDATE chats SET branch_origin = json_set(branch_origin, '$.fork', NULL)
       WHERE json_type(branch_origin, '$.fork') = 'object' AND id IN ({copy_chats})
     """))
+def _add_agent_relay_ticket_tokens(eng) -> None:
+  """A relay ticket counts the tokens its requests use against a budget
+  (``agent_relay.TICKET_MAX_TOKENS``). Tickets from before it start at none
+  used. Idempotent: only a ticket table without the column gains it."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_relay_tickets" not in set(inspector.get_table_names()):
+    return
+  if "tokens_used" in {c["name"] for c in inspector.get_columns("agent_relay_tickets")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_relay_tickets ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0"
+    ))
 
 
 _SCHEMA_MIGRATIONS = (
@@ -8678,6 +8693,7 @@ _SCHEMA_MIGRATIONS = (
   ("0137_bound_remote_project_access", _bound_remote_project_access),
   ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
+  ("0141_agent_relay_ticket_tokens", _add_agent_relay_ticket_tokens),
 )
 
 

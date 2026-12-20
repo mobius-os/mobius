@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from app import agent_gateway, agent_relay, models, project_guest_chats
+from app import agent_gateway, agent_relay, agent_relay_limits, models, project_guest_chats, providers
 from app.agent_roles import AgentKey
 
 
@@ -225,6 +225,160 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
   })
   assert fetched.status_code == 403
   assert len(sent) == 1
+
+
+def _sent_bodies(monkeypatch):
+  """The bodies the relay would send on to the provider."""
+  import json
+
+  from fastapi.responses import JSONResponse
+
+  from app.routes import agent_relay as relay_routes
+
+  _relay_reaches_the_provider(monkeypatch)
+  sent = []
+
+  async def relay(upstream, body):
+    sent.append(json.loads(body))
+    return JSONResponse({"relayed": upstream.url})
+
+  monkeypatch.setattr(relay_routes, "_relay", relay)
+  return sent
+
+
+def test_a_relayed_request_is_held_to_the_guests_models_and_an_output_ceiling(client, db, monkeypatch):
+  sent = _sent_bodies(monkeypatch)
+  _grant_row, secret = _grant(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  honest = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={
+    "model": "claude-sonnet-4-6", "max_tokens": 32000, "messages": [],
+  })
+  greedy = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={
+    "model": "a-model-the-guest-never-offered", "max_tokens": 5_000_000, "messages": [],
+  })
+
+  assert honest.status_code == 200 and greedy.status_code == 200
+  assert (sent[0]["model"], sent[0]["max_tokens"]) == ("claude-sonnet-4-6", 32000)
+  assert sent[1]["model"] in providers.known_model_ids("claude")
+  assert sent[1]["max_tokens"] <= agent_relay_limits.MAX_OUTPUT_TOKENS
+
+
+def test_a_spent_ticket_is_refused_before_the_guests_login_is_touched(client, db, monkeypatch):
+  from datetime import timedelta
+
+  from app.timeutil import now_naive_utc
+
+  async def provider_upstream(*_args, **_kwargs):
+    raise AssertionError("the guest's login was prepared for a refused ticket")
+
+  monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
+  _grant_row, secret = _grant(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+  row = db.get(models.AgentRelayTicket, ticket)
+  row.expires_at = now_naive_utc() - timedelta(seconds=1)
+  db.commit()
+
+  expired = client.post(f"/api/agent-relay/{ticket}/v1/messages", json={"model": "claude-sonnet-4-6", "max_tokens": 1})
+
+  assert expired.status_code == 403
+  assert expired.json()["error"]["message"] == "This relay ticket has expired."
+  row.expires_at = now_naive_utc() + timedelta(hours=1)
+  row.tokens_used = agent_relay.TICKET_MAX_TOKENS
+  db.commit()
+  assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 403
+
+
+def test_a_ticket_stops_relaying_once_its_token_budget_is_used(client, db, monkeypatch):
+  sent = _sent_bodies(monkeypatch)
+  monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 3 * 1000 + 100)
+  _grant_row, secret = _grant(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+  request = {"model": "claude-sonnet-4-6", "max_tokens": 1000, "messages": []}
+
+  answers = [
+    client.post(f"/api/agent-relay/{ticket}/v1/messages", json=request).status_code
+    for _ in range(5)
+  ]
+
+  assert answers == [200, 200, 200, 403, 403]
+  assert len(sent) == 3
+
+
+def test_a_request_is_confined_by_the_wire_it_speaks():
+  import json
+
+  def confine(provider, path, body):
+    out, tokens = agent_relay_limits.confine_request(
+      provider, path, json.dumps(body).encode(), data_dir="/nonexistent",
+    )
+    return json.loads(out), tokens
+
+  ceiling = agent_relay_limits.MAX_OUTPUT_TOKENS
+  # Codex asks for no output limit: it is counted at the ceiling, not rewritten.
+  body, tokens = confine("codex", "v1/responses", {"model": "gpt-5.5", "input": []})
+  assert "max_output_tokens" not in body and tokens >= ceiling
+  body, _ = confine("codex", "v1/responses", {"model": "gpt-5.5", "max_output_tokens": 10**7})
+  assert body["max_output_tokens"] == ceiling
+  # Counting tokens generates nothing.
+  _, tokens = confine("claude", "v1/messages/count_tokens", {"model": "claude-sonnet-4-6", "messages": []})
+  assert tokens < 100
+  # A screenshot sent again with every request costs its tokens, not its bytes.
+  screenshot = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 4_000_000}}
+  _, tokens = confine("claude", "v1/messages", {
+    "model": "claude-sonnet-4-6", "max_tokens": 10, "messages": [{"role": "user", "content": [screenshot]}],
+  })
+  assert tokens < 10 + 2 * agent_relay_limits.MEDIA_TOKENS
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    confine("claude", "v1/messages", {"max_tokens": True})
+  assert refused.value.status == 400
+
+
+def test_a_model_the_guest_cannot_use_falls_back_to_their_default_or_is_refused(monkeypatch):
+  import json
+
+  def ask(model):
+    raw = json.dumps({"model": model, "max_tokens": 10}).encode()
+    return json.loads(agent_relay_limits.confine_request("claude", "v1/messages", raw, data_dir="/x")[0])["model"]
+
+  monkeypatch.setattr(providers, "effective_agent_settings", lambda *_a, **_k: {"model": "claude-haiku-4-5-20251001"})
+  assert ask("claude-opus-4-8") == "claude-opus-4-8"
+  assert ask("gpt-5.5") == "claude-haiku-4-5-20251001"
+  assert ask(["not", "a", "name"]) == "claude-haiku-4-5-20251001"
+  monkeypatch.setattr(providers, "effective_agent_settings", lambda *_a, **_k: {"model": None})
+  monkeypatch.setattr(providers, "DEFAULT_BACKGROUND_MODELS", {})
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    ask("gpt-5.5")
+  assert refused.value.status == 403
+
+
+def test_concurrent_requests_cannot_both_spend_the_last_of_a_ticket_budget(db, monkeypatch):
+  grant, _secret = _grant(db)
+  row = agent_relay.create_ticket(db, grant, run="run-1", provider="claude", chat="chat-1")
+  db.commit()
+  monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 100)
+  # Two requests that each passed an earlier look at the same row.
+  other = db.get(models.AgentRelayTicket, row.id)
+  assert agent_relay.ticket_allows(db, row, 60) is True
+  assert agent_relay.ticket_allows(db, other, 60) is False
+  db.expire_all()
+  assert (db.get(models.AgentRelayTicket, row.id).requests, db.get(models.AgentRelayTicket, row.id).tokens_used) == (1, 60)
+
+
+def test_tickets_from_before_the_token_budget_gain_the_count_on_upgrade(tmp_path):
+  from sqlalchemy import create_engine, text
+
+  from app import schema_migrations
+
+  eng = create_engine(f"sqlite:///{tmp_path / 'tickets.db'}")
+  schema_migrations._add_agent_relay_ticket_tokens(eng)  # no ticket table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE agent_relay_tickets (id VARCHAR(8) PRIMARY KEY, requests INTEGER)"))
+    conn.execute(text("INSERT INTO agent_relay_tickets (id, requests) VALUES ('t', 7)"))
+  schema_migrations._add_agent_relay_ticket_tokens(eng)
+  schema_migrations._add_agent_relay_ticket_tokens(eng)  # a retry after a crash
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT requests, tokens_used FROM agent_relay_tickets")).one() == (7, 0)
 
 
 def test_access_a_host_says_never_ends_does_not_keep_its_relay(client, db):

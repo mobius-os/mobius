@@ -53,6 +53,11 @@ log = logging.getLogger(__name__)
 TICKET_TTL = timedelta(hours=12)
 # Model requests one ticket may carry, so a leaked ticket cannot run forever.
 TICKET_MAX_REQUESTS = 4000
+# Tokens one ticket may use, counted per request as its input (from its size)
+# plus the output it may ask for (``agent_relay_limits``): about three times a
+# long honest run (400 requests of 150k tokens), so only a host spending the
+# guest's login far past any run reaches it.
+TICKET_MAX_TOKENS = 60_000_000
 # Runs one host may start within ``TICKET_RATE_WINDOW``, so a host that
 # misbehaves cannot spend the guest's subscription without bound. Every turn
 # and helper run asks for its own ticket, so this limits how fast runs start,
@@ -273,13 +278,32 @@ def ticket(db: Session, ticket_id: str) -> models.AgentRelayTicket | None:
   return db.get(models.AgentRelayTicket, ticket_id)
 
 
-def ticket_allows(db: Session, row: models.AgentRelayTicket) -> bool:
-  """Whether this ticket may carry one more model request, counting it."""
-  if row.expires_at <= now_naive_utc() or row.requests >= TICKET_MAX_REQUESTS:
-    return False
-  row.requests = (row.requests or 0) + 1
+def ticket_open(row: models.AgentRelayTicket) -> bool:
+  """Whether this ticket could still carry a request, without counting one:
+  a cheap look before the body is read or the guest's login is prepared."""
+  return (
+    row.expires_at > now_naive_utc()
+    and row.requests < TICKET_MAX_REQUESTS
+    and row.tokens_used < TICKET_MAX_TOKENS
+  )
+
+
+def ticket_allows(db: Session, row: models.AgentRelayTicket, tokens: int = 0) -> bool:
+  """Whether this ticket may carry one more model request of ``tokens``,
+  counting it. One statement checks and counts, so requests in flight at
+  once cannot each pass on the same remaining budget."""
+  tickets = models.AgentRelayTicket
+  counted = db.query(tickets).filter(
+    tickets.id == row.id,
+    tickets.expires_at > now_naive_utc(),
+    tickets.requests < TICKET_MAX_REQUESTS,
+    tickets.tokens_used + tokens <= TICKET_MAX_TOKENS,
+  ).update({
+    tickets.requests: tickets.requests + 1,
+    tickets.tokens_used: tickets.tokens_used + tokens,
+  }, synchronize_session="fetch")
   db.commit()
-  return True
+  return counted == 1
 
 
 def public_url() -> str:
