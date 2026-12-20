@@ -634,16 +634,16 @@ async def _run_provider_script(
   # unconfined server later reads and writes there, so a link the build
   # could plant beside ``output`` or ``build.log`` would redirect it.
   read_write = [output_dir.parent, cache, build_tmp]
-  if confined:
-    cmd = await asyncio.to_thread(
-      _room_command, ["bash", str(script)], env=env, root=root,
-      read_only=read_only, read_write=read_write, home=build_tmp,
-    )
-  else:
-    cmd = build_confinement.confined_command(
-      ["bash", str(script)], read_only=read_only, read_write=read_write,
-    )
   try:
+    if confined:
+      cmd = await asyncio.to_thread(
+        _room_command, ["bash", str(script)], env=env, root=root,
+        read_only=read_only, read_write=read_write, home=build_tmp,
+      )
+    else:
+      cmd = build_confinement.confined_command(
+        ["bash", str(script)], read_only=read_only, read_write=read_write,
+      )
     await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
   finally:
     shutil.rmtree(build_tmp, ignore_errors=True)

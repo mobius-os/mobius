@@ -64,6 +64,29 @@ def _artifact(client, auth, project_id, artifact_id):
   return next(a for a in listed if a["id"] == artifact_id)
 
 
+@pytest.mark.parametrize("confined", [False, True])
+def test_builder_setup_failure_releases_temporary_folder(tmp_path, monkeypatch, confined):
+  import tempfile
+
+  monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+  monkeypatch.setattr(project_builders, "_rooms_available", lambda: True)
+  monkeypatch.setattr(project_builders.build_confinement, "available", lambda: True)
+
+  def fail(*args, **kwargs):
+    assert list(tmp_path.glob("mobius-build-*"))
+    raise OSError("builder setup failed")
+
+  monkeypatch.setattr(project_builders, "_room_command", fail)
+  monkeypatch.setattr(project_builders.build_confinement, "confined_command", fail)
+  with pytest.raises(OSError, match="builder setup failed"):
+    asyncio.run(project_builders._run_provider_script(
+      script=tmp_path / "build", app_source=tmp_path, project_id="site",
+      root=tmp_path, source="index.html", output_dir=tmp_path / "output",
+      artifact_id="site", log_path=tmp_path / "log", confined=confined,
+    ))
+  assert not list(tmp_path.glob("mobius-build-*"))
+
+
 def test_provider_script_env_exposes_only_runtime_and_project_values(
   monkeypatch, tmp_path,
 ):
