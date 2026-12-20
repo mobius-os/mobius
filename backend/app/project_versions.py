@@ -61,9 +61,11 @@ import ctypes
 import errno
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -81,6 +83,8 @@ log = logging.getLogger(__name__)
 STORE_DIRNAME = "project-versions"
 LOCK_NAME = ".lock"
 ASIDE_DIRNAME = "aside"
+# In an attempt's folder: the slots it holds beside their paths (``Attempt``).
+BESIDE_RECORD = "beside.jsonl"
 # Long enough that a version replaced without a record naming it (a direct
 # write, a file that predates this store) is no longer the base of any edit
 # still on its way.
@@ -207,13 +211,18 @@ class Attempt:
   rename never crosses filesystems: what this attempt takes from there
   waits beside its own path instead (``_temp_beside``), and an original it
   puts back from the store goes over as a copy on the destination's
-  filesystem, placed by the same no-replace step. Only an attempt left
-  behind leaves such a name in the project folder; ``where`` names it."""
+  filesystem (``_copy_beside``: a temp file this attempt creates itself),
+  placed by the same no-replace step. A slot beside its path is recorded in
+  the attempt's folder (``BESIDE_RECORD``: its name and the identity of what
+  was moved there) before the move, so an attempt left behind still owns
+  it: ``where`` names it, and ``sweep`` removes it with the attempt's
+  folder, only while that name still holds what the attempt put there."""
 
   def __init__(self, project_id: str):
     self.folder = _project_dir(project_id) / ASIDE_DIRNAME / uuid.uuid4().hex
     self._count = 0
     self._beside: list[Path] = []  # slots on another filesystem, beside their path
+    self._recorded: dict[Path, tuple[int, int]] = {}
 
   def _slot(self) -> Path:
     self.folder.mkdir(parents=True, exist_ok=True)
@@ -234,11 +243,26 @@ class Attempt:
         raise
       slot = _temp_beside(path)
       try:
+        self._record_beside(slot, os.lstat(path))
         _rename_without_replacing(path, slot)
       except FileNotFoundError:
         return None
       self._beside.append(slot)
+      moved = os.lstat(slot)
+      if (moved.st_dev, moved.st_ino) != self._recorded[slot]:
+        self._record_beside(slot, moved)  # swapped in between: what is there is what was taken
     return slot
+
+  def _record_beside(self, slot: Path, found: os.stat_result) -> None:
+    """Note, durably, that ``slot`` will hold the object ``found`` names."""
+    self._recorded[slot] = (found.st_dev, found.st_ino)
+    line = json.dumps({"slot": str(slot), "dev": found.st_dev, "ino": found.st_ino}) + "\n"
+    fd = os.open(self.folder / BESIDE_RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+      os.write(fd, line.encode())
+      os.fsync(fd)
+    finally:
+      os.close(fd)
 
   def write(self, content: bytes, mode: int) -> Path:
     slot = self._slot()
@@ -260,15 +284,14 @@ class Attempt:
     except OSError as exc:
       if exc.errno != errno.EXDEV:
         raise
-      temp = _temp_beside(path)
+      temp, made = _copy_beside(slot, path)
       try:
-        _copy_durably(slot, temp)
         _rename_without_replacing(temp, path)
       except FileExistsError:
-        temp.unlink(missing_ok=True)
+        _remove_own(temp, made)
         return False
       except BaseException:
-        temp.unlink(missing_ok=True)
+        _remove_own(temp, made)
         raise
       return True
     if slot in self._beside:
@@ -351,11 +374,74 @@ def _copy_durably(source: Path, dest: Path) -> None:
     os.close(fd)
 
 
+def _temp_stem(path: Path) -> str:
+  return os.fsencode(path.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "file"
+
+
 def _temp_beside(path: Path) -> Path:
   """A fresh name beside ``path``, so on its filesystem, shaped like an
-  atomic write's temp file (``storage_io.is_atomic_write_temp_name``)."""
-  stem = os.fsencode(path.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "file"
-  return path.parent / f".{stem}.{os.urandom(4).hex()}.tmp"
+  atomic write's temp file (``storage_io.is_atomic_write_temp_name``). Not
+  reserved: only a no-replace rename may put something there."""
+  return path.parent / f".{_temp_stem(path)}.{os.urandom(4).hex()}.tmp"
+
+
+def _copy_beside(source: Path, path: Path) -> tuple[Path, tuple[int, int]]:
+  """Copy ``source`` (bytes, mode and times, synced) into a temp file this
+  call creates beside ``path``, on its filesystem: created exclusively, so
+  never a file someone else holds, and written only through its own handle.
+  Returns the temp file and its identity (``_remove_own``)."""
+  fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{_temp_stem(path)}.", suffix=".tmp")
+  temp = Path(name)
+  made = os.fstat(fd)
+  made_id = (made.st_dev, made.st_ino)
+  try:
+    with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
+      shutil.copyfileobj(src, out, 1024 * 1024)
+      out.flush()
+      found = os.fstat(src.fileno())
+      os.fchmod(out.fileno(), found.st_mode & 0o7777)
+      os.utime(out.fileno(), ns=(found.st_atime_ns, found.st_mtime_ns))
+      os.fsync(out.fileno())
+  except BaseException:
+    _remove_own(temp, made_id)
+    raise
+  return temp, made_id
+
+
+def _remove_own(path: Path, identity: tuple[int, int]) -> None:
+  """Remove ``path`` only while it is still the file ``identity`` names."""
+  with contextlib.suppress(OSError):
+    found = os.lstat(path)
+    if (found.st_dev, found.st_ino) == identity:
+      path.unlink()
+
+
+def _sweep_beside(attempt_folder: Path) -> None:
+  """Remove the slots an attempt left beside their paths (``Attempt``):
+  each only while its name still holds the object the attempt recorded."""
+  owned: dict[str, tuple[int, int]] = {}
+  try:
+    lines = (attempt_folder / BESIDE_RECORD).read_text().splitlines()
+  except OSError:
+    return
+  for line in lines:
+    try:
+      entry = json.loads(line)
+      owned[str(entry["slot"])] = (int(entry["dev"]), int(entry["ino"]))
+    except (ValueError, KeyError, TypeError):
+      continue  # a line a crash cut short names nothing
+  for slot, identity in owned.items():
+    try:
+      found = os.lstat(slot)
+    except OSError:
+      continue
+    if (found.st_dev, found.st_ino) != identity:
+      continue
+    if stat.S_ISDIR(found.st_mode):
+      shutil.rmtree(slot, ignore_errors=True)
+    else:
+      with contextlib.suppress(OSError):
+        os.unlink(slot)
 
 
 @dataclass(frozen=True)
@@ -441,12 +527,13 @@ def restore_original(project_id: str, original: Path, target: Path) -> None:
       if exc.errno != errno.EXDEV:
         raise
       # A name the direct-edit watcher passes over, like any atomic write.
-      temp = _temp_beside(target)
-      _link_or_copy(original, temp)
+      if not _room_to_copy(original.stat().st_size):
+        raise NoRoomToKeep("not enough free space to put a copy of the file back")
+      temp, made = _copy_beside(original, target)
       try:
         os.replace(temp, target)
       except BaseException:
-        temp.unlink(missing_ok=True)
+        _remove_own(temp, made)
         raise
     else:
       with contextlib.suppress(OSError):
@@ -550,7 +637,10 @@ def sweep(*, now: float | None = None) -> SweepResult:
         continue
       for aside in (project_dir / ASIDE_DIRNAME).glob("*"):
         try:
-          if aside.stat().st_mtime < cutoff:
+          record = aside / BESIDE_RECORD
+          changed = max(aside.stat().st_mtime, record.stat().st_mtime if record.exists() else 0.0)
+          if changed < cutoff:
+            _sweep_beside(aside)
             shutil.rmtree(aside, ignore_errors=True)
         except FileNotFoundError:
           continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)

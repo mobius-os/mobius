@@ -1195,6 +1195,95 @@ def test_a_failed_delete_or_move_puts_the_file_back_when_the_store_is_on_another
   assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
 
 
+def _names_taken_beside(monkeypatch, target: Path, *, from_call: int = 1) -> Path:
+  """Someone else's file holds the first temp name a copy beside ``target``
+  would use: the next random name ``tempfile`` offers there, and (for the
+  ``from_call``-th call on) the name ``_temp_beside`` picks."""
+  import tempfile as tempfile_module
+  theirs = target.with_name(f".{target.name}.aaaaaaaa.tmp")
+  theirs.write_bytes(b"someone else's\n")
+  random_names = tempfile_module._get_candidate_names()
+
+  def names():
+    # Each temp file made tries the taken name first (one beside ``target``
+    # with the same stem then moves on); the rest are random, as usual.
+    yield "aaaaaaaa"
+    yield from random_names
+
+  monkeypatch.setattr(tempfile_module, "_get_candidate_names", names)
+  real, calls = project_versions._temp_beside, []
+
+  def beside(path):
+    calls.append(path)
+    return theirs if path == target and len(calls) >= from_call else real(path)
+
+  monkeypatch.setattr(project_versions, "_temp_beside", beside)
+  return theirs
+
+
+def test_a_copy_put_back_across_filesystems_never_writes_into_a_file_it_did_not_create(
+    client, auth, db, monkeypatch, other_filesystem):
+  # The rollback's copy goes into a temp file it creates itself: a file
+  # already at a temp name is left as it is.
+  project_id = _project(client, auth)
+  target = _root(db, project_id) / "data" / "run.sh"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(b"echo hi\n")
+  _store_on(monkeypatch, other_filesystem, target)
+  theirs = _names_taken_beside(monkeypatch, target, from_call=2)  # the first takes the published file
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path="data/run.sh", content=b"small\n", base_revision=_rev_bytes(b"echo hi\n")))
+  assert target.read_bytes() == b"echo hi\n"
+  assert theirs.read_bytes() == b"someone else's\n"
+  assert sorted(os.listdir(target.parent)) == sorted([target.name, theirs.name])
+
+
+def test_a_large_original_restored_across_filesystems_never_writes_into_a_file_it_did_not_create(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id = _project(client, auth)
+  target, big, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  _store_on(monkeypatch, other_filesystem, target)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=revision))
+  original = _original(db, project_id, "data/big.csv")
+  theirs = _names_taken_beside(monkeypatch, target)
+  project_versions.restore_original(project_id, original, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert theirs.read_bytes() == b"someone else's\n"
+  assert original.read_bytes() == big  # on another volume, the backup stays
+
+
+def test_an_original_left_beside_its_path_is_swept_with_its_attempt(
+    client, auth, db, monkeypatch, other_filesystem):
+  # A delete whose file could not go back (something took its name) leaves
+  # the original beside it, on the project's filesystem. The attempt's
+  # record owns that slot: the sweep removes it after the grace, and leaves
+  # the file that took the name, and a temp-looking name it never recorded.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  stranger = root / "media" / ".notes.zzzzzzzz.tmp"
+  stranger.write_bytes(b"not the attempt's\n")
+  _store_on(monkeypatch, other_filesystem, root)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "media" / "clip.bin").write_text("written meanwhile\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete):
+    _apply(db, project_id, pm.Change(path="media/clip.bin", content=None, base_revision=_rev_bytes(b"x" * 64)))
+  [kept] = [path for path in (root / "media").iterdir() if path.name.startswith(".clip.bin.")]
+  assert kept.read_bytes() == b"x" * 64
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64  # within the grace
+  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
+  assert not kept.exists()
+  assert (root / "media" / "clip.bin").read_text() == "written meanwhile\n"
+  assert stranger.read_bytes() == b"not the attempt's\n"
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
 def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
     client, auth, db, monkeypatch, other_filesystem):
   project_id, _mo, root = _shared_file(client, auth, db)
