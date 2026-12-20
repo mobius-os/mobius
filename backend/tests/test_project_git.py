@@ -607,6 +607,26 @@ def test_status_line_counts_and_unified_patches_include_new_deleted_and_binary_f
   assert '+one\n+two\n' in new['patch']
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\r", "\v"])
+def test_git_line_counts_ignore_separators_inside_a_line(tmp_path, separator):
+  _git(tmp_path, "init", "-b", "main")
+  path = tmp_path / "text.txt"
+  path.write_text("before\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  content = f"start{separator}+still text\nend\n"
+  path.write_text(content)
+  new = tmp_path / "new.txt"
+  new.write_text(content)
+
+  for target in (path, new):
+    diff = project_git.project_file_diff(tmp_path, target)
+    assert diff["additions"] == 2
+    assert diff["changed_lines"] == [1, 2]
+    assert f"+start{separator}+still text\n+end\n" in diff["patch"]
+  assert project_git.project_status(tmp_path)["line_stats"]["additions"] == 4
+
+
 def test_deleted_project_file_has_a_diff_but_unknown_paths_remain_404(client, auth, db):
   project = client.post('/api/projects', headers=auth, json={'name': 'Diffs', 'template_id': 'blank'}).json()
   root = _project_root(db, project)
