@@ -369,6 +369,30 @@ test('Keep as a new file settles the copied typing at once: leaving while the co
   assert.equal(unloadAsks(), false)
 })
 
+test('Done and the save shortcut after Keep as a new file write nothing to the original while the copy\u2019s refresh is pending', async () => {
+  await keepClashedTyping()
+  const first = openFinder({ onSourceChanged: () => new Promise(() => {}) })
+  try {
+    assert.ok(await until(() => first.editor()?.props.value === 'one\nmine\n'))
+    first.button('Keep as a new file').props.onClick()
+    assert.ok(await until(() => server.writes.length === 1))
+    await settle()
+    // Still on the original, its choice card gone, the switch not done yet.
+    first.button('Done')?.props.onClick()
+    first.editor().props.onSave()
+    await settle()
+    // Typing added since still saves nothing to the original.
+    first.editor().props.onChange('one\nmine\nmore\n')
+    await settle()
+    first.button('Done')?.props.onClick()
+    first.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_200))
+    await settle()
+    assert.equal(server.writes.length, 1, 'only the copy was written')
+    assert.equal(server.files['notes.txt'], 'one\nTWO\n', 'the newer save stands')
+  } finally { first.view.unmount() }
+})
+
 test('typing added after Keep as a new file copied the draft keeps waiting for its choice when the project is left', async () => {
   await keepClashedTyping()
   const first = openFinder({ onSourceChanged: () => new Promise(() => {}) })

@@ -1153,6 +1153,10 @@ export default function ProjectFinder({
     if (!dirty) { if (finish) setEditing(false); return }
     // Typing waiting for its choice saves only through that choice.
     if (awaitingChoice) return
+    // Once Keep as a new file saved a copy, the copy owns that text: no
+    // save (Done, the shortcut, autosave) writes it, or typing added since,
+    // to the original. Leaving the file settles it (`leftAfterCopy`).
+    if (copiedRef.current?.path === selected) return
     const path = selected
     const text = content
     savingRef.current = true
@@ -1194,7 +1198,7 @@ export default function ProjectFinder({
   // No Save button: typing saves itself shortly after each pause.
   useEffect(() => {
     if (!dirty || busy || saving || remoteChange || choiceWaits || content === failedTextRef.current) return undefined
-    if (copiedRef.current?.path === selected) return undefined // the copy holds it; leaving settles it
+    if (copiedRef.current?.path === selected) return undefined // the copy holds it (saveFile)
     const timer = window.setTimeout(() => { void saveFile() }, AUTOSAVE_MS)
     return () => window.clearTimeout(timer)
     // saveFile reads the current render's state; the timer restarts with it.
