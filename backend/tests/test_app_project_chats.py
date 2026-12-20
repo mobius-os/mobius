@@ -42,10 +42,16 @@ def _take_out(client, auth, project_id, chat_id):
   return client.delete(f"/api/projects/{project_id}/chats/{chat_id}/link", headers=auth)
 
 
-def _apply(client, auth, source: Path, chat_id: str, text: str) -> int:
-  """One chat's update of the app (each update changes its source)."""
+def _apply(client, auth, source: Path, chat_id: str, text: str, *, shared: bool = False) -> int:
+  """One chat's update of the app (each update changes its source). A shared
+  project's source builds once the owner confirms what changed."""
   (source / "index.jsx").write_text(f"export default function App() {{ return <div>{text}</div> }}\n")
-  response = client.post("/api/apps/apply", headers=auth, json={"source_dir": str(source), "chat_id": chat_id})
+  payload = {"source_dir": str(source), "chat_id": chat_id}
+  response = client.post("/api/apps/apply", headers=auth, json=payload)
+  if shared:
+    assert response.json()["detail"]["code"] == "source_review_required", response.text
+    payload["reviewed_tree"] = response.json()["detail"]["tree"]
+    response = client.post("/api/apps/apply", headers=auth, json=payload)
   assert response.status_code == 200, response.text
   return response.json()["app"]["id"]
 
@@ -113,7 +119,7 @@ def test_a_confined_project_files_nothing(client, auth, db):
   _chat(db, "unconfined")
 
   # Its agents run in a room; a chat working on the app stays as it was.
-  _apply(client, auth, source, "unconfined", "two")
+  _apply(client, auth, source, "unconfined", "two", shared=True)
   assert _project_of(db, "unconfined") is None
 
 
