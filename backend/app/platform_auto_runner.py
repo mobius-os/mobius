@@ -200,18 +200,26 @@ def _owes_restart(status: dict, owed_restart: str | None) -> bool:
 
 
 async def _finish_prepared(
-  session_factory, schedule: AutoUpdateSchedule, unfinished: dict, chat_id: str | None = None,
+  session_factory, schedule: AutoUpdateSchedule, unfinished: dict, pending: PendingStep | None = None,
 ) -> RunResult:
   """An update already prepared (by an update agent, or before a postponed
   restart) is finished instead of skipped: its restart when quiet, or its
   container replacement."""
   target = unfinished["target_sha"]
+  chat_id = pending["chat_id"] if pending else None
   if unfinished["action"] == "restart":
     return RunResult(None, pending=pending_step("restart", target, chat_id))
-  release, digest = await _release_target()
-  preview = await asyncio.to_thread(
-    platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
-  )
+  try:
+    release, digest = await _release_target()
+    preview = await asyncio.to_thread(
+      platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
+    )
+  except (platform_update.PlatformUpdateError, deployment_control.DeploymentControlError) as exc:
+    if pending is None:
+      raise  # A fresh run reports the failure through run_update.
+    # Retry only these reads, never a rebuild request with an uncertain result.
+    log.warning("automatic update could not review the prepared release: %s", exc)
+    return _until_limit(pending)
   if preview["target_sha"] != target or "image_rebuild" not in preview["activation"]["required_actions"]:
     return RunResult("container_ready", target, chat_id)
   return await _hand_container(session_factory, schedule, _plan(preview), chat_id)
@@ -362,7 +370,7 @@ async def _await_agent(session_factory, schedule, pending: PendingStep, status: 
   if unfinished and unfinished["stage"] == "finish":
     if unfinished["target_sha"] != target:
       return RunResult("needs_help", target, chat_id)
-    return await _finish_prepared(session_factory, schedule, unfinished, chat_id)
+    return await _finish_prepared(session_factory, schedule, unfinished, pending)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)
   if status["needs_restart"] and status["installed_release_sha"] == target:

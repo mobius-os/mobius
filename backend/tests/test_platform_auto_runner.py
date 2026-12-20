@@ -511,6 +511,36 @@ _PREPARED_REPLACE = {"stage": "finish", "action": "replace", "target_sha": "2" *
 _IMAGE_PREVIEW = {"required_actions": ["image_rebuild"], "level": "image_rebuild"}
 
 
+@pytest.mark.parametrize("failure", ["release", "preview"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_prepared_agent_read_failures_respect_the_original_wait(world, monkeypatch, failure, expired):
+  rebuilds = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  pending = record.pending_step("agent", PLAN["target_sha"], "resolver-chat")
+  if expired:
+    pending["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+
+  async def offline():
+    raise runner.deployment_control.DeploymentControlError("offline", "Unavailable")
+
+  def refused(**kwargs):
+    raise runner.platform_update.PlatformUpdateError("No preview")
+
+  if failure == "release":
+    monkeypatch.setattr(runner, "_release_target", offline)
+  else:
+    monkeypatch.setattr(runner.platform_update, "platform_update_preview", refused)
+
+  result = _advance(pending)
+
+  assert rebuilds == []
+  if expired:
+    assert result.outcome == "needs_help" and result.pending is None
+    assert result.chat_id == "resolver-chat" and result.target_sha == PLAN["target_sha"]
+  else:
+    assert result.outcome is None and result.pending == pending
+
+
 def _replace_world(world, monkeypatch, *, rebuilds):
   state, _ = world
   state["status"] = _status(unfinished_update=_PREPARED_REPLACE)
