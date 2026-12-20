@@ -556,7 +556,7 @@ def _build_context(
 def _write_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(text, encoding="utf-8")
+    log_path.write_text(text, encoding="utf-8", errors="backslashreplace")
   except OSError:
     log.warning("Could not write build log at %s", log_path)
 
@@ -564,7 +564,7 @@ def _write_log(log_path: Path, text: str) -> None:
 def _append_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as handle:
+    with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
       handle.write(text)
   except OSError:
     log.warning("Could not append build log at %s", log_path)

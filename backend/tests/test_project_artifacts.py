@@ -831,6 +831,26 @@ def test_a_shared_projects_build_fails_closed_without_rooms(
   assert _artifact(client, auth, project["id"], "deck")["status"] == "error"
 
 
+def test_builder_error_with_undecodable_filename_still_finishes(client, auth, db, monkeypatch):
+  async def fail(**kwargs):
+    raise RuntimeError("Cannot copy " + os.fsdecode(b"photo-\xff"))
+
+  project = _make_project(client, auth)
+  _create_site(client, auth, project)
+  monkeypatch.setitem(project_builders.BUILDERS, "website", fail)
+  asyncio.run(project_builders.run_build(project["id"], "site"))
+
+  log = _project_root(db, project["id"]) / "artifacts/site/build.log"
+  assert r"Cannot copy photo-\udcff" in log.read_text(encoding="utf-8")
+  assert _artifact(client, auth, project["id"], "site")["status"] == "error"
+
+
+def test_builder_initial_log_preserves_readable_text_around_invalid_bytes(tmp_path):
+  path = tmp_path / "build.log"
+  project_builders._write_log(path, "Résumé: \udcff\n")
+  assert path.read_text(encoding="utf-8") == "Résumé: \\udcff\n"
+
+
 def test_malformed_artifacts_json_never_500s(client, auth, db):
   project = _make_project(client, auth)
   row = db.get(models.Project, project["id"])
