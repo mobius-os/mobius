@@ -294,6 +294,7 @@ def public_access_declaration_from_contract(
 # its own integer version, so adding (say) camera v2 never forces every storage
 # or microphone consumer onto a new global runtime version.
 NETWORK_DIRECT_CAPABILITY = "network.direct"
+DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _DIRECT_ORIGIN_LIMIT = 8
 _ICE_SERVER_LIMIT = 4
 _PUBLIC_HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
@@ -360,7 +361,11 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
     "default_limits": {"max_bytes": 64 * 1024},
     "hard_limits": {"max_bytes": (1024, 1024 * 1024)},
   },
-  "device.asset-cache": {
+  # The server fetches each file for the shell, so the sites it may contact are
+  # the grant, like `network.direct`'s: `origins` names them (every redirect
+  # hop must stay on one), and an omitted list inherits the app's own
+  # `network.direct` origins so nothing is reachable that was not reviewed.
+  DEVICE_ASSET_CAPABILITY: {
     "version": 1,
     "kind": "session",
     "title": "Store large files on this device",
@@ -379,6 +384,9 @@ RUNTIME_CAPABILITY_DEFINITIONS: dict[str, dict[str, Any]] = {
       "max_asset_bytes": (1 * 1024 * 1024, 1 * 1024 * 1024 * 1024),
       "max_chunk_bytes": (256 * 1024, 16 * 1024 * 1024),
     },
+    # Exact HTTPS origins (`_normalize_direct_origins`); see the note above.
+    "origins": "https",
+    "origins_optional": True,
   },
   "device.speech-models": {
     "version": 1,
@@ -605,12 +613,25 @@ def normalize_runtime_capabilities(manifest: dict[str, Any]) -> dict[str, Any]:
       "limits": limits,
     }
     if definition.get("origins"):
-      normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
-      entry["origins"] = normalize_origins(capability_id, raw.get("origins"))
+      omitted = raw.get("origins") is None and definition.get("origins_optional")
+      if not omitted:
+        normalize_origins = _ORIGIN_NORMALIZERS[definition["origins"]]
+        entry["origins"] = normalize_origins(capability_id, raw.get("origins"))
     elif "origins" in raw:
       raise ValueError(f"Capability `{capability_id}` does not take origins.")
     normalized[capability_id] = entry
+  _inherit_direct_origins(normalized)
   return normalized
+
+
+def _inherit_direct_origins(normalized: dict[str, Any]) -> None:
+  """Give a `device.asset-cache` that names no origins the app's reviewed
+  `network.direct` sites, so the owner reads, and is asked about, exactly
+  where its downloads may come from."""
+  cache = normalized.get(DEVICE_ASSET_CAPABILITY)
+  direct = normalized.get(NETWORK_DIRECT_CAPABILITY)
+  if cache is not None and "origins" not in cache and direct is not None:
+    cache["origins"] = list(direct["origins"])
 
 
 def _normalize_direct_origins(capability_id: str, raw: Any) -> list[str]:
@@ -887,20 +908,35 @@ def runtime_declaration_from_contract(
   return declaration
 
 
-def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
-  """The outside origins a contract's ``network.direct`` grant names, if any."""
+def _granted_origins(contract: dict[str, Any] | None, capability_id: str) -> list[str]:
+  """The HTTPS origins a contract's grant for ``capability_id`` names, if any."""
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  grant = runtime.get(NETWORK_DIRECT_CAPABILITY) if isinstance(runtime, dict) else None
+  grant = runtime.get(capability_id) if isinstance(runtime, dict) else None
   if not isinstance(grant, dict) or grant.get("version") != 1:
     return []
   origins = grant.get("origins")
   if not isinstance(origins, list):
     return []
-  # Re-validate: a stored contract is data, and this feeds a CSP header.
+  # Re-validate: a stored contract is data, and this feeds a CSP header or the
+  # device-asset relay's host check.
   try:
-    return _normalize_direct_origins(NETWORK_DIRECT_CAPABILITY, origins)
+    return _normalize_direct_origins(capability_id, origins)
   except ValueError:
     return []
+
+
+def direct_network_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The outside origins a contract's ``network.direct`` grant names, if any."""
+  return _granted_origins(contract, NETWORK_DIRECT_CAPABILITY)
+
+
+def device_asset_origins(contract: dict[str, Any] | None) -> list[str]:
+  """The origins the device-asset relay may fetch for this contract's app.
+
+  A contract stored before ``device.asset-cache`` named origins falls back to
+  its reviewed ``network.direct`` sites; with neither, nothing is reachable.
+  """
+  return _granted_origins(contract, DEVICE_ASSET_CAPABILITY) or direct_network_origins(contract)
 
 
 def agent_tools_from_contract(contract: dict[str, Any] | None) -> list[dict[str, Any]]:

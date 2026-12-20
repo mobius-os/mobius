@@ -42,6 +42,9 @@ function profilePackage(languageId, voiceId) {
 }
 
 export const SPEECH_MODEL_PARTITION = 'speech-v2'
+// The shell picks every speech-model URL, so these hosts are shell-owned rather
+// than reviewed per app; the relay applies the same list.
+export const SPEECH_MODEL_ORIGINS = Object.freeze(['https://github.com'])
 export const SPEECH_MODEL_STORAGE_LIMITS = Object.freeze({
   max_bytes: 768 * 1024 * 1024,
   max_asset_bytes: 256 * 1024 * 1024,

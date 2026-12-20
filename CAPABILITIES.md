@@ -1036,6 +1036,15 @@ SHA-256 for every bounded chunk. The shell:
 - purges the app partition on explicit app-data removal and every Möbius cache
   partition on logout.
 
+The Möbius server makes those downloads, so the sites they may come from are
+the grant, as with `network.direct`. The declaration lists `origins`, exact
+HTTPS origins such as `https://models.example.com`; adding one asks the owner
+again. A declaration that omits `origins` uses the app's reviewed
+`network.direct` origins, and with neither the app can download nothing. The
+relay refuses any asset URL, and any redirect hop, that is not on a reviewed
+origin, so list the host a redirect lands on too (a GitHub release download
+ends on `https://release-assets.githubusercontent.com`).
+
 No asset is retained on the server. Browser persistence is best-effort: an app
 must state that installation is per device and browser profile, report whether
 the browser granted persistent storage, and tolerate user-initiated site-data

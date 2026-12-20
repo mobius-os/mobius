@@ -571,6 +571,51 @@ def test_device_asset_cache_is_client_only_and_reviewed_by_size():
   assert device_cache["limits"]["max_bytes"] == 256 * 1024 * 1024
 
 
+def test_device_asset_cache_names_the_sites_its_files_may_come_from():
+  runtime = normalize_runtime_capabilities(_manifest(capabilities={
+    "device.asset-cache": {
+      "version": 1,
+      "origins": ["https://Models.Example.com/"],
+    },
+  }))
+
+  assert runtime["device.asset-cache"]["origins"] == ["https://models.example.com"]
+
+
+def test_device_asset_cache_without_origins_inherits_the_reviewed_network_sites():
+  runtime = normalize_runtime_capabilities(_manifest(capabilities={
+    "device.asset-cache": {"version": 1},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  }))
+
+  assert runtime["device.asset-cache"]["origins"] == ["https://cdn.example.com"]
+  assert "origins" not in normalize_runtime_capabilities(_manifest(capabilities={
+    "device.asset-cache": {"version": 1},
+  }))["device.asset-cache"]
+
+
+@pytest.mark.parametrize("origins", [
+  [], "https://models.example.com", ["http://models.example.com"],
+  ["https://*.example.com"], ["https://localhost"],
+])
+def test_device_asset_cache_refuses_origins_that_are_not_exact_public_https(origins):
+  with pytest.raises(ValueError):
+    normalize_runtime_capabilities(_manifest(capabilities={
+      "device.asset-cache": {"version": 1, "origins": origins},
+    }))
+
+
+def test_adding_a_device_asset_site_asks_the_owner_again():
+  def contract(*origins):
+    return contract_and_digest(_manifest(capabilities={
+      "device.asset-cache": {"version": 1, "origins": list(origins)},
+    }))[0]
+
+  before = contract("https://a.example.com")
+  assert not diff_contracts(before, contract("https://a.example.com"))["widens"]
+  assert diff_contracts(before, contract("https://a.example.com", "https://b.example.com"))["widens"]
+
+
 def test_device_storage_is_a_small_reviewed_invoke_capability():
   runtime = normalize_runtime_capabilities(_manifest(capabilities={
     "device.storage": {

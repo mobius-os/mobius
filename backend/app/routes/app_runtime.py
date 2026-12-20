@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app import activity, app_consent, models, theme
-from app.app_capabilities import passive_block_module_digest
+from app.app_capabilities import device_asset_origins, passive_block_module_digest
 from app.config import get_settings
 from app.database import get_db
 from app.deps import authorize_app_module_token, get_current_owner
@@ -28,22 +28,52 @@ router = APIRouter()
 _DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _SPEECH_MODEL_CAPABILITY = "device.speech-models"
 _DEVICE_ASSET_USER_AGENT = "Mobius/1.0 (device asset relay)"
+# The shell, not the app, picks the speech-model URLs: the public Voice release
+# on GitHub, which answers with a redirect to GitHub's release-asset CDN. An
+# app that only manages speech models reviews no hosts of its own.
+_SPEECH_MODEL_ORIGINS = (
+  "https://github.com",
+  "https://release-assets.githubusercontent.com",
+  "https://objects.githubusercontent.com",
+)
 
 
-def _device_asset_declaration(app: models.App) -> dict:
+def _declared_v1(value: object) -> dict | None:
+  return value if isinstance(value, dict) and value.get("version") == 1 else None
+
+
+def _device_asset_grant(app: models.App) -> tuple[dict, list[str]]:
+  """The app's reviewed asset declaration and the origins it may fetch from."""
   contract = app.capability_contract
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
-  declaration = None
-  if isinstance(runtime, dict):
-    declaration = runtime.get(_DEVICE_ASSET_CAPABILITY)
-    if not isinstance(declaration, dict):
-      declaration = runtime.get(_SPEECH_MODEL_CAPABILITY)
-  if not isinstance(declaration, dict) or declaration.get("version") != 1:
+  runtime = runtime if isinstance(runtime, dict) else {}
+  cache = _declared_v1(runtime.get(_DEVICE_ASSET_CAPABILITY))
+  speech = _declared_v1(runtime.get(_SPEECH_MODEL_CAPABILITY))
+  declaration = cache or speech
+  if declaration is None:
     raise HTTPException(
       status_code=403,
       detail="This app has not declared device asset storage or speech-model management.",
     )
-  return declaration
+  origins = device_asset_origins(contract) if cache else []
+  if speech:
+    origins = [*origins, *_SPEECH_MODEL_ORIGINS]
+  return declaration, origins
+
+
+def _origin_of(url: str) -> str:
+  """``url``'s origin in the form reviewed origins use, or "" if it has none."""
+  parsed = urlparse(url)
+  try:
+    port = parsed.port
+  except ValueError:
+    return ""
+  host = (parsed.hostname or "").lower()
+  return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
+
+
+def _origin_allowed(url: str, allowed_origins: list[str]) -> bool:
+  return _origin_of(url) in allowed_origins
 
 
 def _parse_content_range(value: str | None) -> tuple[int, int, int | None] | None:
@@ -72,8 +102,13 @@ async def _open_device_asset_range(
   url: str,
   offset: int,
   length: int,
+  allowed_origins: list[str],
 ) -> tuple[httpx.AsyncClient, httpx.Response, int | None]:
-  """Open one exact public byte range without retaining it on the server."""
+  """Open one exact public byte range without retaining it on the server.
+
+  Every redirect hop must stay on a reviewed origin, or the first reviewed
+  host could bounce the owner's server to any public site.
+  """
   current_url = url
   client = pinned_client(
     timeout=httpx.Timeout(60.0, connect=20.0),
@@ -114,6 +149,8 @@ async def _open_device_asset_range(
         current_url = urljoin(current_url, location)
         if not _is_https_device_asset_url(current_url):
           raise HTTPException(502, "Device asset redirect requires a public HTTPS URL.")
+        if not _origin_allowed(current_url, allowed_origins):
+          raise HTTPException(403, "Device asset redirect left the reviewed hosts.")
         continue
 
       content_encoding = upstream.headers.get("content-encoding", "identity")
@@ -171,7 +208,7 @@ async def relay_device_asset_range(
   before retaining each chunk in browser Cache Storage.
   """
   app = live_app_or_404(db, app_id)
-  declaration = _device_asset_declaration(app)
+  declaration, allowed_origins = _device_asset_grant(app)
   limits = declaration.get("limits") or {}
   max_asset_bytes = int(limits.get("max_asset_bytes") or 0)
   max_chunk_bytes = int(limits.get("max_chunk_bytes") or 0)
@@ -179,9 +216,13 @@ async def relay_device_asset_range(
     raise HTTPException(413, "Requested device asset range exceeds its reviewed limit.")
   if not _is_https_device_asset_url(url):
     raise HTTPException(400, "Device assets require a public HTTPS URL.")
+  if not _origin_allowed(url, allowed_origins):
+    raise HTTPException(403, "This asset host was not reviewed for this app.")
   db.close()
 
-  client, upstream, total_bytes = await _open_device_asset_range(url, offset, length)
+  client, upstream, total_bytes = await _open_device_asset_range(
+    url, offset, length, allowed_origins,
+  )
   if total_bytes is not None and total_bytes > max_asset_bytes:
     await upstream.aclose()
     await client.aclose()

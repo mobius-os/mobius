@@ -101,6 +101,37 @@ test('device package validation applies reviewed package and chunk limits', () =
   )
 })
 
+test('device package urls must come from the reviewed origins', () => {
+  const reviewed = { ...DECLARATION, origins: ['https://assets.example', 'https://cdn.example:8443'] }
+  assert.doesNotThrow(() => normalizeDeviceAssetPackage(packageInput(), reviewed))
+
+  for (const url of [
+    'https://attacker.example/c?d=secret',
+    'https://assets.example.attacker.example/model.bin',
+    'https://assets.example:8443/model.bin',
+    'https://cdn.example/model.bin',
+  ]) {
+    const input = packageInput()
+    input.package.assets[0].url = url
+    assert.throws(
+      () => normalizeDeviceAssetPackage(input, reviewed),
+      (error) => error.code === 'invalid_request' && /reviewed origins/.test(error.message),
+      url,
+    )
+  }
+
+  const nonDefaultPort = packageInput()
+  nonDefaultPort.package.assets[0].url = 'https://CDN.example:8443/model.bin'
+  assert.doesNotThrow(() => normalizeDeviceAssetPackage(nonDefaultPort, reviewed))
+})
+
+test('an app with an empty reviewed origin list can download nothing', () => {
+  assert.throws(
+    () => normalizeDeviceAssetPackage(packageInput(), { ...DECLARATION, origins: [] }),
+    (error) => error.code === 'invalid_request',
+  )
+})
+
 test('status does not create browser storage before an explicit install', async () => {
   const cacheStorage = new MemoryCacheStorage()
   const provider = createDeviceAssetCacheProvider({

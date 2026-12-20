@@ -8,6 +8,7 @@ import {
   publicSpeechEngine,
   publicSpeechModel,
   resetClonedSpeechProfiles,
+  SPEECH_MODEL_ORIGINS,
   SPEECH_MODEL_PARTITION,
   SPEECH_MODEL_STORAGE_LIMITS,
   speechEngine,
@@ -64,7 +65,7 @@ function invokeAssetOperation({
   const result = new Promise((resolve, reject) => {
     control = provider.open({
       input: { operation, package: pkg },
-      declaration,
+      declaration: { ...declaration, origins: SPEECH_MODEL_ORIGINS },
       channel: {
         ready() {},
         event(name, value) {

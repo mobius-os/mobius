@@ -45,6 +45,20 @@ function reviewedLimits(declaration) {
   }
 }
 
+// The server fetches each file for the shell, so an app may only name hosts its
+// reviewed `origins` list. A contract stored before the list existed carries
+// none; the relay applies its own rule to that app (its reviewed
+// `network.direct` sites), so this early check defers to it.
+function assertReviewedOrigin(source, declaration, id) {
+  const origins = declaration?.origins
+  if (!Array.isArray(origins) || origins.includes(source.origin)) return
+  throw capabilityError(
+    'invalid_request',
+    `Asset \`${id}\` comes from ${source.origin}, which this app's reviewed origins do not name.`,
+    'TypeError',
+  )
+}
+
 export function normalizeDeviceAssetPackage(input, declaration) {
   if (!input?.package || typeof input.package !== 'object'
     || Array.isArray(input.package)) {
@@ -84,6 +98,7 @@ export function normalizeDeviceAssetPackage(input, declaration) {
         'TypeError',
       )
     }
+    assertReviewedOrigin(source, declaration, id)
     const bytes = assertInteger(asset.bytes, `Asset \`${id}\` size`, {
       min: 1,
       max: limits.maxAssetBytes,
