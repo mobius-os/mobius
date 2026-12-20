@@ -139,6 +139,25 @@ def test_overlap_goes_to_an_update_agent_on_a_frozen_copy(world):
   assert result.pending["stage"] == "agent"
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_overlap_distinguishes_a_failed_start_from_an_existing_resolver(world, monkeypatch, created):
+  state, calls = world
+  state["preview"] = _preview(conflict_paths=["backend/app/main.py"])
+
+  async def resolver(db, **kwargs):
+    return {"chat_id": "resolver-chat", "created": created, "started": False}
+
+  monkeypatch.setattr(runner.platform_update, "create_platform_conflict_resolver_chat", resolver)
+  result = _run()
+
+  assert calls == [("park", PLAN)]
+  assert result.target_sha == PLAN["target_sha"] and result.chat_id == "resolver-chat"
+  if created:
+    assert result.outcome == "needs_help" and result.pending is None
+  else:
+    assert result.outcome == "agent_fixing" and result.pending["stage"] == "agent"
+
+
 def test_failed_checks_are_reported_and_nothing_waits(world):
   state, _ = world
   state["apply"] = {"state": "rolled_back", "error": "import probe failed"}
