@@ -125,6 +125,23 @@ def test_a_direct_edit_is_recorded_within_a_second_while_others_saves_stay_their
   assert _direct_changes(db, shared["project"]) == ["story.md"]
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_same_size_edit_with_preserved_mtime_is_recorded_once(db, shared, replace):
+  target = _root(db, shared["project"]) / "notes.txt"
+  watch = _watched(db, shared["project"])
+  before = target.stat()
+  changed = target.with_suffix(".tmp") if replace else target
+  changed.write_bytes(b"ONE\ntwo\nthree\n")
+  os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+  if replace:
+    changed.replace(target)
+  assert target.stat().st_size == before.st_size
+  assert target.stat().st_mtime_ns == before.st_mtime_ns
+  assert _scan(watch) == 1
+  assert _scan(watch) == 0
+  assert _direct_changes(db, shared["project"]) == ["notes.txt"]
+
+
 def test_without_file_events_a_direct_edit_is_recorded_once_it_settles(client, auth, db, shared):
   """The fallback rescans: a change seen once may still be being written,
   so it is recorded when the next scan finds it unchanged."""
@@ -192,6 +209,22 @@ def test_a_missing_project_folder_is_never_read_as_every_file_deleted(client, au
   assert _scan(watch) == 0
   assert _direct_changes(db, shared["project"]) == []
   assert (root / "notes.txt").exists() and (root / "src/app.js").exists()
+
+
+@pytest.mark.parametrize(("rule", "nested_ignored"), [
+  ("/scratch/", False),
+  ("scratch/\n!/scratch/", True),
+])
+def test_root_folder_rules_do_not_change_nested_folders(tmp_path, rule, nested_ignored):
+  from app import project_scan
+  for folder in ("scratch", "docs/scratch"):
+    (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / folder / "note.txt").write_text("note")
+  rules = project_scan.IgnoreRules(rule)
+  files = project_scan.scan(tmp_path, rules).files
+  assert ("scratch/note.txt" in files) == nested_ignored
+  assert ("docs/scratch/note.txt" not in files) == nested_ignored
+  assert not rules.ignores("scratch")  # a file, not a folder
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a folder whatever its mode")
@@ -378,6 +411,21 @@ def test_a_partial_scan_records_no_removal_and_says_so_once(client, auth, db, sh
     assert _scan(watch) == 0
   assert len([r for r in caplog.records if "not recorded" in r.getMessage()]) == 1
   assert _direct_changes(db, shared["project"]) == []
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+def test_partial_scans_do_not_accumulate_old_revisions(tmp_path, monkeypatch, limit):
+  from app import project_scan
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", limit)
+  cache = project_scan.RevisionCache()
+  for batch in range(4):
+    # A growing tree with different paths at the front of each capped walk.
+    for index in range(limit + 1):
+      (tmp_path / f"{9 - batch}-{index}.txt").write_text("new")
+    result = project_scan.scan(tmp_path, cache=cache)
+    assert not result.complete and len(result.files) == limit
+    assert not result.gone("9-0.txt")
+    assert len(cache._known) <= limit
 
 
 def test_a_direct_edit_reaches_the_owners_open_views_at_once(client, auth, db, shared, monkeypatch):

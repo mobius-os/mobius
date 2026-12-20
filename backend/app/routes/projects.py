@@ -60,7 +60,9 @@ from app.deps import (
   resolve_project_principal,
 )
 from app.path_utils import validate_path_within_base
-from app.storage_io import make_parent_folders, require_parent_folders
+from app.storage_io import (
+  make_parent_folders, require_existing_parent_folder, require_parent_folders, require_same_source,
+)
 from app.streaming import AnchoredFileResponse
 from app.project_activity import append_project_change, project_change_view
 from app.project_templates import LINKED_APP_GUIDANCE, linked_app_id
@@ -382,6 +384,12 @@ class PathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # False refuses a destination folder that is not there (409
+  # ``parent_folder_missing``) instead of creating it.
+  create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ArtifactCreate(BaseModel):
@@ -3466,7 +3474,8 @@ async def move_project_path(
 
   Both endpoints resolve through ``_resolve_project_path`` (confinement +
   symlink rejection). The guards refuse moving the root, a missing source, an
-  occupied destination, a folder into its own descendant, and any move touching
+  occupied destination, a folder into its own descendant, a missing destination
+  folder when ``create_parents`` is false, and any move touching
   the reserved ``artifacts/`` build-output area (managed by the artifact
   registry, not hand-moves). An ``os.replace`` failure maps to 409, never 500.
   """
@@ -3480,6 +3489,7 @@ async def move_project_path(
   if _within_artifacts(root, source) or _within_artifacts(root, dest):
     raise HTTPException(409, "The artifacts area is managed by builds.")
   async with fs_locks.source_dir_lock(str(root)):
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
@@ -3487,7 +3497,10 @@ async def move_project_path(
     with _storage_refusals(), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):
-      make_parent_folders(dest)
+      if body.create_parents:
+        make_parent_folders(dest)
+      else:
+        require_existing_parent_folder(dest, source=source)
       try:
         os.replace(source, dest)
       except OSError as exc:

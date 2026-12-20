@@ -202,9 +202,11 @@ def resolve_artifact_type(project, builder: str) -> dict[str, Any] | None:
 def output_entry(artifact_type: dict[str, Any], source: str) -> str | None:
   """Render and confine one provider-declared output entry template."""
   source_path = Path(source.lstrip("/"))
-  rendered = str(artifact_type.get("output") or "").replace(
-    "{source}", source_path.as_posix(),
-  ).replace("{stem}", source_path.stem)
+  values = {"{source}": source_path.as_posix(), "{stem}": source_path.stem}
+  # Expand the template once: a literal token in the filename is just text.
+  rendered = re.sub(
+    r"\{(?:source|stem)\}", lambda m: values[m[0]], str(artifact_type.get("output") or ""),
+  )
   candidate = Path(rendered)
   if (
     not rendered
@@ -469,7 +471,7 @@ def start_build(project_id: str, artifact_id: str) -> asyncio.Task:
 
 def _write_status(
   project_id: str, artifact_id: str, *, status: str, duration_ms: int | None,
-  built_fingerprint: str | None = None,
+  built_fingerprint: str | None = None, output_rel: str | None = None,
 ) -> None:
   """Read-update-commit one artifact's status on ``Project.artifacts_json``.
 
@@ -499,6 +501,10 @@ def _write_status(
         if duration_ms is not None:
           entry["duration_ms"] = duration_ms
         if status == "ok":
+          # Refresh the entry path with the published output, including
+          # results registered with a previously misrendered filename.
+          if output_rel is not None:
+            entry["output_rel"] = output_rel
           # Only a successful build says what its output was made from.
           if built_fingerprint is None:
             entry.pop("built_fingerprint", None)
@@ -1144,6 +1150,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     _write_status(
       project_id, artifact_id, status=status, duration_ms=duration_ms,
       built_fingerprint=built_fingerprint,
+      output_rel=default_output_rel(artifact_id, source, artifact_type) if status == "ok" else None,
     )
   _publish_build_event(project_id, artifact_id, status)
 

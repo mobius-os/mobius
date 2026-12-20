@@ -194,13 +194,24 @@ def keep_file(project_id: str, target: Path) -> str | None:
   try:
     if target.is_symlink() or not target.is_file():
       return None
-    if not keeps_file_of(target.stat().st_size):
+    size = target.stat().st_size
+    if not keeps_file_of(size):
       return workspace_files.file_revision(target)
-    content = target.read_bytes()
+    with target.open("rb") as source:
+      # A direct writer can grow the file after the size check. Hash
+      # the rest on the same handle without buffering the whole file.
+      content = source.read(size + 1)
+      if len(content) > size:
+        extra = source.read(MAX_VERSION_BYTES - size)
+        if len(content) + len(extra) > MAX_VERSION_BYTES:
+          digest = hashlib.sha256(content)
+          digest.update(extra)
+          for chunk in iter(lambda: source.read(128 * 1024), b""):
+            digest.update(chunk)
+          return digest.hexdigest()
+        content += extra
   except OSError:
     return None
-  if len(content) > MAX_VERSION_BYTES:
-    return revision_of(content)
   return keep(project_id, content)
 
 
@@ -410,6 +421,18 @@ def _remove(blob: Path) -> None:
   blob.unlink()
 
 
+def _past_grace(project_dir: Path, cutoff: float) -> bool:
+  """Only remove a deleted project after checking every kept file."""
+  def unreadable(error: OSError) -> None:
+    raise error
+
+  for folder, _, names in os.walk(project_dir, onerror=unreadable):
+    for name in names:
+      if name != LOCK_NAME and (Path(folder) / name).stat().st_mtime >= cutoff:
+        return False
+  return True
+
+
 def sweep(*, now: float | None = None) -> SweepResult:
   """Remove blobs no retained record names and nobody kept recently, and
   large originals kept longer ago than the grace."""
@@ -431,10 +454,12 @@ def sweep(*, now: float | None = None) -> SweepResult:
         exists = db.get(models.Project, project_id) is not None
         referenced = referenced_revisions(db, project_id) if exists else set()
       if not exists:
-        blobs = [p for p in project_dir.rglob("*") if p.is_file() and p.name != LOCK_NAME]
-        if max((p.stat().st_mtime for p in blobs), default=0.0) < cutoff:
-          shutil.rmtree(project_dir, ignore_errors=True)
-          removed_projects += 1
+        try:
+          if _past_grace(project_dir, cutoff):
+            shutil.rmtree(project_dir)
+            removed_projects += 1
+        except OSError:
+          log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
       for blob in project_dir.glob("*/*"):
         if blob.parent.name == ORIGINALS_DIRNAME:

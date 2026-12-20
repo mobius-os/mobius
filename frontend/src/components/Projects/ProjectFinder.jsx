@@ -89,6 +89,13 @@ function readDiffLayout() {
   try { return localStorage.getItem(DIFF_LAYOUT_KEY) === 'unified' ? 'unified' : 'split' } catch { return 'split' }
 }
 
+// Saved changes read as chosen here; until then a narrow Finder (a phone),
+// where two columns would cut off the new text, reads them inline, and a
+// wide one as last remembered.
+export function diffLayoutFor({ chosen, remembered, narrow }) {
+  return chosen ?? (narrow ? 'unified' : remembered)
+}
+
 const HLJS_LANG = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
   ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', bash: 'bash',
@@ -323,9 +330,10 @@ export default function ProjectFinder({
   const [discardBusy, setDiscardBusy] = useState(false)
   const [discardError, setDiscardError] = useState('')
   // Saved changes read side by side or inline; the choice is remembered.
-  const [diffLayout, setDiffLayoutState] = useState(readDiffLayout)
+  const [rememberedDiffLayout] = useState(readDiffLayout)
+  const [chosenDiffLayout, setChosenDiffLayout] = useState(null)
   const setDiffLayout = layout => {
-    setDiffLayoutState(layout)
+    setChosenDiffLayout(layout)
     try { localStorage.setItem(DIFF_LAYOUT_KEY, layout) } catch { /* the choice lasts this visit */ }
   }
   const [versionBusy, setVersionBusy] = useState(false)
@@ -529,6 +537,17 @@ export default function ProjectFinder({
   // only. It never replaces a selection or a draft, and the narrow layout keeps
   // its file list because it has no empty pane to fill.
   const finderRef = useRef(null)
+  // Narrower than the wide layout (a phone, or a narrow pane): long lines
+  // wrap in the editor and saved changes read inline.
+  const [narrow, setNarrow] = useState(false)
+  useEffect(() => {
+    const node = finderRef.current
+    if (!node || typeof ResizeObserver !== 'function') return undefined
+    const observer = new ResizeObserver(() => setNarrow(node.clientWidth < dpx(FINDER_WIDE_MIN_PX)))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  const diffLayout = diffLayoutFor({ chosen: chosenDiffLayout, remembered: rememberedDiffLayout, narrow })
   useEffect(() => {
     if (!entryFile?.path) return undefined
     const frame = requestAnimationFrame(() => {
@@ -1163,18 +1182,25 @@ export default function ProjectFinder({
   }
 
   // Rename + move both go through POST /{id}/move — rename keeps the parent dir,
-  // move retargets it. `to` is the full destination path.
-  async function moveEntry(from, to) {
+  // move retargets it. `to` is the full destination path. With
+  // createFolders false a destination folder that is not there is refused, not
+  // made, and answered { folderMissing, source } so the caller can ask first;
+  // passing that `source` back as expectSource moves only the item asked
+  // about, and refuses (nothing moved) if another is at `from` by then.
+  async function moveEntry(from, to, { createFolders = true, expectSource } = {}) {
     const target = String(to || '').trim()
     if (!target || target === from) return true
     setBusy(true); setError('')
     try {
-      await jsonOrThrow(await source.move({ from_path: from, to_path: target }), 'Move failed:')
+      await jsonOrThrow(await source.move({
+        from_path: from, to_path: target, create_parents: createFolders, expect_source: expectSource,
+      }), 'Move failed:')
       followMove(from, target)
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
       return true
     } catch (cause) {
+      if (cause?.code === 'parent_folder_missing') return { folderMissing: true, source: cause.detail?.source ?? undefined }
       setError(cause?.message || 'Could not move that.')
       return false
     } finally { setBusy(false) }
@@ -1396,7 +1422,7 @@ export default function ProjectFinder({
             excludedBuilders,
             onOpen: path => openFileAt(path),
             onRename: (entry, next) => moveEntry(entry.path, joinPath(parentPath(entry.path), next)),
-            onMove: (entry, toDir) => moveEntry(entry.path, joinPath(toDir, entry.name)),
+            onMove: (entry, toDir, options) => moveEntry(entry.path, joinPath(toDir, entry.name), options),
             onDownload: path => downloadFile(path),
             onDelete: (path, entry) => deleteEntry(path, entry),
             onBuildAs: onBuildFile ? (path, type) => onBuildFile(path, type.id) : null,
@@ -1425,7 +1451,7 @@ export default function ProjectFinder({
                 <button type="button" className="project-icon-button project-finder__pane-back" aria-label="Back to files" onClick={closeFileView}><ArrowLeft size={18} /></button>
                 <div className="project-finder__pane-title">
                   <strong>{selectedName}</strong>
-                  <small>{selected}</small>
+                  {selected !== selectedName && <small>{selected}</small>}
                 </div>
                 {gitDiff?.available && gitDiff.status !== 'clean' && <ChangeLineCounts {...countedLines({ available: true, additions: gitDiff.additions, deletions: gitDiff.deletions })} />}
                 <div className="project-finder__pane-actions">
@@ -1524,7 +1550,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Markdown editor">
                         <span>Markdown</span>
-                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} spellCheck onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} narrow={narrow} label={`Edit ${selected}`} value={content} spellCheck onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live reading preview">
                         <span>Reading view</span>
@@ -1537,7 +1563,7 @@ export default function ProjectFinder({
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
                         <span>Source</span>
-                        <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                        <CodeEditor key={selected} ext={extensionOf(selected)} narrow={narrow} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                       </section>
                       <section className="project-finder__live-preview" aria-label="Live preview">
                         <span>Live preview</span>
@@ -1554,7 +1580,7 @@ export default function ProjectFinder({
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
                     </div>
                   ) : editing && !windowed ? (
-                    <CodeEditor key={selected} ext={extensionOf(selected)} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
+                    <CodeEditor key={selected} ext={extensionOf(selected)} narrow={narrow} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                   ) : (
                     <div className="project-finder__code">
                       <p className="project-source-editor__scroll-hint">Scroll sideways to see long lines</p>

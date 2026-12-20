@@ -7,6 +7,7 @@ import { del as idbDel } from 'idb-keyval'
 import * as setupSession from '../lib/setupSession.js'
 import { clearLatchedTokens } from '../lib/appToken.js'
 import { clearAppNavLocations } from '../lib/appNavLocationStore.js'
+import { clearProjectOpenTabs } from '../lib/projectOpenTabs.js'
 import { clearOwnerDraftStorage } from '../lib/ownerDraftStorage.js'
 import { clearReadingPositions } from '../components/ChatView/scroll/readingPositions.js'
 import { clearDurableComposerDrafts } from '../components/ChatView/composerDraft.js'
@@ -294,8 +295,10 @@ function clearOwnerClientState({ preserveChatOutbox }) {
   // harmless shell preferences, they must not survive logout/token expiry and
   // appear in a later owner's session on the same browser.
   clearOwnerDraftStorage()
-  // Where each app was (a search query, an open item) is owner app data too.
+  // Where each app was (a search query, an open item) is owner app data too,
+  // and so are the files and chats each project had open.
   clearAppNavLocations()
+  clearProjectOpenTabs()
   // Media token cache is per-owner (tokens carry the owner's epoch). Clear
   // on logout so a new session doesn't inherit stale media tokens.
   try {
@@ -1362,9 +1365,9 @@ export const api = {
       `/apps/${encodeURIComponent(appId)}/source/file?path=${encodeURIComponent(path)}`,
       { method: 'DELETE' },
     ),
-    moveSourcePath: (appId, { from_path, to_path }) => apiFetch(
+    moveSourcePath: (appId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/apps/${encodeURIComponent(appId)}/source/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     applySource: payload => apiFetch('/apps/apply', {
       method: 'POST', body: JSON.stringify(payload),
@@ -1706,9 +1709,13 @@ export const api = {
     // Rename or move a file/dir within the project tree. The backend confines
     // both paths, rejects symlink escape / dst-exists / into-descendant, and
     // maps an os.replace failure to a 4xx rather than a 500 (see the build spec).
-    move: (projectId, { from_path, to_path }) => apiFetch(
+    // create_parents: false refuses a missing destination folder
+    // (409 parent_folder_missing, naming the item as `source`) instead of
+    // creating it; a confirmed retry sends that back as expect_source, so only
+    // the same item moves (409 source_changed otherwise).
+    move: (projectId, { from_path, to_path, create_parents, expect_source }) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/move`,
-      { method: 'POST', body: JSON.stringify({ from_path, to_path }) },
+      { method: 'POST', body: JSON.stringify({ from_path, to_path, create_parents, expect_source }) },
     ),
     // ── Artifacts (buildable outputs: website / latex) ───────────────────────
     artifacts: (projectId, { signal } = {}) => apiFetch(

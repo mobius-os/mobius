@@ -81,7 +81,7 @@ test('search reads line-oriented data and notebooks; they read as code with line
   assert.ok(CODE_EXTS.has('jsonl'))
 })
 
-test('Move… names the item, and an empty destination is the top level', () => {
+test('Move… names the item it moves', () => {
   const markup = renderToStaticMarkup(React.createElement(ProjectNameRow, {
     label: 'Move notes.md to folder', value: '', placeholder: 'the top level', submitLabel: 'Move',
     allowEmpty: true, prefix: 'notes.md to', onChange() {}, onSubmit() {}, onCancel() {},

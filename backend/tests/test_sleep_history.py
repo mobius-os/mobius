@@ -92,13 +92,21 @@ def test_a_failed_write_is_reported_not_raised(tmp_path):
 
 
 def test_the_last_recorded_state_is_the_newest_line_or_nothing(tmp_path):
-  assert last_recorded_state(tmp_path) is None
+  now = utc(2026, 12, 8, 2)
+  assert last_recorded_state(tmp_path, now) is None
 
   record_transition(tmp_path, line(utc(2026, 12, 8, 1), True, False))
   record_transition(tmp_path, line(utc(2026, 12, 8, 2), False, True))
 
-  assert last_recorded_state(tmp_path) == (False, True)
+  assert last_recorded_state(tmp_path, now) == (False, True)
   assert transitions_path(tmp_path).name == "sleep-transitions.jsonl"
+
+
+def test_restart_matches_record_precision_and_keeps_last_tie(tmp_path):
+  now = utc(2026, 12, 8, 2).replace(microsecond=89000)
+  record_transition(tmp_path, transition_record(verdict(True, True), now))
+  record_transition(tmp_path, transition_record(verdict(False, False), now))
+  assert last_recorded_state(tmp_path, now) == (False, False)
 
 
 # --- the summary ---
