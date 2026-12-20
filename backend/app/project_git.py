@@ -1115,7 +1115,8 @@ def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dic
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
   )
   by_path = {}
-  for record in output.split(b"\0"):
+  # Only NUL-terminated paths are complete; a prefix can name another file.
+  for record in output.split(b"\0")[:-1]:
     fields = record.split(b"\t", 2)
     if len(fields) != 3:
       continue

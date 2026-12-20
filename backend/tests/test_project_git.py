@@ -631,6 +631,31 @@ def test_new_file_stat_reads_are_bounded_and_report_partial_counts(tmp_path, mon
   assert project_git.project_status(tmp_path)['line_stats']['truncated'] is True
 
 
+def test_numstat_ignores_a_truncated_path_matching_another_file(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  for name in ("notes", "notes.md"):
+    (tmp_path / name).write_text("old\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  (tmp_path / "notes").write_text("one\n")
+  (tmp_path / "notes.md").write_text("two\nthree\n")
+
+  run_git = project_git._run_git
+
+  def bounded(cwd, *args, **kwargs):
+    if "--numstat" in args:
+      kwargs["limit"] = len(b"1\t1\tnotes\0" b"2\t1\tnotes")
+    return run_git(cwd, *args, **kwargs)
+
+  monkeypatch.setattr(project_git, "_run_git", bounded)
+  status = project_git.project_status(tmp_path)
+  assert status["line_stats"]["truncated"]
+  assert status["line_stats"]["additions"] == 1
+  changes = {row["path"]: row for row in status["changes"]}
+  assert changes["notes"]["additions"] == 1
+  assert "additions" not in changes["notes.md"]
+
+
 def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, monkeypatch):
   _git(tmp_path, "init", "-b", "main")
   earlier = tmp_path / "ahead.txt"
