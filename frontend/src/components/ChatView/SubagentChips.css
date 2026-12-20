@@ -54,12 +54,12 @@
   background: var(--muted); /* CONTRACT: calm, in-progress — motion lives on the label, not here */
 }
 .chat__subagent-dot--done {
-  color: var(--green);
-  background: var(--green); /* CONTRACT: settled OK */
+  color: var(--m-dot-green, var(--green));
+  background: currentColor; /* CONTRACT: settled OK (marker role: 3:1 on a light page too) */
 }
 .chat__subagent-dot--failed {
-  color: var(--danger);
-  background: var(--danger); /* CONTRACT: vivid danger — the helper failed or was stopped */
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor; /* CONTRACT: vivid danger — the helper failed or was stopped */
 }
 
 .chat__subagent-body {

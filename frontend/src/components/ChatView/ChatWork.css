@@ -57,8 +57,8 @@
 }
 
 .composer-popover__artifact-tile-dot::after {
-  color: var(--accent);
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
 }
 
 .composer-popover__section--artifacts .icon-strip__icon {
@@ -71,8 +71,8 @@
   height: 8px;
   margin-right: 6px;
   border-radius: 50%;
-  color: var(--accent);
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
   box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
