@@ -108,6 +108,28 @@ def test_cancelling_frees_a_cap_slot():
 # --- Helper: list_due --------------------------------------------------
 
 
+@pytest.mark.parametrize("bad", [
+  {"due_at": "later"}, {"due_at": None}, {"due_at": True}, {"note": None},
+  {"chat_id": []}, {"created_at": {}},
+])
+def test_unusable_pending_record_does_not_block_other_checkins(bad):
+  valid = self_reminders.enqueue("a", "ready", due_at=2, now=0)
+  with self_reminders._store_path().open("a") as f:
+    f.write(json.dumps({**valid, "id": "bad", **bad}) + "\n")
+
+  assert self_reminders.list_due(now=3) == [valid]
+  assert self_reminders.list_pending() == [valid]
+  assert self_reminders.count_pending("a") == 1
+
+
+def test_incomplete_latest_record_does_not_revive_a_previous_note():
+  reminder = self_reminders.enqueue("a", "old", due_at=2, now=0)
+  with self_reminders._store_path().open("a") as f:
+    f.write(json.dumps({"id": reminder["id"], "status": "pending", "chat_id": "a"}) + "\n")
+  assert self_reminders.list_due(now=3) == []
+  assert self_reminders.count_pending("a") == 0
+
+
 def test_list_due_returns_only_ripe_pending_oldest_first():
   self_reminders.enqueue("c", "soon", due_at=1100, now=1000)
   self_reminders.enqueue("c", "later", due_at=5000, now=1000)
