@@ -125,6 +125,23 @@ def test_a_direct_edit_is_recorded_within_a_second_while_others_saves_stay_their
   assert _direct_changes(db, shared["project"]) == ["story.md"]
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_same_size_edit_with_preserved_mtime_is_recorded_once(db, shared, replace):
+  target = _root(db, shared["project"]) / "notes.txt"
+  watch = _watched(db, shared["project"])
+  before = target.stat()
+  changed = target.with_suffix(".tmp") if replace else target
+  changed.write_bytes(b"ONE\ntwo\nthree\n")
+  os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
+  if replace:
+    changed.replace(target)
+  assert target.stat().st_size == before.st_size
+  assert target.stat().st_mtime_ns == before.st_mtime_ns
+  assert _scan(watch) == 1
+  assert _scan(watch) == 0
+  assert _direct_changes(db, shared["project"]) == ["notes.txt"]
+
+
 def test_without_file_events_a_direct_edit_is_recorded_once_it_settles(client, auth, db, shared):
   """The fallback rescans: a change seen once may still be being written,
   so it is recorded when the next scan finds it unchanged."""
