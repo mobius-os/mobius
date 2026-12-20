@@ -100,6 +100,21 @@ test('copying settings saves provider and model and hands the reply to the cache
   assert.equal(saved[0].reply.agent_settings_json.model, 'claude-haiku-5-5')
 })
 
+test('copying an app model requires its saved installation even from a legacy cache', async () => {
+  for (const installation of ['original', undefined]) {
+    const requests = []
+    const result = await copyChatSettings({
+      updateChat: async (_, body) => {
+        requests.push(body)
+        return new Response(null, { status: 409 })
+      },
+      notify: () => {},
+    }, 'new-chat', { provider: 'app-7', installation, agentSettings: { model: 'base' } })
+    assert.equal(requests[0].expected_model_installation, installation ?? null)
+    assert.equal(result.ok, false)
+  }
+})
+
 test('a failed settings copy is reported so the first message is not sent', async () => {
   const notices = []
   const rejected = await copyChatSettings({
