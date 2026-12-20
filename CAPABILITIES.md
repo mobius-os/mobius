@@ -114,8 +114,13 @@ Without a package, the scope is one installation, not its reusable row number
 or slug. Pending questions and answers always belong to one installation.
 Restoring from trash preserves it; purging and installing again does not.
 
-Before asking for Pay in either mode, an unpackaged app needs the wallet's
-by-key lookup to rule out a charge under its old numeric scope. If one exists,
+When a package ID is assigned to an existing installation, retries check
+the package key first and then that installation's earlier key. A matching
+payment is read back, not bought again. A pending question or already
+confirmed charge keeps its original key.
+Before a new Pay in either mode, including packaged apps, the wallet's
+by-key lookup must rule out a charge under the old numeric scope. This
+check precedes a missing-listing or changed-price refusal. A numeric match returns
 409 `legacy_payment_unverified` gives no receipt and starts no second payment:
 stop and check the wallet, do not rotate the key. If the lookup is unavailable
 (including an older service without it), the outcome remains unknown. Missing

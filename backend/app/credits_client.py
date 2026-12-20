@@ -517,9 +517,12 @@ def prices(seller: str, app: str | None = None) -> dict:
   return _prices(seller, app, _paired())
 
 
-def prices_for_confirmation(seller: str, app: str) -> tuple[dict, str]:
+def prices_for_confirmation(seller: str, app: str, *, pairing: str | None = None,
+                            legacy_key: str | None = None) -> tuple[dict, str]:
   """Return the prices and the pairing that supplied them, from one snapshot."""
-  credentials = _paired()
+  credentials = _payment_credentials(pairing)
+  if legacy_key is not None:
+    _check_legacy_payment(credentials, legacy_key)
   return _prices(seller, app, credentials), credentials["pairing"]
 
 
@@ -615,9 +618,10 @@ def _authority(credentials: dict) -> str:
   return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
-def listing_for_pay(listing_id: str, app: str, action: str) -> tuple[dict, StableListing]:
+def listing_for_pay(listing_id: str, app: str, action: str, *,
+                    pairing: str | None) -> tuple[dict, StableListing]:
   """The listing a payment names, checked to be the app and action asked for."""
-  credentials = _paired()
+  credentials = _payment_credentials(pairing)
   row = _call("GET", f"v2/listings/{_path_piece(listing_id, _UUID)}", credentials)
   seller_ref, seller, currency = row.get("seller_ref"), row.get("seller"), row.get("currency")
   if (
@@ -683,14 +687,12 @@ def _payment_credentials(pairing: str | None) -> dict:
   return credentials
 
 
-def check_legacy_payment(app_id: int, idempotency_key: str, pairing: str) -> None:
+def _check_legacy_payment(credentials: dict, old_key: str) -> None:
   """Only an explicit miss permits a new Pay under the installation key.
 
   Old local charges used a reusable row number. A match cannot prove which
   installation paid: never return its receipt or invite a second purchase.
   """
-  credentials = _payment_credentials(pairing)
-  old_key = app_scoped_key(f"app:{app_id}", idempotency_key)
   try:
     _call("GET", f"{_BOOKED_CHARGE_PATH}{old_key}", credentials)
   except CreditsUnavailable as error:
@@ -702,35 +704,39 @@ def check_legacy_payment(app_id: int, idempotency_key: str, pairing: str) -> Non
     status=409, code="legacy_payment_unverified")
 
 
-def booked_charge(scoped_key: str, app: str, action: str, *,
-                  listing_id: str | None, seller: str, pairing: str | None) -> dict | None:
-  """The charge this owner already booked under ``scoped_key``, read back, or
-  None when nothing is booked under it.
+def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str, *,
+                  listing_id: str | None, seller: str, pairing: str | None,
+                  read_only: bool) -> tuple[dict | None, str]:
+  """Recover an attributable booking or clear a new quote on this same wallet.
 
-  ``GET v2/charges/by-key/{key}`` reads the booking in any checkout phase and
-  moves nothing, so a retry whose answer was lost learns it was paid without
-  sending a charge, after a restart forgot the owner's Pay or after the cutover
-  to listing-bound Pay, and whether or not the listing is still for sale. The
-  booking must be for the same call: the same listing when ``listing_id`` is
-  given, otherwise the same handle, and the same app and action; another call
-  under the key is ``idempotency_conflict``, as the service answers a replay.
-  An older service without the route has nothing to replay and reads as
-  nothing booked. A reversed booking is ``charge_reversed``, never a paid
-  replay; a lookup that fails or answers unreadably, including a booking that
-  does not name its whole call, is ``charge_outcome_unknown``.
+  A package can be assigned to an existing installation. Try the package
+  first, then that installation, never a different installation's key.
+  A legacy row number can only block a purchase, not establish ownership.
   """
-  return _read_booking(_payment_credentials(pairing), scoped_key, app, action,
-                       listing_id=listing_id, seller=seller)
+  credentials = _payment_credentials(pairing)
+  for key in keys:
+    booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
+                           read_only=read_only)
+    if booked is not None:
+      return booked, credentials["pairing"]
+  _check_legacy_payment(credentials, legacy_key)
+  return None, credentials["pairing"]
 
 
 def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
-                  listing_id: str | None, seller: str, replay_id: str | None = None) -> dict | None:
+                  listing_id: str | None, seller: str, replay_id: str | None = None,
+                  read_only: bool = False) -> dict | None:
   """Validate the booking, including the exact charge when reconciling a POST replay."""
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", credentials)
   except CreditsUnavailable as error:
-    if error.code in ("charge_not_found", "lookup_unavailable"):
+    if error.code == "charge_not_found":
       return None
+    if error.code == "lookup_unavailable":
+      # A pre-cutover handle retry can never initiate a new payment.
+      if read_only:
+        return None
+      raise _charge_outcome_unknown() from error
     raise
 
   def field(name: str, pattern: re.Pattern[str]) -> str:

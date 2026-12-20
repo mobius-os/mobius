@@ -133,31 +133,33 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, seller: st
   """
   with _lock:
     _expire()
-    payment = _find(install_id, key)
-    if payment is not None and not payment.matches(
+    original = _find(install_id, key)
+    needs_quote = original is None or not original.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
       listing_id=listing_id,
-    ):
-      # The same key for a different payment: the owner never saw this one.
-      _payments.pop(payment.id, None)
-      payment = None
-    if payment is not None and payment.state == CONFIRMED:
-      return payment
-    raised = payment is None
-  if raised:
+    )
+    if not needs_quote and original.state == CONFIRMED:
+      return original
+    original_state = original.state if original else None
+  if needs_quote:
     try:
       quote = describe()
     except credits_client.CreditsUnavailable as error:
       raise credits_client.as_http(error) from error
     with _lock:
       payment = _find(install_id, key)
-      if payment is None:
-        if sum(p.install_id == install_id and p.state == WAITING for p in _payments.values()) \
+      # Replace only after a successful quote on the same wallet. A failed
+      # lookup or a concurrent owner answer must not erase the earlier Pay.
+      if payment is None or (payment is original and payment.state == original_state):
+        if sum(p.install_id == install_id and p.state == WAITING and p is not payment
+               for p in _payments.values()) \
             >= MAX_WAITING_PER_APP:
           raise HTTPException(429, {
             "code": "too_many_payments_waiting",
             "message": "This app already has payments waiting for you. Answer those first.",
           })
+        if payment is not None:
+          del _payments[payment.id]
         payment = Payment(id=secrets.token_hex(8), app_id=app_id, install_id=install_id,
                           app_name=app_name, key=key,
                           seller=seller, priced_app=priced_app, action=action,

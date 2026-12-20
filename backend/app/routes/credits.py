@@ -211,7 +211,8 @@ def charge_credits_for_call(
   if not app.install_id:
     raise HTTPException(503, {"code": "installation_unavailable",
                               "message": "The app's installation identity is unavailable."})
-  payer = f"package:{app.package_id}" if app.package_id else f"install:{app.install_id}"
+  installation = f"install:{app.install_id}"
+  payer = f"package:{app.package_id}" if app.package_id else installation
   # A payer may read its own charge; only an app that also manages the owner's
   # credits may read the owner's balance the service returns alongside it.
   manages = app_manages_credits(app)
@@ -219,27 +220,6 @@ def charge_credits_for_call(
   stable = credits_client.listing_binding_enabled()
   terms = dict(seller="" if stable else body.seller, priced_app=body.app, action=body.action,
                max_price_micro=body.max_price_micro, listing_id=body.listing_id)
-  held = credits_confirmations.held(app.install_id, key) if stable else None
-  if stable and (body.listing_id is None or held is None or not held.matches(**terms)):
-    # A charge already booked under this key is read back, never quoted again:
-    # the owner's Pay lives in memory and a restart forgets it, and the listing
-    # may since have been withdrawn or repriced. Only a real miss goes on to the
-    # quote, the grant and Pay.
-    if held and held.state == credits_confirmations.CONFIRMED:
-      _check_creator_grant(app, held)
-    try:
-      booked = credits_client.booked_charge(
-        key, body.app, body.action, listing_id=body.listing_id, seller=body.seller,
-        pairing=held.pairing if held else None)
-    except credits_client.CreditsUnavailable as error:
-      raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
-    if booked is not None:
-      return booked if manages else credits_client.payer_charge_view(booked)
-    if body.listing_id is None:
-      raise HTTPException(409, {
-        "code": "listing_required",
-        "message": "Choose a specific creator listing before Pay.",
-      })
   if not stable and body.listing_id is not None:
     raise HTTPException(409, {
       "code": "stable_listing_unavailable",
@@ -253,12 +233,44 @@ def charge_credits_for_call(
         "permission does not list it."
       ),
     })
+  legacy_key = credits_client.app_scoped_key(f"app:{app.id}", body.idempotency_key)
+  held = credits_confirmations.held(app.install_id, key)
+  keys = (key,)
+  if app.package_id:
+    local_key = credits_client.app_scoped_key(installation, body.idempotency_key)
+    keys = (key, local_key)
+    # A pending question, decline or Pay survives first package assignment.
+    # An in-flight charge must still retry under the key it was sent with.
+    if held is None:
+      held = credits_confirmations.held(app.install_id, local_key)
+      if held is not None:
+        payer, key = installation, local_key
+
+  pairing = held.pairing if held else None
+  recover = stable or bool(app.package_id)
+  read_only = stable and body.listing_id is None
+  if recover and (read_only or not held or key != keys[0] or not held.matches(**terms)):
+    if stable and held and held.state == credits_confirmations.CONFIRMED:
+      _check_creator_grant(app, held)
+    try:
+      booked, pairing = credits_client.booked_charge(
+        keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
+        seller=body.seller, pairing=pairing, read_only=read_only)
+    except credits_client.CreditsUnavailable as error:
+      raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
+    if booked is not None:
+      return booked if manages else credits_client.payer_charge_view(booked)
+    if read_only:
+      raise HTTPException(409, {
+        "code": "listing_required",
+        "message": "Choose a specific creator listing before Pay.",
+      })
   # Nothing is charged until the owner has seen this payment and pressed Pay.
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
     describe=lambda: _quote(body.seller, body.app, body.action, body.max_price_micro,
                             listing_id=body.listing_id, paying_app=app,
-                            idempotency_key=body.idempotency_key))
+                            pairing=pairing, legacy_key=None if recover else legacy_key))
   if stable:
     _check_creator_grant(app, payment)
   try:
@@ -296,7 +308,8 @@ def _creator_not_allowed() -> HTTPException:
 
 def _quote(seller: str, priced_app: str, action: str,
            max_price_micro: int, *, listing_id: str | None,
-           paying_app: models.App, idempotency_key: str) -> credits_confirmations.Quote:
+           paying_app: models.App, pairing: str | None,
+           legacy_key: str | None) -> credits_confirmations.Quote:
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
@@ -307,12 +320,13 @@ def _quote(seller: str, priced_app: str, action: str,
   """
   binding = None
   if listing_id is not None:
-    match, binding = credits_client.listing_for_pay(listing_id, priced_app, action)
+    match, binding = credits_client.listing_for_pay(listing_id, priced_app, action, pairing=pairing)
     if not stable_creator_can_be_paid(paying_app, binding.creator, priced_app):
       raise _creator_not_allowed()
     currency, pairing = binding.currency, binding.pairing
   else:
-    prices, pairing = credits_client.prices_for_confirmation(seller, priced_app)
+    prices, pairing = credits_client.prices_for_confirmation(
+      seller, priced_app, pairing=pairing, legacy_key=legacy_key)
     listed = prices.get("prices") or []
     match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
     currency = prices["currency"]
@@ -334,8 +348,6 @@ def _quote(seller: str, priced_app: str, action: str,
       "message": "The creator's price is higher than this app agreed to pay.",
       "price_micro": price_micro, "max_price_micro": max_price_micro,
     })
-  if not paying_app.package_id:
-    credits_client.check_legacy_payment(paying_app.id, idempotency_key, pairing)
   return credits_confirmations.Quote(
     description=str(match.get("description") or ""), price_micro=price_micro,
     currency=currency, pairing=pairing, binding=binding)
