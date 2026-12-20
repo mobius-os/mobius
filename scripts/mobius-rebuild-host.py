@@ -916,12 +916,43 @@ def restart_ledger(config_value: dict, cid: str, command: str,
     return result.returncode == 0
 
 
+def agent_root_disabled(cid: str) -> bool:
+    """Whether Docker says the container was created with MOBIUS_AGENT_SUDO=0.
+
+    Docker's own record is the only source the container's agent cannot write.
+    An unreadable record counts as disabled: the unprivileged drain below works
+    in either mode, so a failed read can only choose the safer command.
+    """
+    result = docker_command(
+        ["docker", "container", "inspect", "--format", "{{json .Config.Env}}", cid],
+        check=False, timeout=30,
+    )
+    if result.returncode != 0:
+        return True
+    try:
+        env = json.loads(result.stdout) or []
+    except ValueError:
+        return True
+    return "MOBIUS_AGENT_SUDO=0" in env
+
+
+def drain_command(cid: str, operation: str, root_disabled: bool) -> list[str]:
+    """The `docker exec` that asks the running server to drain its chats."""
+    if not root_disabled:
+        return ["docker", "exec", cid, "python3",
+                "/data/platform/backend/scripts/prepare-container-cutover.py", operation]
+    # /data/platform belongs to the agent user, so root must not import from it
+    # (a planted json.py there would run as root). The root-owned baked copy under
+    # -I needs no privilege: it only reads the mobius-owned service token.
+    return ["docker", "exec", "-u", "mobius", cid, "python3", "-I",
+            "/app/platform-baked/backend/scripts/prepare-container-cutover.py", operation]
+
+
 def request_drain(config_value: dict, operation: str, cid: str) -> None:
     if not restart_ledger(config_value, cid, "open-cutover", operation):
         raise RuntimeError("the running image does not support safe Host cutover")
     result = docker_command(
-        ["docker", "exec", cid, "python3",
-         "/data/platform/backend/scripts/prepare-container-cutover.py", operation],
+        drain_command(cid, operation, agent_root_disabled(cid)),
         check=False, timeout=90,
     )
     if result.returncode != 0:

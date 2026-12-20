@@ -1,7 +1,10 @@
 """The frozen loader admits only valid served privileged source."""
 
 import importlib.util
+import os
 from pathlib import Path
+
+import pytest
 
 
 LAUNCHER_PATH = (
@@ -12,6 +15,12 @@ SPEC = importlib.util.spec_from_file_location(
 )
 launcher = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launcher)
+
+
+@pytest.fixture(autouse=True)
+def _default_sudo_on(monkeypatch):
+  """Tests state the kill switch explicitly; never inherit the container's."""
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
 
 
 def _served_tree(tmp_path, monkeypatch, source: str | None):
@@ -148,3 +157,122 @@ def test_exec_uses_the_same_validated_served_path(tmp_path, monkeypatch):
 
   assert launcher.main(["launcher.py", "identity_broker"]) == 1
   assert invoked["argv"][-1] == str(target)
+
+
+# --- MOBIUS_AGENT_SUDO=0: root must not run agent-writable code -------------
+#
+# The loader is frozen and root-owned, but /data/platform belongs to the agent
+# user. With the operator kill switch on, root runs the image's broker instead.
+
+def _capture_exec(monkeypatch):
+  invoked = {}
+
+  def execv(executable, argv):
+    invoked.update(executable=executable, argv=argv)
+    raise OSError("stop after capture")
+
+  monkeypatch.setattr(launcher.os, "execv", execv)
+  return invoked
+
+
+def _trust_owner(monkeypatch, trusted: bool = True):
+  """Pretend root is this test's uid (or, with trusted=False, somebody else)."""
+  uid = os.getuid()
+  monkeypatch.setattr(
+    launcher, "ROOT_UID", uid if trusted else uid + 1, raising=False,
+  )
+
+
+def test_sudo_off_starts_the_image_broker_not_the_served_one(
+  tmp_path, monkeypatch
+):
+  _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  image = _image_tree(tmp_path, monkeypatch, "VALUE = 'image'\n")
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+  invoked = _capture_exec(monkeypatch)
+
+  assert launcher.main(["launcher.py", "identity_broker"]) == 1
+  assert invoked["argv"][-1] == str(image / "identity_broker.py")
+
+
+def test_sudo_on_still_starts_the_served_broker(tmp_path, monkeypatch):
+  target = _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  _image_tree(tmp_path, monkeypatch, "VALUE = 'image'\n")
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "1")
+  _trust_owner(monkeypatch, trusted=False)
+  invoked = _capture_exec(monkeypatch)
+
+  assert launcher.main(["launcher.py", "identity_broker"]) == 1
+  assert invoked["argv"][-1] == str(target)
+
+
+def test_sudo_off_refuses_an_image_copy_root_does_not_own(
+  tmp_path, monkeypatch
+):
+  _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  _image_tree(tmp_path, monkeypatch, "VALUE = 'image'\n")
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch, trusted=False)
+  invoked = _capture_exec(monkeypatch)
+
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+  assert launcher.main(["launcher.py", "identity_broker"]) == 1
+  assert invoked == {}
+
+
+def test_sudo_off_refuses_a_group_writable_image_copy(tmp_path, monkeypatch):
+  _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  image = _image_tree(tmp_path, monkeypatch, "VALUE = 'image'\n")
+  (image / "identity_broker.py").chmod(0o664)
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+
+
+def test_sudo_off_refuses_a_writable_image_directory(tmp_path, monkeypatch):
+  _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  image = _image_tree(tmp_path, monkeypatch, "VALUE = 'image'\n")
+  image.chmod(0o777)
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+
+
+def test_sudo_off_refuses_a_missing_or_symlinked_image_copy(
+  tmp_path, monkeypatch
+):
+  _served_tree(tmp_path, monkeypatch, "VALUE = 'served'\n")
+  image = _image_tree(tmp_path, monkeypatch, None)
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+
+  elsewhere = tmp_path / "elsewhere.py"
+  elsewhere.write_text("VALUE = 'x'\n", encoding="utf-8")
+  (image / "identity_broker.py").symlink_to(elsewhere)
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+
+
+def test_sudo_off_refuses_a_served_platform_ahead_of_the_image_broker(
+  tmp_path, monkeypatch
+):
+  # The served backend may need routes only the newer served broker has; the
+  # image broker cannot provide them, so the whole boot uses the baked platform.
+  _served_tree(tmp_path, monkeypatch, _epoch_source(3))
+  _image_tree(tmp_path, monkeypatch, _epoch_source(2))
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 1
+
+
+def test_sudo_off_accepts_matching_epochs(tmp_path, monkeypatch):
+  _served_tree(tmp_path, monkeypatch, _epoch_source(2))
+  _image_tree(tmp_path, monkeypatch, _epoch_source(2))
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  _trust_owner(monkeypatch)
+
+  assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 0

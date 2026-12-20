@@ -356,14 +356,35 @@ compose_recreation_needed() {
   return 1
 }
 
+# True when the running app was created with the MOBIUS_AGENT_SUDO=0 kill switch.
+# Docker's record is the one source the container's agent cannot write; an
+# unreadable record counts as set, because the unprivileged drain works either way.
+agent_root_disabled() {
+  local env
+  env=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null) \
+    || return 0
+  printf '%s\n' "$env" | grep -qx 'MOBIUS_AGENT_SUDO=0'
+}
+
+# /data/platform belongs to the agent user, so with agent root off the drain must
+# not run code from it as root: use the root-owned baked copy, isolated, as mobius.
+drain_chats_for_cutover() {
+  if agent_root_disabled; then
+    docker exec -u mobius "$CONTAINER" python3 -I \
+      /app/platform-baked/backend/scripts/prepare-container-cutover.py "$CUTOVER_ID"
+    return
+  fi
+  docker exec "$CONTAINER" python3 \
+    /data/platform/backend/scripts/prepare-container-cutover.py "$CUTOVER_ID"
+}
+
 prepare_chat_cutover() {
   CUTOVER_ID="cutover-$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   if ! cutover_ledger open-cutover "$CUTOVER_ID"; then
     CUTOVER_ID=""
     return 1
   fi
-  if ! docker exec "$CONTAINER" python3 \
-    /data/platform/backend/scripts/prepare-container-cutover.py "$CUTOVER_ID"; then
+  if ! drain_chats_for_cutover; then
     CUTOVER_ID=""
     return 1
   fi

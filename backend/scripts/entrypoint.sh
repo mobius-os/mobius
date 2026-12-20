@@ -724,9 +724,14 @@ done
 # Stored outside /data/shared/ so it's not accessible via the storage API.
 # Token lifetime is 90 days; auto-regenerated when within 30 days of expiry.
 # Only runs after first-time setup (requires an owner to exist).
+# Root runs this step and imports `app` from its working directory. With agent
+# root disabled that must be the baked tree, never the agent-writable checkout.
+_token_workdir=$(root_trusted_dir "$_serve_workdir" /app/platform-baked/backend)
+_token_env=""
+agent_root_disabled && _token_env="PYTHONDONTWRITEBYTECODE=1"
 _token=$(
-  cd "$_serve_workdir" || exit 1
-  $_env_scrub timeout 15 python3 -c "
+  cd "$_token_workdir" || exit 1
+  $_env_scrub $_token_env timeout 15 python3 -c "
 from app.auth import create_access_token, decode_access_token
 from app.database import SessionLocal
 from app import models
@@ -1035,7 +1040,9 @@ umask 022
 # The loader is frozen in the image; the broker module it starts is ordinary
 # served source, so editing backend/runtime/identity_broker.py is a normal
 # platform change that the next restart activates. Source selection above has
-# already made the broker and backend one whole-platform decision.
+# already made the broker and backend one whole-platform decision. With
+# MOBIUS_AGENT_SUDO=0 the loader starts the root-owned image copy instead: the
+# agent owns /data/platform, so root must not run code from it.
 mkdir -p /data/identity-broker
 chown root:root /data/identity-broker
 chmod 700 /data/identity-broker
@@ -1115,7 +1122,10 @@ _health_url="http://127.0.0.1:${_public_port}/api/health"
 # snapshot hard-sets PATH (clobbering any prefix we could export), but
 # /usr/local/bin is on it — so symlink the executable helpers there. Skip name
 # clashes and this script itself.
-_scripts_dir=/data/platform/backend/scripts
+# /usr/local/bin is on root's PATH too, so with agent root disabled the links
+# must point at root-owned scripts: an agent-written `curl` or `su` linked here
+# would be run by root on the next boot.
+_scripts_dir=$(root_trusted_dir /data/platform/backend/scripts /app/scripts)
 [ -d "$_scripts_dir" ] || _scripts_dir=/app/scripts
 if [ -d "$_scripts_dir" ]; then
   for _helper in "$_scripts_dir"/*; do

@@ -26,3 +26,19 @@ configure_agent_sudo() {
       ;;
   esac
 }
+
+# True when the operator set the kill switch (same reading as above: unset is on).
+agent_root_disabled() {
+  [ "${MOBIUS_AGENT_SUDO:-1}" = "0" ]
+}
+
+# Where root may run or import code from. /data/platform belongs to the agent
+# user, so with agent root disabled root must use the baked, root-owned copy
+# instead. Usage: root_trusted_dir <served dir> <baked dir>
+root_trusted_dir() {
+  if agent_root_disabled; then
+    printf '%s\n' "$2"
+  else
+    printf '%s\n' "$1"
+  fi
+}

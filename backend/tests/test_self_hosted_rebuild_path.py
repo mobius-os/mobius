@@ -82,6 +82,8 @@ class SettingsDocker(Docker):
                 meta["arch"] if template == "{{.Architecture}}" else None)
       assert output is not None, template
       return self._reply(args, output)
+    if args[1:3] == ["container", "inspect"] and args[-2] == "{{json .Config.Env}}":
+      return self._reply(args, json.dumps(["MOBIUS_AGENT_SUDO=1"]))
     if args[1:3] == ["container", "inspect"] and args[-2] == "{{json .Mounts}}":
       return self._reply(args, json.dumps(self.containers[args[-1]]["Mounts"]))
     if args[1] == "exec" and args[-2] != "finalize-cutover":

@@ -48,7 +48,10 @@ def test_service_token_refresh_uses_selected_backend_and_retries_db_lookup():
     "# Generate (or refresh) a service token", 1,
   )[1].split("# The python block above", 1)[0]
 
-  assert 'cd "$_serve_workdir"' in refresh
+  # The selected backend by default; the baked one when agent root is disabled
+  # (see test_agent_sudo.py).
+  assert 'root_trusted_dir "$_serve_workdir"' in refresh
+  assert 'cd "$_token_workdir"' in refresh
   assert "timeout 15 python3" in refresh
   assert "for attempt in range(3)" in refresh
   assert "service token refresh skipped after database errors" in refresh

@@ -127,6 +127,17 @@ Full agent root is the default normal-instance capability. The root-owned baked
 entrypoint creates an unrestricted sudo rule unless an operator sets
 `MOBIUS_AGENT_SUDO=0`; changing that boundary requires recreating the container.
 
+With `MOBIUS_AGENT_SUDO=0`, nothing root starts may come from a path the agent can
+write. At boot root runs the identity broker and the service-token refresh from
+the root-owned image copy, not from `/data/platform`, and the agent helper links
+in `/usr/local/bin` (on root's PATH) point at the image's `/app/scripts`. The
+host helper and `deploy-prod.sh` drain chats with the baked
+`prepare-container-cutover.py` as the `mobius` user. The cost: a change to the
+broker, or a new agent helper script, reaches such an instance only with a new
+image. Root still changes owners and modes inside `/data` (it never executes
+anything there), and an agent that already reached root some other way is out of
+scope: changing the switch requires recreating the container.
+
 ### Keys: the agent may read them, apps only borrow them
 
 Keys live encrypted in the key vault (`/data/.vault/`), managed in

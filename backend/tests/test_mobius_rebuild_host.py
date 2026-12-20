@@ -719,6 +719,8 @@ def test_drain_requires_root_open_prepare_accept_order(tmp_path, monkeypatch):
     return True
 
   def execute(args, **_kwargs):
+    if args[1:3] == ["container", "inspect"]:
+      return subprocess.CompletedProcess([], 0, stdout="[]")
     order.append("prepare")
     assert args[-1] == operation
     return subprocess.CompletedProcess([], 0)
@@ -736,13 +738,69 @@ def test_drain_requires_root_open_prepare_accept_order(tmp_path, monkeypatch):
   assert order == ["open-cutover", "prepare", "accept-cutover"]
 
 
+def _drain_argv(tmp_path, monkeypatch, env_reply):
+  """The argv of the one `docker exec` request_drain runs, given the Docker
+  record of the container's environment (`env_reply`: JSON text or None)."""
+  data = tmp_path / "data"
+  data.mkdir(exist_ok=True)
+  exec_calls = []
+
+  def command(args, **_kwargs):
+    if args[1:3] == ["container", "inspect"]:
+      if env_reply is None:
+        return subprocess.CompletedProcess(args, 1, stdout="", stderr="gone")
+      return subprocess.CompletedProcess(args, 0, stdout=env_reply, stderr="")
+    exec_calls.append(args)
+    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+  monkeypatch.setattr(host, "restart_ledger", lambda *_a, **_k: True)
+  monkeypatch.setattr(host, "docker_command", command)
+  host.request_drain(
+    {"data_dir": data, "control_dir": data / "mobius-rebuild"}, "a" * 32, "cid",
+  )
+  assert len(exec_calls) == 1
+  return exec_calls[0]
+
+
+def test_drain_never_runs_agent_writable_code_as_root_when_sudo_is_off(
+  tmp_path, monkeypatch
+):
+  argv = _drain_argv(tmp_path, monkeypatch, '["PATH=/bin","MOBIUS_AGENT_SUDO=0"]')
+
+  assert argv[:5] == ["docker", "exec", "-u", "mobius", "cid"]
+  assert "-I" in argv
+  assert not any("/data/" in part for part in argv)
+  assert argv[-2] == "/app/platform-baked/backend/scripts/prepare-container-cutover.py"
+  assert argv[-1] == "a" * 32
+
+
+def test_drain_keeps_the_served_script_when_agent_root_is_on(
+  tmp_path, monkeypatch
+):
+  for env in ('["MOBIUS_AGENT_SUDO=1"]', '["PATH=/bin"]'):
+    assert _drain_argv(tmp_path, monkeypatch, env) == [
+      "docker", "exec", "cid", "python3",
+      "/data/platform/backend/scripts/prepare-container-cutover.py", "a" * 32,
+    ]
+
+
+def test_drain_treats_an_unreadable_container_record_as_sudo_off(
+  tmp_path, monkeypatch
+):
+  for reply in (None, "not json"):
+    argv = _drain_argv(tmp_path, monkeypatch, reply)
+    assert argv[2:4] == ["-u", "mobius"]
+    assert not any("/data/" in part for part in argv)
+
+
 def test_docker_observations_and_drain_use_finite_deadlines(tmp_path, monkeypatch):
   config, _inbox = _worker_paths(tmp_path, monkeypatch)
   calls = []
 
   def command(args, **kwargs):
     calls.append((args, kwargs))
-    return subprocess.CompletedProcess(args, 0, stdout="sha256:image\n", stderr="")
+    stdout = "[]" if args[-2] == "{{json .Config.Env}}" else "sha256:image\n"
+    return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
   monkeypatch.setattr(host, "docker_command", command)
   monkeypatch.setattr(host, "compose", lambda *_a, **_k:
@@ -755,9 +813,9 @@ def test_docker_observations_and_drain_use_finite_deadlines(tmp_path, monkeypatc
   host.discard_pulled_image(f"{host.IMAGE}:sha-{'b' * 40}")
   assert [args[1:3] for args, _ in calls] == [
     ["image", "inspect"], ["container", "inspect"], ["info", "--format"],
-    ["exec", "c" * 64], ["image", "rm"],
+    ["container", "inspect"], ["exec", "c" * 64], ["image", "rm"],
   ]
-  assert [kwargs["timeout"] for _, kwargs in calls] == [30, 30, 30, 90, 30]
+  assert [kwargs["timeout"] for _, kwargs in calls] == [30, 30, 30, 30, 90, 30]
 
 
 def test_drain_timeout_does_not_accept_an_unfinished_handoff(tmp_path, monkeypatch):

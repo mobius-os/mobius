@@ -200,6 +200,20 @@ failure selects the complete baked platform for the boot; it never combines a
 served backend with a frozen broker. The launcher, `runtime/restart_ledger.py`,
 and any newly added runtime module stay image-owned.
 
+With `MOBIUS_AGENT_SUDO=0` the agent user cannot be allowed to change what root
+runs, and it owns `/data/platform`. The launcher then still validates the served
+broker (so the platform choice stays whole) but starts the root-owned image
+copy, after checking that only root can write it. It also refuses a served
+platform whose `BROKER_ROUTE_EPOCH` is ahead of the image's, because the image
+broker cannot serve those routes: that boot uses the baked platform. The first
+rule already refuses a served epoch behind the image, so with the switch on the
+two epochs must match.
+
+The same rule covers the rest of boot: the root-run service-token refresh
+imports `app` from `/app/platform-baked/backend` and the `/usr/local/bin` helper
+links come from `/app/scripts` when the switch is `0` (`root_trusted_dir` in
+`agent_sudo.sh`). With the switch on, both still use the served checkout.
+
 ### Where each surface stands
 
 | Surface | Repo | On the model | Engine |
