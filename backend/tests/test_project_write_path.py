@@ -1355,6 +1355,46 @@ def test_a_file_on_a_volume_with_no_room_outside_the_project_is_never_moved(clie
   assert not [name for name in os.listdir(root) if name.startswith(".project")]
 
 
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_volume_with_no_room_outside_the_project_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  # The project's folder is a volume of its own and the store is on another:
+  # nothing the attempt published there could be taken back, so a save, a
+  # new file or a move is refused before anything is written, and so never
+  # left in place by a failed record.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  _store_on(monkeypatch, other_filesystem, root)
+  real = project_versions._device
+
+  def own_volume(folder):
+    found = Path(os.path.realpath(folder))
+    return -1 if found == root or root in found.parents else real(folder)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+
+
 def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
     client, auth, db, monkeypatch, other_filesystem):
   project_id, _mo, root = _shared_file(client, auth, db)

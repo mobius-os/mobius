@@ -210,7 +210,8 @@ class Attempt:
   it. Renaming or deleting project folders never reaches it. When the only
   such place would be inside the project (the project, or the folder
   holding the file, is a volume of its own), ``take`` refuses and nothing
-  moves.
+  moves; a writer calls ``prepare`` for every path it will write or take
+  before changing any, so what it publishes can always be taken back.
 
   Only this attempt adds to its folders or removes them (``discard``), so a
   later attempt of the same request can never discard what this one holds.
@@ -230,6 +231,21 @@ class Attempt:
     """A fresh name in this attempt's folder on ``device`` (``folder``, the
     one holding the path the slot is for, is on it). The attempt's folder
     is made, and checked to be on that volume, first."""
+    held = self._held_on(device, folder)
+    self._count += 1
+    return held / str(self._count)
+
+  def prepare(self, path: Path) -> None:
+    """Make sure this attempt can take, and so undo, whatever it will put
+    at ``path`` (or take from there): its folder on ``path``'s volume is
+    made now, before anything changes. Raises ``OSError`` when there is no
+    such place (``_holding_area``); the caller then changes nothing."""
+    folder = path.parent
+    while not folder.exists() and folder != folder.parent:
+      folder = folder.parent  # a new file's folders are made on this volume
+    self._held_on(_device(folder), folder)
+
+  def _held_on(self, device: int, folder: Path) -> Path:
     held = self._folders.get(device)
     if held is None:
       area = _holding_area(self.project_id, folder, device, self.root)
@@ -240,8 +256,7 @@ class Attempt:
         held.rmdir()
         raise OSError(errno.EXDEV, "no holding folder on the file's volume", str(folder))
       self._folders[device] = held
-    self._count += 1
-    return held / str(self._count)
+    return held
 
   def _slot_for(self, path: Path) -> Path:
     return self._slot_on(_device(path.parent), path.parent)

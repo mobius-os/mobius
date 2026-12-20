@@ -19,7 +19,10 @@ history. ``land_many`` does it in this order, under the caller's source lock:
    before anything moves), and only removed when what was taken is
    the regular file of the version decided on; anything else (an edit
    since, a folder or a link put there) goes back untouched and nothing
-   lands (``ChangedMeanwhile``). If a write or the commit fails, every
+   lands (``ChangedMeanwhile``). Before anything changes, the attempt makes
+   sure it could take back whatever it writes or removes
+   (``Attempt.prepare``); where it could not, nothing lands. If a write or
+   the commit fails, every
    mutation that landed is undone, newest first, and nothing is put back
    over something that took its place meanwhile; a large file goes back as
    its own original, and the originals of files that are as they were are
@@ -199,6 +202,18 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
   landed: list[_Mutation] = []
   at = now_naive_utc()
   with _lock(project_id):
+    # Every path this changeset writes or takes from can be taken back
+    # (``Attempt.prepare``), or it changes nothing.
+    try:
+      for write, target, source in zip(writes, targets, sources):
+        if _takes_away(write):
+          attempt.prepare(source)
+        if not write.deletes:
+          attempt.prepare(target)
+    except BaseException:
+      attempt.discard()
+      _discard_originals(writes, kept)  # still linked to files nothing changed
+      raise
     try:
       for index, (write, target, source) in enumerate(zip(writes, targets, sources)):
         if _takes_away(write):
