@@ -79,7 +79,9 @@ const saved = () => (running && firstTextSent
   : messages)
 const detail = () => ({
   ...chats[0], messages: saved(), offset: 0, total: saved().length,
-  run_id: running ? 'a-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : finished ? 6 : 3,
+  // As the server reports it, an ended run keeps its id with its final status.
+  run_id: running || finished ? 'a-answer' : null, run_status: running ? 'running' : finished ? 'completed' : null,
+  runtime_revision: running ? 5 : finished ? 6 : 3,
   active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion, running,

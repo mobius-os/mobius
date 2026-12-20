@@ -187,9 +187,11 @@ def resolve_artifact_type(project, builder: str) -> dict[str, Any] | None:
 def output_entry(artifact_type: dict[str, Any], source: str) -> str | None:
   """Render and confine one provider-declared output entry template."""
   source_path = Path(source.lstrip("/"))
-  rendered = str(artifact_type.get("output") or "").replace(
-    "{source}", source_path.as_posix(),
-  ).replace("{stem}", source_path.stem)
+  values = {"{source}": source_path.as_posix(), "{stem}": source_path.stem}
+  # Expand the template once: a literal token in the filename is just text.
+  rendered = re.sub(
+    r"\{(?:source|stem)\}", lambda m: values[m[0]], str(artifact_type.get("output") or ""),
+  )
   candidate = Path(rendered)
   if (
     not rendered
@@ -454,7 +456,7 @@ def start_build(project_id: str, artifact_id: str) -> asyncio.Task:
 
 def _write_status(
   project_id: str, artifact_id: str, *, status: str, duration_ms: int | None,
-  built_fingerprint: str | None = None,
+  built_fingerprint: str | None = None, output_rel: str | None = None,
 ) -> None:
   """Read-update-commit one artifact's status on ``Project.artifacts_json``.
 
@@ -484,6 +486,10 @@ def _write_status(
         if duration_ms is not None:
           entry["duration_ms"] = duration_ms
         if status == "ok":
+          # Refresh the entry path with the published output, including
+          # results registered with a previously misrendered filename.
+          if output_rel is not None:
+            entry["output_rel"] = output_rel
           # Only a successful build says what its output was made from.
           if built_fingerprint is None:
             entry.pop("built_fingerprint", None)
@@ -550,7 +556,7 @@ def _build_context(
 def _write_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(text, encoding="utf-8")
+    log_path.write_text(text, encoding="utf-8", errors="backslashreplace")
   except OSError:
     log.warning("Could not write build log at %s", log_path)
 
@@ -558,7 +564,7 @@ def _write_log(log_path: Path, text: str) -> None:
 def _append_log(log_path: Path, text: str) -> None:
   try:
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "a", encoding="utf-8") as handle:
+    with open(log_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
       handle.write(text)
   except OSError:
     log.warning("Could not append build log at %s", log_path)
@@ -576,13 +582,13 @@ async def _drain_to_log(stream: asyncio.StreamReader, log_file) -> None:
     chunk = await stream.read(_LOG_CHUNK)
     if not chunk:
       break
-    if written >= _LOG_MAX_BYTES:
+    if truncated:
       continue
     remaining = _LOG_MAX_BYTES - written
     log_file.write(chunk[:remaining])
     log_file.flush()
     written += min(remaining, len(chunk))
-    if written >= _LOG_MAX_BYTES and not truncated:
+    if len(chunk) > remaining:
       truncated = True
       log_file.write(b"\n...build log truncated...\n")
       log_file.flush()
@@ -628,16 +634,16 @@ async def _run_provider_script(
   # unconfined server later reads and writes there, so a link the build
   # could plant beside ``output`` or ``build.log`` would redirect it.
   read_write = [output_dir.parent, cache, build_tmp]
-  if confined:
-    cmd = await asyncio.to_thread(
-      _room_command, ["bash", str(script)], env=env, root=root,
-      read_only=read_only, read_write=read_write, home=build_tmp,
-    )
-  else:
-    cmd = build_confinement.confined_command(
-      ["bash", str(script)], read_only=read_only, read_write=read_write,
-    )
   try:
+    if confined:
+      cmd = await asyncio.to_thread(
+        _room_command, ["bash", str(script)], env=env, root=root,
+        read_only=read_only, read_write=read_write, home=build_tmp,
+      )
+    else:
+      cmd = build_confinement.confined_command(
+        ["bash", str(script)], read_only=read_only, read_write=read_write,
+      )
     await _run_confined(cmd, script=script, root=root, env=env, log_path=log_path)
   finally:
     shutil.rmtree(build_tmp, ignore_errors=True)
@@ -704,10 +710,9 @@ async def _run_confined(
       start_new_session=True,
     )
     try:
-      await asyncio.wait_for(
-        _drain_to_log(proc.stdout, log_file), timeout=_BUILD_TIMEOUT_SECS,
-      )
-      await asyncio.wait_for(proc.wait(), timeout=_BUILD_TIMEOUT_SECS)
+      async with asyncio.timeout(_BUILD_TIMEOUT_SECS):
+        await _drain_to_log(proc.stdout, log_file)
+        await proc.wait()
     except asyncio.TimeoutError:
       await _stop(proc)
       raise RuntimeError(
@@ -937,7 +942,12 @@ def _publish_build_output(staged: Path, artifact_fd: int) -> None:
     if exists("output-previous") and not exists("output"):
       move("output-previous", "output")
     raise
-  remove_entry(artifact_fd, "output-previous")
+  try:
+    remove_entry(artifact_fd, "output-previous")
+  except OSError:
+    # The new output is already served. The next build retries cleanup
+    # before moving it aside.
+    log.warning("Could not remove previous build output", exc_info=True)
 
 
 async def run_build(project_id: str, artifact_id: str) -> None:
@@ -1066,6 +1076,7 @@ async def run_build(project_id: str, artifact_id: str) -> None:
     _write_status(
       project_id, artifact_id, status=status, duration_ms=duration_ms,
       built_fingerprint=built_fingerprint,
+      output_rel=default_output_rel(artifact_id, source, artifact_type) if status == "ok" else None,
     )
   _publish_build_event(project_id, artifact_id, status)
 
