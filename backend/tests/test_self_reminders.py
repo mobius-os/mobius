@@ -80,6 +80,41 @@ def test_enqueue_rejects_overlong_note():
 # --- Helper: cap -------------------------------------------------------
 
 
+@pytest.mark.parametrize("race", ["last_slot", "settle"])
+def test_writers_decide_against_the_latest_state(monkeypatch, race):
+  from concurrent.futures import ThreadPoolExecutor
+  import threading
+
+  reminder = self_reminders.enqueue("a", "first", due_at=2, now=0)
+  monkeypatch.setattr(self_reminders, "MAX_PENDING_PER_CHAT", 2)
+  lock = self_reminders._write_lock
+  together = threading.Barrier(2, timeout=5)
+
+  class SimultaneousWriters:
+    def __enter__(self):
+      together.wait()
+      lock.acquire()
+
+    def __exit__(self, *exc):
+      lock.release()
+
+  monkeypatch.setattr(self_reminders, "_write_lock", SimultaneousWriters())
+
+  def attempt(transition):
+    try:
+      if race == "last_slot":
+        return self_reminders.enqueue("a", "next", due_at=3, now=0)
+      return transition(reminder["id"])
+    except self_reminders.ReminderError:
+      return None
+
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(attempt, [self_reminders.mark_done, self_reminders.cancel]))
+  assert sum(result is not None for result in results) == 1
+  assert len(_store_lines()) == 2
+  assert self_reminders.count_pending("a") == (2 if race == "last_slot" else 0)
+
+
 def test_per_chat_cap_blocks_overflow_but_not_other_chats():
   for i in range(self_reminders.MAX_PENDING_PER_CHAT):
     self_reminders.enqueue("capped", f"n{i}", due_in_seconds=60 + i,
