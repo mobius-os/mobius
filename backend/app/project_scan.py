@@ -309,7 +309,9 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         files[path] = revision
         if stat.st_mode & 0o111:
           executable.add(path)
-  if cache is not None and complete:
+  # This is only a hash cache: eviction never means a file is gone.
+  # Keep it bounded even when each partial walk sees different files.
+  if cache is not None:
     cache.retain(files)
   return Scan(files, frozenset(oversized), complete, frozenset(unread), frozenset(unread_folders),
               frozenset(executable))

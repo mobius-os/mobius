@@ -397,6 +397,21 @@ def test_a_partial_scan_records_no_removal_and_says_so_once(client, auth, db, sh
   assert _direct_changes(db, shared["project"]) == []
 
 
+@pytest.mark.parametrize("limit", [1, 3])
+def test_partial_scans_do_not_accumulate_old_revisions(tmp_path, monkeypatch, limit):
+  from app import project_scan
+  monkeypatch.setattr(project_scan, "MAX_TRACKED_FILES", limit)
+  cache = project_scan.RevisionCache()
+  for batch in range(4):
+    # A growing tree with different paths at the front of each capped walk.
+    for index in range(limit + 1):
+      (tmp_path / f"{9 - batch}-{index}.txt").write_text("new")
+    result = project_scan.scan(tmp_path, cache=cache)
+    assert not result.complete and len(result.files) == limit
+    assert not result.gone("9-0.txt")
+    assert len(cache._known) <= limit
+
+
 def test_a_direct_edit_reaches_the_owners_open_views_at_once(client, auth, db, shared, monkeypatch):
   from app.broadcast import get_system_broadcast
   published = []
