@@ -131,7 +131,8 @@ import {
   readerInputNeedsFrameRelease,
   readerIntentAfterScroll,
   readerInputIsLayoutPress,
-  modeAfterEntrySubmit,
+  entrySubmitFollow,
+  modeAfterEntryAnswerResponse,
   readerScrollEscapeDirection,
   scrollAuthorityAllowsCommit,
   settledPinMode,
@@ -2809,9 +2810,12 @@ export default function useScrollMode({
   }, [transitionMode])
 
   // The owner submits the block: a hold on the entry worked in ends here,
-  // before the commit that folds the unanswered entries (modeAfterEntrySubmit).
+  // before the commit that folds the unanswered entries (entrySubmitFollow).
+  // A held tail keeps its hold through acceptance and returns the submission
+  // that followEntryAnswerResponse releases once the reply renders; null
+  // otherwise.
   const endEntryHoldForSubmit = useCallback(({ folds = true } = {}) => {
-    const next = modeAfterEntrySubmit({
+    const follow = entrySubmitFollow({
       mode: modeRef.current,
       followedAt: entryFollowedAtRef.current,
       intentVersion: readerIntentVersionRef.current,
@@ -2820,8 +2824,21 @@ export default function useScrollMode({
       folds,
     })
     entryFollowedAtRef.current = null
-    if (next) transitionMode(next, 'reader:answer-follows-reply')
+    if (follow === 'now') transitionMode({ kind: 'FOLLOW_BOTTOM' }, 'reader:answer-follows-reply')
+    return follow === 'on-response' ? { readerIntentVersion: readerIntentVersionRef.current } : null
   }, [scrollRef, footRef, transitionMode])
+
+  // The first content of the reply that answer started has committed (the
+  // ChatView layout effect, before it paints): the held tail follows it.
+  const followEntryAnswerResponse = useCallback((submission) => {
+    const next = modeAfterEntryAnswerResponse({
+      currentMode: modeRef.current,
+      submission,
+      currentReaderIntentVersion: readerIntentVersionRef.current,
+    })
+    // The reader's Submit asked for this follow; the reply only times it.
+    if (next) transitionMode(next, 'reader:answer-follows-reply')
+  }, [transitionMode])
 
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
@@ -2846,6 +2863,7 @@ export default function useScrollMode({
     resumeQuestionSubmissionOnResponse,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
+    followEntryAnswerResponse,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

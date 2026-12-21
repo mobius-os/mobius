@@ -265,7 +265,8 @@ const FOLLOW_ENTRY_EVENTS = new Set([
   'reader:scroll-bottom',
   'reader:composer-bottom',
   // An answer typed in the owner-requests block hands back the following its
-  // entry hold replaced (followAfterEntryAnswer).
+  // entry hold replaced (followAfterEntryAnswer), or follows the reply from
+  // the tail its Submit held (entrySubmitFollow, modeAfterEntryAnswerResponse).
   'reader:answer-follows-reply',
   'layout:reservation-filled',
   'terminal:reservation-filled',
@@ -515,20 +516,36 @@ export function readerInputIsLayoutPress(type, target = null, { pointerType = 'm
 
 
 /** Submitting the owner-requests block ends the hold on the entry worked in
- * (entryHoldOnWork) instead of letting the fold carry it: a reader at the
- * physical bottom, or whose hold replaced following, follows again, as after
- * a send, so the answered block and the reply below stay in view. So does a
- * reader at the tail (entrySubmitAtTail) when the block folds: a finger
- * scroll that stops a few pixels short of the physical bottom is not reading
- * history, and the entry its hold names is replaced by the answer's record.
- * When the block stays open (the owner is still in an unanswered entry), the
- * hold moves to that entry instead (entryHoldAfterRemoval). A reader scrolled
- * up keeps their hold. Null when nothing changes. */
-export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false, atTail = false, folds = true }) {
+ * (entryHoldOnWork) instead of letting the fold carry it. A reader at the
+ * physical bottom, or whose hold replaced following, follows again at once
+ * ('now'), as after a send, so the answered block and the reply below stay in
+ * view. A reader at the tail (entrySubmitAtTail) when the block folds follows
+ * the reply once it starts ('on-response', modeAfterEntryAnswerResponse): a
+ * finger scroll that stops a few pixels short of the physical bottom is not
+ * reading history, but following from the press would move the view before
+ * the reply has anything to show. When the block stays open (the owner is
+ * still in an unanswered entry), the hold moves to that entry instead
+ * (entryHoldAfterRemoval). A reader scrolled up keeps their hold. Null when
+ * nothing changes. */
+export function entrySubmitFollow({ mode, followedAt = null, intentVersion, atBottom = false, atTail = false, folds = true }) {
   if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
   if (!String(mode.targetKey || '').startsWith('request:')) return null
   const holdReplacedFollowing = followedAt != null && followedAt === intentVersion
-  return holdReplacedFollowing || atBottom || (folds && atTail) ? { kind: 'FOLLOW_BOTTOM' } : null
+  if (holdReplacedFollowing || atBottom) return 'now'
+  return folds && atTail ? 'on-response' : null
+}
+
+
+/** The reply an owner-requests answer started rendered its first content
+ * (entrySubmitFollow's 'on-response'): the held tail follows it, unless the
+ * reader scrolled or chose a place since Submit. The hold may have moved
+ * with the block's fold (entryHoldAfterRemoval), so any ordinary hold still
+ * counts; a send pin, a question submission or following keep their rule.
+ * Null when nothing changes. */
+export function modeAfterEntryAnswerResponse({ currentMode, submission, currentReaderIntentVersion }) {
+  if (submission?.readerIntentVersion !== currentReaderIntentVersion) return null
+  if (currentMode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(currentMode)) return null
+  return { kind: 'FOLLOW_BOTTOM' }
 }
 
 

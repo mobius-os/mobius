@@ -928,11 +928,18 @@ export default function ChatView({
     questionAnswerHandoffReducer,
     null,
   )
+  // The same handshake for an owner-requests answer whose Submit kept a held
+  // tail (endEntryHoldForSubmit): that tail follows the reply the answer
+  // started once its first content renders, never at the press or acceptance.
+  const [ownerAnswerFollowHandoff, dispatchOwnerAnswerFollowHandoff] = useReducer(
+    questionAnswerHandoffReducer,
+    null,
+  )
+  // Each handoff keeps only its own answer's key.
   const handleQuestionResponseStart = useCallback((responseQuestionKey) => {
-    dispatchQuestionFollowHandoff({
-      type: 'response_activity',
-      questionKey: responseQuestionKey,
-    })
+    const event = { type: 'response_activity', questionKey: responseQuestionKey }
+    dispatchQuestionFollowHandoff(event)
+    dispatchOwnerAnswerFollowHandoff(event)
   }, [])
   // Runtime polling stays small, but a parked question is a transcript-owned
   // control. Keep its necessary detail refresh single-flight per exact owner;
@@ -1421,6 +1428,7 @@ export default function ChatView({
     followLatest,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
+    followEntryAnswerResponse,
   } = useScrollMode({
     chatId,
     scrollRef,
@@ -1450,6 +1458,15 @@ export default function ChatView({
       submission: questionFollowHandoff.submission,
     })
   }, [questionFollowHandoff, resumeQuestionSubmissionOnResponse])
+
+  useLayoutEffect(() => {
+    if (!questionAnswerHandoffReady(ownerAnswerFollowHandoff)) return
+    followEntryAnswerResponse(ownerAnswerFollowHandoff.submission)
+    dispatchOwnerAnswerFollowHandoff({
+      type: 'released',
+      submission: ownerAnswerFollowHandoff.submission,
+    })
+  }, [ownerAnswerFollowHandoff, followEntryAnswerResponse])
 
   // Forward committed pane-geometry changes to the scroll controller. A new
   // projected height (divider commit, projection/mode flip, rotation) signals
@@ -2112,6 +2129,7 @@ export default function ChatView({
     },
     onStreamEnd: ({ continues, promotedMessage, runEndedTs } = {}) => {
       dispatchQuestionFollowHandoff({ type: 'stream_ended' })
+      dispatchOwnerAnswerFollowHandoff({ type: 'stream_ended' })
       if (embedded && continues === false) setEmbeddedRunActive(false)
       const continuation = continues ? queuedContinuationRef.current : null
       queuedContinuationRef.current = null
@@ -4529,7 +4547,12 @@ export default function ChatView({
   const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
-    endEntryHoldForSubmit({ folds: fold })
+    // A held tail keeps its hold until the reply this answer starts renders.
+    const tailSubmission = endEntryHoldForSubmit({ folds: fold })
+    const responseKey = tailSubmission ? `owner-answers:${body.cid}` : null
+    if (tailSubmission) {
+      dispatchOwnerAnswerFollowHandoff({ type: 'submitted', submission: tailSubmission, questionKey: responseKey })
+    }
     dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
     let data
     try {
@@ -4554,6 +4577,7 @@ export default function ChatView({
         error.answersNotRecorded = recorded === false && !chatIdStaleRef.current
       }
       dispatchOwnerPin({ type: 'sent' })
+      if (tailSubmission) dispatchOwnerAnswerFollowHandoff({ type: 'cancelled', submission: tailSubmission })
       throw error
     }
     // Accepted: the record, the new list and the turn it starts land in this
@@ -4563,6 +4587,12 @@ export default function ChatView({
     // requests never read as open on return, whose reads bring the record.
     dispatchOwnerPin({ type: 'sent' })
     applyOwnerProjection(data)
+    // Only a turn this answer started has a reply here to follow; a queued
+    // answer's reply begins in a later turn, so a held tail stays held.
+    if (tailSubmission) {
+      const followsResponse = data.status === 'started' && !chatIdStaleRef.current
+      dispatchOwnerAnswerFollowHandoff({ type: followsResponse ? 'accepted' : 'cancelled', submission: tailSubmission })
+    }
     if (chatIdStaleRef.current) return data
     const rows = startedMessagesFromResponse(data) || []
     if (rows.length) commitMessages(prev => appendMessageBatch(prev, rows))
@@ -4573,7 +4603,7 @@ export default function ChatView({
       sendingRef.current = true
       setSending(true)
       setServerRunningState(true)
-      attachStartedTurn()
+      attachStartedTurn({ responseKey })
     }
     // Started or queued behind the running turn: followed as a picked answer is.
     if (data.status === 'started' || data.status === 'queued') resumeFollowAfterEntryAnswer()
@@ -5180,6 +5210,7 @@ export default function ChatView({
       // teardown. Keep the stream attached.
       if (!stoppedCleanly) return
       dispatchQuestionFollowHandoff({ type: 'cancelled' })
+      dispatchOwnerAnswerFollowHandoff({ type: 'cancelled' })
       disconnect({ clearStreaming: true })
       promoteStreamToMessages()
       setSending(false)

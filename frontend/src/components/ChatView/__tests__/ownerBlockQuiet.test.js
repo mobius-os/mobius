@@ -577,7 +577,9 @@ test('the answered question’s origin mark stays fixed from Submit at B through
         window.heldOriginFrames.push({ count: document.querySelectorAll('.owner-requests-row--aside').length,
           markTop: mark && scroller ? Math.round(mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
           scrollTop: scroller?.scrollTop ?? null,
-          firstText: document.body.textContent.includes('Answer accepted.') })
+          // The reply's own text, from its first revealed letters (it reveals a few a frame).
+          firstText: (latest => latest !== '' && (latest.startsWith('Answer') || 'Answer accepted.'.startsWith(latest)))(
+            [...(scroller?.querySelectorAll('.chat__text') || [])].at(-1)?.textContent.trim() || '') })
         requestAnimationFrame(sample)
       }
       requestAnimationFrame(sample)
@@ -595,6 +597,68 @@ test('the answered question’s origin mark stays fixed from Submit at B through
       && frame.markTop === before.markTop && frame.scrollTop === before.scrollTop),
     `the mark and reader stay still in every frame before first text: ${frames.map(frame => `${frame.count}/${frame.markTop}/${frame.scrollTop}${frame.firstText ? 'X' : ''}`).join(' ')}`)
     assert.equal((await positions()).count, 1, 'first text still retains the original mark')
+  })
+})
+
+// A finger or wheel scroll that stops a few pixels short of the bottom still
+// reads the tail block. Its Submit keeps the hold through acceptance (nothing
+// moves before the reply has text), then the reply the answer started is
+// followed from its first text, so it never grows out of sight below.
+test('a reader just above the bottom at the tail block follows the reply from its first text (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '&ended=1&persist=1', async page => {
+    const view = () => page.evaluate(() => {
+      const scroller = [...document.querySelectorAll('.chat__scroll')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+      return { scrollTop: Math.round(scroller.scrollTop),
+        fromBottom: Math.round(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) }
+    })
+    const box = await page.locator('.chat__scroll:visible').boundingBox()
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.wheel(0, 5000)
+    await settled(page)
+    await page.mouse.wheel(0, -12)
+    await settled(page)
+    await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Plain')
+    await settled(page)
+    const before = await view()
+    assert.ok(before.fromBottom > 4 && before.fromBottom < 60, `the reader rests just above the bottom: ${JSON.stringify(before)}`)
+    await page.evaluate(() => {
+      window.tailFrames = []
+      window.tailSampling = true
+      const sample = () => {
+        if (!window.tailSampling) return
+        const scroller = [...document.querySelectorAll('.chat__scroll')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+        // Any part of the reply's text counts: it reveals a few letters a frame.
+        const latest = [...scroller.querySelectorAll('.chat__text')].at(-1)?.textContent.trim() || ''
+        window.tailFrames.push({ scrollTop: Math.round(scroller.scrollTop),
+          firstText: latest !== '' && (latest.startsWith('Answer') || 'Answer accepted.'.startsWith(latest)) })
+        requestAnimationFrame(sample)
+      }
+      requestAnimationFrame(sample)
+    })
+    await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible .qcard__submit').click()
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 0)
+    await settled(page)
+    assert.equal((await view()).scrollTop, before.scrollTop, 'acceptance adds no movement')
+    await page.evaluate(() => window.turn.text('Answer accepted. '))
+    await page.waitForFunction(() => document.body.textContent.includes('Answer accepted.'))
+    const frames = await page.evaluate(() => { window.tailSampling = false; return window.tailFrames })
+    assert.ok(frames.some(frame => frame.firstText), 'the sampler reached first text')
+    assert.ok(frames.filter(frame => !frame.firstText).every(frame => frame.scrollTop === before.scrollTop),
+      `the reader stays still in every frame before first text: ${frames.map(frame => `${frame.scrollTop}${frame.firstText ? 'X' : ''}`).join(' ')}`)
+    for (let i = 1; i <= 6; i += 1) {
+      await page.evaluate(n => window.turn.text(`Paragraph ${n} of the reply keeps the release notes plain, short and friendly for every reader. `.repeat(3) + '\n\n'), i)
+    }
+    await page.waitForFunction(() => document.body.textContent.includes('Paragraph 6 of the reply'))
+    await settled(page)
+    const after = await view()
+    assert.ok(after.fromBottom <= 2, `the reply is followed to the physical bottom: ${JSON.stringify(after)}`)
+    assert.ok(after.scrollTop > before.scrollTop, 'the view moved with the reply')
+    assert.equal(await page.evaluate(() => {
+      const scroller = [...document.querySelectorAll('.chat__scroll')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+      const reply = [...scroller.querySelectorAll('.chat__text')].find(node => node.textContent.includes('Paragraph 6 of the reply'))
+      const foot = [...document.querySelectorAll('.chat__foot')].find(node => node.offsetParent)
+      return !!reply && reply.getBoundingClientRect().bottom <= (foot?.getBoundingClientRect().top ?? scroller.getBoundingClientRect().bottom) + 2
+    }), true, 'the latest text shows above the message box')
   })
 })
 
