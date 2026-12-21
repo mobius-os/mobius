@@ -234,7 +234,6 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving,
     ))
     plans.append((change, result, landed))
-  _refuse_competing_moves(root, writes)
   landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
@@ -251,21 +250,6 @@ def apply_changes(
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
-
-
-def _refuse_competing_moves(root: Path, writes: list[project_writes.Write]) -> None:
-  """Each write was decided from the files as they are now, so two writes
-  of one changeset to the same file, one of them a move, would both be
-  reported as landed while only the last one stays: nothing lands
-  (``MoveBlocked``)."""
-  touched: dict[Path, bool] = {}  # each file a write lands on or moves away: whether a move does
-  for write in writes:
-    moving = write.moves_from is not None
-    for path in (write.path, write.moves_from) if moving else (write.path,):
-      resolved = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
-      if resolved in touched and (moving or touched[resolved]):
-        raise MoveBlocked(write.path)
-      touched[resolved] = moving or touched.get(resolved, False)
 
 
 def _exists(root: Path, path: str) -> bool:
