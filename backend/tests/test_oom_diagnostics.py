@@ -122,26 +122,36 @@ def test_pid_with_unavailable_rss_is_still_present(tmp_path):
   assert oom._vanished_processes(pre, post) == [{"pid": 9}]
 
 
-@pytest.mark.asyncio
-async def test_watchdog_resamples_after_a_kill_it_sampled_before(monkeypatch, tmp_path):
-  """A victim still listed when the tick sampled, gone once the kill is seen, is named."""
+def _sample(*pids):
+  return {"processes": [{"pid": pid, "name": "p", "rss_bytes": None} for pid in pids]}
+
+
+async def _run_watchdog(monkeypatch, tmp_path, *, samples, counts, until_count):
+  """Drive the real watchdog over scripted reads until it records ``until_count``.
+
+  ``counts`` starts with the baseline read; after each script runs out, its last
+  value repeats.
+  """
   import app.runtime_supervisors as supervisors_module
   from app.runtime_supervisors import RuntimeSupervisors
 
-  def sample(*pids):
-    return {"processes": [{"pid": pid, "name": "p", "rss_bytes": None} for pid in pids]}
-
-  samples = iter([sample(7, 9), sample(7, 9), sample(7)])
-  counts = iter([0, 0, 1])
+  samples, counts = list(samples), list(counts)
   loop, recorded = asyncio.get_running_loop(), asyncio.Event()
   append = oom.record_oom_event
 
   def record(data_dir, event):
     append(data_dir, event)
-    loop.call_soon_threadsafe(recorded.set)
+    if event["oom_kill_count"] >= until_count:
+      loop.call_soon_threadsafe(recorded.set)
 
-  monkeypatch.setattr(oom, "lightweight_process_sample", lambda: next(samples, sample(7)))
-  monkeypatch.setattr(oom, "cgroup_oom_kill_count", lambda: next(counts, 1))
+  def next_sample():
+    return samples.pop(0) if len(samples) > 1 else samples[0]
+
+  def next_count():
+    return counts.pop(0) if len(counts) > 1 else counts[0]
+
+  monkeypatch.setattr(oom, "lightweight_process_sample", next_sample)
+  monkeypatch.setattr(oom, "cgroup_oom_kill_count", next_count)
   monkeypatch.setattr(oom, "record_oom_event", record)
   monkeypatch.setattr(oom, "cgroup_memory_snapshot", lambda: {})
   monkeypatch.setattr(oom, "process_inventory", lambda limit=30: {})
@@ -160,5 +170,65 @@ async def test_watchdog_resamples_after_a_kill_it_sampled_before(monkeypatch, tm
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
       await task
-  [event] = oom.recent_oom_events(tmp_path)
-  assert [v["pid"] for v in event["likely_victims"]] == [9]
+  return [
+    (e["oom_kill_count"], e["kills_since_last"], [v["pid"] for v in e["likely_victims"]])
+    for e in oom.recent_oom_events(tmp_path)
+  ]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_resamples_after_a_kill_it_sampled_before(monkeypatch, tmp_path):
+  """A victim still listed when the tick sampled, gone once the kill is seen, is named."""
+  events = await _run_watchdog(
+    monkeypatch, tmp_path,
+    samples=[_sample(7, 9), _sample(7, 9), _sample(7)],
+    counts=[0, 0, 1],
+    until_count=1,
+  )
+  assert events == [(1, 1, [9])]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_does_not_pin_a_later_kill_on_an_earlier_count(monkeypatch, tmp_path):
+  """A kill landing during the resample joins the event its sample reflects."""
+  events = await _run_watchdog(
+    monkeypatch, tmp_path,
+    # Tick 2 sees count 1; PID 11 is killed before the resample, so the
+    # recheck reads 2 and the watchdog samples again before recording.
+    samples=[_sample(7, 9, 11), _sample(7, 9, 11), _sample(7), _sample(7)],
+    counts=[0, 0, 1, 2, 2],
+    until_count=2,
+  )
+  assert events == [(2, 2, [9, 11])]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_keeps_its_sample_when_the_resample_fails(monkeypatch, tmp_path):
+  """An unreadable resample neither hides this kill's victim nor the next one's."""
+  events = await _run_watchdog(
+    monkeypatch, tmp_path,
+    # PID 9 is already gone at tick 2's sample; membership is unreadable for
+    # the resample only, then PID 11 is killed at count 2.
+    samples=[_sample(7, 9, 11), _sample(7, 11), None, _sample(7), _sample(7)],
+    counts=[0, 0, 1, 2, 2],
+    until_count=2,
+  )
+  assert events == [(1, 1, [9]), (2, 1, [11])]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_bounds_the_recheck_when_kills_keep_landing(monkeypatch, tmp_path):
+  """A counter that never settles still yields an event, combining the kills seen."""
+  from app.runtime_supervisors import OOM_RESAMPLE_ATTEMPTS
+
+  assert OOM_RESAMPLE_ATTEMPTS == 3
+  events = await _run_watchdog(
+    monkeypatch, tmp_path,
+    samples=[
+      _sample(7, 9, 11, 13), _sample(7, 9, 11, 13),
+      _sample(7, 11, 13), _sample(7, 13), _sample(7),
+    ],
+    counts=[0, 0, *range(1, 50)],
+    until_count=1,
+  )
+  assert events[0] == (4, 4, [9, 11, 13])

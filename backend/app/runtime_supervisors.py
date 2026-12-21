@@ -41,6 +41,11 @@ PROVIDER_SESSION_RETENTION_BACKLOG_INTERVAL_SECS = 5 * 60
 OOM_WATCHDOG_FAST_INTERVAL_SECS = 2.0
 OOM_WATCHDOG_SLOW_INTERVAL_SECS = 20.0
 OOM_WATCHDOG_FAST_WINDOW_SECS = 180.0
+# Membership reads after a detected kill, bounded so a kill storm can't stall a
+# tick. If the counter is still moving after the last one, that sample is
+# recorded against the newest count: every PID it lacks was killed by then, and
+# only a victim of the very last kill may still be listed.
+OOM_RESAMPLE_ATTEMPTS = 3
 # A heavy WebGL page can grow by gigabytes within a minute.
 BROWSER_REAPER_INTERVAL_SECS = 30.0
 # Chat browsers may hold this share of the container memory limit; the server
@@ -225,13 +230,23 @@ class RuntimeSupervisors:
         )
         count = oom_diagnostics.cgroup_oom_kill_count()
         if count is not None and baseline is not None and count > baseline:
-          kills = count - baseline
           # The sample above predates this counter read, so a victim killed in
           # between can still be listed there. Diff against membership read
-          # after the kill was seen.
-          sample = await asyncio.to_thread(
-            oom_diagnostics.lightweight_process_sample,
-          )
+          # after the kill was seen, and only pair a resample with a count that
+          # still holds after it: a kill landing during the resample joins this
+          # event rather than being pinned on the earlier count.
+          for _ in range(OOM_RESAMPLE_ATTEMPTS):
+            resample = await asyncio.to_thread(
+              oom_diagnostics.lightweight_process_sample,
+            )
+            if resample is None:
+              break  # Unreadable: keep the usable sample already taken.
+            sample = resample
+            recheck = oom_diagnostics.cgroup_oom_kill_count()
+            if recheck is None or recheck <= count:
+              break
+            count = recheck
+          kills = count - baseline
           event = await asyncio.to_thread(
             oom_diagnostics.capture_oom_event,
             oom_kill_count=count,
