@@ -5,6 +5,7 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import re
 import secrets
 import uuid
@@ -70,6 +71,38 @@ def eligible(path: str, excluded: frozenset[str] = EXCLUDED) -> bool:
       return False
   # The shared rule names credential files; private folders are excluded above.
   return not is_credential_file(rel.name)
+
+
+# How many left-out paths the owner's review names before "and more".
+LEFT_OUT_SHOWN = 20
+
+
+def left_out(root: Path) -> tuple[list[str], bool]:
+  """What a copy of the project at ``root`` never includes (``eligible``):
+  each excluded folder once, with a trailing slash, and each excluded file,
+  and each link, so the owner sees it before sharing rather than finding
+  out from the recipient. Returns at most ``LEFT_OUT_SHOWN`` paths and
+  whether there are more. Links are not followed."""
+  found: list[str] = []
+  for current, folders, names in os.walk(root):
+    here = PurePosixPath(Path(current).relative_to(root).as_posix())
+    kept = []
+    for folder in sorted(folders):
+      path = (here / folder).as_posix()
+      if os.path.islink(os.path.join(current, folder)):
+        continue
+      if eligible(path + '/x'):
+        kept.append(folder)
+      else:
+        found.append(path + '/')
+    folders[:] = kept
+    found.extend(
+      (here / name).as_posix() for name in sorted(names)
+      if not eligible((here / name).as_posix()) or os.path.islink(os.path.join(current, name))
+    )
+    if len(found) > LEFT_OUT_SHOWN:
+      break
+  return found[:LEFT_OUT_SHOWN], len(found) > LEFT_OUT_SHOWN
 
 
 def digest(value: dict) -> str:
@@ -149,7 +182,9 @@ def share_view(row):
 
 @router.get('/projects/{project_id}/preview')
 def preview_source(project_id: str, _: models.Owner = Depends(get_current_owner_for_lifecycle_control), db: Session = Depends(get_db)):
-  return preview(source_package(_live_project(db, project_id)), selection=True)
+  project = _live_project(db, project_id)
+  paths, more = left_out(_project_root(project))
+  return {**preview(source_package(project), selection=True), 'left_out': paths, 'left_out_more': more}
 
 @router.get('/projects/{project_id}/shares')
 def list_shares(project_id: str, _: models.Owner = Depends(get_current_owner_for_lifecycle_control), db: Session = Depends(get_db)):

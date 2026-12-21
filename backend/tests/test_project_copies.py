@@ -41,6 +41,29 @@ def test_review_excludes_credentials_runtime_data_and_symlinks(client, auth):
   assert 'content' not in response.json()['files'][0]
 
 
+def test_review_names_what_a_copy_leaves_out(client, auth, monkeypatch):
+  project, root = fixture_project(client, auth)
+  (root / '.env').write_text('SECRET=private')
+  (root / 'Data').mkdir()
+  (root / 'Data' / 'customer.json').write_text('{}')
+  (root / 'app' / 'node_modules' / 'pkg').mkdir(parents=True)
+  (root / 'app' / 'node_modules' / 'pkg' / 'index.js').write_text('')
+  (root / 'app' / 'main.js').write_text('')
+  (root / 'notes.sqlite').write_text('')
+  (root / 'linked.txt').symlink_to(root / 'index.html')
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  shared = {row['path'] for row in review['files']}
+  for path in ('.env', 'Data/', 'app/node_modules/', 'notes.sqlite', 'linked.txt'):
+    assert path in review['left_out'], (path, review['left_out'])
+  assert 'app/main.js' in shared and 'app/main.js' not in review['left_out']
+  # Everything left out is named once, not each file inside a folder.
+  assert not any(path.startswith('app/node_modules/pkg') for path in review['left_out'])
+  assert review['left_out_more'] is False
+  monkeypatch.setattr(copies, 'LEFT_OUT_SHOWN', 2)
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
+  assert len(review['left_out']) == 2 and review['left_out_more'] is True
+
+
 def test_snapshot_is_review_bound_immutable_revocable_and_hash_only(client, auth, db):
   project, root = fixture_project(client, auth)
   base = '/api/project-copies/projects/' + project['id']
