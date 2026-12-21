@@ -6,6 +6,7 @@ checks a per-run ticket and adds the guest's own login (``agent_relay``)."""
 
 import uuid
 
+import httpx
 import pytest
 
 from app import agent_gateway, agent_relay, agent_relay_limits, models, project_guest_chats, providers
@@ -84,7 +85,7 @@ def _relay_reaches_the_provider(monkeypatch):
   async def provider_upstream(provider, target, query, headers, *, data_dir):
     return agent_gateway.Upstream("https://provider.example/" + target, {})
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, *_billing):
     return JSONResponse({"relayed": upstream.url})
 
   monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
@@ -196,7 +197,7 @@ def test_a_relayed_request_carries_only_what_the_gateway_allows(client, db, monk
   _relay_reaches_the_provider(monkeypatch)
   sent = []
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, *_billing):
     sent.append(json.loads(body))
     return JSONResponse({"relayed": upstream.url})
 
@@ -238,7 +239,7 @@ def _sent_bodies(monkeypatch):
   _relay_reaches_the_provider(monkeypatch)
   sent = []
 
-  async def relay(upstream, body):
+  async def relay(upstream, body, *_billing):
     sent.append(json.loads(body))
     return JSONResponse({"relayed": upstream.url})
 
@@ -331,6 +332,243 @@ def test_a_ticket_stops_relaying_once_its_token_budget_is_used(client, db, monke
 
   assert answers == [200, 200, 200, 403, 403]
   assert len(sent) == 3
+
+
+def _sse(*events):
+  """Server-sent events as a provider sends them, one named event each."""
+  import json
+
+  return b"".join(
+    b"event: " + name.encode() + b"\ndata: " + json.dumps(data).encode() + b"\n\n"
+    for name, data in events
+  )
+
+
+def _anthropic_stream(input_tokens, output_tokens, cache_write=0, cache_read=0):
+  return _sse(
+    ("message_start", {"type": "message_start", "message": {"usage": {
+      "input_tokens": input_tokens, "cache_creation_input_tokens": cache_write,
+      "cache_read_input_tokens": cache_read, "output_tokens": 1,
+    }}}),
+    ("content_block_delta", {"type": "content_block_delta", "delta": {"text": "a usage report"}}),
+    ("message_delta", {"type": "message_delta", "usage": {"output_tokens": output_tokens}}),
+    ("message_stop", {"type": "message_stop"}),
+  )
+
+
+def _responses_stream(input_tokens, output_tokens):
+  return _sse(
+    ("response.created", {"type": "response.created", "response": {"usage": None}}),
+    ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "hi"}),
+    ("response.completed", {"type": "response.completed", "response": {"usage": {
+      "input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": 0,
+      "input_tokens_details": {"cached_tokens": 40},
+    }}}),
+  )
+
+
+def _anthropic_json(input_tokens, output_tokens, cache_write=0, cache_read=0):
+  import json
+
+  return json.dumps({"type": "message", "content": [], "usage": {
+    "input_tokens": input_tokens, "cache_creation_input_tokens": cache_write,
+    "cache_read_input_tokens": cache_read, "output_tokens": output_tokens,
+  }}).encode()
+
+
+def _responses_json(input_tokens, output_tokens):
+  import json
+
+  return json.dumps({"object": "response", "usage": {
+    "input_tokens": input_tokens, "output_tokens": output_tokens,
+  }}).encode()
+
+
+def _meter_reading(wire, status, content_type, reply, piece=0):
+  """What a meter reports once ``reply`` has passed through it, whole or in
+  pieces of ``piece`` bytes."""
+  from app.agent_relay_usage import UsageMeter
+
+  meter = UsageMeter(wire)
+  meter.begin(status, content_type)
+  for start in range(0, len(reply), piece or len(reply) or 1):
+    meter.feed(reply[start:start + (piece or len(reply))])
+  return meter.tokens()
+
+
+SSE, JSON_TYPE = "text/event-stream; charset=utf-8", "application/json"
+
+
+@pytest.mark.parametrize("piece", [0, 1, 7])
+@pytest.mark.parametrize("wire, content_type, reply, expected", [
+  # Anthropic counts cache writes and reads as input, apart from input_tokens.
+  ("anthropic", SSE, _anthropic_stream(1000, 250, cache_write=30, cache_read=400), 1680),
+  ("anthropic", JSON_TYPE, _anthropic_json(1000, 250, cache_write=30, cache_read=400), 1680),
+  # OpenAI's input_tokens already includes its cached tokens.
+  ("responses", SSE, _responses_stream(900, 100), 1000),
+  ("responses", JSON_TYPE, _responses_json(900, 100), 1000),
+])
+def test_the_usage_a_provider_reports_is_read_from_its_stream_or_reply(wire, content_type, reply, expected, piece):
+  assert _meter_reading(wire, 200, content_type, reply, piece) == expected
+
+
+def test_usage_in_the_final_event_counts_input_the_first_event_did_not_have():
+  # With provider-run search, Anthropic's closing event repeats the input
+  # counted so far, search results included; the larger figure is the bill.
+  reply = _sse(
+    ("message_start", {"type": "message_start", "message": {"usage": {"input_tokens": 100, "output_tokens": 1}}}),
+    ("message_delta", {"type": "message_delta", "usage": {"input_tokens": 40_000, "output_tokens": 300}}),
+  )
+  assert _meter_reading("anthropic", 200, SSE, reply) == 40_300
+
+
+def test_a_reply_without_usage_or_after_a_failure_reports_none():
+  none = _sse(("message_stop", {"type": "message_stop"}))
+  assert _meter_reading("anthropic", 200, SSE, none) is None
+  assert _meter_reading("anthropic", 200, JSON_TYPE, b"{not json") is None
+  assert _meter_reading("responses", 200, JSON_TYPE, b"") is None
+  assert _meter_reading("anthropic", 529, JSON_TYPE, _anthropic_json(10, 10)) is None
+  assert _meter_reading("anthropic", 429, SSE, _anthropic_stream(10, 10)) is None
+
+
+def test_a_stream_that_ends_early_reports_the_usage_it_had_sent():
+  started = _anthropic_stream(5000, 90).split(b"event: content_block_delta")[0]
+  assert _meter_reading("anthropic", 200, SSE, started) == 5001
+
+
+def test_a_line_too_long_to_read_is_skipped_and_the_next_one_still_counts(monkeypatch):
+  from app import agent_relay_usage
+
+  monkeypatch.setattr(agent_relay_usage, "MAX_READ_BYTES", 300)
+  long = b"data: " + b'{"usage":' + b"x" * 500 + b"}\n"
+  reply = long + _anthropic_stream(100, 10)
+  assert _meter_reading("anthropic", 200, SSE, reply, piece=13) == 110
+
+
+REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+def _provider_replies(monkeypatch, status, content_type, reply, piece=7):
+  """Stand in for the provider's server: ``reply`` goes back in pieces of
+  ``piece`` bytes. The relay itself runs, so what a client receives is what
+  its own stream hands on."""
+  async def provider_upstream(provider, target, query, headers, *, data_dir):
+    return agent_gateway.Upstream("https://provider.example/" + target, {})
+
+  async def pieces():
+    for start in range(0, len(reply), piece):
+      yield reply[start:start + piece]
+
+  transport = httpx.MockTransport(lambda _request: httpx.Response(
+    status, headers={"content-type": content_type}, content=pieces(),
+  ))
+  monkeypatch.setattr(agent_gateway, "provider_upstream", provider_upstream)
+  monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: REAL_ASYNC_CLIENT(transport=transport, **kw))
+
+
+ASKS = {
+  "claude": ("v1/messages", {"model": "claude-sonnet-4-6", "max_tokens": 1000, "messages": []}),
+  "codex": ("v1/responses", {"model": "gpt-5.5", "max_output_tokens": 1000, "input": []}),
+}
+
+
+def _tokens_used(db, ticket):
+  db.expire_all()
+  return db.get(models.AgentRelayTicket, ticket).tokens_used
+
+
+def _ticket_for(client, db, provider):
+  _grant_row, secret = _grant(db)
+  response = client.post(
+    "/api/agent-relay/ticket", headers={"X-Mobius-Relay": secret},
+    json={"run": "run-1", "provider": provider, "chat": "chat-1"},
+  )
+  return response.json()["ticket"]
+
+
+@pytest.mark.parametrize("provider, content_type, reply", [
+  ("claude", SSE, _anthropic_stream(200_000, 400, cache_read=50_000)),
+  ("claude", JSON_TYPE, _anthropic_json(200_000, 400, cache_read=50_000)),
+  ("codex", SSE, _responses_stream(250_000, 400)),
+  ("codex", JSON_TYPE, _responses_json(250_000, 400)),
+])
+def test_a_reply_that_used_more_than_was_reserved_is_charged_what_it_used(client, db, monkeypatch, provider, content_type, reply):
+  # Search results, PDF pages and stored context are input the body does not
+  # show: the provider's own figure is charged, the bytes sent on are not
+  # changed, and the ticket then admits nothing more.
+  monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 250_000)
+  path, ask = ASKS[provider]
+  ticket = _ticket_for(client, db, provider)
+  _provider_replies(monkeypatch, 200, content_type, reply)
+
+  first = client.post(f"/api/agent-relay/{ticket}/{path}", json=ask)
+
+  assert first.status_code == 200
+  assert first.content == reply
+  assert _tokens_used(db, ticket) == 250_400
+  second = client.post(f"/api/agent-relay/{ticket}/{path}", json=ask)
+  assert second.status_code == 403
+
+
+def test_a_ticket_whose_replies_used_its_budget_admits_no_further_request(client, db, monkeypatch):
+  # The reservation (about 1,000) fit the budget; the reply's figure used it.
+  monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 4000)
+  path, ask = ASKS["claude"]
+  ticket = _ticket_for(client, db, "claude")
+  _provider_replies(monkeypatch, 200, SSE, _anthropic_stream(3900, 100))
+
+  answers = [client.post(f"/api/agent-relay/{ticket}/{path}", json=ask) for _ in range(2)]
+
+  assert [a.status_code for a in answers] == [200, 403]
+  assert _tokens_used(db, ticket) == 4000
+
+
+@pytest.mark.parametrize("content_type, reply", [
+  (SSE, _anthropic_stream(10, 5)),
+  (SSE, _sse(("message_stop", {"type": "message_stop"}))),
+  (JSON_TYPE, b"not a usage report"),
+  (JSON_TYPE, _anthropic_json(10, 5)),
+])
+def test_a_reply_that_used_less_or_said_nothing_keeps_the_reservation(client, db, monkeypatch, content_type, reply):
+  path, ask = ASKS["claude"]
+  ticket = _ticket_for(client, db, "claude")
+  # What a request is reserved: the first reply reports a figure over it.
+  _provider_replies(monkeypatch, 200, JSON_TYPE, b"{}")
+  client.post(f"/api/agent-relay/{ticket}/{path}", json=ask)
+  reserved = _tokens_used(db, ticket)
+  assert reserved >= 1000
+
+  _provider_replies(monkeypatch, 200, content_type, reply)
+  answer = client.post(f"/api/agent-relay/{ticket}/{path}", json=ask)
+
+  assert answer.status_code == 200 and answer.content == reply
+  assert _tokens_used(db, ticket) == 2 * reserved
+
+
+def test_a_failed_provider_reply_keeps_the_reservation(client, db, monkeypatch):
+  path, ask = ASKS["claude"]
+  ticket = _ticket_for(client, db, "claude")
+  _provider_replies(monkeypatch, 529, JSON_TYPE, b"{}")
+  client.post(f"/api/agent-relay/{ticket}/{path}", json=ask)
+  reserved = _tokens_used(db, ticket)
+
+  _provider_replies(monkeypatch, 529, JSON_TYPE, _anthropic_json(900_000, 1))
+  assert client.post(f"/api/agent-relay/{ticket}/{path}", json=ask).status_code == 529
+  assert _tokens_used(db, ticket) == 2 * reserved
+
+
+def test_counting_the_reported_usage_happens_off_the_event_loop(client, db, monkeypatch):
+  path, ask = ASKS["claude"]
+  ticket = _ticket_for(client, db, "claude")
+  _provider_replies(monkeypatch, 200, SSE, _anthropic_stream(500_000, 10))
+
+  response, on_loop = _commits_on_the_event_loop(
+    lambda: client.post(f"/api/agent-relay/{ticket}/{path}", json=ask),
+  )
+
+  assert response.status_code == 200
+  assert on_loop == []
+  assert _tokens_used(db, ticket) == 500_010
 
 
 def _confine(provider, path, body, **kwargs):

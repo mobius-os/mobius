@@ -7,6 +7,9 @@ guest can use, and the output ceiling and the cost counted against the
 ticket's token budget (``agent_relay.TICKET_MAX_TOKENS``) come from the
 request, not from the host's word. A request that names no output limit is
 given the ceiling, so what is counted is what the provider may produce.
+What is counted here is a reservation, from what the body shows; input it does
+not show is charged afterwards from the provider's own usage figure
+(``agent_relay_usage``).
 """
 
 from __future__ import annotations

@@ -309,6 +309,19 @@ def ticket_spends(db: Session, row: models.AgentRelayTicket, tokens: int) -> boo
   return counted == 1
 
 
+def ticket_owes(db: Session, ticket_id: str, tokens: int) -> None:
+  """Count ``tokens`` more against a ticket's budget that its provider's reply
+  showed a request used beyond what was reserved for it. The request has
+  already run, so this does not ask whether the budget covers them: it may end
+  above the budget, and the ticket then admits no further request
+  (``ticket_allows``). One statement, as concurrent replies settle at once."""
+  tickets = models.AgentRelayTicket
+  db.query(tickets).filter(tickets.id == ticket_id).update(
+    {tickets.tokens_used: tickets.tokens_used + tokens}, synchronize_session=False,
+  )
+  db.commit()
+
+
 def public_url() -> str:
   """This Möbius's public base URL, where a host reaches its relay."""
   from app.config import get_settings

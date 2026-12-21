@@ -19,16 +19,19 @@ ceiling, and counts its tokens against the ticket's budget
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app import agent_gateway, agent_relay, agent_relay_limits, models, settled
+from app import agent_gateway, agent_relay, agent_relay_limits, agent_relay_usage, models, settled
 from app.config import get_settings
 from app.database import SessionLocal, get_db
 
+log = logging.getLogger("mobius.agent_relay")
 router = APIRouter(prefix="/api/agent-relay", tags=["agent-relay"])
 
 RELAY_HEADER = "x-mobius-relay"
@@ -77,7 +80,10 @@ def create_ticket(
   return {"ticket": row.id, "expires_at": row.expires_at.isoformat()}
 
 
-async def _relay(upstream: agent_gateway.Upstream, body: bytes):
+async def _relay(
+  upstream: agent_gateway.Upstream, body: bytes, ticket_id: str, reserved: int,
+  meter: agent_relay_usage.UsageMeter | None,
+):
   client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20))
   try:
     reply = await client.send(
@@ -89,14 +95,25 @@ async def _relay(upstream: agent_gateway.Upstream, body: bytes):
   except httpx.HTTPError as exc:
     await client.aclose()
     return _error(502, f"The AI provider is unreachable ({type(exc).__name__}).")
+  if meter is not None:
+    meter.begin(reply.status_code, reply.headers.get("content-type"))
 
   async def stream():
     try:
       async for chunk in reply.aiter_bytes():
+        if meter is not None:
+          meter.feed(chunk)
         yield chunk
     finally:
-      await reply.aclose()
-      await client.aclose()
+      teardown = settled.Teardown(log, f"ticket={ticket_id}")
+      await teardown.step(reply.aclose(), "Closing the provider reply")
+      await teardown.step(client.aclose(), "Closing the provider client")
+      if meter is not None:
+        await teardown.step(
+          settled.run_settled(_settle, ticket_id, reserved, meter),
+          "Counting the provider's reported usage",
+        )
+      teardown.finish()
 
   headers = {
     k: v for k, v in reply.headers.items() if k.lower() in agent_gateway.REPLY_HEADERS
@@ -107,6 +124,21 @@ async def _relay(upstream: agent_gateway.Upstream, body: bytes):
     headers=headers,
     media_type=reply.headers.get("content-type"),
   )
+
+
+def _settle(ticket_id: str, reserved: int, meter: agent_relay_usage.UsageMeter) -> None:
+  """Charge a ticket what the provider says a request used beyond what was
+  reserved for it. The reservation stays the charge when the reply reported no
+  usage or less. A request is only ever charged more, never refunded, so the
+  reservation is a floor and nothing it let through is counted at less: the
+  provider's figure is for a request that has already run, so the worst a
+  guest's host can do with input the body hides is overshoot once, by the one
+  request in flight. Off the event loop, as it commits."""
+  actual = meter.tokens()
+  if actual is None or actual <= reserved:
+    return
+  with SessionLocal() as db:
+    agent_relay.ticket_owes(db, ticket_id, actual - reserved)
 
 
 def _admit(ticket_id: str) -> str | JSONResponse:
@@ -170,4 +202,7 @@ async def relay_model_request(ticket_id: str, path: str, request: Request):
   refused = await settled.run_settled(_charge, ticket_id, tokens)
   if refused is not None:
     return refused
-  return await _relay(upstream, body)
+  meter = None
+  if target in agent_relay_limits.GENERATING:
+    meter = agent_relay_usage.UsageMeter(agent_gateway.WIRE[provider])
+  return await _relay(upstream, body, ticket_id, tokens, meter)
