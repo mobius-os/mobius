@@ -56,15 +56,21 @@ export function makeKeys() {
   // The box of the viewport the element can show in: the viewport cut by every
   // ancestor that clips its overflow, up to a fixed-position one (whose own
   // ancestors don't clip it). The body's overflow belongs to the viewport
-  // unless the root clips its own.
+  // unless the root clips its own. A scroll container's scroll-padding (and
+  // the root's, for the viewport) is the area its own sticky or fixed header
+  // covers, the same area the browser keeps focused and anchored content out
+  // of, so the card stays out of it too.
   function clipOf(element) {
     const root = document.documentElement
     let top = 0
     let left = 0
-    let bottom = root.clientHeight || window.innerHeight
-    let right = root.clientWidth || window.innerWidth
+    const viewportHeight = root.clientHeight || window.innerHeight
+    const viewportWidth = root.clientWidth || window.innerWidth
+    let bottom = viewportHeight
+    let right = viewportWidth
     const rootStyle = getComputedStyle(root)
     const bodyIsViewport = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible'
+    let inViewport = true
     for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
       const style = getComputedStyle(node)
       if (!(node === document.body && bodyIsViewport)) {
@@ -74,21 +80,49 @@ export function makeKeys() {
           const box = node.getBoundingClientRect()
           const innerTop = box.top + node.clientTop
           const innerLeft = box.left + node.clientLeft
+          const pad = scrollPadding(style, node.clientWidth, node.clientHeight)
           if (clipsY) {
-            top = Math.max(top, innerTop)
-            bottom = Math.min(bottom, innerTop + node.clientHeight)
+            top = Math.max(top, innerTop + pad.top)
+            bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom)
           }
           if (clipsX) {
-            left = Math.max(left, innerLeft)
-            right = Math.min(right, innerLeft + node.clientWidth)
+            left = Math.max(left, innerLeft + pad.left)
+            right = Math.min(right, innerLeft + node.clientWidth - pad.right)
           }
         }
       }
-      if (style.position === 'fixed') break
+      if (style.position === 'fixed') { inViewport = false; break }
+    }
+    if (inViewport) {
+      const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true)
+      top += pad.top
+      bottom -= pad.bottom
+      left += pad.left
+      right -= pad.right
     }
     top = Math.round(top)
     left = Math.round(left)
     return { top, left, bottom: Math.max(top, Math.round(bottom)), right: Math.max(left, Math.round(right)) }
+  }
+
+  // A scroll container's scroll-padding in pixels (``auto`` is none). Only a
+  // scroll container has one: ``overflow: clip`` boxes and plain boxes don't;
+  // the viewport always scrolls, so the root's counts (``viewport``).
+  function scrollPadding(style, width, height, viewport = false) {
+    const scrolls = viewport
+      || [style.overflowX, style.overflowY].some(value => value === 'auto' || value === 'scroll' || value === 'hidden')
+    const side = (value, size) => {
+      if (!scrolls || typeof value !== 'string') return 0
+      const number = parseFloat(value)
+      if (!Number.isFinite(number) || number <= 0) return 0
+      return value.endsWith('%') ? (number / 100) * size : number
+    }
+    return {
+      top: side(style.scrollPaddingTop, height),
+      bottom: side(style.scrollPaddingBottom, height),
+      left: side(style.scrollPaddingLeft, width),
+      right: side(style.scrollPaddingRight, width),
+    }
   }
 
   function sameBox(a, b, fields) {

@@ -176,3 +176,29 @@ test('focus moving into the card scrolls just the focused control into view, at 
   fromShell({ type: 'moebius:key-spot-reveal', id: 'spot-9', height: 300, from: 0, to: 10 })
   assert.equal(scrolled.length, 2)
 })
+
+test("a sticky or fixed header the app declares with scroll-padding is kept clear of the card", () => {
+  const body = globalThis.document.body
+  // A header sticky inside the scroller, declared the standard way.
+  const region = {
+    parentElement: body, style: { overflowY: 'auto', scrollPaddingTop: '48px', scrollPaddingBottom: '10%' },
+    clientTop: 0, clientLeft: 0, clientWidth: 600, clientHeight: 700,
+    getBoundingClientRect: () => ({ top: 100, left: 0, width: 600, height: 700 }),
+  }
+  const keys = makeKeys()
+  keys.showRequestIn(element({ top: 300, left: 40, width: 400 }, region), 'a-key')
+  assert.deepEqual(posted.at(-1).clip, { top: 148, left: 0, bottom: 730, right: 600 })
+
+  // overflow: clip is no scroll container, so its scroll-padding means nothing.
+  const clipped = { ...region, style: { overflowY: 'clip', scrollPaddingTop: '48px' } }
+  keys.showRequestIn(element({ top: 300, left: 40, width: 400 }, clipped), 'b-key')
+  nextFrame()
+  assert.deepEqual(posted.find(message => message.key === 'b-key').clip, { top: 100, left: 0, bottom: 800, right: 600 })
+})
+
+test("a header fixed over a scrolling page, declared on the root, is kept clear too", () => {
+  globalThis.document.documentElement.style.scrollPaddingTop = '56px'
+  const keys = makeKeys()
+  keys.showRequestIn(element({ top: 30, left: 0, width: 300 }), 'a-key')
+  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 0, bottom: 800, right: 600 })
+})

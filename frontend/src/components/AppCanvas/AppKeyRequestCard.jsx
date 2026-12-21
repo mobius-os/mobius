@@ -148,8 +148,9 @@ function KeySpotLayer({ children }) {
 
 /**
  * One card in the spot the app marked, reporting its height to the spot's
- * document (0 once it goes). It sits in a band cut to the spot's clip, so the
- * part scrolled out of the app's container is neither painted nor tapped.
+ * document (0 once it goes). It sits in a box cut to the spot's clip on every
+ * side, so the part scrolled out of the app's container, or under a header
+ * its scroll-padding declares, is neither painted nor tapped.
  * Keyboard focus entering it asks the page to scroll the focused control into
  * view, as a browser does with its own controls; until then it may be out of
  * sight, never out of reach.
@@ -191,13 +192,16 @@ export function KeySpotCard({ spot, width, onMessage, children }) {
       to: Math.ceil(target.bottom - card.top) + KEY_SPOT_REVEAL_MARGIN,
     })
   }
-  const band = spot.clip && spot.clip.right > spot.clip.left
-    ? { top: spot.clip.top, height: spot.clip.bottom - spot.clip.top }
-    : { top: 0, height: spot.clip ? 0 : '100%' }
+  // The part of the canvas the spot shows in, or all of it for a frame that
+  // reports no clip.
+  const band = spot.clip
+    ? { top: spot.clip.top, left: spot.clip.left,
+      width: spot.clip.right - spot.clip.left, height: spot.clip.bottom - spot.clip.top }
+    : { top: 0, left: 0, width: '100%', height: '100%' }
   return (
     <div className="app-key-request__spot-clip" style={band}>
       <section ref={ref} className="app-key-request__card app-key-request__card--spot" onFocus={reveal}
-        style={{ top: box.top - band.top, left: box.left, width: box.width }}>
+        style={{ top: box.top - band.top, left: box.left - band.left, width: box.width }}>
         {children}
       </section>
     </div>

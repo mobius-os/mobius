@@ -146,3 +146,13 @@ test("spots belong to the document that marked them: a promotion or a reload sta
   const fresh = recordKeySpot(old, 4, 13, first)
   assert.deepEqual(liveKeySpots(fresh, 4).map(spot => [spot.doc, spot.id]), [['4:13', 'spot-1']])
 })
+
+test("a spot scrolled out of its container's sides keeps its place, so its card is cut there", () => {
+  const clip = { top: 56, left: 16, bottom: 800, right: 374 }
+  // Wholly past the right edge (the next step of a sideways setup).
+  assert.deepEqual(keySpotCardBox({ top: 100, left: 390, width: 326 }, 390, clip), { top: 100, left: 390, width: 326 })
+  // Half scrolled out to the left: it moves with the page rather than jumping in.
+  assert.deepEqual(keySpotCardBox({ top: 100, left: -150, width: 326 }, 390, clip), { top: 100, left: -150, width: 326 })
+  // Back inside: pulled within the container's sides as before.
+  assert.deepEqual(keySpotCardBox({ top: 100, left: 32, width: 326 }, 390, clip), { top: 100, left: 32, width: 326 })
+})

@@ -54,12 +54,16 @@ test("the card is cut to the part of the page its spot shows in", () => {
   const { tree } = renderCard(spotOf(3, 11, { rect: { top: 20, left: 24, width: 480 }, clip: { top: 56, left: 0, bottom: 800, right: 800 } }))
   const [band, card] = elementsOf(tree())
   assert.equal(band.props.className, 'app-key-request__spot-clip')
-  assert.deepEqual(band.props.style, { top: 56, height: 744 })
+  assert.deepEqual(band.props.style, { top: 56, left: 0, width: 800, height: 744 })
   // The card keeps its place in the page: 36 px of it are above the band, cut off.
   assert.deepEqual(card.props.style, { top: -36, left: 24, width: 480 })
-  // Scrolled out of its container sideways: nothing of it shows.
-  const away = renderCard(spotOf(3, 11, { clip: { top: 56, left: 300, bottom: 800, right: 300 } }))
-  assert.equal(elementsOf(away.tree())[0].props.style.height, 0)
+  // The next step of a sideways setup, scrolled wholly out to the right of
+  // the 390 px scrollport: the card stays at its spot, outside the box that
+  // cuts it, instead of being pulled over the current step.
+  const away = renderCard(spotOf(3, 11, { rect: { top: 120, left: 390, width: 326 }, clip: { top: 56, left: 16, bottom: 800, right: 374 } }))
+  const [awayBand, awayCard] = elementsOf(away.tree())
+  assert.deepEqual(awayBand.props.style, { top: 56, left: 16, width: 358, height: 744 })
+  assert.equal(awayCard.props.style.left, 374)
 })
 
 test('keyboard focus entering the card asks its page to reveal the focused control', () => {

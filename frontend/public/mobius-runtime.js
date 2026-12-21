@@ -4943,10 +4943,13 @@ function makeKeys() {
 		const root = document.documentElement;
 		let top = 0;
 		let left = 0;
-		let bottom = root.clientHeight || window.innerHeight;
-		let right = root.clientWidth || window.innerWidth;
+		const viewportHeight = root.clientHeight || window.innerHeight;
+		const viewportWidth = root.clientWidth || window.innerWidth;
+		let bottom = viewportHeight;
+		let right = viewportWidth;
 		const rootStyle = getComputedStyle(root);
 		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
+		let inViewport = true;
 		for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
 			const style = getComputedStyle(node);
 			if (!(node === document.body && bodyIsViewport)) {
@@ -4956,17 +4959,28 @@ function makeKeys() {
 					const box = node.getBoundingClientRect();
 					const innerTop = box.top + node.clientTop;
 					const innerLeft = box.left + node.clientLeft;
+					const pad = scrollPadding(style, node.clientWidth, node.clientHeight);
 					if (clipsY) {
-						top = Math.max(top, innerTop);
-						bottom = Math.min(bottom, innerTop + node.clientHeight);
+						top = Math.max(top, innerTop + pad.top);
+						bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom);
 					}
 					if (clipsX) {
-						left = Math.max(left, innerLeft);
-						right = Math.min(right, innerLeft + node.clientWidth);
+						left = Math.max(left, innerLeft + pad.left);
+						right = Math.min(right, innerLeft + node.clientWidth - pad.right);
 					}
 				}
 			}
-			if (style.position === "fixed") break;
+			if (style.position === "fixed") {
+				inViewport = false;
+				break;
+			}
+		}
+		if (inViewport) {
+			const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true);
+			top += pad.top;
+			bottom -= pad.bottom;
+			left += pad.left;
+			right -= pad.right;
 		}
 		top = Math.round(top);
 		left = Math.round(left);
@@ -4975,6 +4989,21 @@ function makeKeys() {
 			left,
 			bottom: Math.max(top, Math.round(bottom)),
 			right: Math.max(left, Math.round(right))
+		};
+	}
+	function scrollPadding(style, width, height, viewport = false) {
+		const scrolls = viewport || [style.overflowX, style.overflowY].some((value) => value === "auto" || value === "scroll" || value === "hidden");
+		const side = (value, size) => {
+			if (!scrolls || typeof value !== "string") return 0;
+			const number = parseFloat(value);
+			if (!Number.isFinite(number) || number <= 0) return 0;
+			return value.endsWith("%") ? number / 100 * size : number;
+		};
+		return {
+			top: side(style.scrollPaddingTop, height),
+			bottom: side(style.scrollPaddingBottom, height),
+			left: side(style.scrollPaddingLeft, width),
+			right: side(style.scrollPaddingRight, width)
 		};
 	}
 	function sameBox(a, b, fields) {

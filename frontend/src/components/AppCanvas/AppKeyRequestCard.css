@@ -51,13 +51,12 @@
   pointer-events: none;
 }
 
-/* The band of the canvas the spot shows in (its app's scroll containers): the
-   card is cut to it for painting and taps, so a form scrolled under the app's
-   own header never covers it. clip, for the same reason as above. */
+/* The box of the canvas the spot shows in (its app's scroll containers, less
+   their scroll-padding): the card is cut to it for painting and taps, so a
+   form scrolled under the app's own header, or a step scrolled out sideways,
+   never covers what the owner sees. clip, for the same reason as above. */
 .app-key-request__spot-clip {
   position: absolute;
-  left: 0;
-  right: 0;
   overflow: clip;
   pointer-events: none;
 }
