@@ -7,7 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { appQueries, themeQueries } from '../../hooks/queries.js'
 import { serviceSurfaceFrameUrl } from '../../lib/serviceSurface.js'
-import { keySpotFromMessage } from '../../lib/keyRequestPlaces.js'
+import { forgetKeySpots, keySpotFromMessage, liveKeySpots as liveKeySpotsOf, recordKeySpot } from '../../lib/keyRequestPlaces.js'
 import { useReachabilityPhase } from '../../hooks/useOnlineStatus.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import useImmersiveStateEcho from '../../hooks/useImmersiveStateEcho.js'
@@ -881,6 +881,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           frameNavRef.current.delete(v)
           frameImmersiveRef.current.delete(v)
           blockDocumentsRef.current.delete(v)
+          setKeySpotsByVersion(current => forgetKeySpots(current, v))
           cache.delete(v)
         }
       }
@@ -898,11 +899,13 @@ const AppCanvas = forwardRef(function AppCanvas({
   liveVersionRef.current = swap.liveVersion
 
   // Spots each frame marked for its key requests (runtime/keySpots.js), by
-  // frame version: a frame reports a spot once and again only when it moves,
-  // so an incoming frame's spots are kept for when it is promoted. Only the
-  // live frame's are drawn (AppKeyRequestCard), and a promotion forgets the
-  // rest. A withdrawn spot is kept with a null rect, so the frame's claim on
-  // its key outlives the element (the owner moved to another page).
+  // frame version and the exact document that marked them (recordKeySpot): a
+  // frame reports a spot once and again only when it moves, so an incoming
+  // frame's spots are kept for when it is promoted. Only the live frame's are
+  // drawn (AppKeyRequestCard), and a promotion forgets the rest; a reload or
+  // a removed frame forgets that frame's (handleFrameLoad, frameRefCb). A
+  // withdrawn spot is kept with a null rect, so the frame's claim on its key
+  // outlives the element (the owner moved to another page).
   const [keySpotsByVersion, setKeySpotsByVersion] = useState(() => new Map())
   const postToFrameRef = useRef(null)
   useEffect(() => {
@@ -911,11 +914,15 @@ const AppCanvas = forwardRef(function AppCanvas({
       : new Map(current.has(swap.liveVersion) ? [[swap.liveVersion, current.get(swap.liveVersion)]] : [])))
   }, [swap.liveVersion])
   const liveKeySpots = useMemo(
-    () => [...(keySpotsByVersion.get(swap.liveVersion)?.values() || [])],
+    () => liveKeySpotsOf(keySpotsByVersion, swap.liveVersion),
     [keySpotsByVersion, swap.liveVersion],
   )
-  const postKeySpotSize = useCallback((id, height) => {
-    postToFrameRef.current?.(liveVersionRef.current, { type: 'moebius:key-spot-size', id, height })
+  // A card's height and reveal messages go to the document that marked its
+  // spot, and to nothing once that document is gone or reloaded: a successor
+  // numbers its spots from spot-1 too.
+  const postToKeySpot = useCallback((spot, message) => {
+    if (blockDocumentsRef.current.get(spot.version)?.generation !== spot.generation) return
+    postToFrameRef.current?.(spot.version, { ...message, id: spot.id })
   }, [])
   const activeRef = useRef(active)
   activeRef.current = active
@@ -1291,17 +1298,14 @@ const AppCanvas = forwardRef(function AppCanvas({
       // garbage reads as a release, the safe direction).
       if (msg.type === 'moebius:key-spot') {
         const spot = keySpotFromMessage(msg)
-        if (!spot) return
-        setKeySpotsByVersion(current => {
-          const next = new Map(current)
-          const spots = new Map(next.get(srcVersion) || [])
-          // A withdrawn spot stays as the frame's claim on its key (rect
-          // null): its request then waits for the page to show a spot again
-          // instead of opening the dialog (placeAppKeyRequests).
-          spots.set(spot.id, spot)
-          next.set(srcVersion, spots)
-          return next
-        })
+        // App code runs only after this document's frame-init, which its
+        // load sends, so a loaded document is the one that marked the spot.
+        const generation = blockDocumentsRef.current.get(srcVersion)?.generation
+        if (!spot || generation == null) return
+        // A withdrawn spot stays as the frame's claim on its key (rect
+        // null): its request then waits for the page to show a spot again
+        // instead of opening the dialog (placeAppKeyRequests).
+        setKeySpotsByVersion(current => recordKeySpot(current, srcVersion, generation, spot))
         return
       }
 
@@ -2204,6 +2208,8 @@ const AppCanvas = forwardRef(function AppCanvas({
     frameNavRef.current.set(v, { instanceId })
     // onLoad always denotes a new document, even when its version survives.
     const blockDocument = blockDocumentsRef.current.load(v)
+    // The old document's spots went with it; the new one marks its own.
+    setKeySpotsByVersion(current => forgetKeySpots(current, v))
     if (v === liveVersionRef.current && reportedBlockRef.current && blockSessionRef.current) {
       reportedBlockRef.current = { generation: blockDocument.generation, supported: null }
       // Commit the block host's reset before this document's init: otherwise
@@ -2329,7 +2335,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>
-          <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotSize={postKeySpotSize} />
+          <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotMessage={postToKeySpot} />
         </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP

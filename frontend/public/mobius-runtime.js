@@ -4939,33 +4939,103 @@ function makeKeys() {
 			width: Math.round(box.width)
 		};
 	}
-	function samePlace(a, b) {
-		return a === b || a && b && a.top === b.top && a.left === b.left && a.width === b.width;
+	function clipOf(element) {
+		const root = document.documentElement;
+		let top = 0;
+		let left = 0;
+		let bottom = root.clientHeight || window.innerHeight;
+		let right = root.clientWidth || window.innerWidth;
+		const rootStyle = getComputedStyle(root);
+		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
+		for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+			const style = getComputedStyle(node);
+			if (!(node === document.body && bodyIsViewport)) {
+				const clipsX = style.overflowX !== "visible";
+				const clipsY = style.overflowY !== "visible";
+				if (clipsX || clipsY) {
+					const box = node.getBoundingClientRect();
+					const innerTop = box.top + node.clientTop;
+					const innerLeft = box.left + node.clientLeft;
+					if (clipsY) {
+						top = Math.max(top, innerTop);
+						bottom = Math.min(bottom, innerTop + node.clientHeight);
+					}
+					if (clipsX) {
+						left = Math.max(left, innerLeft);
+						right = Math.min(right, innerLeft + node.clientWidth);
+					}
+				}
+			}
+			if (style.position === "fixed") break;
+		}
+		top = Math.round(top);
+		left = Math.round(left);
+		return {
+			top,
+			left,
+			bottom: Math.max(top, Math.round(bottom)),
+			right: Math.max(left, Math.round(right))
+		};
+	}
+	function sameBox(a, b, fields) {
+		return a === b || Boolean(a && b && fields.every((field) => a[field] === b[field]));
 	}
 	function check() {
 		loop = 0;
 		for (const [id, spot] of spots) {
 			const rect = placeOf(spot.element);
-			if (!samePlace(rect, spot.rect)) {
+			const clip = rect ? clipOf(spot.element) : null;
+			if (!sameBox(rect, spot.rect, [
+				"top",
+				"left",
+				"width"
+			]) || !sameBox(clip, spot.clip, [
+				"top",
+				"left",
+				"bottom",
+				"right"
+			])) {
 				spot.rect = rect;
+				spot.clip = clip;
 				post({
 					type: "moebius:key-spot",
 					id,
 					key: spot.key,
-					rect
+					rect,
+					clip
 				});
 			}
 		}
 		if (spots.size > 0 && typeof requestAnimationFrame === "function") loop = requestAnimationFrame(check);
 	}
+	function pixels(value, maximum = Infinity) {
+		return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0;
+	}
+	function reveal(element, height, from, to) {
+		const { scrollMarginTop, scrollMarginBottom } = element.style;
+		element.style.scrollMarginTop = `${-from}px`;
+		element.style.scrollMarginBottom = `${-(height - to)}px`;
+		try {
+			element.scrollIntoView({
+				block: "nearest",
+				inline: "nearest"
+			});
+		} finally {
+			element.style.scrollMarginTop = scrollMarginTop;
+			element.style.scrollMarginBottom = scrollMarginBottom;
+		}
+	}
 	function onMessage(event) {
 		if (event.source !== window.parent) return;
 		const message = event.data;
-		if (message?.type !== "moebius:key-spot-size") return;
+		if (message?.type !== "moebius:key-spot-size" && message?.type !== "moebius:key-spot-reveal") return;
 		const spot = spots.get(message.id);
 		if (!spot) return;
-		const height = Number.isFinite(message.height) ? Math.max(0, Math.round(message.height)) : 0;
+		const height = pixels(message.height);
 		spot.element.style.height = `${height}px`;
+		if (message.type !== "moebius:key-spot-reveal" || typeof spot.element.scrollIntoView !== "function") return;
+		const from = pixels(message.from, height);
+		reveal(spot.element, height, from, Math.max(from, pixels(message.to, height)));
 	}
 	if (hasParent) window.addEventListener("message", onMessage);
 	function remove(id) {
@@ -4977,7 +5047,8 @@ function makeKeys() {
 			type: "moebius:key-spot",
 			id,
 			key: spot.key,
-			rect: null
+			rect: null,
+			clip: null
 		});
 	}
 	return {
@@ -4989,6 +5060,7 @@ function makeKeys() {
 				element,
 				key,
 				rect: void 0,
+				clip: void 0,
 				height: element.style.height
 			});
 			element.style.height = "0px";

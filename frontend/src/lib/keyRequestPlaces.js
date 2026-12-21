@@ -43,18 +43,61 @@ const SPOT_MAX_PX = 100000
 
 /**
  * A live frame's ``moebius:key-spot`` message (runtime/keySpots.js) as
- * ``{id, key, rect}`` (``rect`` null withdraws the spot), or null when it is
- * not one. The frame's own words, so every field is checked.
+ * ``{id, key, rect, clip}`` (``rect`` null withdraws the spot; ``clip`` is the
+ * box of the frame's viewport the spot can show in, or null for all of it),
+ * or null when it is not one. The frame's own words, so every field is checked.
  */
 export function keySpotFromMessage(message) {
   if (message?.type !== 'moebius:key-spot') return null
-  const { id, key, rect } = message
+  const { id, key, rect, clip } = message
   if (typeof id !== 'string' || !SPOT_ID_RE.test(id)) return null
   if (typeof key !== 'string' || !SPOT_KEY_RE.test(key)) return null
-  if (rect === null) return { id, key, rect: null }
+  if (rect === null) return { id, key, rect: null, clip: null }
   const number = value => Number.isFinite(value) && Math.abs(value) <= SPOT_MAX_PX
   if (!rect || !number(rect.top) || !number(rect.left) || !number(rect.width) || rect.width <= 0) return null
-  return { id, key, rect: { top: rect.top, left: rect.left, width: rect.width } }
+  let box = null
+  if (clip != null) {
+    if (![clip.top, clip.left, clip.bottom, clip.right].every(number)) return null
+    if (clip.bottom < clip.top || clip.right < clip.left) return null
+    box = { top: clip.top, left: clip.left, bottom: clip.bottom, right: clip.right }
+  }
+  return { id, key, rect: { top: rect.top, left: rect.left, width: rect.width }, clip: box }
+}
+
+/**
+ * The spots of the frames in one canvas, each kept for the exact document
+ * that marked it: ``Map<version, {generation, spots: Map<id, spot>}>``, where
+ * ``generation`` names the document load (appBlockSessionHost's
+ * createBlockDocuments). Every document numbers its spots from ``spot-1``, so
+ * a spot is known by its document as well as its id: a promotion or a reload
+ * gives a new card, and its height goes only to the document that owns it.
+ */
+export function recordKeySpot(byVersion, version, generation, spot) {
+  const current = byVersion.get(version)
+  const spots = new Map(current?.generation === generation ? current.spots : [])
+  spots.set(spot.id, spot)
+  return new Map(byVersion).set(version, { generation, spots })
+}
+
+/** A frame's document went away or reloaded: its spots go with it. */
+export function forgetKeySpots(byVersion, version) {
+  if (!byVersion.has(version)) return byVersion
+  const next = new Map(byVersion)
+  next.delete(version)
+  return next
+}
+
+/**
+ * The live frame's spots, each with ``doc`` (``"<version>:<generation>"``),
+ * ``version`` and ``generation``: the document a card's height and reveal
+ * messages are for, and part of the card's identity.
+ */
+export function liveKeySpots(byVersion, liveVersion) {
+  const entry = byVersion.get(liveVersion)
+  if (!entry) return []
+  return [...entry.spots.values()].map(spot => ({
+    ...spot, version: liveVersion, generation: entry.generation, doc: `${liveVersion}:${entry.generation}`,
+  }))
 }
 
 /**
@@ -95,11 +138,17 @@ const KEY_SPOT_MARGIN = 8
  * canvas's own: the frame fills it) in a canvas ``width`` pixels wide: the
  * spot's top and left, as wide as the spot but never narrower than
  * KEY_SPOT_MIN_WIDTH, and pulled back inside the canvas so it is never cut off
- * at the sides. Its height is its own; the page makes room for it.
+ * at the sides. Its height is its own; the page makes room for it. With
+ * ``clip`` (the spot's scroll containers, keySpotFromMessage) the card also
+ * stays between its left and right edges; above and below, the card is cut
+ * to it instead (KeySpotCard), so it scrolls out of its container like the
+ * page around it.
  */
-export function keySpotCardBox(rect, width) {
-  const room = Math.max(0, width - 2 * KEY_SPOT_MARGIN)
+export function keySpotCardBox(rect, width, clip = null) {
+  const low = Math.max(KEY_SPOT_MARGIN, clip ? clip.left : 0)
+  const high = Math.min(width - KEY_SPOT_MARGIN, clip ? clip.right : width)
+  const room = Math.max(0, high - low)
   const cardWidth = Math.min(Math.max(rect.width, KEY_SPOT_MIN_WIDTH), room)
-  const left = Math.min(Math.max(rect.left, KEY_SPOT_MARGIN), Math.max(KEY_SPOT_MARGIN, width - KEY_SPOT_MARGIN - cardWidth))
+  const left = Math.min(Math.max(rect.left, low), Math.max(low, high - cardWidth))
   return { top: rect.top, left, width: cardWidth }
 }

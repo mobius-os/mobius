@@ -9,13 +9,22 @@
 // the app never sees what the owner types. The frame only says where.
 //
 // Wire contract (AppCanvas.jsx, lib/keyRequestPlaces.js):
-//   frame → parent {type: 'moebius:key-spot', id, key, rect: {top, left, width} | null}
+//   frame → parent {type: 'moebius:key-spot', id, key, rect: {top, left, width} | null,
+//                   clip: {top, left, bottom, right} | null}
 //     The spot's place in the frame's viewport, in CSS pixels, sent whenever
 //     it changes (checked every animation frame while any spot is marked, so
 //     scrolling, layout shifts and resizes all follow). null withdraws it.
+//     ``clip`` is the part of the viewport the spot's scroll containers let
+//     show (clipOf): the card is cut, for painting and taps, to that box, so a
+//     form scrolled under the app's own header never covers it.
 //   parent → frame {type: 'moebius:key-spot-size', id, height}
 //     How tall the card drawn there is (0 when there is nothing to ask), so the
 //     element reserves exactly that much room and the page flows around it.
+//   parent → frame {type: 'moebius:key-spot-reveal', id, height, from, to}
+//     Keyboard focus moved into the card: scroll the page so the focused band
+//     (``from``..``to`` pixels below the card's top) shows, as a browser does
+//     for its own focused controls. ``height`` is applied first, so a card that
+//     just grew (after Continue) is revealed at its new size.
 //
 // A spot only places a question the app already asked (POST /api/keys/requests);
 // it asks nothing by itself, and with no request waiting for that key the
@@ -44,30 +53,93 @@ export function makeKeys() {
     return { top: Math.round(box.top), left: Math.round(box.left), width: Math.round(box.width) }
   }
 
-  function samePlace(a, b) {
-    return a === b || (a && b && a.top === b.top && a.left === b.left && a.width === b.width)
+  // The box of the viewport the element can show in: the viewport cut by every
+  // ancestor that clips its overflow, up to a fixed-position one (whose own
+  // ancestors don't clip it). The body's overflow belongs to the viewport
+  // unless the root clips its own.
+  function clipOf(element) {
+    const root = document.documentElement
+    let top = 0
+    let left = 0
+    let bottom = root.clientHeight || window.innerHeight
+    let right = root.clientWidth || window.innerWidth
+    const rootStyle = getComputedStyle(root)
+    const bodyIsViewport = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible'
+    for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+      const style = getComputedStyle(node)
+      if (!(node === document.body && bodyIsViewport)) {
+        const clipsX = style.overflowX !== 'visible'
+        const clipsY = style.overflowY !== 'visible'
+        if (clipsX || clipsY) {
+          const box = node.getBoundingClientRect()
+          const innerTop = box.top + node.clientTop
+          const innerLeft = box.left + node.clientLeft
+          if (clipsY) {
+            top = Math.max(top, innerTop)
+            bottom = Math.min(bottom, innerTop + node.clientHeight)
+          }
+          if (clipsX) {
+            left = Math.max(left, innerLeft)
+            right = Math.min(right, innerLeft + node.clientWidth)
+          }
+        }
+      }
+      if (style.position === 'fixed') break
+    }
+    top = Math.round(top)
+    left = Math.round(left)
+    return { top, left, bottom: Math.max(top, Math.round(bottom)), right: Math.max(left, Math.round(right)) }
+  }
+
+  function sameBox(a, b, fields) {
+    return a === b || Boolean(a && b && fields.every(field => a[field] === b[field]))
   }
 
   function check() {
     loop = 0
     for (const [id, spot] of spots) {
       const rect = placeOf(spot.element)
-      if (!samePlace(rect, spot.rect)) {
+      const clip = rect ? clipOf(spot.element) : null
+      if (!sameBox(rect, spot.rect, ['top', 'left', 'width']) || !sameBox(clip, spot.clip, ['top', 'left', 'bottom', 'right'])) {
         spot.rect = rect
-        post({ type: 'moebius:key-spot', id, key: spot.key, rect })
+        spot.clip = clip
+        post({ type: 'moebius:key-spot', id, key: spot.key, rect, clip })
       }
     }
     if (spots.size > 0 && typeof requestAnimationFrame === 'function') loop = requestAnimationFrame(check)
   }
 
+  function pixels(value, maximum = Infinity) {
+    return Number.isFinite(value) ? Math.min(maximum, Math.max(0, Math.round(value))) : 0
+  }
+
+  // Scroll the focused band of the card into view through every scroll
+  // container, the browser's own way: scroll-margin narrows the element to
+  // that band (negative margins pull its edges in), and the app's own
+  // scroll-padding (a fixed header's height) still applies.
+  function reveal(element, height, from, to) {
+    const { scrollMarginTop, scrollMarginBottom } = element.style
+    element.style.scrollMarginTop = `${-from}px`
+    element.style.scrollMarginBottom = `${-(height - to)}px`
+    try {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    } finally {
+      element.style.scrollMarginTop = scrollMarginTop
+      element.style.scrollMarginBottom = scrollMarginBottom
+    }
+  }
+
   function onMessage(event) {
     if (event.source !== window.parent) return
     const message = event.data
-    if (message?.type !== 'moebius:key-spot-size') return
+    if (message?.type !== 'moebius:key-spot-size' && message?.type !== 'moebius:key-spot-reveal') return
     const spot = spots.get(message.id)
     if (!spot) return
-    const height = Number.isFinite(message.height) ? Math.max(0, Math.round(message.height)) : 0
+    const height = pixels(message.height)
     spot.element.style.height = `${height}px`
+    if (message.type !== 'moebius:key-spot-reveal' || typeof spot.element.scrollIntoView !== 'function') return
+    const from = pixels(message.from, height)
+    reveal(spot.element, height, from, Math.max(from, pixels(message.to, height)))
   }
   if (hasParent) window.addEventListener('message', onMessage)
 
@@ -76,7 +148,7 @@ export function makeKeys() {
     if (!spot) return
     spots.delete(id)
     spot.element.style.height = spot.height
-    post({ type: 'moebius:key-spot', id, key: spot.key, rect: null })
+    post({ type: 'moebius:key-spot', id, key: spot.key, rect: null, clip: null })
   }
 
   return {
@@ -91,7 +163,7 @@ export function makeKeys() {
         throw new TypeError('showRequestIn needs the name of the key the app asked for.')
       }
       const id = `spot-${++next}`
-      spots.set(id, { element, key, rect: undefined, height: element.style.height })
+      spots.set(id, { element, key, rect: undefined, clip: undefined, height: element.style.height })
       element.style.height = '0px'
       if (!loop) check()
       return () => remove(id)

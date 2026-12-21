@@ -1,6 +1,8 @@
 // An app marks where Möbius draws its key request card (runtime/keySpots.js):
-// the frame reports only the spot's place, follows it as it moves, takes the
-// height the shell tells it, and withdraws the spot when unmarked.
+// the frame reports only the spot's place and the part of the page it shows
+// in, follows them as they move, takes the height the shell tells it, scrolls
+// the card's focused control into view when asked, and withdraws the spot
+// when unmarked.
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
 
@@ -20,7 +22,16 @@ beforeEach(() => {
     window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
     raf: globalThis.requestAnimationFrame,
     caf: globalThis.cancelAnimationFrame,
+    document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+    style: globalThis.getComputedStyle,
   }
+  // A page 600 by 800: the root and body let overflow show, so the viewport
+  // alone clips unless a test nests the spot in a scroll container.
+  const root = { clientWidth: 600, clientHeight: 800, style: {} }
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true, value: { documentElement: root, body: { parentElement: root, style: {} } },
+  })
+  globalThis.getComputedStyle = node => ({ overflowX: 'visible', overflowY: 'visible', position: 'static', ...node.style })
   Object.defineProperty(globalThis, 'window', {
     configurable: true,
     value: {
@@ -38,11 +49,16 @@ afterEach(() => {
   else delete globalThis.window
   globalThis.requestAnimationFrame = saved.raf
   globalThis.cancelAnimationFrame = saved.caf
+  if (saved.document) Object.defineProperty(globalThis, 'document', saved.document)
+  else delete globalThis.document
+  globalThis.getComputedStyle = saved.style
 })
 
-function element(box) {
-  return { isConnected: true, style: { height: '' }, box, getBoundingClientRect() { return this.box } }
+function element(box, parentElement = globalThis.document.body) {
+  return { isConnected: true, style: { height: '' }, box, parentElement, getBoundingClientRect() { return this.box } }
 }
+
+const VIEWPORT = { top: 0, left: 0, bottom: 800, right: 600 }
 
 function nextFrame() {
   const pending = frames
@@ -59,7 +75,7 @@ test('a marked spot reports its place, follows it, and is withdrawn when unmarke
   const spot = element({ top: 120.4, left: 24, width: 520 })
   const unmark = keys.showRequestIn(spot, 'slack-app-token')
   assert.deepEqual(posted, [{
-    type: 'moebius:key-spot', id: 'spot-1', key: 'slack-app-token', rect: { top: 120, left: 24, width: 520 },
+    type: 'moebius:key-spot', id: 'spot-1', key: 'slack-app-token', rect: { top: 120, left: 24, width: 520 }, clip: VIEWPORT,
   }])
   // Nothing asked yet: the spot takes no room.
   assert.equal(spot.style.height, '0px')
@@ -84,7 +100,7 @@ test('a marked spot reports its place, follows it, and is withdrawn when unmarke
   assert.equal(posted.at(-1).rect, null)
 
   unmark()
-  assert.deepEqual(posted.at(-1), { type: 'moebius:key-spot', id: 'spot-1', key: 'slack-app-token', rect: null })
+  assert.deepEqual(posted.at(-1), { type: 'moebius:key-spot', id: 'spot-1', key: 'slack-app-token', rect: null, clip: null })
   assert.equal(spot.style.height, '')
   // No spot left: the frame stops checking.
   nextFrame()
@@ -105,4 +121,58 @@ test('tearing the runtime down withdraws every spot and stops listening', () => 
   keys._destroy()
   assert.deepEqual(posted.slice(-2).map(message => [message.key, message.rect]), [['a-key', null], ['b-key', null]])
   assert.equal(listeners.length, 0)
+})
+
+test("a spot in a scroll container reports the part of the page it shows in, as that scrolls", () => {
+  // The app's setup region scrolls below its own 56 px header; the spot sits in it.
+  const body = globalThis.document.body
+  const region = {
+    parentElement: body, style: { overflowY: 'auto', overflowX: 'hidden' },
+    clientTop: 1, clientLeft: 0, clientWidth: 560, clientHeight: 700,
+    getBoundingClientRect: () => ({ top: 55, left: 20, width: 560, height: 702 }),
+  }
+  const keys = makeKeys()
+  const spot = element({ top: 300, left: 40, width: 400 }, region)
+  keys.showRequestIn(spot, 'slack-app-token')
+  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 20, bottom: 756, right: 580 })
+
+  // Scrolled up past the header: the place moves, the clip stays, and the
+  // shell cuts the card at the region's top edge instead of over the header.
+  spot.box = { top: 20, left: 40, width: 400 }
+  nextFrame()
+  assert.deepEqual(posted.at(-1).rect, { top: 20, left: 40, width: 400 })
+  assert.equal(posted.at(-1).clip.top, 56)
+
+  // The region itself resized: only the clip changed, and that is reported too.
+  region.clientHeight = 300
+  nextFrame()
+  assert.equal(posted.at(-1).clip.bottom, 356)
+
+  // A fixed-position ancestor is out of its own ancestors' overflow.
+  const fixed = { parentElement: region, style: { position: 'fixed' }, getBoundingClientRect: () => ({}) }
+  keys.showRequestIn(element({ top: 10, left: 0, width: 300 }, fixed), 'other-key')
+  nextFrame()
+  assert.equal(posted.at(-1).key, 'other-key')
+  assert.deepEqual(posted.at(-1).clip, VIEWPORT)
+})
+
+test('focus moving into the card scrolls just the focused control into view, at the card\'s new height', () => {
+  const keys = makeKeys()
+  const spot = element({ top: 900, left: 24, width: 520 })
+  const scrolled = []
+  spot.style.scrollMarginTop = '4px'
+  spot.scrollIntoView = options => scrolled.push({ options, top: spot.style.scrollMarginTop, bottom: spot.style.scrollMarginBottom, height: spot.style.height })
+  keys.showRequestIn(spot, 'slack-app-token')
+  // After Continue the card grew to 300 px and its paste field, 180 to 230
+  // px down it, took focus below the fold.
+  fromShell({ type: 'moebius:key-spot-reveal', id: 'spot-1', height: 300, from: 180, to: 230 })
+  assert.deepEqual(scrolled, [{ options: { block: 'nearest', inline: 'nearest' }, top: '-180px', bottom: '-70px', height: '300px' }])
+  // The page's own scroll margin is back afterwards.
+  assert.equal(spot.style.scrollMarginTop, '4px')
+  assert.equal(spot.style.scrollMarginBottom, undefined)
+  // A band past the card's edges is held inside it; an unknown spot is ignored.
+  fromShell({ type: 'moebius:key-spot-reveal', id: 'spot-1', height: 300, from: -40, to: 9000 })
+  assert.deepEqual([scrolled[1].top, scrolled[1].bottom], ['0px', '0px'])
+  fromShell({ type: 'moebius:key-spot-reveal', id: 'spot-9', height: 300, from: 0, to: 10 })
+  assert.equal(scrolled.length, 2)
 })

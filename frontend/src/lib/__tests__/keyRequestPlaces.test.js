@@ -10,6 +10,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 const vite = await createSsrRenderServer()
 const {
   appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests, keySpotFromMessage, placeAppKeyRequests, keySpotCardBox,
+  recordKeySpot, forgetKeySpots, liveKeySpots,
 } = await vite.ssrLoadModule('/src/lib/keyRequestPlaces.js')
 const { requestAppPaused } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
@@ -59,8 +60,13 @@ const spotMessage = (extra = {}) => ({
 
 test("a frame's spot is read only when every field is a spot's", () => {
   assert.deepEqual(keySpotFromMessage(spotMessage()),
-    { id: 'spot-1', key: 'slack-app-token', rect: { top: 120, left: 24, width: 520 } })
-  assert.deepEqual(keySpotFromMessage(spotMessage({ rect: null })), { id: 'spot-1', key: 'slack-app-token', rect: null })
+    { id: 'spot-1', key: 'slack-app-token', rect: { top: 120, left: 24, width: 520 }, clip: null })
+  assert.deepEqual(keySpotFromMessage(spotMessage({ rect: null })), { id: 'spot-1', key: 'slack-app-token', rect: null, clip: null })
+  // The part of the page the spot shows in, below the app's own header.
+  const clip = { top: 56, left: 0, bottom: 800, right: 390 }
+  assert.deepEqual(keySpotFromMessage(spotMessage({ clip })).clip, clip)
+  // Scrolled wholly out of its container: an empty clip still counts.
+  assert.deepEqual(keySpotFromMessage(spotMessage({ clip: { ...clip, bottom: 56 } })).clip, { ...clip, bottom: 56 })
   // A spot above the view (scrolled past) still counts: its card scrolls with the page.
   assert.equal(keySpotFromMessage(spotMessage({ rect: { top: -300, left: 0, width: 300 } })).rect.top, -300)
   for (const bad of [
@@ -68,6 +74,8 @@ test("a frame's spot is read only when every field is a spot's", () => {
     { id: 'x' }, { id: 7 }, { key: '' }, { key: '../keys' }, { key: 7 },
     { rect: { top: 'a', left: 0, width: 1 } }, { rect: { top: 0, left: 0, width: 0 } },
     { rect: { top: 1e9, left: 0, width: 10 } }, { rect: undefined },
+    { clip: { top: 0, left: 0, bottom: 'a', right: 10 } }, { clip: { top: 50, left: 0, bottom: 10, right: 10 } },
+    { clip: { top: 0, left: 0, bottom: 10 } },
   ]) assert.equal(keySpotFromMessage(spotMessage(bad)), null, JSON.stringify(bad))
 })
 
@@ -101,4 +109,40 @@ test("a spot's card keeps the spot's place but never gets too narrow or leaves t
   assert.deepEqual(keySpotCardBox({ top: 40, left: 700, width: 60 }, 800), { top: 40, left: 512, width: 280 })
   // A canvas narrower than the minimum: the card takes what there is.
   assert.deepEqual(keySpotCardBox({ top: 0, left: -50, width: 400 }, 250), { top: 0, left: 8, width: 234 })
+})
+
+test("a spot's card stays between the sides of the container the spot scrolls in", () => {
+  const clip = { top: 56, left: 40, bottom: 800, right: 400 }
+  // A narrow spot widens inside its container, not past its edge.
+  assert.deepEqual(keySpotCardBox({ top: 100, left: 300, width: 60 }, 800, clip), { top: 100, left: 120, width: 280 })
+  // A container narrower than the minimum: the card takes its width.
+  assert.deepEqual(keySpotCardBox({ top: 100, left: 60, width: 100 }, 800, { ...clip, right: 240 }), { top: 100, left: 40, width: 200 })
+  // The canvas margin still applies at the canvas edge.
+  assert.deepEqual(keySpotCardBox({ top: 0, left: 0, width: 300 }, 390, { ...clip, left: 0, right: 390 }), { top: 0, left: 8, width: 300 })
+})
+
+test("spots belong to the document that marked them: a promotion or a reload starts afresh", () => {
+  const first = { id: 'spot-1', key: 'slack-app-token', rect: { top: 40, left: 0, width: 300 }, clip: null }
+  // The outgoing frame (version 3, document 11) and the incoming one
+  // (version 4, document 12) both number their first spot spot-1.
+  let spots = recordKeySpot(new Map(), 3, 11, first)
+  spots = recordKeySpot(spots, 4, 12, { ...first, rect: { top: 90, left: 0, width: 300 } })
+  const [live] = liveKeySpots(spots, 3)
+  assert.deepEqual([live.doc, live.version, live.generation, live.rect.top], ['3:11', 3, 11, 40])
+  // Promoted: the same spot id, now another document, so another card,
+  // whose height reports reach version 4's document.
+  const [promoted] = liveKeySpots(spots, 4)
+  assert.equal(promoted.id, live.id)
+  assert.notEqual(promoted.doc, live.doc)
+  assert.deepEqual([promoted.version, promoted.generation, promoted.rect.top], [4, 12, 90])
+
+  // The same version reloaded (a new document): its old spots are forgotten,
+  // so one its page no longer marks can't place or hold back a request.
+  spots = forgetKeySpots(spots, 4)
+  assert.deepEqual(liveKeySpots(spots, 4), [])
+  assert.equal(forgetKeySpots(spots, 9), spots)
+  // A report the new document makes is its own, never merged with an older one's.
+  const old = recordKeySpot(recordKeySpot(new Map(), 4, 12, { ...first, id: 'spot-2', rect: null }), 4, 12, first)
+  const fresh = recordKeySpot(old, 4, 13, first)
+  assert.deepEqual(liveKeySpots(fresh, 4).map(spot => [spot.doc, spot.id]), [['4:13', 'spot-1']])
 })
