@@ -407,16 +407,25 @@ function cloneRangeWithContext(range, block) {
 /** A visual's projection (plainTextProjection) is the text of all of it. The
  * clone of one the selection only cuts through, or lies inside, keeps that
  * attribute but not that content, so it drops the attribute and copies just
- * the text selected, as any other block does. */
+ * the text selected, as any other block does. Whether the selection covers a
+ * visual is decided on that visual's own range: another visual's text can
+ * equal what was selected of this one. The clone holds exactly the visuals
+ * the range intersects (Range.cloneContents plus the rebuilt ancestors), in
+ * document order, so the n-th projection in the clone is the n-th visual the
+ * range intersects. */
 function keepWholeProjections(clone, range, block) {
-  const whole = new Set(Array.from(block.querySelectorAll?.('[data-plain-text]') || [])
+  const covered = Array.from(block.querySelectorAll?.('[data-plain-text]') || [])
     .filter(node => rangeIntersectsNode(range, node))
-    .map(node => node.textContent))
-  for (const copy of [clone, ...Array.from(clone.querySelectorAll?.('[data-plain-text]') || [])]) {
-    if (plainTextProjection(copy) != null && !whole.has(copy.textContent)) {
-      copy.removeAttribute('data-plain-text')
-    }
-  }
+    .map(node => {
+      const whole = node.ownerDocument.createRange()
+      whole.selectNodeContents(node)
+      return rangeInsideNode(range, node)?.toString() === whole.toString()
+    })
+  const copies = [clone, ...Array.from(clone.querySelectorAll?.('[data-plain-text]') || [])]
+    .filter(copy => plainTextProjection(copy) != null)
+  copies.forEach((copy, i) => {
+    if (copies.length !== covered.length || !covered[i]) copy.removeAttribute('data-plain-text')
+  })
   return clone
 }
 

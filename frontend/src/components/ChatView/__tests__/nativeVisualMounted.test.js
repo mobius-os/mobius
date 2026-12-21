@@ -218,6 +218,22 @@ test('a selection copies the visual as its data only when it covers the whole vi
   assert.match(across['text/markdown'], /Start here\.\n2\\. Output: End here\./)
 })
 
+test('a part of one visual never copies as the data of another visual it reads like', async () => {
+  // Cut after "Draft ", the first flow shows exactly the text of the second.
+  const draft = fence({ kind: 'flow', title: 'Draft Steps', steps: [steps[0], { label: 'Output', detail: 'Draft end.' }] })
+  const view = mount(h('div', { 'data-markdown-block': 0 }, reply(`${draft}\n\n${flow}\n\nOutro words.`)))
+  await loadVisuals()
+  const visual = 'Steps\n\n1. Input: Start here.\n2. Output: End here. (score 90%)'
+
+  const copied = copySelection(view.container, ['Draft Steps', 6], ['Outro words.', 5])
+  for (const type of ['text/plain', 'text/markdown']) {
+    assert.doesNotMatch(copied[type], /Draft/, `${type}: nothing before the selection`)
+  }
+  const plain = copied['text/plain']
+  assert.ok(plain.startsWith('Steps\n') && plain.endsWith(`\n\n${visual}\n\nOutro`), 'the whole second flow reads as its data')
+  assert.equal(plain.split('End here.').length, 2, 'the cut first flow copies its selected text, not data')
+})
+
 test('whole-reply Copy reads a visual the same whether or not its row is on screen', async () => {
   const chart = fence({ kind: 'loss-curve', title: 'Loss', caption: 'Two epochs.', samples: [[2, 1.5], [1, 1.2]] })
   for (const markdown of [chart, flow]) {
