@@ -286,7 +286,6 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
   if not _current_payer(db, app):
     raise credits_confirmations.retry_same_key()
   previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
-  legacy = credits_client.legacy_keys(db, app, body.idempotency_key)
   held = decision.payment
   keys = (wallet_key, key) if app.package_id else (key,)
   package = wallet_key if app.package_id else None
@@ -319,11 +318,11 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       credits_confirmations.resolved(current, replacement_key, wallet)
 
   def lookup():
-    if stable and held and decision.state == credits_confirmations.CONFIRMED and not held.earlier:
+    if stable and held and decision.state == credits_confirmations.CONFIRMED:
       _check_creator_grant(app, held)
     try:
       booked, connection = credits_client.booked_charge(
-        keys, legacy, body.app, body.action, listing_id=body.listing_id,
+        keys, body.app, body.action, listing_id=body.listing_id,
         seller=body.seller, pairing=pairing, read_only=read_only, reference=reference)
     except credits_client.BookingRefusal as error:
       resolved(error.pairing)
@@ -340,44 +339,23 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       "message": "Choose a specific creator listing before Pay.",
     })
 
-  # An earlier payment the owner may claim is a question, not a new Pay: it
-  # stays reachable on the read-only path, before or after the listing switch.
-  earlier_question = False
   if read_only or (reconcile and decision.state != credits_confirmations.CONFIRMED) or (
       reference and reference.settled):
-    try:
-      booked, _ = lookup()
-    except credits_client.LegacyPayment as found:
-      if found.earlier is None:
-        raise
-      earlier_question = True
-    else:
-      if booked is not None:
-        return booked
-      if reference and held and held.wallet_key != reference.sent:
-        # No receipt yet. A decision about a different key is not a refusal.
-        raise credits_confirmations.retry_same_key()
-  if read_only and not earlier_question:
-    raise listing_required()
+    booked, _ = lookup()
+    if booked is not None:
+      return booked
+    if reference and held and held.wallet_key != reference.sent:
+      # No receipt yet. A decision about a different key is not a refusal.
+      raise credits_confirmations.retry_same_key()
+  if read_only:
+    raise listing_required()  # Never a fresh handle Pay.
 
   def quote_or_receipt() -> credits_confirmations.Quote | dict | None:
     # Decide here, not from held(): the confirmation can expire before
     # require() decides a quote is needed. Never open Pay for a booked key.
-    try:
-      booked, wallet = lookup()
-    except credits_client.LegacyPayment as found:
-      if found.earlier is None:
-        raise
-      # Only the owner can say whether an older payment was this app's.
-      earlier = found.earlier
-      quote = credits_confirmations.Quote(
-        description=body.action, price_micro=earlier.amount_micro, currency=earlier.currency,
-        pairing=earlier.pairing, earlier=earlier)
-      return quote if _current_payer(db, app) else None
+    booked, wallet = lookup()
     if booked is not None:
       return booked
-    if read_only:
-      raise listing_required()  # Never a fresh handle Pay.
     quote = _quote(body.seller, body.app, body.action, body.max_price_micro,
                    listing_id=body.listing_id, paying_app=app, pairing=wallet)
     return quote if _current_payer(db, app) else None
@@ -389,13 +367,8 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     local_call=None if package else body.idempotency_key)
   if isinstance(payment, dict):
     return payment
-  if read_only and not payment.earlier:
-    raise listing_required()  # Only an earlier payment's question is open here.
   refused = False
   try:
-    if payment.earlier:
-      # A claimed earlier payment is read back above; it is never charged.
-      raise credits_confirmations.retry_same_key()
     if stable:
       _check_creator_grant(app, payment)
     # After package assignment, check both scopes but send only the key

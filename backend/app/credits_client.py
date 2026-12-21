@@ -46,7 +46,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import Column, Integer, String, event, inspect, select
+from sqlalchemy import Column, String, event, inspect, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -308,7 +308,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
         # A revoked key reads nothing; the owner reconnects their wallet.
         # Nothing is settled or released: the same key retries afterwards.
         raise KeyRefused(code)
-      # An absent route is not proof that a legacy charge was never made.
+      # An absent route is not proof that a charge was never made.
       if response.status_code == 404 and code == "charge_not_found":
         raise CreditsUnavailable("No booking found.", status=404, code="charge_not_found")
       if response.status_code == 404 and (code == "not_found" or detail == "Not Found"):
@@ -733,32 +733,6 @@ def _remember_adoption(mapper, connection, app):
     ).on_conflict_do_nothing(index_elements=["package_id", "install_id"]))
 
 
-class CreditsLegacyScope(Base):
-  """Row numbers once used by this package. Never proof of ownership."""
-
-  __tablename__ = "credits_legacy_scopes"
-  package_id = Column(String(128), primary_key=True)
-  app_id = Column(Integer, primary_key=True)
-
-
-@event.listens_for(models.App, "before_delete")
-def _remember_legacy_scope(mapper, connection, app):
-  # Until purge the live row provides this number. Save it in the same
-  # transaction that frees it, even for packages assigned before upgrade.
-  if app.package_id:
-    connection.execute(sqlite_insert(CreditsLegacyScope).values(
-      package_id=app.package_id, app_id=app.id,
-    ).on_conflict_do_nothing(index_elements=["package_id", "app_id"]))
-
-
-def legacy_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
-  rows = [app.id]
-  if app.package_id:
-    rows.extend(db.scalars(select(CreditsLegacyScope.app_id).where(
-      CreditsLegacyScope.package_id == app.package_id, CreditsLegacyScope.app_id != app.id)))
-  return tuple(app_scoped_key(f"app:{row}", call) for row in rows)
-
-
 def previous_local_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
   if not app.package_id:
     return ()
@@ -803,16 +777,6 @@ def _pending_charges():
           sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL,
           settled INTEGER NOT NULL DEFAULT 0, service TEXT NOT NULL
         )""")
-        # The owner's answer about the exact earlier payment shown: one
-        # charge on one service under an old row number. Used makes it this
-        # installation's settled payment; not this app's stops only that
-        # charge from blocking a new Pay. The same old key on another wallet
-        # is another payment and gets its own question.
-        db.execute("""CREATE TABLE earlier (
-          installation TEXT NOT NULL, legacy TEXT NOT NULL, service TEXT NOT NULL,
-          charge_id TEXT NOT NULL, used INTEGER NOT NULL,
-          PRIMARY KEY (installation, legacy, service, charge_id)
-        )""")
       yield db
   except (OSError, sqlite3.Error) as error:
     raise _charge_outcome_unknown() from error
@@ -824,8 +788,6 @@ class ChargeReference:
   pairing: str  # the connection (service and key) the charge was sent with
   settled: bool
   service: str  # that service's ``_authority``; a replacement key keeps it
-  # An earlier payment the owner chose to use: only this charge is its receipt.
-  claimed: str | None = None
 
 
 def _reference(db: sqlite3.Connection, installation: str, package: str | None) -> ChargeReference | None:
@@ -840,16 +802,11 @@ def _reference(db: sqlite3.Connection, installation: str, package: str | None) -
     for sent, pairing, *_ in rows:
       if sent == installation:
         raise ChargeHistoryConflict(pairing)
-  # An unattributable reference is not evidence of a local retry. An old
-  # row number's key is attributable only as a settled payment the owner
-  # chose to use for this installation.
-  claimed = None
-  if len(rows) == 1 and rows[0][0] not in (installation, package):
-    claimed = _used_earlier(db, installation, rows[0])
-  if len(rows) != 1 or (rows[0][0] not in (installation, package) and claimed is None):
+  # An unattributable reference is not evidence of a local retry.
+  if len(rows) != 1 or rows[0][0] not in (installation, package):
     raise _charge_outcome_unknown()
   sent, pairing, settled, service = rows[0]
-  return ChargeReference(sent, pairing, bool(settled), service, claimed)
+  return ChargeReference(sent, pairing, bool(settled), service)
 
 
 class ChargeHistoryConflict(CreditsUnavailable):
@@ -962,29 +919,25 @@ def settle_charge(sent: str, pairing: str, *, refused: bool = False,
 
 def _has_booking(credentials: dict, key: str) -> bool:
   """Only an explicit miss rules out a competing or unattributable charge."""
-  return _any_booking(credentials, key) is not None
-
-
-def _any_booking(credentials: dict, key: str) -> dict | None:
-  """The raw booking under ``key``, whatever it paid; None only on an explicit miss."""
   try:
-    return _call("GET", f"{_BOOKED_CHARGE_PATH}{key}", credentials)
+    _call("GET", f"{_BOOKED_CHARGE_PATH}{key}", credentials)
   except CreditsUnavailable as error:
     if error.code == "charge_not_found":
-      return None
+      return False
     if isinstance(error, KeyRefused):
       raise
     raise _charge_outcome_unknown() from error
+  return True
 
 
-def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str, action: str, *,
+def booked_charge(keys: tuple[str, ...], app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
                   read_only: bool, reference: ChargeReference | None) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
 
   A pending dispatch identifies the one reference that can settle it.
   Otherwise prefer the package, then this installation, never another's.
-  A legacy row number can only block a purchase, not establish ownership.
+  Keys from before installation scoping are not consulted.
 
   A recorded dispatch belongs to the wallet it was sent to, not to the key
   that reached it: after the owner reconnects with a replacement key, the
@@ -1016,8 +969,7 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
     for index, key in enumerate((reference.sent,) if reference else keys):
       try:
         booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
-                               read_only=read_only or replaced,
-                               claimed=reference.claimed if reference else None)
+                               read_only=read_only or replaced)
       except BookingRefusal as refusal:
         # A verified booking can rule out reuse without paying this call.
         remember(key)
@@ -1047,113 +999,7 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
       if booked is not None:
         remember(key)
         return booked, journal or credentials["pairing"]
-  # A decline covers only the very charge the owner saw: the same old key on
-  # another wallet of this service is another payment and still blocks.
-  declined = _declined_earlier(keys[-1]) if legacy_keys else frozenset()
-  service = _authority(credentials)
-  found = [(old, booked) for old in legacy_keys for booked in [_any_booking(credentials, old)]
-           if booked is not None and (old, service, booked.get("charge_id")) not in declined]
-  if found:
-    # Only the owner can say whose it is. Offer exactly one standing payment
-    # for this very call, and only when nothing was sent from this version.
-    earlier = None
-    if reference is None and len(found) == 1:
-      earlier = _earlier_payment(credentials, *found[0], app, action,
-                                 listing_id=listing_id, seller=seller)
-    raise LegacyPayment(earlier)
   return None, credentials["pairing"]
-
-
-@dataclass(frozen=True)
-class EarlierPayment:
-  """A standing payment for this exact call under an old row-number key,
-  read from the wallet, for the owner to claim or disown. Never proof alone."""
-  legacy_key: str
-  charge_id: str
-  amount_micro: int
-  seller: str  # the seller's credits wallet alias, as the service reports it
-  paid_at: str
-  currency: str
-  pairing: str
-  service: str
-
-
-class LegacyPayment(CreditsUnavailable):
-  """An old row number's booking blocks this payment until the owner decides.
-
-  ``earlier`` is set only when that booking can be put to the owner."""
-
-  def __init__(self, earlier: EarlierPayment | None) -> None:
-    super().__init__(
-      "This payment cannot be attributed to this installation. Check the wallet before continuing.",
-      status=409, code="legacy_payment_unverified")
-    self.earlier = earlier
-
-
-def _earlier_payment(credentials: dict, key: str, booked: dict, app: str, action: str, *,
-                     listing_id: str | None, seller: str) -> EarlierPayment | None:
-  """The booking under ``key`` if it paid exactly this call and still stands."""
-  try:
-    booked = _verified_booking(credentials, booked, app, action, listing_id=listing_id, seller=seller)
-  except CreditsUnavailable:
-    return None  # Another call, refunded or unreadable: never offered.
-  charge_id, amount, alias = booked["charge_id"], booked.get("amount_micro"), booked.get("seller")
-  try:
-    receipt = _call("GET", f"charges/{charge_id}", credentials)
-    currency = _call("GET", "balance", credentials).get("currency")
-  except CreditsUnavailable:
-    return None
-  paid_at = receipt.get("created_at")
-  if (receipt.get("charge_id") != charge_id or not isinstance(paid_at, str) or not paid_at
-      or type(amount) is not int or amount < 0
-      or not isinstance(alias, str) or not _HANDLE.fullmatch(alias)
-      or not isinstance(currency, str) or not re.fullmatch(r"[a-z]{3}", currency)):
-    return None
-  return EarlierPayment(key, charge_id, amount, alias, paid_at[:40], currency,
-                        credentials["pairing"], _authority(credentials))
-
-
-def _used_earlier(db: sqlite3.Connection, installation: str, row: tuple) -> str | None:
-  """The charge the owner chose to use under this settled old key, if any."""
-  sent, _pairing, settled, service = row
-  if not settled:
-    return None
-  claims = db.execute(
-    "SELECT charge_id FROM earlier WHERE installation = ? AND legacy = ? AND service = ? AND used = 1",
-    (installation, sent, service)).fetchall()
-  return claims[0][0] if len(claims) == 1 else None
-
-
-def _declined_earlier(installation: str) -> frozenset[tuple[str, str, str]]:
-  """(old key, service, charge id) of each earlier payment the owner disowned."""
-  with _pending_charges() as db:
-    return frozenset(db.execute(
-      "SELECT legacy, service, charge_id FROM earlier WHERE installation = ? AND used = 0",
-      (installation,)).fetchall())
-
-
-def answer_earlier_payment(installation: str, package: str | None, earlier: EarlierPayment, *,
-                           use: bool) -> None:
-  """Record the owner's answer about an earlier payment; nothing is charged.
-
-  Use journals it as this installation's settled payment, so its receipt is
-  read back under that key from then on. Not this app's lets a new Pay ask.
-  Either answer holds only on the connection that showed the payment.
-  """
-  _payment_credentials(earlier.pairing)
-  with _pending_charges() as db:
-    answer = (installation, earlier.legacy_key, earlier.service, earlier.charge_id)
-    if not use:
-      db.execute("INSERT OR IGNORE INTO earlier VALUES (?, ?, ?, ?, 0)", answer)
-      return
-    db.execute("INSERT OR IGNORE INTO earlier VALUES (?, ?, ?, ?, 1)", answer)
-    existing = _reference(db, installation, package)
-    if existing is None:
-      # ``sent`` is unique: one earlier payment is claimed by one installation.
-      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 1, ?)",
-                 (installation, package, earlier.legacy_key, earlier.pairing, earlier.service))
-    elif (existing.sent, existing.pairing, existing.settled) != (earlier.legacy_key, earlier.pairing, True):
-      raise _charge_outcome_unknown()
 
 
 def _sent_elsewhere() -> CreditsUnavailable:
@@ -1185,13 +1031,8 @@ class BookingRefusal(CreditsUnavailable):
 
 def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
                   listing_id: str | None, seller: str, replay_id: str | None = None,
-                  read_only: bool = False, claimed: str | None = None) -> dict | None:
-  """Validate the booking, including the exact charge when reconciling a POST replay.
-
-  ``claimed`` is the charge the owner chose to use under an old key. Whose
-  payment the evidence is comes first: a booking for any other charge is
-  neither its receipt nor its refund, so it is not interpreted at all.
-  """
+                  read_only: bool = False) -> dict | None:
+  """Validate the booking, including the exact charge when reconciling a POST replay."""
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", credentials)
   except CreditsUnavailable as error:
@@ -1203,8 +1044,6 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
         return None
       raise LookupUnavailable() from error
     raise
-  if claimed is not None and booked.get("charge_id") != claimed:
-    raise _sent_elsewhere()
   return _verified_booking(credentials, booked, app, action, listing_id=listing_id, seller=seller,
                            replay_id=replay_id)
 

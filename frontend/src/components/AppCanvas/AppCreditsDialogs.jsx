@@ -86,77 +86,12 @@ function closedPaymentNotice(payment, refusal) {
   return refusal
 }
 
-// The date an earlier payment was made, as the wallet reported it.
-function paidOn(value) {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return date.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
-}
-
-// A payment made before this version could tie a payment to its app. Only the
-// owner can say whether it was this app's: "Use this payment" settles the call
-// with it and charges nothing; "Not this app's" lets the app ask a normal Pay.
-// Escape answers neither, since a reflexive close must never disown a payment.
-function EarlierPaymentDialog({ appId, name, payment, busy, error, onCancel, onPay }) {
-  const dialogRef = useRef(null)
-  const cancelRef = useRef(null)
-  const titleId = useId()
-  const use = useArmedPress(onPay)
-  useDialogFocus({ containerRef: dialogRef, initialFocusRef: cancelRef })
-  const earlier = payment.earlier_payment
-  return (
-    <div className="canvas-credits" role="dialog" aria-modal="true"
-      aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
-      onPointerDownCapture={use.onActivity} onKeyDownCapture={use.onActivity}>
-      <section className="app-consent canvas-credits__sheet">
-        <CreditsSheetHead appId={appId} name={name} titleId={titleId}
-          eyebrow="Credits payment" title="Earlier payment found" />
-        <div className="canvas-credits__amount">
-          <span className="canvas-credits__figure">{paymentAmount(payment)}</span>
-          <span className="canvas-credits__unit">already paid</span>
-        </div>
-        <ul className="app-consent__list">
-          <li className="app-consent__row">
-            <div>
-              <strong>{payment.description || payment.action}</strong>
-              <span>Credits wallet @{payment.seller} · paid {paidOn(earlier.paid_at)}</span>
-            </div>
-          </li>
-          <li className="app-consent__row">
-            <div>
-              <strong>Payment reference</strong>
-              <span>{earlier.charge_id}</span>
-            </div>
-          </li>
-        </ul>
-        <p className="app-consent__meta">
-          {`This payment was made before Möbius recorded which app paid. If it was for ${name}, use it and nothing more is charged.`}
-        </p>
-        {error && <p className="app-consent__error" role="alert">{error}</p>}
-        <div className="app-consent__actions">
-          <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef}
-            onClick={onCancel} disabled={busy}>Not this app's</Button>
-          <Button size="lg" className="app-consent__btn"
-            onPointerDown={use.onPointerDown} onClick={use.onClick}
-            disabled={busy} aria-disabled={use.armed ? undefined : true}>
-            {busy ? 'Saving…' : 'Use this payment'}
-          </Button>
-        </div>
-      </section>
-    </div>
-  )
-}
-
-// Every credits charge an app makes waits here for the owner's Pay.
-export function AppCreditsPaymentDialog(props) {
-  const { appName, payment, refusal = null } = props
-  if (payment.earlier_payment && !refusal) {
-    return <EarlierPaymentDialog {...props} name={appName || payment.app_name || 'This app'} />
-  }
-  return <PaymentDialog {...props} />
-}
-
-function PaymentDialog({
+// Every credits charge an app makes waits here for the owner's Pay: nothing
+// leaves their credits until they have seen who is paid, for what, and how much.
+// With `refusal` ({ title, message, failed }, see answerRefusalSheet), the
+// payment is no longer waiting and the sheet says why: it lapsed (`failed`),
+// or was answered already, so there is nothing left to pay.
+export function AppCreditsPaymentDialog({
   appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose,
 }) {
   const dialogRef = useRef(null)

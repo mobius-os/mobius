@@ -1324,11 +1324,9 @@ Use the original credits connection for retries, even after reinstall.
 A later refusal does not establish that the first charge failed. Never
 replace the key. Even after a restart,
 a matching paid call can return its receipt without a new Pay prompt,
-including when you pay by handle. If an old
-charge cannot be attributed to this installation (`legacy_payment_unverified`),
-stop and tell the owner to check the wallet. Do not retry under a new key or
-deliver paid work. When the owner is asked about an earlier payment instead
-(`confirmation_required`), keep retrying the same key as for any Pay. A credits
+including when you pay by handle. A payment made before this Möbius
+version scoped keys to the installation is not recovered: retrying that call
+asks the owner to Pay again. A credits
 service too old to look up bookings answers 409 `credits_service_outdated` for
 every checkout (nothing was asked or charged). After the owner reconnects their wallet, keep
 retrying the same key: a recorded payment returns its receipt, and 409

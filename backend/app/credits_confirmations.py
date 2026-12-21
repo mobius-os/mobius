@@ -56,8 +56,6 @@ class Quote:
   pairing: str
   # The listing read for listing-bound Pay; None for a handle's price.
   binding: credits_client.StableListing | None = None
-  # Set instead of a price: an earlier payment the owner may claim or disown.
-  earlier: credits_client.EarlierPayment | None = None
 
 
 @dataclass
@@ -83,8 +81,6 @@ class Payment:
   local_call: str | None = field(default=None, repr=False)
   # Permission expires with the grant. Wallet keys and history must not.
   consent_id: str | None = field(default=None, repr=False)
-  # A question about an earlier payment, never a Pay: see answer().
-  earlier: credits_client.EarlierPayment | None = field(default=None, repr=False)
   retrying: bool = False
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
@@ -97,15 +93,6 @@ class Payment:
       seller, priced_app, action, max_price_micro, listing_id)
 
   def view(self) -> dict:
-    if self.earlier:
-      return {
-        "id": self.id, "app_id": self.app_id, "app_name": self.app_name,
-        "seller": self.earlier.seller, "app": self.priced_app, "action": self.action,
-        **({"listing_id": self.listing_id} if self.listing_id else {}),
-        "description": self.description, "currency": self.currency,
-        "price_micro": self.price_micro, "price": credits_text(self.price_micro),
-        "earlier_payment": {"charge_id": self.earlier.charge_id, "paid_at": self.earlier.paid_at},
-      }
     return {
       **({"retrying": True} if self.retrying else {}),
       "id": self.id, "app_id": self.app_id, "app_name": self.app_name,
@@ -140,9 +127,7 @@ def _expire() -> None:
 
 
 def _current(install_id: str, key: str) -> Payment | None:
-  # Disowning an earlier payment leaves the key free for a new Pay question.
-  return next((p for p in _payments.values() if p.install_id == install_id and p.key == key
-               and not (p.earlier and p.state == DECLINED)), None)
+  return next((p for p in _payments.values() if p.install_id == install_id and p.key == key), None)
 
 
 def _find(install_id: str, key: str) -> Payment | None:
@@ -245,7 +230,6 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
                         currency=quote.currency,
                         price_micro=quote.price_micro, pairing=quote.pairing,
                         listing_id=listing_id, binding=quote.binding, retrying=retrying,
-                        earlier=quote.earlier,
                         local_call=local_call, consent_id=consent_id)
       _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
@@ -357,11 +341,6 @@ def answer(install_id: str, payment_id: str, pay: bool, *, app: models.App | Non
       return GONE
     if payment.state != WAITING:
       return payment.state
-    if payment.earlier:
-      # Durable before it counts, and only on the connection that showed it.
-      # A refusal leaves the question waiting.
-      package = payment.wallet_key if payment.wallet_key != payment.key else None
-      credits_client.answer_earlier_payment(payment.key, package, payment.earlier, use=pay)
     payment.local_call = None
     payment.state = CONFIRMED if pay else DECLINED
     # An answer lives ``CONFIRM_SECONDS`` from now, not from the first charge:
@@ -372,12 +351,6 @@ def answer(install_id: str, payment_id: str, pay: bool, *, app: models.App | Non
   from app.broadcast import get_system_broadcast
   get_system_broadcast().publish({"type": "credits_charge_answered", "appId": str(payment.app_id)})
   return ANSWERED
-
-
-def about_earlier_payment(payment_id: str) -> bool:
-  with _lock:
-    payment = _payments.get(payment_id)
-    return bool(payment and payment.earlier)
 
 
 def clear() -> None:

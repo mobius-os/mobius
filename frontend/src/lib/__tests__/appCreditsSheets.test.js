@@ -143,34 +143,3 @@ test('a retry never promises that an earlier payment failed or can be cancelled'
   assert.match(ended, /Check your wallet for the earlier payment/)
   assert.doesNotMatch(ended, /Payment failed|Try again|>Pay /)
 })
-
-const EARLIER = {
-  ...PAYMENT, earlier_payment: { charge_id: '12345678-1234-4567-89ab-123456789abc', paid_at: '2026-12-01T10:00:00+00:00' },
-}
-
-test('an earlier payment asks whose it was, never to pay again', () => {
-  const html = render(createElement(AppCreditsPaymentDialog, {
-    appId: 1, appName: 'Market', payment: EARLIER, busy: false, error: '',
-    onCancel: noop, onPay: noop, onClose: noop,
-  }))
-  assert.match(html, /Earlier payment found/)
-  assert.match(html, /canvas-credits__figure">£0\.40<\/span><span class="canvas-credits__unit">already paid</)
-  assert.match(html, /Credits wallet @ana · paid Dec 1, 2026/)
-  assert.match(html, /12345678-1234-4567-89ab-123456789abc/)
-  assert.match(html, /If it was for Market, use it and nothing more is charged\./)
-  // Using it arms like Pay; disowning it is a plain, deliberate press.
-  assert.match(button(html, 'Use this payment'), /aria-disabled="true"/)
-  assert.doesNotMatch(button(html, 'Not this app&#x27;s'), /disabled/)
-  assert.doesNotMatch(html, /Pay £0\.40 in credits|Confirm your purchase/)
-})
-
-test('a closed earlier-payment question shows the plain notice', () => {
-  const html = render(createElement(AppCreditsPaymentDialog, {
-    appId: 1, appName: 'Market', payment: EARLIER, busy: false, error: '',
-    refusal: { title: 'This request is no longer open', message: 'Check your wallet for the payment status.' },
-    onCancel: noop, onPay: noop, onClose: noop,
-  }))
-  assert.match(html, /This request is no longer open/)
-  assert.doesNotMatch(html, /Use this payment|Not this app/)
-  assert.match(button(html, 'Close'), /button/)
-})

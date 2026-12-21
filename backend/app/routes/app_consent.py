@@ -296,24 +296,16 @@ def answer_payment(
   require_installation_owner_control(principal)
   app = _live_app(db, app_id)
   credits_confirmations.reconcile_adoption(db, app, payment_id)
-  # For an earlier payment, Pay means "Use this payment" and Cancel "Not this app's".
-  earlier = credits_confirmations.about_earlier_payment(payment_id)
-  try:
-    outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay, app=app)
-  except credits_client.CreditsUnavailable as error:
-    raise credits_client.as_http(error) from error
+  outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay, app=app)
   if outcome in (credits_confirmations.CONFIRMED, credits_confirmations.DECLINED):
     # Answered already (a second press, or another device): that answer stands,
     # so a paid payment is never reported as failed and bought again.
     paid = outcome == credits_confirmations.CONFIRMED
-    if earlier:
-      message = ("You already chose to use the earlier payment." if paid
-                 else "You already said the earlier payment wasn't this app's.")
-    else:
-      message = ("You already paid for this. There is nothing more to do."
-                 if paid else "You already cancelled this payment.")
     raise HTTPException(status_code=409, detail={
-      "code": "payment_already_answered", "state": outcome, "message": message,
+      "code": "payment_already_answered",
+      "state": outcome,
+      "message": ("You already paid for this. There is nothing more to do."
+                  if paid else "You already cancelled this payment."),
     })
   if outcome != credits_confirmations.ANSWERED:
     raise HTTPException(status_code=409, detail={
@@ -321,6 +313,5 @@ def answer_payment(
       "message": "This request is no longer open. Check your wallet for the payment status.",
     })
   activity.log_event("app_credits_payment", app_id=app.id, slug=app.slug,
-                     action=(("used_earlier" if body.pay else "not_this_app") if earlier
-                             else ("paid" if body.pay else "cancelled")))
+                     action=("paid" if body.pay else "cancelled"))
   return {"app_id": app.id, "id": payment_id, "state": "confirmed" if body.pay else "declined"}
