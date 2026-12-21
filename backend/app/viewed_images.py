@@ -34,8 +34,9 @@ _SIGNATURES = (
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 SNAPSHOT_NAME = re.compile(r"^viewed-[0-9a-f]{64}\.(?:png|jpg|gif|webp)$")
 _DATA_URL = re.compile(r"^data:(image/[a-z]+);base64,")
-# Cheap pre-filter: only output records are parsed, never every turn line.
-_OUTPUT_MARKER = b'"function_call_output"'
+# Skip prompts, reasoning and prose. Code mode records the view and the
+# model-bound image on different events inside the enclosing exec call.
+_VIEW_RECORD = re.compile(rb'"(?:function_call_output|custom_tool_call(?:_output)?|item_completed)"')
 
 
 def image_type(data: bytes) -> str | None:
@@ -119,7 +120,7 @@ class TurnMark:
     return cls(str(codex_home), thread_id, None, 0)
 
   def turn_records(self) -> Iterable[bytes]:
-    """The rollout lines appended since the mark, filtered to call outputs."""
+    """This turn's call boundaries, completions and outputs only."""
     path = self.path or rollout_path(self.codex_home, self.thread_id)
     if path is None:
       return
@@ -134,7 +135,7 @@ class TurnMark:
           return
       handle.seek(self.offset)
       for line in handle:
-        if line.endswith(b"\n") and _OUTPUT_MARKER in line:
+        if line.endswith(b"\n") and _VIEW_RECORD.search(line):
           yield line
 
 
@@ -170,27 +171,71 @@ def _recorded_image(output: object) -> tuple[bytes, str] | None:
   return (data, mime) if mime is not None and mime == header.group(1) else None
 
 
+def _view_outputs(mark: TurnMark, turn_id: str | None) -> Iterable[tuple[str, object]]:
+  """Join a nested ImageView to its enclosing exec, never by image order.
+
+  A native call already has the view's id. In code mode only the outer
+  call has an output id. Require its matching start/end, the same turn,
+  one completed view from this thread and no competing image-producing
+  tools. Overlapping calls or multiple views have no reliable pairing.
+  """
+  active: set[str] = set()
+  enclosing = view = None
+  for line in mark.turn_records():
+    try:
+      record = json.loads(line)
+    except (ValueError, RecursionError):
+      enclosing = None
+      continue
+    payload = record.get("payload") if isinstance(record, dict) else None
+    if not isinstance(payload, dict):
+      continue
+    kind = payload.get("type")
+    if record.get("type") == "event_msg" and kind == "item_completed" and enclosing:
+      item = payload.get("item")
+      if isinstance(item, dict) and item.get("type") == "CommandExecution":
+        continue
+      if (
+        view is None and isinstance(item, dict) and item.get("type") == "ImageView"
+        and payload.get("thread_id") == mark.thread_id and payload.get("turn_id") == turn_id
+        and isinstance(item.get("id"), str) and item["id"]
+      ):
+        view = item["id"]
+      else:
+        enclosing = None
+      continue
+    if record.get("type") != "response_item":
+      continue
+    call_id = payload.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+      enclosing = None
+      continue
+    if kind == "function_call_output":
+      yield call_id, payload.get("output")
+      continue
+    metadata = payload.get("internal_chat_message_metadata_passthrough")
+    same_turn = bool(turn_id) and isinstance(metadata, dict) and metadata.get("turn_id") == turn_id
+    if kind == "custom_tool_call":
+      eligible = not active and same_turn and payload.get("name") == "exec"
+      active.add(call_id)
+      enclosing = call_id if eligible else None
+      view = None
+    elif kind == "custom_tool_call_output":
+      active.discard(call_id)
+      if call_id == enclosing and same_turn and view:
+        yield view, payload.get("output")
+      enclosing = None
+
+
 def recorded_view_images(
-  mark: TurnMark, call_ids: Iterable[str],
+  mark: TurnMark, call_ids: Iterable[str], *, turn_id: str | None = None,
 ) -> dict[str, tuple[bytes, str]]:
   """Each view's image exactly as this turn's rollout recorded it."""
   wanted = set(call_ids)
   found: dict[str, tuple[bytes, str]] = {}
-  for line in mark.turn_records():
-    try:
-      record = json.loads(line)
-    except ValueError:
-      continue
-    # A valid JSON line of any other shape is skipped, never allowed to fail
-    # the completed turn.
-    if not isinstance(record, dict) or record.get("type") != "response_item":
-      continue
-    payload = record.get("payload")
-    if not isinstance(payload, dict) or payload.get("type") != "function_call_output":
-      continue
-    call_id = payload.get("call_id")
-    if isinstance(call_id, str) and call_id in wanted and call_id not in found:
-      image = _recorded_image(payload.get("output"))
+  for call_id, output in _view_outputs(mark, turn_id):
+    if call_id in wanted and call_id not in found:
+      image = _recorded_image(output)
       if image is not None:
         found[call_id] = image
     if len(found) == len(wanted):
@@ -203,6 +248,8 @@ def bind_turn_views(
   chat_id: str,
   mark: TurnMark,
   call_ids: Iterable[str],
+  *,
+  turn_id: str | None = None,
 ) -> dict[str, str]:
   """Store this turn's viewed images as chat snapshots; name each by call.
 
@@ -210,7 +257,7 @@ def bind_turn_views(
   no served preview. Failing to read or write never fails the turn.
   """
   try:
-    images = recorded_view_images(mark, call_ids)
+    images = recorded_view_images(mark, call_ids, turn_id=turn_id)
     media = chat_media_dir(data_dir, chat_id)
     return {
       call_id: store_snapshot(media, data, mime)

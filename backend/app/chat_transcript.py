@@ -453,9 +453,10 @@ def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   # omitted from a compact chat read.
   if bounded_peer_message(block.get("peer_message")) is not None:
     return True
-  # A generated picture is shown right after the step that made it, so that
-  # step keeps its id and prompt instead of folding into "ran commands".
-  if block.get("tool") == "ImageGen":
+  # A generation anchors its picture. A native view owns its snapshot, path
+  # and digest, just as an image Read below owns its path. Keep each intact
+  # even in a run of commands: an activity summary samples repeated steps.
+  if block.get("tool") in ("ImageGen", "ViewImage"):
     return True
   if block.get("tool") != "Read":
     return False

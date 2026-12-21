@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app import codex_sdk_runner, viewed_images
 from app.config import get_settings
 from app.events import process_event
@@ -55,6 +57,61 @@ def _append(path: Path, *records: dict) -> None:
   with path.open("a") as handle:
     for record in records:
       handle.write(json.dumps(record) + "\n")
+
+
+def _exec_records(call="outer", view="exec-view", data=PNG):
+  meta = {"internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"}}
+  start = {"type": "response_item", "payload": {
+    "type": "custom_tool_call", "name": "exec", "call_id": call, **meta,
+  }}
+  item = {"type": "event_msg", "payload": {
+    "type": "item_completed", "thread_id": THREAD, "turn_id": "turn-1",
+    "item": {"type": "ImageView", "id": view, "path": "/tmp/logo.png"},
+  }}
+  end = _image_output(call, data)
+  end["payload"].update(type="custom_tool_call_output", **meta)
+  return start, item, end
+
+
+def test_nested_and_native_views_bind_only_their_own_returned_images(tmp_path):
+  rollout = _rollout(tmp_path)
+  mark = viewed_images.TurnMark.capture(tmp_path, THREAD)
+  start, item, end = _exec_records()
+  command = {"type": "event_msg", "payload": {
+    **item["payload"], "item": {"type": "CommandExecution", "id": "cmd"},
+  }}
+  _append(rollout, start, command, item, end, _image_output("native", OTHER_PNG))
+  assert viewed_images.recorded_view_images(
+    mark, ["exec-view", "native"], turn_id="turn-1",
+  ) == {"exec-view": (PNG, "image/png"), "native": (OTHER_PNG, "image/png")}
+
+
+def test_exec_requires_the_right_turn_thread_call_and_a_single_view_and_result(tmp_path):
+  rollout = _rollout(tmp_path)
+  start, item, end = _exec_records()
+  start2, item2, end2 = _exec_records("another", "other-view", OTHER_PNG)
+
+  def changed(record, **fields):
+    return {**record, "payload": {**record["payload"], **fields}}
+
+  for records in (
+    (item, end),
+    (start, end),
+    (start, item, end2),
+    (start, changed(item, thread_id="another"), end),
+    (start, changed(item, turn_id="another"), end),
+    (changed(start, name="not_exec"), item, end),
+    (changed(start, internal_chat_message_metadata_passthrough=None), item, end),
+    (start, item, changed(end, internal_chat_message_metadata_passthrough={"turn_id": "another"})),
+    (start, item, item2, end),
+    (start, item, changed(end, output=end["payload"]["output"] * 2)),
+    (start, item, changed(item2, item={"type": "ImageGeneration"}), end),
+    (start, item, start2, item2, end2, end),
+    (start, item, changed(end, output=[{"type": "input_text", "text": "failed"}])),
+  ):
+    mark = viewed_images.TurnMark.capture(tmp_path, THREAD)
+    _append(rollout, *records)
+    assert not viewed_images.recorded_view_images(mark, ["exec-view"], turn_id="turn-1")
 
 
 def _bind(home: Path, chat_id: str, mark, *call_ids: str) -> dict[str, str]:
@@ -280,8 +337,9 @@ def test_codex_keeps_its_native_image_viewer():
   assert not any(o.startswith(("features.view_image", "tools.view_image")) for o in overrides)
 
 
+@pytest.mark.parametrize("nested", [False, True])
 def test_a_codex_turn_binds_its_views_when_the_turn_completes(
-  monkeypatch, tmp_path, chat,
+  monkeypatch, tmp_path, chat, nested,
 ):
   home = tmp_path / "codex-home"
   rollout = _rollout(home)
@@ -301,7 +359,10 @@ def test_a_codex_turn_binds_its_views_when_the_turn_completes(
       yield SimpleNamespace(method="item/completed", payload=ItemCompleted(ImageViewThreadItem()))
       # Codex appends the view's output after the item completes and before
       # the turn completes.
-      _append(rollout, _image_output("call_view", PNG))
+      if nested:
+        _append(rollout, *_exec_records(view="call_view"))
+      else:
+        _append(rollout, _image_output("call_view", PNG))
       yield SimpleNamespace(
         method="turn/completed",
         payload=_FakeTurnCompletedNotification(
