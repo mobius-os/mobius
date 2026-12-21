@@ -838,6 +838,9 @@ def test_owner_message_queues_behind_future_limit_park(
   pending = _chat_row(cid)["pending"]
   accepted_at = pending[0].pop("_owner_input_at")
   assert datetime.fromisoformat(accepted_at).tzinfo == UTC
+  from app import owner_typed_messages
+  assert owner_typed_messages.stamped_by(cid, pending[0]) is not None  # the owner typed it
+  pending[0].pop(owner_typed_messages.STAMP)
   assert pending == [{
     "role": "user",
     "content": "also check the weekly limit",
