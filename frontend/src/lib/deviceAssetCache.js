@@ -46,14 +46,13 @@ function reviewedLimits(declaration) {
 }
 
 // The server fetches each file for the shell, so a download may only come from
-// the hosts the app's reviewed `origins` list names. Only the fetch path asks:
+// the hosts the app's reviewed `download_origins` list names. Only the fetch path asks:
 // status, read and remove never contact the host, so a package that is already
 // verified on this device stays usable and removable after the grant changes.
-// A contract stored before the list existed carries none; the relay applies its
-// own rule to that app (its reviewed `network.direct` sites), so this early
-// check defers to it.
+// An app that names none falls back to its reviewed `network.direct` sites,
+// which only the relay reads, so this early check defers to it.
 function assertReviewedOrigin(asset, declaration) {
-  const origins = declaration?.origins
+  const origins = declaration?.download_origins
   const { origin } = new URL(asset.url)
   if (!Array.isArray(origins) || origins.includes(origin)) return
   throw capabilityError(

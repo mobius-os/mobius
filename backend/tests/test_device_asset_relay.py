@@ -1,5 +1,7 @@
 """The device-asset relay is bounded, owner-only, and never retains bytes."""
 
+import re
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -445,9 +447,53 @@ def test_speech_model_install_follows_the_release_redirect_to_the_cdn(client, au
   "/nested/english-q8.gguf",
   "/english-q8.gguf?x=1",
   "/.hidden",
+  # Looks like a catalog file under the right release but is not in it.
+  "/english-q4.gguf",
+  "/french-q8.gguf",
+  "/english-q8.gguf.exe",
 ])
-def test_speech_catalog_match_is_one_exact_release_file(path):
+def test_speech_catalog_match_is_exact_catalog_membership(path):
   assert app_runtime._origins_for_download(f"{_VOICE_RELEASE}{path}", [], True) == []
+
+
+def test_speech_policy_is_only_for_catalog_files_of_a_speech_app():
+  url = f"{_VOICE_RELEASE}/english-q8.gguf"
+
+  assert app_runtime._origins_for_download(url, [], True) == list(app_runtime._SPEECH_MODEL_ORIGINS)
+  assert app_runtime._origins_for_download(url, [], False) == []
+
+
+def test_a_valid_looking_release_file_outside_the_catalog_is_refused(client, auth):
+  app = _create_speech_model_app(client, auth)
+  reached = []
+
+  async def fake_open(url, *_args):
+    reached.append(url)
+    return _FakeCloser(), _FakeUpstream(b"hello"), 100
+
+  with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
+    unlisted = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q4.gguf")
+    listed = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+
+  assert unlisted.status_code == 403
+  assert listed.status_code == 200
+  assert reached == [f"{_VOICE_RELEASE}/english-q8.gguf"]
+
+
+def test_speech_catalog_list_matches_the_shell_catalog():
+  """The backend list and `speechModelAssets.js` cannot drift apart."""
+  source = (
+    Path(app_runtime.__file__).resolve().parents[3]
+    / "frontend/src/lib/speech/speechModelAssets.js"
+  ).read_text()
+  root = re.search(r"const SPEECH_RELEASE_ROOT = '([^']+)'", source).group(1)
+  # Each catalog entry is keyed by its file name and builds its url from the root.
+  names = re.findall(r'^  "([^"]+)": Object\.freeze\(\{\n    url: `\$\{SPEECH_RELEASE_ROOT\}/\1`', source, re.M)
+
+  assert root == app_runtime._SPEECH_RELEASE_ROOT
+  assert len(names) == len(set(names)) == len(re.findall(r"^    url: ", source, re.M))
+  assert sorted(names) == sorted(app_runtime._SPEECH_MODEL_FILES)
+  assert app_runtime._SPEECH_MODEL_URLS == {f"{root}/{name}" for name in names}
 
 
 def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):

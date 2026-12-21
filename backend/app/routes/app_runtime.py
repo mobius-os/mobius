@@ -37,12 +37,36 @@ _SPEECH_MODEL_ORIGINS = (
   "https://release-assets.githubusercontent.com",
   "https://objects.githubusercontent.com",
 )
-# One file of the shell's speech catalog (`speechModelAssets.js`): a single
-# path segment under the versioned release, with no query or fragment.
-_SPEECH_MODEL_URL = re.compile(
-  r"https://github\.com/mobius-os/app-voice/releases/download/models-v2/"
-  r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+# The files of the shell's speech catalog (`speechModelAssets.js`), the only
+# URLs the speech redirect policy covers. A release attachment that is not
+# listed here gets no special treatment however its path looks; a test pins
+# this list to the shell's catalog.
+_SPEECH_RELEASE_ROOT = "https://github.com/mobius-os/app-voice/releases/download/models-v2"
+_SPEECH_MODEL_FILES = (
+  "english-alba.safetensors",
+  "english-azelma.safetensors",
+  "english-cosette.safetensors",
+  "english-eponine.safetensors",
+  "english-fantine.safetensors",
+  "english-javert.safetensors",
+  "english-jean.safetensors",
+  "english-marius.safetensors",
+  "english-q8.gguf",
+  "english-tokenizer.model",
+  "german-juergen.safetensors",
+  "german-q8.gguf",
+  "german-tokenizer.model",
+  "italian-giovanni.safetensors",
+  "italian-q8.gguf",
+  "italian-tokenizer.model",
+  "portuguese-q8.gguf",
+  "portuguese-rafael.safetensors",
+  "portuguese-tokenizer.model",
+  "spanish-lola.safetensors",
+  "spanish-q8.gguf",
+  "spanish-tokenizer.model",
 )
+_SPEECH_MODEL_URLS = frozenset(f"{_SPEECH_RELEASE_ROOT}/{name}" for name in _SPEECH_MODEL_FILES)
 
 
 def _declared_v1(value: object) -> dict | None:
@@ -74,7 +98,7 @@ def _origins_for_download(url: str, app_origins: list[str], speech_models: bool)
   catalog files the shell downloads; every other request, including one from
   an app that also holds speech access, stays on the app's reviewed origins.
   """
-  if speech_models and _SPEECH_MODEL_URL.fullmatch(url):
+  if speech_models and url in _SPEECH_MODEL_URLS:
     return list(_SPEECH_MODEL_ORIGINS)
   return app_origins
 

@@ -65,7 +65,7 @@ function invokeAssetOperation({
   const result = new Promise((resolve, reject) => {
     control = provider.open({
       input: { operation, package: pkg },
-      declaration: { ...declaration, origins: SPEECH_MODEL_ORIGINS },
+      declaration: { ...declaration, download_origins: SPEECH_MODEL_ORIGINS },
       channel: {
         ready() {},
         event(name, value) {

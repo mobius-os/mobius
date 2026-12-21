@@ -9,7 +9,9 @@ from unittest.mock import patch
 from app import models
 from app.app_capabilities import contract_and_digest
 from app.app_capabilities import contract_with_runtime_capabilities
+from app.app_capabilities import device_asset_origins
 from app.app_capabilities import diff_contracts
+from app.app_capabilities import runtime_declaration_from_contract
 from app.app_capabilities import normalize_runtime_capabilities
 from app.config import get_settings
 from app.manifest_contract import ManifestContractError, validate_manifest_contract
@@ -571,27 +573,41 @@ def test_device_asset_cache_is_client_only_and_reviewed_by_size():
   assert device_cache["limits"]["max_bytes"] == 256 * 1024 * 1024
 
 
+def _asset_contract(**capabilities):
+  return contract_and_digest(_manifest(capabilities=capabilities))[0]
+
+
 def test_device_asset_cache_names_the_sites_its_files_may_come_from():
-  runtime = normalize_runtime_capabilities(_manifest(capabilities={
-    "device.asset-cache": {
-      "version": 1,
-      "origins": ["https://Models.Example.com/"],
-    },
-  }))
+  runtime = _asset_contract(**{
+    "device.asset-cache": {"version": 1, "origins": ["https://Models.Example.com/"]},
+  })["runtime"]
 
-  assert runtime["device.asset-cache"]["origins"] == ["https://models.example.com"]
+  # Stored under its own key so a release without this grant can still read it.
+  assert runtime["device.asset-cache"]["download_origins"] == ["https://models.example.com"]
+  assert "origins" not in runtime["device.asset-cache"]
 
 
-def test_device_asset_cache_without_origins_inherits_the_reviewed_network_sites():
-  runtime = normalize_runtime_capabilities(_manifest(capabilities={
+def test_device_asset_cache_without_origins_reads_the_reviewed_network_sites():
+  contract = _asset_contract(**{
     "device.asset-cache": {"version": 1},
     "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
-  }))
+  })
 
-  assert runtime["device.asset-cache"]["origins"] == ["https://cdn.example.com"]
-  assert "origins" not in normalize_runtime_capabilities(_manifest(capabilities={
-    "device.asset-cache": {"version": 1},
-  }))["device.asset-cache"]
+  assert device_asset_origins(contract) == ["https://cdn.example.com"]
+  # Derived when read, never copied into the stored contract.
+  assert contract["runtime"]["device.asset-cache"].keys().isdisjoint(
+    {"origins", "download_origins"},
+  )
+  assert device_asset_origins(_asset_contract(**{"device.asset-cache": {"version": 1}})) == []
+
+
+def test_named_sites_win_over_network_sites():
+  contract = _asset_contract(**{
+    "device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  })
+
+  assert device_asset_origins(contract) == ["https://models.example.com"]
 
 
 @pytest.mark.parametrize("origins", [
@@ -607,13 +623,96 @@ def test_device_asset_cache_refuses_origins_that_are_not_exact_public_https(orig
 
 def test_adding_a_device_asset_site_asks_the_owner_again():
   def contract(*origins):
-    return contract_and_digest(_manifest(capabilities={
-      "device.asset-cache": {"version": 1, "origins": list(origins)},
-    }))[0]
+    return _asset_contract(**{"device.asset-cache": {"version": 1, "origins": list(origins)}})
 
   before = contract("https://a.example.com")
   assert not diff_contracts(before, contract("https://a.example.com"))["widens"]
   assert diff_contracts(before, contract("https://a.example.com", "https://b.example.com"))["widens"]
+
+
+def test_dropping_named_asset_sites_for_wider_network_sites_asks_the_owner_again():
+  def contract(**extra):
+    return _asset_contract(**{"device.asset-cache": {"version": 1, **extra}, **_DIRECT_BOTH})
+
+  named = contract(origins=["https://a.example.com"])
+  inherited = contract()
+
+  assert diff_contracts(named, inherited)["widens"]
+  assert not diff_contracts(inherited, named)["widens"]
+  assert not diff_contracts(inherited, contract())["widens"]
+
+
+_DIRECT_BOTH = {
+  "network.direct": {
+    "version": 1, "origins": ["https://a.example.com", "https://b.example.com"],
+  },
+}
+
+
+def _release_before_asset_sites(monkeypatch):
+  """The previous release's reading of a stored contract: its asset capability
+  takes no `origins`, and a local metadata edit rebuilds the runtime grants
+  from `runtime_declaration_from_contract` as it was then (frozen here)."""
+  from app import app_capabilities
+
+  definitions = {
+    key: dict(value) for key, value in app_capabilities.RUNTIME_CAPABILITY_DEFINITIONS.items()
+  }
+  for key in ("origins", "origins_optional", "origins_key"):
+    definitions["device.asset-cache"].pop(key, None)
+  monkeypatch.setattr(app_capabilities, "RUNTIME_CAPABILITY_DEFINITIONS", definitions)
+
+  def previous_runtime_declaration(contract):
+    declaration = {}
+    for capability_id, value in contract["runtime"].items():
+      declaration[capability_id] = {
+        "version": value.get("version"),
+        "reason": value.get("reason"),
+        "limits": dict(value.get("limits") or {}),
+      }
+      if isinstance(value.get("origins"), list):
+        declaration[capability_id]["origins"] = list(value["origins"])
+    return declaration
+
+  return previous_runtime_declaration
+
+
+@pytest.mark.parametrize("capabilities", [
+  {"device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]}},
+  {
+    "device.asset-cache": {"version": 1},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  },
+  {
+    "device.asset-cache": {"version": 1, "origins": ["https://models.example.com"]},
+    "network.direct": {"version": 1, "origins": ["https://cdn.example.com"]},
+  },
+], ids=["named", "inherited", "named-and-network"])
+def test_a_rolled_back_release_can_still_rebuild_the_contract_and_the_upgrade_keeps_the_sites(
+  monkeypatch, capabilities,
+):
+  stored = _asset_contract(**capabilities)
+  sites = device_asset_origins(stored)
+
+  with monkeypatch.context() as older_release:
+    previous_declaration = _release_before_asset_sites(older_release)
+    # The older metadata edit re-parses what it stored; this used to raise
+    # "Capability `device.asset-cache` does not take origins".
+    rebuilt = normalize_runtime_capabilities(
+      {"capabilities": previous_declaration(stored)},
+    )
+
+  assert "device.asset-cache" in rebuilt
+  # Re-upgrading: the untouched contract still reads its sites, and a contract
+  # rebuilt from the source manifest is the one that was reviewed.
+  assert device_asset_origins(stored) == sites
+  assert _asset_contract(**capabilities) == stored
+  assert runtime_declaration_from_contract(stored)["device.asset-cache"].get("origins") == (
+    sites if "origins" in capabilities["device.asset-cache"] else None
+  )
+  assert normalize_runtime_capabilities(
+    {"capabilities": runtime_declaration_from_contract(stored)},
+  ) == stored["runtime"]
 
 
 def test_device_storage_is_a_small_reviewed_invoke_capability():

@@ -112,7 +112,7 @@ function offlineProvider(cacheStorage, fetchRange) {
 }
 
 test('downloads may only come from the reviewed origins', async () => {
-  const reviewed = { ...DECLARATION, origins: ['https://assets.example', 'https://cdn.example:8443'] }
+  const reviewed = { ...DECLARATION, download_origins: ['https://assets.example', 'https://cdn.example:8443'] }
   const fetched = []
   const fetchRange = async ({ url, offset }) => {
     fetched.push(url)
@@ -150,7 +150,7 @@ test('an app with an empty reviewed origin list can download nothing', async () 
     runProvider(
       offlineProvider(new MemoryCacheStorage(), async () => new Response('hello')),
       packageInput(),
-      { declaration: { ...DECLARATION, origins: [] } },
+      { declaration: { ...DECLARATION, download_origins: [] } },
     ),
     (error) => error.code === 'invalid_request',
   )
@@ -160,8 +160,8 @@ test('a verified package stays usable and removable after its host leaves the gr
   const cacheStorage = new MemoryCacheStorage()
   const chunks = [Buffer.from('hello'), Buffer.from(' world')]
   const input = packageInput(chunks)
-  const granted = { ...DECLARATION, origins: ['https://assets.example'] }
-  const removed = { ...DECLARATION, origins: ['https://elsewhere.example'] }
+  const granted = { ...DECLARATION, download_origins: ['https://assets.example'] }
+  const removed = { ...DECLARATION, download_origins: ['https://elsewhere.example'] }
   const fetched = []
   const fetchRange = async ({ offset }) => {
     fetched.push(offset)

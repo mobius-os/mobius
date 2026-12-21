@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.orm import Session
 
 from app import cron_tz, models
+from app.app_capabilities import DEVICE_ASSET_CAPABILITY, device_asset_origins
 
 ROWS_VERSION = 1
 
@@ -312,6 +313,10 @@ def rows_from_contract(
   for capability, declaration in sorted((contract.get("runtime") or {}).items()):
     if not isinstance(declaration, dict):
       continue
+    if capability == DEVICE_ASSET_CAPABILITY:
+      # The sites downloads may reach include the `network.direct` ones an
+      # omitted list falls back to, so the owner reads them either way.
+      declaration = {**declaration, "origins": device_asset_origins(contract) or None}
     origins = declaration.get("origins")
     rows.append(_row(
       capability, str(declaration.get("title") or capability),
