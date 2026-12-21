@@ -858,6 +858,51 @@ test('typing left on a request closed while off screen is rescued once, on comin
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
+test('coming on screen under a barring card, typing on a request closed meanwhile is rescued once when it lifts', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  view.show({ offscreen: true })
+  try {
+    view.show({ offscreen: false, requests: [], hidden: true })
+    assert.deepEqual(view.rescued, [], 'a barring card closes nothing')
+    view.show({ requests: [regions], hidden: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a file that finishes uploading while its copy is off screen is still there on coming back', async () => {
+  const server = uploadServer()
+  const view = mount([tone])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ offscreen: true })
+    server.release()
+    await tick(); await tick()
+    view.show({ offscreen: false })
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('an answer refused while its copy is off screen is typing again, rescued if its request then closes', async () => {
+  let refuse
+  const view = mount([tone, regions], { answer: () => new Promise((_, reject) => { refuse = reject }) })
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ offscreen: true })
+    refuse(Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } }))
+    await tick(); await tick()
+    assert.equal(savedDrafts()['r-tone'].sent, undefined, 'the refusal reaches the saved drafts')
+    view.show({ offscreen: false })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
 test('a copy coming on screen shows the typing done in the other copy', () => {
   const view = mount([tone])
   view.show({ offscreen: true })

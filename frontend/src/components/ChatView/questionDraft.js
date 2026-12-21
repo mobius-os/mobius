@@ -170,6 +170,37 @@ export function readOwnerRequestDrafts(chatId, storage) {
 }
 
 
+/**
+ * Save only what one panel changed since it last read or saved the chat's
+ * record (`before` -> `after`, each `{ drafts, files }` as the panel holds
+ * them), over the record as it is now. The workspace keeps a copy of a chat
+ * per world and each holds its own drafts, so a whole-record save from a
+ * copy that changed nothing would put its stale drafts over the other's.
+ * A draft is changed when its object is not the same; a request's files when
+ * its finished uploads are not the same ones.
+ */
+export function saveOwnerRequestDraftChanges(chatId, { before, after }, storage) {
+  const doneIds = (files, group) => (files || []).filter(file => file.group === group && file.status === 'done').map(file => file.id).join('\n')
+  const draftIds = [...new Set([...Object.keys(before.drafts || {}), ...Object.keys(after.drafts || {})])]
+    .filter(id => before.drafts?.[id] !== after.drafts?.[id])
+  const groups = [...new Set([...(before.files || []), ...(after.files || [])].map(file => file.group))]
+    .filter(group => doneIds(before.files, group) !== doneIds(after.files, group))
+  if (!draftIds.length && !groups.length) return
+  const now = readOwnerRequestDrafts(chatId, storage)
+  const drafts = { ...now.drafts }
+  for (const id of draftIds) {
+    if (after.drafts?.[id]) drafts[id] = after.drafts[id]
+    else delete drafts[id]
+  }
+  const changedGroups = new Set(groups)
+  const files = [
+    ...now.files.filter(file => !changedGroups.has(file.group)),
+    ...(after.files || []).filter(file => changedGroups.has(file.group)),
+  ]
+  writeOwnerRequestDrafts(chatId, { drafts, files }, storage)
+}
+
+
 export function writeOwnerRequestDrafts(chatId, { drafts, files = [] }, storage) {
   const key = ownerRequestDraftsKey(chatId)
   if (!key) return
