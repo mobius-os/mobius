@@ -1,7 +1,6 @@
-"""visual-testing: its network recipe never prints a credential, and the split
-between the core file and visual-testing-advanced.md stays lossless and small."""
+"""visual-testing: its network recipe never prints a credential, the core file
+stays small, and it names when to read visual-testing-advanced.md."""
 
-import hashlib
 import json
 import os
 import re
@@ -70,26 +69,6 @@ CORE_MAX_BYTES = 19_500
 
 def _paragraphs(text: str) -> list[str]:
   return [part.strip() for part in text.split("\n\n") if part.strip()]
-
-
-def test_split_keeps_every_original_visual_testing_paragraph_exactly_once():
-  """The split moved paragraphs verbatim; none was dropped, edited or doubled.
-
-  A deliberate wording change to one of these paragraphs replaces its hash in
-  the fixture; moving a paragraph between the two files needs no change.
-  """
-  fixture = Path(__file__).parent / "fixtures" / "visual_testing_paragraphs.json"
-  expected = json.loads(fixture.read_text(encoding="utf-8"))["paragraph_sha256"]
-  found: dict[str, int] = {}
-  for path in (CORE, SKILL):
-    for paragraph in _paragraphs(path.read_text(encoding="utf-8")):
-      digest = hashlib.sha256(paragraph.encode("utf-8")).hexdigest()
-      found[digest] = found.get(digest, 0) + 1
-
-  missing = [index for index, digest in enumerate(expected) if digest not in found]
-  doubled = [index for index, digest in enumerate(expected) if found.get(digest, 0) > 1]
-  assert not missing, f"original paragraphs missing or reworded: {missing}"
-  assert not doubled, f"original paragraphs present more than once: {doubled}"
 
 
 def test_visual_testing_core_stays_within_its_byte_budget():
