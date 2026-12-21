@@ -3395,9 +3395,9 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  # Kept outside the folder: held to the free-space reserve, not counted.
-  with _storage_refusals(), project_member_storage.reserved(
-    _change_actor(principal)[0], project_versions.keeping_bytes(str(project.id), {revision: len(content)}),
+  # Kept outside the folder: a member's is counted with the versions members' saves kept.
+  with _storage_refusals(), project_member_storage.keeping(
+    str(project.id), _change_actor(principal)[0], {revision: len(content)},
   ):
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
