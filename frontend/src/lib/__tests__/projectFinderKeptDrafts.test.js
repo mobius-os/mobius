@@ -8,7 +8,9 @@
    replacement by a file that is not text, never drops the typing or its
    choice, whether it is open then or opened after. A member who can no
    longer edit is never offered a recovery that writes. A file tab closed
-   without saving forgets its typing; a closed project keeps it. (A plain text file:
+   without saving forgets its typing. Closing the project gives its typing one
+   strict save, which lands only on the unchanged file; otherwise the typing
+   stays kept. (A plain text file:
    a Markdown preview needs a DOM this suite does not have.) */
 import test, { after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -78,6 +80,10 @@ function fileSource({ id = 'project-1', readOnly = false, liveSync = false } = {
     ...(readOnly ? {} : {
       writeFile: async (path, content, expected) => {
         server.writes.push({ path, content, expected })
+        // A server that checks the revision a save names refuses a stale one.
+        if (server.strict && expected !== undefined && expected !== (server.files[path]?.revision ?? null)) {
+          return new Response(JSON.stringify({ detail: { code: 'file_revision_conflict', message: 'This file changed elsewhere.' } }), { status: 409, headers: { 'content-type': 'application/json' } })
+        }
         server.files[path] = { content, revision: `r${server.writes.length + 1}` }
         return json(server.files[path])
       },
@@ -350,7 +356,11 @@ for (const closing of ['the file tab, without saving', 'the project']) {
       if (closing !== 'the project') discardRef.current('notes.txt')
     } finally { finder.view.unmount() }
     if (closing === 'the project') {
-      assert.equal(kept(), 'one\ntwo\nmine, more\n', 'a closed project keeps its last typing')
+      assert.equal(kept(), 'one\ntwo\nmine, more\n', 'a closed project keeps its last typing until it saves')
+      await settle()
+      // One strict save of the last typing, on the version it was typed on.
+      assert.deepEqual(server.writes.map(({ content, expected }) => ({ content, expected })), [{ content: 'one\ntwo\nmine, more\n', expected: 'r1' }])
+      assert.equal(kept(), null, 'saved, so no longer kept')
     } else {
       assert.equal(kept(), null, 'what the owner discarded is not kept to come back')
       const reopened = openFinder()
@@ -703,4 +713,45 @@ test('a copy finishing after another file took its place settles only the file i
     assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null, 'the copied typing is let go')
     assert.equal(keptFileDraft('project-1', 'other.txt', { storage: globalThis.localStorage })?.content, 'other\nyours\n')
   } finally { finder.view.unmount() }
+})
+
+test('closing the project when its file changed elsewhere writes nothing over it: the typing stays kept for its choice', async () => {
+  server.strict = true
+  const finder = openFinder()
+  const kept = () => keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content ?? null
+  try {
+    await settle()
+    finder.button(' Edit').props.onClick()
+    await settle()
+    finder.editor().props.onChange('one\ntwo\nmine\n')
+    await settle()
+    // Someone else saves the file before this typing's own save.
+    server.files['notes.txt'] = { content: 'one\nTWO\n', revision: 'r9' }
+  } finally { finder.view.unmount() }
+  for (let turn = 0; turn < 10; turn += 1) await flush()
+  await new Promise(resolve => setTimeout(resolve, 800))
+  await settle()
+  // Tried once, refused, never retried or combined.
+  assert.deepEqual(server.writes.map(({ content, expected }) => ({ content, expected })), [{ content: 'one\ntwo\nmine\n', expected: 'r1' }])
+  assert.equal(server.files['notes.txt'].content, 'one\nTWO\n')
+  assert.equal(kept(), 'one\ntwo\nmine\n')
+  // Opening the file again offers it beside the newer version.
+  const reopened = openFinder()
+  try {
+    await settle()
+    assert.equal(reopened.editor()?.props.value, 'one\ntwo\nmine\n')
+    assert.match(reopened.text(), /changed since/)
+  } finally { reopened.view.unmount() }
+})
+
+test('closing the project saves nothing for typing still waiting for its choice', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const finder = openFinder()
+  try {
+    await settle()
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+  } finally { finder.view.unmount() }
+  await settle()
+  assert.deepEqual(server.writes, [])
+  assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content, 'one\ntwo\nmine\n')
 })

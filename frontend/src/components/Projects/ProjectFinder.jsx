@@ -472,12 +472,18 @@ export default function ProjectFinder({
     .filter(draft => draft.writer !== keptDrafts.writer && draft.path !== selected && !draftPaths.has(draft.path))
     .map(draft => draft.path))], [source.id, keptDrafts, selected, draftPaths])
   keptDraftsRef.current = keptDrafts
+  // The typing a closed tab let go of, by file (`discardRef`): closing the
+  // editor right after never saves it (closingSaveRef).
+  const unsavedTextRef = useRef(unsavedText)
+  unsavedTextRef.current = unsavedText
+  const discardedRef = useRef(new Map())
   // A file tab closed without saving forgets its typing here first: closing
   // the last one can take this editor away before it sees the tab go, and
   // what it keeps on the way out would bring the discarded typing back.
   useEffect(() => {
     if (!discardRef) return undefined
     const discard = path => {
+      discardedRef.current.set(path, unsavedTextRef.current[path])
       dropDrafts(candidate => candidate === path)
       keptDrafts.discard(path)
     }
@@ -1275,6 +1281,38 @@ export default function ProjectFinder({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [readOnly, dirty, busy, saving, remoteChange, choiceWaits, content, notSaved])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
+
+  // Closing the editor (leaving the project, which Standard does by closing
+  // its screen) gives typing not saved yet one strict save: it lands only
+  // while its file is still the version it was typed on, and is never retried
+  // or combined. Anything else (a newer version, a choice waiting, a
+  // co-editing hold, a refusal, no connection) leaves it kept in this browser
+  // (useKeptFileDrafts), offered again when the file opens. A save that lands
+  // lets the kept copy go. The function is replaced after each render's
+  // cleanups, so closing runs the last one this editor rendered.
+  const closingSaveRef = useRef(null)
+  useEffect(() => {
+    closingSaveRef.current = () => {
+      if (readOnly || !source.writeFile) return
+      const keeper = keptDrafts
+      for (const [path, draft] of Object.entries(unsavedText)) {
+        const shown = path === loadedFileRef.current
+        if (discardedRef.current.get(path) === draft) continue
+        if (draft.waiting || (shown && (liveFileRef.current?.waiting || savingRef.current))) continue
+        // A file whose typing a copy holds (Keep as a new file) or whose
+        // co-editing session holds typing unwritten is left as it is.
+        if (settledRef.current?.path === path || heldRef.current.of(path)) continue
+        // Typing that took in someone else's edit saves only with that edit's
+        // check (persistText), which a strict save does not make.
+        const typedFrom = typedFromRef.current[path]
+        if (typedFrom && typedFrom.revision !== draft.revision) continue
+        void Promise.resolve(source.writeFile(path, draft.content, draft.revision ?? null))
+          .then(response => { if (response?.ok) keeper.discard(path) })
+          .catch(() => { /* kept in this browser */ })
+      }
+    }
+  })
+  useEffect(() => () => closingSaveRef.current?.(), [source.id])
 
   // Load latest for a file replaced by one that is not text: the typing goes
   // only once the replacement is shown; until then it stays, with its choice.
