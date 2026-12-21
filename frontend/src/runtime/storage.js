@@ -622,6 +622,20 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     })
   }
 
+  // Check one path without materializing the entire outbox on every read.
+  function hasPendingWrite(path) {
+    return withStore(STORE, 'readonly', (store, box) => {
+      box.value = false
+      store.openCursor().onsuccess = (e) => {
+        const cursor = e.target.result
+        if (!cursor) return
+        const op = cursor.value
+        if (op.path === path && belongsToInstance(op)) box.value = true
+        else cursor.continue()
+      }
+    })
+  }
+
   function deleteOp(seq) {
     return withStore(STORE, 'readwrite', (store) => { store.delete(seq) })
   }
@@ -1461,6 +1475,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   async function listServer(prefix, options = {}) {
     try {
       const entries = []
+      const cursors = new Set()
       let cursor = null
       for (let guard = 0; guard < 10000; guard++) {
         const include = options.includeContent ? '&include_content=true' : ''
@@ -1479,11 +1494,21 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         )
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const body = await res.json()
-        for (const e of body.entries || []) entries.push(e)
+        // A partial walk must never replace a complete offline snapshot.
+        // An empty page can still advance when a child disappears mid-scan.
+        if (!Array.isArray(body?.entries)) return null
+        for (const entry of body.entries) {
+          if (typeof entry?.name !== 'string' || !entry.name
+              || typeof entry.path !== 'string' || !entry.path
+              || (entry.type !== 'file' && entry.type !== 'directory')) return null
+          entries.push(entry)
+        }
         cursor = body.next_cursor
-        if (!cursor) break
+        if (cursor === null) return entries
+        if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return null
+        cursors.add(cursor)
       }
-      return entries
+      return null
     } catch (e) {
       return null
     }
@@ -1735,11 +1760,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // worth slowing every read for single-owner, server-arrival-LWW data.
   function scheduleRevalidate(path, kind = 'json') {
     withPathLock(path, async () => {
-      if ((await listOps()).some((op) => op.path === path)) return
+      if (await hasPendingWrite(path)) return
       let refreshed
       try { refreshed = await fetchValueWithVersion(path, kind, true) } catch (e) { return }
       const { value: data, version } = refreshed
-      if ((await listOps()).some((op) => op.path === path)) return
+      if (await hasPendingWrite(path)) return
       const prev = await cacheGet(path)
       if (prev && sameJson(prev.data, data)) {
         await cacheConfirmVersion(path, prev.ver, version)
@@ -1770,7 +1795,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // below re-fetch it; a PRESENT blob still serves from cache (no wasteful
     // re-download of a large binary).
     const staleBlobTombstone =
-      cached && cached.present === false && kind === 'blob' && onlineNow()
+      cached && cached.present === false && kind === 'blob' && onlineNow() &&
+      !await hasPendingWrite(path)
     if (cached && !staleBlobTombstone) {
       // Present value: the stored kind is authoritative — a wrong-typed read
       // throws (loud) instead of handing back a string-as-Blob. A tombstone
@@ -2064,8 +2090,12 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           offline: true,
         }
       }
+      // A pending operation owns the mirror and its confirmation nonce.
+      // Check before fetching: the drain can finish while this GET is in
+      // flight. Return the authoritative CAS base without caching over it.
+      const pending = hasIdb && await hasPendingWrite(path)
       const { value, version } = await fetchValueWithVersion(path, kind, true)
-      if (!hasIdb) {
+      if (!hasIdb || pending) {
         return { value: finalizeRead(value, kind, null, path), version }
       }
       const ct = kind === 'blob'

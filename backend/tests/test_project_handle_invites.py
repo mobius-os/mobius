@@ -397,6 +397,84 @@ def test_a_malformed_redeem_answer_leaves_the_invitation_pending(client, auth, d
   assert db.get(models.ReceivedProjectInvite, invite_id).status == "pending"
 
 
+@pytest.mark.parametrize("expires_at", ["9999-12-31T00:00:00Z", None])
+def test_a_host_cannot_make_access_last_longer_than_a_month_here(client, auth, db, peers, expires_at):
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = client.get("/api/project-invites", headers=auth).json()[0]["id"]
+  peers["me"] = "bob"
+  peers["redeem_answer"] = {
+    "access_token": "t" * 40, "project": {"id": "proj-1"}, "expires_at": expires_at,
+  }
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+  row = db.get(models.ReceivedProjectInvite, invite_id)
+  db.refresh(row)
+  assert row.status == "accepted"
+  assert row.access_expires_at <= now_naive_utc() + timedelta(days=31)
+
+
+def test_rejoining_a_project_does_not_restore_the_hosts_earlier_relay(client, auth, db, peers):
+  """A host's relay belongs to one membership. After a removal (whether or
+  not this Möbius saw it), a new invitation to the same project starts with
+  no grant, no tickets and no recent chats: the host relays again only once
+  registered anew, and only after the owner asks for work again under the
+  new invitation. The earlier invitation, still open here until this Möbius
+  learns of the removal, can neither open the new relay nor take it back."""
+  earlier = models.ReceivedProjectInvite(
+    id=str(uuid.uuid4()), delivery_key=str(uuid.uuid4()), role="editor",
+    from_handle="ana", from_host=HOST, project_name="Shared garden",
+    status="accepted", remote_project=True, remote_project_id="proj-1",
+    access_token_sealed=invites._seal("e" * 40),
+    access_expires_at=now_naive_utc() + timedelta(days=20),
+    received_at=now_naive_utc() - timedelta(days=10), expires_at=now_naive_utc(),
+    responded_at=now_naive_utc() - timedelta(days=10),
+  )
+  db.add(earlier)
+  db.commit()
+  old = agent_relay.set_grant_secret(db, earlier, "o" * 40)
+  db.commit()
+  agent_relay.record_owner_action(earlier.id, "chat-1")
+  ticket = agent_relay.create_ticket(db, old, run="run-1", provider="claude", chat="chat-1")
+  db.commit()
+  old_id, ticket_id = old.id, ticket.id
+
+  project = make_project(client, auth)
+  assert send(client, auth, project).status_code == 200
+  invite_id = next(
+    row["id"] for row in client.get("/api/project-invites", headers=auth).json()
+    if row["status"] == "pending"
+  )
+  peers["me"] = "bob"
+  peers["redeem_answer"] = {
+    "access_token": "t" * 40, "project": {"id": "proj-1"},
+    "expires_at": (now_naive_utc() + timedelta(days=30)).isoformat() + "Z",
+  }
+  assert client.post(f"/api/project-invites/{invite_id}/accept", headers=auth).status_code == 200
+  db.expire_all()
+  assert agent_relay.grant_for_secret(db, "o" * 40) is None
+  assert db.get(models.AgentRelayTicket, ticket_id) is None
+  assert db.query(models.AgentRelayChat).filter_by(grant_id=old_id).count() == 0
+  assert db.get(models.ReceivedProjectInvite, earlier.id).status == "accepted"
+
+  # A late answer to the earlier membership's registration is not kept;
+  # the new membership's registration is.
+  assert agent_relay._record_secret(earlier.id, "l" * 40) is False
+  assert agent_relay._record_secret(invite_id, "n" * 40) is True
+  db.expire_all()
+  grant = agent_relay.grant_for_secret(db, "n" * 40)
+  assert grant.invite_id == invite_id and agent_relay.grant_current(db, grant)
+  with pytest.raises(agent_relay.NotOwnersRun):
+    agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat="chat-1")
+
+  # Acting in a chat opened under the earlier invitation opens nothing for it.
+  agent_relay.record_owner_action(earlier.id, "chat-1")
+  for chat in ("chat-1", None):
+    with pytest.raises(agent_relay.NotOwnersRun):
+      agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat=chat)
+  agent_relay.record_owner_action(invite_id, "chat-1")
+  assert agent_relay.create_ticket(db, grant, run="run-2", provider="claude", chat="chat-1")
+
+
 def test_the_inbox_is_rate_limited(client, peers):
   url = f"https://{HOST}/project-invite#short"
   codes = [deliver(client, url).status_code for _ in range(31)]
