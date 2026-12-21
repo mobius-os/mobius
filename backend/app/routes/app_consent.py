@@ -7,7 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import activity, app_connections, app_consent, credits_confirmations, models, owner_grants, settled
+from app import (
+  activity, app_connections, app_consent, credits_client, credits_confirmations, models,
+  owner_grants, settled,
+)
 from app.app_skills import deactivate_app_skills, restore_app_skills
 from app.app_jobs import launch_app_job, stop_jobs_with_revoked_credentials
 from app.broadcast import get_system_broadcast
@@ -68,7 +71,16 @@ def read_consent(
   state = app_consent.status(app)
   if state != "required":
     return {"status": state, "app_id": app.id}
-  return {"status": state, **app_consent.build_request(db, app)}
+  targets = app_consent.creator_review_targets(app)
+  try:
+    labels, issue = credits_client.creator_review_labels(targets), None
+  except credits_client.CreditsUnavailable as error:
+    # Still a review, never an error: an app with no answer would otherwise be
+    # opened as if nothing were pending. Allow stays unavailable until the
+    # creators can be checked.
+    labels, issue = {}, {"code": error.code, "message": error.message}
+  return {"status": state,
+          **app_consent.build_request(db, app, creator_labels=labels, creator_issue=issue)}
 
 
 @router.post("/{app_id}/consent", dependencies=[Depends(reject_cross_site)])
@@ -85,13 +97,21 @@ async def accept_consent(
   the owner-input dependency, so an agent can declare access but never approve.
   """
   require_installation_owner_control(principal)
+  # Creator labels are read from the credits service before the write lock;
+  # ``accept_review`` refuses them unless they cover exactly the creators asked now.
+  shown = _live_app(db, app_id)
+  targets = app_consent.creator_review_targets(shown) if app_consent.gated(shown) else []
+  try:
+    labels = await settled.run_settled(credits_client.creator_review_labels, targets)
+  except credits_client.CreditsUnavailable as error:
+    raise credits_client.as_http(error) from error
 
   def record() -> tuple[models.App, bool]:
     app = _locked_app(db, app_id)
     if not app_consent.gated(app):
       raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
     first_time = app_consent.never_accepted(app)
-    if not app_consent.accept(app, body.digest):
+    if not app_consent.accept_review(app, body.digest, creator_labels=labels):
       raise HTTPException(status_code=409, detail={
         "code": "consent_changed",
         "message": "The app's request changed after it was shown. Review it again.",
@@ -259,7 +279,8 @@ def read_waiting_payments(
   app = _live_app(db, app_id)
   if not is_installation_owner_control(principal):
     return {"payments": []}
-  return {"payments": credits_confirmations.waiting(app.id)}
+  credits_confirmations.reconcile_adoption(db, app)
+  return {"payments": credits_confirmations.waiting(app.install_id, app=app)}
 
 
 @router.post("/{app_id}/credits-charges/{payment_id}", dependencies=[Depends(reject_cross_site)])
@@ -274,7 +295,8 @@ def answer_payment(
   """Pay or Cancel one waiting charge. Only a human owner can answer."""
   require_installation_owner_control(principal)
   app = _live_app(db, app_id)
-  outcome = credits_confirmations.answer(app.id, payment_id, body.pay)
+  credits_confirmations.reconcile_adoption(db, app, payment_id)
+  outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay, app=app)
   if outcome in (credits_confirmations.CONFIRMED, credits_confirmations.DECLINED):
     # Answered already (a second press, or another device): that answer stands,
     # so a paid payment is never reported as failed and bought again.
@@ -288,7 +310,7 @@ def answer_payment(
   if outcome != credits_confirmations.ANSWERED:
     raise HTTPException(status_code=409, detail={
       "code": "payment_gone",
-      "message": "That payment is no longer waiting. Try it again in the app.",
+      "message": "This request is no longer open. Check your wallet for the payment status.",
     })
   activity.log_event("app_credits_payment", app_id=app.id, slug=app.slug,
                      action=("paid" if body.pay else "cancelled"))
