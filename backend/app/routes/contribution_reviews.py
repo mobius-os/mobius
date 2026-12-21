@@ -2540,10 +2540,13 @@ AWAITING_PUSH_DECISION = ("This repair is waiting for the owner's push decision 
 PUSH_DECISION_SUMMARY = "A repair is ready for you. Read it, then push it or discard it."
 
 
-async def _validated_repair(db, row, principal, target, previous, cwd) -> dict:
+async def _validated_repair(db, row, principal, target, previous, cwd, *, proved_base=None) -> dict:
   """Derive the repair from its server checkout and today's GitHub; this only reads and checks.
 
-  Returns the validation (candidate head, diff hash, files) on the live base it was proved against.
+  Returns the validation (candidate head, diff hash, files) and the base it was proved against:
+  the live tip for a new proposal, or a push's ``proved_base`` (its proposal's base) while the
+  target branch still contains it. A branch that only advanced never stales a repair; a
+  rewritten one does.
   """
   from app import contribution_review_repairs as repairs
   actor = await asyncio.to_thread(reviews.read, _gh, cwd, "user")  # unsettled: read-only (GitHub observation; no mutation)
@@ -2553,17 +2556,21 @@ async def _validated_repair(db, row, principal, target, previous, cwd) -> dict:
   principal.authorize()
   current_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
   await asyncio.to_thread(reviews.assert_approved_base_ancestry, _gh, cwd, target, current_base)  # unsettled: read-only (GitHub ancestry proof; no mutation)
+  base = proved_base or current_base
+  if not await asyncio.to_thread(repairs.target_contains, _gh, cwd, target["repo"], base, current_base):  # unsettled: read-only (GitHub ancestry proof; no mutation)
+    raise HTTPException(409, "The target branch no longer contains the base this repair was validated on.")
   try:
     validation = await settled.run_settled(repairs.validate_repair, _gh, cwd, row, target,
-                                           previous.get("checkout"), target["allowed_files"], base_sha=current_base)
+                                           previous.get("checkout"), target["allowed_files"], base_sha=base)
   except HTTPException as exc:
     reviews.save_outcome(db, row, reviews.key(target), {**previous, "state": "needs_you", "summary": str(exc.detail)})
     raise
-  if await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"]) != current_base:  # unsettled: read-only (GitHub observation; no mutation)
-    raise HTTPException(409, "The target base moved during repair validation. Test the new combined result first.")
+  live = await asyncio.to_thread(reviews.base_head, _gh, cwd, target["repo"], target["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+  if not await asyncio.to_thread(repairs.target_contains, _gh, cwd, target["repo"], base, live):  # unsettled: read-only (GitHub ancestry proof; no mutation)
+    raise HTTPException(409, "The target branch was rewritten during repair validation. Test the new combined result first.")
   if previous.get("queue_removal") and validation["head_sha"] == target["head_sha"]:
     raise HTTPException(409, "A removed queue head cannot be retried. Prepare a new repaired successor.")
-  return {**validation, "base_sha": current_base}
+  return {**validation, "base_sha": base}
 
 
 def _require_repair_evidence(body, previous, target):
@@ -2581,7 +2588,7 @@ def _waiting_proposals(attempts, head_sha) -> list:
 
 
 def _proposal_matches(proposal, base_sha, scope_extension) -> bool:
-  """Whether a waiting proposal could still be pushed: a push rechecks both its base and its scope."""
+  """Whether a waiting proposal is on the live base and active scope, so a rebuild would only repeat it."""
   return (proposal.get("base_sha") == base_sha
           and proposal.get("scope_extension", []) == scope_extension)
 
@@ -2590,8 +2597,10 @@ async def _stale_proposals(attempts, head_sha, target, cwd) -> set:
   """Ids of this head's waiting proposals proved on a base the target has since left,
   or under a repair scope (`target["scope_extension"]`) that is no longer the active one.
 
-  Such a proposal can never be pushed, so it neither blocks its rebuild nor
-  spends a repair round; the rebuilt proposal supersedes it (`_supersede_stale`).
+  One on an older base can still be pushed while the target branch contains
+  that base, but the agent may rebuild it on the newer base: it neither blocks
+  that rebuild nor spends a repair round, and the rebuilt proposal supersedes
+  it (`_supersede_stale`).
   """
   waiting = _waiting_proposals(attempts, head_sha)
   if not waiting:
@@ -2609,8 +2618,8 @@ async def _earlier_repair_answer(db, row, original, attempts, head_sha, cwd, sta
   """A repair of this head already pushed or waiting for the owner: reconcile or wait, never repeat.
 
   A waiting proposal blocks only while the target base is still the one it was
-  proved against; a `stale` one can never be pushed, so the run's agent may
-  rebuild and propose a replacement.
+  proved against; for a `stale` one the run's agent may rebuild and propose a
+  replacement, which supersedes it.
   """
   pending = next((r for r in attempts if r.get("from_sha") == head_sha
                   and r.get("state") in {"pushing", "push_unknown", "pushed"}), None)
@@ -2750,7 +2759,9 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       actor_id=row.github_actor_id,
       job=_pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id))
     pr_facts.require_allowed(facts, "finish_it" if facts["role"] == "author" else "take_over")
-    validation = await _validated_repair(db, row, owner, target, previous, cwd)
+    # Proved again on the proposal's own base: a target branch that only advanced since
+    # does not stale it. The pushed head still needs its own fresh review and checks.
+    validation = await _validated_repair(db, row, owner, target, previous, cwd, proved_base=attempt["base_sha"])
     if (validation["head_sha"], validation["diff_sha256"], validation["base_sha"],
         validation.get("scope_extension", [])) != (attempt["head_sha"], attempt["diff_sha256"],
                                                    attempt["base_sha"], attempt.get("scope_extension", [])):
