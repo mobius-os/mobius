@@ -293,6 +293,102 @@ def test_a_move_that_cannot_remove_its_source_leaves_no_copy(client, auth, db, m
   assert not (root / "old.txt").exists()
 
 
+def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destination(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  unlink = Path.unlink
+
+  def saved_meanwhile_then_fail(path, *args, **kwargs):
+    if path == root / "old.txt":
+      # Another process saves the destination directly before the source
+      # removal fails: Möbius never kept that save.
+      (root / "new.txt").write_bytes(b"saved directly\n")
+      raise OSError("source still in use")
+    return unlink(path, *args, **kwargs)
+
+  before = len(_rows(db, project_id))
+  with monkeypatch.context() as patch:
+    patch.setattr(Path, "unlink", saved_meanwhile_then_fail)
+    with pytest.raises(OSError, match="source still in use"):
+      _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert len(_rows(db, project_id)) == before
+  assert not list(root.glob(".move-*"))
+
+
+def test_a_file_saved_at_a_move_destination_after_the_source_went_stays(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  os.chmod(root / "old.txt", 0o755)
+  link = os.link
+
+  def saved_meanwhile(src, dst, *args, **kwargs):
+    if Path(dst) == root / "new.txt":
+      Path(dst).write_bytes(b"saved directly\n")
+    return link(src, dst, *args, **kwargs)
+
+  before = len(_rows(db, project_id))
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "link", saved_meanwhile)
+    with pytest.raises(project_writes.ChangedMeanwhile):
+      _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert os.stat(root / "old.txt").st_mode & 0o777 == 0o755
+  assert len(_rows(db, project_id)) == before
+  assert not list(root.glob(".move-*"))
+
+
+@pytest.mark.parametrize("competing", ["move", "save before", "save after"])
+def test_two_writes_to_one_move_destination_land_nothing(client, auth, db, competing):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  a = _save(client, auth, project_id, "a.txt", "a\n", None)
+  b = _save(client, auth, project_id, "b.txt", "b\n", None)
+  move = pm.Change("new.txt", b"a\n", a, from_path="a.txt")
+  other = {
+    "move": pm.Change("new.txt", b"b\n", b, from_path="b.txt"),
+    "save before": pm.Change("new.txt", b"saved\n", None),
+    "save after": pm.Change("new.txt", b"saved\n", None),
+  }[competing]
+  changes = [other, move] if competing == "save before" else [move, other]
+  before = len(_rows(db, project_id))
+  with pytest.raises(pm.MoveBlocked):
+    _apply(db, project_id, *changes)
+  assert (root / "a.txt").read_bytes() == b"a\n"
+  assert (root / "b.txt").read_bytes() == b"b\n"
+  assert not (root / "new.txt").exists()
+  assert len(_rows(db, project_id)) == before
+  # Moves to different names still land together.
+  _apply(
+    db, project_id,
+    pm.Change("c.txt", b"a\n", a, from_path="a.txt"), pm.Change("d.txt", b"b\n", b, from_path="b.txt"),
+  )
+  assert (root / "c.txt").read_bytes() == b"a\n" and (root / "d.txt").read_bytes() == b"b\n"
+
+
+@pytest.mark.parametrize("change", ["delete", "clear the executable bit"])
+def test_a_failed_changeset_puts_a_file_back_with_its_old_mode(client, auth, db, monkeypatch, change):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  script = _save(client, auth, project_id, "run.sh", "echo hi\n", None)
+  os.chmod(root / "run.sh", 0o755)
+
+  def fail(*args, **kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(
+      "run.sh", None if change == "delete" else b"echo hi\n", script, executable=False,
+    ))
+  assert (root / "run.sh").read_bytes() == b"echo hi\n"
+  assert os.stat(root / "run.sh").st_mode & 0o777 == 0o755
+
+
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   _apply(db, project_id, pm.Change(path="a.txt", content=b"a1\n", base_revision=None))

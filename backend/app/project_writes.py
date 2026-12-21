@@ -24,6 +24,8 @@ while it writes and records.
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -123,6 +125,9 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
   sources = [_target(write.root, write.moves_from) if write.moves_from else target
              for write, target in zip(writes, targets)]
   replaced = [workspace_files.file_revision(source) for source in sources]
+  # A failed changeset puts each file back with the mode it had, not the
+  # mode it was about to get.
+  modes = [_mode(source) if before is not None else None for source, before in zip(sources, replaced)]
   for write, source, before in zip(writes, sources, replaced):
     if project_versions.keep_file(write.project_id, source) != before:
       raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
@@ -132,46 +137,96 @@ def land_many(writes: list[Write], txn_id: str | None = None, *, builds: bool = 
   with _lock(project_id):
     written = 0
     try:
-      for write, target, source in zip(writes, targets, sources):
-        _expose(write, target, source)
+      for write, target, source, before, mode in zip(writes, targets, sources, replaced, modes):
+        _expose(write, target, source, before, mode)
         written += 1
       with SessionLocal() as db:
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
     except BaseException:
-      _put_back(writes[:written], targets, sources, replaced)
+      _put_back(writes[:written], targets, sources, replaced, modes)
       raise
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
 
 
-def _expose(write: Write, target: Path, source: Path) -> None:
+def _mode(path: Path) -> int | None:
+  try:
+    return os.lstat(path).st_mode & 0o7777
+  except (FileNotFoundError, NotADirectoryError):
+    return None
+
+
+def _expose(write: Write, target: Path, source: Path, before: str | None, mode: int | None) -> None:
+  """Land one write. A failure leaves the files as they were (the caller
+  puts back only the writes that completed)."""
   if write.deletes:
     target.unlink(missing_ok=True)
     return
-  storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
-  if write.moves_from:
+  new_mode = 0o755 if write.executable else 0o644
+  if not write.moves_from:
+    storage_io.atomic_write(target, write.content, mode=new_mode)
+    return
+  # A move: the new file stays private until its source is gone, and then
+  # takes the destination only if it is still free. A file saved there
+  # directly meanwhile is never written over or removed.
+  staged = _stage(target, write.content, new_mode)
+  try:
+    source.unlink(missing_ok=True)
     try:
-      source.unlink(missing_ok=True)
-    except OSError:
-      # land_many only rolls back completed writes. The source is still
-      # in place; remove the new destination so the move can be retried.
-      target.unlink(missing_ok=True)
+      os.link(staged, target)
+    except BaseException as exc:
+      try:
+        _restore(write, source, before, mode)
+      except OSError:
+        log.exception("could not put back %s in %s", write.moves_from, write.project_id)
+      if isinstance(exc, FileExistsError):
+        raise ChangedMeanwhile(f"{write.path} was created while {write.moves_from} was being moved there") from exc
       raise
+  finally:
+    staged.unlink(missing_ok=True)
 
 
-def _put_back(writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None]) -> None:
+def _stage(target: Path, content: bytes, mode: int) -> Path:
+  """``content`` in a private file beside ``target``, written through."""
+  storage_io.make_parent_folders(target)
+  fd, name = tempfile.mkstemp(dir=target.parent, prefix=".move-", suffix=".tmp")
+  staged = Path(name)
+  try:
+    with os.fdopen(fd, "wb") as f:
+      f.write(content)
+      f.flush()
+      os.fsync(f.fileno())
+    os.chmod(staged, mode)
+  except BaseException:
+    staged.unlink(missing_ok=True)
+    raise
+  return staged
+
+
+def _restore(write: Write, path: Path, before: str | None, mode: int | None) -> None:
+  """``path`` gets back its kept version ``before`` with its old mode."""
+  if before is None:
+    return
+  content = project_versions.read(write.project_id, before)
+  if content is None:
+    log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
+    return
+  if mode is None:
+    mode = 0o755 if write.executable else 0o644
+  storage_io.atomic_write(path, content, mode=mode)
+
+
+def _put_back(
+  writes: list[Write], targets: list[Path], sources: list[Path], replaced: list[str | None],
+  modes: list[int | None],
+) -> None:
   """A changeset failed part way: every file it wrote gets its kept
   version back (and a moved file its old path)."""
-  for write, target, source, before in zip(writes, targets, sources, replaced):
+  for write, target, source, before, mode in zip(writes, targets, sources, replaced, modes):
     try:
       if write.moves_from or before is None:
         target.unlink(missing_ok=True)
-      if before is not None:
-        content = project_versions.read(write.project_id, before)
-        if content is None:
-          log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
-          continue
-        storage_io.atomic_write(source, content, mode=0o755 if write.executable else 0o644)
+      _restore(write, source, before, mode)
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
 
