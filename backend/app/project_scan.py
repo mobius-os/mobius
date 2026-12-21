@@ -117,21 +117,27 @@ class IgnoreRules:
   def _compile(pattern: str, anchored: bool) -> re.Pattern[str]:
     out = []
     index = 0
+    # Git compares the literal text before the first wildcard on its own,
+    # then matches the rest, so a star run can span folders from there too.
+    literal = next((i for i, c in enumerate(pattern) if c in "*?[\\"), len(pattern))
     while index < len(pattern):
       char = pattern[index]
-      if pattern.startswith("**/", index):
-        out.append("(?:.*/)?")
-        index += 3
-        continue
       if char == "*":
         start = index
         while index < len(pattern) and pattern[index] == "*":
           index += 1
-        # A trailing /** covers the whole subtree. Repeated stars
-        # inside a filename, as in src/**.txt, stay in that folder.
-        subtree = (index == len(pattern) and index - start >= 2
-                   and start > 0 and pattern[start - 1] == "/")
-        out.append(".*" if subtree else "[^/]*")
+        # Two or more stars span folders only in a path pattern, when they
+        # start a component or the wildcard part and end the pattern or a
+        # component: src/**, src/***/x, src/a** and src/a**/x. Elsewhere, as
+        # in src/**.txt or src/a?**/x, they stay inside one folder.
+        recursive = (anchored and index - start >= 2
+                     and (start == literal or pattern[start - 1] == "/")
+                     and (index == len(pattern) or pattern[index] == "/"))
+        if recursive and index < len(pattern):
+          out.append("(?:.*/)?")  # the slash, too: zero or more folders
+          index += 1
+        else:
+          out.append(".*" if recursive else "[^/]*")
         continue
       out.append("[^/]" if char == "?" else re.escape(char))
       index += 1
