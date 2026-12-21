@@ -120,11 +120,18 @@ export function isNearPhysicalBottom(
 }
 
 
-/** Whether some of the owner-requests block's Submit shows between the top
- * of the transcript and the composer foot that overlays its bottom. */
-export function entrySubmitInView(scrollEl, footEl = null) {
+/** Whether the reader is at the conversation's tail at the open
+ * owner-requests block: no transcript row other than a folded-aside trace
+ * follows the block (an engaged block stays at the reply it was pinned to
+ * while a turn writes on below it), and some of its Submit shows between the
+ * top of the transcript and the composer foot that overlays its bottom. */
+export function entrySubmitAtTail(scrollEl, footEl = null) {
   const submit = scrollEl?.querySelector?.('.owner-requests-row .qcard__submit')
   if (!submit) return false
+  const row = submit.closest?.('.owner-requests-row')
+  for (let next = row?.nextElementSibling; next; next = next.nextElementSibling) {
+    if (next.matches?.('.chat__msg:not(.owner-requests-row--aside)')) return false
+  }
   const view = scrollEl.getBoundingClientRect()
   const visibleBottom = Math.min(view.bottom, footEl?.getBoundingClientRect?.().top ?? Infinity)
   const rect = submit.getBoundingClientRect()
@@ -509,19 +516,19 @@ export function readerInputIsLayoutPress(type, target = null, { pointerType = 'm
 
 /** Submitting the owner-requests block ends the hold on the entry worked in
  * (entryHoldOnWork) instead of letting the fold carry it: a reader at the
- * physical bottom, whose hold replaced following, or who can see the block's
- * Submit above the composer follows again, as after a send, so the answered
- * block and the reply below stay in view. The block is the conversation's
- * tail, so a visible Submit means the reader is at it: a finger scroll that
- * stops a few pixels short of the physical bottom is not reading history,
- * and the entry its hold names is replaced by the answer's record, leaving
- * nothing to hold. A reader scrolled away from the block (a keyboard submit
- * with Submit out of view) keeps their hold. Null when nothing changes. */
-export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false, submitInView = false }) {
+ * physical bottom, or whose hold replaced following, follows again, as after
+ * a send, so the answered block and the reply below stay in view. So does a
+ * reader at the tail (entrySubmitAtTail) when the block folds: a finger
+ * scroll that stops a few pixels short of the physical bottom is not reading
+ * history, and the entry its hold names is replaced by the answer's record.
+ * When the block stays open (the owner is still in an unanswered entry), the
+ * hold moves to that entry instead (entryHoldAfterRemoval). A reader scrolled
+ * up keeps their hold. Null when nothing changes. */
+export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false, atTail = false, folds = true }) {
   if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
   if (!String(mode.targetKey || '').startsWith('request:')) return null
   const holdReplacedFollowing = followedAt != null && followedAt === intentVersion
-  return holdReplacedFollowing || atBottom || submitInView ? { kind: 'FOLLOW_BOTTOM' } : null
+  return holdReplacedFollowing || atBottom || (folds && atTail) ? { kind: 'FOLLOW_BOTTOM' } : null
 }
 
 

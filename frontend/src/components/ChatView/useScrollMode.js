@@ -106,7 +106,7 @@ import {
 import {
   followStickBand,
   composerTailIntentRequestsFollow,
-  entrySubmitInView,
+  entrySubmitAtTail,
   isNearPhysicalBottom,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
@@ -2810,13 +2810,14 @@ export default function useScrollMode({
 
   // The owner submits the block: a hold on the entry worked in ends here,
   // before the commit that folds the unanswered entries (modeAfterEntrySubmit).
-  const endEntryHoldForSubmit = useCallback(() => {
+  const endEntryHoldForSubmit = useCallback(({ folds = true } = {}) => {
     const next = modeAfterEntrySubmit({
       mode: modeRef.current,
       followedAt: entryFollowedAtRef.current,
       intentVersion: readerIntentVersionRef.current,
       atBottom: isNearPhysicalBottom(scrollRef.current),
-      submitInView: entrySubmitInView(scrollRef.current, footRef.current),
+      atTail: folds && entrySubmitAtTail(scrollRef.current, footRef.current),
+      folds,
     })
     entryFollowedAtRef.current = null
     if (next) transitionMode(next, 'reader:answer-follows-reply')

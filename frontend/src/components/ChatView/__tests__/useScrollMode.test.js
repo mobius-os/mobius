@@ -43,7 +43,7 @@ import {
   readerInputDisclosureTarget,
   readerInputIsLayoutPress,
   modeAfterEntrySubmit,
-  entrySubmitInView,
+  entrySubmitAtTail,
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerScrollEscapeDirection,
@@ -2808,29 +2808,42 @@ test('submitting the block ends the hold on the entry worked in for a reader at 
     'a hold that replaced following follows again')
   assert.equal(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
     'a reader who scrolled up since keeps their hold')
-  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, submitInView: true }), { kind: 'FOLLOW_BOTTOM' },
-    'a reader a few pixels short of the bottom with Submit on screen follows the reply')
-  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3, submitInView: true }), { kind: 'FOLLOW_BOTTOM' },
-    'scrolling within the block, Submit still on screen, is not leaving it')
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, atTail: true }), { kind: 'FOLLOW_BOTTOM' },
+    'a reader a few pixels short of the bottom at the tail block follows the reply')
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3, atTail: true }), { kind: 'FOLLOW_BOTTOM' },
+    'scrolling within the tail block, Submit still on screen, is not leaving it')
+  assert.equal(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, atTail: true, folds: false }), null,
+    'a block left open for an unanswered entry keeps the hold for that entry')
   assert.equal(modeAfterEntrySubmit({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
     'an ordinary reading hold is not an entry hold')
   assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
 })
 
 
-test('the block\'s Submit counts as on screen only above the composer foot', () => {
+test('the open block counts as the tail only with its Submit above the composer foot and no reply below it', () => {
   const rect = (top, bottom) => ({ top, bottom, height: bottom - top })
-  const transcript = (submitRect) => ({
-    getBoundingClientRect: () => rect(0, 900),
-    querySelector: selector => (selector === '.owner-requests-row .qcard__submit' && submitRect
-      ? { getBoundingClientRect: () => submitRect } : null),
-  })
+  const row = (classes) => ({ matches: selector => selector === '.chat__msg:not(.owner-requests-row--aside)'
+    && classes.includes('chat__msg') && !classes.includes('owner-requests-row--aside'), nextElementSibling: null })
+  const transcript = (submitRect, below = []) => {
+    const block = { nextElementSibling: null }
+    below.reduce((prev, next) => { prev.nextElementSibling = next; return next }, block)
+    return {
+      getBoundingClientRect: () => rect(0, 900),
+      querySelector: selector => (selector === '.owner-requests-row .qcard__submit' && submitRect
+        ? { getBoundingClientRect: () => submitRect, closest: () => block } : null),
+    }
+  }
   const foot = { getBoundingClientRect: () => rect(800, 900) }
-  assert.equal(entrySubmitInView(transcript(rect(700, 740)), foot), true)
-  assert.equal(entrySubmitInView(transcript(rect(780, 820)), foot), true, 'half under the composer still shows')
-  assert.equal(entrySubmitInView(transcript(rect(810, 850)), foot), false, 'wholly behind the composer is out of view')
-  assert.equal(entrySubmitInView(transcript(rect(-60, -20)), foot), false, 'scrolled above the transcript')
-  assert.equal(entrySubmitInView(transcript(rect(700, 700)), foot), false, 'a collapsed button is not shown')
-  assert.equal(entrySubmitInView(transcript(null), foot), false, 'no open block')
-  assert.equal(entrySubmitInView(transcript(rect(850, 880)), null), true, 'no foot: the transcript bottom bounds it')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740)), foot), true)
+  assert.equal(entrySubmitAtTail(transcript(rect(780, 820)), foot), true, 'half under the composer still shows')
+  assert.equal(entrySubmitAtTail(transcript(rect(810, 850)), foot), false, 'wholly behind the composer is out of view')
+  assert.equal(entrySubmitAtTail(transcript(rect(-60, -20)), foot), false, 'scrolled above the transcript')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 700)), foot), false, 'a collapsed button is not shown')
+  assert.equal(entrySubmitAtTail(transcript(null), foot), false, 'no open block')
+  assert.equal(entrySubmitAtTail(transcript(rect(850, 880)), null), true, 'no foot: the transcript bottom bounds it')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__msg', 'chat__msg--assistant'])]), foot), false,
+    'a block pinned above a reply still being written is not the tail')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__msg', 'owner-requests-row', 'owner-requests-row--aside'])]), foot), true,
+    'a folded-aside trace below does not count')
+  assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__spacer'])]), foot), true, 'layout filler is not a row')
 })

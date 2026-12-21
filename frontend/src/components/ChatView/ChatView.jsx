@@ -4529,7 +4529,7 @@ export default function ChatView({
   const submitOwnerAnswers = useCallback(async (body, { fold = true } = {}) => {
     // Before the commit that folds the unanswered entries: the hold on the
     // entry worked in ends, so a reader at the bottom stays there, following.
-    endEntryHoldForSubmit()
+    endEntryHoldForSubmit({ folds: fold })
     dispatchOwnerPin({ type: 'send', ids: body.answers.map(item => item.request_id), folds: fold })
     let data
     try {
