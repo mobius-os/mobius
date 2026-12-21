@@ -105,8 +105,9 @@ means a manual hold with **no automatic continuation** until a later owner
 request; do not use it to mean “continue after this dependency is ready.”
 
 - **Owner decision:** when a decision blocks one task, record it with
-  `owner_input` at once, naming that task in `blocks`, and keep working the
-  other branches; do not hold questions back until nothing else can proceed.
+  `owner_input` at once, naming that task in `blocks`. Since a request holds
+  only the tasks named in its `blocks`, keep working the other branches; do
+  not hold questions back until nothing else can proceed.
   A task named there cannot be completed while its request is open, so the
   Goal cannot be completed while such a request is open; a request that names
   no task of this Goal (an offer at a handoff, or only `blocks.work`) does not
