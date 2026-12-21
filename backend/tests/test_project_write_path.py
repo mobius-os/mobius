@@ -597,6 +597,64 @@ def test_a_damaged_kept_version_is_never_served_as_the_version_it_names(client, 
   assert project_versions.read(project_id, revision) is None
 
 
+@pytest.mark.parametrize("damage", ["truncated", "wrong content"])
+def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeypatch, damage):
+  import zlib
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  revision = _save(client, auth, project_id, "notes.txt", "old\n", None)
+  blob = project_versions._blob_path(project_id, revision)
+  blob.write_bytes(blob.read_bytes()[:-2] if damage == "truncated" else zlib.compress(b"other\n"))
+  assert project_versions.read(project_id, revision) is None
+
+  def fail_record(*args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail_record)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("notes.txt", b"new\n", revision))
+  assert (root / "notes.txt").read_bytes() == b"old\n"
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
+def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
+  import tracemalloc
+  import zlib
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"old\n")
+  blob = project_versions._blob_path(project_id, revision)
+  if damage == "inflates past the limit":
+    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+  else:
+    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+
+  tracemalloc.start()
+  try:
+    assert project_versions.keep(project_id, b"old\n") == revision
+    peak = tracemalloc.get_traced_memory()[1]
+  finally:
+    tracemalloc.stop()
+  assert peak < 1024 * 1024
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("size", ["empty", "largest"])
+def test_keeping_a_healthy_version_again_reuses_its_copy(client, auth, monkeypatch, size):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  content = b"" if size == "empty" else os.urandom(project_versions.MAX_VERSION_BYTES)
+  revision = project_versions.keep(project_id, content)
+
+  def no_rewrite(*args, **kwargs):
+    raise AssertionError("a healthy copy was written again")
+
+  monkeypatch.setattr(project_versions.storage_io, "atomic_write", no_rewrite)
+  assert project_versions.keep(project_id, content) == revision
+  assert project_versions.read(project_id, revision) == content
+
+
 def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "named\n")
   orphan_old = project_versions.keep(project_id, b"orphan old\n")
