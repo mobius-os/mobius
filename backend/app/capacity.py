@@ -34,6 +34,7 @@ per-probe readiness path.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import threading
 import time
@@ -117,6 +118,48 @@ def _system_disk_is_data_disk(
   return (isinstance(root_total, int) and root_total == data.get("total_bytes")
           and isinstance(root_free, int) and isinstance(data_free, int)
           and abs(root_free - data_free) <= _SAME_DISK_FREE_SLACK)
+
+
+_MOUNTINFO = Path("/proc/self/mountinfo")
+
+# Filesystems whose reported size is the volume's own fixed size, so a change
+# in it means the volume was resized. Pooled filesystems such as ZFS report a
+# size that moves as other datasets in the pool write, and an unknown type
+# proves nothing, so neither marks its size as fixed.
+_FIXED_SIZE_FILESYSTEMS = frozenset({"ext2", "ext3", "ext4", "xfs"})
+
+
+def _unescape_mount_path(field: str) -> str:
+  return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _filesystem_type(path: str | Path) -> str | None:
+  """The type of the filesystem mounted over ``path``, from mountinfo."""
+  try:
+    target = os.path.realpath(path)
+    lines = _MOUNTINFO.read_text(encoding="utf-8").splitlines()
+  except (OSError, ValueError):
+    return None
+  best, best_len = None, -1
+  for line in lines:
+    fields = line.split()
+    if "-" not in fields:
+      continue
+    sep = fields.index("-")
+    if sep < 5 or sep + 1 >= len(fields):
+      continue
+    mount_point = _unescape_mount_path(fields[4])
+    inside = (mount_point == "/" or target == mount_point
+              or target.startswith(mount_point.rstrip("/") + "/"))
+    # A later mount over the same point hides the earlier one.
+    if inside and len(mount_point) >= best_len:
+      best, best_len = fields[sep + 1], len(mount_point)
+  return best
+
+
+def _size_is_fixed(path: str | Path) -> bool:
+  """Whether the reported size of ``path``'s volume changes only on a resize."""
+  return _filesystem_type(path) in _FIXED_SIZE_FILESYSTEMS
 
 
 def _db_paths() -> list[Path]:
@@ -339,6 +382,7 @@ def capacity_snapshot(
     "mounts": mounts,
     "data_free_bytes": data_free if isinstance(data_free, int) else None,
     "data_total_bytes": mounts["data"].get("total_bytes"),
+    "data_size_fixed": _size_is_fixed(data_dir),
     "alert_tier": tier,
     "alert_ladder": data_alert_ladder(data_total),
     "system_alert_tier": system_tier,

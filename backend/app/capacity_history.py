@@ -75,16 +75,28 @@ def forecast(
   observations spanning a minimum interval — never a fabricated rate from one
   or two points.
   """
-  # A resize is a step in free space, not a change in consumption. Fit
-  # only the current volume size and the time since the last clock rollback.
+  # A resize is a step in free space, not a change in consumption, and a
+  # clock rollback would mix overlapping measurements. Fit only the time since
+  # the last of either. Any timestamped row shows a rollback, even one whose
+  # free space could not be read. Only a volume whose size the producer marked
+  # fixed signals a resize: a pooled filesystem's size follows its neighbours'
+  # writes, which are consumption to forecast, not a resize.
   pts: list[tuple[float, float]] = []
+  last_ts = None
   total = None
   for sample in samples:
     ts, free = sample.get("ts"), sample.get("data_free_bytes")
-    if not isinstance(ts, (int, float)) or not isinstance(free, (int, float)):
+    if not isinstance(ts, (int, float)):
+      continue
+    if last_ts is not None and ts < last_ts:
+      pts.clear()
+    last_ts = ts
+    if not isinstance(free, (int, float)):
       continue
     size = sample.get("data_total_bytes")
-    if pts and (ts < pts[-1][0] or size != total):
+    if sample.get("data_size_fixed") is not True or not isinstance(size, int):
+      size = None
+    if size is not None and total is not None and size != total:
       pts.clear()
     total = size
     pts.append((float(ts), float(free)))
@@ -283,6 +295,7 @@ def sample_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     "captured_at": snapshot.get("captured_at"),
     "data_free_bytes": snapshot.get("data_free_bytes"),
     "data_total_bytes": snapshot.get("data_total_bytes"),
+    "data_size_fixed": snapshot.get("data_size_fixed"),
     "host_root_free_bytes": host_root.get("free_bytes"),
     "alert_tier": snapshot.get("alert_tier"),
     "system_alert_tier": snapshot.get("system_alert_tier"),
