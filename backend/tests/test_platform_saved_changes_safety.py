@@ -1018,6 +1018,36 @@ def test_boot_recovers_a_return_that_died_right_after_moving_the_branch(clone_en
   assert _head(platform) == served and _files(platform) == work
 
 
+def test_staging_made_while_return_moves_the_branch_is_kept(clone_env, published, monkeypatch):
+  """Git's index lock is not held while the branch moves, so another writer
+  can stage then: Return finds the index changed, puts the branch back and
+  refuses, and the new staging stays."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  view = platform_version.version_view(platform)
+  before = _exact(platform)
+  real = pu._write_reconcile_pre
+
+  def staged_meanwhile(*args, **kwargs):
+    real(*args, **kwargs)
+    (platform / "late.txt").write_text("staged by another writer\n")
+    _git(platform, "add", "late.txt")
+
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_write_reconcile_pre", staged_meanwhile)
+    with pytest.raises(pu.PlatformUpdateError, match="^local_changes_busy$"):
+      _return(platform, view)
+
+  after = _exact(platform)
+  assert {key: after[key] for key in ("HEAD", "refs", "journal")} == {
+    key: before[key] for key in ("HEAD", "refs", "journal")
+  }
+  assert after["files"] == {**before["files"], "late.txt": ("file", False, b"staged by another writer\n")}
+  assert _git(platform, "show", ":late.txt").stdout == "staged by another writer\n"
+  assert _git(platform, "show", ":backend/app/staged.py").stdout == "STAGED = ''\n"
+  assert _saved(platform) == {}
+
+
 # ── What the index stages is kept or refused, never flattened ─────────────
 
 @pytest.mark.parametrize("case", [

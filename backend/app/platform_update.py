@@ -1428,6 +1428,8 @@ def _preserve_checkout_state(
   a split index's companion is part of that same saved index, not optional.
   Naming each blob also keeps it reachable through Git garbage collection.
   Callers removing a whole worktree include every ignored path they displace.
+  A nested checkout with no commit that neither checkout writes into stays
+  where it is, uncopied (``_nested_left_in_place``).
   """
   ignored = sorted(set(_ignored_checkout_obstructions(repo, restoring)) | set(force_paths or []))
   working = _working_tree_oid(
@@ -6451,12 +6453,12 @@ def _index_path(repo: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _index_lock(repo: Path) -> Iterator[Callable[[bytes, int | None], None]]:
+def _index_lock(repo: Path) -> Iterator[Callable[[bytes, int], None]]:
   """Hold Git's own ``index.lock``, so no Git command writes the shared index
   meanwhile. The yielded call replaces the index with the given bytes the way
   Git does (write the lock file, rename it over the index), stamped with the
-  given modification time when there is one; without it the lock is dropped
-  and the index stays as it was.
+  given modification time; without it the lock is dropped and the index
+  stays as it was.
 
   Never hold it across a branch move or a journal write: a process that dies
   holding it leaves a lock no later Git command, boot recovery included, can
@@ -6469,14 +6471,13 @@ def _index_lock(repo: Path) -> Iterator[Callable[[bytes, int | None], None]]:
     raise PlatformUpdateError("local_changes_busy") from exc
   replaced = False
 
-  def replace_index(data: bytes, mtime_ns: int | None = None) -> None:
+  def replace_index(data: bytes, mtime_ns: int) -> None:
     nonlocal replaced
     handle.write(data)
     handle.flush()
     os.fsync(handle.fileno())
     handle.close()
-    if mtime_ns is not None:
-      os.utime(lock, ns=(mtime_ns, mtime_ns))
+    os.utime(lock, ns=(mtime_ns, mtime_ns))
     os.replace(lock, index)
     replaced = True
 
