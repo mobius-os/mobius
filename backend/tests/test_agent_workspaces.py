@@ -489,6 +489,36 @@ def test_a_refused_write_from_an_older_version_never_overwrites_the_newer_edit_w
   assert (root / "app.py").read_text() == "ONE by Mo\ntwo\nthree\nfour\nFIVE by Claude\n"
 
 
+def test_a_refused_write_to_a_file_renamed_since_is_retried_on_the_older_version(client, auth, db, monkeypatch):
+  # The draft follows the rename here, and so do the version this copy agreed
+  # on and the older one it was written from: the retry is refused again
+  # rather than sent as a new file that replaces the owner's newer line.
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-renamed-retry")
+  newer = "ONE by the owner\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=auth, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes the owner's edit in
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "app.py", "to_path": "main.py"}).status_code == 200
+  # Each edit fits alone (37 and 34 bytes); together they do not (47).
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 43)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "main.py").read_text() == newer
+    assert (claude.folder / "main.py").exists() and not (claude.folder / "app.py").exists()
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "main.py").read_text() == "ONE by the owner\ntwo\nthree\nfour\nFIVE by Claude\n"
+  assert not (root / "app.py").exists()
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):

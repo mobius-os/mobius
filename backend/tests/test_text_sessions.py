@@ -310,6 +310,34 @@ def test_a_live_checkpoint_too_large_together_is_held_and_lands_once_it_fits(liv
   assert not _typing_unsaved(project)
 
 
+def test_a_file_too_large_together_is_saved_once_shortened_outside_the_editor(live, auth, monkeypatch):
+  # What the held message names: the file shortened outside this editor (as
+  # an agent in the project does) lets the held typing land.
+  from app import project_versions
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_MAX_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 30)
+  client = live
+  project, _member, mo_token = _shared(client, auth, FOUR_LINES)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, TYPED, "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
+                      json={"content": OUTSIDE, "expected_revision": _rev(FOUR_LINES)}).status_code == 200
+    held = _until(mo, "held")
+    assert held["code"] == "too_large" and "outside this editor" in held["message"]
+    shorter = "1\ntwo\nthree\nfour\n"
+    assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
+                      json={"content": shorter, "expected_revision": _rev(OUTSIDE)}).status_code == 200
+    _until(mo, "updates")  # the combined file reaches the editor
+    [session] = text_sessions._sessions.values()
+    assert session.held is None
+  assert _file(client, auth, project) == "1\ntwo\nthree\nFOUR by Mo\n"
+  assert not _typing_unsaved(project)
+
+
 def test_a_save_from_elsewhere_reaches_open_editors(live, auth):
   client = live
   project, _member, mo_token = _shared(client, auth)

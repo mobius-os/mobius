@@ -689,7 +689,9 @@ async def _write_checkpoint(session: Session) -> None:
 # ``held`` code and message each leaves the session with.
 _NOT_WRITTEN = {
   "refused": ("too_large", "Together with changes saved since, this file would be over the size limit, "
-                           "so the shared typing is not saved yet. Make the file smaller to save it."),
+                           "so the shared typing is not saved yet. It is saved once the file is shortened "
+                           "outside this editor: anyone who can edit this project can ask an agent in it "
+                           "to shorten the file."),
   "blocked": ("blocked", "A folder stands where this file goes, so the shared typing is not saved yet."),
   "no_room": ("storage_low", "There is not enough room to keep the version this would replace, "
                              "so the shared typing is not saved yet."),
