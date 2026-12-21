@@ -217,3 +217,42 @@ test("a page's own header padding is intersected with a scroller that already st
   // The scroller's own top, not 164: a control at y 117 stays visible.
   assert.deepEqual(posted.at(-1).clip, { top: 100, left: 0, bottom: 700, right: 600 })
 })
+
+test('a header padding the browser keeps unresolved (calc, max) is resolved against the scroller, once', () => {
+  const root = globalThis.document.documentElement
+  const attached = new Set()
+  let probes = 0
+  // The browser's part: a width set on the probe's inner box resolves against
+  // the probe's own width (the scroller's height here).
+  const resolve = (value, size) => ({
+    'calc(10% + 24px)': size * 0.1 + 24,
+    'max(10%, 30px)': Math.max(size * 0.1, 30),
+  })[value]
+  globalThis.document.createElement = () => {
+    const node = {
+      style: {}, children: [],
+      appendChild(child) { child.parent = node; node.children.push(child) },
+      remove() { attached.delete(node) },
+      getBoundingClientRect() { return { width: resolve(node.style.width, parseFloat(node.parent.style.cssText.match(/width:([\d.]+)px/)[1])) } },
+    }
+    Object.defineProperty(node.style, 'cssText', { writable: true, value: '' })
+    probes += 1
+    return node
+  }
+  root.appendChild = node => attached.add(node)
+
+  const body = globalThis.document.body
+  const region = {
+    parentElement: body, style: { overflowY: 'auto', scrollPaddingTop: 'calc(10% + 24px)', scrollPaddingBottom: 'max(10%, 30px)' },
+    clientTop: 0, clientLeft: 0, clientWidth: 600, clientHeight: 250,
+    getBoundingClientRect: () => ({ top: 200, left: 0, width: 600, height: 250 }),
+  }
+  const keys = makeKeys()
+  keys.showRequestIn(element({ top: 220, left: 0, width: 300 }, region), 'a-key')
+  // 10% of 250 + 24 = 49 below the scroller's top, max(25, 30) = 30 above its bottom.
+  assert.deepEqual(posted.at(-1).clip, { top: 249, left: 0, bottom: 420, right: 600 })
+  assert.equal(attached.size, 0)
+  const made = probes
+  nextFrame()
+  assert.equal(probes, made)
+})

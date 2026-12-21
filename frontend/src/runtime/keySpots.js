@@ -116,15 +116,48 @@ export function makeKeys() {
       || [style.overflowX, style.overflowY].some(value => value === 'auto' || value === 'scroll' || value === 'hidden')
     const side = (value, size) => {
       if (!scrolls || typeof value !== 'string') return 0
-      const number = parseFloat(value)
-      if (!Number.isFinite(number) || number <= 0) return 0
-      return value.endsWith('%') ? (number / 100) * size : number
+      const length = lengthOf(value.trim(), size)
+      return Number.isFinite(length) && length > 0 ? length : 0
     }
     return {
       top: side(style.scrollPaddingTop, height),
       bottom: side(style.scrollPaddingBottom, height),
       left: side(style.scrollPaddingLeft, width),
       right: side(style.scrollPaddingRight, width),
+    }
+  }
+
+  // A computed scroll-padding in pixels against ``size``. Plain pixels and
+  // percentages are read directly; a mixed value the browser keeps unresolved
+  // (``calc(10% + 24px)``, ``max(10%, 24px)``) is resolved by the browser
+  // itself, as a width on a hidden probe ``size`` wide, and remembered.
+  const resolved = new Map()
+  function lengthOf(value, size) {
+    if (/^-?[\d.]+(e[+-]?\d+)?px$/i.test(value)) return parseFloat(value)
+    if (/^-?[\d.]+(e[+-]?\d+)?%$/i.test(value)) return (parseFloat(value) / 100) * size
+    if (!/^(calc|min|max|clamp)\(/i.test(value)) return 0
+    const id = `${value}|${size}`
+    if (!resolved.has(id)) {
+      if (resolved.size >= 64) resolved.clear()
+      resolved.set(id, probe(value, size))
+    }
+    return resolved.get(id)
+  }
+
+  function probe(value, size) {
+    const root = document.documentElement
+    if (typeof document.createElement !== 'function' || !root?.appendChild) return 0
+    const box = document.createElement('div')
+    const inner = document.createElement('div')
+    box.style.cssText = `position:absolute;top:0;left:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;width:${size}px`
+    inner.style.width = value
+    if (!inner.style.width) return 0
+    box.appendChild(inner)
+    root.appendChild(box)
+    try {
+      return inner.getBoundingClientRect().width
+    } finally {
+      box.remove()
     }
   }
 
