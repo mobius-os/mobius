@@ -1931,7 +1931,7 @@ def get_credits_receipt_reader(
 def get_credits_price_reader(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
-) -> models.Owner:
+) -> models.Owner | models.App:
   """Owner JWT, or a consented Store app's credits-management/spending grant.
 
   A paying app reads the seller's published price to show the owner before it
@@ -1948,7 +1948,7 @@ def get_credits_price_reader(
   if app_consent.gated(app):
     _require_credits_app_consent(app)
   if app_manages_credits(app) or spend_credits_targets(app):
-    return owner
+    return app
   raise HTTPException(
     status_code=403,
     detail="This app needs permissions.spend_credits in its manifest to read credit prices.",

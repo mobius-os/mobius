@@ -170,10 +170,12 @@ def fund_model_balance(
 def read_credits_prices(
   seller: str,
   app_slug: str | None = None,
-  _owner: models.Owner = Depends(get_credits_price_reader),
+  reader: models.Owner | models.App = Depends(get_credits_price_reader),
+  db: Session = Depends(get_db),
 ):
   """A seller's published prices, which a paying app shows before it charges."""
-  return _credits(credits_client.prices, seller, app_slug)
+  return _payer_response(db, reader, lambda: credits_client.prices(seller, app_slug),
+                         credits_client.payer_prices_view)
 
 
 @router.put("/prices/{app_slug}/{action}")
@@ -211,16 +213,23 @@ def charge_credits_for_call(
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
-  # A grant may be taken back while the wallet answers, even after dispatch.
-  # Only disclose balances if the caller has management at admission and disclosure.
-  def manages() -> bool:
-    return app_manages_credits(app) and _current_payer(db, app, manage=True)
+  return _payer_response(db, app, lambda: _pay_or_recover(db, app, body),
+                         credits_client.payer_charge_view)
+
+
+def _payer_response(db: Session, reader: models.Owner | models.App, call, public_view) -> dict:
+  """Apply the same wallet privacy rule to successful and refused prices and payments."""
+  owner = isinstance(reader, models.Owner)
+  manager = not owner and app_manages_credits(reader)
+
+  def disclose() -> bool:
+    return owner or (manager and _current_payer(db, reader, manage=True))
 
   try:
-    charged = _pay_or_recover(db, app, body)
+    result = call()
+    return result if disclose() else public_view(result)
   except credits_client.CreditsUnavailable as error:
-    raise credits_client.as_http(error if manages() else credits_client.payer_refusal_view(error)) from error
-  return charged if manages() else credits_client.payer_charge_view(charged)
+    raise credits_client.as_http(error if disclose() else credits_client.payer_refusal_view(error)) from error
 
 
 def _current_payer(db: Session, app: models.App, *, manage: bool = False) -> bool:
@@ -351,6 +360,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
+    consent_id=app_consent.session_id(app),
     wallet_key=send_key, expected=decision, describe=quote_or_receipt, retrying=reference is not None,
     local_call=None if package else body.idempotency_key)
   if isinstance(payment, dict):

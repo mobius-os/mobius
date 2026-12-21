@@ -1062,12 +1062,14 @@ def test_local_manifest_credits_manage_never_grants_credits_access(
   db.commit()
   assert not app_consent.gated(app) and not deps.app_manages_credits(app)
   headers = _as(db, app, service_scope)
+  paired.answers["prices/ana"] = (200, {"prices": [], "balance": "4.00"})
   calls = len(paired.calls)
   for method, path, body in OWNER_CREDIT_ROUTES:
     answer = client.request(method, path, json=body, headers=headers)
     if path.endswith("/prices/ana"):
       # Prices are public, and a paying app shows one before it charges.
       assert answer.status_code == 200, answer.text
+      assert answer.json() == {"prices": [], "currency": "usd"}
       continue
     assert answer.status_code == 403, (path, answer.text)
     assert "installed Store app with accepted consent" in answer.json()["detail"]

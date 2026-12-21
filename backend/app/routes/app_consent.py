@@ -98,7 +98,7 @@ async def accept_consent(
   """
   require_installation_owner_control(principal)
   # Creator labels are read from the credits service before the write lock;
-  # ``accept`` refuses them unless they cover exactly the creators asked now.
+  # ``accept_review`` refuses them unless they cover exactly the creators asked now.
   shown = _live_app(db, app_id)
   targets = app_consent.creator_review_targets(shown) if app_consent.gated(shown) else []
   try:
@@ -111,7 +111,7 @@ async def accept_consent(
     if not app_consent.gated(app):
       raise HTTPException(status_code=409, detail="This app does not use first-open consent.")
     first_time = app_consent.never_accepted(app)
-    if not app_consent.accept(app, body.digest, creator_labels=labels):
+    if not app_consent.accept_review(app, body.digest, creator_labels=labels):
       raise HTTPException(status_code=409, detail={
         "code": "consent_changed",
         "message": "The app's request changed after it was shown. Review it again.",
@@ -280,7 +280,7 @@ def read_waiting_payments(
   if not is_installation_owner_control(principal):
     return {"payments": []}
   credits_confirmations.reconcile_adoption(db, app)
-  return {"payments": credits_confirmations.waiting(app.install_id)}
+  return {"payments": credits_confirmations.waiting(app.install_id, app=app)}
 
 
 @router.post("/{app_id}/credits-charges/{payment_id}", dependencies=[Depends(reject_cross_site)])
@@ -296,7 +296,7 @@ def answer_payment(
   require_installation_owner_control(principal)
   app = _live_app(db, app_id)
   credits_confirmations.reconcile_adoption(db, app, payment_id)
-  outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay)
+  outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay, app=app)
   if outcome in (credits_confirmations.CONFIRMED, credits_confirmations.DECLINED):
     # Answered already (a second press, or another device): that answer stands,
     # so a paid payment is never reported as failed and bought again.

@@ -690,6 +690,28 @@ def _review_digest(rows: list[dict[str, Any]], labels: dict | None) -> str:
   return hashlib.sha256(message.encode()).hexdigest()
 
 
+def _bind_review(app: models.App, contract: str) -> str:
+  """Bind the full contract and wallet labels to this particular update.
+
+  The owner sees only the additions. Pin the earlier acceptance as well:
+  a revocation, replacement or new answer must never expand an old review.
+  Context notes and wording are not permissions.
+  """
+  message = json.dumps([
+    app.install_id, app.package_id, app.token_nonce, app.accepted_consent,
+    contract, request_digest(needed_rows(app)),
+  ], sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def accept_review(app: models.App, digest: str, *, creator_labels: dict) -> bool:
+  """Verify the owner's review on the locked installation before accepting."""
+  contract = _review_digest(current_rows(app), creator_labels)
+  if not app.install_id or digest != _bind_review(app, contract):
+    return False
+  return accept(app, contract, creator_labels=creator_labels)
+
+
 def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
   """A ``spend_credits`` row naming each creator by its trusted wallet label.
 
@@ -735,7 +757,7 @@ def build_request(db: Session, app: models.App, *, creator_labels: dict | None =
     "app_id": app.id,
     "app_name": app.name,
     "app_description": app.description,
-    "digest": _review_digest(current_rows(app), creator_labels),
+    "digest": _bind_review(app, _review_digest(current_rows(app), creator_labels)),
     "is_update": accepted_rows(app) is not None,
     "rows": rows,
     "baseline": BASELINE,
@@ -745,7 +767,8 @@ def build_request(db: Session, app: models.App, *, creator_labels: dict | None =
 
 def accept(app: models.App, digest: str, *, via: str = "owner",
            creator_labels: dict | None = None) -> bool:
-  """Record acceptance if the digest still names the app's current request.
+  """Record a matching contract. Owner answers go through ``accept_review``
+  first to check the installation and the permissions already granted.
 
   The owner's one-by-one answers about optional connections survive it, except
   for a connection the request now asks for outright: accepting the request

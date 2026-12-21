@@ -36,7 +36,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app import credits_client, models
+from app import app_consent, credits_client, models
 
 # How long a question waits for the owner, and how long their answer then
 # holds for the app's retries.
@@ -79,6 +79,8 @@ class Payment:
   # Only while a local question waits: derive the prior keys if a package
   # arrives before the app retries. Never printed, persisted or sent to UI.
   local_call: str | None = field(default=None, repr=False)
+  # Permission expires with the grant. Wallet keys and history must not.
+  consent_id: str | None = field(default=None, repr=False)
   retrying: bool = False
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
@@ -173,7 +175,7 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
             expected: Decision, seller: str, priced_app: str,
             action: str, max_price_micro: int, describe: Callable[[], Quote | dict | None],
             listing_id: str | None = None, retrying: bool = False,
-            local_call: str | None = None) -> Payment | dict:
+            local_call: str | None = None, consent_id: str | None = None) -> Payment | dict:
   """Return a confirmed payment or an existing receipt, never both.
 
   A returned Payment reserves one attempt until finish(). No lock is
@@ -189,7 +191,7 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
       raise retry_same_key()
     if original and original is not expected.payment:
       raise retry_same_key()
-    needs_quote = original is None or not original.matches(
+    needs_quote = original is None or original.consent_id != consent_id or not original.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
       listing_id=listing_id,
     )
@@ -210,7 +212,8 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
           raise retry_same_key()
         # Another quote won. Reuse its question without notifying twice.
         raise _confirmation_required()
-      if sum(p.install_id == install_id and p.state == WAITING and p is not payment
+      if sum(p.install_id == install_id and p.consent_id == consent_id
+             and p.state == WAITING and p is not payment
              for p in _payments.values()) \
           >= MAX_WAITING_PER_APP:
         raise HTTPException(429, {
@@ -227,7 +230,7 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
                         currency=quote.currency,
                         price_micro=quote.price_micro, pairing=quote.pairing,
                         listing_id=listing_id, binding=quote.binding, retrying=retrying,
-                        local_call=local_call)
+                        local_call=local_call, consent_id=consent_id)
       _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})
@@ -306,11 +309,12 @@ def reconcile_adoption(db: Session, app: models.App, payment_id: str | None = No
         resolved(app.install_id, key, ref.pairing, waiting_id=question)
 
 
-def waiting(install_id: str) -> list[dict]:
+def waiting(install_id: str, *, app: models.App | None = None) -> list[dict]:
   """The payments of one app still waiting for the owner, oldest first."""
   with _lock:
     _expire()
-    found = sorted((p for p in _payments.values() if p.install_id == install_id and p.state == WAITING),
+    found = sorted((p for p in _payments.values() if p.install_id == install_id and p.state == WAITING
+                    and (app is None or app_consent.session_valid(app, p.consent_id))),
                    key=lambda p: p.at)
     return [p.view() for p in found]
 
@@ -321,7 +325,7 @@ def waiting(install_id: str) -> list[dict]:
 ANSWERED, GONE = "answered", "gone"
 
 
-def answer(install_id: str, payment_id: str, pay: bool) -> str:
+def answer(install_id: str, payment_id: str, pay: bool, *, app: models.App | None = None) -> str:
   """Record the owner's Pay or Cancel, returning ``ANSWERED``.
 
   A payment answered before (a second press, or another device) keeps that
@@ -332,7 +336,8 @@ def answer(install_id: str, payment_id: str, pay: bool) -> str:
   with _lock:
     _expire()
     payment = _payments.get(payment_id)
-    if payment is None or payment.install_id != install_id:
+    if (payment is None or payment.install_id != install_id
+        or (app is not None and not app_consent.session_valid(app, payment.consent_id))):
       return GONE
     if payment.state != WAITING:
       return payment.state

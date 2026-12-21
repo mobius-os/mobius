@@ -113,6 +113,9 @@ app before it reaches the service. A packaged app keeps its package scope.
 Without a package, the scope is one installation, not its reusable row number
 or slug. Pending questions and answers always belong to one installation.
 Restoring from trash preserves it; purging and installing again does not.
+Taking back consent retires open questions and unused Pay approvals.
+Accepting again does not erase the wallet history: retry with the same key
+to recover a completed payment or request a fresh Pay.
 
 When a package ID is assigned to an existing installation, retries check
 the package key first and then that installation's earlier key. A matching
@@ -185,7 +188,9 @@ Other refusals keep the service's `detail.code` and message (`not_paired`,
 charge id, the amount charged, and whether the service replayed an earlier
 identical charge; a refusal likewise keeps only the figures about the call
 (`required_micro`, `price_micro`, `max_price_micro`), never the owner's
-balance or a key's spend cap. An app that also holds `credits_manage` keeps
+balance or a key's spend cap. The same privacy rule applies to public price
+reads, which return only the currency and published prices to a paying app.
+An app that also holds `credits_manage` keeps
 every field. `not_paired` means the owner has not connected credits yet.
 A refused key answers 409 `key_refused` or the service's `invalid_api_key`,
 and an address that is not a credits service answers 502 `not_found`, so

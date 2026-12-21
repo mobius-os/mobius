@@ -960,7 +960,9 @@ def test_handle_checkout_only_uses_v2_to_check_the_installation_and_legacy_keys(
   paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False})
   app = _store_app(db, "payer", ["ana/prompts"])
   view = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
-  assert view["digest"] == app_consent.request_digest(app_consent.current_rows(app))
+  # Identity-bound even without listing Pay; no creator lookup is required.
+  assert view["digest"] != app_consent.request_digest(app_consent.current_rows(app))
+  assert not [c for c in paired.calls if "/creators/" in c["url"]]
   [row] = [r for r in view["rows"] if r["id"] == "spend_credits"]
   assert row["text"].endswith("to: ana/prompts.")
   assert client.post(f"/api/apps/{app.id}/consent", json={"digest": view["digest"]},
@@ -2510,3 +2512,122 @@ def test_local_settlement_is_read_only_even_if_the_wallet_denies_the_booking(
   bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
   assert client.post(path, json=body, headers=headers).json()["replayed"] is True
   assert len(_calls(bound, post)) == 1
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace", "renew"])
+def test_review_pins_installation_and_previous_consent(client, auth, db, bound, monkeypatch, change):
+  app = _payer(db, "payer", grants=(), credits_manage=True)
+  prior = app.accepted_consent
+  app.capability_contract = {"data": {"spend_credits": [GRANT], "credits_manage": True}}
+  db.commit()
+  path = f"/api/apps/{app.id}/consent"
+  shown = client.get(path, headers=auth).json()
+  assert [r["id"] for r in shown["rows"]] == ["spend_credits"]
+
+  lookup = credits_client.creator_review_labels
+
+  def change_during_lookup(targets):
+    labels = lookup(targets)
+    if change == "replace":
+      app.install_id = "a" * 32
+    elif change == "revoke":
+      app_consent.revoke(app)
+    else:
+      app.accepted_consent = {**prior, "id": "new-acceptance"}
+    db.commit()
+    return labels
+
+  with monkeypatch.context() as patch:
+    patch.setattr(credits_client, "creator_review_labels", change_during_lookup)
+    stale = client.post(path, headers=auth, json={"digest": shown["digest"]})
+  assert stale.status_code == 409 and stale.json()["detail"]["code"] == "consent_changed"
+  fresh = client.get(path, headers=auth).json()
+  if change == "revoke":
+    assert {r["id"] for r in fresh["rows"]} == {"spend_credits", "credits_manage"}
+  assert fresh["digest"] != shown["digest"]
+  assert client.post(path, headers=auth, json={"digest": fresh["digest"]}).status_code == 200
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("stage", ["waiting", "confirmed", "settled"])
+def test_renewed_consent_keeps_history_not_permission_to_pay(
+  client, auth, db, bound, monkeypatch, listing, stage,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  post = "v2/charges" if listing else "charges"
+  bound.answers[post] = _booking(replayed=False)
+  body = CHARGE if listing else NO_LISTING
+  path = "/api/identity/credits/charges"
+  consent = f"/api/apps/{app.id}/consent"
+  questions = f"/api/apps/{app.id}/credits-charges"
+  headers = _as(db, app, "private")
+  assert client.post(path, headers=headers, json=body).status_code == 409
+  [old] = client.get(questions, headers=auth).json()["payments"]
+  answer = f"{questions}/{old['id']}"
+  if stage != "waiting":
+    assert client.post(answer, headers=auth, json={"pay": True}).status_code == 200
+  if stage == "settled":
+    assert client.post(path, headers=headers, json=body).status_code == 200
+    bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  assert client.delete(consent, headers=auth).status_code == 200
+  assert client.get(questions, headers=auth).json()["payments"] == []
+  assert client.post(answer, headers=auth, json={"pay": True}).json()["detail"]["code"] == "payment_gone"
+  digest = client.get(consent, headers=auth).json()["digest"]
+  assert client.post(consent, headers=auth, json={"digest": digest}).status_code == 200
+  db.refresh(app)
+  headers = _as(db, app, "private")
+  retry = client.post(path, headers=headers, json=body)
+  if stage == "settled":
+    assert retry.status_code == 200 and retry.json()["replayed"]
+    assert client.get(questions, headers=auth).json()["payments"] == []
+  else:
+    assert not _calls(bound, post)
+    assert retry.status_code == 409 and retry.json()["detail"]["code"] == "confirmation_required"
+    [new] = client.get(questions, headers=auth).json()["payments"]
+    assert old["id"] != new["id"]
+    assert client.post(answer, headers=auth, json={"pay": True}).json()["detail"]["code"] == "payment_gone"
+    assert client.post(f"{questions}/{new['id']}", headers=auth, json={"pay": True}).status_code == 200
+    assert client.post(path, headers=headers, json=body).status_code == 200
+  assert len(_calls(bound, post)) == 1
+
+
+@pytest.mark.parametrize("refusal", [True, False])
+def test_public_prices_protect_wallet_figures(client, auth, db, bound, monkeypatch, refusal):
+  payer = _payer(db, "payer")
+  manager = _payer(db, "manager", credits_manage=True)
+  path = "/api/identity/credits/prices/ana"
+  private = {"available_micro": 123, "spend_cap_micro": 456}
+  price = {"action": "run", "price_micro": 5, "listing_id": LISTING}
+  if refusal:
+    bound.answers["prices/ana"] = (409, {"detail": {
+      "code": "price_changed", "message": "changed", "price_micro": 5, **private}})
+  else:
+    bound.answers["prices/ana"] = (200, {"prices": [{**price, **private}], **private})
+  for app in (payer, manager, None):
+    result = client.get(path, headers=_as(db, app, "private") if app else auth)
+    assert result.status_code == (409 if refusal else 200)
+    data = result.json()["detail"] if refusal else result.json()
+    assert (data["price_micro"] if refusal else data["prices"][0]["price_micro"]) == 5
+    if app is payer:
+      assert all(key not in result.text for key in private)
+      if not refusal:
+        assert data["prices"] == [price]
+    else:
+      assert data["available_micro"] == 123
+
+  original = credits_client.prices
+
+  def lose_management(*args):
+    try:
+      return original(*args)
+    finally:
+      manager.capability_contract = {"data": {"spend_credits": [GRANT]}}
+      db.commit()
+
+  monkeypatch.setattr(credits_client, "prices", lose_management)
+  result = client.get(path, headers=_as(db, manager, "private"))
+  assert result.status_code == (409 if refusal else 200)
+  assert all(key not in result.text for key in private)

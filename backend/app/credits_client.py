@@ -115,6 +115,21 @@ _PAYER_CHARGE_FIELDS = ("charge_id", "amount_micro", "amount", "replayed")
 # What a refused payer may act on: what its call would cost and what it agreed
 # to pay (``price_changed``, ``insufficient_credits``).
 _PAYER_REFUSAL_FIELDS = ("required_micro", "price_micro", "max_price_micro")
+_PUBLIC_PRICE_FIELDS = (
+  "seller", "listing_id", "app", "action", "price_micro", "price",
+  "seller_receives_micro", "description", "enabled",
+)
+
+
+def payer_prices_view(answer: dict) -> dict:
+  """Only published prices and their currency, never wallet metadata."""
+  prices = answer.get("prices")
+  if not isinstance(prices, list) or not all(isinstance(row, dict) for row in prices):
+    raise CreditsUnavailable("The credits service sent unreadable prices.", code="price_unreadable")
+  return {
+    "currency": answer["currency"],
+    "prices": [{k: row[k] for k in _PUBLIC_PRICE_FIELDS if k in row} for row in prices],
+  }
 
 
 def payer_charge_view(answer: dict) -> dict:
