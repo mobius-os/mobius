@@ -594,13 +594,17 @@ def no_real_in_process_restart(request, monkeypatch):
 # slices are planned from the test files on disk and other slices' files are
 # never imported: importing every module only to deselect four fifths of
 # them cost each CI shard a minute. Any narrower run (named files or node
-# ids, --ignore, --lf, --sw) still shards what it collected.
+# ids, --ignore, --lf, --sw) or one whose discovery settings differ (-o, -c,
+# a python_files the disk scan does not mirror) still shards what it
+# collected.
 import collections as _collections
 import json as _json
 import statistics as _statistics
 
 _SHARD_WEIGHTS = _Path(__file__).with_name("shard_weights.json")
 _TESTS_DIR = _Path(__file__).parent
+# pytest's default python_files: the files the plan's disk scan finds.
+_SUITE_FILE_PATTERNS = ("test_*.py", "*_test.py")
 _SHARD_PLAN = pytest.StashKey[dict]()
 _recorded_weights: _collections.Counter = _collections.Counter()
 
@@ -636,7 +640,13 @@ def _shard_owners(files, total):
 
 
 def _collects_whole_suite(config):
-  if any(config.getoption(name, None) for name in ("ignore", "ignore_glob", "lf", "stepwise")):
+  narrowing = ("ignore", "ignore_glob", "lf", "stepwise")
+  # -o and -c can change what pytest discovers (python_files, norecursedirs,
+  # python_classes, ...), which the disk scan cannot follow.
+  discovery = ("override_ini", "inifilename")
+  if any(config.getoption(name, None) for name in (*narrowing, *discovery)):
+    return False
+  if tuple(config.getini("python_files")) != _SUITE_FILE_PATTERNS:
     return False
   tests = _TESTS_DIR.resolve()
   return bool(config.args) and all(
@@ -646,7 +656,7 @@ def _collects_whole_suite(config):
 
 def _suite_test_files(root):
   """Every file plain `pytest` collects from the test directory, as node ids."""
-  files = {*_TESTS_DIR.rglob("test_*.py"), *_TESTS_DIR.rglob("*_test.py")}
+  files = {path for pattern in _SUITE_FILE_PATTERNS for path in _TESTS_DIR.rglob(pattern)}
   return {path.relative_to(root).as_posix() for path in files}
 
 
