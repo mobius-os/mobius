@@ -12,9 +12,20 @@
 
 import { useCallback, useLayoutEffect, useSyncExternalStore } from 'react'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
+import { releaseSharedFileStore } from './useFileUpload.js'
 import { initialOwnerRequestsLocal, ownerRequestsReducer } from './ownerRequests.js'
 
 const records = new Map()
+
+/** The shared upload list of a chat's block. It lives exactly as long as the
+ * record (`ownerRequestsRecordLive` is its `isPendingSubmit`, and dropping
+ * the record lets it go), so the two never disagree about the files. */
+export const ownerRequestsFileKey = chatId => `owner-requests:${chatId}`
+export const ownerRequestsRecordLive = chatId => records.has(chatId)
+/** The files the shared upload list starts from: the live record's. */
+export const ownerRequestsRecordFiles = chatId => recordFor(chatId).state.files
+/** Closed requests whose files are still uploading, shared by both copies. */
+export const ownerRequestsRescuing = chatId => recordFor(chatId).rescuing
 
 // Saved files are given ids unique to the record that read them.
 let reads = 0
@@ -25,7 +36,9 @@ function recordFor(chatId) {
     const saved = readOwnerRequestDrafts(chatId)
     reads += 1
     const files = saved.files.map((file, index) => ({ ...file, id: `restored-${reads}-${index}-${file.name}` }))
-    record = { chatId, state: initialOwnerRequestsLocal(saved.drafts, files), listeners: new Set(), mounts: 0 }
+    // `rescuing`: closed requests whose files are still uploading, handed to
+    // the message box once, by the copy on screen, as they land.
+    record = { chatId, state: initialOwnerRequestsLocal(saved.drafts, files), listeners: new Set(), mounts: 0, rescuing: new Set() }
     records.set(chatId, record)
   }
   return record
@@ -37,7 +50,11 @@ function release(record) {
   // finds the same record.
   const busy = record.state.submitting || Object.keys(record.state.held).length > 0
     || record.state.files.some(file => file.status === 'uploading')
-  if (record.mounts <= 0 && !busy && records.get(record.chatId) === record) records.delete(record.chatId)
+    || record.rescuing.size > 0
+  if (record.mounts <= 0 && !busy && records.get(record.chatId) === record) {
+    records.delete(record.chatId)
+    releaseSharedFileStore(ownerRequestsFileKey(record.chatId))
+  }
 }
 
 export function dispatchOwnerRequests(record, action) {
@@ -51,10 +68,8 @@ export function dispatchOwnerRequests(record, action) {
   release(record)
 }
 
-/** The chat's record as `[state, dispatch, files]`, where `files` seeds the
- * shared upload chips when they are first created. */
+/** The chat's record as `[state, dispatch]`. */
 export function useOwnerRequestsLocal(chatId) {
-  const record = recordFor(chatId)
   const subscribe = useCallback(notify => {
     const live = recordFor(chatId)
     live.listeners.add(notify)
@@ -69,7 +84,7 @@ export function useOwnerRequestsLocal(chatId) {
     live.mounts += 1
     return () => { live.mounts -= 1; release(live) }
   }, [chatId])
-  return [state, dispatch, record.state.files]
+  return [state, dispatch]
 }
 
 /** Test seams: the live record of a chat (created from its saved drafts),

@@ -856,6 +856,9 @@ export default function ChatView({
   // Whether a server projection was applied since this view mounted: only
   // then may drafts restored for requests no longer listed be rescued.
   const [ownerProjectionFresh, setOwnerProjectionFresh] = useState(false)
+  // A copy off screen receives no projections, so its list is stale: once it
+  // is hidden, only a projection applied after it is shown again counts.
+  useLayoutEffect(() => { if (hidden) setOwnerProjectionFresh(false) }, [hidden])
   const ownerProjectionRef = useRef(ownerEnvelope(cached))
   // Shown requests an applied projection closed, kept as trace sources until
   // the record the same commit wrote arrives (closedAwaitingRecord): a

@@ -877,6 +877,22 @@ test('coming on screen under a barring card, typing on a request closed meanwhil
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
+test('coming on screen, a copy waits for a list read after it is shown before judging what closed', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  // Off screen the chat view's list goes stale, so it is no longer current.
+  view.show({ offscreen: true, authoritative: false })
+  try {
+    // The stale list still lists a request the other copy saw close; one
+    // listing tone is never taken as closing anything either.
+    view.show({ offscreen: false, requests: [regions] })
+    assert.deepEqual(view.rescued, [], 'nothing judged on a stale list')
+    view.show({ requests: [regions], authoritative: true })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
 test('typing in the other copy shows here at once', () => {
   const view = mount([tone])
   view.show({ offscreen: true })
@@ -939,6 +955,76 @@ test('a file that finishes uploading while its copy is off screen is attached fo
     view.show({ offscreen: false })
     assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
   } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('a file still uploading for a closed request is handed to the message box once, by the copy on screen', async () => {
+  const server = uploadServer()
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }], 'the text moves at once')
+    // The file lands while this copy is off screen: the other copy hands it
+    // over; this one must not as well, now or on coming back.
+    view.show({ offscreen: true })
+    server.release()
+    await tick(); await tick()
+    assert.equal(view.rescued.length, 1, 'an offscreen copy hands nothing over')
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued.slice(1), [{ text: '', files: ['brief.pdf'], focus: false }], 'handed over once, on screen')
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.equal(view.rescued.length, 2, 'once')
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files, [])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('coming on screen while a closed request’s file uploads never moves its text a second time', async () => {
+  const server = uploadServer()
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ requests: [regions] })
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    server.release()
+    await tick(); await tick()
+    assert.deepEqual(view.rescued.slice(1), [{ text: '', files: ['brief.pdf'], focus: false }])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
+test('a file sent while the block is gone and drawn again does not come back once the answer is accepted', async () => {
+  const server = uploadServer()
+  server.release()
+  let accept
+  const view = mount([tone], { answer: () => new Promise(resolve => { accept = resolve }) })
+  view.show({ authoritative: true })
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
+    await tick(); await tick()
+    click(submit(view.tree()))
+    await tick()
+    // The block leaves the page and is drawn again while the answer is on
+    // its way: the record and its upload list are the same ones.
+    view.panel.unmount()
+    const again = mount([tone], { fresh: false })
+    again.show({ authoritative: true })
+    accept({ status: 'started' })
+    await tick(); await tick()
+    again.show({ requests: [] })
+    again.show({ requests: [{ ...tone, revision: 2 }] })
+    assert.deepEqual(filesOf(again, 'r-tone').props.files, [], 'the sent file is gone for good')
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files, [])
+    assert.deepEqual(again.rescued, [])
+    again.panel.unmount()
+  } finally { server.restore(); localStorage.removeItem(SAVED) }
 })
 
 test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {

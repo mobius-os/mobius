@@ -12,7 +12,7 @@ import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
-import { useOwnerRequestsLocal } from './ownerRequestsStore.js'
+import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive, ownerRequestsRescuing, useOwnerRequestsLocal } from './ownerRequestsStore.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, isEditable,
@@ -148,13 +148,15 @@ export default function OwnerRequestsPanel({
   rowNodeRef,
   recorded = NONE,
 }) {
-  const [local, dispatch, savedFiles] = useOwnerRequestsLocal(chatId)
+  const [local, dispatch] = useOwnerRequestsLocal(chatId)
+  const rescuing = () => ownerRequestsRescuing(chatId)
   // The composer's upload path, shared with the other world's copy like the
   // record; each chip's group is the request it answers.
   const { addFiles, removeFile, restoreFiles, releaseFiles, getFiles } = useFileUpload({
     chatId,
-    shareKey: `owner-requests:${chatId}`,
-    initialFiles: savedFiles,
+    shareKey: ownerRequestsFileKey(chatId),
+    isPendingSubmit: () => ownerRequestsRecordLive(chatId),
+    initialFiles: () => ownerRequestsRecordFiles(chatId),
     onFilesChange: files => dispatch({ type: 'files', files }),
   })
   // Why files offered to an answer were not all attached, shown until the next attach.
@@ -246,8 +248,6 @@ export default function OwnerRequestsPanel({
   // for the owner's own submission whose response was lost while the read
   // after it could not tell whether it was saved (it most likely landed).
   const shownRef = useRef(new Set())
-  // Files still uploading for a closed request: moved when they land.
-  const rescueGroupsRef = useRef(new Set())
   const restoredDraftsCheckedRef = useRef(false)
   // Coming on screen before the list can be judged (a barring card, or no
   // authoritative projection yet): its one judgement waits, and the live
@@ -256,6 +256,9 @@ export default function OwnerRequestsPanel({
   // Both a live closure and a first authoritative projection after remount
   // use the same rescue-before-delete path. Choices alone are discarded.
   const rescueClosed = (ids, drafts = local.drafts) => {
+    for (const id of ids) shownRef.current.delete(id)
+    // A request whose files are already being moved is not moved again.
+    ids = ids.filter(id => !rescuing().has(id))
     if (!ids.length) return
     const rescue = rescuedDrafts(ids, drafts, getFiles())
     if (rescue.ids.length) {
@@ -263,12 +266,11 @@ export default function OwnerRequestsPanel({
       const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
       if (focus) focusedEntryRef.current = null
       onRescue?.({ text: rescue.text, files: rescue.files, focus })
-      for (const file of rescue.waiting) rescueGroupsRef.current.add(file.group)
+      for (const file of rescue.waiting) rescuing().add(file.group)
     }
-    for (const id of ids) shownRef.current.delete(id)
     dispatch({ type: 'closed', ids })
     const dropped = new Set(ids)
-    const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
+    const kept = file => !dropped.has(file.group) || (rescuing().has(file.group) && file.status === 'uploading')
     if (getFiles().some(file => !kept(file))) restoreFiles(getFiles().filter(kept))
   }
   // Closed requests among the record's drafts and files and the entries this
@@ -317,16 +319,17 @@ export default function OwnerRequestsPanel({
       .filter(id => id && !open.has(id) && !shownRef.current.has(id))
     rescueClosed(stale)
   }, [authoritative, hidden, offscreen, requests]) // eslint-disable-line react-hooks/exhaustive-deps -- one authoritative check after hydration
+  // Only the copy on screen hands landed files over, so they move once.
   useLayoutEffect(() => {
-    if (!rescueGroupsRef.current.size) return
-    const groups = rescueGroupsRef.current
+    if (hidden || offscreen || !rescuing().size) return
+    const groups = rescuing()
     const landed = local.files.filter(file => groups.has(file.group) && file.status === 'done')
     const settled = local.files.filter(file => groups.has(file.group) && file.status !== 'uploading')
     if (!settled.length) return
     if (landed.length) onRescue?.({ text: '', files: landed, focus: false })
     for (const group of groups) if (!local.files.some(file => file.group === group && file.status === 'uploading')) groups.delete(group)
     restoreFiles(getFiles().filter(file => !settled.includes(file)))
-  }, [local.files]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per upload change
+  }, [local.files, hidden, offscreen]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per upload change
   // Focus can leave without a blur: the entry or the whole block it was in
   // left the page. Then the owner is no longer in the block.
   useLayoutEffect(() => {
