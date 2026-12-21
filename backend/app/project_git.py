@@ -424,8 +424,8 @@ def _connected_repository(context: "_GitContext") -> str | None:
   return pinned if pinned is not None and repository == pinned else None
 
 
-def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None]:
-  """Return ``(comparison ref, push branch)`` from the branch's upstream config.
+def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None, str | None]:
+  """Return ``(comparison ref, display name, push branch)`` from the branch's upstream config.
 
   The push branch is the branch on ``origin`` that Push updates. Git's own
   upstream config names it (``branch.<b>.remote`` and ``branch.<b>.merge``);
@@ -446,7 +446,7 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
       context.repo, "config", "--get", f"branch.{branch}.merge", limit=1024,
     )
     if code == 0:
-      return None, None
+      return None, None, None
     tracking_ref, tracking = f"refs/remotes/origin/{branch}", f"origin/{branch}"
     push_branch: str | None = branch
   elif remote == "origin" and remote_ref.startswith("refs/heads/"):
@@ -456,16 +456,18 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
   # A configured upstream that has not been fetched yet still names the push
   # branch; there is just nothing local to compare with until the next fetch.
   if not tracking_ref or not tracking:
-    return None, push_branch
+    return None, None, push_branch
   code, _output, _truncated = _run_git(
     context.repo, "show-ref", "--verify", "--quiet", tracking_ref, limit=128,
   )
-  return (tracking if code == 0 else None), push_branch
+  if code != 0:
+    return None, None, push_branch
+  return tracking_ref, tracking, push_branch
 
 
 def _revision_count(context: _GitContext, revision: str) -> int:
   code, output, _truncated = _run_git(
-    context.repo, "rev-list", "--count", revision, limit=128,
+    context.repo, "rev-list", "--count", revision, "--", limit=128,
   )
   if code != 0:
     return 0
@@ -477,6 +479,12 @@ def _revision_count(context: _GitContext, revision: str) -> int:
 
 def project_remote_status(root: Path) -> dict:
   """Fetch-free, credential-free GitHub synchronization projection."""
+  status, _ref = _remote_status(root)
+  return status
+
+
+def _remote_status(root: Path) -> tuple[dict, str | None]:
+  """Keep the exact ref for Git operations, separate from its display name."""
   root = root.resolve()
   context = _discover(root)
   if context is None or context.repo != root:
@@ -495,31 +503,33 @@ def project_remote_status(root: Path) -> dict:
       "diverged": False,
       "commits": [],
       "dirty": False,
-    }
+    }, None
   branch, head = _branch_and_head(context)
   status = project_status(root)
   repository = _connected_repository(context)
-  upstream, push_branch = _branch_upstream(context, branch) if branch else (None, None)
+  tracking_ref, upstream, push_branch = (
+    _branch_upstream(context, branch) if branch else (None, None, None)
+  )
   ahead = 0
   behind = 0
   commits: list[dict[str, str]] = []
-  if upstream:
+  if tracking_ref:
     code, counts, _truncated = _run_git(
       context.repo, "rev-list", "--left-right", "--count",
-      f"HEAD...{upstream}", limit=128,
+      f"HEAD...{tracking_ref}", "--", limit=128,
     )
     if code == 0:
       try:
         ahead, behind = [int(value) for value in counts.split()[:2]]
       except (TypeError, ValueError):
         ahead = behind = 0
-    revision_range = f"{upstream}..HEAD"
+    revision_range = f"{tracking_ref}..HEAD"
   else:
     ahead = _revision_count(context, "HEAD") if repository else 0
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range,
+      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range, "--",
       limit=32 * 1024,
     )
     if code == 0:
@@ -542,7 +552,7 @@ def project_remote_status(root: Path) -> dict:
     "diverged": ahead > 0 and behind > 0,
     "commits": commits,
     "dirty": bool(status.get("changes")),
-  }
+  }, tracking_ref
 
 
 def fetch_project(root: Path) -> dict:
@@ -566,14 +576,14 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before pulling.")
   _fetch_origin(context)
-  status = project_remote_status(root)
+  status, tracking_ref = _remote_status(root)
   if status["diverged"]:
     raise GitProjectError("Local and GitHub history diverged. Review them outside the fast-forward flow.")
   if not status["behind"]:
     return status
-  if not status["upstream"]:
+  if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
-  _run_git_write(context.repo, "merge", "--ff-only", status["upstream"], timeout=60)
+  _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
 
 
