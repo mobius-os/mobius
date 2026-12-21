@@ -937,6 +937,72 @@ def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, 
   assert "new earlier" not in diff["patch"]
 
 
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_untracked_text_stays_text_when_the_read_cuts_a_utf8_character(tmp_path, monkeypatch, cut):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_text("one\n🌿\n")
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 4 + cut)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert diff["truncated"] and not diff["binary"]
+  assert diff["changed_lines"] == [1] and "+one\n" in diff["patch"]
+  stats = project_git.project_status(tmp_path)["line_stats"]
+  assert stats["truncated"] and stats["additions"] == 1
+
+  source.write_bytes(b"one\n\xffmore")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+  source.write_bytes(b"one\n\xf0")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+
+
+@pytest.mark.parametrize("content", [
+  b"one\n\xed\xa0\x80",  # surrogate: no valid character starts with ED A0
+  b"one\n\xf0tail",  # lead byte followed by a non-continuation byte
+  b"one\n\xf0\x9f",  # the file ends inside the character
+  b"one\n\xf0\x9f\x8c",  # the file ends inside the character
+  b"one\n\xf5\x80\x80\x80",  # lead byte above U+10FFFF
+  b"one\n\x80\x80",  # stray continuation bytes
+])
+def test_untracked_file_stays_binary_when_an_invalid_sequence_crosses_the_read_limit(
+  tmp_path, monkeypatch, content,
+):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_bytes(content)
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 5)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert diff["binary"] and diff["truncated"]
+  row = project_git.project_status(tmp_path)["changes"][0]
+  assert row["binary"] and row["additions"] == 0
+
+
+def test_untracked_text_drops_a_crossing_character_but_keeps_the_byte_limit(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_bytes("one\n🌿tail\n".encode())
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 5)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert not diff["binary"] and diff["truncated"]
+  assert "+one\n" in diff["patch"] and "🌿" not in diff["patch"] and "tail" not in diff["patch"]
+
+
+def test_untracked_symlink_with_a_non_utf8_target_counts_as_binary(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  os.symlink(os.fsdecode(b"missing-\xff"), tmp_path / "link")
+  (tmp_path / "sibling.txt").write_text("one\ntwo\n")
+
+  rows = {row["path"]: row for row in project_git.project_status(tmp_path)["changes"]}
+  assert rows["link"]["binary"]
+  assert rows["sibling.txt"]["additions"] == 2
+
+
 def _change_rows(db, project_id: str, path: str) -> list[models.ProjectChange]:
   db.expire_all()
   return db.query(models.ProjectChange).filter_by(
