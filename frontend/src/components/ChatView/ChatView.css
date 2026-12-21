@@ -5804,3 +5804,179 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
     color: var(--text);
   }
 }
+
+/* PR 1.6 · One clear wait story.
+   A finished wait is history, not a new event: one quiet line (what happened ·
+   what was watched · how long) instead of a bordered card per wait. */
+/* :root matches the theme's own surface rule for receipts, so a theme that
+   paints card surfaces still leaves this line quiet. */
+:root .chat__wait-history:has(> .chat__goal-history-copy) {
+  align-items: start;
+  gap: 4px;
+  padding: 2px 0;
+  border-color: transparent;
+  background-color: transparent;
+}
+.chat__wait-history > .chat__goal-history-copy {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  padding-top: 4px;
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--muted);
+  font-weight: 500;
+}
+/* The same tone as the clock beside it, in every theme. */
+.chat__wait-history--attention > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--lifecycle-tone);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective {
+  font-weight: 500;
+}
+/* The dot closes the line it follows, so a wrapped line never starts with one. */
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective:has(+ .chat__goal-history-meta)::after {
+  content: ' ·';
+  color: var(--muted);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-meta {
+  font-size: 12px;
+}
+
+/* A provider-limit card (.chat__text--limit, never a storage or other
+   pause) has one obvious next step: Try now is the filled action, Switch
+   provider the outlined one, auto-continue a quiet text choice on every
+   screen. */
+.chat__text--limit .chat__resume {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+.chat__text--limit .chat__resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 86%, var(--bg));
+}
+.chat__text--limit .chat__recovery-action--auto,
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) {
+  width: auto;
+  margin-top: 0;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+}
+.chat__text--limit .chat__recovery-action--auto { color: var(--muted); }
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) { color: var(--text); }
+
+/* Technical details starts on the same edge as the title above it: the
+   disclosure chevron follows the label instead of pushing it in. */
+.chat__recovery-details summary {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+/* The next retry of a queued card: the one time to watch, large, with the
+   auto-continue policy that acts on it at the other end of the same panel. */
+.chat__retry-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.chat__retry-next-when {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.chat__retry-next-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.chat__retry-next-time {
+  color: var(--text);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.chat__retry-next-clock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+.chat__retry-next-left {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+/* Auto-continue is the same switch as the chat menu's "Automatically
+   continue after usage limits", its label beside it; the row is the 44px
+   hit area (the label toggles the switch too). */
+.chat__retry-auto {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+/* The label fills the row, so a tap anywhere on its 44px height toggles
+   the switch; it is not focusable, so the switch stays the one tab stop. */
+.chat__retry-auto > label {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-height: 44px;
+  cursor: pointer;
+  font-size: 13px;
+}
+/* The time already waited, from the parked message to the next retry. */
+.chat__retry-progress {
+  flex: 1 0 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat__retry-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+  transform-origin: left center;
+  transition: transform 600ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat__retry-progress > span { transition: none; }
+}
+/* Try now and Switch provider share one width, the wider label's. */
+.chat__text--limit .chat__recovery-actions--pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chat__text--limit .chat__recovery-actions--pair > * {
+  width: 100%;
+  justify-content: center;
+}
+.chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
+.chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 12px; }
+
+/* A finished wait under a provider-limit card keeps the 12px the card
+   keeps from the reply above it. */
+:root .chat__text--limit + .chat__wait-history { margin-top: 0; }
+
+/* On a phone the retry panel gives back a little padding. */
+@media (max-width: 600px) {
+  :root .chat__text--limit .chat__retry-next { padding: 10px 12px; }
+  :root .chat__text--limit .chat__retry-next-time { font-size: 26px; }
+}
