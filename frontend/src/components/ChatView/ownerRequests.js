@@ -261,6 +261,17 @@ export function ownerRequestsReducer(state, action) {
     case 'files':
       // The upload chips as they are now; a changed set is a new submission.
       return { ...state, files: action.files, error: '', cid: state.submitting ? state.cid : null }
+    case 'adopt': {
+      // Another panel on this chat saved these requests' drafts and files
+      // (questionDraft.js adoptOwnerRequestDraftChange): they are the drafts
+      // now, here too. A changed draft is a new submission.
+      const drafts = { ...state.drafts }
+      for (const id of action.ids) {
+        if (action.drafts[id] === undefined) delete drafts[id]
+        else drafts[id] = action.drafts[id]
+      }
+      return { ...state, drafts, files: action.files, cid: state.submitting ? state.cid : null }
+    }
     case 'submit': {
       const held = { ...state.held }
       for (const entry of action.entries) {

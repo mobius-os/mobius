@@ -587,6 +587,25 @@ def test_device_storage_is_a_small_reviewed_invoke_capability():
   assert storage["limits"] == {"max_bytes": 32 * 1024}
 
 
+def test_answering_chat_requests_is_a_reviewed_invoke_with_no_ceilings_to_raise():
+  from app.app_consent import rows_from_contract
+
+  runtime = normalize_runtime_capabilities({"capabilities": {
+    "chat.owner-requests.answer": {"version": 1, "reason": "Answer waiting decisions here."},
+  }})
+  answer = runtime["chat.owner-requests.answer"]
+  assert (answer["kind"], answer["lifecycle"], answer["limits"]) == ("invoke", "active_frame", {})
+  # The owner reads, before accepting, that only their own tap answers.
+  (row,) = rows_from_contract({"runtime": runtime})
+  assert row["id"] == "chat.owner-requests.answer"
+  assert "Only your own tap answers" in row["text"]
+  assert row["text"].endswith("Why: Answer waiting decisions here.")
+  with pytest.raises(ValueError, match="unknown limits"):
+    normalize_runtime_capabilities({"capabilities": {
+      "chat.owner-requests.answer": {"version": 1, "limits": {"max_bytes": 1024}},
+    }})
+
+
 def test_speech_capabilities_separate_model_management_from_generation():
   runtime = normalize_runtime_capabilities(_manifest(capabilities={
     "device.speech-models": {

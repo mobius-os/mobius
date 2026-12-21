@@ -12,7 +12,10 @@ import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
-import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
+import {
+  adoptOwnerRequestDraftChange, readOwnerRequestDrafts, saveOwnerRequestDraftChanges, savedAfterAdopting,
+  subscribeOwnerRequestDrafts,
+} from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
@@ -134,12 +137,21 @@ function newCid() {
  * revisions shown and throws on failure: they stop (or start again) needing
  * the owner, and nothing about them changes here. Each request says whether
  * it is muted (`request.muted`); a new or reworded one is not.
+ *
+ * `suggestion` (`{ requestId, label, by }`), from an app the owner answers
+ * through (ownerRequestAnswer.js), tags that request's option with that
+ * label as suggested by `by`. It only marks the row: nothing is picked.
+ * `submitGate(event)`, from a surface that raises the card over something
+ * else (OwnerRequestAnswerSheet's answer guard), says whether the press or
+ * key behind a Submit counts; both Submit and a reply box's Enter ask it.
  */
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
+  suggestion = null,
+  submitGate = null,
 }) {
   const [saved] = useState(() => {
     const { drafts, files } = readOwnerRequestDrafts(chatId)
@@ -233,7 +245,34 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }
-  useEffect(() => { writeOwnerRequestDrafts(chatId, { drafts: local.drafts, files: local.files }) }, [chatId, local.drafts, local.files])
+  // One current draft per request across every panel open on this chat (an
+  // app's answer sheet over the chat's own block): only what this panel
+  // changed is saved, request by request, and what another panel saves is
+  // taken in here at once, so a pick, a Submit or a rescue here works from
+  // that draft, never from this panel's older copy of it.
+  const savedDraftsRef = useRef(saved)
+  const localRef = useRef(local)
+  localRef.current = local
+  const adoptedIdRef = useRef(0)
+  const adoptRef = useRef(null)
+  adoptRef.current = change => {
+    const adopted = adoptOwnerRequestDraftChange({ drafts: localRef.current.drafts, files: filesRef.current }, change,
+      file => `adopted-${adoptedIdRef.current += 1}-${file.name}`)
+    if (!adopted) return
+    // The adopted requests are saved already, by the panel that made them:
+    // nothing to write back. Only those: this panel's own unsaved edits to
+    // other requests (an upload that finished in the same batch) still save.
+    savedDraftsRef.current = savedAfterAdopting(savedDraftsRef.current, adopted)
+    dispatch({ type: 'adopt', ids: adopted.ids, drafts: adopted.drafts, files: adopted.files })
+    restoreFiles(adopted.files)
+  }
+  const onOtherSave = useCallback(change => adoptRef.current?.(change), [])
+  useEffect(() => subscribeOwnerRequestDrafts(chatId, onOtherSave), [chatId, onOtherSave])
+  useEffect(() => {
+    const next = { drafts: local.drafts, files: local.files }
+    saveOwnerRequestDraftChanges(chatId, savedDraftsRef.current, next, undefined, onOtherSave)
+    savedDraftsRef.current = next
+  }, [chatId, local.drafts, local.files, onOtherSave])
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent): the list is the server's versioned projection,
@@ -357,6 +396,12 @@ export default function OwnerRequestsPanel({
   useLayoutEffect(() => () => onDrawsChange?.(false), []) // eslint-disable-line react-hooks/exhaustive-deps -- unmount draws nothing
   if (placementHidden || !draws) return null
 
+  // Submit and a reply box's Enter: the one way in, through the gate.
+  const submitFrom = event => {
+    if (submitGate && !submitGate(event)) return
+    void submitAnswers()
+  }
+
   async function submitAnswers() {
     if (!submit.ready) return
     const drafted = entries.filter(entry => entry.state === DRAFTED)
@@ -459,7 +504,7 @@ export default function OwnerRequestsPanel({
     </span>
   )
   const submitControl = showSubmit && (
-    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitAnswers}>
+    <button type="button" className="qcard__submit" disabled={sentOnly || !submit.ready} onClick={sentOnly ? undefined : submitFrom}>
       {sentOnly ? 'Submitted' : submit.label}
     </button>
   )
@@ -496,7 +541,7 @@ export default function OwnerRequestsPanel({
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
-                  onSubmitShortcut: submitAnswers,
+                  onSubmitShortcut: (_card, event) => submitFrom(event),
                   canSubmit: submit.ready,
                   onInternalNav,
                   chatId,
@@ -506,6 +551,7 @@ export default function OwnerRequestsPanel({
                   onPasteFiles: list => attach(list, entry.request),
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
+                  suggested: suggestion?.requestId === entry.id ? suggestion : null,
                 })}
           </div>
         ))}
@@ -566,7 +612,7 @@ const RESTARTED_NOTES = {
 
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
-  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
+  chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles, suggested = null,
 }) {
   const { request, state, answer, files } = entry
   const editable = isEditable(state)
@@ -601,11 +647,15 @@ function answerEntry({
         <div className="qcard__opts" role={role === 'checkbox' ? 'group' : 'radiogroup'} aria-labelledby={textId}>
           {options.map((option, index) => {
             const shown = shownOptionLabel(option.label)
+            const tags = [
+              shown.recommended && 'Recommended',
+              suggested && [option.label, shown.label].includes(suggested.label) && `Suggested by ${suggested.by || 'the app'}`,
+            ].filter(Boolean)
             return optionRow({
               rowKey: option.id,
               rowClass: 'owner-requests__opt',
               label: shown.label,
-              tag: shown.recommended ? 'Recommended' : '',
+              tag: tags.join(' · '),
               number: index + 1,
               description: option.description,
               descriptionId: `${textId}-opt${option.id}`,

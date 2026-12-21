@@ -1,10 +1,10 @@
 import {
   forwardRef, lazy, Suspense, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
-  useReducer, useRef, useState,
+  useReducer, useRef, useState, useSyncExternalStore,
 } from 'react'
 import { flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api } from '../../api/client.js'
+import { api, jsonOrThrow } from '../../api/client.js'
 import { appQueries, themeQueries } from '../../hooks/queries.js'
 import { serviceSurfaceFrameUrl } from '../../lib/serviceSurface.js'
 import { useReachabilityPhase } from '../../hooks/useOnlineStatus.js'
@@ -31,6 +31,7 @@ import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
 import { createCallTileLayer } from '../../lib/callTileLayer.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
+import { documentAnswerSlot } from '../../lib/ownerRequestAnswer.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
 import { appHostRequest } from '../../lib/appHostRequest.js'
@@ -76,6 +77,8 @@ import Spinner from '../ui/Spinner.jsx'
 import './AppCanvas.css'
 
 const AppKeyRequestCard = lazy(() => import('./AppKeyRequestCard.jsx'))
+// Carries the chat's owner-request card, so it loads only when an app asks.
+const OwnerRequestAnswerSheet = lazy(() => import('./OwnerRequestAnswerSheet.jsx'))
 
 function appFrameRequestUrl(appId, version, frameRev) {
   return `${api.apps.frameUrl(appId)}?v=${encodeURIComponent(version)}`
@@ -549,9 +552,14 @@ const AppCanvas = forwardRef(function AppCanvas({
   // is the screen's, so the runtime turns an edge swipe into Back
   // (edgeSwipeBack.js). No host sets it yet: see hostEdgeSwipeBack.
   edgeSwipeBack = false,
-  // Whether this canvas asks its app's key requests over it
-  // (AppKeyRequestCard): only the owner's own shell does.
-  keyRequests = false,
+  // Whether this canvas is the owner's own shell (never a shared browser or a
+  // chat block): only there does it ask its app's key requests over it
+  // (AppKeyRequestCard) and show another chat's request for the owner to
+  // answer (`chat.owner-requests.answer`, OwnerRequestAnswerSheet).
+  ownerShell = false,
+  // `(chatId)`: in the owner's shell, a chat's saved composer draft changed
+  // (OwnerRequestAnswerSheet), for a copy of that chat the shell keeps open.
+  onChatDraftSaved,
   // Whether this canvas's live frame is the app's shell navigation target:
   // `data-app-id` (below) and the app's saved shell location. An embedded
   // transcript view of the same app neither restores nor overwrites that place.
@@ -575,6 +583,15 @@ const AppCanvas = forwardRef(function AppCanvas({
   const pendingFileExportRef = useRef(null)
   const [pendingOwnerGrant, setPendingOwnerGrant] = useState(null)
   const pendingOwnerGrantRef = useRef(null)
+  // Another chat's request the owner is answering over this app:
+  // {chatId, chatTitle, request, stale, suggested, finish}.
+  const [pendingOwnerAnswer, setPendingOwnerAnswer] = useState(null)
+  // Whether any pane of this shell holds the one answer sheet, from the app's
+  // ask (before the chat is read and the sheet loads) until it settles. The
+  // sheet is modal to the whole document, so this pane's payment waits too.
+  const ownerAnswerHeld = useSyncExternalStore(documentAnswerSlot.subscribe, documentAnswerSlot.held)
+  const ownerShellRef = useRef(ownerShell)
+  ownerShellRef.current = ownerShell
   // A charge waiting for the owner's Pay (see AppCreditsPaymentDialog). Only
   // an app whose contract may spend credits can raise one, so no other app's
   // opening reads the waiting payments.
@@ -963,6 +980,23 @@ const AppCanvas = forwardRef(function AppCanvas({
           onIndicator: setCallIndicator,
         },
         screenControl: { appId },
+        ownerRequestAnswer: {
+          isOwnerShell: () => ownerShellRef.current,
+          readChat: async chatId => {
+            const response = await api.chats.detail(chatId, { limit: 1, compact: true })
+            // Not the owner's to read, or gone: the same answer to the app.
+            if (response.status === 403 || response.status === 404) return null
+            return jsonOrThrow(response, 'Chat read failed')
+          },
+          present(offer, finish) {
+            const shown = { ...offer, finish(outcome) {
+              setPendingOwnerAnswer(current => (current === shown ? null : current))
+              finish(outcome)
+            } }
+            setPendingOwnerAnswer(shown)
+            return () => setPendingOwnerAnswer(current => (current === shown ? null : current))
+          },
+        },
       }),
       getDeclaration(capability) {
         return capabilityContractRef.current?.runtime?.[capability] || null
@@ -2208,7 +2242,7 @@ const AppCanvas = forwardRef(function AppCanvas({
   // dialogs, or a loading or intent cover. A shell question asked over the app
   // (a key request, a call prompt) stays out of sight meanwhile and waits again
   // once revealed.
-  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || shownPayment
+  const shellCovers = Boolean(pendingFileExport || pendingOwnerGrant || pendingOwnerAnswer || shownPayment
     || covered || !swap.liveLoaded || intentHandoffPending)
 
   // The iframe key OMITS `token` (a token refresh must not remount and drop
@@ -2281,14 +2315,23 @@ const AppCanvas = forwardRef(function AppCanvas({
         <OwnerConfirmSheet appName={appName} themeColor={themeColor} request={pendingOwnerGrant}
           onCancel={cancelOwnerGrant} onConfirm={confirmOwnerGrant} />
       )}
-      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && (
+      {pendingOwnerAnswer && visible && !pendingFileExport && !pendingOwnerGrant && (
+        <Suspense fallback={null}>
+          <OwnerRequestAnswerSheet key={pendingOwnerAnswer.request.id} appName={appName} themeColor={themeColor}
+            offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraftSaved={onChatDraftSaved} />
+        </Suspense>
+      )}
+      {/* A payment waits while the owner answers a chat's request in this
+          pane or any other, from the moment the app asks (the sheet may
+          still be loading): one sheet at a time holds focus and paints. */}
+      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && (
         <AppCreditsPaymentDialog key={`${shownPayment.id}:${paymentRefusal ? 'refused' : 'waiting'}`}
           appId={appId} appName={appName} payment={shownPayment}
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}
           onCancel={() => answerPayment(false)} onPay={() => answerPayment(true)}
           onClose={() => setPaymentRefusal(null)} />
       )}
-      {keyRequests && visible && (
+      {ownerShell && visible && (
         <Suspense fallback={null}>
           <AppKeyRequestCard appId={appId} covered={shellCovers} />
         </Suspense>

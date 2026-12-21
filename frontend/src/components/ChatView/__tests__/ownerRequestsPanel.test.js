@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
-  option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
+  option, renderHook, saveOwnerRequestDraftChanges, setRerender, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
 
@@ -535,6 +535,121 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
   } finally { view.panel.unmount(); server.restore() }
 })
 
+test('a panel saves only the requests it changed, never its stale copy of one another panel saved since', () => {
+  // The chat's own block stays open while an app's answer sheet shows one of
+  // its requests. The block hydrated before the sheet saved a reply to that
+  // request (the sheet's panel saves through the same per-request path).
+  const block = mount([tone, regions])
+  const saved = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+  try {
+    const empty = { drafts: {}, files: [] }
+    saveOwnerRequestDraftChanges('panel-chat', empty, {
+      drafts: { 'r-tone': { revision: 1, text: 'Casual, typed in the app', selected: [] } },
+      files: [{ name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }],
+    })
+    click(option(block.tree(), 'US'))
+    assert.equal(saved().drafts['r-tone'].text, 'Casual, typed in the app')
+    assert.deepEqual(saved().files.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+    // The block's own later edit of that request is still the block's to save.
+    type(block, 'How formal?', 'Formal')
+    assert.equal(saved().drafts['r-tone'].text, 'Formal')
+    assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+  } finally { block.panel.unmount() }
+})
+
+// Another panel on this chat (an app's answer sheet) saving its change to a
+// request, through the one save path both panels use: `before` is what that
+// panel hydrated, `after` what it holds now.
+const OTHER_PANEL = () => {}
+const saveFromOtherPanel = (before, after) => saveOwnerRequestDraftChanges('panel-chat', before, after, undefined, OTHER_PANEL)
+const brief = { name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-publish', status: 'done' }
+const storedDrafts = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+
+test('a pick on the chat’s block after the sheet extended its reply rescues the newest reply, files and all', async () => {
+  const block = mount([publish])
+  try {
+    type(block, 'Publish the notes?', 'why now?')
+    saveFromOtherPanel(storedDrafts(), {
+      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
+      files: [brief],
+    })
+    // The block shows the one current reply at once, not its own older copy.
+    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, 'why now? and who reviewed it?')
+    click(option(block.tree(), 'Not now'))
+    click(submit(block.tree()))
+    await tick(); await tick()
+    assert.deepEqual(block.sent[0].answers, [{ request_id: 'r-publish', revision: 1, selected: ['1'] }])
+    assert.deepEqual(block.sent[0].attachments, [])
+    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
+  } finally { block.panel.unmount() }
+})
+
+test('a request closed elsewhere rescues the reply another panel saved last, and only then clears it', () => {
+  const block = mount([publish, tone])
+  try {
+    block.show({ authoritative: true })
+    type(block, 'Publish the notes?', 'why now?')
+    saveFromOtherPanel(storedDrafts(), {
+      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
+      files: [brief],
+    })
+    // Nothing was written back over the other panel's save.
+    assert.equal(storedDrafts().drafts['r-publish'].text, 'why now? and who reviewed it?')
+    assert.deepEqual(storedDrafts().files.map(file => file.name), ['brief.pdf'])
+    block.show({ requests: [tone] })
+    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
+    assert.equal(localStorage.getItem('qa-draft:panel-chat:owner-requests'), null)
+  } finally { block.panel.unmount() }
+})
+
+test('an answer another panel sent leaves the block’s copy too: its closing rescues nothing', () => {
+  const block = mount([publish, tone])
+  try {
+    block.show({ authoritative: true })
+    type(block, 'Publish the notes?', 'why now?')
+    type(block, 'How formal?', 'Casual')
+    const hydrated = storedDrafts()
+    // The sheet sent its reply to the approval: its draft is gone.
+    saveFromOtherPanel(hydrated, { drafts: { 'r-tone': hydrated.drafts['r-tone'] }, files: [] })
+    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, '')
+    block.show({ requests: [tone] })
+    assert.deepEqual(block.rescued, [], 'the sent reply is never offered again')
+    assert.equal(editor(block.tree(), 'How formal?').props.value, 'Casual', 'the block’s other drafts are its own')
+  } finally { block.panel.unmount() }
+})
+
+test('a file the block finishes as another panel saves a different request is still saved, and survives a reload', async () => {
+  // The chat's block uploads to one question while the app's sheet saves a
+  // file on another; both uploads finish in one batch, so the sheet's save
+  // reaches the block before the block's own save effect runs. Taking in the
+  // sheet's request must not count the block's finished file as saved.
+  const server = uploadServer()
+  let block = mount([tone, publish])
+  try {
+    editor(block.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'tone.pdf', { type: 'application/pdf' })])
+    await tick()
+    // As React batches: state updates land now, the render and its effects later.
+    let pending = false
+    setRerender(() => { pending = true })
+    server.release()
+    await tick(); await tick()
+    assert.equal(pending, true, 'the block’s upload finished, its save not yet run')
+    const hydrated = storedDrafts()
+    saveFromOtherPanel(hydrated, { ...hydrated, files: [...hydrated.files, brief] })
+    setRerender(() => block.panel.rerender())
+    block.panel.rerender()
+    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
+    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(storedDrafts().files.map(file => `${file.group}:${file.name}`).sort(),
+      ['r-publish:brief.pdf', 'r-tone:tone.pdf'])
+    block.panel.unmount()
+    block = mount([tone, publish])
+    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
+    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
+  } finally { block.panel.unmount(); server.restore() }
+})
+
 test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {
   localStorage.setItem('qa-draft:panel-chat:owner-requests', JSON.stringify({ version: 1,
     drafts: {
@@ -843,6 +958,67 @@ test('an agent’s "(Recommended)" shows as a tag beside the label; the answer s
       assert.equal(byClass(chosen, 'qcard__opt-tag')[0]?.props.children, 'Recommended')
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
+})
+
+test('an app’s suggestion only tags its option on its request; nothing is picked or sent until the owner taps', async () => {
+  const pick = {
+    id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
+    options: [{ id: '0', label: 'Copy first (Recommended)' }, { id: '1', label: 'Rewrite lazily' }],
+  }
+  const view = mount([pick, publish])
+  try {
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Copy first (Recommended)', by: 'Planner' } })
+    const tagOf = label => byClass(option(view.tree(), label), 'qcard__opt-tag')[0]?.props.children
+    assert.equal(tagOf('Copy first'), 'Recommended · Suggested by Planner')
+    assert.equal(tagOf('Rewrite lazily'), undefined)
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Rewrite lazily', by: 'Planner' } })
+    assert.equal(tagOf('Rewrite lazily'), 'Suggested by Planner')
+    // Another request's option with the same label is not tagged.
+    view.show({ suggestion: { requestId: 'r-pick', label: 'Publish', by: 'Planner' } })
+    assert.equal(tagOf('Publish'), undefined)
+    assert.equal(option(view.tree(), 'Rewrite lazily').props['aria-checked'], false)
+    assert.equal(submit(view.tree()).props.disabled, true)
+    click(option(view.tree(), 'Rewrite lazily'))
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-pick', revision: 1, selected: ['1'] }])
+  } finally { view.panel.unmount() }
+})
+
+test('a surface’s submit gate decides Submit and a reply box’s Enter alike', async () => {
+  const view = mount([tone])
+  try {
+    let counts = false
+    const asked = []
+    const enter = { key: 'Enter' }
+    view.show({ submitGate: event => { asked.push(event === enter ? 'enter' : 'click'); return counts } })
+    type(view, 'How formal?', 'Casual')
+    // Refused either way: nothing is sent, and the reply stays to send.
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    click(submit(view.tree()))
+    await tick()
+    assert.deepEqual([view.sent, asked], [[], ['enter', 'click']])
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
+    counts = true
+    editor(view.tree(), 'How formal?').props.onSubmitShortcut(null, enter)
+    await tick()
+    assert.deepEqual(view.sent.map(body => body.answers), [[{ request_id: 'r-tone', revision: 1, text: 'Casual' }]])
+  } finally { view.panel.unmount() }
+})
+
+test('a reply box’s Enter hands its key event to the submit shortcut, for the gate to judge', () => {
+  const shortcuts = []
+  const box = renderHook(CustomAnswerArea, {
+    canSubmit: true, value: 'Casual', onChange: () => {},
+    onSubmitShortcut: (card, event) => shortcuts.push([card, event]),
+  })
+  try {
+    const textarea = elements(box.result.current).find(node => node.type === 'textarea')
+    const card = { id: 'card' }
+    const enter = { key: 'Enter', preventDefault() {}, currentTarget: { closest: () => card } }
+    textarea.props.onKeyDown(enter)
+    assert.deepEqual(shortcuts, [[card, enter]])
+  } finally { box.unmount() }
 })
 
 test('the owner’s own reply is the last row of an entry, numbered after the options', () => {
