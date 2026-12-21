@@ -779,8 +779,8 @@ class StartTurn(_Command):
   restore_archived: bool = False
   owner_input: bool = False
   # The owner's id when the owner typed this in their own session
-  # (deps.is_owner_typed_principal): recorded as citable provenance
-  # (owner_typed_messages). None for every other sender.
+  # (deps.is_owner_typed_principal): the writer stamps the stored message as
+  # citable provenance (owner_typed_messages). None for every other sender.
   owner_typed_by: int | None = None
   resume_goal_id: str | None = None
   resume_goal_revision: int | None = None
@@ -3978,13 +3978,15 @@ class ChatWriterActor:
     # collision with the last transcript row must bump, never collide
     # (identity is the cid and is untouched by the bump).
     if not resuming:
+      # Only this writer stamps owner-typed provenance, never message data.
+      ensure_user_cid(cmd.user_msg)
+      owner_typed_messages.stamp(cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
       self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
       existing.append(cmd.user_msg)
     if not resuming:
       transcript_rows.append(db, chat, cmd.user_msg)
-      owner_typed_messages.stage(db, cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       claim_uploads(chat, cmd.user_msg.get("attachments"))
       # Same commit as the accepted message: see app_chat_scopes.
       admit_scoped_first_turn(db, chat, cmd.scoped_start)
@@ -5141,6 +5143,9 @@ class ChatWriterActor:
       # Stop drops it, and it never releases the owner's held rows.
       new_msg["_agent_input"] = True
     ensure_user_cid(new_msg)
+    # Only this writer stamps owner-typed provenance, never message data; an
+    # agent-queued row (`_agent_input`) is never stamped.
+    owner_typed_messages.stamp(cmd.chat_id, new_msg, cmd.owner_typed_by)
     incoming_cid = new_msg.get("cid")
     existing_message = None
     if incoming_cid is not None:
@@ -5198,7 +5203,6 @@ class ChatWriterActor:
     else:
       pending.append(new_msg)
     _replace_pending(chat, pending)
-    owner_typed_messages.stage(db, cmd.chat_id, new_msg, cmd.owner_typed_by)
     claim_uploads(chat, new_msg.get("attachments"))
     # Same commit as the accepted message: see app_chat_scopes.
     admit_scoped_first_turn(db, chat, cmd.scoped_start)
@@ -6339,13 +6343,14 @@ class ChatWriterActor:
           if cmd.owner_input:
             replacement.pop("_agent_input", None)
             replacement["_owner_input_at"] = datetime.now(UTC).isoformat()
-            owner_typed_messages.stage(db, cmd.chat_id, replacement, cmd.owner_typed_by)
           else:
             replacement.pop("_owner_input_at", None)
             if (replacement.get("_initiated_by_app_id") is None
                 and replacement.get("_browser_grant_id") is None
                 and not replacement.get("hidden")):
               replacement["_agent_input"] = True
+          # Owner-typed only when the owner typed both the queued text and the edit.
+          owner_typed_messages.restamp_edit(cmd.chat_id, message, replacement, cmd.owner_typed_by)
           next_pending.append(replacement)
           changed = True
       else:
@@ -6436,6 +6441,9 @@ class ChatWriterActor:
       chat.title = cmd.title
     if cmd.messages is not None:
       from app.decision_cards import stage_replace_decisions
+      # A caller-supplied transcript cannot revive a dropped owner-typed row.
+      cmd.messages = owner_typed_messages.keep_only_stored_stamps(
+        transcript_rows.iterate(db, chat), cmd.messages)
       stage_replace_decisions(db, chat, cmd.messages, _tail_open_question_id(cmd.messages))
       transcript_rows.replace_all(db, chat, cmd.messages)
       chat.live_assistant = None

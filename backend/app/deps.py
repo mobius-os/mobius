@@ -1052,7 +1052,7 @@ def is_owner_typed_principal(principal: Principal) -> bool:
 
   Narrower than ``is_owner_input_principal``: an embedded chat session and a
   shared-browser guest are excluded too, so only the owner's own signed-in
-  shell qualifies. The chat writer records such messages
+  shell qualifies. The chat writer stamps such messages
   (``owner_typed_messages``); a guarded action may cite one as the owner's
   approval.
   """

@@ -2915,26 +2915,6 @@ class ContributionReviewRun(Base):
   )
 
 
-class OwnerTypedMessage(Base):
-  """A transcript message the owner typed in their own signed-in session.
-
-  Written by the chat writer in the commit that accepts the message, only
-  when ``deps.is_owner_typed_principal`` held for the send; message bodies
-  never carry this, so no imported, copied or agent-written row can claim
-  it. ``content_sha256`` pins the words: an edit by anyone else leaves it
-  stale. A guarded GitHub action may cite the message as the owner's
-  approval (``owner_typed_messages.verify``).
-
-  This new table is created by normal startup metadata.create_all.
-  """
-  __tablename__ = "owner_typed_messages"
-  chat_id = Column(String(64), ForeignKey("chats.id", ondelete="CASCADE"), primary_key=True)
-  cid = Column(String(128), primary_key=True)
-  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False)
-  content_sha256 = Column(String(64), nullable=False)
-  typed_at = Column(DateTime, nullable=False, default=now_naive_utc)
-
-
 class DirectMergeAttempt(Base):
   """The owner's one-tap merge of one exact PR head, saved before its write is sent.
 

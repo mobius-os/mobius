@@ -58,9 +58,11 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   token hierarchy.
 - **Owner-typed provenance.** A message counts as the owner's own words
   (citable as their approval of a guarded GitHub action) only through the
-  `owner_typed_messages` row the chat writer stages when the send passed
-  `deps.is_owner_typed_principal`. Never infer it from a message body, which
-  imports, copies and agents can write, and never write that table elsewhere.
+  `_owner_typed` stamp the chat writer puts on the stored row when the send
+  passed `deps.is_owner_typed_principal`: an HMAC over the chat, the cid, the
+  owner and the exact words (`owner_typed_messages.py`). Only the writer
+  stamps; it strips any stamp a caller supplies, and a whole-transcript
+  replacement keeps only stamps already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the

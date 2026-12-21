@@ -635,6 +635,33 @@ def _stage_unanswered_record(db: Session, chat_id: str, row: models.OwnerInputRe
   ))
 
 
+# The visible record of an approval the owner gave in a message they typed.
+OWNER_MESSAGE_APPROVED = "Approved in your message"
+
+
+def stage_owner_message_record(db: Session, row: models.OwnerInputRequest, cited: dict[str, Any]) -> None:
+  """Show the owner, in their chat, that their message approved this exact action.
+
+  A read-only answered block (the compact record, no Submitted foot): the
+  action's platform-written prompt, "Approved in your message" and the cited
+  words. Never blocking and never a card. Appended in the caller's
+  transaction, as `_stage_unanswered_record` is, so the approval and its
+  record commit or roll back together.
+  """
+  from app import transcript_rows
+
+  chat = db.get(models.Chat, row.chat_id)
+  if chat is None:
+    return
+  transcript_rows.append(db, chat, owner_record(
+    block_site(db, row.chat_id), answers=[{
+      "key": row.key, "kind": APPROVAL, "prompt": (row.spec_json or {}).get("prompt") or "",
+      "selected": [OWNER_MESSAGE_APPROVED], "text": f"\u201c{cited['excerpt']}\u201d",
+    }], cid=f"owner-message-approval:{row.id}", reason="owner_message_approval",
+  ))
+  bump_owner_requests_version(db, row.chat_id)
+
+
 def set_pending_question_id(db: Session, chat: models.Chat, value: str | None) -> None:
   """Change the barring card and the owner projection in one transaction."""
   if chat.pending_question_id == value:

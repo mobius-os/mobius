@@ -661,10 +661,11 @@ def _canonical_question_attachments(
 def _owner_typed_by(principal: Principal) -> int | None:
   """The owner's id when this send is the owner typing in their own session.
 
-  The writer records such messages as citable approvals
+  The writer stamps such messages as citable approvals
   (owner_typed_messages); every other sender gets None.
   """
-  return principal.owner.id if is_owner_typed_principal(principal) else None
+  owner = principal.owner
+  return owner.id if owner is not None and is_owner_typed_principal(principal) else None
 
 
 async def _append_to_pending(
