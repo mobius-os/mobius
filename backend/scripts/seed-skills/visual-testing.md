@@ -291,6 +291,12 @@ Before calling a phone-layout change done, check:
 - **Measure movement, not looks:** read the moving element's position before
   and after the interaction (`agent-browser get box <sel>`) and report both
   numbers; a screenshot that "looks right" can hide a shift.
+- **Native controls:** date, time and dropdown inputs are drawn by the
+  browser, and the capture is desktop headless Chromium at a narrow width, so
+  they do not look as they do on a phone (the iOS and Android pickers differ
+  again). A capture cannot show a clipped or misaligned native control; give
+  such a control explicit styling you can verify, and say a real device still
+  needs to check it.
 - **Label the evidence:** say whether each result came from an emulated phone
   width (the separate session above) or a physical device.
 

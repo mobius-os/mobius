@@ -121,11 +121,10 @@ _BEFORE_KEY_REQUEST_NEXT = (
 # wrote as thinking mid-reply is caught without costing an extra model step.
 _AFTER_STEP = (
   "Möbius check after this step. The owner sees only your visible reply; your "
-  "thinking and tool activity are hidden from them. Before this step you may "
-  "have meant to tell the owner something, but no visible text reached them. "
-  "{seen} If the owner should know something from that step, write a brief "
-  "visible note now, then continue. Otherwise just continue. Do not mention "
-  "this check."
+  "thinking and tool activity are hidden from them. Words you wrote just "
+  "before this step were in thinking, so they were not shown. {seen} If the "
+  "owner should know something from that step, write a brief visible note "
+  "now, then continue. Otherwise just continue. Do not mention this check."
 )
 
 

@@ -309,6 +309,18 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
   assert [merge["sha"] for merge in github.merges] == [SHA]
 
 
+def test_merge_card_is_not_made_for_a_pull_request_the_merge_guard_will_refuse(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-unstable-{chat.id}")
+  github = StatusGitHub()
+  github.checks["mergeStateStatus"] = "UNSTABLE"
+  monkeypatch.setattr(routes, "_gh", github)
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  response = client.post("/api/github/pulls/status-approval", json=body, headers=auth)
+  assert response.status_code == 409
+  assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).count() == 0
+  assert github.merges == []
+
+
 def test_merge_card_refuses_a_changed_account_or_version_without_writing(client, chat, db, monkeypatch):
   auth = inputs.start_run(db, chat.id, f"merge-drift-{chat.id}")
   github = StatusGitHub()
