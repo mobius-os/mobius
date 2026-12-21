@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
-import { saveStatus, saveTypedText, takeInNewerText } from '../projectTextSave.js'
+import { saveFailure, saveStatus, saveTypedText, takeInNewerText } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -192,4 +192,14 @@ test('an open editor takes in a neighbouring edit without marking a clash', () =
   assert.deepEqual(takeInNewerText(project, { text: 'a\nb\nC\nd\ne\n', base: FIVE }, 'a\nB\nc\nd\ne\n'), { text: 'a\nB\nC\nd\ne\n', clashed: false })
   assert.deepEqual(takeInNewerText(project, { text: 'a\nb\nMine\nd\ne\n', base: FIVE }, 'a\nb\nX\nd\ne\n'), { text: 'a\nb\nMine\nd\ne\n', clashed: true })
   assert.equal(takeInNewerText({}, { text: 'a\nb\nMine\nd\ne\n', base: FIVE }, 'a\nb\nX\nd\ne\n'), null)
+})
+
+test('a save that never reached Möbius says so in plain words, never "Failed to fetch"', () => {
+  const offline = saveFailure(new TypeError('Failed to fetch'), false)
+  assert.deepEqual(offline, { message: 'You’re offline, so this isn’t saved yet.', offline: true })
+  const away = saveFailure(new TypeError('Failed to fetch'), true)
+  assert.equal(away.offline, true)
+  assert.doesNotMatch(away.message, /fetch/i)
+  // A refusal from Möbius keeps its own reason and is not retried by itself.
+  assert.deepEqual(saveFailure(new Error('This file is too large.'), true), { message: 'This file is too large.', offline: false })
 })

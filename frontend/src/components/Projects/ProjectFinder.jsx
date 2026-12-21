@@ -23,7 +23,7 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveFailure, saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -78,6 +78,8 @@ const SLOW_SCAN_DELAY_MS = 300
 // starts (change status, rebuilding outputs) waits for a longer pause so it
 // does not run on every burst of keystrokes.
 const AUTOSAVE_MS = 700
+// How often a save that couldn't reach Möbius tries again while online.
+const OFFLINE_RETRY_MS = 15_000
 const AFTER_SAVE_MS = 2_500
 // Highlighting/rendering the whole of a very large file janks the tab; window it
 // to the head and offer Download for the rest (Möbius users pay their own CPU).
@@ -399,6 +401,7 @@ export default function ProjectFinder({
   // The text whose save just failed: autosave waits for more typing (or
   // Done) instead of retrying the same failure.
   const failedTextRef = useRef(null)
+  const saveFileRef = useRef(null)
   // Why a file's text is not saved, shown beside it: { path, message, held }.
   // `held`: the co-editing session keeps typing the server will not write
   // yet, and this editor's own typing waits for it (heldRef); it stays
@@ -1072,7 +1075,7 @@ export default function ProjectFinder({
       else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
       else {
         failedTextRef.current = text
-        setNotSaved({ path, message: cause?.message || 'Could not save that file.', held: cause?.code === 'held' })
+        setNotSaved({ path, ...saveFailure(cause), held: cause?.code === 'held' })
       }
     } finally {
       savingRef.current = false
@@ -1090,6 +1093,18 @@ export default function ProjectFinder({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dirty, busy, saving, remoteChange, content, notSaved])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
+  // A save that couldn't reach Möbius tries again by itself once the
+  // connection is back. "Not saved" stays up while it tries, so the status
+  // doesn't flicker; a save that lands clears it.
+  saveFileRef.current = saveFile
+  useEffect(() => {
+    if (!notSaved?.offline) return undefined
+    const retry = () => { if (!savingRef.current) void saveFileRef.current?.() }
+    window.addEventListener('online', retry)
+    // Möbius itself may have been the one away: try again every little while.
+    const timer = window.setInterval(() => { if (navigator.onLine !== false) retry() }, OFFLINE_RETRY_MS)
+    return () => { window.removeEventListener('online', retry); window.clearInterval(timer) }
+  }, [notSaved])
 
   async function saveConflictCopy() {
     if (!selected || busy || saving) return
@@ -1492,7 +1507,9 @@ export default function ProjectFinder({
                 <p className="projects-error" role="alert">
                   {shownNotSaved.message} {shownNotSaved.held
                     ? 'What was typed here together is kept and saved once it can be. Anything you type now stays here and is saved as your own after that.'
-                    : 'Your text is still here: keep typing or press Done to try again.'}
+                    : shownNotSaved.offline
+                      ? 'Your text is still here and saves by itself when the connection is back. Keep this page open until it says Saved.'
+                      : 'Your text is still here: keep typing or press Done to try again.'}
                 </p>
               )}
               {remoteChange && (

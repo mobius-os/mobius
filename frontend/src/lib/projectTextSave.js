@@ -116,6 +116,16 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
 }
 
+// Why a save didn't land, in words for the person typing. A save that never
+// reached Möbius (offline, or Möbius briefly away) fails before any answer,
+// as the browser's "Failed to fetch"; that says nothing to them, and the
+// text is safe in the editor and saves by itself once the connection is back.
+export function saveFailure(cause, online = typeof navigator === 'undefined' ? true : navigator.onLine) {
+  if (online === false) return { message: 'You’re offline, so this isn’t saved yet.', offline: true }
+  if (cause instanceof TypeError) return { message: 'Couldn’t reach Möbius, so this isn’t saved yet.', offline: true }
+  return { message: cause?.message || 'Could not save that file.', offline: false }
+}
+
 /**
  * What the editor's status says about its text: a refused save (or text the
  * server holds unwritten) is "Not saved" until it lands, never "Typing…".
