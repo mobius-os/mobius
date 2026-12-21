@@ -279,6 +279,7 @@ def read_waiting_payments(
   app = _live_app(db, app_id)
   if not is_installation_owner_control(principal):
     return {"payments": []}
+  credits_confirmations.reconcile_adoption(db, app)
   return {"payments": credits_confirmations.waiting(app.install_id)}
 
 
@@ -294,6 +295,7 @@ def answer_payment(
   """Pay or Cancel one waiting charge. Only a human owner can answer."""
   require_installation_owner_control(principal)
   app = _live_app(db, app_id)
+  credits_confirmations.reconcile_adoption(db, app, payment_id)
   outcome = credits_confirmations.answer(app.install_id, payment_id, body.pay)
   if outcome in (credits_confirmations.CONFIRMED, credits_confirmations.DECLINED):
     # Answered already (a second press, or another device): that answer stands,

@@ -1254,17 +1254,27 @@ def test_every_credits_route_has_exactly_one_gate():
 def test_two_apps_using_the_same_key_are_two_charges_upstream(client, auth, db, paired):
   store_app = _app(db, "store-payer", package_id="pkg-store-payer")
   unpackaged_app = _app(db, "unpackaged-payer")
-  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1"})
+  path = "/api/identity/credits/charges"
   sent = []
-  for app in (store_app, unpackaged_app, store_app):
-    answer = client.post("/api/identity/credits/charges", json=CHARGE,
-                         headers=_as(db, app, "private"))
-    assert answer.status_code == 200, answer.text
+  for app, identifier in ((store_app, CHARGE_ID), (unpackaged_app, TOPUP_ID)):
+    paired.answers["charges"] = (200, {"replayed": False, "charge_id": identifier})
+    answer = client.post(path, json=CHARGE, headers=_as(db, app, "private"))
+    assert answer.status_code == 200 and answer.json()["charge_id"] == identifier
+    assert paired.calls[-1]["method"] == "POST"
     sent.append(paired.calls[-1]["json"]["idempotency_key"])
-  # Different apps: different upstream keys. The same app retrying: the same.
   assert sent[0] != sent[1]
-  assert sent[0] == sent[2]
   assert CHARGE["idempotency_key"] not in sent
+
+  # A settled package retry reads back that same app's key, not the
+  # other app's payment or another POST.
+  paired.answers[f"v2/charges/by-key/{sent[0]}"] = (200, {
+    **RECEIPT, "status": "charged", "reversed_micro": 0})
+  before = len(paired.calls)
+  retry = client.post(path, json=CHARGE, headers=_as(db, store_app, "private"))
+  assert retry.status_code == 200 and retry.json()["charge_id"] == CHARGE_ID
+  assert retry.json()["replayed"] is True
+  [read] = paired.calls[before:]
+  assert read["method"] == "GET" and read["url"].endswith("/by-key/" + sent[0])
 
 
 def test_a_scoped_key_stays_within_the_services_key_limits():

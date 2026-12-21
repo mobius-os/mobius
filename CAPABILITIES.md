@@ -128,9 +128,14 @@ wallet and key even after a restart, package assignment, or a refused retry.
 A changed limit or expired confirmation may require Pay again on a booking
 miss; this never authorizes switching payment references.
 Assignment records the package and installation IDs together, even if the
-app never asks about the purchase again. Möbius keeps the scoped hash and
-wallet fingerprint of settled installation-key charges across removal. On
-reinstall, an earlier installation's use of the same key blocks the purchase
+app never asks about the purchase again. The local duplicate-payment record
+keeps scoped key hashes, a wallet fingerprint and status for completed
+installation and package purchases without automatic expiry, including
+after removal. It does not keep amounts, receipts, authorizations or wallet
+credentials. A package purchase recovered from the wallet also gets a
+record. Retry on the original connection: a missing settled package booking
+stops checkout with 503 `charge_outcome_unknown` rather than asking for Pay.
+On reinstall, an earlier installation's use of its own local key blocks the purchase
 with 503 `charge_outcome_unknown` without disclosing its receipt. Check the
 wallet before proceeding. Never change keys to get around this refusal.
 When the wallet replays a charge in either mode, Möbius checks its current

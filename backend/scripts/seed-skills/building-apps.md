@@ -1318,9 +1318,11 @@ your charge. For an unpackaged app the scope is one installation. Keep
 the same key after a package ID is assigned: Möbius checks for a payment
 made by that installation before it became a package. After reinstall, a
 prior installation's use of that key can block payment without returning a
-receipt. Stop and check the wallet rather than starting over. After a timeout,
-keep the original wallet connected. A later refusal does not establish
-that the first charge failed. Never replace the key. Even after a restart,
+receipt. Stop and check the wallet rather than starting over. Completed
+package purchases also keep a local duplicate-payment record after removal.
+Use the original credits connection for retries, even after reinstall.
+A later refusal does not establish that the first charge failed. Never
+replace the key. Even after a restart,
 a matching paid call can return its receipt without a new Pay prompt,
 including when you pay by handle. If an old
 charge cannot be attributed to this installation (`legacy_payment_unverified`),

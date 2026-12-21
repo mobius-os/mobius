@@ -741,6 +741,17 @@ def previous_local_keys(db: Session, app: models.App, call: str) -> tuple[str, .
   return tuple(app_scoped_key(f"install:{old}", call) for old in prior)
 
 
+def replacement_installations(db: Session, installation: str, package: str | None):
+  """Follow package adoption even when the original local app is now gone."""
+  if package:
+    same_package = models.App.package_id == package
+  else:
+    same_package = models.App.package_id.in_(select(CreditsAdoption.package_id).where(
+      CreditsAdoption.install_id == installation))
+  return db.scalars(select(models.App.install_id).where(
+    same_package, models.App.install_id != installation))
+
+
 @contextmanager
 def _pending_charges():
   """Short transactions only. A missing or unreadable journal cannot authorize a POST."""
@@ -791,27 +802,80 @@ def _reference(db: sqlite3.Connection, installation: str, package: str | None) -
   return ChargeReference(sent, pairing, bool(settled))
 
 
+class PreviousInstallationCharge(CreditsUnavailable):
+  """A previous local dispatch vetoes checkout, but is never a receipt."""
+
+  def __init__(self, pairing: str) -> None:
+    reason = _charge_outcome_unknown()
+    super().__init__(reason.message, status=reason.status, code=reason.code)
+    self.pairing = pairing
+
+
 def charge_reference(installation: str, package: str | None,
-                     previous: tuple[str, ...] = ()) -> ChargeReference | None:
+                     previous: tuple[str, ...] = (), *, associate: bool = True) -> ChargeReference | None:
   """Remember scoped hashes and the wallet fingerprint, not consent or receipts."""
   with _pending_charges() as db:
     for old in previous:
       # An earlier installation may never have retried after adoption.
       # Its local key can veto a second charge, never supply a receipt.
-      if db.execute("SELECT 1 FROM pending WHERE sent = ?", (old,)).fetchone():
-        raise _charge_outcome_unknown()
+      prior = db.execute("SELECT pairing FROM pending WHERE sent = ?", (old,)).fetchone()
+      if prior:
+        raise PreviousInstallationCharge(prior[0])
     reference = _reference(db, installation, package)
-    if reference and package:
+    if associate and reference and package:
       db.execute("UPDATE pending SET package = ? WHERE installation = ? AND package IS NULL",
                  (package, installation))
     return reference
 
 
-def reserve_charge(installation: str, package: str | None, sent: str, pairing: str) -> None:
+# Before a package's first journal entry, a lookup may still discover an
+# older purchase. Pin that discovery to one wallet until the read (and any
+# settlement) finishes. Reads are not dispatches: a miss, exception or
+# restart must not leave a permanent purchase record. Never lock over HTTP.
+_discovery_lock = threading.Lock()
+_discoveries: dict[str, tuple[str, int]] = {}
+
+
+@contextmanager
+def _booking_wallet(package: str | None, pairing: str | None):
+  if not package:
+    yield _payment_credentials(pairing)
+    return
+  with _discovery_lock:
+    credentials = _payment_credentials(pairing)
+    wallet = credentials["pairing"]
+    active, readers = _discoveries.get(package, (wallet, 0))
+    if active != wallet:
+      raise _charge_outcome_unknown()
+    _discoveries[package] = (wallet, readers + 1)
+  try:
+    yield credentials
+  finally:
+    with _discovery_lock:
+      _, readers = _discoveries[package]
+      if readers == 1:
+        del _discoveries[package]
+      else:
+        _discoveries[package] = (wallet, readers - 1)
+
+
+def reserve_charge(installation: str, package: str | None, sent: str, pairing: str, *,
+                   expected: ChargeReference | None) -> None:
   """Commit the exact destination before dispatch, rechecking after any quote."""
   _payment_credentials(pairing)
   with _pending_charges() as db:
+    # A Pay may predate another wallet's lookup. Check inside the same
+    # transaction as the journal read so a completed discovery is visible.
+    if package:
+      with _discovery_lock:
+        active = _discoveries.get(package)
+        if active and active[0] != pairing:
+          raise _charge_outcome_unknown()
     reference = _reference(db, installation, package)
+    # The result of a wallet read is valid only for the dispatch history
+    # it started with. Another reader may have settled the purchase.
+    if reference != expected:
+      raise _charge_outcome_unknown()
     if reference is None:
       db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 0)", (installation, package, sent, pairing))
     elif (reference.sent, reference.pairing) == (sent, pairing) and not (package and reference.settled):
@@ -821,28 +885,27 @@ def reserve_charge(installation: str, package: str | None, sent: str, pairing: s
 
 
 def settle_charge(sent: str, pairing: str, *, refused: bool = False,
-                  adopted_package: str | None = None) -> None:
+                  package_keys: tuple[str, str] | None = None) -> None:
   with _pending_charges() as db:
     if refused:
       # Refusing a retry cannot disprove an earlier charge.
       db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND retried = 0 AND settled = 0",
                  (sent, pairing))
       return
-    if adopted_package:
-      # This may be the first time a local booking is seen after adoption.
-      existing = _reference(db, sent, adopted_package)
+    if package_keys:
+      # An older booking may first become known through a successful
+      # lookup, without a dispatch record from this version of Möbius.
+      package, installation = package_keys
+      existing = _reference(db, installation, package)
       if not existing:
         db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 1)",
-                   (sent, adopted_package, sent, pairing))
+                   (installation, package, sent, pairing))
         return
       if existing.sent != sent or existing.pairing != pairing:
         raise _charge_outcome_unknown()
-    # Only an installation-key booking needs a marker after settlement.
-    # A later adoption can be followed by purge without another checkout.
-    db.execute("UPDATE pending SET settled = 1 WHERE sent = ? AND pairing = ? AND sent = installation",
-               (sent, pairing))
-    db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND settled = 0",
-               (sent, pairing))
+    # A reply can arrive after a replacement installation has already
+    # opened Pay on another wallet. Never free that purchase for reuse.
+    db.execute("UPDATE pending SET settled = 1 WHERE sent = ? AND pairing = ?", (sent, pairing))
 
 
 def _has_booking(credentials: dict, key: str) -> bool:
@@ -865,31 +928,49 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
   Otherwise prefer the package, then this installation, never another's.
   A legacy row number can only block a purchase, not establish ownership.
   """
-  credentials = _payment_credentials(pairing)
-  for key in (reference.sent,) if reference else keys:
-    booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
-                           read_only=read_only)
-    if reference:
-      if reference.settled and key != keys[0] and booked is None:
-        raise _charge_outcome_unknown()
-      # A confirmed booking under the first-choice key will still win on
-      # the next read. On a miss or recovery under a lower-priority key,
-      # another booking could instead mask a late charge or swap receipts.
-      if booked is None or key != keys[0]:
-        if any(_has_booking(credentials, other) for other in keys if other != key):
+  def remember(key: str) -> None:
+    if reference and reference.settled:
+      return
+    if len(keys) > 1:
+      settle_charge(key, credentials["pairing"], package_keys=(keys[0], keys[1]))
+    elif reference:
+      settle_charge(key, credentials["pairing"])
+
+  package = keys[0] if len(keys) > 1 and not reference else None
+  with _booking_wallet(package, pairing) as credentials:
+    for key in (reference.sent,) if reference else keys:
+      try:
+        booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
+                               read_only=read_only)
+      except BookingRefusal:
+        # A verified booking can rule out reuse without paying this call.
+        remember(key)
+        raise
+      if reference:
+        if reference.settled and len(keys) > 1 and booked is None:
           raise _charge_outcome_unknown()
-    if booked is not None:
-      if not reference or not reference.settled:
-        if key != keys[0]:
-          settle_charge(key, credentials["pairing"], adopted_package=keys[0])
-        elif reference:
-          settle_charge(key, credentials["pairing"])
-      return booked, credentials["pairing"]
+        # A confirmed booking under the first-choice key will still win on
+        # the next read. On a miss or recovery under a lower-priority key,
+        # another booking could instead mask a late charge or swap receipts.
+        if booked is None or key != keys[0]:
+          if any(_has_booking(credentials, other) for other in keys if other != key):
+            raise _charge_outcome_unknown()
+      if booked is not None:
+        remember(key)
+        return booked, credentials["pairing"]
   if any(_has_booking(credentials, old) for old in legacy_keys):
     raise CreditsUnavailable(
       "This payment cannot be attributed to this installation. Check the wallet before continuing.",
       status=409, code="legacy_payment_unverified")
   return None, credentials["pairing"]
+
+
+class BookingRefusal(CreditsUnavailable):
+  """The wallet identified a booking, but it cannot pay the requested call."""
+
+  def __init__(self, pairing: str, reason: CreditsUnavailable) -> None:
+    super().__init__(reason.message, status=reason.status, code=reason.code)
+    self.pairing = pairing
 
 
 def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
@@ -928,14 +1009,20 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
     # Contradictory answers cannot prove either payment or a key conflict.
     if charge_id != replay_id or booked_call != expected_call:
       raise _charge_outcome_unknown()
-  elif booked_call != expected_call:
-    raise CreditsUnavailable("That key was used for a different call.", status=409,
-                             code="idempotency_conflict")
-  if status != _STANDING:
-    raise CreditsUnavailable(
-      "The payment made under this key was refunded, so it no longer pays for this call.",
-      status=409, code="charge_reversed")
-  _check_no_refund(booked)
+  # Only after verifying the booking identity do we know this key is
+  # occupied. Never promote a transport error or a malformed identity to
+  # that evidence, and never return a receipt for a conflicting call.
+  try:
+    if booked_call != expected_call:
+      raise CreditsUnavailable("That key was used for a different call.", status=409,
+                               code="idempotency_conflict")
+    if status != _STANDING:
+      raise CreditsUnavailable(
+        "The payment made under this key was refunded, so it no longer pays for this call.",
+        status=409, code="charge_reversed")
+    _check_no_refund(booked)
+  except CreditsUnavailable as reason:
+    raise BookingRefusal(credentials["pairing"], reason) from reason
   return {**booked, "replayed": True}
 
 

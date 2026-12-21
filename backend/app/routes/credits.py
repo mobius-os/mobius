@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import credits_client, credits_confirmations, models
@@ -244,63 +245,96 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
         "permission does not list it."
       ),
     })
+  # The request may have loaded a local app before a package was assigned
+  # and paid. Read columns, not the cached App, inside the decision window.
+  # Never transplant this request's grants onto a replacement installation.
+  decision = credits_confirmations.held(app.install_id, key)
+  identity = (app.install_id, app.package_id)
+
+  def current_payer() -> bool:
+    row = db.execute(select(models.App.install_id, models.App.package_id).where(
+      models.App.id == app.id, models.App.deleted_at.is_(None))).one_or_none()
+    return row == identity
+
+  if not current_payer():
+    raise credits_confirmations.retry_same_key()
   previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
   legacy = credits_client.legacy_keys(db, app, body.idempotency_key)
-  decision = credits_confirmations.held(app.install_id, key)
-  held = decision.payment if decision else None
+  held = decision.payment
   keys = (wallet_key, key) if app.package_id else (key,)
   package = wallet_key if app.package_id else None
-  reference = credits_client.charge_reference(key, package, previous)
+  try:
+    reference = credits_client.charge_reference(key, package, previous)
+  except credits_client.PreviousInstallationCharge as veto:
+    credits_confirmations.resolved(app.install_id, key, veto.pairing)
+    raise
   pairing = held.pairing if held else None
   send_key = wallet_key
   if reference:
+    # Settling one wallet's package charge would leave the other wallet's
+    # local Pay usable. Preserve the reference until that decision expires.
+    if held and held.pairing != reference.pairing:
+      raise credits_confirmations.retry_same_key()
     send_key, pairing = reference.sent, reference.pairing
   read_only = stable and body.listing_id is None
 
-  # A retry question can outlive the original POST. Check that dispatch
-  # even if the question is unanswered or cancelled.
-  retrying = decision and held.retrying and not decision.in_flight
+  # A local question may predate discovery of a package purchase.
+  # Like a retry question, neither waiting nor Cancel settles that purchase.
+  reconcile = held and (held.retrying or held.wallet_key != wallet_key) and not decision.in_flight
 
-  def lookup(wallet: str | None):
-    if stable and decision and decision.state == credits_confirmations.CONFIRMED:
+  def resolved(wallet: str) -> None:
+    credits_confirmations.resolved(identity[0], key, wallet)
+    # A local dispatch may have acquired a package and been replaced
+    # while the wallet was answering. Retire only that purchase's stale
+    # prompt, without transferring consent or receipts.
+    for current in credits_client.replacement_installations(db, *identity):
+      replacement_key = credits_client.app_scoped_key(f"install:{current}", body.idempotency_key)
+      credits_confirmations.resolved(current, replacement_key, wallet)
+
+  def lookup():
+    if stable and held and decision.state == credits_confirmations.CONFIRMED:
       _check_creator_grant(app, held)
     try:
       booked, connection = credits_client.booked_charge(
         keys, legacy, body.app, body.action, listing_id=body.listing_id,
-        seller=body.seller, pairing=wallet, read_only=read_only, reference=reference)
-    except credits_client.CreditsUnavailable as error:
-      if retrying and error.code == "charge_reversed":
-        credits_confirmations.resolved(held)
+        seller=body.seller, pairing=pairing, read_only=read_only, reference=reference)
+    except credits_client.BookingRefusal as error:
+      resolved(error.pairing)
       raise
-    if retrying and booked is not None:
-      credits_confirmations.resolved(held)
+    if booked is not None:
+      resolved(connection)
     return booked, connection
 
-  # A settled transitional reference is read-only. Never turn it into a
-  # new package purchase. A confirmed retry checks again at dispatch.
-  if read_only or (retrying and decision.state != credits_confirmations.CONFIRMED) or (
+  # A settled payment in either scope is read-only after packaging.
+  # A confirmed retry of an unresolved charge checks again at dispatch.
+  if read_only or (reconcile and decision.state != credits_confirmations.CONFIRMED) or (
       package and reference and reference.settled):
-    booked, _ = lookup(pairing)
+    booked, _ = lookup()
     if booked is not None:
       return booked
+    if reference and held and held.wallet_key != reference.sent:
+      # No receipt yet. A decision about a different key is not a refusal.
+      raise credits_confirmations.retry_same_key()
   if read_only:
     raise HTTPException(409, {
       "code": "listing_required",
       "message": "Choose a specific creator listing before Pay.",
     })
 
-  def quote_or_receipt() -> credits_confirmations.Quote | dict:
+  def quote_or_receipt() -> credits_confirmations.Quote | dict | None:
     # Decide here, not from held(): the confirmation can expire before
     # require() decides a quote is needed. Never open Pay for a booked key.
-    booked, wallet = lookup(pairing)
+    booked, wallet = lookup()
     if booked is not None:
       return booked
-    return _quote(body.seller, body.app, body.action, body.max_price_micro,
-                  listing_id=body.listing_id, paying_app=app, pairing=wallet)
+    quote = _quote(body.seller, body.app, body.action, body.max_price_micro,
+                   listing_id=body.listing_id, paying_app=app, pairing=wallet)
+    return quote if current_payer() else None
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
-    wallet_key=send_key, expected=decision, describe=quote_or_receipt, retrying=reference is not None)
+    wallet_key=send_key, expected=decision, describe=quote_or_receipt, retrying=reference is not None,
+    local_call=None if package else body.idempotency_key)
   if isinstance(payment, dict):
     return payment
   refused = False
@@ -310,10 +344,15 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     # After package assignment, check both scopes but send only the key
     # originally confirmed. A failed read is not a charge refusal.
     if payment.retrying or payment.wallet_key != wallet_key:
-      booked, _ = lookup(payment.pairing)
+      booked, _ = lookup()
       if booked is not None:
         return booked
-    credits_client.reserve_charge(key, package, payment.wallet_key, payment.pairing)
+    credits_client.reserve_charge(key, package, payment.wallet_key, payment.pairing, expected=reference)
+    # Recheck after reservation: a later adoption can now see the journal.
+    # No POST left yet. Release only a new reservation, never a prior attempt.
+    if not current_payer():
+      credits_client.settle_charge(payment.wallet_key, payment.pairing, refused=True)
+      raise credits_confirmations.retry_same_key()
     try:
       if payment.binding:
         result = credits_client.charge_bound(
@@ -323,6 +362,10 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
         result = credits_client.charge(
           body.seller, body.app, body.action, payment.wallet_key, payment.price_micro,
           buyer_app=app.package_id or app.slug, pairing=payment.pairing)
+    except credits_client.BookingRefusal:
+      credits_client.settle_charge(payment.wallet_key, payment.pairing)
+      resolved(payment.pairing)
+      raise
     except credits_client.CreditsUnavailable as error:
       # Neither disconnecting nor switching wallets settles an earlier attempt.
       refused = error.code not in (
@@ -332,6 +375,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
         credits_client.settle_charge(payment.wallet_key, payment.pairing, refused=True)
       raise
     credits_client.settle_charge(payment.wallet_key, payment.pairing)
+    resolved(payment.pairing)
     return result
   finally:
     credits_confirmations.finish(payment, refused=refused)

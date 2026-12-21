@@ -742,7 +742,7 @@ def test_another_listing_under_the_same_key_is_a_new_question():
                seller="", priced_app="prompts",
                action="run", max_price_micro=5, describe=quote)
   with pytest.raises(HTTPException):
-    credits_confirmations.require(**terms, expected=None, listing_id=LISTING)
+    credits_confirmations.require(**terms, expected=credits_confirmations.held("install-a", "k"), listing_id=LISTING)
   [first] = credits_confirmations.waiting("install-a")
   with pytest.raises(HTTPException):
     credits_confirmations.require(**terms, expected=credits_confirmations.held("install-a", "k"), listing_id=CY)
@@ -1713,3 +1713,620 @@ def test_legacy_scope_tracks_committed_purges_only(db, bound):
   db.commit()
   assert credits_client.legacy_keys(db, other, call) == (
     credits_client.app_scoped_key(f"app:{other.id}", call),)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("pause", ["journal", "quote"])
+def test_first_quote_cannot_outlive_a_removed_confirmation(
+  client, auth, db, bound, monkeypatch, listing, packaged, pause,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+  quote = "listing_for_pay" if listing else "prices_for_confirmation"
+  operation = "charge_reference" if pause == "journal" else quote
+  read = getattr(credits_client, operation)
+
+  def intervene(*args, **kwargs):
+    result = read(*args, **kwargs)
+    monkeypatch.setattr(credits_client, operation, read)
+    # No question before or after this sequence, but the first POST may
+    # still settle. Refusing a retry cannot disprove the original charge.
+    _ask_and_pay(client, auth, app, headers, body)
+    bound.answers[post] = httpx.ReadTimeout("response lost")
+    assert client.post(path, json=body, headers=headers).status_code == 503
+    bound.answers[post] = (429, {"detail": {"code": "rate_limited"}})
+    assert client.post(path, json=body, headers=headers).status_code == 429
+    return result
+
+  monkeypatch.setattr(credits_client, operation, intervene)
+  stale = client.post(path, json=body, headers=headers)
+  assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
+  assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  [retry] = credits_confirmations.waiting(app.install_id)
+  assert retry["retrying"]
+  assert credits_confirmations.answer(app.install_id, retry["id"], False) == "answered"
+  first, second = _calls(bound, post)
+  assert first["json"] == second["json"]
+  bound.answers[f"v2/charges/by-key/{first['json']['idempotency_key']}"] = _booking()
+  paid = client.post(path, json=body, headers=headers)
+  assert paid.status_code == 200 and paid.json()["charge_id"] == CHARGE_ID
+  assert len(_calls(bound, post)) == 2
+
+
+@pytest.mark.parametrize("other_app", [False, True])
+def test_unrelated_attempt_does_not_invalidate_quote(
+  client, auth, db, bound, monkeypatch, other_app,
+):
+  app = _payer(db, "payer")
+  other = _payer(db, "second") if other_app else app
+  headers = _as(db, app, "private")
+  other_headers = _as(db, other, "private")
+  separate = CHARGE if other_app else {**CHARGE, "idempotency_key": "run-00000002"}
+  path = "/api/identity/credits/charges"
+  lookup = credits_client.listing_for_pay
+
+  def independent(*args, **kwargs):
+    monkeypatch.setattr(credits_client, "listing_for_pay", lookup)
+    _ask_and_pay(client, auth, other, other_headers, separate)
+    bound.answers["v2/charges"] = httpx.ReadTimeout("response lost")
+    assert client.post(path, json=separate, headers=other_headers).status_code == 503
+    return lookup(*args, **kwargs)
+
+  monkeypatch.setattr(credits_client, "listing_for_pay", independent)
+  first = client.post(path, json=CHARGE, headers=headers)
+  assert first.status_code == 409 and first.json()["detail"]["code"] == "confirmation_required"
+  [new] = credits_confirmations.waiting(app.install_id)
+  assert not new.get("retrying")
+  assert credits_confirmations.answer(app.install_id, new["id"], False) == "answered"
+  declined = client.post(path, json=CHARGE, headers=headers)
+  assert declined.status_code == 403 and declined.json()["detail"]["code"] == "payment_declined"
+  assert len(_calls(bound, "v2/charges")) == 1
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("refunded", [False, True])
+@pytest.mark.parametrize("prompt_first", [False, True])
+def test_late_wallet_result_retires_concurrent_quote(
+  client, auth, db, bound, monkeypatch, listing, packaged, refunded, prompt_first,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+
+  def send():
+    return client.post(path, json=body, headers=headers)
+
+  _ask_and_pay(client, auth, app, headers, body)
+  bound.answers[post] = httpx.ReadTimeout("response lost")
+  assert send().status_code == 503
+  bound.answers[post] = (429, {"detail": {"code": "rate_limited"}})
+  assert send().status_code == 429
+  first, second = _calls(bound, post)
+  assert first["json"] == second["json"]
+  lookup = f"v2/charges/by-key/{first['json']['idempotency_key']}"
+  receipt = _booking(status="reversed", reversed_micro=400_000) if refunded else _booking()
+
+  def recover():
+    bound.answers[lookup] = receipt
+    result = send()
+    if refunded:
+      assert result.status_code == 409 and result.json()["detail"]["code"] == "charge_reversed"
+    else:
+      assert result.status_code == 200 and result.json()["charge_id"] == CHARGE_ID
+
+  read = credits_client.booked_charge
+  if prompt_first:
+    def open_prompt(*args, **kwargs):
+      monkeypatch.setattr(credits_client, "booked_charge", read)
+      bound.answers.pop(lookup)
+      assert send().json()["detail"]["code"] == "confirmation_required"
+      [question] = credits_confirmations.waiting(app.install_id)
+      assert question["retrying"]
+      bound.answers[lookup] = receipt
+      return read(*args, **kwargs)
+
+    monkeypatch.setattr(credits_client, "booked_charge", open_prompt)
+    recover()
+  else:
+    def recover_after_miss(*args, **kwargs):
+      result = read(*args, **kwargs)
+      monkeypatch.setattr(credits_client, "booked_charge", read)
+      recover()
+      return result
+
+    monkeypatch.setattr(credits_client, "booked_charge", recover_after_miss)
+    stale = send()
+    assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
+  recover()
+  assert len(_calls(bound, post)) == 2
+
+
+def test_recovery_cannot_retire_a_different_wallet_question(client, auth, db, bound):
+  app = _payer(db, "payer")
+  response = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert response.json()["detail"]["code"] == "confirmation_required"
+  [question] = credits_confirmations.waiting(app.install_id)
+  credits_confirmations.resolved(app.install_id, _booked_key(app), "other-wallet")
+  assert credits_confirmations.waiting(app.install_id) == [question]
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("pause", ["entry", "history", "quote", "reserved"])
+def test_a_delayed_local_request_cannot_miss_a_package_purchase(
+  client, auth, db, bound, monkeypatch, listing, pause,
+):
+  from app.routes import credits
+
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  changed = {**body, "max_price_micro": 499_999}
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+  package_key = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  lookup = f"v2/charges/by-key/{package_key}"
+  if pause == "reserved":
+    _ask_and_pay(client, auth, app, headers, body)
+
+  module, operation = {
+    "entry": (credits, "_pay_or_recover"),
+    "history": (credits_client, "legacy_keys"),
+    "quote": (credits_client, "listing_for_pay" if listing else "prices_for_confirmation"),
+    "reserved": (credits_client, "reserve_charge"),
+  }[pause]
+  original = getattr(module, operation)
+
+  def adopt(*args, **kwargs):
+    monkeypatch.setattr(module, operation, original)
+    if pause != "entry":
+      result = original(*args, **kwargs)
+    app.package_id = "pkg-payer"
+    db.commit()
+    if pause in ("entry", "history"):
+      _ask_and_pay(client, auth, app, headers, changed)
+      bound.answers[post] = _booking(replayed=False)
+      assert client.post(path, json=changed, headers=headers).status_code == 200
+      [sent] = _calls(bound, post)
+      assert sent["json"]["idempotency_key"] == package_key
+    # In the other two cases the package wallet has an older booking.
+    bound.answers[lookup] = _booking()
+    return original(*args, **kwargs) if pause == "entry" else result
+
+  monkeypatch.setattr(module, operation, adopt)
+  stale = client.post(path, json=body, headers=headers)
+  assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
+  # Retrying the delayed request must read the purchase under its package
+  # key. Only an exact replay of the confirmed terms may repeat the POST.
+  fresh = client.post(path, json=body, headers=headers)
+  assert fresh.status_code == 200 and fresh.json()["charge_id"] == CHARGE_ID
+  assert fresh.json()["replayed"] is True
+  assert len(_calls(bound, post)) == int(pause in ("entry", "history"))
+  if pause in ("entry", "history"):
+    bound.answers[post] = _booking()
+    replay = client.post(path, json=changed, headers=headers)
+    assert replay.status_code == 200 and replay.json()["charge_id"] == CHARGE_ID
+    assert replay.json()["replayed"] is True
+    assert all(call["json"]["idempotency_key"] == package_key for call in _calls(bound, post))
+
+
+def test_a_delayed_charge_does_not_follow_a_reused_row(client, auth, db, bound, monkeypatch):
+  from app.routes import credits
+
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  install, row = app.install_id, app.id
+  original = credits._pay_or_recover
+
+  def replace(session, old, body):
+    db.delete(app)
+    db.commit()
+    replacement = _payer(db, "payer", row_id=row)
+    assert replacement.install_id != install
+    bound.calls.clear()
+    return original(session, old, body)
+
+  monkeypatch.setattr(credits, "_pay_or_recover", replace)
+  stale = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not bound.calls and not credits_confirmations.waiting(install)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("decision", ["waiting", "cancel", "pay", "other_wallet"])
+def test_local_decision_cannot_replace_a_late_package_charge(
+  client, auth, db, bound, monkeypatch, listing, decision,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  first = _payer(db, "payer", grants=grants)
+  first.package_id = "pkg-payer"
+  db.commit()
+  headers = _as(db, first, "private")
+  _ask_and_pay(client, auth, first, headers, body)
+  bound.answers[post] = httpx.ReadTimeout("no response")
+  assert client.post(path, json=body, headers=headers).status_code == 503
+  [sent] = _calls(bound, post)
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  assert sent["json"]["idempotency_key"] == package
+
+  # The replacement makes a local decision before its package is known.
+  if decision == "other_wallet":
+    credits_client.pair(SERVICE_URL, "mbc_other_key")
+  row = first.id
+  db.delete(first)
+  db.commit()
+  app = _payer(db, "payer", grants=grants, row_id=row)
+  headers = _as(db, app, "private")
+  assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  [question] = credits_confirmations.waiting(app.install_id)
+  if decision != "waiting":
+    assert credits_confirmations.answer(app.install_id, question["id"], decision != "cancel") == "answered"
+  app.package_id = "pkg-payer"
+  db.commit()
+  lookup = f"v2/charges/by-key/{package}"
+  if decision == "other_wallet":
+    # Returning to the original wallet cannot consume a different
+    # wallet's local authorization. Recover once that decision expires.
+    credits_client.pair(SERVICE_URL, "mbc_example_key")
+    bound.answers[lookup] = _booking()
+    stale = client.post(path, json=body, headers=headers)
+    assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+    credits_client.pair(SERVICE_URL, "mbc_other_key")
+    del bound.answers[lookup]
+    bound.answers[post] = _booking(charge_id=CY, replayed=False)
+    assert client.post(path, json=body, headers=headers).status_code == 503
+    credits_client.pair(SERVICE_URL, "mbc_example_key")
+    held = credits_confirmations.held(app.install_id, _booked_key(app)).payment
+    held.at -= credits_confirmations.CONFIRM_SECONDS + 1
+  elif decision == "pay":
+    # A concurrent reader recovers the package payment between this
+    # request's wallet miss and its attempt to reserve the local key.
+    reserve = credits_client.reserve_charge
+
+    def settle_before_reserving(*args, **kwargs):
+      bound.answers[lookup] = _booking()
+      credits_client.settle_charge(package, pairing)
+      return reserve(*args, **kwargs)
+
+    pairing = credits_confirmations.held(app.install_id, _booked_key(app)).payment.pairing
+    monkeypatch.setattr(credits_client, "reserve_charge", settle_before_reserving)
+    bound.answers[post] = _booking(charge_id=CY, replayed=False)
+    stale = client.post(path, json=body, headers=headers)
+    assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  elif decision == "cancel":
+    pending = client.post(path, json=body, headers=headers)
+    assert pending.status_code == 503 and pending.json()["detail"]["code"] == "charge_outcome_unknown"
+
+  bound.answers[lookup] = _booking()
+  recovered = client.post(path, json=body, headers=headers)
+  assert recovered.status_code == 200 and recovered.json()["charge_id"] == CHARGE_ID
+  assert not credits_confirmations.waiting(app.install_id)
+  assert _calls(bound, post) == [sent]
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("source", [
+  "post", "recovery", "older_booking", "older_refund", "older_conflict", "older_inconsistent",
+])
+@pytest.mark.parametrize("answer", [True, False], ids=["confirmed", "waiting"])
+def test_late_package_result_preserves_the_original_wallet_across_reinstall(
+  client, auth, db, bound, monkeypatch, listing, source, answer,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  first = _payer(db, "payer", grants=grants)
+  first.package_id = "pkg-payer"
+  db.commit()
+  original = _as(db, first, "private")
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  lookup = f"v2/charges/by-key/{package}"
+  if source in ("post", "recovery"):
+    _ask_and_pay(client, auth, first, original, body)
+  if source == "recovery":
+    bound.answers[post] = httpx.ReadTimeout("no response")
+    assert client.post(path, json=body, headers=original).status_code == 503
+  bound.answers[post] = _booking(replayed=False)
+  if source != "post":
+    body = {**body, "max_price_micro": 499_999}
+    if source == "older_refund":
+      bound.answers[lookup] = _booking(status="partially_reversed", reversed_micro=100_000)
+    elif source == "older_inconsistent":
+      bound.answers[lookup] = _booking(reversed_micro=100_000)
+    else:
+      bound.answers[lookup] = _booking()
+
+  def replace_before_reply(method, url, **kwargs):
+    nonlocal replacement, headers
+    response = bound(method, url, **kwargs)
+    if not url.endswith("/api/billing/" + (post if source == "post" else lookup)):
+      return response
+    monkeypatch.setattr(credits_client.httpx, "request", bound)
+    credits_client.pair(SERVICE_URL, "mbc_other_key")
+    bound.answers.pop(lookup, None)
+    row = first.id
+    db.delete(first)
+    db.commit()
+    replacement = _payer(db, "payer", grants=grants, row_id=row)
+    headers = _as(db, replacement, "private")
+    assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == "confirmation_required"
+    if answer:
+      [question] = credits_confirmations.waiting(replacement.install_id)
+      assert credits_confirmations.answer(replacement.install_id, question["id"], True) == "answered"
+    replacement.package_id = "pkg-payer"
+    db.commit()
+    if answer:
+      # Even an older booking has to protect this interval, before the
+      # original wallet's first successful lookup reaches the journal.
+      early = client.post(path, json=body, headers=headers)
+      assert early.status_code == 503 and early.json()["detail"]["code"] == "charge_outcome_unknown"
+    return response
+
+  replacement = headers = None
+  monkeypatch.setattr(credits_client.httpx, "request", replace_before_reply)
+  request = {**body, "action": "edit"} if source == "older_conflict" else body
+  paid = client.post(path, json=request, headers=original)
+  expected = {
+    "older_conflict": (409, "idempotency_conflict"),
+    "older_inconsistent": (503, "charge_outcome_unknown"),
+    "older_refund": (409, "charge_reversed"),
+  }
+  if source in expected:
+    assert (paid.status_code, paid.json()["detail"]["code"]) == expected[source]
+    assert CHARGE_ID not in paid.text
+  else:
+    assert paid.json()["charge_id"] == CHARGE_ID
+  if not answer:
+    [question] = credits_confirmations.waiting(replacement.install_id)
+    assert credits_confirmations.answer(replacement.install_id, question["id"], True) == "answered"
+  bound.answers[post] = _booking(charge_id=CY, replayed=False)
+  blocked = client.post(path, json=body, headers=headers)
+  assert blocked.status_code == 503 and blocked.json()["detail"]["code"] == "charge_outcome_unknown"
+  credits_confirmations.clear()
+  changed = client.post(path, json=body, headers=headers)
+  assert changed.status_code == 409 and changed.json()["detail"]["code"] == "pairing_changed"
+  credits_client.pair(SERVICE_URL, "mbc_example_key")
+  missing = client.post(path, json=body, headers=headers)
+  assert missing.status_code == 503 and missing.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(replacement.install_id)
+  if source != "older_refund":
+    bound.answers[lookup] = _booking()
+    assert client.post(path, json=body, headers=headers).json()["charge_id"] == CHARGE_ID
+  bound.answers[lookup] = _booking(status="partially_reversed", reversed_micro=100_000)
+  refund = client.post(path, json=body, headers=headers)
+  assert refund.status_code == 409 and refund.json()["detail"]["code"] == "charge_reversed"
+  assert [call["json"]["idempotency_key"] for call in _calls(bound, post)] == (
+    [package] if source in ("post", "recovery") else [])
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("source", ["post", "recovery", "refund"])
+@pytest.mark.parametrize("waiting", [False, True], ids=["quoting", "waiting"])
+def test_same_wallet_settlement_retires_the_reinstalled_packages_retry(
+  client, auth, db, bound, monkeypatch, listing, source, waiting,
+):
+  from concurrent.futures import ThreadPoolExecutor
+  from threading import Event
+
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  app = _payer(db, "payer", grants=grants)
+  app.package_id = "pkg-payer"
+  db.commit()
+  original = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, original, body)
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  lookup = f"v2/charges/by-key/{package}"
+  if source != "post":
+    bound.answers[post] = httpx.ReadTimeout("response lost")
+    assert client.post(path, json=body, headers=original).status_code == 503
+    credits_confirmations.clear()
+  bound.answers[post] = _booking(replayed=False)
+  started, resume = Event(), Event()
+
+  def delay_first(method, url, **kwargs):
+    if not started.is_set() and url.endswith("/api/billing/" + (post if source == "post" else lookup)):
+      started.set()
+      assert resume.wait(20)
+    return bound(method, url, **kwargs)
+
+  monkeypatch.setattr(credits_client.httpx, "request", delay_first)
+  with ThreadPoolExecutor(1) as pool:
+    first = pool.submit(client.post, path, json=body, headers=original)
+
+    def settle():
+      bound.answers[lookup] = (_booking(status="reversed", reversed_micro=400_000)
+                               if source == "refund" else _booking())
+      resume.set()
+      result = first.result(10)
+      if source == "refund":
+        assert result.json()["detail"]["code"] == "charge_reversed"
+      else:
+        assert result.json()["charge_id"] == CHARGE_ID
+
+    try:
+      assert started.wait(10)
+      row = app.id
+      db.delete(app)
+      db.commit()
+      replacement = _payer(db, "payer", grants=grants, row_id=row)
+      replacement.package_id = "pkg-payer"
+      db.commit()
+      headers = _as(db, replacement, "private")
+      if waiting:
+        assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == "confirmation_required"
+        [pending] = credits_confirmations.waiting(replacement.install_id)
+        assert pending["retrying"]
+        settle()
+        assert credits_confirmations.answer(replacement.install_id, pending["id"], False) == "gone"
+      else:
+        name = "listing_for_pay" if listing else "prices_for_confirmation"
+        quote = getattr(credits_client, name)
+
+        def during_quote(*args, **kwargs):
+          result = quote(*args, **kwargs)
+          settle()
+          return result
+
+        monkeypatch.setattr(credits_client, name, during_quote)
+        stale = client.post(path, json=body, headers=headers)
+        assert stale.json()["detail"]["code"] == "charge_outcome_unknown"
+    finally:
+      resume.set()
+  assert not credits_confirmations.waiting(replacement.install_id)
+  retry = client.post(path, json=body, headers=headers)
+  if source == "refund":
+    assert retry.json()["detail"]["code"] == "charge_reversed"
+  else:
+    assert retry.json()["charge_id"] == CHARGE_ID
+  assert len(_calls(bound, post)) == 1
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("outcome", ["paid", "refunded"])
+def test_local_dispatch_follows_adoption_to_retire_only_the_matching_prompt(
+  client, auth, db, bound, monkeypatch, listing, outcome,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  first = _payer(db, "payer", grants=grants)
+  original = _as(db, first, "private")
+  sent = _booked_key(first)
+  _ask_and_pay(client, auth, first, original, body)
+  bound.answers[post] = _booking(replayed=outcome == "refunded")
+
+  def replace_before_reply(method, url, **kwargs):
+    nonlocal replacement, headers, stale, unrelated
+    response = bound(method, url, **kwargs)
+    if not url.endswith("/api/billing/" + post):
+      return response
+    monkeypatch.setattr(credits_client.httpx, "request", bound)
+    first.package_id = "pkg-payer"
+    db.commit()
+    row = first.id
+    db.delete(first)
+    db.commit()
+    replacement = _payer(db, "payer", grants=grants, row_id=row)
+    headers = _as(db, replacement, "private")
+    other = {**body, "idempotency_key": "unrelated-call"}
+    for request in (body, other):
+      assert client.post(path, json=request, headers=headers).json()["detail"]["code"] == "confirmation_required"
+    stale, unrelated = credits_confirmations.waiting(replacement.install_id)
+    replacement.package_id = "pkg-payer"
+    db.commit()
+    if outcome == "refunded":
+      bound.answers[f"v2/charges/by-key/{sent}"] = _booking(status="reversed", reversed_micro=400_000)
+    return response
+
+  replacement = headers = stale = unrelated = None
+  monkeypatch.setattr(credits_client.httpx, "request", replace_before_reply)
+  result = client.post(path, json=body, headers=original)
+  if outcome == "paid":
+    assert result.json()["charge_id"] == CHARGE_ID
+  else:
+    assert result.json()["detail"]["code"] == "charge_reversed"
+  assert credits_confirmations.waiting(replacement.install_id) == [unrelated]
+  assert credits_confirmations.answer(replacement.install_id, stale["id"], True) == "gone"
+  assert credits_confirmations.answer(replacement.install_id, unrelated["id"], False) == "answered"
+  blocked = client.post(path, json=body, headers=headers)
+  assert blocked.status_code == 503 and CHARGE_ID not in blocked.text
+  assert [call["json"]["idempotency_key"] for call in _calls(bound, post)] == [sent]
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("first_local", [False, True])
+@pytest.mark.parametrize("entry", ["list", "pay", "cancel", "retry"])
+def test_assignment_after_settlement_retires_only_the_obsolete_local_question(
+  client, auth, db, bound, monkeypatch, listing, first_local, entry,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  first = _payer(db, "payer", grants=grants)
+  if not first_local:
+    first.package_id = "pkg-payer"
+    db.commit()
+  original = _as(db, first, "private")
+  _ask_and_pay(client, auth, first, original, body)
+  bound.answers[post] = _booking(replayed=False)
+  assert client.post(path, json=body, headers=original).json()["charge_id"] == CHARGE_ID
+  if first_local:
+    first.package_id = "pkg-payer"
+    db.commit()
+  row = first.id
+  db.delete(first)
+  db.commit()
+  app = _payer(db, "payer", grants=grants, row_id=row)
+  headers = _as(db, app, "private")
+  for request in (body, {**body, "idempotency_key": "unrelated-call"}):
+    assert client.post(path, json=request, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  stale, other = credits_confirmations.waiting(app.install_id)
+  assert body["idempotency_key"] not in str(stale)
+  app.package_id = "pkg-payer"
+  db.commit()
+  questions = f"/api/apps/{app.id}/credits-charges"
+  [sent] = _calls(bound, post)
+  bound.answers["v2/charges/by-key/" + sent["json"]["idempotency_key"]] = _booking()
+  if entry == "retry":
+    retry = client.post(path, json=body, headers=headers)
+    if first_local:
+      assert retry.status_code == 503 and CHARGE_ID not in retry.text
+    else:
+      assert retry.json()["charge_id"] == CHARGE_ID
+    assert credits_confirmations.waiting(app.install_id) == [other]
+  before = len(bound.calls)
+  if entry == "list":
+    assert client.get(questions, headers=auth).json()["payments"] == [other]
+  reply = client.post(f"{questions}/{stale['id']}", headers=auth, json={"pay": entry != "cancel"})
+  assert reply.status_code == 409 and reply.json()["detail"]["code"] == "payment_gone"
+  assert client.get(questions, headers=auth).json()["payments"] == [other]
+  assert client.post(f"{questions}/{other['id']}", headers=auth, json={"pay": False}).status_code == 200
+  assert len(bound.calls) == before and len(_calls(bound, post)) == 1

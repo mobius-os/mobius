@@ -28,13 +28,15 @@ from __future__ import annotations
 import secrets
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 
 from fastapi import HTTPException
+from sqlalchemy.orm import Session
 
-from app import credits_client
+from app import credits_client, models
 
 # How long a question waits for the owner, and how long their answer then
 # holds for the app's retries.
@@ -74,10 +76,12 @@ class Payment:
   pairing: str
   listing_id: str | None = None
   binding: credits_client.StableListing | None = None
+  # Only while a local question waits: derive the prior keys if a package
+  # arrives before the app retries. Never printed, persisted or sent to UI.
+  local_call: str | None = field(default=None, repr=False)
   retrying: bool = False
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
-  attempts: int = 0
   in_flight: bool = False
 
   def matches(self, *, seller: str, priced_app: str, action: str, max_price_micro: int,
@@ -120,65 +124,77 @@ def _expire() -> None:
       del _payments[pid]
 
 
-def _find(install_id: str, key: str, *, for_lookup: bool = False) -> Payment | None:
-  payment = next((p for p in _payments.values() if p.install_id == install_id and p.key == key), None)
+def _current(install_id: str, key: str) -> Payment | None:
+  return next((p for p in _payments.values() if p.install_id == install_id and p.key == key), None)
+
+
+def _find(install_id: str, key: str) -> Payment | None:
+  payment = _current(install_id, key)
   # A cancellation covers the whole key, even before a changed quote's booking lookup.
   if payment is not None and payment.state == DECLINED:
     if payment.retrying:
       # Cancel refuses another dispatch, not one that already left.
-      if for_lookup:
-        return payment
-      raise _retry()
+      raise retry_same_key()
     raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
   return payment
 
 
-def _retry() -> HTTPException:
+def retry_same_key() -> HTTPException:
   return HTTPException(503, {
     "code": credits_client.CHARGE_OUTCOME_UNKNOWN,
-    "message": "Another request is resolving this payment. Retry with the same idempotency key.",
+    "message": "The payment context changed or is still being resolved. Retry with the same idempotency key.",
   })
+
+
+class _DecisionWindow:
+  """Shared by readers of one key until dispatch or a definitive wallet result."""
+
+
+# Only active readers need to remember a window. A dispatch closes it even
+# if a refusal removes the entire Payment before a delayed quote comes back.
+_windows: weakref.WeakValueDictionary[tuple[str, str], _DecisionWindow] = weakref.WeakValueDictionary()
 
 
 @dataclass(frozen=True)
 class Decision:
-  """Version the decision before reading dispatch history, not after it."""
+  """Snapshot before reading the journal, including when no question exists."""
 
-  payment: Payment
-  state: str
-  attempts: int
+  payment: Payment | None
+  state: str | None
   in_flight: bool
+  window: _DecisionWindow
 
-  def overtaken(self) -> bool:
-    # Even a POST that finishes during the journal read can change which
-    # wallet/key must be checked and whether Cancel means a decline.
-    return self.in_flight or self.payment.attempts != self.attempts or self.payment.state != self.state
+  def overtaken(self, install_id: str, key: str) -> bool:
+    return (self.in_flight or _windows.get((install_id, key)) is not self.window
+            or (self.payment is not None and self.payment.state != self.state))
 
 
 def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key: str,
-            expected: Decision | None, seller: str, priced_app: str,
-            action: str, max_price_micro: int, describe: Callable[[], Quote | dict],
-            listing_id: str | None = None, retrying: bool = False) -> Payment | dict:
+            expected: Decision, seller: str, priced_app: str,
+            action: str, max_price_micro: int, describe: Callable[[], Quote | dict | None],
+            listing_id: str | None = None, retrying: bool = False,
+            local_call: str | None = None) -> Payment | dict:
   """Return a confirmed payment or an existing receipt, never both.
 
   A returned Payment reserves one attempt until finish(). No lock is
   held across network calls. Only quote after checking expiry under the lock. A receipt
   means the wallet already booked the charge: no new question is needed.
+  None from describe means the payer changed during lookup: discard that quote.
   Service failures propagate to the route for permission-aware filtering.
   """
   with _lock:
     _expire()
     original = _find(install_id, key)
-    if expected and expected.overtaken():
-      raise _retry()
-    if original and (not expected or original is not expected.payment):
-      raise _retry()
+    if expected.overtaken(install_id, key):
+      raise retry_same_key()
+    if original and original is not expected.payment:
+      raise retry_same_key()
     needs_quote = original is None or not original.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
       listing_id=listing_id,
     )
     if not needs_quote and original.state == CONFIRMED:
-      original.attempts += 1
+      _windows.pop((install_id, key))
       original.in_flight = True
       return original
   if needs_quote:
@@ -189,9 +205,9 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
       payment = _find(install_id, key)
       # A POST can start and finish while a quote is in transit, leaving
       # state CONFIRMED both times. Never replace that Pay with a stale quote.
-      if payment is not original or (expected and expected.overtaken()):
+      if quote is None or payment is not original or expected.overtaken(install_id, key):
         if not payment or payment.state != WAITING:
-          raise _retry()
+          raise retry_same_key()
         # Another quote won. Reuse its question without notifying twice.
         raise _confirmation_required()
       if sum(p.install_id == install_id and p.state == WAITING and p is not payment
@@ -210,7 +226,8 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
                         description=quote.description or action,
                         currency=quote.currency,
                         price_micro=quote.price_micro, pairing=quote.pairing,
-                        listing_id=listing_id, binding=quote.binding, retrying=retrying)
+                        listing_id=listing_id, binding=quote.binding, retrying=retrying,
+                        local_call=local_call)
       _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})
@@ -224,19 +241,31 @@ def _confirmation_required() -> HTTPException:
   })
 
 
-def held(install_id: str, key: str) -> Decision | None:
-  """A cancelled retry may still need to read back an earlier dispatch."""
+def held(install_id: str, key: str) -> Decision:
+  """Snapshot even a Cancel: package assignment may reveal a prior dispatch."""
   with _lock:
     _expire()
-    payment = _find(install_id, key, for_lookup=True)
-    return Decision(payment, payment.state, payment.attempts, payment.in_flight) if payment else None
+    payment = _current(install_id, key)
+    window = _windows.setdefault((install_id, key), _DecisionWindow())
+    return Decision(payment, payment.state if payment else None, bool(payment and payment.in_flight), window)
 
 
-def resolved(payment: Payment) -> None:
-  """A late booking makes the retry question obsolete, even after Cancel."""
+def resolved(install_id: str, key: str, pairing: str, *, waiting_id: str | None = None) -> None:
+  """Retire a stale quote whether it is still loading or already on screen."""
   with _lock:
-    if payment.in_flight or _payments.pop(payment.id, None) is None:
+    # A lookup may have started before another request opened a question.
+    # Close its readers and check the current decision in one critical section.
+    payment = _current(install_id, key)
+    if waiting_id is not None and (
+        not payment or payment.id != waiting_id or payment.state != WAITING or payment.pairing != pairing):
       return
+    _windows.pop((install_id, key), None)
+    if not payment or payment.pairing != pairing or payment.in_flight:
+      return
+    # Keep an original Pay or Cancel for double taps and matching retries.
+    if payment.state != WAITING and not payment.retrying:
+      return
+    del _payments[payment.id]
   from app.broadcast import get_system_broadcast
   get_system_broadcast().publish({"type": "credits_charge_answered", "appId": str(payment.app_id)})
 
@@ -247,6 +276,34 @@ def finish(payment: Payment, *, refused: bool) -> None:
     payment.in_flight = False
     if refused:
       _payments.pop(payment.id, None)
+
+
+def reconcile_adoption(db: Session, app: models.App, payment_id: str | None = None) -> None:
+  """Do not show or accept a superseded local question after package assignment.
+
+  The app may not have retried yet. Snapshot under the decision lock, then
+  read only local history outside it. An unrelated wallet cannot answer or
+  retire this wallet's question.
+  """
+  if not app.package_id:
+    return
+  with _lock:
+    _expire()
+    local = [(p.id, p.key, p.local_call) for p in _payments.values()
+             if p.install_id == app.install_id and p.state == WAITING and p.local_call
+             and (payment_id is None or p.id == payment_id)]
+  for question, key, call in local:
+    package = credits_client.app_scoped_key(f"package:{app.package_id}", call)
+    previous = credits_client.previous_local_keys(db, app, call)
+    try:
+      ref = credits_client.charge_reference(key, package, previous, associate=False)
+    except credits_client.PreviousInstallationCharge as veto:
+      resolved(app.install_id, key, veto.pairing, waiting_id=question)
+    except credits_client.CreditsUnavailable as error:
+      raise credits_client.as_http(error) from error
+    else:
+      if ref and (ref.settled or ref.sent != key):
+        resolved(app.install_id, key, ref.pairing, waiting_id=question)
 
 
 def waiting(install_id: str) -> list[dict]:
@@ -279,6 +336,7 @@ def answer(install_id: str, payment_id: str, pay: bool) -> str:
       return GONE
     if payment.state != WAITING:
       return payment.state
+    payment.local_call = None
     payment.state = CONFIRMED if pay else DECLINED
     # An answer lives ``CONFIRM_SECONDS`` from now, not from the first charge:
     # replaying the charge reads the live answer but never pushes the expiry
@@ -294,3 +352,4 @@ def clear() -> None:
   """Forget every question, as a restart does (tests)."""
   with _lock:
     _payments.clear()
+    _windows.clear()
