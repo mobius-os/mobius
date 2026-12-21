@@ -865,7 +865,6 @@ def _checked_charge(result: dict, credentials: dict, scoped_key: str, app: str, 
       or not isinstance(charge_id, str) or not charge_id
       or (listing_id is not None and not _UUID.fullmatch(charge_id))):
     raise _charge_outcome_unknown()
-  _check_no_refund(result)
   if result["replayed"]:
     # POST repeats the original receipt even after a refund. Read its current
     # status under the same wallet and key, never a newly paired wallet.
@@ -873,7 +872,11 @@ def _checked_charge(result: dict, credentials: dict, scoped_key: str, app: str, 
                            seller=seller, replay_id=charge_id)
     if booked is None:
       raise _charge_outcome_unknown()
+    # A verified reversal above is definitive. Otherwise the replay and
+    # current booking must both be consistent with a standing payment.
+    _check_no_refund(result)
     return booked
+  _check_no_refund(result)
   return result
 
 
