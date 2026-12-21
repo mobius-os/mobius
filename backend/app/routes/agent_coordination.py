@@ -24,6 +24,7 @@ from app.agent_coordination import (
   classify_undelivered,
   peer_message_page_for_agent,
   peer_message_for_chat,
+  person_of,
   send_agent_message,
   deliver_work_claim_revocation,
   visible_peer_messages,
@@ -33,6 +34,7 @@ from app.agent_work_claims import (
   pending_transfer_notices,
   claim_work,
   finish_work,
+  ClaimTextGone,
   read_claim_text,
 )
 from app.context_budget import READ_PAGE_BYTES
@@ -165,6 +167,9 @@ def read_current_work_claim_text(
       db, owner_id=principal.owner.id, chat_id=principal.chat_id,
       work_key=work_key, field=field, digest=digest,
     )
+  except ClaimTextGone as exc:
+    # Typed so an agent reads it as a changed text, not a missing claim.
+    raise HTTPException(404, {"code": "stale", "message": str(exc)}) from exc
   except LookupError as exc:
     raise HTTPException(404, str(exc)) from exc
   except ValueError as exc:
@@ -289,6 +294,7 @@ async def send_current_message(
   interrupt = body.delivery == DELIVERY_INTERRUPT
   reachable, reasons = await asyncio.to_thread(
     classify_undelivered, recipients, interrupt=interrupt,
+    sender_chat_id=principal.chat_id,
   )
   if interrupt and recipients:
     background_tasks.add_task(
@@ -300,10 +306,11 @@ async def send_current_message(
   # context, plus the exact recipient count and names the owner-visible
   # activity card needs, not the body repeated per recipient. An excerpted
   # body is marked as the owner views mark it (truncated, body_chars), and
-  # send_id lets the owner's timeline join the card to the stored rows.
+  # its send id and run let the owner's timeline join the card to exactly
+  # the stored rows of this send.
   receipt = [context_message(row) for row in rows[:1]]
   for shown, stored in zip(receipt, rows):
-    shown["send_id"] = stored["send_id"]
+    shown.update(send_id=stored["send_id"], sender_run_id=stored["sender_run_id"])
     if shown.get("body") != stored.get("body"):
       shown.update(truncated=True, body_chars=len(stored["body"]))
   result = {
@@ -339,29 +346,12 @@ async def send_current_message(
   return result
 
 
-def _person_of(db: Session, chat_id: str) -> str:
-  """Whose agent a chat is: ``owner`` or ``member:<id>`` (a member's helper
-  counts as theirs)."""
-  from app import project_guest_chats
-  seen = set()
-  while chat_id and chat_id not in seen:
-    seen.add(chat_id)
-    member = project_guest_chats.member_of(db, chat_id)
-    if member is not None:
-      return f"member:{member.id}"
-    parent = db.query(models.Delegation.parent_chat_id).filter(
-      models.Delegation.child_chat_id == chat_id,
-    ).first()
-    chat_id = str(parent[0]) if parent else ""
-  return "owner"
-
-
 def _others_people(sender_chat_id: str, recipients: list[str]) -> list[str]:
   """Recipients whose agents belong to someone other than the sender's."""
   from app.database import SessionLocal
   with SessionLocal() as db:
-    sender = _person_of(db, sender_chat_id)
-    return [chat_id for chat_id in recipients if _person_of(db, chat_id) != sender]
+    sender = person_of(db, sender_chat_id)
+    return [chat_id for chat_id in recipients if person_of(db, chat_id) != sender]
 
 
 def _recipients_outside_scope(

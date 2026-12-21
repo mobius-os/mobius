@@ -212,6 +212,7 @@ export const persistOptions = {
 //   - ['auth','providers','status']         → canonical provider state
 //   - ['platform','status']                 → last-known release identity
 //   - ['platform','auto-update']            → the automatic update schedule
+//   - ['platform','version']                → release channel and local change counts
 //   - ['github','status']                   → GitHub login and scope flags
 //   - ['identity-summary']                  → Möbius handle, avatar fingerprint, mode
 // The model picker persists what it needs to offer the owner's own choices
@@ -228,6 +229,7 @@ const PERSISTED_FULL_KEYS = new Set([
   JSON.stringify(['auth', 'providers', 'status']),
   JSON.stringify(['platform', 'status']),
   JSON.stringify(['platform', 'auto-update']),
+  JSON.stringify(['platform', 'version']),
   JSON.stringify(['github', 'status']),
   JSON.stringify(['identity-summary']),
   JSON.stringify(['models', 'registry']),
