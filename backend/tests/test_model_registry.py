@@ -414,6 +414,8 @@ async def test_refresh_task_on_a_closed_loop_does_not_block_new_refreshes(
 def _expired_claude_catalog(monkeypatch, entries):
   monkeypatch.setattr(providers, "_model_registry_cache", {})
   monkeypatch.setattr(providers, "_model_refresh_tasks", {})
+  # A lock that waited under another test's event loop stays bound to it.
+  monkeypatch.setitem(providers._model_registry_locks, "claude", asyncio.Lock())
   monkeypatch.setitem(
     providers._model_registry_cache, "claude", (time.monotonic() - 10_000, entries),
   )
@@ -564,6 +566,116 @@ async def test_check_recovers_when_discovery_clears_after_a_failed_prefetch(
   assert [row["id"] for row in providers._fresh_model_entries("claude")] == [
     "claude-live-no-effort",
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_check_waiting_on_a_failing_prefetch_makes_no_second_request(
+  monkeypatch, tmp_path, cold,
+):
+  """The check is already waiting when the admission request fails: it takes
+  that failure as its own (one discovery wait, as without the prefetch) and
+  records the same fallback, instead of starting a second full request."""
+  live = [{"id": "claude-live-no-effort", "effort_levels": []}]
+  _expired_claude_catalog(monkeypatch, live)
+  if cold:
+    providers._model_registry_cache.clear()
+  release = asyncio.Event()
+  calls = []
+
+  async def failing_claude_models(_data_dir):
+    calls.append("claude")
+    await release.wait()
+    raise RuntimeError("models endpoint timed out")
+
+  monkeypatch.setattr(providers.PROVIDERS["claude"], "fetch_models", failing_claude_models)
+  data_dir = str(tmp_path)
+  providers.prefetch_model_catalog(data_dir, "claude")
+  check = asyncio.create_task(
+    providers.model_supports_effort(data_dir, "claude-live-no-effort"),
+  )
+  await asyncio.sleep(0.01)
+  assert not check.done()
+  release.set()
+  answer = await asyncio.wait_for(check, timeout=1)
+  assert calls == ["claude"]
+  if cold:
+    assert answer is True  # unknown to the built-in list, as on base
+    assert providers._fresh_model_entries("claude") == providers._fallback_models("claude")
+  else:
+    assert answer is False
+    stamp, entries = providers._model_registry_cache["claude"]
+    assert entries == live
+    # Kept for the retry interval only, exactly as the check's own failure.
+    assert time.monotonic() - stamp > (
+      providers._MODEL_CACHE_TTL_SECONDS - providers._MODEL_REFRESH_RETRY_SECONDS - 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_check_waiting_on_a_cancelled_prefetch_refreshes_itself(
+  monkeypatch, tmp_path,
+):
+  """A prefetch cancelled while the check waits on it is not an answer: the
+  check makes its own request."""
+  _expired_claude_catalog(
+    monkeypatch, [{"id": "claude-live-no-effort", "effort_levels": ["low"]}],
+  )
+  calls = []
+  started = asyncio.Event()
+
+  async def claude_models(_data_dir):
+    calls.append("claude")
+    if len(calls) == 1:
+      started.set()
+      await asyncio.Event().wait()
+    return [{"id": "claude-live-no-effort", "effort_levels": []}]
+
+  monkeypatch.setattr(providers.PROVIDERS["claude"], "fetch_models", claude_models)
+  data_dir = str(tmp_path)
+  providers.prefetch_model_catalog(data_dir, "claude")
+  await started.wait()
+  check = asyncio.create_task(
+    providers.model_supports_effort(data_dir, "claude-live-no-effort"),
+  )
+  await asyncio.sleep(0.01)
+  providers._model_refresh_tasks["claude"].cancel()
+  assert await asyncio.wait_for(check, timeout=1) is False
+  assert calls == ["claude", "claude"]
+
+
+@pytest.mark.asyncio
+async def test_check_waiting_on_a_failing_prefetch_asks_again_after_sign_in_change(
+  monkeypatch, tmp_path,
+):
+  """A sign-in change dropped the catalog while the check waited: the old
+  sign-in's failure is not recorded; the check asks under the new one."""
+  _expired_claude_catalog(
+    monkeypatch, [{"id": "claude-live-no-effort", "effort_levels": ["low"]}],
+  )
+  release = asyncio.Event()
+  calls = []
+
+  async def claude_models(_data_dir):
+    calls.append("claude")
+    if len(calls) == 1:
+      await release.wait()
+      raise RuntimeError("signed out")
+    return [{"id": "claude-live-no-effort", "effort_levels": []}]
+
+  monkeypatch.setattr(providers.PROVIDERS["claude"], "fetch_models", claude_models)
+  data_dir = str(tmp_path)
+  providers.prefetch_model_catalog(data_dir, "claude")
+  check = asyncio.create_task(
+    providers.model_supports_effort(data_dir, "claude-live-no-effort"),
+  )
+  await asyncio.sleep(0.01)
+  forget = asyncio.create_task(providers.forget_provider_models("claude"))
+  await asyncio.sleep(0.01)
+  release.set()
+  await forget
+  assert await asyncio.wait_for(check, timeout=1) is False
+  assert calls == ["claude", "claude"]
 
 
 def test_mobius_effort_scale_uses_the_public_product_model():

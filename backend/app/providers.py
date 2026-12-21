@@ -3144,11 +3144,13 @@ def prefetch_model_catalog(data_dir: str, provider_id: str | None) -> None:
   `model_supports_effort` never answers from an expired catalog: it waits for
   a refresh (a remote call, about 0.2-0.5 s for Claude) right before the CLI
   starts. Starting that refresh when the turn is admitted overlaps it with the
-  turn's own setup. The check itself is unchanged and still decides: it takes
-  the same registry lock, so it waits for this refresh and reuses its result.
-  A failed or cancelled prefetch records nothing, so the check still asks the
-  provider itself and a failure that clears during setup is not answered from
-  the fallback. A fresh catalog, an app provider (which answers from its
+  turn's own setup. The check still decides: it joins this refresh and
+  reuses its result. A failed or cancelled prefetch records nothing, so a
+  check that starts after it settled still asks the provider itself, and a
+  failure that clears during setup is not answered from the fallback. A check
+  already waiting when the prefetch fails records that failure, as its own
+  failed request would have, instead of waiting through a second request.
+  A fresh catalog, an app provider (which answers from its
   declaration) or a refresh already in flight starts nothing.
   """
   if provider_id not in _model_registry_locks:
@@ -3189,23 +3191,66 @@ async def _fetch_model_entries(
     except Exception as exc:  # noqa: BLE001 — fallback is the contract
       if not record_failure:
         raise
-      prior = _model_registry_cache.get(provider_id)
-      entries = _fallback_models(provider_id)
-      keep_live = prior is not None and prior[1] != entries
-      _model_registry_log.warning(
-        "model registry fetch failed for %s: %s; %s", provider_id, exc,
-        "keeping the last live catalog" if keep_live else "using KNOWN_MODELS",
-      )
-      if keep_live or provider_id == "mobius":
-        entries = prior[1] if keep_live else entries
-        # Stamp it so it expires after the retry interval, not a full TTL.
-        _model_registry_cache[provider_id] = (
-          time.monotonic() - _MODEL_CACHE_TTL_SECONDS + _MODEL_REFRESH_RETRY_SECONDS,
-          entries,
-        )
-        return provider_id, entries
+      return provider_id, _record_model_fetch_failure(provider_id, exc)
     _model_registry_cache[provider_id] = (time.monotonic(), entries)
     return provider_id, entries
+
+
+def _record_model_fetch_failure(
+  provider_id: str, exc: BaseException,
+) -> list[dict[str, Any]]:
+  """Cache and return the fallback for a failed fetch. Caller holds the lock."""
+  prior = _model_registry_cache.get(provider_id)
+  entries = _fallback_models(provider_id)
+  keep_live = prior is not None and prior[1] != entries
+  _model_registry_log.warning(
+    "model registry fetch failed for %s: %s; %s", provider_id, exc,
+    "keeping the last live catalog" if keep_live else "using KNOWN_MODELS",
+  )
+  if keep_live or provider_id == "mobius":
+    entries = prior[1] if keep_live else entries
+    # Stamp it so it expires after the retry interval, not a full TTL.
+    _model_registry_cache[provider_id] = (
+      time.monotonic() - _MODEL_CACHE_TTL_SECONDS + _MODEL_REFRESH_RETRY_SECONDS,
+      entries,
+    )
+    return entries
+  _model_registry_cache[provider_id] = (time.monotonic(), entries)
+  return entries
+
+
+async def _join_model_refresh(provider_id: str) -> list[dict[str, Any]] | None:
+  """Answer from a refresh already in flight, within its one discovery wait.
+
+  A caller that would otherwise queue behind that refresh's lock waits for it
+  instead. If it failed (only a turn prefetch raises), the failure is recorded
+  as the caller's own failed fetch would have been, rather than starting a
+  second remote request after the first one's full timeout. None when nothing
+  is in flight or the refresh was cancelled: the caller then fetches itself,
+  so a prefetch failure that settled before the caller arrived is retried.
+  It is also None when the catalog changed meanwhile (forget_provider_models
+  after a sign-in change), so an old sign-in's failure is not recorded.
+  """
+  running = _model_refresh_tasks.get(provider_id)
+  if (
+    running is None or running.done()
+    or running.get_loop() is not asyncio.get_running_loop()
+  ):
+    return None
+  joined = _model_registry_cache.get(provider_id)
+  await asyncio.wait({running})
+  if running.cancelled():
+    return None
+  exc = running.exception()
+  if exc is None:
+    return running.result()[1]
+  async with _model_registry_locks[provider_id]:
+    hit = _fresh_model_entries(provider_id)
+    if hit is not None:
+      return hit
+    if _model_registry_cache.get(provider_id) is not joined:
+      return None
+    return _record_model_fetch_failure(provider_id, exc)
 
 
 async def _discover_models(
@@ -3310,6 +3355,8 @@ async def model_supports_effort(
     entries = provider.declaration["models"]
   else:
     entries = _fresh_model_entries(provider_id)
+    if entries is None:
+      entries = await _join_model_refresh(provider_id)
     if entries is None:
       entries = (await _fetch_model_entries(data_dir, provider_id))[1]
   for entry in entries:
