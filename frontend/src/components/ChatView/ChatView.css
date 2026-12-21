@@ -2812,7 +2812,7 @@
 }
 
 .chat__history-strip--warn {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-light));
+  border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, var(--border-light));
 }
 
 .chat__history-strip-text {
