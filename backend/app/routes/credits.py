@@ -223,7 +223,8 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
                               "message": "The app's installation identity is unavailable."})
   installation = f"install:{app.install_id}"
   payer = f"package:{app.package_id}" if app.package_id else installation
-  key = credits_client.app_scoped_key(payer, body.idempotency_key)
+  key = credits_client.app_scoped_key(installation, body.idempotency_key)
+  wallet_key = credits_client.app_scoped_key(payer, body.idempotency_key)
   stable = credits_client.listing_binding_enabled()
   terms = dict(seller="" if stable else body.seller, priced_app=body.app, action=body.action,
                max_price_micro=body.max_price_micro, listing_id=body.listing_id)
@@ -242,19 +243,8 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
     })
   legacy_key = credits_client.app_scoped_key(f"app:{app.id}", body.idempotency_key)
   held = credits_confirmations.held(app.install_id, key)
-  keys = (key,)
-  if app.package_id:
-    local_key = credits_client.app_scoped_key(installation, body.idempotency_key)
-    keys = (key, local_key)
-    # A pending question, decline or Pay survives first package assignment.
-    # An in-flight charge must still retry under the key it was sent with.
-    if held is None:
-      held = credits_confirmations.held(app.install_id, local_key)
-      if held is not None:
-        payer, key = installation, local_key
-
+  keys = (wallet_key, key) if app.package_id else (key,)
   pairing = held.pairing if held else None
-  recover = stable or bool(app.package_id)
   read_only = stable and body.listing_id is None
 
   def lookup(wallet: str | None):
@@ -264,54 +254,55 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
       keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
       seller=body.seller, pairing=wallet, read_only=read_only)
 
-  # A handle retry after cutover is read-only. After package adoption, check
-  # both identities even when we still hold the original installation's Pay.
-  check_first = read_only or key != keys[0]
-  if check_first:
-    booked, pairing = lookup(pairing)
+  if read_only:
+    booked, _ = lookup(pairing)
     if booked is not None:
       return booked
-    if read_only:
-      raise HTTPException(409, {
-        "code": "listing_required",
-        "message": "Choose a specific creator listing before Pay.",
-      })
+    raise HTTPException(409, {
+      "code": "listing_required",
+      "message": "Choose a specific creator listing before Pay.",
+    })
 
   def quote_or_receipt() -> credits_confirmations.Quote | dict:
     # Decide here, not from held(): the confirmation can expire before
     # require() decides a quote is needed. Never open Pay for a booked key.
-    wallet = pairing
-    if recover and not check_first:
-      booked, wallet = lookup(pairing)
-      if booked is not None:
-        return booked
+    booked, wallet = lookup(pairing)
+    if booked is not None:
+      return booked
     return _quote(body.seller, body.app, body.action, body.max_price_micro,
-                  listing_id=body.listing_id, paying_app=app,
-                  pairing=wallet, legacy_key=None if recover else legacy_key)
+                  listing_id=body.listing_id, paying_app=app, pairing=wallet)
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
-    describe=quote_or_receipt)
+    wallet_key=wallet_key, expected=held, describe=quote_or_receipt)
   if isinstance(payment, dict):
     return payment
-  if stable:
-    _check_creator_grant(app, payment)
+  refused = False
   try:
-    if payment.binding:
-      return credits_client.charge_bound(
-        payment.binding, payment.key, payment.price_micro, app=payment.priced_app,
-        action=payment.action, buyer_app=app.package_id or app.slug)
-    return credits_client.charge(
-      body.seller, body.app, body.action, body.idempotency_key, payment.price_micro,
-      payer=payer, buyer_app=app.package_id or app.slug, pairing=payment.pairing)
-  except credits_client.CreditsUnavailable as error:
-    # A definite refusal charged nothing, so forget the confirmation and ask the
-    # owner again next time. An unknown outcome may have charged: its retry must
-    # replay the same confirmed payment. A changed pairing must keep refusing
-    # this confirmation rather than silently start the same charge elsewhere.
-    if error.code not in (credits_client.CHARGE_OUTCOME_UNKNOWN, credits_client.CHARGE_PAIRING_CHANGED):
-      credits_confirmations.forget(payment)
-    raise
+    if stable:
+      _check_creator_grant(app, payment)
+    # After package assignment, check both scopes but send only the key
+    # originally confirmed. A failed read is not a charge refusal.
+    if payment.wallet_key != wallet_key:
+      booked, _ = lookup(payment.pairing)
+      if booked is not None:
+        return booked
+    try:
+      if payment.binding:
+        return credits_client.charge_bound(
+          payment.binding, payment.wallet_key, payment.price_micro, app=payment.priced_app,
+          action=payment.action, buyer_app=app.package_id or app.slug)
+      return credits_client.charge(
+        body.seller, body.app, body.action, payment.wallet_key, payment.price_micro,
+        buyer_app=app.package_id or app.slug, pairing=payment.pairing)
+    except credits_client.CreditsUnavailable as error:
+      # Neither disconnecting nor switching wallets settles an earlier attempt.
+      refused = error.code not in (
+        credits_client.CHARGE_OUTCOME_UNKNOWN, credits_client.CHARGE_PAIRING_CHANGED,
+        "not_paired", "charge_reversed")
+      raise
+  finally:
+    credits_confirmations.finish(payment, refused=refused)
 
 
 def _check_creator_grant(app: models.App, payment: credits_confirmations.Payment) -> None:
@@ -329,8 +320,7 @@ def _creator_not_allowed() -> HTTPException:
 
 def _quote(seller: str, priced_app: str, action: str,
            max_price_micro: int, *, listing_id: str | None,
-           paying_app: models.App, pairing: str | None,
-           legacy_key: str | None) -> credits_confirmations.Quote:
+           paying_app: models.App, pairing: str) -> credits_confirmations.Quote:
   """What the owner is asked to pay: the seller's own description and price.
 
   Anything the credits service would refuse is refused here, before the owner
@@ -346,8 +336,7 @@ def _quote(seller: str, priced_app: str, action: str,
       raise _creator_not_allowed()
     currency, pairing = binding.currency, binding.pairing
   else:
-    prices, pairing = credits_client.prices_for_confirmation(
-      seller, priced_app, pairing=pairing, legacy_key=legacy_key)
+    prices, pairing = credits_client.prices_for_confirmation(seller, priced_app, pairing=pairing)
     listed = prices.get("prices") or []
     match = next((p for p in listed if isinstance(p, dict) and p.get("action") == action), None)
     currency = prices["currency"]

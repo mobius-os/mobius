@@ -55,7 +55,7 @@ def owner_pays(request, monkeypatch):
     credentials = credits_client.load_credentials()
     return credits_confirmations.Payment(
       id="test", app_id=charge["app_id"], install_id=charge["install_id"],
-      app_name=charge["app_name"],
+      app_name=charge["app_name"], wallet_key=charge["wallet_key"],
       key=charge["key"], seller=charge["seller"], priced_app=charge["priced_app"],
       action=charge["action"], max_price_micro=charge["max_price_micro"],
       description="", currency="usd", price_micro=charge["max_price_micro"],
@@ -664,7 +664,7 @@ def test_only_an_app_service_with_spend_credits_can_charge(client, auth, db, pai
                   _as(db, ungranted, "private"), auth):
     assert client.post("/api/identity/credits/charges", json=CHARGE,
                        headers=headers).status_code == 403
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.50"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.50"})
   paid = client.post("/api/identity/credits/charges", json=CHARGE,
                      headers=_as(db, granted, "private"))
   assert paid.status_code == 200 and paid.json()["charge_id"] == "c1"
@@ -690,7 +690,7 @@ def test_an_app_pays_only_the_sellers_its_grant_lists(client, auth, db, paired):
 def test_a_marketplace_pays_any_creator_of_its_app_and_nothing_else(client, auth, db, paired):
   app = _app(db, "marketplace", spend_credits=("*/prompts",))
   headers = _as(db, app, "private")
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.50"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.50"})
   for seller in ("ana", "bob"):
     paid = client.post("/api/identity/credits/charges", json={**CHARGE, "seller": seller},
                        headers=headers)
@@ -707,7 +707,7 @@ def test_a_local_app_spends_without_a_standing_grant(client, auth, db, paired):
   """Spending needs no one-time answer: every charge waits for the owner's Pay."""
   app = _app(db, "local-payer", spend_credits=("*/prompts",), store=False)
   assert not app_consent.gated(app)
-  paired.answers["charges"] = (200, {"charge_id": "c2", "amount": "0.50"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c2", "amount": "0.50"})
   paid = client.post("/api/identity/credits/charges", json=CHARGE,
                      headers=_as(db, app, "private"))
   assert paid.status_code == 200 and paid.json()["charge_id"] == "c2"
@@ -725,10 +725,10 @@ def test_a_local_app_that_declares_credits_manage_is_only_a_payer(
   assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required"
   pid = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"][0]["id"]
   client.post(f"/api/apps/{app.id}/credits-charges/{pid}", json={"pay": True}, headers=auth)
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.40", "balance": "9.60",
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.40", "balance": "9.60",
                                      "balance_micro": 9_600_000})
   paid = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
-  assert paid.status_code == 200 and paid.json() == {"charge_id": "c1", "amount": "0.40"}
+  assert paid.status_code == 200 and paid.json() == {"charge_id": "c1", "amount": "0.40", "replayed": False}
 
 
 @pytest.mark.parametrize("through_frame", [False, True], ids=["agent", "app-frame"])
@@ -745,7 +745,7 @@ def test_a_service_cannot_launder_helper_lineage_into_spending_credits(
   assert app_consent.accept(app, app_consent.request_digest(app_consent.current_rows(app)))
   db.commit()
   helper = _service_agent_token(db, delegated=True)
-  paired.answers["charges"] = (200, {"charge_id": "c1"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1"})
   for headers, delegated in (({"Authorization": f"Bearer {helper}"}, True), (auth, False)):
     if through_frame:
       frame = client.post("/api/auth/app-token", headers=headers, json={"app_id": app.id})
@@ -1254,7 +1254,7 @@ def test_every_credits_route_has_exactly_one_gate():
 def test_two_apps_using_the_same_key_are_two_charges_upstream(client, auth, db, paired):
   store_app = _app(db, "store-payer", package_id="pkg-store-payer")
   unpackaged_app = _app(db, "unpackaged-payer")
-  paired.answers["charges"] = (200, {"charge_id": "c1"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1"})
   sent = []
   for app in (store_app, unpackaged_app, store_app):
     answer = client.post("/api/identity/credits/charges", json=CHARGE,
@@ -1401,6 +1401,15 @@ UNKNOWN_CHARGE = {
 }
 
 
+def _replay_charge(paired):
+  key = paired.calls[-1]["json"]["idempotency_key"]
+  receipt = {"charge_id": "12345678-1234-4567-89ab-123456789abc", "replayed": True}
+  paired.answers["charges"] = (200, receipt)
+  paired.answers[f"v2/charges/by-key/{key}"] = (200, {
+    **receipt, "seller": "ana", "app": "prompts", "action": "run",
+    "status": "charged", "reversed_micro": 0})
+
+
 @pytest.mark.parametrize("status", [500, 502, 503, 504, 599])
 @pytest.mark.parametrize("body", ["Bad Gateway", {"detail": {
   "code": "upstream_failed", "message": "Server failed.", "extra": "not a refusal"}}])
@@ -1417,10 +1426,12 @@ def test_upstream_charge_failures_require_retrying_the_same_key(
   assert len(paired.calls) == calls + 1  # The client never retries a charge itself.
   first = paired.calls[-1]["json"]
 
-  paired.answers["charges"] = (200, {"charge_id": "c1", "replayed": True})
+  _replay_charge(paired)
   retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert retried.status_code == 200 and retried.json()["replayed"] is True
-  assert paired.calls[-1]["json"] == first
+  assert paired.calls[-2]["method"] == "POST" and paired.calls[-2]["json"] == first
+  assert paired.calls[-1]["method"] == "GET"
+  assert paired.calls[-1]["url"].endswith("/by-key/" + first["idempotency_key"])
 
 
 @pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ReadTimeout,
@@ -1496,7 +1507,7 @@ def _charges_upstream(service):
 def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, real_payments):
   app = _app(db, "payer")
   headers = _as(db, app, "private")
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.40"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.40"})
 
   held = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert held.status_code == 409
@@ -1637,7 +1648,7 @@ def test_charge_client_uses_only_the_approved_pairing(paired):
 
   with pytest.raises(credits_client.CreditsUnavailable) as refused:
     credits_client.charge("ana", "prompts", "run", "run-0001", 400_000,
-                          payer="app:1", buyer_app="prompts", pairing=pairing)
+                          buyer_app="prompts", pairing=pairing)
   assert refused.value.code == credits_client.CHARGE_PAIRING_CHANGED
   assert paired.calls == []
 
@@ -1704,7 +1715,7 @@ def test_a_second_answer_is_told_the_first_rather_than_that_it_failed(
   would send the owner to buy it again under a new key and pay twice."""
   app = _app(db, "payer")
   headers = _as(db, app, "private")
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.40"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.40"})
   path = f"/api/apps/{app.id}/credits-charges"
   assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 409
   pid = client.get(path, headers=auth).json()["payments"][0]["id"]
@@ -1783,7 +1794,7 @@ def test_two_charges_at_once_both_wait_and_the_oldest_is_shown_first(
   app = _app(db, "payer")
   headers = _as(db, app, "private")
   first, second = CHARGE, {**CHARGE, "idempotency_key": "run-00000002"}
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.40"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.40"})
   # Each retries while the other waits: neither question replaces the other.
   for _ in range(2):
     for charge in (first, second):
@@ -1824,7 +1835,7 @@ def test_a_replay_does_not_extend_a_confirmations_life(
   headers = _as(db, app, "private")
   clock = [credits_confirmations.time.monotonic()]
   monkeypatch.setattr(credits_confirmations.time, "monotonic", lambda: clock[0])
-  paired.answers["charges"] = (200, {"charge_id": "c1", "amount": "0.50"})
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.50"})
 
   assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 409
   pid = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"][0]["id"]
@@ -1872,7 +1883,7 @@ def test_an_unknown_charge_outcome_keeps_the_confirmation_for_a_replay(
   paired.answers["charges"] = (503, "Server down")
   unknown = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert unknown.status_code == 503 and unknown.json()["detail"]["code"] == "charge_outcome_unknown"
-  paired.answers["charges"] = (200, {"charge_id": "c1", "replayed": True})
+  _replay_charge(paired)
   retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert retried.status_code == 200 and retried.json()["replayed"] is True
   # The replay sends the same key and exactly the price the owner confirmed.

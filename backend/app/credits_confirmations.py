@@ -15,9 +15,9 @@ asked again (the same key) is still one question, so the owner is never asked
 twice for it.
 
 Questions live in memory: they are minutes long, and a restart only means
-the app's next retry asks again. With listing-bound Pay that retry first reads
-back a charge already booked under its key, so a payment made before the
-restart is never asked for twice (``routes/credits.py``). Only the owner's
+the app's next retry must check the wallet again. In either mode it first
+reads back a charge already booked under its key, so a payment made before
+the restart is never asked for twice (``routes/credits.py``). Only the owner's
 human input answers a question (``routes/app_consent.py``), never an app or an
 agent.
 """
@@ -61,7 +61,8 @@ class Payment:
   app_id: int
   install_id: str  # private; the integer app id can be reused after purge
   app_name: str
-  key: str  # the app-scoped idempotency key, one payment's identity
+  key: str  # installation-scoped decision, even after first package assignment
+  wallet_key: str  # package or installation scope at the time of the question
   seller: str
   priced_app: str
   action: str
@@ -74,6 +75,8 @@ class Payment:
   binding: credits_client.StableListing | None = None
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
+  attempts: int = 0
+  in_flight: bool = False
 
   def matches(self, *, seller: str, priced_app: str, action: str, max_price_micro: int,
               listing_id: str | None) -> bool:
@@ -110,7 +113,7 @@ _payments: dict[str, Payment] = {}
 def _expire() -> None:
   now = time.monotonic()
   for pid, p in list(_payments.items()):
-    if now - p.at > CONFIRM_SECONDS:
+    if not p.in_flight and now - p.at > CONFIRM_SECONDS:
       del _payments[pid]
 
 
@@ -122,55 +125,76 @@ def _find(install_id: str, key: str) -> Payment | None:
   return payment
 
 
-def require(*, app_id: int, install_id: str, app_name: str, key: str, seller: str, priced_app: str,
+def _retry() -> HTTPException:
+  return HTTPException(503, {
+    "code": credits_client.CHARGE_OUTCOME_UNKNOWN,
+    "message": "Another request is resolving this payment. Retry with the same idempotency key.",
+  })
+
+
+def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key: str,
+            expected: Payment | None, seller: str, priced_app: str,
             action: str, max_price_micro: int, describe: Callable[[], Quote | dict],
             listing_id: str | None = None) -> Payment | dict:
   """Return a confirmed payment or an existing receipt, never both.
 
-  Only resolve a new quote after checking expiry under the lock. A receipt
+  A returned Payment reserves one attempt until finish(). No lock is
+  held across network calls. Only quote after checking expiry under the lock. A receipt
   means the wallet already booked the charge: no new question is needed.
   Service failures propagate to the route for permission-aware filtering.
   """
   with _lock:
     _expire()
     original = _find(install_id, key)
+    if original and (original is not expected or original.in_flight):
+      raise _retry()
     needs_quote = original is None or not original.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
       listing_id=listing_id,
     )
     if not needs_quote and original.state == CONFIRMED:
+      original.attempts += 1
+      original.in_flight = True
       return original
-    original_state = original.state if original else None
+    snapshot = (original.state, original.attempts) if original else None
   if needs_quote:
     quote = describe()
     if isinstance(quote, dict):
       return quote
     with _lock:
       payment = _find(install_id, key)
-      # Replace only after a successful quote on the same wallet. A failed
-      # lookup or a concurrent owner answer must not erase the earlier Pay.
-      if payment is None or (payment is original and payment.state == original_state):
-        if sum(p.install_id == install_id and p.state == WAITING and p is not payment
-               for p in _payments.values()) \
-            >= MAX_WAITING_PER_APP:
-          raise HTTPException(429, {
-            "code": "too_many_payments_waiting",
-            "message": "This app already has payments waiting for you. Answer those first.",
-          })
-        if payment is not None:
-          del _payments[payment.id]
-        payment = Payment(id=secrets.token_hex(8), app_id=app_id, install_id=install_id,
-                          app_name=app_name, key=key,
-                          seller=seller, priced_app=priced_app, action=action,
-                          max_price_micro=max_price_micro,
-                          description=quote.description or action,
-                          currency=quote.currency,
-                          price_micro=quote.price_micro, pairing=quote.pairing,
-                          listing_id=listing_id, binding=quote.binding)
-        _payments[payment.id] = payment
+      # A POST can start and finish while a quote is in transit, leaving
+      # state CONFIRMED both times. Never replace that Pay with a stale quote.
+      if payment is not original or (payment and (payment.state, payment.attempts) != snapshot):
+        if not payment or payment.state != WAITING:
+          raise _retry()
+        # Another quote won. Reuse its question without notifying twice.
+        raise _confirmation_required()
+      if sum(p.install_id == install_id and p.state == WAITING and p is not payment
+             for p in _payments.values()) \
+          >= MAX_WAITING_PER_APP:
+        raise HTTPException(429, {
+          "code": "too_many_payments_waiting",
+          "message": "This app already has payments waiting for you. Answer those first.",
+        })
+      if payment is not None:
+        del _payments[payment.id]
+      payment = Payment(id=secrets.token_hex(8), app_id=app_id, install_id=install_id,
+                        app_name=app_name, key=key, wallet_key=wallet_key,
+                        seller=seller, priced_app=priced_app, action=action,
+                        max_price_micro=max_price_micro,
+                        description=quote.description or action,
+                        currency=quote.currency,
+                        price_micro=quote.price_micro, pairing=quote.pairing,
+                        listing_id=listing_id, binding=quote.binding)
+      _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})
-  raise HTTPException(409, {
+  raise _confirmation_required()
+
+
+def _confirmation_required() -> HTTPException:
+  return HTTPException(409, {
     "code": "confirmation_required",
     "message": "Confirm this payment in Möbius.",
   })
@@ -183,10 +207,12 @@ def held(install_id: str, key: str) -> Payment | None:
     return _find(install_id, key)
 
 
-def forget(payment: Payment) -> None:
-  """The confirmed payment ended without a charge: the next try asks again."""
+def finish(payment: Payment, *, refused: bool) -> None:
+  """Only a definite refusal releases the owner's decision for a new quote."""
   with _lock:
-    _payments.pop(payment.id, None)
+    payment.in_flight = False
+    if refused:
+      _payments.pop(payment.id, None)
 
 
 def waiting(install_id: str) -> list[dict]:

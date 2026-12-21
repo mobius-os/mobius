@@ -117,9 +117,20 @@ Restoring from trash preserves it; purging and installing again does not.
 When a package ID is assigned to an existing installation, retries check
 the package key first and then that installation's earlier key. A matching
 payment is read back, not bought again. A pending question or already
-confirmed charge keeps its original key.
-Before a new Pay in either mode, including packaged apps, the wallet's
-by-key lookup must rule out a charge under the old numeric scope. This
+confirmed charge keeps its original key. Concurrent retries share the
+installation's decision. A charge still in progress at confirmation expiry
+or a quote overtaken by a charge can return 503 `charge_outcome_unknown`:
+retry with the same key. Disconnecting credits does not release a held
+confirmation for use with another wallet.
+When the wallet replays a charge in either mode, Möbius checks its current
+booking on the same wallet. A full or partial refund returns 409
+`charge_reversed`; an unverifiable replay returns 503 `charge_outcome_unknown`.
+
+Before a new Pay in either mode, even after restart, Möbius first looks
+for the package's booking (if packaged) and then the installation's.
+A matching, still-paid call returns its receipt without another price
+quote or question. If neither key was used, the wallet's by-key lookup
+must also rule out a charge under the old numeric scope. This
 check precedes a missing-listing or changed-price refusal. A numeric match returns
 409 `legacy_payment_unverified`, gives no receipt and starts no second payment:
 stop and check the wallet, do not rotate the key. If the lookup is unavailable

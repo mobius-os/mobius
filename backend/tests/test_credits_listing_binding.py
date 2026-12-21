@@ -738,13 +738,14 @@ def test_another_listing_under_the_same_key_is_a_new_question():
   def quote():
     return credits_confirmations.Quote("Run", 1, "usd", "pairing-1")
 
-  terms = dict(app_id=1, install_id="install-a", app_name="a", key="k", seller="", priced_app="prompts",
+  terms = dict(app_id=1, install_id="install-a", app_name="a", key="k", wallet_key="k",
+               seller="", priced_app="prompts",
                action="run", max_price_micro=5, describe=quote)
   with pytest.raises(HTTPException):
-    credits_confirmations.require(**terms, listing_id=LISTING)
+    credits_confirmations.require(**terms, expected=None, listing_id=LISTING)
   [first] = credits_confirmations.waiting("install-a")
   with pytest.raises(HTTPException):
-    credits_confirmations.require(**terms, listing_id=CY)
+    credits_confirmations.require(**terms, expected=credits_confirmations.held("install-a", "k"), listing_id=CY)
   [second] = credits_confirmations.waiting("install-a")
   assert second["id"] != first["id"]
 
@@ -952,11 +953,11 @@ def test_the_manifest_refuses_a_malformed_creator_id(target):
 # --- With the setting off ------------------------------------------------------------
 
 
-def test_without_the_setting_only_legacy_booking_check_uses_v2(client, auth, db, paired):
+def test_handle_checkout_only_uses_v2_to_check_the_installation_and_legacy_keys(client, auth, db, paired):
   assert get_settings().credits_listing_binding is False
   paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
     {"action": "run", "description": "Run", "price_micro": 400_000}]})
-  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000})
+  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False})
   app = _store_app(db, "payer", ["ana/prompts"])
   view = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
   assert view["digest"] == app_consent.request_digest(app_consent.current_rows(app))
@@ -974,7 +975,7 @@ def test_without_the_setting_only_legacy_booking_check_uses_v2(client, auth, db,
   [sent] = _calls(paired, "charges")
   assert sent["json"]["seller"] == "ana" and "listing_id" not in sent["json"]
   old = credits_client.app_scoped_key(f"app:{app.id}", legacy["idempotency_key"])
-  lookup = [("GET", f"v2/charges/by-key/{old}")]
+  lookup = [("GET", f"v2/charges/by-key/{key}") for key in (_booked_key(app), old)]
 
   def v2_calls():
     return [(c["method"], c["url"].split("/api/billing/")[1])
@@ -1170,7 +1171,7 @@ def test_confirmation_expiring_mid_retry_recovers_the_booking(
          if packaged else _booked_key(app))
   lookup = f"v2/charges/by-key/{key}"
   bound.answers[lookup] = _booking()
-  held = credits_confirmations.held(app.install_id, key)
+  held = credits_confirmations.held(app.install_id, _booked_key(app))
   expiry = held.at + credits_confirmations.CONFIRM_SECONDS
   # Live when selecting the wallet, expired when deciding whether to quote.
   clock = iter([expiry - 0.001])
@@ -1181,3 +1182,168 @@ def test_confirmation_expiring_mid_retry_recovers_the_booking(
   assert answer.json()["replayed"] is True and answer.json()["charge_id"] == CHARGE_ID
   assert bound.calls == _calls(bound, lookup) and len(bound.calls) == 1
   assert not credits_confirmations.waiting(app.install_id)
+
+
+def test_a_disconnected_retry_keeps_the_wallet_after_a_lost_answer(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _lose_the_answer(client, auth, app, headers, bound)
+  path = "/api/identity/credits/charges"
+  credits_client.unpair()
+  missing = client.post(path, json=CHARGE, headers=headers)
+  assert missing.status_code == 409 and missing.json()["detail"]["code"] == "not_paired"
+  assert not bound.calls
+  credits_client.pair(SERVICE_URL, "mbc_another_key")
+  bound.calls.clear()  # Exclude the balance check made by pair() itself.
+  retry = client.post(path, json=CHARGE, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+  assert not bound.calls and not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("status, refunded", [("reversed", 400_000), ("partially_reversed", 100_000)])
+def test_handle_replay_checks_for_refunds(client, auth, db, paired, packaged, status, refunded):
+  app = _payer(db, "payer", grants=("ana/prompts",))
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  headers = _as(db, app, "private")
+  paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  _ask_and_pay(client, auth, app, headers, NO_LISTING)
+  path = "/api/identity/credits/charges"
+  paired.answers["charges"] = httpx.ReadTimeout("answer lost")
+  assert client.post(path, json=NO_LISTING, headers=headers).status_code == 503
+  [sent] = _calls(paired, "charges")
+  key = sent["json"]["idempotency_key"]
+  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "replayed": True, "amount_micro": 400_000})
+  paired.answers[f"v2/charges/by-key/{key}"] = _booking(status=status, reversed_micro=refunded)
+  retry = client.post(path, json=NO_LISTING, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "charge_reversed"
+  assert not credits_confirmations.waiting(app.install_id)
+
+  credits_confirmations.clear()  # A restart loses the held Pay, not the booking.
+  paired.calls.clear()
+  cold = client.post(path, json=NO_LISTING, headers=headers)
+  assert cold.status_code == 409 and cold.json()["detail"]["code"] == "charge_reversed"
+  assert paired.calls == _calls(paired, f"v2/charges/by-key/{key}") and len(paired.calls) == 1
+  assert not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("booking, status, code", [
+  (_booking(), 200, None),
+  (_booking(action="other"), 409, "idempotency_conflict"),
+  ((404, {"detail": "Not Found"}), 503, "charge_outcome_unknown"),
+  (httpx.ReadTimeout("no answer"), 503, "charge_outcome_unknown"),
+])
+def test_local_handle_retry_checks_its_own_booking_before_prices(
+  client, auth, db, paired, booking, status, code,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",), store=False)
+  headers = _as(db, app, "private")
+  lookup = f"v2/charges/by-key/{_booked_key(app)}"
+  paired.answers[lookup] = booking
+  paired.calls.clear()
+  retry = client.post("/api/identity/credits/charges", json=NO_LISTING, headers=headers)
+  assert retry.status_code == status, retry.text
+  if code:
+    assert retry.json()["detail"]["code"] == code
+  else:
+    assert retry.json() == {"charge_id": CHARGE_ID, "replayed": True,
+                            "amount_micro": 400_000, "amount": "0.40"}
+  assert paired.calls == _calls(paired, lookup) and len(paired.calls) == 1
+  assert not credits_confirmations.waiting(app.install_id)
+
+
+def test_an_overlapping_quote_cannot_replace_a_completed_payment(client, auth, db, bound, monkeypatch):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  path = "/api/identity/credits/charges"
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": False})
+  describe = credits_client.listing_for_pay
+
+  def pay_after_booking_miss(*args, **kwargs):
+    assert client.post(path, json=CHARGE, headers=headers).status_code == 200
+    bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+    return describe(*args, **kwargs)
+
+  monkeypatch.setattr(credits_client, "listing_for_pay", pay_after_booking_miss)
+  changed = {**CHARGE, "max_price_micro": 499_999}
+  stale = client.post(path, json=changed, headers=headers)
+  assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
+  assert client.post(path, json=changed, headers=headers).json()["charge_id"] == CHARGE_ID
+  assert len(_calls(bound, "v2/charges")) == 1
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_overlapping_quotes_share_one_decision_during_package_assignment(
+  client, auth, db, bound, monkeypatch, cancel,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  path = "/api/identity/credits/charges"
+  describe = credits_client.listing_for_pay
+
+  def ask_as_package(*args, **kwargs):
+    monkeypatch.setattr(credits_client, "listing_for_pay", describe)
+    app.package_id = "pkg-payer"
+    db.commit()
+    question = client.post(path, json=CHARGE, headers=_as(db, app, "private"))
+    assert question.json()["detail"]["code"] == "confirmation_required"
+    [first] = credits_confirmations.waiting(app.install_id)
+    if cancel:
+      assert credits_confirmations.answer(app.install_id, first["id"], False) == "answered"
+    return describe(*args, **kwargs)
+
+  monkeypatch.setattr(credits_client, "listing_for_pay", ask_as_package)
+  local = client.post(path, json=CHARGE, headers=headers)
+  retry = client.post(path, json=CHARGE, headers=_as(db, app, "private"))
+  code = "payment_declined" if cancel else "confirmation_required"
+  assert local.json()["detail"]["code"] == retry.json()["detail"]["code"] == code
+  assert len(credits_confirmations.waiting(app.install_id)) == (0 if cancel else 1)
+  assert not _calls(bound, "v2/charges")
+
+
+def test_payment_crossing_expiry_and_package_assignment_cannot_charge_twice(
+  client, auth, db, bound, monkeypatch,
+):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+  path = "/api/identity/credits/charges"
+  bound.answers["v2/charges"] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": False})
+
+  def assign_package_during_post(method, url, **kwargs):
+    if method == "POST":
+      held = credits_confirmations.held(app.install_id, _booked_key(app))
+      held.at -= credits_confirmations.CONFIRM_SECONDS + 1
+      app.package_id = "pkg-payer"
+      db.commit()
+      retry = client.post(path, json=CHARGE, headers=_as(db, app, "private"))
+      assert retry.status_code == 503 and retry.json()["detail"]["code"] == "charge_outcome_unknown"
+      assert not credits_confirmations.waiting(app.install_id)
+    return bound(method, url, **kwargs)
+
+  monkeypatch.setattr(credits_client.httpx, "request", assign_package_during_post)
+  assert client.post(path, json=CHARGE, headers=headers).status_code == 200
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  retry = client.post(path, json=CHARGE, headers=_as(db, app, "private"))
+  assert retry.status_code == 200 and retry.json()["replayed"] is True
+  assert len(_calls(bound, "v2/charges")) == 1
+
+
+@pytest.mark.parametrize("lookup", [
+  (404, {"detail": "Not Found"}), (404, {"detail": {"code": "charge_not_found"}}),
+  _booking(seller="cy"), _booking(charge_id=CY), _booking(status=None),
+])
+def test_handle_replay_needs_a_matching_booking(paired, lookup):
+  _, pairing = credits_client.prices_for_confirmation("ana", "prompts")
+  key = credits_client.app_scoped_key("install:example", NO_LISTING["idempotency_key"])
+  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "replayed": True})
+  paired.answers[f"v2/charges/by-key/{key}"] = lookup
+  with pytest.raises(credits_client.CreditsUnavailable) as error:
+    credits_client.charge("ana", "prompts", "run", key, 400_000, buyer_app="payer", pairing=pairing)
+  assert error.value.code == "charge_outcome_unknown"
+  assert len(_calls(paired, "charges")) == 1

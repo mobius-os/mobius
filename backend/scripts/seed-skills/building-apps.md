@@ -1316,11 +1316,16 @@ charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 The key is scoped to your app, so another app's identical key never replays
 your charge. For an unpackaged app the scope is one installation. Keep
 the same key after a package ID is assigned: Möbius checks for a payment
-made by that installation before it became a package. If an old
+made by that installation before it became a package. Even after a restart,
+a matching paid call can return its receipt without a new Pay prompt,
+including when you pay by handle. If an old
 charge cannot be attributed to this installation (`legacy_payment_unverified`),
 stop and tell the owner to check the wallet. Do not retry under a new key or
 deliver paid work. A wallet without booking lookup cannot clear a new
-payment, even for a packaged app or a payment by handle.
+payment, even for a packaged app or a payment by handle. An overlapping
+retry may also answer 503 `charge_outcome_unknown`: keep the same key.
+For both handle and listing payments, a replay of a fully or partly
+refunded charge answers 409 `charge_reversed`. Do not deliver paid work.
 
 Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and

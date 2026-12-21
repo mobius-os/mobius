@@ -517,12 +517,9 @@ def prices(seller: str, app: str | None = None) -> dict:
   return _prices(seller, app, _paired())
 
 
-def prices_for_confirmation(seller: str, app: str, *, pairing: str | None = None,
-                            legacy_key: str | None = None) -> tuple[dict, str]:
+def prices_for_confirmation(seller: str, app: str, *, pairing: str | None = None) -> tuple[dict, str]:
   """Return the prices and the pairing that supplied them, from one snapshot."""
   credentials = _payment_credentials(pairing)
-  if legacy_key is not None:
-    _check_legacy_payment(credentials, legacy_key)
   return _prices(seller, app, credentials), credentials["pairing"]
 
 
@@ -548,27 +545,24 @@ def publish_price(app: str, action: str, price_micro: int,
     "price_micro": int(price_micro), "description": description, "enabled": enabled})
 
 
-def charge(seller: str, app: str, action: str, idempotency_key: str,
-           max_price_micro: int, *, payer: str, buyer_app: str, pairing: str) -> dict:
+def charge(seller: str, app: str, action: str, scoped_key: str,
+           max_price_micro: int, *, buyer_app: str, pairing: str) -> dict:
   """Pay for one call to ``seller``'s priced action from this owner's credits.
 
   ``max_price_micro`` is the price the owner confirmed; a higher current price
-  refuses with ``price_changed`` instead of charging more. ``payer`` is the
-  paying app's stable identity, which scopes its idempotency key. ``buyer_app``
+  refuses with ``price_changed`` instead of charging more. ``scoped_key`` is the
+  wallet key held with the original question. ``buyer_app``
   names that app in the owner's history, so it can say which one spent.
   ``pairing`` is the pairing that quoted that price: under any other pairing
   nothing is charged (``pairing_changed``). The credentials checked are the
   ones the charge is sent with.
   """
-  credentials = _paired()
-  if credentials["pairing"] != pairing:
-    raise CreditsUnavailable(
-      "The credits connection changed since this price was shown.",
-      status=409, code=CHARGE_PAIRING_CHANGED)
-  return _call("POST", "charges", credentials, {
+  credentials = _payment_credentials(pairing)
+  result = _call("POST", "charges", credentials, {
     "seller": seller, "app": app, "action": action,
-    "idempotency_key": app_scoped_key(payer, idempotency_key),
+    "idempotency_key": scoped_key,
     "max_price_micro": int(max_price_micro), "buyer_app": buyer_app})
+  return _checked_charge(result, credentials, scoped_key, app, action, listing_id=None, seller=seller)
 
 
 # --- Listing-bound Pay ----------------------------------------------------------
@@ -780,16 +774,23 @@ def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,
   result = _call("POST", "v2/charges", credentials, {
     "listing_id": binding.listing_id, "idempotency_key": scoped_key,
     "price_micro": int(price_micro), "buyer_app": buyer_app})
+  return _checked_charge(result, credentials, scoped_key, app, action,
+                         listing_id=binding.listing_id, seller=binding.seller)
+
+
+def _checked_charge(result: dict, credentials: dict, scoped_key: str, app: str, action: str, *,
+                    listing_id: str | None, seller: str) -> dict:
   charge_id = result.get("charge_id")
-  if (result.get("listing_id") != binding.listing_id
+  if ((listing_id is not None and result.get("listing_id") != listing_id)
       or not isinstance(result.get("replayed"), bool)
-      or not isinstance(charge_id, str) or not _UUID.fullmatch(charge_id)):
+      or not isinstance(charge_id, str) or not charge_id
+      or (listing_id is not None and not _UUID.fullmatch(charge_id))):
     raise _charge_outcome_unknown()
   if result["replayed"]:
     # POST repeats the original receipt even after a refund. Read its current
     # status under the same wallet and key, never a newly paired wallet.
-    booked = _read_booking(credentials, scoped_key, app, action, listing_id=binding.listing_id,
-                           seller=binding.seller, replay_id=charge_id)
+    booked = _read_booking(credentials, scoped_key, app, action, listing_id=listing_id,
+                           seller=seller, replay_id=charge_id)
     if booked is None:
       raise _charge_outcome_unknown()
     return booked
