@@ -2303,7 +2303,16 @@ export function createUseDocument(storage, reactProvider = null) {
         value: initialValue,
         base: null,
         version: null,
+        // Storage operation order for this document. Every refresh read and
+        // save write takes the next `opSeq` ticket when it is issued; the path
+        // lock runs them in that order. A refresh applies only while it is the
+        // latest refresh and no edit, change or later-issued save has
+        // superseded its ticket (`readFloor`). `writeTicket` marks a save
+        // whose acknowledgement is still pending.
+        opSeq: 0,
         refreshSeq: 0,
+        readFloor: 0,
+        writeTicket: null,
         chain: Promise.resolve(),
       }
       // The path/enable pair deliberately owns controller identity. A changing
@@ -2333,28 +2342,31 @@ export function createUseDocument(storage, reactProvider = null) {
     }, [])
 
     const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
-      // An edit or a real change notification supersedes any older read on this
-      // path. A read-origin subscription value is shown without this (below).
-      owner.refreshSeq += 1
+      // An edit or a real change notification supersedes every read issued so
+      // far on this path. A read-origin subscription value is shown without
+      // this (below).
+      owner.readFloor = owner.opSeq
       showValue(owner, value, status, lastError)
     }, [showValue])
 
     const refresh = React.useCallback(async () => {
       if (!enabled) return controller.value
-      const seq = ++controller.refreshSeq
+      const seq = ++controller.opSeq
+      controller.refreshSeq = seq
+      const superseded = () => seq !== controller.refreshSeq || seq <= controller.readFloor
       try {
         const loaded = storage.getWithVersion
           ? await storage.getWithVersion(path, 'json')
           : { value: await storage.get(path), version: undefined }
-        if (seq !== controller.refreshSeq) return controller.value
+        if (superseded()) return controller.value
         const next = loaded.value == null ? initialValue : loaded.value
         const reconciled = reconcileIdentity(controller.value, next, identity)
         controller.base = reconciled
         controller.version = loaded.version || null
-        setValue(controller, reconciled, 'ready', null)
+        showValue(controller, reconciled, 'ready', null)
         return reconciled
       } catch (e) {
-        if (seq !== controller.refreshSeq) throw e
+        if (superseded()) throw e
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
@@ -2363,7 +2375,7 @@ export function createUseDocument(storage, reactProvider = null) {
         }
         throw e
       }
-    }, [path, initialValue, identity, controller, enabled, onError, setValue])
+    }, [path, initialValue, identity, controller, enabled, onError, showValue])
 
     React.useEffect(() => {
       let alive = true
@@ -2386,11 +2398,17 @@ export function createUseDocument(storage, reactProvider = null) {
         // the path lock before any refresh still pending here, so they must not
         // cancel it. Untagged deliveries (older hosts) are treated as changes.
         if (info && info.origin === 'read') showValue(controller, value, 'ready', null)
-        else setValue(controller, value, 'ready', null)
+        else if (controller.writeTicket != null) {
+          // While this document's save is in flight, a change is that save's
+          // own echo or is ordered around it on the path lock. It supersedes
+          // reads issued before the save, never a refresh queued behind it.
+          controller.readFloor = Math.max(controller.readFloor, controller.writeTicket)
+          showValue(controller, value, 'ready', null)
+        } else setValue(controller, value, 'ready', null)
       })
       return () => {
         alive = false
-        controller.refreshSeq += 1
+        controller.readFloor = controller.opSeq
         if (unsub) unsub()
       }
     }, [path, initialValue, identity, controller, enabled, refresh, setValue, showValue])
@@ -2422,6 +2440,12 @@ export function createUseDocument(storage, reactProvider = null) {
           const conflictContext = typeof makeConflictContext === 'function'
             ? makeConflictContext({ base, mine, theirs, merged: reconciled, path })
             : makeConflictContext
+          // The write takes its place in storage order when it is issued. Reads
+          // issued before it observe the document before this save, so they are
+          // superseded now. A refresh issued after it reads behind it on the path
+          // lock; the acknowledgement below must not discard that newer read.
+          controller.writeTicket = ++controller.opSeq
+          controller.readFloor = controller.writeTicket
           try {
             const result = await storage.durableWrite(path, reconciled, {
               kind: 'json',
@@ -2429,11 +2453,13 @@ export function createUseDocument(storage, reactProvider = null) {
               ...(mode === 'cas' && !version ? { ifNoneMatch: true } : {}),
               ...(conflictContext === undefined ? {} : { conflictContext }),
             })
+            controller.writeTicket = null
             controller.base = reconciled
             controller.version = result.version || version || null
-            setValue(controller, reconciled, result.durability === 'queued' ? 'saving' : 'ready', null)
+            showValue(controller, reconciled, result.durability === 'queued' ? 'saving' : 'ready', null)
             return result
           } catch (e) {
+            controller.writeTicket = null
             if (e && e.code === 'conflict' && mode === 'cas' && attempt < maxRetries) {
               attempt += 1
               continue
@@ -2451,7 +2477,7 @@ export function createUseDocument(storage, reactProvider = null) {
       const next = controller.chain.then(run, run)
       controller.chain = next.then(() => {}, () => {})
       return next
-    }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue])
+    }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue, showValue])
 
     const setDoc = React.useCallback((next) => update(() => next), [update])
 

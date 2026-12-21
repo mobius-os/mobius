@@ -1921,7 +1921,10 @@ function createUseDocument(storage, reactProvider = null) {
 				value: initialValue,
 				base: null,
 				version: null,
+				opSeq: 0,
 				refreshSeq: 0,
+				readFloor: 0,
+				writeTicket: null,
 				chain: Promise.resolve()
 			};
 		}, [path, enabled]);
@@ -1948,26 +1951,28 @@ function createUseDocument(storage, reactProvider = null) {
 			} : previous);
 		}, []);
 		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
-			owner.refreshSeq += 1;
+			owner.readFloor = owner.opSeq;
 			showValue(owner, value, status, lastError);
 		}, [showValue]);
 		const refresh = React.useCallback(async () => {
 			if (!enabled) return controller.value;
-			const seq = ++controller.refreshSeq;
+			const seq = ++controller.opSeq;
+			controller.refreshSeq = seq;
+			const superseded = () => seq !== controller.refreshSeq || seq <= controller.readFloor;
 			try {
 				const loaded = storage.getWithVersion ? await storage.getWithVersion(path, "json") : {
 					value: await storage.get(path),
 					version: void 0
 				};
-				if (seq !== controller.refreshSeq) return controller.value;
+				if (superseded()) return controller.value;
 				const next = loaded.value == null ? initialValue : loaded.value;
 				const reconciled = reconcileIdentity(controller.value, next, identity);
 				controller.base = reconciled;
 				controller.version = loaded.version || null;
-				setValue(controller, reconciled, "ready", null);
+				showValue(controller, reconciled, "ready", null);
 				return reconciled;
 			} catch (e) {
-				if (seq !== controller.refreshSeq) throw e;
+				if (superseded()) throw e;
 				setState((previous) => previous.controller === controller ? {
 					controller,
 					value: controller.value,
@@ -1987,7 +1992,7 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			showValue
 		]);
 		React.useEffect(() => {
 			let alive = true;
@@ -2005,11 +2010,14 @@ function createUseDocument(storage, reactProvider = null) {
 				const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity);
 				controller.base = value;
 				if (info && info.origin === "read") showValue(controller, value, "ready", null);
-				else setValue(controller, value, "ready", null);
+				else if (controller.writeTicket != null) {
+					controller.readFloor = Math.max(controller.readFloor, controller.writeTicket);
+					showValue(controller, value, "ready", null);
+				} else setValue(controller, value, "ready", null);
 			});
 			return () => {
 				alive = false;
-				controller.refreshSeq += 1;
+				controller.readFloor = controller.opSeq;
 				if (unsub) unsub();
 			};
 		}, [
@@ -2048,6 +2056,8 @@ function createUseDocument(storage, reactProvider = null) {
 						merged: reconciled,
 						path
 					}) : makeConflictContext;
+					controller.writeTicket = ++controller.opSeq;
+					controller.readFloor = controller.writeTicket;
 					try {
 						const result = await storage.durableWrite(path, reconciled, {
 							kind: "json",
@@ -2055,11 +2065,13 @@ function createUseDocument(storage, reactProvider = null) {
 							...mode === "cas" && !version ? { ifNoneMatch: true } : {},
 							...conflictContext === void 0 ? {} : { conflictContext }
 						});
+						controller.writeTicket = null;
 						controller.base = reconciled;
 						controller.version = result.version || version || null;
-						setValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
+						showValue(controller, reconciled, result.durability === "queued" ? "saving" : "ready", null);
 						return result;
 					} catch (e) {
+						controller.writeTicket = null;
 						if (e && e.code === "conflict" && mode === "cas" && attempt < maxRetries) {
 							attempt += 1;
 							continue;
@@ -2092,7 +2104,8 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			onError,
-			setValue
+			setValue,
+			showValue
 		]);
 		const setDoc = React.useCallback((next) => update(() => next), [update]);
 		const visibleState = state.controller === controller ? state : {

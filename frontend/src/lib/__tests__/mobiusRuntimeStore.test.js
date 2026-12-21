@@ -1933,6 +1933,115 @@ test('useDocument lets only change deliveries cancel a pending refresh', async t
   }
 })
 
+// Hold the response of the next PUT to `path`. The server applies the write at
+// call time; only the acknowledgement waits, like a save still in transit.
+function holdNextWrite(path) {
+  const inner = globalThis.fetch
+  let release = null
+  globalThis.fetch = (url, init = {}) => {
+    const response = inner(url, init)
+    if (release || init.method !== 'PUT' || !String(url).endsWith(`/${path}`)) return response
+    return new Promise((resolve) => { release = () => resolve(response) })
+  }
+  return {
+    get held() { return release != null },
+    release() { release() },
+  }
+}
+
+test('useDocument keeps a refresh queued behind its own pending save', async t => {
+  const { server } = freshEnv()
+  globalThis.indexedDB = {
+    open() { throw new DOMException('denied', 'SecurityError') },
+  }
+  server.seed('acked.json', { n: 'A' })
+  const s = await newStorage()
+  const doc = await renderUseDocument(s, 'acked.json', { initial: null })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().value?.n === 'A')
+  const write = holdNextWrite('acked.json')
+  const saving = doc.handle.set({ n: 'B' })
+  await waitFor(() => write.held)
+  // Another writer stores C after B. The refresh reads behind the save on the
+  // path lock, so it observes C and must survive the save's acknowledgement
+  // (and the save's own change notification).
+  server.seed('acked.json', { n: 'C' })
+  const explicit = doc.handle.refresh()
+  write.release()
+  await saving
+  assert.deepEqual(await explicit, { n: 'C' })
+  const latest = await s.getWithVersion('acked.json')
+  assert.deepEqual(latest.value, { n: 'C' })
+  assert.deepEqual(doc.state().value, { n: 'C' })
+  assert.deepEqual(doc.state().controller.base, { n: 'C' })
+  assert.equal(doc.state().controller.version, latest.version)
+  assert.equal(doc.state().status, 'ready')
+})
+
+test('useDocument keeps a bridged refresh queued behind a pending save and its echo', async t => {
+  freshEnv()
+  let notify
+  let acknowledge
+  const acked = new Promise(resolve => { acknowledge = resolve })
+  let reads = 0
+  let writing = false
+  // Models the frame bridge: the save's change echo arrives just before its
+  // acknowledgement, and a read issued after the write runs behind both.
+  const doc = await renderUseDocument({
+    getWithVersion: async () => {
+      reads += 1
+      if (reads <= 2) return { value: 1, version: '1' }
+      await acked
+      return { value: 3, version: '3' }
+    },
+    subscribe: (_, fn) => { notify = fn; return () => {} },
+    durableWrite: async (_, value) => {
+      writing = true
+      await acked
+      notify(value, { origin: 'change' })
+      return { durability: 'synced', version: '2' }
+    },
+  }, 'bridged.json', { initial: 0 })
+  t.after(doc.cleanup)
+  const saving = doc.handle.set(2)
+  await waitFor(() => writing)
+  const explicit = doc.handle.refresh()
+  acknowledge()
+  await saving
+  assert.equal(await explicit, 3)
+  assert.equal(doc.state().value, 3)
+  assert.equal(doc.state().controller.version, '3')
+})
+
+test('useDocument still drops a refresh that reads before the save is written', async t => {
+  freshEnv()
+  let reads = 0
+  let releaseCasRead
+  let releaseRefresh
+  const doc = await renderUseDocument({
+    getWithVersion: () => {
+      reads += 1
+      if (reads === 1) return { value: 1, version: '1' }
+      if (reads === 2) return new Promise(resolve => { releaseCasRead = resolve })
+      return new Promise(resolve => { releaseRefresh = resolve })
+    },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: '2' }),
+  }, 'before-save.json', { initial: 0 })
+  t.after(doc.cleanup)
+  // The edit is applied and its version read is pending. A refresh issued now
+  // is ordered before the save's write, so it reads the pre-save document.
+  const saving = doc.handle.set(2)
+  await waitFor(() => reads === 2)
+  const explicit = doc.handle.refresh()
+  releaseCasRead({ value: 1, version: '1' })
+  await saving
+  releaseRefresh({ value: 1, version: '1' })
+  assert.equal(await explicit, 2)
+  assert.equal(doc.state().value, 2)
+  assert.equal(doc.state().controller.version, '2')
+})
+
 test('useDocument keeps a finished save when an earlier refresh rejects', async t => {
   freshEnv()
   let reads = 0
