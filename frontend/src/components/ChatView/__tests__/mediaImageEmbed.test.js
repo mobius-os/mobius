@@ -38,8 +38,8 @@ import { createSsrRenderServer } from '../../../lib/__tests__/ssrRenderServer.mj
 
 test('only same-origin plain chat media image links enter the authenticated viewer', () => {
   const origin = 'https://mobius.example.com'
-  const path = '/api/chats/d7fb94ab-0614-4c65-98ff-65ffa30483d1/media/generated-ea85ca232e98468d.png'
-  const expected = { chatId: 'd7fb94ab-0614-4c65-98ff-65ffa30483d1', path }
+  const path = '/api/chats/00000000-0000-4000-8000-000000000001/media/generated-example.png'
+  const expected = { chatId: '00000000-0000-4000-8000-000000000001', path }
   assert.deepEqual(privateChatImageLink(path, origin), expected)
   assert.deepEqual(privateChatImageLink(`${origin}${path}`, origin), expected)
   for (const ext of ['jpg', 'JPEG', 'webp', 'gif']) {

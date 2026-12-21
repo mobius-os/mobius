@@ -113,6 +113,21 @@ test('an inline image whose token is being refreshed yields to a preview opened 
   assert.deepEqual(viewers(), ['/attachment.png'])
 })
 
+test('clicking an inline image twice while its token refreshes still opens its viewer once', async t => {
+  const tokens = gatedMediaTokens(t)
+  const clock = { now: 12_000_000 }
+  t.mock.method(Date, 'now', () => clock.now)
+  const chat = 'double-click-chat'
+  const view = mount(h(ExpandableImage, { href: media(chat, 'shot.png'), alt: 'Shot' }))
+  await tokens.release()
+  clock.now += 16 * 60 * 1000
+  const image = view.container.querySelector('button')
+  fire(image, 'onClick', leftClick)
+  fire(image, 'onClick', leftClick)
+  await tokens.release()
+  assert.deepEqual(viewers(), [`${media(chat, 'shot.png')}?token=T1`])
+})
+
 test('an image used as a link label is part of the link, so one click opens one viewer', async t => {
   const tokens = gatedMediaTokens(t)
   const chat = 'linked-thumb-chat'

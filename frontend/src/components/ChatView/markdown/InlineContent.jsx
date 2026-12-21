@@ -408,6 +408,8 @@ export function ExpandableImage({
   // A token refresh can outlast another open in this pane; a superseded open
   // retires its Back entry instead of presenting a second viewer.
   function openInlineViewer() {
+    // A second click while this viewer is already opening is the same open.
+    if (open) return
     const isCurrent = claimViewer()
     historyDismiss.open()
     setOpen(true)
