@@ -25,7 +25,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { IDBFactory } from 'fake-indexeddb'
-import { freshEnv, recordSubscription, waitFor } from './mobiusRuntimeHarness.mjs'
+import { freshEnv, recordSubscription, tick, waitFor } from './mobiusRuntimeHarness.mjs'
 
 // makeStorage is imported lazily inside each test AFTER freshEnv() installs the
 // browser globals it reads at construction time. A top-level import would run
@@ -371,46 +371,128 @@ test('a nested create updates every previously complete ancestor snapshot', asyn
   assert.deepEqual(parent.entries.map((entry) => [entry.name, entry.type]), [['child', 'directory']])
 })
 
+// Hold chosen directory-listing responses after the server has produced them,
+// so a test controls the order in which overlapping walks reach the cache.
+function holdListings(t, held) {
+  const original = globalThis.fetch
+  const gates = new Map(held.map((index) => [index, {
+    captured: Promise.withResolvers(),
+    release: Promise.withResolvers(),
+    returned: Promise.withResolvers(),
+  }]))
+  let calls = 0
+  globalThis.fetch = async (url, opts) => {
+    const result = await original(url, opts)
+    if (String(url).includes('/apps-list/')) {
+      const gate = gates.get(calls++)
+      if (gate) {
+        gate.captured.resolve()
+        await gate.release.promise
+        gate.returned.resolve()
+      }
+    }
+    return result
+  }
+  t.after(() => {
+    globalThis.fetch = original
+    for (const gate of gates.values()) gate.release.resolve()
+  })
+  return gates
+}
+
+// Give an unordered walk time to commit, without depending on whether the
+// runtime makes it wait for an earlier walk of the same directory.
+const settleOrPause = (promise) => Promise.race([promise, tick(50)])
+
 for (const newerFirst of [true, false]) {
   test('overlapping listings keep the newer offline snapshot: newer first = ' + newerFirst, async t => {
     const { server } = freshEnv()
     const s = await newStorage()
-    const original = globalThis.fetch
-    const gates = [0, 1].map(() => ({
-      captured: Promise.withResolvers(), release: Promise.withResolvers(),
-    }))
-    let calls = 0
-    globalThis.fetch = async (url, opts) => {
-      const result = await original(url, opts)
-      if (String(url).includes('/apps-list/') && calls < gates.length) {
-        const gate = gates[calls++]
-        gate.captured.resolve()
-        await gate.release.promise
-      }
-      return result
-    }
-    t.after(() => {
-      globalThis.fetch = original
-      for (const gate of gates) gate.release.resolve()
-    })
+    const gates = holdListings(t, [0, 1])
 
     const list = () => s.listWithStatus('records', { includeContent: true })
     server.seed('records/a.json', { n: 1 })
     const older = list()
-    await gates[0].captured.promise
+    await gates.get(0).captured.promise
     server.seed('records/a.json', { n: 2 })
     server.seed('records/b.json', { n: 3 })
     const newer = list()
-    await gates[1].captured.promise
+    await gates.get(1).captured.promise
     const reads = [older, newer]
     for (const i of newerFirst ? [1, 0] : [0, 1]) {
-      gates[i].release.resolve()
-      await reads[i]
+      gates.get(i).release.resolve()
+      await gates.get(i).returned.promise
+      await settleOrPause(reads[i])
     }
+    const [olderResult, newerResult] = await Promise.all(reads)
+    // Each online call still returns the response it requested.
+    assert.deepEqual(olderResult.entries.map(e => e.content), [{ n: 1 }])
+    assert.deepEqual(newerResult.entries.map(e => e.content), [{ n: 2 }, { n: 3 }])
     server.setOnline(false)
     const offline = await list()
     assert.equal(offline.complete, true)
     assert.deepEqual(offline.entries.map(e => e.content), [{ n: 2 }, { n: 3 }])
+  })
+}
+
+test('a later metadata listing keeps the bodies of an earlier content listing', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const gates = holdListings(t, [0])
+  server.seed('records/a.json', { n: 1 })
+  const withContent = s.listWithStatus('records', { includeContent: true })
+  await gates.get(0).captured.promise
+  const metadataOnly = s.listWithStatus('records')
+  await settleOrPause(metadataOnly)
+  gates.get(0).release.resolve()
+
+  const online = await withContent
+  assert.equal(online.complete, true)
+  assert.equal(online.source, 'server')
+  assert.deepEqual(online.entries.map(e => e.content), [{ n: 1 }])
+  assert.deepEqual((await metadataOnly).entries.map(e => e.name), ['a.json'])
+  server.setOnline(false)
+  assert.deepEqual(await s.get('records/a.json'), { n: 1 })
+  const offline = await s.listWithStatus('records', { includeContent: true })
+  assert.equal(offline.complete, true)
+  assert.deepEqual(offline.entries.map(e => e.content), [{ n: 1 }])
+})
+
+for (const overlap of [true, false]) {
+  test('a delayed listing cannot replace a newer background read: overlapping walks = ' + overlap, async t => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const path = 'records/a.json'
+    const gates = holdListings(t, overlap ? [0, 1] : [1])
+    const list = () => s.listWithStatus('records', { includeContent: true })
+    const reads = () => server.log.filter(r => r.method === 'GET' && r.url.endsWith(path)).length
+
+    server.seed(path, { n: 1 })
+    const first = list()
+    if (overlap) await gates.get(0).captured.promise
+    else await first
+    server.seed(path, { n: 2 })
+    const delayed = list()
+    await gates.get(1).captured.promise
+    if (overlap) {
+      gates.get(0).release.resolve()
+      await first
+    }
+    // The server returns to the first value under a new version. A cache-first
+    // read revalidates it in the background before the delayed walk lands.
+    server.seed(path, { n: 1 })
+    assert.deepEqual(await s.get(path), { n: 1 })
+    await waitFor(() => reads() === 1)
+    gates.get(1).release.resolve()
+    await delayed
+
+    const current = await server.fetch('/api/storage/apps/1/' + path, {
+      headers: { 'X-Mobius-Version': '1' },
+    })
+    server.setOnline(false)
+    const cached = await s.getWithVersion(path)
+    assert.deepEqual(cached.value, { n: 1 })
+    assert.equal(cached.version, current.headers.get('ETag'))
   })
 }
 
@@ -1563,6 +1645,24 @@ for (const read of ['versioned read', 'background revalidation']) {
     assert.equal(cached.version, null)
   })
 }
+
+test('background revalidation drops the version of a deleted JSON null', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'empty.json'
+  server.seed(path, null)
+  const held = await s.getWithVersion(path)
+  assert.equal(held.value, null)
+  assert.ok(held.version)
+  await server.fetch('/api/storage/apps/1/' + path, { method: 'DELETE' })
+  // The decoded value is null both before and after the deletion.
+  assert.equal(await s.get(path), null)
+  await waitFor(() => server.log.filter(r => r.method === 'GET' && r.url.endsWith(path)).length === 2)
+  server.setOnline(false)
+  const cached = await s.getWithVersion(path)
+  assert.equal(cached.value, null)
+  assert.equal(cached.version, null)
+})
 
 test('a changed listing body cannot inherit the prior offline version', async () => {
   const { server } = freshEnv()

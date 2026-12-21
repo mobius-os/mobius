@@ -652,14 +652,6 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       const request = store.get(key)
       request.onsuccess = () => {
         const current = request.result
-        // A later walk of the same directory has already committed.
-        // Fall back to its snapshot, without writing the older bodies.
-        if (belongsToInstance(current)
-            && current.walk?.runtimeId === requestMarker.runtimeId
-            && current.walk.seq > requestMarker.seq) {
-          box.value = false
-          return
-        }
         const byName = new Map(snapshot.map((entry) => [entry.name, entry]))
         const retained = []
         if (belongsToInstance(current) && Array.isArray(current.mutations)) {
@@ -678,7 +670,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         const merged = [...byName.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
         store.put({
           key, prefix, appId, appInstanceId,
-          entries: merged, complete: true, mutations: retained, walk: requestMarker, updatedAt: Date.now(),
+          entries: merged, complete: true, mutations: retained, updatedAt: Date.now(),
         })
         box.value = merged
       }
@@ -795,6 +787,27 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       if (serverVersion !== undefined) { put(null); return }
       const existing = store.get(cacheKey(path))
       existing.onsuccess = () => put(existing.result || null)
+    })
+  }
+
+  // A background point read observed the cached value unchanged. It is newer
+  // than any listing still in flight, so advance the nonce and drop listing
+  // provenance with the version: a delayed walk then cannot replace it. A
+  // missing version (404 or no ETag) clears the stale one.
+  function cacheRefreshVersion(path, expectedVer, serverVersion) {
+    if (expectedVer == null) return Promise.resolve(false)
+    return withStore(CACHE_STORE, 'readwrite', (store, box) => {
+      box.value = false
+      const get = store.get(cacheKey(path))
+      get.onsuccess = () => {
+        const current = get.result
+        if (!current || current.ver !== expectedVer) return
+        store.put({
+          ...current, ver: nextVer(), walk: null,
+          serverVersion: serverVersion || null, ts: Date.now(),
+        })
+        box.value = true
+      }
     })
   }
 
@@ -1525,6 +1538,20 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     return (await listCacheRecords()).filter((record) => record.present)
   }
 
+  // Per-directory FIFO of listing walks, taken synchronously with the walk's
+  // sequence number. `ready` settles once every earlier walk of the same
+  // directory has released; the caller must always call `release()`.
+  const listingTurns = new Map()
+  function takeListingTurn(prefix) {
+    const ready = listingTurns.get(prefix) || Promise.resolve()
+    let release
+    const done = new Promise((resolve) => { release = resolve })
+    const tail = ready.then(() => done)
+    listingTurns.set(prefix, tail)
+    tail.then(() => { if (listingTurns.get(prefix) === tail) listingTurns.delete(prefix) })
+    return { ready, release }
+  }
+
   // Enumerate the immediate children of a stored directory. A successful server
   // walk is persisted as one COMPLETE last-known snapshot. Offline, that
   // snapshot is the membership source and the per-path cache supplies bodies;
@@ -1581,80 +1608,88 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       seq: ++listingMutationSeq,
       at: Date.now(),
     }
-    const cacheVersionsAtStart = new Map(
-      (await listCacheRecords()).map((record) => [record.path, record.ver ?? null]),
-    )
-    let server = await listServer(norm, options)
+    // Walks of one directory apply their results in start order. The network
+    // requests still overlap, but a later walk always commits after an
+    // earlier one, so neither can discard the other's response or bodies.
+    const turn = takeListingTurn(norm)
     let complete = false
     let source = 'derived'
     let updatedAt = null
-    const pendingOps = server === null ? [] : await listOps()
-    // false means superseded; null means cache persistence failed and the
-    // app should still receive the successful online result.
-    const stored = server === null ? null
-      : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null)
-    if (stored === false) server = null
-    if (server !== null) {
-      for (const e of server) byName.set(e.name, e)
-      complete = true
-      source = 'server'
-      updatedAt = Date.now()
-      if (stored) {
-        const authoritative = new Map(byName)
-        byName.clear()
-        for (const entry of stored) {
-          byName.set(entry.name, authoritative.get(entry.name) || entry)
+    try {
+      const cacheVersionsAtStart = new Map(
+        (await listCacheRecords()).map((record) => [record.path, record.ver ?? null]),
+      )
+      const server = await listServer(norm, options)
+      await turn.ready
+      const pendingOps = server === null ? [] : await listOps()
+      // Cache persistence must never turn a successful online listing into an
+      // app-visible failure (private browsing/storage pressure can reject IDB).
+      const stored = server === null ? null
+        : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null)
+      if (server !== null) {
+        for (const e of server) byName.set(e.name, e)
+        complete = true
+        source = 'server'
+        updatedAt = Date.now()
+        if (stored) {
+          const authoritative = new Map(byName)
+          byName.clear()
+          for (const entry of stored) {
+            byName.set(entry.name, authoritative.get(entry.name) || entry)
+          }
         }
+        const pendingPaths = new Set(pendingOps.map((op) => op.path))
+        const contentEntries = server.filter((entry) => (
+          Object.prototype.hasOwnProperty.call(entry, 'content')
+          && entry.type === 'file'
+          && !pendingPaths.has(entry.path)
+        ))
+        // A large collection can contain hundreds of records. Bound concurrent
+        // IDB transactions rather than opening one transaction per record at
+        // once; failures are best-effort because the online result is already
+        // authoritative and must still be returned.
+        for (let offset = 0; offset < contentEntries.length; offset += LIST_CACHE_WRITE_CONCURRENCY) {
+          const batch = contentEntries.slice(offset, offset + LIST_CACHE_WRITE_CONCURRENCY)
+          await Promise.all(batch.map(async (entry) => {
+            await withPathLock(entry.path, async () => {
+              if (pendingPaths.has(entry.path)) return
+              const current = await cacheGet(entry.path)
+              // An earlier walk of this directory applies after we start.
+              // Only supersede that walk, never an intervening local write,
+              // deletion or point read.
+              const fromOlderWalk = current?.walk?.runtimeId === requestMarker.runtimeId
+                && current.walk.seq < requestMarker.seq
+              if (!fromOlderWalk && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return
+              await cachePut(
+                entry.path,
+                entry.content,
+                'json',
+                entry.mime_type || 'application/json',
+                nextVer(),
+                // Listings have no per-file version. Keep one only if the
+                // cached JSON still describes this exact value.
+                current?.kind === 'json' && sameJson(current.data, entry.content)
+                  ? current.serverVersion ?? null : null,
+                requestMarker,
+              )
+            }).catch(() => {})
+          }))
+        }
+      } else {
+        const snapshot = await listingGet(norm)
+        if (snapshot && Array.isArray(snapshot.entries)) {
+          for (const entry of snapshot.entries) byName.set(entry.name, entry)
+          complete = snapshot.complete !== false
+          source = complete ? 'cache' : 'derived'
+          updatedAt = snapshot.updatedAt || null
+        }
+        // With a complete snapshot, cached values may enrich known members but
+        // cannot invent siblings which the authoritative walk did not contain.
+        // Without one, preserve the old useful partial fallback and label it.
+        for (const c of await listCachePresent()) addDerived(c.path, c, !complete)
       }
-      const pendingPaths = new Set(pendingOps.map((op) => op.path))
-      const contentEntries = server.filter((entry) => (
-        Object.prototype.hasOwnProperty.call(entry, 'content')
-        && entry.type === 'file'
-        && !pendingPaths.has(entry.path)
-      ))
-      // A large collection can contain hundreds of records. Bound concurrent
-      // IDB transactions rather than opening one transaction per record at
-      // once; failures are best-effort because the online result is already
-      // authoritative and must still be returned.
-      for (let offset = 0; offset < contentEntries.length; offset += LIST_CACHE_WRITE_CONCURRENCY) {
-        const batch = contentEntries.slice(offset, offset + LIST_CACHE_WRITE_CONCURRENCY)
-        await Promise.all(batch.map(async (entry) => {
-          await withPathLock(entry.path, async () => {
-            if (pendingPaths.has(entry.path)) return
-            const current = await cacheGet(entry.path)
-            // An earlier walk can finish memoizing this path after we start.
-            // Only supersede that walk, never an intervening local write,
-            // deletion, versioned read or later walk.
-            const fromOlderWalk = current?.walk?.runtimeId === requestMarker.runtimeId
-              && current.walk.seq < requestMarker.seq
-            if (!fromOlderWalk && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return
-            await cachePut(
-              entry.path,
-              entry.content,
-              'json',
-              entry.mime_type || 'application/json',
-              nextVer(),
-              // Listings have no per-file version. Keep one only if the
-              // cached JSON still describes this exact value.
-              current?.kind === 'json' && sameJson(current.data, entry.content)
-                ? current.serverVersion ?? null : null,
-              requestMarker,
-            )
-          }).catch(() => {})
-        }))
-      }
-    } else {
-      const snapshot = await listingGet(norm)
-      if (snapshot && Array.isArray(snapshot.entries)) {
-        for (const entry of snapshot.entries) byName.set(entry.name, entry)
-        complete = snapshot.complete !== false
-        source = complete ? 'cache' : 'derived'
-        updatedAt = snapshot.updatedAt || null
-      }
-      // With a complete snapshot, cached values may enrich known members but
-      // cannot invent siblings which the authoritative walk did not contain.
-      // Without one, preserve the old useful partial fallback and label it.
-      for (const c of await listCachePresent()) addDerived(c.path, c, !complete)
+    } finally {
+      turn.release()
     }
 
     // Overlay state-changing storage ops from the user-data outbox (those
@@ -1755,7 +1790,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       if ((await listOps()).some((op) => op.path === path)) return
       const prev = await cacheGet(path)
       if (prev && sameJson(prev.data, data)) {
-        await cacheConfirmVersion(path, prev.ver, version)
+        await cacheRefreshVersion(path, prev.ver, version)
         return
       }
       await cachePut(

@@ -672,10 +672,6 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			const request = store.get(key);
 			request.onsuccess = () => {
 				const current = request.result;
-				if (belongsToInstance(current) && current.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq > requestMarker.seq) {
-					box.value = false;
-					return;
-				}
 				const byName = new Map(snapshot.map((entry) => [entry.name, entry]));
 				const retained = [];
 				if (belongsToInstance(current) && Array.isArray(current.mutations)) for (const mutation of current.mutations) {
@@ -696,7 +692,6 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 					entries: merged,
 					complete: true,
 					mutations: retained,
-					walk: requestMarker,
 					updatedAt: Date.now()
 				});
 				box.value = merged;
@@ -802,6 +797,25 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			}
 			const existing = store.get(cacheKey(path));
 			existing.onsuccess = () => put(existing.result || null);
+		});
+	}
+	function cacheRefreshVersion(path, expectedVer, serverVersion) {
+		if (expectedVer == null) return Promise.resolve(false);
+		return withStore(CACHE_STORE, "readwrite", (store, box) => {
+			box.value = false;
+			const get = store.get(cacheKey(path));
+			get.onsuccess = () => {
+				const current = get.result;
+				if (!current || current.ver !== expectedVer) return;
+				store.put({
+					...current,
+					ver: nextVer(),
+					walk: null,
+					serverVersion: serverVersion || null,
+					ts: Date.now()
+				});
+				box.value = true;
+			};
 		});
 	}
 	function cacheConfirmVersion(path, expectedVer, serverVersion) {
@@ -1302,6 +1316,23 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 	async function listCachePresent() {
 		return (await listCacheRecords()).filter((record) => record.present);
 	}
+	const listingTurns = /* @__PURE__ */ new Map();
+	function takeListingTurn(prefix) {
+		const ready = listingTurns.get(prefix) || Promise.resolve();
+		let release;
+		const done = new Promise((resolve) => {
+			release = resolve;
+		});
+		const tail = ready.then(() => done);
+		listingTurns.set(prefix, tail);
+		tail.then(() => {
+			if (listingTurns.get(prefix) === tail) listingTurns.delete(prefix);
+		});
+		return {
+			ready,
+			release
+		};
+	}
 	async function listWithStatusInner(prefix, options = {}) {
 		const norm = (prefix || "").replace(/^\/+|\/+$/g, "");
 		const base = norm ? norm + "/" : "";
@@ -1343,46 +1374,51 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			seq: ++listingMutationSeq,
 			at: Date.now()
 		};
-		const cacheVersionsAtStart = new Map((await listCacheRecords()).map((record) => [record.path, record.ver ?? null]));
-		let server = await listServer(norm, options);
+		const turn = takeListingTurn(norm);
 		let complete = false;
 		let source = "derived";
 		let updatedAt = null;
-		const pendingOps = server === null ? [] : await listOps();
-		const stored = server === null ? null : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
-		if (stored === false) server = null;
-		if (server !== null) {
-			for (const e of server) byName.set(e.name, e);
-			complete = true;
-			source = "server";
-			updatedAt = Date.now();
-			if (stored) {
-				const authoritative = new Map(byName);
-				byName.clear();
-				for (const entry of stored) byName.set(entry.name, authoritative.get(entry.name) || entry);
+		try {
+			const cacheVersionsAtStart = new Map((await listCacheRecords()).map((record) => [record.path, record.ver ?? null]));
+			const server = await listServer(norm, options);
+			await turn.ready;
+			const pendingOps = server === null ? [] : await listOps();
+			const stored = server === null ? null : await listingPut(norm, server, requestMarker, pendingOps).catch(() => null);
+			if (server !== null) {
+				for (const e of server) byName.set(e.name, e);
+				complete = true;
+				source = "server";
+				updatedAt = Date.now();
+				if (stored) {
+					const authoritative = new Map(byName);
+					byName.clear();
+					for (const entry of stored) byName.set(entry.name, authoritative.get(entry.name) || entry);
+				}
+				const pendingPaths = new Set(pendingOps.map((op) => op.path));
+				const contentEntries = server.filter((entry) => Object.prototype.hasOwnProperty.call(entry, "content") && entry.type === "file" && !pendingPaths.has(entry.path));
+				for (let offset = 0; offset < contentEntries.length; offset += LIST_CACHE_WRITE_CONCURRENCY) {
+					const batch = contentEntries.slice(offset, offset + LIST_CACHE_WRITE_CONCURRENCY);
+					await Promise.all(batch.map(async (entry) => {
+						await withPathLock(entry.path, async () => {
+							if (pendingPaths.has(entry.path)) return;
+							const current = await cacheGet(entry.path);
+							if (!(current?.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq < requestMarker.seq) && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
+							await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json", nextVer(), current?.kind === "json" && sameJson(current.data, entry.content) ? current.serverVersion ?? null : null, requestMarker);
+						}).catch(() => {});
+					}));
+				}
+			} else {
+				const snapshot = await listingGet(norm);
+				if (snapshot && Array.isArray(snapshot.entries)) {
+					for (const entry of snapshot.entries) byName.set(entry.name, entry);
+					complete = snapshot.complete !== false;
+					source = complete ? "cache" : "derived";
+					updatedAt = snapshot.updatedAt || null;
+				}
+				for (const c of await listCachePresent()) addDerived(c.path, c, !complete);
 			}
-			const pendingPaths = new Set(pendingOps.map((op) => op.path));
-			const contentEntries = server.filter((entry) => Object.prototype.hasOwnProperty.call(entry, "content") && entry.type === "file" && !pendingPaths.has(entry.path));
-			for (let offset = 0; offset < contentEntries.length; offset += LIST_CACHE_WRITE_CONCURRENCY) {
-				const batch = contentEntries.slice(offset, offset + LIST_CACHE_WRITE_CONCURRENCY);
-				await Promise.all(batch.map(async (entry) => {
-					await withPathLock(entry.path, async () => {
-						if (pendingPaths.has(entry.path)) return;
-						const current = await cacheGet(entry.path);
-						if (!(current?.walk?.runtimeId === requestMarker.runtimeId && current.walk.seq < requestMarker.seq) && (current?.ver ?? null) !== (cacheVersionsAtStart.get(entry.path) ?? null)) return;
-						await cachePut(entry.path, entry.content, "json", entry.mime_type || "application/json", nextVer(), current?.kind === "json" && sameJson(current.data, entry.content) ? current.serverVersion ?? null : null, requestMarker);
-					}).catch(() => {});
-				}));
-			}
-		} else {
-			const snapshot = await listingGet(norm);
-			if (snapshot && Array.isArray(snapshot.entries)) {
-				for (const entry of snapshot.entries) byName.set(entry.name, entry);
-				complete = snapshot.complete !== false;
-				source = complete ? "cache" : "derived";
-				updatedAt = snapshot.updatedAt || null;
-			}
-			for (const c of await listCachePresent()) addDerived(c.path, c, !complete);
+		} finally {
+			turn.release();
 		}
 		for (const op of await listOps()) if (op.method === "DELETE") {
 			const rest = restUnder(op.path);
@@ -1437,7 +1473,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			if ((await listOps()).some((op) => op.path === path)) return;
 			const prev = await cacheGet(path);
 			if (prev && sameJson(prev.data, data)) {
-				await cacheConfirmVersion(path, prev.ver, version);
+				await cacheRefreshVersion(path, prev.ver, version);
 				return;
 			}
 			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version ?? null);
