@@ -1070,6 +1070,56 @@ def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_nam
   assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
 
 
+def test_a_batch_whose_followed_move_reuses_a_name_waits_instead_of_splitting_its_moves(client, auth, db):
+  # The owner moved a.txt to b.txt and edited it; the agent, on its older
+  # copy, moves a.txt to c.txt (which follows the owner's move, so it would
+  # move b.txt) and makes its own b.txt. Splitting the moves into removals
+  # and additions would land its stale c.txt and its b.txt over the owner's
+  # edit: the batch waits instead, and nothing of it lands.
+  project, _mo = _project(client, auth, files={"a.txt": "one\ntwo\nthree\n", "d.txt": "dee\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-reused-name")
+  assert client.post(f"/api/projects/{project}/move", headers=auth,
+                     json={"from_path": "a.txt", "to_path": "b.txt"}).status_code == 200
+  assert client.put(f"/api/projects/{project}/file?path=b.txt", headers=auth, json={
+    "content": "one\ntwo\nthree\nowner\n", "expected_revision": _rev("one\ntwo\nthree\n"),
+  }).status_code == 200
+  before = len(_rows(db, project))
+  (ws.folder / "a.txt").rename(ws.folder / "c.txt")
+  (ws.folder / "d.txt").rename(ws.folder / "e.txt")
+  (ws.folder / "b.txt").write_text("agent's own\n")
+  report = _step(ws, take_in=False)
+  assert report.published == [] and report.reused == ["b.txt"]
+  assert "b.txt" in report.note()
+  assert len(_rows(db, project)) == before
+  assert (root / "b.txt").read_text() == "one\ntwo\nthree\nowner\n"
+  assert (root / "d.txt").read_text() == "dee\n"
+  assert not any((root / name).exists() for name in ("a.txt", "c.txt", "e.txt"))
+  # Once the owner's move is taken in (a step publishes first, then takes
+  # in), the rest publishes, and the move the owner did not touch stays one.
+  report = _step(ws)
+  assert report.reused == ["b.txt"] and report.waiting == ["b.txt"]
+  report = _step(ws, take_in=False)
+  assert report.reused == [] and report.published
+  assert (root / "e.txt").read_text() == "dee\n" and not (root / "d.txt").exists()
+  assert [(r.kind, r.prior_path) for r in _rows(db, project) if r.path == "e.txt"] == [("path_moved", "d.txt")]
+
+
+def test_a_rename_onto_a_name_taken_meanwhile_still_lands_as_a_removal_and_a_new_file(client, auth, db):
+  # The taken-name retry stays: only that rename is split, the others move.
+  project, _mo = _project(client, auth, files={"a.txt": "one\n", "d.txt": "dee\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-taken-name")
+  (root / "b.txt").write_text("theirs\n")
+  (ws.folder / "a.txt").rename(ws.folder / "b.txt")
+  (ws.folder / "d.txt").rename(ws.folder / "e.txt")
+  report = _step(ws, take_in=False)
+  assert report.reused == [] and {o.path for o in report.published} >= {"a.txt", "b.txt", "e.txt"}
+  assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
+  assert (root / "e.txt").read_text() == "dee\n" and (root / "b.txt").exists()
+  assert [(r.kind, r.prior_path) for r in _rows(db, project) if r.path == "e.txt"] == [("path_moved", "d.txt")]
+
+
 def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):
   project, _mo = _project(client, auth, files={"app.py": "x\n"})
   root = _root(db, project)

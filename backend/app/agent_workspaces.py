@@ -115,6 +115,7 @@ class Workspace:
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
   no_room: str | None = None  # why the last publish was refused for room (a member's chat)
+  reused: list = field(default_factory=list)  # names more than one change of the last publish wrote
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
@@ -145,6 +146,9 @@ class StepReport:
   unread: list[str] = field(default_factory=list)
   # A member's changes refused for room (``project_member_storage.StorageRefused``): what they were told.
   no_room: str | None = None
+  # Nothing published: two changes of the publish need the same name, as when
+  # a rename's old name was moved in the project meanwhile (``project_mutations.PathReused``).
+  reused: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
   # has a file of its own.
@@ -206,6 +210,12 @@ class StepReport:
       )
     if self.no_room:
       parts.append(f"Nothing was published: {self.no_room} Your changes stay in your copy.")
+    if self.reused:
+      parts.append(
+        f"Nothing was published: two of your changes need {_names(self.reused)}, because a file was moved "
+        "in the project meanwhile. Your changes stay in your copy and publish once the project's change "
+        "is taken in; check that file then."
+      )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
       parts.append(
@@ -835,6 +845,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
   ws.no_room = None
+  ws.reused = []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -853,6 +864,12 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
+    except pm.PathReused as reused:
+      # Planned against files moved meanwhile: splitting the renames into
+      # removals and new files would land this copy's older files over the
+      # newer ones. Nothing lands until the move is taken in.
+      ws.reused = [reused.path]
+      return []
     except pm.MoveBlocked as taken:
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
@@ -1234,7 +1251,8 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
-                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room)
+                    large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
+                    reused=list(ws.reused))
 
 
 async def step_note(chat_id: str) -> str | None:

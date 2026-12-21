@@ -103,12 +103,36 @@ def test_one_batch_cannot_reuse_either_name_of_a_move(client, auth, db, other, b
     ],
   })
   assert response.status_code == 409, response.text
-  assert response.json()["detail"]["code"] == "move_blocked"
+  assert response.json()["detail"]["code"] == "path_reused"
   assert response.json()["detail"]["path"] == blocked
+  assert "more than one change" in response.json()["detail"]["message"]
   assert len(_rows(db, project_id)) == before
   assert (root / "a.txt").read_bytes() == b"a"
   assert (root / "b.txt").read_bytes() == b"b"
   assert not any((root / p).exists() for p in ("extra.txt", "new.txt", "another.txt"))
+
+
+@pytest.mark.parametrize("changes", [
+  [{"path": "new/child.txt", "content": "Yw=="},
+   {"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")}],
+  [{"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")},
+   {"path": "new/child.txt", "content": "Yw=="}],
+  [{"path": "new/child.txt", "content": "Yw=="}, {"path": "new", "content": "Yg=="}],
+])
+def test_one_batch_cannot_write_a_file_where_another_change_puts_a_folder(client, auth, db, changes):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "file-and-folder", "changes": changes,
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "path_reused"
+  assert response.json()["detail"]["path"] == "new"
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert not os.path.lexists(root / "new")  # no folder left behind to block a retry
 
 
 def test_disjoint_moves_in_one_batch_still_land(client, auth, db):
