@@ -13,7 +13,11 @@ history. ``land_many`` does it in this order, under the caller's source lock:
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. If a write or the commit
    fails, every file already written gets its kept version back, and a
-   large original kept for a write never made is dropped.
+   large original kept for a write never made is dropped. A move takes its
+   new name before it gives up its old one, and never takes a name a file
+   was saved to directly meanwhile (``DestinationTaken``): one of the two
+   names holds the file at every moment, and a move undone removes only the
+   file it made.
 3. For a clash, tell the person whose edit was replaced.
 
 What landing does is planned first (``plan``): the version each file holds
@@ -56,6 +60,7 @@ from typing import Callable, TypeVar
 
 from app import models, project_versions, storage_io, workspace_files
 from app.database import SessionLocal
+from app.path_utils import NAME_MAX_BYTES
 from app.timeutil import now_naive_utc
 
 log = logging.getLogger(__name__)
@@ -191,6 +196,21 @@ class ChangedMeanwhile(RuntimeError):
   and its edit is never written over unchecked."""
 
 
+class DestinationTaken(ChangedMeanwhile):
+  """A move's new path was taken directly after the caller checked it was
+  free: the changeset did not land (every file it wrote is back), the move's
+  source stays, and the file saved there stays."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} was created while a file was being moved there")
+    self.path = path
+
+
+class NotPutBack(RuntimeError):
+  """A changeset failed part way and some file it wrote could not get its
+  kept version back (see the log): files changed though nothing landed."""
+
+
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 
@@ -270,17 +290,19 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
   with _lock(project_id):
     written = 0
     try:
-      for write, target, source, before in zip(writes, targets, sources, replaced):
-        _expose(write, target, source, before)
+      for write, target, source in zip(writes, targets, sources):
+        _expose(write, target, source)
         written += 1
       with SessionLocal() as db:
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
-    except BaseException:
-      _put_back(writes[:written], targets, sources, kept)
+    except BaseException as exc:
+      put_back = _put_back(writes[:written], targets, sources, kept)
       # The write that failed may have replaced its file already: its
       # original stays kept. Those never begun drop theirs.
       _discard_originals(writes[written + 1:], kept[written + 1:])
+      if isinstance(exc, DestinationTaken) and not put_back:
+        raise NotPutBack(f"{exc.path} was taken meanwhile, and not every file could be put back") from exc
       raise
   return [_settle(write, before, at, landed) for write, before, landed in zip(writes, replaced, recorded)]
 
@@ -291,7 +313,7 @@ def _discard_originals(writes: list[Write], kept: list[project_versions.Kept | N
       project_versions.discard_original(write.project_id, held.original)
 
 
-def _expose(write: Write, target: Path, source: Path, before: str | None) -> None:
+def _expose(write: Write, target: Path, source: Path) -> None:
   """Land one write. A failure leaves the files as they were (the caller
   puts back only the writes that completed)."""
   if write.deletes:
@@ -301,53 +323,109 @@ def _expose(write: Write, target: Path, source: Path, before: str | None) -> Non
   if not write.moves_from:
     storage_io.atomic_write(target, write.content, mode=mode)
     return
-  # A move: the new file stays private until its source is gone, and then
-  # takes the destination only if it is still free. A file saved there
-  # directly meanwhile is never written over or removed.
-  staged = _stage(target, write.content, mode)
+  # A move publishes its new file before it removes its source, so one of
+  # the two names holds the file at every moment, even if the process stops
+  # in between. Publishing never takes a name a direct save holds, and
+  # undoing it removes only the very file it published.
+  fd, staged = _stage(target, write.content, mode)
   try:
-    source.unlink(missing_ok=True)
     try:
       os.link(staged, target)
-    except BaseException as exc:
-      # The source is gone and the destination is not ours: put the source back.
-      content = project_versions.read(write.project_id, before) if before is not None else None
-      try:
-        if content is not None:
-          storage_io.atomic_write(source, content, mode=mode)
-        elif before is not None:
-          log.warning("could not put back %s in %s: its old version is not kept", write.moves_from, write.project_id)
-      except OSError:
-        log.exception("could not put back %s in %s", write.moves_from, write.project_id)
-      if isinstance(exc, FileExistsError):
-        raise ChangedMeanwhile(f"{write.path} was created while {write.moves_from} was being moved there") from exc
+    except FileExistsError:
+      raise DestinationTaken(write.path) from None
+    finally:
+      _drop(staged)
+    try:
+      source.unlink(missing_ok=True)
+    except BaseException:
+      _take_back(write, target, fd)
       raise
   finally:
-    staged.unlink(missing_ok=True)
+    os.close(fd)
 
 
-def _stage(target: Path, content: bytes, mode: int) -> Path:
-  """``content`` in a private file beside ``target``, written through."""
+def _beside(target: Path) -> tuple[int, Path]:
+  """A new private file beside ``target``, open, named as
+  ``storage_io.atomic_write`` names its own: scans pass it by
+  (``storage_io.is_atomic_write_temp_name``)."""
+  stem = os.fsencode(target.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "write"
+  fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{stem}.", suffix=".tmp")
+  return fd, Path(name)
+
+
+def _stage(target: Path, content: bytes, mode: int) -> tuple[int, Path]:
+  """``content`` written through to a private file beside ``target``; the
+  file stays open, so its identity is known until the move is done."""
   storage_io.make_parent_folders(target)
-  fd, name = tempfile.mkstemp(dir=target.parent, prefix=".move-", suffix=".tmp")
-  staged = Path(name)
+  fd, staged = _beside(target)
   try:
-    with os.fdopen(fd, "wb") as f:
-      f.write(content)
-      f.flush()
-      os.fsync(f.fileno())
-    os.chmod(staged, mode)
+    view = memoryview(content)
+    while view:
+      view = view[os.write(fd, view):]
+    os.fsync(fd)
+    os.fchmod(fd, mode)
   except BaseException:
+    os.close(fd)
     staged.unlink(missing_ok=True)
     raise
-  return staged
+  return fd, staged
+
+
+def _drop(name: Path) -> None:
+  """Remove a private name. What landed, or the failure that stopped it,
+  stands either way."""
+  try:
+    name.unlink(missing_ok=True)
+  except OSError:
+    log.exception("could not remove %s", name)
+
+
+def _take_back(write: Write, target: Path, fd: int) -> None:
+  """Undo publishing a move's new file at ``target``, only if the file
+  there is still the one published (open as ``fd``) with the move's
+  content: a file saved there directly meanwhile stays."""
+  ours = os.fstat(fd)
+  try:
+    there = os.lstat(target)
+  except FileNotFoundError:
+    return
+  except OSError:
+    log.exception("could not take %s in %s back", write.path, write.project_id)
+    return
+  if (there.st_dev, there.st_ino) != (ours.st_dev, ours.st_ino):
+    return  # replaced by a direct save
+  try:
+    aside_fd, aside = _beside(target)
+    os.close(aside_fd)
+  except OSError:
+    log.exception("could not take %s in %s back", write.path, write.project_id)
+    return
+  try:
+    os.replace(target, aside)  # whatever holds the name now, in one step
+  except OSError as exc:
+    _drop(aside)
+    if not isinstance(exc, FileNotFoundError):
+      log.exception("could not take %s in %s back", write.path, write.project_id)
+    return
+  try:
+    held = os.lstat(aside)
+    if (held.st_dev, held.st_ino) == (ours.st_dev, ours.st_ino) and aside.read_bytes() == write.content:
+      _drop(aside)
+      return
+    # A direct save took the name just before: it goes back, never over a newer one.
+    os.link(aside, target)
+  except OSError:
+    log.exception("a file saved directly at %s in %s is kept as %s", write.path, write.project_id, aside)
+    return
+  _drop(aside)
 
 
 def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],
-              kept: list[project_versions.Kept | None]) -> None:
+              kept: list[project_versions.Kept | None]) -> bool:
   """A changeset failed part way: every file it wrote gets its kept
   version back (and a moved file its old path); a large file its own
-  original, exactly."""
+  original, exactly. Whether every one did."""
+  put_back = True
   for write, target, source, held in zip(writes, targets, sources, kept):
     try:
       if write.moves_from or held is None:
@@ -358,10 +436,13 @@ def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],
         content = project_versions.read(write.project_id, held.revision)
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
+          put_back = False
           continue
         storage_io.atomic_write(source, content, mode=0o755 if write.executable else 0o644)
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
+      put_back = False
+  return put_back
 
 
 def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:

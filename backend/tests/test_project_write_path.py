@@ -296,6 +296,10 @@ def test_a_move_that_cannot_remove_its_source_leaves_no_copy(client, auth, db, m
   assert not (root / "old.txt").exists()
 
 
+def _temps(root: Path) -> list[Path]:
+  return [path for path in root.rglob("*") if storage_io.is_atomic_write_temp_name(path.name)]
+
+
 def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destination(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   root = _root(db, project_id)
@@ -304,8 +308,8 @@ def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destinat
 
   def saved_meanwhile_then_fail(path, *args, **kwargs):
     if path == root / "old.txt":
-      # Another process saves the destination directly before the source
-      # removal fails: Möbius never kept that save.
+      # Another process saves the destination directly (in place) before
+      # the source removal fails: Möbius never kept that save.
       (root / "new.txt").write_bytes(b"saved directly\n")
       raise OSError("source still in use")
     return unlink(path, *args, **kwargs)
@@ -318,13 +322,63 @@ def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destinat
   assert (root / "new.txt").read_bytes() == b"saved directly\n"
   assert (root / "old.txt").read_bytes() == b"old\n"
   assert len(_rows(db, project_id)) == before
-  assert not list(root.glob(".move-*"))
+  assert not _temps(root)
 
 
-def test_a_file_saved_at_a_move_destination_after_the_source_went_stays(client, auth, db, monkeypatch):
+def test_a_move_that_cannot_remove_its_source_keeps_a_file_that_replaced_its_destination(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   root = _root(db, project_id)
   base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  unlink = Path.unlink
+
+  def replaced_meanwhile_then_fail(path, *args, **kwargs):
+    if path == root / "old.txt":
+      storage_io.atomic_write(root / "new.txt", b"saved directly\n")  # a new file in its place
+      raise OSError("source still in use")
+    return unlink(path, *args, **kwargs)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(Path, "unlink", replaced_meanwhile_then_fail)
+    with pytest.raises(OSError, match="source still in use"):
+      _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  assert not _temps(root)
+
+
+def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exactly_as_it_was(
+    client, auth, db, monkeypatch):
+  # Large (kept whole, not as a version) and executable, and moved with a
+  # mode change: the source is removed only once the new file has its name,
+  # so nothing of it needs putting back.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  inode = source.stat().st_ino
+  destination = root / "data" / "moved.csv"
+  link = os.link
+
+  def saved_meanwhile(src, dst, *args, **kwargs):
+    if Path(dst) == destination:
+      destination.write_bytes(b"saved directly\n")
+    return link(src, dst, *args, **kwargs)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "link", saved_meanwhile)
+    with pytest.raises(pm.MoveBlocked):
+      _apply(db, project_id, pm.Change("data/moved.csv", b"small\n", big_revision, from_path="data/big.csv",
+                                       executable=False))
+  assert source.read_bytes() == big and source.stat().st_ino == inode
+  assert source.stat().st_mode & 0o777 == 0o755
+  assert destination.read_bytes() == b"saved directly\n"
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  os.chmod(root / "old.txt", 0o755)
   link = os.link
 
   def saved_meanwhile(src, dst, *args, **kwargs):
@@ -335,12 +389,136 @@ def test_a_file_saved_at_a_move_destination_after_the_source_went_stays(client, 
   before = len(_rows(db, project_id))
   with monkeypatch.context() as patch:
     patch.setattr(os, "link", saved_meanwhile)
-    with pytest.raises(project_writes.ChangedMeanwhile):
-      _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+    with pytest.raises(pm.MoveBlocked) as blocked:
+      _apply(db, project_id, pm.Change("other.txt", b"other\n", None),
+             pm.Change("new.txt", b"new\n", base, from_path="old.txt", executable=False))
+  assert blocked.value.path == "new.txt"
   assert (root / "new.txt").read_bytes() == b"saved directly\n"
   assert (root / "old.txt").read_bytes() == b"old\n"
+  assert (root / "old.txt").stat().st_mode & 0o777 == 0o755
+  assert not (root / "other.txt").exists()
   assert len(_rows(db, project_id)) == before
-  assert not list(root.glob(".move-*"))
+  assert not _temps(root)
+
+
+def test_a_file_saved_at_a_move_destination_before_it_lands_is_a_named_conflict(client, auth, db, monkeypatch):
+  import base64
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  link = os.link
+
+  def saved_meanwhile(src, dst, *args, **kwargs):
+    if Path(dst) == root / "new.txt":
+      Path(dst).write_bytes(b"saved directly\n")
+    return link(src, dst, *args, **kwargs)
+
+  monkeypatch.setattr(os, "link", saved_meanwhile)
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "txn-taken-meanwhile", "changes": [{
+      "path": "new.txt", "content": base64.b64encode(b"new\n").decode(), "base_revision": base,
+      "from_path": "old.txt",
+    }],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "move_blocked"
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  link = os.link
+  unlink = Path.unlink
+
+  def saved_meanwhile(src, dst, *args, **kwargs):
+    if Path(dst) == root / "new.txt":
+      Path(dst).write_bytes(b"saved directly\n")
+    return link(src, dst, *args, **kwargs)
+
+  def stuck(path, *args, **kwargs):
+    if path == root / "other.txt":
+      raise OSError("other.txt still in use")
+    return unlink(path, *args, **kwargs)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "link", saved_meanwhile)
+    patch.setattr(Path, "unlink", stuck)
+    with pytest.raises(project_writes.NotPutBack):
+      _apply(db, project_id, pm.Change("other.txt", b"other\n", None),
+             pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert (root / "new.txt").read_bytes() == b"saved directly\n"
+  assert (root / "old.txt").read_bytes() == b"old\n"
+
+
+def test_a_move_lands_when_its_staging_name_cannot_be_removed(client, auth, db, monkeypatch):
+  from app import project_scan
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  unlink = Path.unlink
+
+  def stuck(path, *args, **kwargs):
+    if storage_io.is_atomic_write_temp_name(path.name):
+      raise OSError("staging file still in use")
+    return unlink(path, *args, **kwargs)
+
+  with monkeypatch.context() as patch:
+    patch.setattr(Path, "unlink", stuck)
+    _txn, outcomes = _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert [outcome.result for outcome in outcomes] == [pm.APPLIED]
+  assert (root / "new.txt").read_bytes() == b"new\n"
+  assert not (root / "old.txt").exists()
+  assert [(row.kind, row.prior_path) for row in _rows(db, project_id)][-2:] == [
+    ("path_moved", "old.txt"), ("file_saved", None),
+  ]
+  # The stray staging name left behind is no project file.
+  assert len(_temps(root)) == 1
+  assert set(project_scan.scan(root).files) >= {"new.txt"}
+  assert not any(storage_io.is_atomic_write_temp_name(Path(path).name) for path in project_scan.scan(root).files)
+
+
+def test_a_move_holds_a_project_file_name_at_every_step(client, auth, db, monkeypatch):
+  """Stopped at any point, a move leaves its file under the old name, the
+  new one, or both, as a scan sees them; never under neither, and never
+  under a staging name."""
+  from app import project_scan
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  link, unlink = os.link, Path.unlink
+  seen: list[set[str]] = []
+
+  def look() -> None:
+    seen.append({path for path in project_scan.scan(root).files if path.endswith(".txt") or "tmp" in path})
+
+  def linking(src, dst, *args, **kwargs):
+    look()
+    link(src, dst, *args, **kwargs)
+    look()
+
+  def unlinking(path, *args, **kwargs):
+    look()
+    unlink(path, *args, **kwargs)
+    look()
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "link", linking)
+    patch.setattr(Path, "unlink", unlinking)
+    _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
+  assert seen and all(names & {"old.txt", "new.txt"} for names in seen)
+  assert all(names <= {"old.txt", "new.txt"} for names in seen)
+  assert seen[-1] == {"new.txt"}
+
+
+def test_a_scan_passes_over_an_atomic_writes_unfinished_file():
+  from app import project_scan
+  assert not project_scan.included(".notes.txt.abcd1234.tmp", project_scan.IgnoreRules())
+  assert not project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
+  assert project_scan.included("docs/notes.tmp", project_scan.IgnoreRules())
+  assert project_scan.included(".notes.txt.tmp", project_scan.IgnoreRules())
 
 
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
