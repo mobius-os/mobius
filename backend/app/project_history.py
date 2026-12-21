@@ -16,7 +16,12 @@ agent in a member's own chat, only what happened since that member joined;
 and any other agent whose run is confined to a shared project
 (``agent_roles.AgentKey`` with ``project``) only what happened since anyone
 first joined. A version is handed back only when a change row the reader
-may see names it at that path.
+may see proves it was on disk then, at that path: the version a change
+left (``revision``), or the one a write-path change replaced, which reads
+the file as it lands (``base_revision`` of a row with a ``txn_id``). The
+direct-edit watcher's rows name as replaced only what it last saw
+(``project_direct_edits``), which may have gone before the reader joined, so
+for anyone but the owner they prove only what they left.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, or_, true
+from sqlalchemy import and_, func, or_, true
 from sqlalchemy.orm import Session
 
 from app import models, project_versions
@@ -88,9 +93,15 @@ def changes(
   more = len(rows) > PAGE
   rows = rows[:PAGE]
   return {
-    "changes": [{**project_change_view(row), "base_revision": row.base_revision} for row in rows],
+    "changes": [{**project_change_view(row), "base_revision": _replaced(row, since)} for row in rows],
     "before": rows[-1].id if more else None,
   }
+
+
+def _replaced(row: models.ProjectChange, since: datetime | None) -> str | None:
+  """The version a change replaced, when it proves that version was on disk
+  for this reader (module docstring)."""
+  return row.base_revision if since is None or row.txn_id is not None else None
 
 
 def version(
@@ -99,13 +110,18 @@ def version(
   """The kept bytes of ``revision`` when a change at ``path`` this reader may
   see names it, else None (never named there, too early, or not kept: a file
   too large for a version is kept only as a whole-file backup)."""
+  replaced = models.ProjectChange.base_revision == revision
   query = db.query(models.ProjectChange.id).filter(
     models.ProjectChange.project_id == project_id,
     or_(models.ProjectChange.path == path, models.ProjectChange.prior_path == path),
-    or_(models.ProjectChange.revision == revision, models.ProjectChange.base_revision == revision),
   )
-  if since is not None:
-    query = query.filter(models.ProjectChange.created_at >= since)
+  if since is None:
+    query = query.filter(or_(models.ProjectChange.revision == revision, replaced))
+  else:
+    query = query.filter(
+      models.ProjectChange.created_at >= since,
+      or_(models.ProjectChange.revision == revision, and_(replaced, models.ProjectChange.txn_id.isnot(None))),
+    )
   if query.first() is None:
     return None
   return project_versions.read(project_id, revision)

@@ -143,3 +143,44 @@ def test_history_pages_newest_first(client, auth, db, monkeypatch):
   ).json()
   assert len(rest["changes"]) == 1 and rest["before"] is None
   assert page["changes"][0]["id"] > page["changes"][1]["id"] > rest["changes"][0]["id"]
+
+
+def test_a_watcher_row_proves_to_a_member_only_the_version_it_left(client, auth, db):
+  """The direct-edit watcher names as replaced what it last saw, which may
+  have been gone before the member joined: that is no evidence for them."""
+  from app import project_versions
+  from app.project_activity import append_project_change
+  from app.project_direct_edits import DIRECT_ACTOR, DIRECT_NAME
+  project = _project(client, auth)
+  pid = project["id"]
+  unseen = project_versions.keep(pid, b"replaced before Sam joined\n")
+  guest = _join(client, auth, pid)
+  left = project_versions.keep(pid, b"what the watcher found\n")
+  append_project_change(
+    db, project_id=pid, kind="file_saved", path="edited.txt", revision=left, base_revision=unseen,
+    actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
+  )
+  db.commit()
+
+  [row] = _history(client, guest, pid, "edited.txt")["changes"]
+  assert row["revision"] == left and row["base_revision"] is None
+  assert _version(client, guest, pid, left, "edited.txt").status_code == 200
+  assert _version(client, guest, pid, unseen, "edited.txt").status_code == 404
+  # The owner's own past is all hers.
+  assert _history(client, auth, pid, "edited.txt")["changes"][0]["base_revision"] == unseen
+  assert _version(client, auth, pid, unseen, "edited.txt").status_code == 200
+
+
+def test_a_member_brings_back_a_file_from_before_they_joined_that_was_deleted_since(client, auth, db):
+  project = _project(client, auth)
+  pid = project["id"]
+  _saved(client, auth, pid, "readme.md", "written before Sam joined\n")
+  _age_changes(db, pid)
+  guest = _join(client, auth, pid)
+  _delete(client, guest, pid, "readme.md")
+
+  [deleted] = _history(client, guest, pid, "readme.md")["changes"]
+  assert deleted["kind"] == "path_deleted" and deleted["base_revision"]
+  kept = _version(client, guest, pid, deleted["base_revision"], "readme.md")
+  assert kept.status_code == 200 and kept.content == b"written before Sam joined\n"
+  _saved(client, guest, pid, "readme.md", kept.text)
