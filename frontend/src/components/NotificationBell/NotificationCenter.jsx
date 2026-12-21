@@ -14,7 +14,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import GlobalSearchButton from '../GlobalSearch/GlobalSearchButton.jsx'
 import KeyboardShortcutsDialog from '../KeyboardShortcuts/KeyboardShortcutsDialog.jsx'
-import NotificationsView from '../NotificationsView/NotificationsView.jsx'
 import NotificationBell from './NotificationBell.jsx'
 import useNotificationCenter from './useNotificationCenter.js'
 import { keepTypingFocus } from '../../lib/softKeyboard.js'
@@ -25,6 +24,8 @@ import { useOverlayHost } from '../ui/PaneHost.jsx'
 // loading line and a failed-download notice sit at the top of the view rather
 // than inside this small header box.
 const GlobalSearch = lazy(() => import('../GlobalSearch/GlobalSearch.jsx'))
+// Only an open bell tray needs its history UI; the bell and counts stay eager.
+const NotificationsView = lazy(() => import('../NotificationsView/NotificationsView.jsx'))
 
 const NotificationCenter = forwardRef(function NotificationCenter(
   {
@@ -151,21 +152,23 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         onClick={toggleNotifications}
       />
       {open && (
-        <NotificationsView
-          active
-          onOpenTarget={openTarget}
-          onClearAll={clearAll}
-          onDismiss={dismiss}
-          onMarkRead={markRead}
-          onMarkAllRead={markAllRead}
-          unreadCount={unreadCount}
-          onRecoveryAction={onRecoveryAction}
-          updateAvailable={updateNoticeActive}
-          onUpdateNow={applyUpdate}
-          onUpdateLater={deferUpdate}
-          sessionNotices={sessionNotices}
-          onNoticeAction={runNoticeAction}
-        />
+        <LazySurface label="notification-preview" onDismiss={close}>
+          <NotificationsView
+            active
+            onOpenTarget={openTarget}
+            onClearAll={clearAll}
+            onDismiss={dismiss}
+            onMarkRead={markRead}
+            onMarkAllRead={markAllRead}
+            unreadCount={unreadCount}
+            onRecoveryAction={onRecoveryAction}
+            updateAvailable={updateNoticeActive}
+            onUpdateNow={applyUpdate}
+            onUpdateLater={deferUpdate}
+            sessionNotices={sessionNotices}
+            onNoticeAction={runNoticeAction}
+          />
+        </LazySurface>
       )}
       {searchOpen && (
         createPortal(
