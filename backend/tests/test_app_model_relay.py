@@ -989,7 +989,9 @@ def test_app_run_durable_and_terminal_cost_are_both_unknown(
   chat_id = client.post("/api/chats", json={"title": "cost"}, headers=auth).json()["id"]
   row = db.get(models.Chat, chat_id)
   row.provider = provider_id
-  row.agent_settings_json = {"model": "example/flash"}
+  row.agent_settings_json = providers.snapshot_chat_agent_settings(
+    get_settings().data_dir, provider_id, model="example/flash",
+  )
   db.commit()
   usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
   reached = []

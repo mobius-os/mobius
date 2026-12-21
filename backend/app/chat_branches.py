@@ -32,15 +32,12 @@ from sqlalchemy.orm import Session
 
 from app import chat_writer, generated_files, models, transcript_rows
 from app.codex_rollouts import rollout_paths
+from app.providers import CHAT_MODEL_KEYS
 from app.session_links import resume_retired
 from app.tool_edit_preview import edit_diff_sidecar_id
 from app.upload_lifecycle import attachment_names
 
 BRANCH_TITLE_PREFIX = "Branch · "
-# Model choice an ordinary owner chat snapshots (providers.snapshot_chat_agent_settings).
-# App-only settings (embedded scope, visibility, report briefs) stay with the
-# source: a branch is the owner's own chat.
-_BRANCHED_SETTINGS = ("model", "effort", "effort_by_provider")
 
 
 class BranchPointError(ValueError):
@@ -431,7 +428,7 @@ def branch_chat(
   branch_id = str(uuid.uuid4())
   edit_diffs = _rekey_edit_diffs(rows, branch_id, {})
   settings = source.agent_settings_json if isinstance(source.agent_settings_json, dict) else {}
-  branched_settings = {k: copy.deepcopy(settings[k]) for k in _BRANCHED_SETTINGS if k in settings}
+  branched_settings = {k: copy.deepcopy(settings[k]) for k in CHAT_MODEL_KEYS if k in settings}
   title = f"{BRANCH_TITLE_PREFIX}{source.title or 'New chat'}"[:256]
   branch = chat_writer.create_chat(
     id=branch_id,
