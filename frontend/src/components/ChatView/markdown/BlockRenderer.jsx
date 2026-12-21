@@ -64,6 +64,9 @@ export function StandardMarkdown({
   text,
   markdownRange,
   isStreaming = false,
+  // The whole reply is still being written, even when this text is not its
+  // live tail (a tool call can follow it). Native visuals wait for it.
+  replyStreaming = isStreaming,
   renderFraction,
   writtenByOwner = false,
   literalTags = false,
@@ -129,6 +132,7 @@ export function StandardMarkdown({
             onInternalNav={onInternalNav}
             mediaDimensions={mediaDimensions}
             allowAppBlocks={allowAppBlocks}
+            allowVisuals={token.type === 'code' && allowAppBlocks && !writtenByOwner && !isStreaming && !replyStreaming}
           />
         )
       })}

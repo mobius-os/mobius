@@ -1,0 +1,96 @@
+/* Native data visuals are part of the reading column, not launch cards. */
+.chat__text--assistant:has(.md-native-visual) {
+  align-self: stretch;
+  width: 100%;
+}
+
+.md-native-visual {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  margin: 0.125rem 0.5rem;
+  line-height: 1.42;
+  color: var(--text);
+  --visual-train: color-mix(in srgb, var(--green) 74%, var(--text));
+  --visual-val: var(--warning);
+}
+.md-native-visual h3 { margin: 0; font-size: 1rem; font-weight: 680; }
+.md-visual-caption, .md-visual-detail {
+  margin: 0.15rem 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.md-loss-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.7rem;
+  margin-top: 0.55rem;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+.md-loss-values strong { color: var(--text); }
+.md-loss-values span { white-space: nowrap; }
+.md-loss-values span::before {
+  display: inline-block;
+  width: 0.8rem;
+  margin-right: 0.25rem;
+  vertical-align: 0.2em;
+  border-top: 2px solid var(--visual-train);
+  content: '';
+}
+.md-loss-values .md-loss-validation::before { border-top: 2px dashed var(--visual-val); }
+.md-loss-plot { display: block; width: 100%; height: 166px; touch-action: pan-y; cursor: crosshair; }
+.md-loss-plot text { fill: var(--muted); font-size: 11px; }
+.md-loss-grid { stroke: var(--border); }
+.md-loss-cursor { stroke: var(--muted); stroke-dasharray: 3 4; }
+.md-loss-series { fill: none; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.md-loss-series.md-loss-training { stroke: var(--visual-train); }
+.md-loss-series.md-loss-validation { stroke: var(--visual-val); }
+.md-loss-series.md-loss-validation polyline { stroke-dasharray: 5 4; }
+.md-loss-series circle { fill: var(--bg); }
+.md-loss-range {
+  display: block;
+  width: 100%;
+  margin: 0;
+  min-height: 44px;
+  appearance: auto;
+  accent-color: var(--visual-train);
+}
+.md-flow-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 74px), 1fr));
+  gap: 0.32rem;
+  margin: 0.55rem 0;
+  padding: 0;
+  list-style: none;
+}
+.md-flow-stages button {
+  width: 100%;
+  min-height: 44px;
+  height: 100%;
+  padding: 0.28rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.md-flow-order { color: var(--muted); font-size: 0.73rem; font-variant-numeric: tabular-nums; }
+.md-flow-stages button[aria-pressed=true] {
+  border-color: var(--visual-train);
+  background: var(--sel-fill, var(--surface-2));
+}
+.md-flow-stages button:hover { background-color: var(--surface-2); }
+.md-flow-marks { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-bottom: 0.25rem; }
+.md-flow-marks span {
+  min-width: 0;
+  padding: 0.12rem 0.32rem;
+  border: 1px solid var(--border);
+  border-radius: 0.33rem;
+  font-size: 0.82rem;
+}
+.md-flow-marks small { color: var(--muted); font-size: 0.75rem; }

@@ -48,6 +48,21 @@ export function tokenize(text, options) {
   return parserFor(options).lexer(text || '')
 }
 
+/** A fenced block whose closing fence has not arrived: text still being
+ *  written. The closing rule is marked's: the opening fence, then any more
+ *  fence characters, then spaces. */
+export function fencedCodeIsOpen(token) {
+  if (token.codeBlockStyle === 'indented') return false
+  const raw = token.raw || ''
+  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1]
+  if (!fence) return false
+  let end = raw.length
+  while (end > 0 && raw[end - 1] === '\n') end -= 1
+  const lastBreak = raw.lastIndexOf('\n', end - 1)
+  if (lastBreak < 0) return true
+  return !new RegExp(`^ {0,3}${fence}[~\`]* *$`).test(raw.slice(lastBreak + 1, end))
+}
+
 /* Streaming re-lexing. A streamed answer's text only grows, and re-lexing all
    of it on every revealed frame makes a long answer's total work quadratic.
    createAppendTokenizer() remembers the blocks that later text can no longer
@@ -182,7 +197,12 @@ const htmlRenderer = new Marked({ gfm: true }).use({ extensions: [
 
 /** Markdown as plain HTML, lexed exactly as `tokenize` lexes it. */
 export function markdownHtml(text, options) {
-  return htmlRenderer.parser(tokenize(text, options))
+  return tokensHtml(tokenize(text, options))
+}
+
+/** Block tokens from `tokenize` as plain HTML (see markdownHtml). */
+export function tokensHtml(tokens) {
+  return htmlRenderer.parser(tokens)
 }
 
 /** One line of agent text as plain HTML, lexed as `inlineTokens` lexes it. */
