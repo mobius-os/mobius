@@ -1130,14 +1130,19 @@ def _abort_interrupted(repo: Path = PLATFORM_REPO) -> None:
 
 def _write_reconcile_pre(
   pre: str, tip: str | None = None, *, saved_refs: list[str] | None = None,
-  revert: dict | None = None,
+  revert: dict | None = None, capture: dict | None = None,
 ) -> None:
-  """Own one checkout transition and its recovery receipt until settlement."""
+  """Own one checkout transition and its recovery receipt until settlement.
+
+  ``capture`` marks a capture or give-back moving the branch between the
+  served tip and ``pre`` (``_capture_journal``); boot settles it first."""
   journal = {"pre": pre, "tip": tip}
   if saved_refs:
     journal["saved_refs"] = saved_refs
   if revert is not None:
     journal["revert"] = revert
+  if capture is not None:
+    journal["capture"] = capture
   _atomic_write_text(
     RECONCILE_PRE_FLAG, json.dumps(journal, separators=(",", ":")) + "\n",
   )
@@ -1182,6 +1187,10 @@ def boot_guard_clean_served_tree(repo: Path = PLATFORM_REPO) -> str:
     revert = journal["revert"]
     _revert_swap(repo, revert["record"], reason=revert["reason"])
     return "boot_guard[reverted]"
+  if journal.get("capture"):
+    _settle_capture(repo, local, journal)
+    journal = _read_reconcile_journal()
+  _release_dead_capture(repo)
   pre, tip = _read_reconcile_pre()
   interrupted = _reconcile_in_progress(repo)
   current = _rev(repo, local)
@@ -1552,11 +1561,15 @@ def _reset_hard_to(repo: Path, local: str, sha: str) -> None:
   Callers must first preserve displaced state under the checkout journal.
   Separating ref mutation from forced read-tree avoids reset --hard's
   unconditional ref write over a branch that moved after preservation.
+  It stops before any of that when it would remove a nested checkout
+  (``_nested_checkouts_in_the_way``).
   """
   expected = _rev(repo, local)
   pre, tip = _read_reconcile_pre()
   if expected not in {pre, tip}:
     raise BootTransactionError("Forced checkout branch changed; recovery marker retained")
+  if _nested_checkouts_in_the_way(repo, sha):
+    raise BootTransactionError("A nested checkout is in the forced checkout's way; recovery marker retained")
   _git("update-ref", f"refs/heads/{local}", sha, expected, repo=repo)
   # These flags can make reset --hard retain unchanged tracked working
   # bytes. Clear them only here, after callers durably save the raw index.
@@ -3427,7 +3440,11 @@ def _carry_working_edits(repo: Path, local: str) -> _Carried:
 def _nested_left_in_place(repo: Path, index: Path, revs: tuple[str, ...]) -> list[str]:
   """Untracked nested Git checkouts with no commit yet (Git cannot stage
   one) that no checkout of ``revs`` writes into, so they stay where they
-  are; the preview leaves the same ones out (``source_status``)."""
+  are; the preview leaves the same ones out (``source_status``).
+
+  A tracked path writes into one when it is the checkout's own path, lies
+  under it, or lies above it: a file ``box`` put back over ``box/nested/``
+  replaces the directory that holds it."""
   listed = app_git._run_with_index(
     repo, index, "ls-files", "--others", "--exclude-standard", "-z", "--",
   ).stdout.split("\0")
@@ -3440,9 +3457,28 @@ def _nested_left_in_place(repo: Path, index: Path, revs: tuple[str, ...]) -> lis
     path for rev in revs
     for path in _git("ls-tree", "-r", "--name-only", "-z", rev, repo=repo).stdout.split("\0")
   }
-  if any(path.startswith(tuple(nested)) or f"{path}/" in nested for path in tracked if path):
+  if any(_writes_into(tracked, checkout) for checkout in nested):
     return []  # a checkout would write into one: it cannot be left out
   return nested
+
+
+def _writes_into(tracked: set[str], checkout: str) -> bool:
+  """Whether a tracked path is the nested checkout ``checkout`` (``dir/``),
+  lies under it, or lies above it."""
+  return any(path.startswith(checkout) or checkout.startswith(f"{path}/") for path in tracked if path)
+
+
+def _nested_checkouts_in_the_way(repo: Path, target: str) -> list[str]:
+  """Nested Git checkouts, ignored or not, with a commit or without, that a
+  forced checkout of ``target`` would write into or remove. ``read-tree
+  --reset`` deletes such a directory whole, its history and uncommitted
+  files with it, and no snapshot holds those: a commit is only a gitlink."""
+  tracked = set(_git("ls-tree", "-r", "--name-only", "-z", target, repo=repo).stdout.split("\0"))
+  return [
+    path for listing in (("--exclude-standard",), ("--ignored", "--exclude-standard"))
+    for path in _git("ls-files", "--others", "-z", *listing, repo=repo).stdout.split("\0")
+    if path.endswith("/") and _writes_into(tracked, path)
+  ]
 
 
 def _working_tree_oid(
@@ -6452,41 +6488,64 @@ def _index_path(repo: Path) -> Path:
   return path if path.is_absolute() else repo / path
 
 
-@contextlib.contextmanager
-def _index_lock(repo: Path) -> Iterator[Callable[[bytes, int], None]]:
-  """Hold Git's own ``index.lock``, so no Git command writes the shared index
-  meanwhile. The yielded call replaces the index with the given bytes the way
-  Git does (write the lock file, rename it over the index), stamped with the
-  given modification time; without it the lock is dropped and the index
-  stays as it was.
+# What a capture's read lock holds instead of an index. Every index Git
+# writes begins with "DIRC", so a lock holding exactly this is a capture's.
+_CAPTURE_READING = b"mobius: a capture is reading the index\n"
 
-  Never hold it across a branch move or a journal write: a process that dies
-  holding it leaves a lock no later Git command, boot recovery included, can
-  take, and no one else can tell it was ours."""
+
+def _index_files(repo: Path) -> tuple[Path, Path, Path]:
+  """The shared index, Git's ``index.lock`` beside it, and the private file
+  a capture prepares the lock's bytes in (``_prepare_lock``)."""
   index = _index_path(repo)
-  lock = index.with_name(f"{index.name}.lock")
-  try:
-    handle = open(lock, "xb")
-  except FileExistsError as exc:
-    raise PlatformUpdateError("local_changes_busy") from exc
-  replaced = False
+  return index, index.with_name(f"{index.name}.lock"), index.with_name(f"{index.name}.mobius-swap")
 
-  def replace_index(data: bytes, mtime_ns: int) -> None:
-    nonlocal replaced
+
+def _file_sha256(path: Path) -> str | None:
+  try:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+  except FileNotFoundError:
+    return None
+
+
+def _prepare_lock(staged: Path, data: bytes, mtime_ns: int | None = None) -> None:
+  """Write ``data`` whole and durably to the private file ``staged``, as a
+  new file: after a swap its old name may still be the live index's."""
+  staged.unlink(missing_ok=True)
+  with open(staged, "xb") as handle:
     handle.write(data)
     handle.flush()
     os.fsync(handle.fileno())
-    handle.close()
-    os.utime(lock, ns=(mtime_ns, mtime_ns))
-    os.replace(lock, index)
-    replaced = True
+  if mtime_ns is not None:
+    os.utime(staged, ns=(mtime_ns, mtime_ns))
 
+
+def _take_index_lock(repo: Path) -> Path:
+  """Take Git's ``index.lock`` as a hard link of the prepared file: it
+  appears whole or not at all, and its bytes say whose it is."""
+  _index, lock, staged = _index_files(repo)
   try:
-    yield replace_index
+    os.link(staged, lock)
+  except FileExistsError as exc:
+    raise PlatformUpdateError("local_changes_busy") from exc
+  return lock
+
+
+@contextlib.contextmanager
+def _index_lock(repo: Path) -> Iterator[None]:
+  """Hold Git's own ``index.lock`` while a capture reads, so no Git command
+  writes the shared index meanwhile. It holds ``_CAPTURE_READING``, so a
+  capture that dies holding it leaves a lock boot can prove is no Git
+  writer's (``_release_dead_capture``)."""
+  _index, _lock, staged = _index_files(repo)
+  _prepare_lock(staged, _CAPTURE_READING)
+  try:
+    lock = _take_index_lock(repo)
   finally:
-    if not replaced:
-      handle.close()
-      lock.unlink(missing_ok=True)
+    staged.unlink(missing_ok=True)
+  try:
+    yield
+  finally:
+    lock.unlink(missing_ok=True)
 
 
 def _index_file(repo: Path) -> tuple[bytes, int] | None:
@@ -6499,15 +6558,98 @@ def _index_file(repo: Path) -> tuple[bytes, int] | None:
     return None
 
 
-def _swap_index(repo: Path, expected: bytes | None, data: bytes, mtime_ns: int) -> bool:
-  """Replace the shared index with ``data`` stamped ``mtime_ns``, only while
-  it still holds exactly ``expected``; False changes nothing. Git's lock is
-  held for the replacement alone."""
-  with _index_lock(repo) as replace_index:
+def _swap_index(repo: Path, expected: bytes | None) -> bool:
+  """Replace the shared index with the prepared file (``_prepare_lock``),
+  bytes and time, only while it still holds exactly ``expected``; False
+  changes nothing. Git's lock is held for the replacement alone."""
+  index, _lock, _staged = _index_files(repo)
+  lock = _take_index_lock(repo)
+  replaced = False
+  try:
     if (_index_file(repo) or (None,))[0] != expected:
       return False
-    replace_index(data, mtime_ns)
+    os.replace(lock, index)
+    replaced = True
     return True
+  finally:
+    if not replaced:
+      lock.unlink(missing_ok=True)
+
+
+def _capture_journal(
+  repo: Path, action: Literal["capture", "give_back"], served: str,
+  data: bytes, replaces: bytes | None,
+) -> dict:
+  """The journal record of a capture (the branch moves from ``served`` to
+  the carried commit, the journal's ``pre``, then the index is swapped for
+  the snapshot's) or a give-back (the branch moves back, then the owner's
+  index is swapped in again). ``data`` is the index swapped in, prepared
+  in the private file first; ``replaces``, the one it replaces.
+
+  ``phase`` is ``planned`` until the branch moved, then ``ref_moved``; the
+  lock is taken only after that. Each is written durably before the step
+  it allows. ``_settle_capture`` reads it at boot."""
+  _index, lock, staged = _index_files(repo)
+  return {
+    "action": action, "phase": "planned", "served": served,
+    "lock": str(lock), "staged": str(staged),
+    "sha256": hashlib.sha256(data).hexdigest(),
+    "replaces": None if replaces is None else hashlib.sha256(replaces).hexdigest(),
+  }
+
+
+def _settle_capture(repo: Path, local: str, journal: dict) -> None:
+  """Boot: settle what a capture or give-back that died left
+  (``_capture_journal``), before anything else reads the journal.
+
+  Nothing is guessed. The branch must be at the served tip or the carried
+  commit, or a newer writer owns it and boot stops. A stranded
+  ``index.lock`` is removed only past the branch move and only when its
+  bytes are the ones the record swaps in: it is the hard link the dead
+  process took, and the rename never happened. A capture whose index was
+  swapped in is carried, as when capture returns: its journal becomes that
+  plain one, recovered as any carried checkout. Any other capture is
+  undone: the branch moves back; it never touched the index. A give-back
+  is finished: the owner's index goes back from the private file, proven
+  by its bytes, and the branch moves back. Any other lock is another
+  writer's: it stays, and boot stops when it needs it.
+  """
+  record = journal["capture"]
+  carried, served, phase = journal["pre"], record["served"], record["phase"]
+  index, lock, staged = _index_files(repo)
+  if (record["lock"], record["staged"]) != (str(lock), str(staged)):
+    raise BootTransactionError("Interrupted capture names other files; marker retained")
+  tip = _rev(repo, local)
+  if tip not in (served, carried):
+    raise BootTransactionError("Interrupted capture's branch moved on; marker retained")
+  if phase == "ref_moved" and _file_sha256(lock) == record["sha256"]:
+    lock.unlink()
+  current = _file_sha256(index)
+  if record["action"] == "capture" and phase == "ref_moved" and current == record["sha256"]:
+    if tip != carried or lock.exists():
+      raise BootTransactionError("Interrupted capture's index is locked or moved; marker retained")
+    _write_reconcile_pre(carried)
+    staged.unlink(missing_ok=True)
+    return
+  if record["action"] == "give_back" and current == record["replaces"] != record["sha256"]:
+    if lock.exists() or _file_sha256(staged) != record["sha256"]:
+      raise BootTransactionError("Interrupted give-back cannot swap its index; marker retained")
+    _swap_index(repo, _index_file(repo)[0])
+  if tip == carried:
+    _git("update-ref", f"refs/heads/{local}", served, carried, repo=repo)
+  staged.unlink(missing_ok=True)
+  _clear_reconcile_pre()
+
+
+def _release_dead_capture(repo: Path) -> None:
+  """Boot, under the updater's lock, so no capture is running: remove the
+  read lock a dead capture left (``_index_lock``) and the private file
+  once no journal names it."""
+  _index, lock, staged = _index_files(repo)
+  with contextlib.suppress(FileNotFoundError):
+    if lock.read_bytes() == _CAPTURE_READING:
+      lock.unlink()
+  staged.unlink(missing_ok=True)
 
 
 def _sequencer_in_progress(repo: Path) -> bool:
@@ -6596,12 +6738,14 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
   ``tree``, when given, is the one the owner read; any other is
   ``version_changed``. A staged version that tree would not keep is refused
   too (``_staged_outside``). All of that is read under Git's index lock.
-  Only then, with the lock released, are the checkout journal written and
-  ``local`` moved, compare-and-swap, to the transient ``working-tree`` commit
-  ``_restore_working_edits`` and boot recovery unwind; the snapshot's own
-  index then replaces the shared one if that still holds exactly what was
-  read (``_swap_index``). ``git add`` never runs on the shared index, and the
-  file the owner had, with its time, is kept for ``_give_back``.
+  Only then, with the lock released, is ``local`` moved, compare-and-swap,
+  to the transient ``working-tree`` commit ``_restore_working_edits`` and
+  boot recovery unwind; the snapshot's own index then replaces the shared
+  one if that still holds exactly what was read (``_swap_index``). The
+  journal names the served tip and each step before it is taken
+  (``_capture_journal``), so boot settles a capture that dies at any point.
+  ``git add`` never runs on the shared index, and the file the owner had,
+  with its time, is kept for ``_give_back``.
   """
   from app import source_status  # not a boot module, unlike this one
 
@@ -6630,16 +6774,24 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
           unit=app_git.OVERLAY_WORKING_UNIT, disposition="wip",
         ),
       ).stdout.strip()
-  _write_reconcile_pre(pre)
+  _index, _lock, staged = _index_files(repo)
+  record = _capture_journal(repo, "capture", served, captured[0], original and original[0])
   try:
+    _prepare_lock(staged, *captured)
+    _write_reconcile_pre(pre, capture=record)
     _git("update-ref", f"refs/heads/{local}", pre, served, repo=repo)
-    if not _swap_index(repo, original and original[0], *captured):
+    _write_reconcile_pre(pre, capture={**record, "phase": "ref_moved"})
+    if not _swap_index(repo, original and original[0]):
       raise PlatformUpdateError("local_changes_busy")  # staged meanwhile
   except BaseException:
     if _rev(repo, local) == pre:
       _git("update-ref", f"refs/heads/{local}", served, pre, repo=repo, check=False)
+    staged.unlink(missing_ok=True)
     _clear_reconcile_pre()
     raise
+  # Carried: from here the journal is the plain one of a carried checkout.
+  _write_reconcile_pre(pre)
+  staged.unlink(missing_ok=True)
   return _Capture(_Carried(served=served, pre=pre, working=pre), original)
 
 
@@ -6655,27 +6807,41 @@ def _give_back(repo: Path, local: str, capture: _Capture) -> None:
   else is newer work, around which the carried commit is unwound instead
   (``_restore_working_edits``), keeping every file. The branch moves back
   first, compare-and-swap and without Git's index lock; the index file is
-  then swapped only if it is still the one just checked.
+  then swapped only if it is still the one just checked. The journal names
+  both steps first (``_capture_journal``), so boot finishes a give-back
+  that dies between them.
   """
   carried = capture.carried
   if carried.working is None:
     return
-  if _read_reconcile_pre() == (carried.pre, None):
-    _clear_reconcile_pre()  # the capture's own: no checkout moved
+  # The capture's own journal: no checkout moved.
+  own = _read_reconcile_journal() == {"pre": carried.pre, "tip": None}
   shared = _index_file(repo)
   if (
-    capture.index is not None and shared is not None and not RECONCILE_PRE_FLAG.exists()
+    capture.index is not None and shared is not None
+    and (own or not RECONCILE_PRE_FLAG.exists())
     and _rev(repo, local) == carried.pre and not _head_detached(repo)
     and _index_entries(repo) == (_tree_entries(repo, carried.pre), [])
-    and _git(
+  ):
+    _index, _lock, staged = _index_files(repo)
+    record = _capture_journal(repo, "give_back", carried.served, capture.index[0], shared[0])
+    _prepare_lock(staged, *capture.index)
+    _write_reconcile_pre(carried.pre, capture=record)
+    moved = _git(
       "update-ref", f"refs/heads/{local}", carried.served, carried.pre,
       repo=repo, check=False,
     ).returncode == 0
-  ):
-    # Staged meanwhile, the newer index stays: it holds every carried file.
-    with contextlib.suppress(PlatformUpdateError):
-      _swap_index(repo, shared[0], *capture.index)
-    return
+    if moved:
+      _write_reconcile_pre(carried.pre, capture={**record, "phase": "ref_moved"})
+      # Staged meanwhile, the newer index stays: it holds every carried file.
+      with contextlib.suppress(PlatformUpdateError):
+        _swap_index(repo, shared[0])
+    staged.unlink(missing_ok=True)
+    _clear_reconcile_pre()
+    if moved:
+      return
+  elif own:
+    _clear_reconcile_pre()
   _restore_working_edits(repo, local)
 
 

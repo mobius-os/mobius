@@ -1171,3 +1171,230 @@ def test_finishing_a_parked_restore_on_another_branch_changes_nothing(clone_env,
 
   assert _exact(platform) == before
   assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+# ── Boot recovery stops before a forced checkout could remove a checkout ──
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_boot_stops_before_removing_a_nested_checkout_where_a_file_returns(
+  clone_env, published, monkeypatch, committed,
+):
+  """The interrupted Return removed the tracked file ``box``; a nested
+  checkout then appeared at ``box/nested/``. Putting the previous checkout
+  back writes ``box`` over it, and a forced checkout would delete it whole:
+  with no commit Git cannot even snapshot it, and with one a snapshot holds
+  only the commit, not its history or uncommitted files. Boot stops first,
+  journal kept."""
+  _origin, platform = clone_env
+  _local_commit(platform, edits={"box": "a tracked file\n", "backend/app/boxed.py": "BOX = 1\n"}, msg="box")
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", _raise)
+    with pytest.raises(pu.PlatformUpdateError, match="^return_incomplete$"):
+      _return(platform)
+  assert pu.RECONCILE_PRE_FLAG.exists() and not (platform / "box").exists()
+  marked = pu._read_reconcile_pre()
+  nested = platform / "box/nested"
+  nested.mkdir(parents=True)
+  _git(nested, "init", "-q")
+  (nested / "idea.txt").write_text("not committed yet\n")
+  if committed:
+    _git(nested, "add", "idea.txt")
+    _git(nested, "commit", "-q", "-m", "idea")
+    (nested / "idea.txt").write_text("edited, not committed\n")
+  kept = {str(p.relative_to(nested)): p.read_bytes() for p in sorted(nested.rglob("*")) if p.is_file()}
+
+  with pytest.raises(Exception):
+    pu.boot_guard_clean_served_tree(platform)
+
+  assert pu._read_reconcile_pre() == marked
+  assert _head(platform) in marked
+  assert {str(p.relative_to(nested)): p.read_bytes() for p in sorted(nested.rglob("*")) if p.is_file()} == kept
+
+
+# ── A capture that dies at any step is settled by boot ────────────────────
+
+def _index_files(platform) -> list[str]:
+  """The index and anything beside it: no lock, no private file left."""
+  return sorted(p.name for p in (platform / ".git").iterdir() if p.name.startswith("index"))
+
+
+def _die_during(platform, view, arrange) -> None:
+  """Run Return in a forked process that ``arrange`` kills with exit 17 at
+  one exact point: a real death, so no cleanup of the dying process runs."""
+  child = os.fork()
+  if child == 0:
+    try:
+      arrange()
+      _return(platform, view)
+    finally:
+      os._exit(1)
+  deadline = time.monotonic() + 120
+  while not (ended := os.waitpid(child, os.WNOHANG))[0]:
+    if time.monotonic() > deadline:
+      os.kill(child, 9)
+      os.waitpid(child, 0)
+      pytest.fail("the Return process neither died nor finished")
+    time.sleep(0.05)
+  assert os.waitstatus_to_exitcode(ended[1]) == 17
+
+
+def _kill_on_git(served, *, before: bool, giving_back: bool = False):
+  """Die at the branch move: the capture's (old value ``served``) or the
+  give-back's (new value ``served``), before or right after it."""
+  real = pu._git
+
+  def git(*args, **kwargs):
+    moves = args[:2] == ("update-ref", "refs/heads/main") and (
+      args[2:3] == (served,) if giving_back else args[3:4] == (served,)
+    )
+    if moves and before:
+      os._exit(17)
+    done = real(*args, **kwargs)
+    if moves:
+      os._exit(17)
+    return done
+
+  return lambda: setattr(pu, "_git", git)
+
+
+def _kill_on_index_rename(platform, *, nth: int, after: bool):
+  """Die at the ``nth`` rename of ``index.lock`` over the index."""
+  real, seen = os.replace, []
+  index, lock = platform / ".git/index", platform / ".git/index.lock"
+
+  def replace(src, dst, *args, **kwargs):
+    if (os.fspath(src), os.fspath(dst)) == (os.fspath(lock), os.fspath(index)):
+      seen.append(1)
+      if len(seen) == nth and not after:
+        os._exit(17)
+      real(src, dst, *args, **kwargs)
+      if len(seen) == nth:
+        os._exit(17)
+      return None
+    return real(src, dst, *args, **kwargs)
+
+  return lambda: setattr(os, "replace", replace)
+
+
+def _kill_while_reading(platform):
+  from app import source_status
+
+  real = source_status.working_tree_snapshot
+
+  def snapshot(*args, **kwargs):
+    if (platform / ".git/index.lock").exists():
+      os._exit(17)  # holding the lock capture reads the index under
+    return real(*args, **kwargs)
+
+  return lambda: setattr(source_status, "working_tree_snapshot", snapshot)
+
+
+def _then_fail_saving():
+  def fail(*_args, **_kwargs):
+    raise pu.PlatformUpdateError("version_changed")
+
+  return lambda: setattr(pu, "_save_carried_changes", fail)
+
+
+def _both(*steps):
+  return lambda: [step() for step in steps]
+
+
+# Each boundary: where the process dies, and whether boot puts back exactly
+# what the owner had (HEAD, every ref, the raw index file and every file).
+CAPTURE_DEATHS = {
+  "reading the index": lambda p, s: _kill_while_reading(p),
+  "before the branch moves": lambda p, s: _kill_on_git(s, before=True),
+  "holding the index lock": lambda p, s: _kill_on_index_rename(p, nth=1, after=False),
+  "giving back, before the branch moves back": lambda p, s: _both(
+    _then_fail_saving(), _kill_on_git(s, before=True, giving_back=True)),
+  "giving back, after the branch moved back": lambda p, s: _both(
+    _then_fail_saving(), _kill_on_git(s, before=False, giving_back=True)),
+  "giving back, holding the index lock": lambda p, s: _both(
+    _then_fail_saving(), _kill_on_index_rename(p, nth=2, after=False)),
+}
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+@pytest.mark.parametrize("point", CAPTURE_DEATHS)
+def test_boot_puts_back_exactly_what_a_capture_that_died_found(clone_env, published, point):
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  view = platform_version.version_view(platform)
+  exact = _exact(platform)
+
+  _die_during(platform, view, CAPTURE_DEATHS[point](platform, served))
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert _exact(platform) == exact
+  assert _index_files(platform) == ["index"]
+  # And a later Return works.
+  name = _return(platform)["saved"]
+  assert _tree(platform, _saved(platform)[name]) == view["local"]["tree_sha"]
+  assert _index_files(platform) == ["index"]
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_boot_recovers_a_capture_that_died_right_after_swapping_the_index(clone_env, published):
+  """Past the swap the checkout is carried, as when capture returns: boot
+  recovers it as any carried checkout."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  work = _files(platform)
+  view = platform_version.version_view(platform)
+
+  _die_during(platform, view, _kill_on_index_rename(platform, nth=1, after=True))
+  assert _head(platform) != served
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert not pu.RECONCILE_PRE_FLAG.exists()
+  assert not (platform / ".git/index.lock").exists()
+  assert _head(platform) == served and _files(platform) == work
+
+
+FOREIGN_LOCK = b"DIRC another writer's index, not this capture's\n"
+
+
+FOREIGN_LOCK_CASES = {
+  # Undoing a capture that never swapped the index needs no lock.
+  "before the swap": (lambda p, s: _kill_on_git(s, before=False), False),
+  # A capture that did is recovered by a forced checkout, which needs it.
+  "after the swap": (lambda p, s: _kill_on_index_rename(p, nth=1, after=True), True),
+  # A give-back still has the owner's index to put back, which needs it.
+  "giving back": (lambda p, s: _both(
+    _then_fail_saving(), _kill_on_index_rename(p, nth=2, after=False)), True),
+}
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+@pytest.mark.parametrize("case", FOREIGN_LOCK_CASES)
+def test_boot_never_removes_an_index_lock_it_did_not_create(clone_env, published, case):
+  """Another writer's ``index.lock`` is never removed. Where boot needs it,
+  boot stops and keeps the journal; where it does not, boot settles."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  view = platform_version.version_view(platform)
+  exact = _exact(platform)
+  kill, stops = FOREIGN_LOCK_CASES[case]
+
+  _die_during(platform, view, kill(platform, served))
+  lock = platform / ".git/index.lock"
+  lock.unlink(missing_ok=True)  # the dead process's own, if any, then
+  lock.write_bytes(FOREIGN_LOCK)  # another writer's
+
+  if stops:
+    journal = pu.RECONCILE_PRE_FLAG.read_bytes()
+    files, index = _files(platform), (platform / ".git/index").read_bytes()
+    head = _head(platform)
+    with pytest.raises(pu.BootTransactionError):
+      pu.boot_guard_clean_served_tree(platform)
+    assert pu.RECONCILE_PRE_FLAG.read_bytes() == journal
+    assert (platform / ".git/index").read_bytes() == index and _files(platform) == files
+    assert _head(platform) == head
+  else:
+    pu.boot_guard_clean_served_tree(platform)
+    assert _exact(platform) == exact
+  assert lock.read_bytes() == FOREIGN_LOCK
