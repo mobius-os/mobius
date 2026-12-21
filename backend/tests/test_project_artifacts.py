@@ -8,6 +8,7 @@ network in CI.
 """
 
 import asyncio
+import contextlib
 import mimetypes
 import os
 import time
@@ -367,22 +368,62 @@ def test_build_missing_source_records_error_not_500(client, auth, db):
   assert art["source_missing"] is True
 
 
-def test_builder_is_stopped_and_reaped_when_logging_fails(tmp_path, monkeypatch):
-  from unittest.mock import AsyncMock, Mock
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "log_error"])
+def test_a_stopped_builder_does_not_wait_for_output_it_no_longer_owns(
+  tmp_path, monkeypatch, ending,
+):
+  """Stopping a build kills its group and reaps it even when a process
+  outside the group still holds the output pipe and the pipe is full."""
+  import signal
 
-  proc = Mock(pid=123, communicate=AsyncMock())
-  kill = Mock()
-  monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-  monkeypatch.setattr(os, "killpg", kill)
-  monkeypatch.setattr(
-    project_builders, "_drain_to_log", AsyncMock(side_effect=OSError("log full")),
+  pid_file = tmp_path / "helper.pid"
+  script = (
+    f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' & "
+    f"while [ ! -s {pid_file} ]; do sleep 0.01; done; "
+    "head -c 1000000 /dev/zero; sleep 60"
   )
-  with pytest.raises(OSError, match="log full"):
-    asyncio.run(project_builders._run_confined(
-      ["build"], script=Path("build"), root=tmp_path, env={}, log_path=tmp_path / "log",
+
+  async def helper_started():
+    while not pid_file.exists() or not pid_file.read_text().strip():
+      await asyncio.sleep(0.01)
+
+  async def failing_log(stream, log_file):
+    await helper_started()
+    raise OSError("log full")
+
+  if ending == "log_error":
+    monkeypatch.setattr(project_builders, "_drain_to_log", failing_log)
+  if ending == "timeout":
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 1)
+  else:
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 120)
+
+  async def scenario():
+    build = asyncio.ensure_future(project_builders._run_confined(
+      ["bash", "-c", script], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log",
     ))
-  kill.assert_called_once_with(proc.pid, project_builders.signal.SIGKILL)
-  proc.communicate.assert_awaited_once_with()
+    if ending == "cancel":
+      await helper_started()
+      build.cancel()
+    # Before the fix this waited for the helper's 60 seconds to end.
+    done, _pending = await asyncio.wait({build}, timeout=10)
+    assert done, "stopping the build waited on a pipe writer outside its group"
+    return build
+
+  try:
+    build = asyncio.run(scenario())
+    expected = {
+      "timeout": (RuntimeError, "timed out"),
+      "cancel": (asyncio.CancelledError, None),
+      "log_error": (OSError, "log full"),
+    }[ending]
+    with pytest.raises(expected[0], match=expected[1]):
+      build.result()
+  finally:
+    if pid_file.exists() and pid_file.read_text().strip():
+      with contextlib.suppress(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 def test_stale_building_reads_error_and_allows_rebuild(

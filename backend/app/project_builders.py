@@ -775,9 +775,14 @@ async def _run_confined(
 async def _stop(proc: asyncio.subprocess.Process) -> None:
   with contextlib.suppress(ProcessLookupError):
     os.killpg(proc.pid, signal.SIGKILL)
-  # A log write may have failed with stdout still full. Drain the
-  # remaining pipe after killing the group so the transport can close.
-  await proc.communicate()
+  # Nothing is logged after a stop, so close our end of the output pipe
+  # instead of waiting for its EOF: a process that left the group can hold
+  # the pipe open, and after a failed log write it may be full. ``wait()``
+  # only returns once every pipe is closed.
+  output = proc._transport.get_pipe_transport(1)
+  if output is not None:
+    output.close()
+  await proc.wait()
 
 
 def _provider_script_env(
