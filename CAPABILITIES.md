@@ -127,6 +127,12 @@ not consent or credentials. If the result is uncertain, retries stay on that
 wallet and key even after a restart, package assignment, or a refused retry.
 A changed limit or expired confirmation may require Pay again on a booking
 miss; this never authorizes switching payment references.
+Assignment records the package and installation IDs together, even if the
+app never asks about the purchase again. Möbius keeps the scoped hash and
+wallet fingerprint of settled installation-key charges across removal. On
+reinstall, an earlier installation's use of the same key blocks the purchase
+with 503 `charge_outcome_unknown` without disclosing its receipt. Check the
+wallet before proceeding. Never change keys to get around this refusal.
 When the wallet replays a charge in either mode, Möbius checks its current
 booking on the same wallet. A full or partial refund returns 409
 `charge_reversed`; an unverifiable replay returns 503 `charge_outcome_unknown`.
@@ -155,8 +161,11 @@ transport failure or unreadable receipt on `/charges` answers 503
 idempotency key, never a new one. The client never retries automatically.
 Nothing is charged until the owner presses Pay on a sheet the shell shows
 over the app: until then the charge answers 409 `confirmation_required` (the
-app retries the same key). A cancel answers 403 `payment_declined` to every
-retry with that key for ten minutes; asking again takes a new key. A price
+app retries the same key). Cancel before dispatch answers 403 `payment_declined`
+to every retry with that key for ten minutes. Cancel on a retry stops another
+dispatch, not the earlier attempt. Keep the same key: a recorded payment
+returns its receipt, a refund returns 409 `charge_reversed`, and an unresolved
+attempt returns 503 `charge_outcome_unknown` while the cancellation holds. A price
 that cannot be read (502 `price_unreadable`), is unpriced (`price_not_found`), or
 exceeds `max_price_micro` (`price_changed`) is refused before the owner is
 asked. Charges are paid from credits only: any `method` other than

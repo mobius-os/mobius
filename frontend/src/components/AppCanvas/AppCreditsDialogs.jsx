@@ -88,6 +88,7 @@ export function AppCreditsPaymentDialog({
   })
   const name = appName || payment.app_name || 'This app'
   const figure = paymentAmount(payment)
+  const retryEnded = payment.retrying && refusal
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -95,7 +96,7 @@ export function AppCreditsPaymentDialog({
       <section className="app-consent canvas-credits__sheet">
         <CreditsSheetHead appId={appId} name={name} titleId={titleId}
           eyebrow="Credits payment"
-          title={refusal ? refusal.title : 'Confirm your purchase'} />
+          title={retryEnded ? 'This retry is no longer waiting' : refusal?.title || 'Confirm your purchase'} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
           <span className="canvas-credits__unit">in credits</span>
@@ -119,14 +120,16 @@ export function AppCreditsPaymentDialog({
         {refusal ? (
           <>
             <p className={refusal.failed ? 'app-consent__error' : 'app-consent__meta'}
-              role="alert">{refusal.message}</p>
+              role="alert">{retryEnded ? 'Check your wallet for the earlier payment.' : refusal.message}</p>
             <div className="app-consent__actions">
               <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</Button>
             </div>
           </>
         ) : (
           <>
-            <p className="app-consent__meta">Nothing is paid until you confirm.</p>
+            <p className="app-consent__meta">{payment.retrying
+              ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
+              : 'Nothing is paid until you confirm.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
               <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef}

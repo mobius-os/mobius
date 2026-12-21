@@ -1316,7 +1316,9 @@ charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 The key is scoped to your app, so another app's identical key never replays
 your charge. For an unpackaged app the scope is one installation. Keep
 the same key after a package ID is assigned: Möbius checks for a payment
-made by that installation before it became a package. After a timeout,
+made by that installation before it became a package. After reinstall, a
+prior installation's use of that key can block payment without returning a
+receipt. Stop and check the wallet rather than starting over. After a timeout,
 keep the original wallet connected. A later refusal does not establish
 that the first charge failed. Never replace the key. Even after a restart,
 a matching paid call can return its receipt without a new Pay prompt,
@@ -1333,9 +1335,11 @@ Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and
 the price. Pay authorizes at most that quote and only on the credits connection
 that supplied it. Retry the same charge with the same key every few seconds. It
-answers 200 once they press Pay, or 403 `payment_declined` if they cancel.
-A cancel holds: every retry with that key keeps answering `payment_declined`,
-so stop retrying it; a new purchase in your app takes a new key. Payments come
+answers 200 on verified payment. If they cancel before dispatch, stop on
+403 `payment_declined`. Cancel on a retry stops another dispatch but can't
+undo an earlier one. Check again with the same key: a late charge can still
+return 200, a refund 409 `charge_reversed`, and an uncertain outcome 503
+`charge_outcome_unknown`. Never treat that uncertainty as a decline. Payments come
 from credits only; a `method` other than `"credits"` answers 422
 `payment_method_unsupported`. At most five of your app's payments wait at
 once; another answers 429 `too_many_payments_waiting`. The `*` in a

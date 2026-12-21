@@ -7,7 +7,8 @@ first request is held with ``confirmation_required``; the app retries the same
 charge, with the same idempotency key, until the owner answers. Pay lets
 exactly that charge through; Cancel refuses it, and keeps refusing every retry
 with that key until the answer lapses, so an app that keeps retrying never puts
-the same payment to the owner again. Asking again takes a new key.
+the same payment to the owner again. Cancel on a retry cannot undo an
+earlier dispatch: its result must still be checked with the wallet.
 
 An app's payments wait in the order it asked, and the shell shows the oldest
 first, so two charges at once never push each other out. The same charge
@@ -73,6 +74,7 @@ class Payment:
   pairing: str
   listing_id: str | None = None
   binding: credits_client.StableListing | None = None
+  retrying: bool = False
   state: str = WAITING
   at: float = field(default_factory=time.monotonic)
   attempts: int = 0
@@ -86,6 +88,7 @@ class Payment:
 
   def view(self) -> dict:
     return {
+      **({"retrying": True} if self.retrying else {}),
       "id": self.id, "app_id": self.app_id, "app_name": self.app_name,
       # A listing-bound payment shows the handle its listing had when read.
       "seller": self.binding.seller if self.binding else self.seller,
@@ -117,10 +120,15 @@ def _expire() -> None:
       del _payments[pid]
 
 
-def _find(install_id: str, key: str) -> Payment | None:
+def _find(install_id: str, key: str, *, for_lookup: bool = False) -> Payment | None:
   payment = next((p for p in _payments.values() if p.install_id == install_id and p.key == key), None)
   # A cancellation covers the whole key, even before a changed quote's booking lookup.
   if payment is not None and payment.state == DECLINED:
+    if payment.retrying:
+      # Cancel refuses another dispatch, not one that already left.
+      if for_lookup:
+        return payment
+      raise _retry()
     raise HTTPException(403, {"code": "payment_declined", "message": "You cancelled this payment."})
   return payment
 
@@ -135,7 +143,7 @@ def _retry() -> HTTPException:
 def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key: str,
             expected: Payment | None, seller: str, priced_app: str,
             action: str, max_price_micro: int, describe: Callable[[], Quote | dict],
-            listing_id: str | None = None) -> Payment | dict:
+            listing_id: str | None = None, retrying: bool = False) -> Payment | dict:
   """Return a confirmed payment or an existing receipt, never both.
 
   A returned Payment reserves one attempt until finish(). No lock is
@@ -186,7 +194,7 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
                         description=quote.description or action,
                         currency=quote.currency,
                         price_micro=quote.price_micro, pairing=quote.pairing,
-                        listing_id=listing_id, binding=quote.binding)
+                        listing_id=listing_id, binding=quote.binding, retrying=retrying)
       _payments[payment.id] = payment
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "credits_charge_requested", "appId": str(app_id)})
@@ -201,10 +209,19 @@ def _confirmation_required() -> HTTPException:
 
 
 def held(install_id: str, key: str) -> Payment | None:
-  """The terms held for this key, refusing a cancelled payment."""
+  """A cancelled retry may still need to read back an earlier dispatch."""
   with _lock:
     _expire()
-    return _find(install_id, key)
+    return _find(install_id, key, for_lookup=True)
+
+
+def resolved(payment: Payment) -> None:
+  """A late booking makes the retry question obsolete, even after Cancel."""
+  with _lock:
+    if payment.in_flight or _payments.pop(payment.id, None) is None:
+      return
+  from app.broadcast import get_system_broadcast
+  get_system_broadcast().publish({"type": "credits_charge_answered", "appId": str(payment.app_id)})
 
 
 def finish(payment: Payment, *, refused: bool) -> None:

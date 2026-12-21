@@ -46,8 +46,13 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 import httpx
 from fastapi import HTTPException
+from sqlalchemy import Column, String, event, inspect, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
+from app import models
 from app.config import get_settings
+from app.database import Base
 from app.launcher_side import STAGING, boot_side
 from app.runtime_identity import broker_client
 from app.sqlite_policy import connection_pragmas
@@ -684,6 +689,32 @@ def _payment_credentials(pairing: str | None) -> dict:
   return credentials
 
 
+class CreditsAdoption(Base):
+  """A package can be assigned and purged between two payment requests."""
+
+  __tablename__ = "credits_adoptions"
+  package_id = Column(String(128), primary_key=True)
+  install_id = Column(String(32), primary_key=True)
+
+
+@event.listens_for(models.App, "after_update")
+def _remember_adoption(mapper, connection, app):
+  # Commit the namespace link with the assignment itself. A rollback must
+  # leave neither behind. No grant, receipt or Pay crosses installations.
+  if inspect(app).attrs.package_id.history.has_changes() and app.package_id and app.install_id:
+    connection.execute(sqlite_insert(CreditsAdoption).values(
+      install_id=app.install_id, package_id=app.package_id,
+    ).on_conflict_do_nothing(index_elements=["package_id", "install_id"]))
+
+
+def previous_local_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
+  if not app.package_id:
+    return ()
+  prior = db.scalars(select(CreditsAdoption.install_id).where(
+    CreditsAdoption.package_id == app.package_id, CreditsAdoption.install_id != app.install_id))
+  return tuple(app_scoped_key(f"install:{old}", call) for old in prior)
+
+
 @contextmanager
 def _pending_charges():
   """Short transactions only. A missing or unreadable journal cannot authorize a POST."""
@@ -706,15 +737,23 @@ def _pending_charges():
       if create:
         db.execute("""CREATE TABLE pending (
           installation TEXT PRIMARY KEY, package TEXT UNIQUE,
-          sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL
+          sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL,
+          settled INTEGER NOT NULL DEFAULT 0
         )""")
       yield db
   except (OSError, sqlite3.Error) as error:
     raise _charge_outcome_unknown() from error
 
 
-def _pending(db: sqlite3.Connection, installation: str, package: str | None):
-  rows = db.execute("SELECT sent, pairing FROM pending WHERE installation = ? OR package = ?",
+@dataclass(frozen=True)
+class ChargeReference:
+  sent: str
+  pairing: str
+  settled: bool
+
+
+def _reference(db: sqlite3.Connection, installation: str, package: str | None) -> ChargeReference | None:
+  rows = db.execute("SELECT sent, pairing, settled FROM pending WHERE installation = ? OR package = ?",
                     (installation, package)).fetchall()
   if not rows:
     return None
@@ -722,43 +761,62 @@ def _pending(db: sqlite3.Connection, installation: str, package: str | None):
   # install, cannot be attributed to this caller.
   if len(rows) != 1 or rows[0][0] not in (installation, package):
     raise _charge_outcome_unknown()
-  return rows[0]
+  sent, pairing, settled = rows[0]
+  return ChargeReference(sent, pairing, bool(settled))
 
 
-def pending_charge(installation: str, package: str | None) -> tuple[str, str] | None:
-  """A timeout can outlive the Pay prompt and even the process.
-
-  Remember only scoped hashes and the wallet fingerprint, not consent,
-  credentials, the app's raw key, prices or receipts.
-  """
+def charge_reference(installation: str, package: str | None,
+                     previous: tuple[str, ...] = ()) -> ChargeReference | None:
+  """Remember scoped hashes and the wallet fingerprint, not consent or receipts."""
   with _pending_charges() as db:
-    pending = _pending(db, installation, package)
-    if pending and package:
-      # First package assignment also makes the unresolved local attempt
-      # relevant to a subsequent reinstall of that package.
+    for old in previous:
+      # An earlier installation may never have retried after adoption.
+      # Its local key can veto a second charge, never supply a receipt.
+      if db.execute("SELECT 1 FROM pending WHERE sent = ?", (old,)).fetchone():
+        raise _charge_outcome_unknown()
+    reference = _reference(db, installation, package)
+    if reference and package:
       db.execute("UPDATE pending SET package = ? WHERE installation = ? AND package IS NULL",
                  (package, installation))
-    return pending
+    return reference
 
 
 def reserve_charge(installation: str, package: str | None, sent: str, pairing: str) -> None:
   """Commit the exact destination before dispatch, rechecking after any quote."""
   _payment_credentials(pairing)
   with _pending_charges() as db:
-    pending = _pending(db, installation, package)
-    if pending is None:
-      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0)", (installation, package, sent, pairing))
-    elif pending == (sent, pairing):
+    reference = _reference(db, installation, package)
+    if reference is None:
+      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 0)", (installation, package, sent, pairing))
+    elif (reference.sent, reference.pairing) == (sent, pairing) and not (package and reference.settled):
       db.execute("UPDATE pending SET retried = 1 WHERE sent = ?", (sent,))
     else:
       raise _charge_outcome_unknown()
 
 
-def settle_charge(sent: str, pairing: str, *, refused: bool = False) -> None:
-  # A refusal settles only this POST. An earlier attempt could still commit.
+def settle_charge(sent: str, pairing: str, *, refused: bool = False,
+                  adopted_package: str | None = None) -> None:
   with _pending_charges() as db:
-    db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND (retried = 0 OR NOT ?)",
-               (sent, pairing, refused))
+    if refused:
+      # Refusing a retry cannot disprove an earlier charge.
+      db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND retried = 0 AND settled = 0",
+                 (sent, pairing))
+      return
+    if adopted_package:
+      # This may be the first time a local booking is seen after adoption.
+      existing = _reference(db, sent, adopted_package)
+      if not existing:
+        db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 1)",
+                   (sent, adopted_package, sent, pairing))
+        return
+      if existing.sent != sent or existing.pairing != pairing:
+        raise _charge_outcome_unknown()
+    # Only an installation-key booking needs a marker after settlement.
+    # A later adoption can be followed by purge without another checkout.
+    db.execute("UPDATE pending SET settled = 1 WHERE sent = ? AND pairing = ? AND sent = installation",
+               (sent, pairing))
+    db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND settled = 0",
+               (sent, pairing))
 
 
 def _has_booking(credentials: dict, key: str) -> bool:
@@ -774,7 +832,7 @@ def _has_booking(credentials: dict, key: str) -> bool:
 
 def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
-                  read_only: bool, pending_key: str | None) -> tuple[dict | None, str]:
+                  read_only: bool, reference: ChargeReference | None) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
 
   A pending dispatch identifies the one reference that can settle it.
@@ -782,19 +840,24 @@ def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str,
   A legacy row number can only block a purchase, not establish ownership.
   """
   credentials = _payment_credentials(pairing)
-  for key in (pending_key,) if pending_key is not None else keys:
+  for key in (reference.sent,) if reference else keys:
     booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
                            read_only=read_only)
-    if pending_key is not None:
+    if reference:
+      if reference.settled and key != keys[0] and booked is None:
+        raise _charge_outcome_unknown()
       # A confirmed booking under the first-choice key will still win on
       # the next read. On a miss or recovery under a lower-priority key,
       # another booking could instead mask a late charge or swap receipts.
       if booked is None or key != keys[0]:
         if any(_has_booking(credentials, other) for other in keys if other != key):
           raise _charge_outcome_unknown()
-      if booked is not None:
-        settle_charge(key, credentials["pairing"])
     if booked is not None:
+      if not reference or not reference.settled:
+        if key != keys[0]:
+          settle_charge(key, credentials["pairing"], adopted_package=keys[0])
+        elif reference:
+          settle_charge(key, credentials["pairing"])
       return booked, credentials["pairing"]
   if _has_booking(credentials, legacy_key):
     raise CreditsUnavailable(

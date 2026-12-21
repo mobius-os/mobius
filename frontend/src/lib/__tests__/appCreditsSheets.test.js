@@ -128,3 +128,18 @@ test('a payment answered already says so, and never that it failed', () => {
   button(html, 'Close')
   assert.doesNotMatch(html, />Pay /)
 })
+
+test('a retry never promises that an earlier payment failed or can be cancelled', () => {
+  const props = {
+    appId: 1, appName: 'Market', payment: { ...PAYMENT, retrying: true },
+    busy: false, error: '', onCancel: noop, onPay: noop, onClose: noop,
+  }
+  const waiting = render(createElement(AppCreditsPaymentDialog, props))
+  assert.match(waiting, /Cancel stops this retry, not the earlier payment/)
+  assert.doesNotMatch(waiting, /Nothing is paid/)
+  const ended = render(createElement(AppCreditsPaymentDialog, {
+    ...props, refusal: { title: 'Payment failed', message: 'Try again', failed: true },
+  }))
+  assert.match(ended, /Check your wallet for the earlier payment/)
+  assert.doesNotMatch(ended, /Payment failed|Try again|>Pay /)
+})

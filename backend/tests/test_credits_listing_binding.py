@@ -1513,3 +1513,89 @@ def test_dual_bookings_cannot_switch_the_receipt_on_a_later_retry(
   refund = client.post(path, json=body, headers=headers)
   assert refund.status_code == 409 and refund.json()["detail"]["code"] == "charge_reversed"
   assert not _calls(bound, post) and not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("stage", ["before_send", "recovered", "no_retry", "timeout", "rollback"])
+def test_adopted_installation_never_sells_its_call_twice_after_purge(
+  client, auth, db, bound, monkeypatch, listing, stage,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  app = _payer(db, "payer", grants=grants)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  path = "/api/identity/credits/charges"
+  post = "v2/charges" if listing else "charges"
+  _ask_and_pay(client, auth, app, _as(db, app, "private"), body)
+  if stage == "before_send":
+    app.package_id = "pkg-payer"
+    db.commit()
+  bound.answers[post] = httpx.ReadTimeout("no response") if stage == "timeout" else _booking(replayed=False)
+  sent = client.post(path, json=body, headers=_as(db, app, "private"))
+  assert sent.status_code == (503 if stage == "timeout" else 200)
+  [dispatch] = _calls(bound, post)
+  assert dispatch["json"]["idempotency_key"] == _booked_key(app)
+  if stage != "before_send":
+    app.package_id = "pkg-payer"
+    db.flush()
+    if stage == "rollback":
+      db.rollback()
+    else:
+      db.commit()
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  credits_confirmations.clear()
+  if stage in ("before_send", "recovered"):
+    recovery = client.post(path, json=body, headers=_as(db, app, "private"))
+    assert recovery.json()["charge_id"] == CHARGE_ID
+    assert len(_calls(bound, post)) == 1
+  row = app.id
+  db.delete(app)
+  db.commit()
+  new = _payer(db, "payer", row_id=row, grants=grants)
+  new.package_id = "pkg-payer"
+  db.commit()
+  # A later update can set the same ID without loading the old value.
+  db.expire(new)
+  new.package_id = "pkg-payer"
+  db.commit()
+  headers = _as(db, new, "private")
+  bound.calls.clear()
+  retry = client.post(path, json=body, headers=headers)
+  if stage != "rollback":
+    assert retry.status_code == 503 and retry.json()["detail"]["code"] == "charge_outcome_unknown"
+    assert CHARGE_ID not in retry.text and not bound.calls and not credits_confirmations.waiting(new.install_id)
+    retry = client.post(path, json={**body, "idempotency_key": "run-00000002"}, headers=headers)
+  assert retry.json()["detail"]["code"] == "confirmation_required"
+  assert not _calls(bound, post)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("cancel", [True, False])
+@pytest.mark.parametrize("refunded", [False, True])
+def test_retry_question_cannot_hide_a_late_booking(client, auth, db, bound, monkeypatch, listing, cancel, refunded):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  credits_confirmations.clear()
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+  assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  [question] = credits_confirmations.waiting(app.install_id)
+  assert question["retrying"]
+  bound.calls.clear()
+  if cancel:
+    assert credits_confirmations.answer(app.install_id, question["id"], False) == "answered"
+    missing = client.post(path, json=body, headers=headers)
+    assert missing.status_code == 503 and missing.json()["detail"]["code"] == "charge_outcome_unknown"
+    assert not credits_confirmations.waiting(app.install_id)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = (
+    _booking(status="reversed", reversed_micro=400_000) if refunded else _booking())
+  for limit in (499_999, 500_000):
+    retry = client.post(path, json={**body, "max_price_micro": limit}, headers=headers)
+    if refunded:
+      assert retry.status_code == 409 and retry.json()["detail"]["code"] == "charge_reversed"
+    else:
+      assert retry.status_code == 200 and retry.json()["charge_id"] == CHARGE_ID
+    assert not credits_confirmations.waiting(app.install_id)
+    assert credits_confirmations.answer(app.install_id, question["id"], True) == "gone"
+  assert not _calls(bound, post)
