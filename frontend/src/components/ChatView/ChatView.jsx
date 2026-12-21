@@ -856,8 +856,10 @@ export default function ChatView({
   // Whether a server projection was applied since this view mounted: only
   // then may drafts restored for requests no longer listed be rescued.
   const [ownerProjectionFresh, setOwnerProjectionFresh] = useState(false)
-  // A copy off screen receives no projections, so its list is stale: once it
-  // is hidden, only a projection applied after it is shown again counts.
+  // A copy off screen goes stale: once it is hidden, only a projection applied
+  // while it is on screen counts. One applied while hidden (an answer's
+  // response landing there) still updates its list, but returning to view
+  // re-runs the load, whose projection is the one that counts.
   useLayoutEffect(() => { if (hidden) setOwnerProjectionFresh(false) }, [hidden])
   const ownerProjectionRef = useRef(ownerEnvelope(cached))
   // Shown requests an applied projection closed, kept as trace sources until
@@ -877,7 +879,7 @@ export default function ChatView({
     const incoming = acceptedOwnerEnvelope(previous, envelope)
     if (!incoming) return false
     ownerProjectionRef.current = incoming
-    setOwnerProjectionFresh(true)
+    if (!hiddenRef.current) setOwnerProjectionFresh(true)
     setOwnerClosedAwaitingRecord(kept => closedAwaitingRecord(kept, previous, incoming))
     if (!incoming.hidden && (previous?.requests || []).some(old => !incoming.requests.some(now => now.id === old.id))) {
       setOwnerClosedSerial(value => value + 1)
