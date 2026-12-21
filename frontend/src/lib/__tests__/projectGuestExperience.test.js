@@ -446,6 +446,17 @@ test('joining keeps the pass for this browser, with only a digest of the spent i
   }
 })
 
+test('the invitation screen promises no role: every member is a full collaborator', async () => {
+  const page = openSharePage({ path: '/project-invite', hash: '#invitation-secret-0123456789abcdef' })
+  try {
+    await settle(() => page.all().some(element => element.type === 'input'))
+    const intro = page.all().find(element => element.type === 'span' && typeof element.props.children === 'string' && element.props.children.startsWith('Your access'))
+    assert.equal(intro.props.children, 'Your access is limited to the project in this invitation. The owner can remove your access at any time.')
+  } finally {
+    page.close()
+  }
+})
+
 test('opening the spent invitation again in the same browser returns to its project', async () => {
   const secret = 'invitation-secret-0123456789abcdef'
   const page = openSharePage({
