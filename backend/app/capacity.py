@@ -217,6 +217,7 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       result[name] = {"exists": False, "bytes": 0, "entries": None, "truncated": exists is None}
   if not roots:
     return result
+  skipped = list(result)
   # -l makes each domain independent of operand order when Git has hard-links
   # across roots. Summed domain totals may therefore exceed physical volume
   # use; each individual figure is the domain's reclaim footprint.
@@ -226,16 +227,16 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   process = subprocess.Popen(
     argv,
     stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
     text=True,
   )
   timed_out = False
   try:
-    stdout, _ = process.communicate(timeout=_DU_TIME_BUDGET_S)
+    stdout, errors = process.communicate(timeout=_DU_TIME_BUDGET_S)
   except subprocess.TimeoutExpired:
     timed_out = True
     process.kill()
-    stdout, _ = process.communicate()
+    stdout, errors = process.communicate()
 
   by_path: dict[str, int] = {}
   for line in stdout.splitlines():
@@ -248,7 +249,10 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       continue
   # du can emit a subtotal even for a directory it could not finish.
   # Without per-root diagnostics no subtotal from a failed pass is certain.
-  failed = not timed_out and process.returncode != 0
+  # A timeout does not prove our kill ended du: it may already have exited
+  # on an error. Only a signal death leaves the printed subtotals complete,
+  # and only if du reported no error before it.
+  failed = process.returncode > 0 or bool(errors)
   for name, path in paths.items():
     if name in result:
       continue
@@ -260,6 +264,12 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       "truncated": failed or missing,
       **({"timed_out": True} if timed_out and missing else {}),
     }
+  # A root that appeared or became unreadable while du ran was never
+  # measured, so its zero is not a complete total.
+  for name in skipped:
+    exists = _domain_directory(paths[name])
+    if exists is not False:
+      result[name] = {**result[name], "exists": bool(exists), "truncated": True}
   return result
 
 

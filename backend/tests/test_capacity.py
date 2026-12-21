@@ -192,6 +192,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   class TimedOutDu:
     def __init__(self, *_args, **_kwargs):
       self.killed = False
+      self.returncode = None
 
     def communicate(self, timeout=None):
       if timeout is not None:
@@ -200,6 +201,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
 
     def kill(self):
       self.killed = True
+      self.returncode = -9
 
   monkeypatch.setattr(capacity.subprocess, "Popen", TimedOutDu)
 
@@ -209,6 +211,108 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   assert result["first"]["truncated"] is False
   assert result["second"]["truncated"] is True
   assert result["second"]["timed_out"] is True
+
+
+def test_du_failure_before_the_timeout_kill_is_not_a_complete_total(
+  tmp_path, monkeypatch,
+):
+  # The budget expired, but du had already exited on its own read error.
+  readable = tmp_path / "readable"
+  denied = tmp_path / "denied"
+  readable.mkdir()
+  denied.mkdir()
+
+  class FailedBeforeKill:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      self.returncode = 1
+      return f"8192\t{readable}\n4096\t{denied}\n", ""
+
+    def kill(self):
+      pass  # the child has already exited
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", FailedBeforeKill)
+  sizes = capacity._du_domain_sizes({"readable": readable, "denied": denied})
+  assert sizes["readable"]["truncated"] and sizes["denied"]["truncated"]
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_du_error_report_before_a_timeout_kill_is_not_complete(
+  tmp_path, monkeypatch,
+):
+  # du reported a read error, printed that root's subtotal, then was killed.
+  first = tmp_path / "first"
+  second = tmp_path / "second"
+  first.mkdir()
+  second.mkdir()
+
+  class ErrorThenKilled:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      return f"4096\t{first}\n", "du: cannot read directory: Permission denied\n"
+
+    def kill(self):
+      self.returncode = -9
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", ErrorThenKilled)
+  sizes = capacity._du_domain_sizes({"first": first, "second": second})
+  assert sizes["first"]["truncated"] is True
+
+
+def test_root_created_during_du_is_not_a_complete_zero(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  contributions = tmp_path / "contributions"
+  logs.mkdir()
+
+  class AppearsDuringScan:
+    returncode = 0
+
+    def __init__(self, argv, **_kwargs):
+      assert str(contributions) not in argv
+
+    def communicate(self, timeout=None):
+      contributions.mkdir()  # staged tree moved in while du ran
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", AppearsDuringScan)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": contributions})
+  assert sizes["logs"]["truncated"] is False
+  assert sizes["contributions"]["truncated"] is True
+  assert sizes["contributions"]["exists"] is True
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_root_still_absent_after_du_keeps_ranking(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  logs.mkdir()
+
+  class Du:
+    returncode = 0
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", Du)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": tmp_path / "gone"})
+  assert sizes["contributions"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert "largest use is logs" in capacity_history.alert_body({"domains": sizes}, None)
 
 
 # --- capacity.py: snapshot ---------------------------------------------------
