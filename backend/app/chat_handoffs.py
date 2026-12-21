@@ -284,13 +284,24 @@ def native_handoffs(db: Session, chat_id: str, *, goal_id: str | None,
 def goal_handoffs(db: Session, goal: models.ChatGoal, *, include_foreign_context=True,
                   page: PageHandoffFacts | None = None) -> GoalHandoffs:
   """``page`` is as for ``native_handoffs``."""
-  from app.goal_dependencies import goal_dependency_handoffs
   facts = page.lifecycle.get(goal.chat_id) if page is not None else None
-  return replace(native_goal_handoffs(db, goal, page=page), dependencies=tuple(
+  return replace(native_goal_handoffs(db, goal, page=page), dependencies=dependency_handoffs(
+    db, goal, include_foreign_context=include_foreign_context, facts=facts,
+  ))
+
+
+def dependency_handoffs(db: Session, goal: models.ChatGoal, *, include_foreign_context=True,
+                        facts: ChatLifecycleFacts | None = None) -> tuple[GoalDependencyHandoff, ...]:
+  """Only the cross-chat dependency handoffs of one Goal, without native reads.
+
+  ``facts`` is as for ``goal_dependency_handoffs``.
+  """
+  from app.goal_dependencies import goal_dependency_handoffs
+  return tuple(
     GoalDependencyHandoff(**item) for item in goal_dependency_handoffs(
       db, goal, include_foreign_context=include_foreign_context, facts=facts,
     )
-  ))
+  )
 
 
 def queued_goal_continuations(db, chat_id, goal_id, *, root_run_id=None) -> tuple[str, ...]:

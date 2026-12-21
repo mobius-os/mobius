@@ -83,12 +83,6 @@
 .app-consent__error { margin: 0; color: var(--danger); font-size: 12.5px; }
 .app-consent__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .app-consent--closed .app-consent__actions { justify-content: center; }
-.app-consent__btn {
-  min-height: 44px; padding: 10px 16px; border: 1px solid var(--border); border-radius: 11px;
-  background: transparent; color: inherit; font: inherit; font-size: 13px; font-weight: 750; cursor: pointer;
-}
-.app-consent__btn--primary { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-fg); }
-.app-consent__btn:disabled { opacity: .55; cursor: not-allowed; }
-.app-consent__btn:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 2px; }
+/* The answers are ui/Button (soft for the action, outline for the way out). */
 .app-consent-wrap { display: grid; place-items: center; overflow-y: auto; padding: 16px; }
 .app-consent-wrap .app-consent { margin: 0; max-height: none; }

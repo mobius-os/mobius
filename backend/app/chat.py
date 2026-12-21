@@ -150,6 +150,7 @@ from app.events import (
   finalize_blocks,
 )
 from app.providers import (
+  CHAT_MODEL_KEYS,
   DEFAULT_PROVIDER,
   AppModelProvider,
   BaseProvider,
@@ -7360,7 +7361,11 @@ async def _run_chat_impl_with_db(
   if provider_id == "mobius":
     if not agent_settings["model"] or not provider.declaration["models"]:
       raise ValueError("This Möbius model is unavailable. Refresh models and choose a current model.")
-  elif isinstance(provider, AppModelProvider) and not agent_settings["model"]:
+  elif isinstance(provider, AppModelProvider) and (
+    not agent_settings["model"] or (
+      run_policy is None and provider.model_installation != agent_settings.get("model_installation")
+    )
+  ):
     raise ValueError("This app model is unavailable. Refresh models and choose a current model.")
 
   # Helpers inherit this admission's resolved selection, not mutable global
@@ -7383,7 +7388,7 @@ async def _run_chat_impl_with_db(
   # user's pick. Turn-start worker reads finish before chat_row is loaded.
   if run_policy is None and chat_row is not None and chat_overrides is None:
     snapshot = {}
-    for k in ("model", "effort", "effort_by_provider"):
+    for k in CHAT_MODEL_KEYS:
       if k not in agent_settings:
         continue
       value = agent_settings.get(k)

@@ -894,11 +894,11 @@ test("a project's chat in front counts as on screen for the shell's visible-chat
 
 test('only the focused project opens on a chat, and it does so without taking focus', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
-  const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
   // A project merely visible beside a focused pane (a restored split) waits.
+  // What the project does with `inFront` (an unfocused project waits, a
+  // focused empty one opens its chat as its own item, a restored one whose
+  // last item closes starts nothing) is mounted in projectPhoneWorkspace.test.js.
   assert.match(shellSource, /inFront=\{covering\}/)
-  assert.match(workspaceSource, /if \(!inFront \|\| openedOnChatRef\.current \|\| tabs\.length/)
-  assert.match(workspaceSource, /const chat = await onStartChat\?\.\(\)[^]*?openTab\(`chat:\$\{chat\.id\}`\)/)
   // The starting chat opens as the project's own tab: no navigation, no focus.
   assert.match(shellSource, /onStartChat=\{\(\) => projectStartingChat\(project\)\}/)
   const start = shellSource.indexOf('async function projectStartingChat(')

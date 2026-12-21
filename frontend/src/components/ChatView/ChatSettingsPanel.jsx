@@ -67,6 +67,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { expectedInstallation } from './modelSelectionPolicy.js'
 import { apiFetch, chatPath } from '../../api/client.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
 import { authQueries, modelQueries } from '../../hooks/queries.js'
@@ -88,6 +89,7 @@ import {
 } from './providerSwitch.js'
 import {
   PROVIDER_AVAILABILITY_PHASE,
+  configuredProviderOrder,
   mobiusOutOfCredit,
   resolveProviderAvailability,
   visibleProviderModels,
@@ -137,6 +139,7 @@ export default function ChatSettingsPanel({
   chat,
   provider,
   effective,
+  recoveryScope,
   hasAssistantTurns,
   autoResumeEnabled = false,
   autoResumeSaving = false,
@@ -206,7 +209,10 @@ export default function ChatSettingsPanel({
     registryQuery.isError || prefsQuery.isError
   )
 
-  const [draftModel, setDraftModel] = useState(effective?.model || '')
+  const [draftChoice, setDraftChoice] = useState({
+    model: effective?.model || '', installation: effective?.model_installation,
+  })
+  const { model: draftModel, installation: draftInstallation } = draftChoice
   const [draftEffort, setDraftEffort] = useState(effective?.effort || '')
   const [draftProvider, setDraftProvider] = useState(provider || 'claude')
   // Per-provider effort memory. The two SDKs' effort enums don't
@@ -229,7 +235,9 @@ export default function ChatSettingsPanel({
     failedSettingsSave(settingsSaveTailRef, chatId).then(outcome => {
       if (!mounted || !outcome?.draft) return
       const settings = outcome.draft.agent_settings_json
-      if (settings?.model !== undefined) setDraftModel(settings.model)
+      if (settings?.model !== undefined) setDraftChoice({
+        model: settings.model, installation: outcome.draft.expected_model_installation,
+      })
       if (settings?.effort !== undefined) setDraftEffort(settings.effort)
       if (settings?.effort_by_provider) setDraftEffortByProvider(settings.effort_by_provider)
       if (outcome.draft.provider) setDraftProvider(outcome.draft.provider)
@@ -254,11 +262,12 @@ export default function ChatSettingsPanel({
     // failed choice stays visible for explicit Retry; reverting it would make
     // the handoff payload disagree with the write being retried.
     if (saving || holdingFailedSave) return
-    setDraftModel(effective?.model || '')
+    setDraftChoice({ model: effective?.model || '', installation: effective?.model_installation })
     setDraftEffort(effective?.effort || '')
     setDraftEffortByProvider(effective?.effort_by_provider || {})
   }, [
     effective?.model,
+    effective?.model_installation,
     effective?.effort,
     effective?.effort_by_provider,
     chatId,
@@ -319,22 +328,9 @@ export default function ChatSettingsPanel({
     return operation
   }, [chatId, onChange, settingsSaveTailRef])
 
-  const switchProviderWithHandoff = useCallback(async ({
-    provider: nextProvider,
-    model,
-    effort,
-    effortByProvider,
-    switchId,
-  }) => {
+  const switchProviderWithHandoff = useCallback(async (request, effort, effortByProvider) => {
     if (!chatId) return false
-    const request = pendingSwitch || {
-      chatId,
-      sourceProvider: provider || 'claude',
-      model,
-      provider: nextProvider,
-      efforts: modelEfforts(providerInfoFor(nextProvider, providerStatusQuery.data).efforts, { id: model }),
-      switchId,
-    }
+    const { provider: nextProvider, switchId } = request
     beginProviderSwitch(chatId, request)
     setLocalError('')
     try {
@@ -351,13 +347,7 @@ export default function ChatSettingsPanel({
         setFailedSave(null)
         const res = await apiFetch(`${chatPath(chatId)}/provider-switch`, {
           method: 'POST',
-          body: JSON.stringify(providerSwitchPayload({
-            provider: nextProvider,
-            model,
-            effort,
-            effortByProvider,
-            switchId,
-          })),
+          body: JSON.stringify(providerSwitchPayload({ ...request, effort, effortByProvider })),
         })
         if (!res.ok) {
           // A validation failure (incompatible target model/effort) returns a
@@ -395,7 +385,7 @@ export default function ChatSettingsPanel({
       )
       return false
     }
-  }, [chatId, pendingSwitch, provider, providerStatusQuery.data, providerSwitchState?.status, settingsSaveTailRef])
+  }, [chatId, providerSwitchState?.status, settingsSaveTailRef])
 
   const handleEffortChange = useCallback((value) => {
     // Remember this effort under the active provider so a later
@@ -408,34 +398,36 @@ export default function ChatSettingsPanel({
     setDraftEffortByProvider(nextMap)
     patchChat({
       // With the drafted model goes its provider, as a model pick sends it.
-      ...(draftModel ? { provider: draftProvider } : {}),
+      ...(draftModel ? {
+        provider: draftProvider, ...expectedInstallation(draftProvider, draftInstallation),
+      } : {}),
       agent_settings_json: {
         ...(draftModel ? { model: draftModel } : {}),
         effort: value,
         effort_by_provider: nextMap,
       },
     })
-  }, [draftProvider, draftModel, draftEffortByProvider, patchChat])
+  }, [draftProvider, draftModel, draftInstallation, draftEffortByProvider, patchChat])
 
-  const switchProviderModel = useCallback(async (
-    value, providerValue, allowedEfforts, modelDefault, switchId = createProviderSwitchId(),
-  ) => {
+  const switchProviderModel = useCallback(async (request) => {
+    const { model: value, provider: providerValue, installation } = request
     if (isProviderSwitchBlocking(chatId)) return false
     // Cross-provider switch: restore this provider's last-known effort and
     // normalize it against the selected model's declared scale.
     const { effort: nextEffort, effortByProvider: nextEffortByProvider } = resolveSwitchEffort(
-      { provider: providerValue, efforts: allowedEfforts, modelDefault },
+      request,
       draftEffort,
       draftEffortByProvider,
     )
 
     if (!hasAssistantTurns) {
-      setDraftModel(value)
+      setDraftChoice({ model: value, installation })
       setDraftProvider(providerValue)
       setDraftEffort(nextEffort)
       setDraftEffortByProvider(nextEffortByProvider)
       patchChat({
         provider: providerValue,
+        ...expectedInstallation(providerValue, installation),
         agent_settings_json: modelSelectionSettings(value, nextEffort, nextEffortByProvider),
       })
       return true
@@ -444,15 +436,9 @@ export default function ChatSettingsPanel({
     if (providerSwitchInFlightRef.current) return false
     providerSwitchInFlightRef.current = true
     try {
-      const ok = await switchProviderWithHandoff({
-        provider: providerValue,
-        model: value,
-        effort: nextEffort,
-        effortByProvider: nextEffortByProvider,
-        switchId,
-      })
+      const ok = await switchProviderWithHandoff(request, nextEffort, nextEffortByProvider)
       if (!ok) return false
-      setDraftModel(value)
+      setDraftChoice({ model: value, installation })
       setDraftProvider(providerValue)
       setDraftEffort(nextEffort)
       setDraftEffortByProvider(nextEffortByProvider)
@@ -469,31 +455,28 @@ export default function ChatSettingsPanel({
     switchProviderWithHandoff,
   ])
 
-  const handlePickModel = useCallback(async (value, providerValue, allowedEfforts, modelDefault) => {
+  const handlePickModel = useCallback(async (row, providerValue, allowedEfforts) => {
+    const { id: value, default_effort: modelDefault, model_installation: installation } = row
     if (providerValue !== draftProvider) {
+      const request = {
+        chatId, sourceProvider: provider || 'claude', provider: providerValue,
+        model: value, installation, efforts: allowedEfforts, modelDefault,
+        switchId: createProviderSwitchId(),
+      }
       if (hasAssistantTurns) {
         if (providerSwitchInFlightRef.current) return
         if (!pendingSwitchPreviousRef.current) {
           pendingSwitchPreviousRef.current = {
             provider: draftProvider,
-            model: draftModel,
+            choice: draftChoice,
             effort: draftEffort,
           }
         }
         setLocalError('')
-        const request = {
-          chatId,
-          sourceProvider: provider || 'claude',
-          model: value,
-          provider: providerValue,
-          efforts: allowedEfforts,
-          modelDefault,
-          switchId: createProviderSwitchId(),
-        }
         stageProviderSwitch(chatId, request)
         return
       }
-      await switchProviderModel(value, providerValue, allowedEfforts, modelDefault)
+      await switchProviderModel(request)
       return
     }
     clearProviderSwitch(chatId)
@@ -503,17 +486,18 @@ export default function ChatSettingsPanel({
     pendingSwitchPreviousRef.current = null
     const nextEffort = validEffort(allowedEfforts, draftEffort, modelDefault)
     const nextEffortByProvider = rememberEffort(draftEffortByProvider, providerValue, nextEffort)
-    setDraftModel(value)
+    setDraftChoice({ model: value, installation })
     setDraftEffort(nextEffort)
     setDraftEffortByProvider(nextEffortByProvider)
     await patchChat({
       // Keep discovery's provider even when the server catalog is cold.
       provider: providerValue,
+      ...expectedInstallation(providerValue, installation),
       agent_settings_json: modelSelectionSettings(value, nextEffort, nextEffortByProvider),
     })
   }, [
     draftProvider,
-    draftModel,
+    draftChoice,
     hasAssistantTurns,
     draftEffort,
     draftEffortByProvider,
@@ -529,13 +513,7 @@ export default function ChatSettingsPanel({
       || compacting
       || providerSwitchInFlightRef.current
     ) return
-    const ok = await switchProviderModel(
-      pendingSwitch.model,
-      pendingSwitch.provider,
-      pendingSwitch.efforts,
-      pendingSwitch.modelDefault,
-      pendingSwitch.switchId,
-    )
+    const ok = await switchProviderModel(pendingSwitch)
     if (ok) {
       pendingSwitchPreviousRef.current = null
     }
@@ -549,7 +527,7 @@ export default function ChatSettingsPanel({
     const previous = pendingSwitchPreviousRef.current
     if (previous) {
       setDraftProvider(previous.provider)
-      setDraftModel(previous.model)
+      setDraftChoice(previous.choice)
       setDraftEffort(previous.effort)
     }
     clearProviderSwitch(chatId)
@@ -564,10 +542,17 @@ export default function ChatSettingsPanel({
     && draftModel !== effective?.model
   )
 
-  const hiddenIds = useMemo(() => prefs?.hidden_ids || [], [prefs?.hidden_ids])
-  const providerOrder = useMemo(() => providerOrderFor(registry), [registry])
+  // Closing the popover unmounts this panel. Revealing choices never edits preferences.
+  const [revealedProvider, setRevealedProvider] = useState(null)
+  const currentOnly = recoveryScope === 'current'
+  const hiddenIds = recoveryScope && revealedProvider === provider ? null : prefs?.hidden_ids
+  const providerOrder = useMemo(
+    () => currentOnly ? [provider] : providerOrderFor(registry),
+    [currentOnly, provider, registry],
+  )
   const selectedProvider = pendingSwitch?.provider ?? draftProvider
   const selectedModel = pendingSwitch?.model ?? draftModel
+  const selectedInstallation = (pendingSwitch || draftChoice).installation
   const autoResumeSwitchId = chatId
     ? `chat-settings-auto-resume-${chatId}`
     : undefined
@@ -601,6 +586,17 @@ export default function ChatSettingsPanel({
   ), [providerOrder, displayedByProvider, availability.configuredProviders, draftProvider, draftModel, prefs?.recent_ids])
 
   const currentProviderConfigured = availability.configuredProviders.has(draftProvider)
+  // A disconnected provider may retain a disabled row. Only count choices we can save.
+  const connected = configuredProviderOrder(providerOrder, availability.configuredProviders)
+  const hasVisibleChoice = connected.some(pid => displayedByProvider[pid].length > 0)
+  const hasHiddenChoices = connected.some(pid =>
+    displayedByProvider[pid].length < (catalogProviders(registry)?.[pid]?.length ?? 0),
+  )
+  const needsChoice = dataReady && (currentOnly || !selectedModel) && (!recoveryScope || hasVisibleChoice)
+  // A restored failed choice can be the only visible row. Keep alternatives reachable.
+  const showRecoveryHelp = dataReady && recoveryScope && (currentProviderConfigured || hasHiddenChoices) && (
+    !hasVisibleChoice || (holdingFailedSave && hasHiddenChoices)
+  )
   const currentProviderLabel = providerInfoFor(draftProvider, providerStatusQuery.data).label
   const allowanceUsageLabel = providerUsage?.allowanceSummary
     || providerUsage?.allowanceLabel
@@ -702,13 +698,27 @@ export default function ChatSettingsPanel({
         && !currentProviderConfigured && (
           <div className="csp__availability-warning" role="status">
             <span>
-              {availability.configuredProviders.size > 0
+              {(recoveryScope ? hasVisibleChoice : availability.configuredProviders.size > 0)
                 ? `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it, or choose a connected provider.' : 'Choose a connected provider or reconnect it in Settings.'}`
                 : `${currentProviderLabel} isn’t connected. ${draftProvider.startsWith('app-') ? 'Open its app to connect it.' : 'Connect a provider in Settings.'}`}
             </span>
           </div>
       )}
-      {dataReady && !selectedModel && (
+      {showRecoveryHelp && (
+        <div className="csp__availability-warning" role="status">
+          {hasHiddenChoices ? (
+            <>
+              <span>Revealing models won’t change your settings.</span>
+              <button type="button" onClick={() => setRevealedProvider(provider)}>
+                Show hidden models
+              </button>
+            </>
+          ) : (
+            <span>No models available. Open {currentProviderLabel} to add a model.</span>
+          )}
+        </div>
+      )}
+      {needsChoice && !showRecoveryHelp && (
         <div className="csp__selection-required" role="status" aria-live="polite">
           Choose a model before sending your message.
         </div>
@@ -723,7 +733,9 @@ export default function ChatSettingsPanel({
         )
         const rowEfforts = modelEfforts(info.efforts, m)
         const isPendingRow = pendingSwitch?.model === m.id && pendingSwitch?.provider === pid
-        const isSelected = selectedCatalogModel(registry, pid, selectedModel) === m.id && selectedProvider === pid
+        const isSelected = !currentOnly && selectedProvider === pid
+          && selectedCatalogModel(registry, pid, selectedModel) === m.id
+          && (!pid.startsWith('app-') || (m.model_installation && m.model_installation === selectedInstallation))
         return (
             <div key={`${pid}-${m.id}`}>
               <ModelPickerRow
@@ -741,7 +753,7 @@ export default function ChatSettingsPanel({
                   ? 'App chats keep their original provider. Create a new app chat to use this provider.'
                   : (isCrossProvider ? 'Switch this chat to this provider' : undefined)}
                 onSelect={() => {
-                  if (!appCrossProvider) handlePickModel(m.id, pid, rowEfforts, m.default_effort)
+                  if (!appCrossProvider) handlePickModel(m, pid, rowEfforts)
                 }}
               />
               {isSelected && !isPendingRow && (

@@ -512,23 +512,36 @@ def _mirror_agent_defaults(
   """
   if not owner_pick:
     return
-  # Keep the model's provider in the SAME atomic shared-file update. Live model
-  # discovery can expose ids outside KNOWN_MODELS, so model text alone is not a
-  # durable provider classifier.
-  patch = {"provider": provider_id}
-  for key in ("model", "effort", "effort_by_provider"):
-    value = settings_obj.get(key)
-    if value is not None:
-      patch[key] = value
-  if patch:
-    providers.update_agent_settings(
-      data_dir,
-      lambda current: {**current, **patch},
-    )
+  _save_picker_choice(data_dir, provider_id, settings_obj)
   owner = db.query(models.Owner).first()
   if owner is not None and owner.provider != provider_id:
     owner.provider = provider_id
     db.commit()
+
+
+def _bind_model_installation(
+  body: ChatPatch | ChatProviderSwitch, patch: dict, adapter: providers.BaseProvider | None,
+) -> None:
+  """An old picker, retry or copy cannot select a replacement installation."""
+  installation = adapter.model_installation if isinstance(adapter, providers.AppModelProvider) else None
+  if "expected_model_installation" in body.model_fields_set and (
+    not installation or installation != body.expected_model_installation
+  ):
+    raise HTTPException(409, "The model installation changed. Choose a model again.")
+  # None removes any previous binding on a switch back to a built-in.
+  patch["model_installation"] = installation
+
+
+def _save_picker_choice(data_dir: str, provider_id: str, settings: dict) -> None:
+  """Mirror the committed choice, including on an idempotent switch retry."""
+  def merge(current):
+    current["provider"] = provider_id
+    if settings.get("model"):
+      current.pop("model_installation", None)
+    current.update({k: settings[k] for k in providers.CHAT_MODEL_KEYS if settings.get(k) is not None})
+    return current
+
+  providers.update_agent_settings(data_dir, merge)
 
 
 def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
@@ -1016,9 +1029,7 @@ def _chat_detail_response(
   _has_assistant_turns = any(m.get("role") == "assistant" for m in coordinates)
   _chat_model = (settings_obj or {}).get("model")
   if isinstance(_chat_model, str) and _chat_model.strip():
-    provider = providers.provider_of_model(
-      _chat_model, preferred=chat.provider or "claude",
-    ) or chat.provider or "claude"
+    provider = providers.saved_chat_provider(_chat_model, chat.provider or "claude")
   elif _has_assistant_turns:
     provider = chat.provider or "claude"
   else:
@@ -2152,6 +2163,10 @@ def _apply_chat_patch(
         status_code=422, detail="Effort does not belong to the selected Möbius model.",
       )
 
+  if new_model:
+    model_provider = target_provider or chat.provider or "claude"
+    _bind_model_installation(body, agent_settings_patch, providers.PROVIDERS.get(model_provider))
+
   if body.clear_agent_settings:
     # Clearing picker overrides must not erase independent lifecycle state
     # attached to an update resolver or an auto-filed Goal chat.
@@ -2160,11 +2175,20 @@ def _apply_chat_patch(
       "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
       "recent_context",
     ) if key in existing}
-    snapshot = providers.snapshot_chat_agent_settings(
-      data_dir,
-      chat.provider or "claude",
-      fallback_model=providers.DEFAULT_MODELS.get(chat.provider or "claude"),
-    )
+    provider = chat.provider or "claude"
+    try:
+      snapshot = providers.snapshot_chat_agent_settings(
+        data_dir, provider, fallback_model=providers.DEFAULT_MODELS.get(provider),
+      )
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+    # Resolving the default can refresh the registry. Check the choice
+    # we would actually save, not the adapter from before that refresh.
+    if provider.startswith("app-") and (
+      not existing.get("model_installation")
+      or existing["model_installation"] != (snapshot or {}).get("model_installation")
+    ):
+      raise HTTPException(409, "The model installation changed. Choose a model again.")
     chat.agent_settings_json = {**(snapshot or {}), **lifecycle} or None
   elif body.agent_settings_json is not None:
     existing = _coerce_agent_settings(chat.agent_settings_json)
@@ -2337,18 +2361,7 @@ def _apply_chat_patch(
   # model snapshot back into the global defaults. Only an actual picker
   # mutation owns that side effect.
   if owners_default_pick and settings_obj and picker_settings_changed:
-    # Model + provider are one picker choice. Persist them in one atomic
-    # shared-file update so concurrent chats cannot split the pair.
-    mirror_patch = {"provider": chat.provider}
-    for key in ("model", "effort", "effort_by_provider"):
-      value = settings_obj.get(key)
-      if value is not None:
-        mirror_patch[key] = value
-    if mirror_patch:
-      providers.update_agent_settings(
-        data_dir,
-        lambda current: {**current, **mirror_patch},
-      )
+    _save_picker_choice(data_dir, chat.provider, settings_obj)
   # Provider is part of the picker default, so mirror it only when this
   # PATCH actually represents a picker/provider choice. A title, pin, or
   # auto-resume-only PATCH on a historical chat must not change which
@@ -3482,9 +3495,10 @@ async def _switch_chat_provider_locked(
     )
   source_provider = chat.provider or "claude"
   settings_patch = body.agent_settings_json.model_dump(exclude_unset=True)
-  request_fingerprint = _switch_request_fingerprint(
-    body.provider, settings_patch,
-  )
+  # Fingerprint what the picker saw, not whatever is installed on retry.
+  if "expected_model_installation" in body.model_fields_set:
+    settings_patch["model_installation"] = body.expected_model_installation
+  request_fingerprint = _switch_request_fingerprint(body.provider, settings_patch)
   existing_switch = next((
     message
     for message in reversed(transcript_rows.history(chat))
@@ -3549,6 +3563,7 @@ async def _switch_chat_provider_locked(
     )
   data_dir = get_settings().data_dir
   candidate = providers.get_provider(body.provider)
+  _bind_model_installation(body, settings_patch, candidate)
   auth_error = await run_in_threadpool(
     agent_relay.sign_in_error, candidate, data_dir, chat_id,
   )
@@ -4000,7 +4015,7 @@ def _merge_app_chat_settings(
   chat: models.Chat,
   *,
   system_prompt: str | None = None,
-  model: str | None = None,
+  model_choice: dict | None = None,
   effort: schemas.AgentEffort | None = None,
   report_date: str | None = None,
   report_kind: str | None = None,
@@ -4021,12 +4036,9 @@ def _merge_app_chat_settings(
       settings["system_prompt"] = value
     else:
       settings.pop("system_prompt", None)
-  if model is not None:
-    value = model.strip()
-    if value:
-      settings["model"] = value
-    else:
-      raise ValueError("A chat model cannot be cleared.")
+  if model_choice is not None:
+    settings.pop("model_installation", None)
+    settings.update(model_choice)
   if effort is not None:
     settings["effort"] = effort
   # report_date is already ISO-validated by AppChatCreate; chat.py reads it
@@ -4452,7 +4464,6 @@ def _add_app_chat(
   _merge_app_chat_settings(
     chat,
     system_prompt=body.system_prompt,
-    model=agent_settings["model"],
     effort=agent_settings.get("effort") if agent_settings else body.effort,
     report_date=body.report_date,
     report_kind=body.report_kind,
@@ -4842,6 +4853,11 @@ async def patch_app_chat(
         status_code=422,
         detail="The selected model does not belong to that provider.",
       )
+    model_choice = None
+    if body.model:
+      model_choice = {"model": body.model.strip()}
+      if installation := providers.model_installation(target_provider):
+        model_choice["model_installation"] = installation
     if body.provider is not None:
       if body.provider not in providers.PROVIDERS:
         raise HTTPException(
@@ -4875,7 +4891,7 @@ async def patch_app_chat(
             status_code=422,
             detail="Switching provider requires an explicitly selected model.",
           )
-        body = body.model_copy(update={"model": selection["model"]})
+        model_choice = {k: selection[k] for k in ("model", "model_installation") if k in selection}
         chat.provider = body.provider
         chat.session_id = None
     if (
@@ -4897,7 +4913,7 @@ async def patch_app_chat(
     _merge_app_chat_settings(
       chat,
       system_prompt=body.system_prompt,
-      model=body.model,
+      model_choice=model_choice,
       effort=body.effort,
       scope=body.scope,
       scope_label=body.scope_label,
