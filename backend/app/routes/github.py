@@ -355,6 +355,9 @@ class _PersonalAttemptOwner:
         "This contribution's publication claim no longer matches its reviewed inputs."
       )
     self.action_input = action_input
+    # Only the invocation that created a new receipt may certify its own
+    # pre-upload refusal. A replay of an old armed receipt has unknown history.
+    self.fresh_arm = False
     self.preclaim_input = (
       _personal_publication_input(preclaim_record)
       if isinstance(preclaim_record, dict) else None
@@ -382,7 +385,7 @@ class _PersonalAttemptOwner:
   ) -> None:
     if phase not in {
       "armed", "normalizing", "push_pending", "push_ambiguous", "branch_published",
-      "pr_ambiguous", "complete",
+      "pr_ambiguous", "complete", _PROVEN_PREUPLOAD_REFUSAL,
     }:
       raise ContributionSubmitError("The publication attempt entered an invalid phase.")
     # Before the first public mutation, drift aborts without creating a receipt.
@@ -390,6 +393,15 @@ class _PersonalAttemptOwner:
     # erase the evidence needed to reconcile that owner-approved action.
     if phase == "armed" and not preclaim:
       self.assert_current()
+    if phase == _PROVEN_PREUPLOAD_REFUSAL:
+      prior = self.receipt()
+      if (not self.fresh_arm or not prior or prior.get("phase") != "armed"
+          or not _is_preupload_refusal(effective_request, self.claim_input)
+          or record_patch):
+        raise ContributionSubmitError(
+          "This pre-upload refusal cannot prove that nothing was published.",
+          status_code=409, code="publication_unconfirmed",
+        )
     envelope = _signed_personal_attempt({
       "version": 1,
       "app_id": self.app_id,
@@ -409,6 +421,8 @@ class _PersonalAttemptOwner:
       ),
       json.dumps(envelope, ensure_ascii=False, separators=(",", ":")),
     )
+    if phase not in {"armed", _PROVEN_PREUPLOAD_REFUSAL}:
+      self.fresh_arm = False
     if phase != "armed" and not self._current_matches():
       raise ContributionSubmitError(
         "The reviewed public action completed or became ambiguous after the "
@@ -429,7 +443,7 @@ class _PersonalAttemptOwner:
       )
       or receipt.get("phase") not in {
         "armed", "normalizing", "push_pending", "push_ambiguous", "branch_published",
-        "pr_ambiguous", "complete",
+        "pr_ambiguous", "complete", _PROVEN_PREUPLOAD_REFUSAL,
       }
     ):
       return False
@@ -529,6 +543,7 @@ class _PersonalAttemptOwner:
       "action": "claim", "endpoint_action": self.action_input,
       "claim_sha256": self.claim_sha256,
     }, {}, preclaim=preclaim)
+    self.fresh_arm = True
 
   def replay_phase(self) -> str | None:
     if not self.permits_exact_replay():
@@ -757,6 +772,25 @@ def _personal_resume_allowed(
       status_code=409,
       detail="Another exact publication attempt still needs reconciliation.",
     )
+  if receipt.get("phase") == _PROVEN_PREUPLOAD_REFUSAL:
+    claim = receipt.get("claim_input") if isinstance(receipt.get("claim_input"), dict) else {}
+    if (
+      not (
+        (current.get("status") == "submitting"
+         and _personal_publication_input_sha256(current) == receipt.get("claim_sha256"))
+        or (current.get("status") == "prepared" and _receipt_claims_prepared(receipt, current))
+      )
+      or not _is_preupload_refusal(receipt.get("effective_request"), claim)
+      or patch != {}
+    ):
+      raise HTTPException(409, "The signed pre-upload refusal is incomplete or stale.")
+    restored = {**current, "status": "prepared", "updated_at": _now_iso()}
+    for key in ("personal_submit_input_sha256", "submit_started_at", "submitter"):
+      restored.pop(key, None)
+    restored = stamped(current, restored, lifecycle_moves.resume_released(current), record_path)
+    _write_record(record_path, restored)
+    _remove_personal_attempt(app_id, record_id)
+    raise HTTPException(409, "The proven pre-upload refusal was released. Review and approve a fresh Send; nothing was sent by this request.")
   if current.get("status") == "prepared" and isinstance(patch, dict):
     claim_input = receipt.get("claim_input")
     if not isinstance(claim_input, dict):
@@ -815,6 +849,21 @@ def _receipt_claims_prepared(receipt: dict, record: dict) -> bool:
 # public effect, on a new branch or an open PR, is visible from the branch tip
 # GitHub reports.
 _NO_EFFECT_ATTEMPT_PHASES = frozenset({"armed", "normalizing"})
+# Send signs this phase only for a refusal it raised before any fork or upload,
+# and only from the execution that armed the receipt (see _PersonalAttemptOwner).
+_PROVEN_PREUPLOAD_REFUSAL = "preupload_refused"
+
+
+def _is_preupload_refusal(request: object, claim: dict) -> bool:
+  """Whether ``request`` is Send's private-fork screenshot refusal for ``claim``."""
+  plan = claim.get("plan") if isinstance(claim.get("plan"), dict) else {}
+  return (
+    isinstance(request, dict)
+    and request.get("action") == "screenshot_private_fork"
+    and bool(contribution_screenshots.plan_entries(plan))
+    and request.get("repo") == (plan.get("repo") or claim.get("repo"))
+    and request.get("branch") == (plan.get("branch") or claim.get("branch"))
+  )
 _PUBLICATION_UNCONFIRMED = (
   "GitHub did not confirm whether this publication completed. It may already "
   "be public; check its outcome before sending it again."
@@ -860,6 +909,8 @@ def _attempt_may_be_public(owner: "_PersonalAttemptOwner") -> bool:
   an empty copy of the public target and carries no reviewed content.)
   """
   phase = _attempt_phase(owner)
+  if phase == _PROVEN_PREUPLOAD_REFUSAL:
+    return False
   if phase not in _NO_EFFECT_ATTEMPT_PHASES:
     return True
   plan = owner.claim_input.get("plan") if isinstance(owner.claim_input, dict) else None
@@ -929,7 +980,7 @@ def _release_unpublished_attempts(owners: Iterable["_PersonalAttemptOwner"]) -> 
   """
   released = True
   for owner in owners:
-    if owner.replay_phase() == "armed" and not _attempt_may_be_public(owner):
+    if owner.replay_phase() in {"armed", _PROVEN_PREUPLOAD_REFUSAL} and not _attempt_may_be_public(owner):
       owner.settle()
     else:
       released = False
@@ -3335,6 +3386,9 @@ def _observed_pr_record(record: dict, attempt: dict, result: dict) -> dict:
     "last_submit_push_sha": result["head_sha"], "last_submit_stage": "pushed",
     "last_submit_base_branch": result["base_branch"], "updated_at": now,
   }
+  if result.get("last_submit_screenshots"):
+    # An observed native attachment edit: its live image URLs are the witness.
+    settled["last_submit_screenshots"] = result["last_submit_screenshots"]
   if result.get("labels_requested"):
     settled["last_submit_labels_requested"] = result["labels_requested"]
     settled["last_submit_labels_applied"] = result["labels_applied"]

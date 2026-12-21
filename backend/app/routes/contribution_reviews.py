@@ -1850,8 +1850,14 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
   return await sheets._describe_status(ask, action, chat_approval=True)
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize) -> dict:
-  """Spend an approved card through the guarded path the owner's own button uses."""
+async def _apply_chat_action(db, principal, approval, action, body, identity, authorize,
+                             *, expected_base_sha=None) -> dict:
+  """Spend an approval through the guarded path the owner's own button uses.
+
+  `approval` is what the saved receipt names: an answered card, or a use of the
+  owner's standing grant (standing_pull_grants.py). `expected_base_sha` makes a
+  merge refuse when the target branch is no longer the tip that was reviewed.
+  """
   cwd = Path(get_settings().data_dir) / "platform"
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -1860,7 +1866,6 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       authorize()
       _parent(db, row, principal)
 
-    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
     if action == "repair-scope":
       if scope_identity(row) != identity:
         raise HTTPException(409, "The review run or its GitHub account changed. Nothing was recorded.")
@@ -1876,7 +1881,8 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
     return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
-                                               pr_job=pr_job, expected_identity=identity)
+                                               pr_job=pr_job, expected_identity=identity,
+                                               expected_base_sha=expected_base_sha)
   return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
@@ -1975,7 +1981,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if burned != 1:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  return await _apply_chat_action(db, principal, approval_id, intent.action, body,
+  approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
+  return await _apply_chat_action(db, principal, approval, intent.action, body,
                                   row.spec_json["github_identity"], authorize)
 
 
@@ -2731,7 +2738,7 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       raise HTTPException(409, "The repair or its target branch changed since it was proposed. Nothing was pushed. "
                                "Discard it, or ask the agent to rebuild it on the current base: "
                                "its new proposal replaces this one.")
-    decided = {"pushed_by": "chat", "chat_approval": approval} if approval else {"pushed_by": "owner"}
+    decided = {"pushed_by": approval["source"], "chat_approval": approval} if approval else {"pushed_by": "owner"}
     receipt = {**attempt, **validation, "state": "pushing", **decided, "decided_at": reviews.utc_now_iso()}
     return await repair_actions.publish_attempt(db, row, target, validation, receipt, owner,
       gh=_gh, cwd=cwd, authorize=owner.authorize)
@@ -2740,9 +2747,10 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 def _repair_resume_note(target, attempt) -> str:
   pr = f"{target['repo']}#{target['number']}"
   return {
-    "pushed": (f"The owner pushed your repair of {pr}; its head is now {attempt['head_sha'][:12]}. Start a fresh "
-               "independent review of that exact head through /reviewers before reporting. Never merge or mark it "
-               "ready for review without the owner's own tap or their approval card for that exact action."),
+    "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
+               f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
+               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap, "
+               "their approval card for that exact action, or their standing approval where it covers it."),
     "push_unknown": (f"The owner pushed your repair of {pr}, but GitHub did not confirm it. Do not push again: "
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "

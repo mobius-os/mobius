@@ -19,7 +19,8 @@ import {
  * ledger entry. A bfcache restore re-reads it and drops any repair still in
  * flight: the navigation that repair was waiting on has been undone.
  * `markRefreshed` records a manual refresh so a still-broken reload escalates
- * to the agent.
+ * to the agent. Unmounting aborts a repair in flight; `cancel` does the same
+ * for a surface that stays mounted after its failure is gone.
  */
 export default function useAgentRepair({
   surfaceKey,
@@ -43,6 +44,8 @@ export default function useAgentRepair({
     const controller = controllerRef.current
     controllerRef.current = null
     controller?.abort()
+    // The aborted run no longer owns the controller, so it can't clear this.
+    setRepairActive(false)
   }, [])
 
   useEffect(() => cancel, [cancel])
@@ -55,7 +58,6 @@ export default function useAgentRepair({
       setLive({
         fingerprint, attempt: readErrorRecoveryAttempt({ surfaceKey, fingerprint }),
       })
-      setRepairActive(false)
     }
     window.addEventListener('pageshow', onPageShow)
     return () => window.removeEventListener('pageshow', onPageShow)
@@ -112,5 +114,5 @@ export default function useAgentRepair({
     if (fingerprint) writeRefreshedRecoveryAttempt({ surfaceKey, fingerprint })
   }, [fingerprint, surfaceKey])
 
-  return { attempt, repairActive, repair, markRefreshed, error: startupError?.fingerprint === fingerprint ? startupError.message : '' }
+  return { attempt, repairActive, repair, cancel, markRefreshed, error: startupError?.fingerprint === fingerprint ? startupError.message : '' }
 }

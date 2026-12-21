@@ -28,8 +28,11 @@ repository protections. An unanswered choice is not approval.
 
 Pushing code, merging, opening a draft for review, widening a repair's file
 scope and every other PR status change need the owner's own control or their
-approval card for the exact action (below). Review verdicts keep their separate
-opt-in; the owner’s own PR is never reviewed in public.
+approval card for the exact action (below). The one exception is the owner's
+standing approval in Settings (below), which stands in for the card for a
+merge, opening for review or repair push of their own reviewed PR. Written
+instructions, in chat or in a file, never stand in for it. Review verdicts
+keep their separate opt-in; the owner’s own PR is never reviewed in public.
 
 ## Working copies for review and repair
 
@@ -54,7 +57,9 @@ test output from one review batch have filled it.
   same folder: `git -C "$W/repo" worktree add -q --detach "$W/pr-<n>" pr-<n>`.
   It fetches missing files on demand, so merging the base works too. Never
   add a worktree of the local clone itself: its registration would outlive
-  the scratch sweep that removes the checkout.
+  the scratch sweep that removes the checkout. Tell each helper never to use
+  `git stash`: all worktrees of one repository share one stash, so a pop can
+  apply another helper's changes. Commit to a temporary branch instead.
 - **Reuse installed packages.** Run with what is already installed; only
   when the PR changes dependencies or a test needs a missing package, make
   `python3 -m venv --system-site-packages "$W/venv"` and install just that.
@@ -316,8 +321,8 @@ history: a successor head or another base never inherits it.
 
 An all-clear takeover item is recorded as ready for the owner's own Merge.
 The server never merges, enqueues or marks a takeover ready for review, and
-neither may the agent without the owner's tap or approval card for that exact
-action.
+neither may the agent without the owner's tap, approval card for that exact
+action, or standing approval where it covers it (below).
 
 Edit only the server-provided checkout and frozen file scope. Ordinary
 fast-forward commits and one merge of the fetched `refs/mobius/target-base`
@@ -361,7 +366,53 @@ conversation's durable Wait; these routes do not create automatic waits.
 
 ## Draft readiness is the owner's decision
 
-The owner opens a draft for review in Contribute, or approves a `ready` card.
+The owner opens a draft for review in Contribute, approves a `ready` card, or
+has a standing approval that covers it (below).
+
+## Standing approval for the owner's own reviewed PRs
+
+The owner can allow agents to land their own pull requests once an
+independent review clears them: **Settings → Accounts → GitHub → Merge my
+reviewed pull requests**, one GitHub organization at a time. It names the
+GitHub account connected when the owner turned it on. Only the owner's own
+signed-in session creates it; an agent, helper or app is refused (403), so
+never try to create it. When the owner wants it, tell them where to turn it
+on. The owner or their own top-level agent can turn it off there or with
+`DELETE /api/github/standing-grants/<id>`; `GET /api/github/standing-grants`
+lists the grants and the recent actions taken under them.
+
+While it stands, the top-level conversation that owns a "Finish it for me"
+(`review_fix_merge`) run on the owner's own PR may POST
+`/api/github/pulls/standing-approval` in place of an approval card:
+
+```json
+{"action": "merge", "payload": {"run_id": "<run>", "repo": "owner/repo", "number": 123, "head_sha": "<full SHA>"}}
+```
+
+`action` is `merge`, `ready` or `repair-push` (add the proposal's
+`attempt_id`, with the predecessor head). The server reads GitHub right
+before the write and proceeds only when all of these hold; otherwise its 403
+names the unmet condition and you ask with the card as usual:
+
+- the PR is in the granted organization, its author is the connected account,
+  and that account is still the one the grant and the run name;
+- `merge` and `ready`: the run's item is all clear on a server-recorded
+  independent receipt for the PR's exact current head and the target branch's
+  live tip (no agent-written verdict counts); a moved base needs a fresh
+  reviewer first;
+- `merge`: every check on that head has passed (none registered yet is not
+  enough), and the merge pins the reviewed base;
+- `repair-push`: the head the repair replaces has an independent receipt for
+  its exact head and base (any verdict) or a confirmed merge-queue removal,
+  and the repair's tests passed. The pushed head needs its own fresh
+  all-clear and green checks before the grant can merge it.
+
+The action then runs through the same guarded path as the card: exact head
+pinning, the PR machine, the cross-run fences and the one-hour dispatch
+window all apply. Each use is saved before its write; a lost answer (502) is
+never repeated under the grant, so check GitHub read-only. The grant covers
+nothing else: no other person's PR, other organization, close, review
+request, verdict or scope widening.
 
 ## Chat-approved actions
 

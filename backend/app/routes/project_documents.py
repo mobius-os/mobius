@@ -25,7 +25,11 @@
   arrives, leaves or moves: ``{"type": "peers", "version", "peers": [{"id",
   "actor", "name", "anchor"?, "head"?}]}``, positions at ``version``. The
   ``doc`` frame carries the editor's own ``id`` (``you``) and person
-  (``actor``), so an editor leaves out the same person's other tabs.
+  (``actor``), so an editor leaves out the same person's other tabs;
+- server, to every open editor, and before ``doc`` to one joining: ``{"type":
+  "held", "code", "message"}`` while the session holds typing the write path
+  refuses (``text_sessions._hold``). Editors stop editing together, and a
+  push meanwhile answers ``refused: "held"`` with the same ``message``.
 
 Access ends a connection at once (close ``CLOSE_ACCESS_ENDED``, after an
 ``ended`` frame): routes that change access call ``recheck_access``, every
@@ -231,6 +235,10 @@ async def document_stream(websocket: WebSocket, project_id: str) -> None:
   close_code = None
   try:
     async with session.lock:
+      if session.held is not None:
+        # Before the text, so the editor does not join a session holding
+        # typing it has not written (``held`` above).
+        await websocket.send_text(json.dumps(session.held))
       await websocket.send_text(json.dumps({
         "type": "doc", "version": session.version, "text": session.text, "line_break": session.line_break,
         "you": listener.id, "actor": listener.actor,
@@ -335,6 +343,8 @@ async def _receive(
       answer = {"type": "push-result", "ok": result.accepted, "version": result.version}
       if result.refused:
         answer["refused"] = result.refused
+      if result.refused == "held" and session.held is not None:
+        answer["message"] = session.held["message"]
       await websocket.send_text(json.dumps(answer))
     elif kind == "pull":
       version = message.get("version")
