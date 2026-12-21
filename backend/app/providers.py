@@ -3120,14 +3120,16 @@ def _served_model_entries(
   return cached[1]
 
 
-def _start_model_refresh(data_dir: str, provider_id: str) -> None:
+def _start_model_refresh(
+  data_dir: str, provider_id: str, *, record_failure: bool = True,
+) -> None:
   """Start one background catalog refresh unless one is already running."""
   running = _model_refresh_tasks.get(provider_id)
   # A task whose loop closed never reports done(); it must not block refreshes.
   idle = running is None or running.done() or running.get_loop().is_closed()
   if idle and provider_id in _model_registry_locks:
     task = asyncio.create_task(
-      _fetch_model_entries(data_dir, provider_id),
+      _fetch_model_entries(data_dir, provider_id, record_failure=record_failure),
       name=f"model-catalog-refresh:{provider_id}",
     )
     _model_refresh_tasks[provider_id] = task
@@ -3143,17 +3145,18 @@ def prefetch_model_catalog(data_dir: str, provider_id: str | None) -> None:
   a refresh (a remote call, about 0.2-0.5 s for Claude) right before the CLI
   starts. Starting that refresh when the turn is admitted overlaps it with the
   turn's own setup. The check itself is unchanged and still decides: it takes
-  the same registry lock, so it waits for this refresh and reuses its result,
-  or refreshes again itself if this one was cancelled. A fresh catalog, an
-  app provider (which answers from its declaration) or a refresh already in
-  flight starts nothing.
+  the same registry lock, so it waits for this refresh and reuses its result.
+  A failed or cancelled prefetch records nothing, so the check still asks the
+  provider itself and a failure that clears during setup is not answered from
+  the fallback. A fresh catalog, an app provider (which answers from its
+  declaration) or a refresh already in flight starts nothing.
   """
   if provider_id not in _model_registry_locks:
     return
   if isinstance(PROVIDERS.get(provider_id), AppModelProvider):
     return
   if _fresh_model_entries(provider_id) is None:
-    _start_model_refresh(data_dir, provider_id)
+    _start_model_refresh(data_dir, provider_id, record_failure=False)
 
 
 def _model_refresh_finished(provider_id: str, task: asyncio.Task) -> None:
@@ -3168,8 +3171,14 @@ def _model_refresh_finished(provider_id: str, task: asyncio.Task) -> None:
 
 async def _fetch_model_entries(
   data_dir: str, provider_id: str, *, force_refresh: bool = False,
+  record_failure: bool = True,
 ) -> tuple[str, list[dict[str, Any]]]:
-  """Refresh one provider under its lock, or reuse a concurrent refresh."""
+  """Refresh one provider under its lock, or reuse a concurrent refresh.
+
+  With record_failure=False a failed fetch raises and leaves the cache as it
+  was, so the next caller asks the provider again instead of reusing a
+  fallback stamped by a speculative refresh.
+  """
   async with _model_registry_locks[provider_id]:
     hit = _fresh_model_entries(provider_id, force_refresh=force_refresh)
     if hit is not None:
@@ -3178,6 +3187,8 @@ async def _fetch_model_entries(
       live_models = await PROVIDERS[provider_id].fetch_models(data_dir)
       entries = _live_model_entries(provider_id, live_models)
     except Exception as exc:  # noqa: BLE001 — fallback is the contract
+      if not record_failure:
+        raise
       prior = _model_registry_cache.get(provider_id)
       entries = _fallback_models(provider_id)
       keep_live = prior is not None and prior[1] != entries

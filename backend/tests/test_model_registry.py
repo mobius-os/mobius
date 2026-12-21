@@ -512,8 +512,8 @@ async def test_cancelled_turn_prefetch_leaves_the_effort_check_to_refresh(
 
 @pytest.mark.asyncio
 async def test_failed_turn_prefetch_gives_the_check_the_same_answer(monkeypatch, tmp_path):
-  """A failed refresh keeps the last live catalog for the retry interval, the
-  same result the check's own refresh would have recorded."""
+  """A failed prefetch records nothing; the check's own refresh fails too and
+  keeps the last live catalog for the retry interval, as it did without it."""
   live = [{"id": "claude-live-no-effort", "effort_levels": []}]
   _expired_claude_catalog(monkeypatch, live)
   calls = []
@@ -526,11 +526,44 @@ async def test_failed_turn_prefetch_gives_the_check_the_same_answer(monkeypatch,
   data_dir = str(tmp_path)
   providers.prefetch_model_catalog(data_dir, "claude")
   refresh = providers._model_refresh_tasks["claude"]
-  await refresh
-  assert refresh.exception() is None
+  await asyncio.gather(refresh, return_exceptions=True)
+  assert providers._fresh_model_entries("claude") is None
   assert await providers.model_supports_effort(data_dir, "claude-live-no-effort") is False
-  assert calls == ["claude"]
+  assert calls == ["claude", "claude"]
   assert providers._model_registry_cache["claude"][1] == live
+  assert providers._fresh_model_entries("claude") == live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cold", [False, True])
+async def test_check_recovers_when_discovery_clears_after_a_failed_prefetch(
+  monkeypatch, tmp_path, cold,
+):
+  """Discovery fails at admission but recovers before spawn: the check asks
+  again and answers from the live list, not the kept or built-in fallback."""
+  _expired_claude_catalog(
+    monkeypatch, [{"id": "claude-live-no-effort", "effort_levels": ["low"]}],
+  )
+  if cold:
+    providers._model_registry_cache.clear()
+  calls = []
+
+  async def flaky_claude_models(_data_dir):
+    calls.append("claude")
+    if len(calls) == 1:
+      raise RuntimeError("models endpoint down")
+    return [{"id": "claude-live-no-effort", "effort_levels": []}]
+
+  monkeypatch.setattr(providers.PROVIDERS["claude"], "fetch_models", flaky_claude_models)
+  data_dir = str(tmp_path)
+  providers.prefetch_model_catalog(data_dir, "claude")
+  refresh = providers._model_refresh_tasks["claude"]
+  await asyncio.gather(refresh, return_exceptions=True)
+  assert await providers.model_supports_effort(data_dir, "claude-live-no-effort") is False
+  assert calls == ["claude", "claude"]
+  assert [row["id"] for row in providers._fresh_model_entries("claude")] == [
+    "claude-live-no-effort",
+  ]
 
 
 def test_mobius_effort_scale_uses_the_public_product_model():
