@@ -504,7 +504,7 @@ describe('ExpandableImage media token lifetime', async () => {
     plugins: [{
       name: 'expandable-image-hooks', enforce: 'pre',
       transform(source, id) {
-        if (/\/(InlineContent|ImageGallery|useHistoryDismiss)\.jsx$/.test(id)) {
+        if (/\/(InlineContent|ImageGallery|PaneHost|useHistoryDismiss)\.jsx$/.test(id)) {
           return source.replaceAll("from 'react'", "from 'expandable-image-hooks'")
         }
       },
