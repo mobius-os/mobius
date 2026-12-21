@@ -42,9 +42,8 @@ OOM_WATCHDOG_FAST_INTERVAL_SECS = 2.0
 OOM_WATCHDOG_SLOW_INTERVAL_SECS = 20.0
 OOM_WATCHDOG_FAST_WINDOW_SECS = 180.0
 # Membership reads after a detected kill, bounded so a kill storm can't stall a
-# tick. If the counter is still moving after the last one, that sample is
-# recorded against the newest count: every PID it lacks was killed by then, and
-# only a victim of the very last kill may still be listed.
+# tick. If the counter is still moving after the last one, the event covers the
+# count read before that sample; later kills stay pending for the next tick.
 OOM_RESAMPLE_ATTEMPTS = 3
 # A heavy WebGL page can grow by gigabytes within a minute.
 BROWSER_REAPER_INTERVAL_SECS = 30.0
@@ -232,20 +231,23 @@ class RuntimeSupervisors:
         if count is not None and baseline is not None and count > baseline:
           # The sample above predates this counter read, so a victim killed in
           # between can still be listed there. Diff against membership read
-          # after the kill was seen, and only pair a resample with a count that
-          # still holds after it: a kill landing during the resample joins this
-          # event rather than being pinned on the earlier count.
+          # after the kill was seen. ``count`` is the count this event handles;
+          # it advances to a rechecked count only once a membership read taken
+          # after that recheck succeeds. A kill the recheck sees but no resample
+          # covers stays above the baseline, so the next tick diffs against
+          # this sample and still names its victim.
+          observed = count
           for _ in range(OOM_RESAMPLE_ATTEMPTS):
             resample = await asyncio.to_thread(
               oom_diagnostics.lightweight_process_sample,
             )
             if resample is None:
-              break  # Unreadable: keep the usable sample already taken.
-            sample = resample
+              break  # Unreadable: keep the sample and count already paired.
+            sample, count = resample, observed
             recheck = oom_diagnostics.cgroup_oom_kill_count()
-            if recheck is None or recheck <= count:
+            if recheck is None or recheck <= observed:
               break
-            count = recheck
+            observed = recheck
           kills = count - baseline
           event = await asyncio.to_thread(
             oom_diagnostics.capture_oom_event,

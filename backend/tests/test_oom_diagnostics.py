@@ -217,18 +217,38 @@ async def test_watchdog_keeps_its_sample_when_the_resample_fails(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_watchdog_bounds_the_recheck_when_kills_keep_landing(monkeypatch, tmp_path):
-  """A counter that never settles still yields an event, combining the kills seen."""
+async def test_watchdog_leaves_a_rechecked_kill_pending_when_membership_fails(
+  monkeypatch, tmp_path,
+):
+  """A kill seen only by the recheck isn't handled until membership accounts for it."""
+  events = await _run_watchdog(
+    monkeypatch, tmp_path,
+    # Tick 2 sees count 1 and resamples while PID 11 is still listed; the
+    # recheck reads 2, but the next membership read fails.
+    samples=[_sample(7, 9, 11), _sample(7, 11), _sample(7, 11), None, _sample(7)],
+    counts=[0, 0, 1, 2, 2],
+    until_count=2,
+  )
+  assert events == [(1, 1, [9]), (2, 1, [11])]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_bounds_the_recheck_without_losing_the_last_kill(
+  monkeypatch, tmp_path,
+):
+  """At the read cap, kills after the last sample stay pending for the next tick."""
   from app.runtime_supervisors import OOM_RESAMPLE_ATTEMPTS
 
   assert OOM_RESAMPLE_ATTEMPTS == 3
   events = await _run_watchdog(
     monkeypatch, tmp_path,
+    # Each resample on tick 2 is followed by another kill; PID 15 leaves after
+    # the third, so only tick 3's sample shows it gone.
     samples=[
-      _sample(7, 9, 11, 13), _sample(7, 9, 11, 13),
-      _sample(7, 11, 13), _sample(7, 13), _sample(7),
+      _sample(7, 9, 11, 13, 15), _sample(7, 9, 11, 13, 15),
+      _sample(7, 11, 13, 15), _sample(7, 13, 15), _sample(7, 15), _sample(7),
     ],
-    counts=[0, 0, *range(1, 50)],
-    until_count=1,
+    counts=[0, 0, 1, 2, 3, 4],
+    until_count=4,
   )
-  assert events[0] == (4, 4, [9, 11, 13])
+  assert events == [(3, 3, [9, 11, 13]), (4, 1, [15])]
