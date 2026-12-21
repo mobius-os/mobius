@@ -213,12 +213,21 @@ class RuntimeUpdateTests(unittest.TestCase):
         self.assertIn("github.repository == 'mobius-os/mobius'", workflow)
         self.assertIn("draft: false", workflow)
         self.assertNotIn("draft: always-true", workflow)
-        self.assertIn('gh pr ready "$PR_NUMBER"', workflow)
-        for reviewer in [
-            "alenbrkic-cod", "ArminKorajlic", "EdinCodecta", "IrfanCodecta",
-        ]:
-            self.assertIn(reviewer, workflow)
-        self.assertIn("gh workflow run test.yml --ref automation/agent-runtimes", workflow)
+        # Readiness and review requests come after the dispatch, so neither can
+        # hold back the full suite, and the action itself requests no one.
+        dispatch = workflow.index("gh workflow run test.yml --ref automation/agent-runtimes")
+        ready = workflow.index('gh pr ready "$PR_NUMBER"')
+        request = workflow.index("pulls/$PR_NUMBER/requested_reviewers")
+        self.assertLess(dispatch, ready)
+        self.assertLess(ready, request)
+        self.assertNotIn("reviewers: |", workflow)
+        # Review is requested only when there is something new, and a failed
+        # request (a reviewer who lost access) is a warning, not a failure.
+        self.assertIn("created|updated) request_review=true", workflow)
+        self.assertRegex(
+            workflow[request:],
+            r"^[^\n]*requested_reviewers[^\n]*\\\n\s*\|\| echo \"::warning::",
+        )
         self.assertNotIn("gh pr merge", workflow)
         self.assertNotIn("enable-pull-request-automerge", workflow)
         self.assertNotIn("/data/", workflow)

@@ -51,15 +51,10 @@ jobs:
           base: main
           title: 'Update bundled agent runtimes'
           commit-message: 'Update bundled agent runtimes'
-          # The proposal opens ready for review and requests the runtime
-          # reviewers. Human review and the normal protected merge queue remain
-          # mandatory; this workflow never merges.
+          # The proposal opens ready for review; the last step below marks an
+          # older draft ready and requests review. Human review and the normal
+          # protected merge queue remain mandatory; this workflow never merges.
           draft: false
-          reviewers: |
-            alenbrkic-cod
-            ArminKorajlic
-            EdinCodecta
-            IrfanCodecta
           add-paths: |
             Dockerfile
             backend/requirements.txt
@@ -86,17 +81,6 @@ jobs:
 
             This branch is automation-owned. Requested fixes belong in the updater
             or the default branch; the next daily check refreshes this proposal.
-      - name: Mark an existing draft proposal ready for review
-        # The action can convert a PR to draft but never back, so a proposal
-        # left as a draft by an earlier run is marked ready here.
-        if: steps.pr.outputs.pull-request-number && steps.pr.outputs.pull-request-operation != 'closed'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
-        run: |
-          if [ "$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
-            gh pr ready "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
-          fi
       - name: Run the existing full checks on the changed proposal
         # GITHUB_TOKEN-created PRs do not trigger pull_request workflows.
         # Dispatch is the documented exception; no extra PAT or duplicate suite.
@@ -104,3 +88,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run test.yml --ref automation/agent-runtimes
+      - name: Mark the proposal ready and request review when it has news
+        # Runs after the dispatch, so readiness and reviewers never hold back
+        # the full checks. The action can convert a PR to draft but never back,
+        # so a draft proposal is marked ready here. Review is requested only
+        # when the branch changed or the PR was just marked ready, never on a
+        # day with nothing new. A failed review request is only a warning, so
+        # one reviewer losing access never fails the proposal.
+        if: steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
+          PR_OPERATION: ${{ steps.pr.outputs.pull-request-operation }}
+          RUNTIME_REVIEWERS: alenbrkic-cod ArminKorajlic EdinCodecta IrfanCodecta
+        run: |
+          request_review=false
+          case "$PR_OPERATION" in created|updated) request_review=true ;; esac
+          if [ "$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh pr ready "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+            request_review=true
+          fi
+          if [ "$request_review" = true ]; then
+            reviewer_args=()
+            for reviewer in $RUNTIME_REVIEWERS; do
+              reviewer_args+=(-f "reviewers[]=$reviewer")
+            done
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/requested_reviewers" "${reviewer_args[@]}" >/dev/null \
+              || echo "::warning::Could not request review on proposal #$PR_NUMBER; check that every runtime reviewer still has access."
+          fi
