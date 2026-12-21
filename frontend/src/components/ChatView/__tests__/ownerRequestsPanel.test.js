@@ -903,6 +903,41 @@ test('an answer refused while its copy is off screen is typing again, rescued if
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
+test('a refusal landing off screen never puts its reply over an edit made meanwhile in the other copy', async () => {
+  let refuse
+  const view = mount([tone], { answer: () => new Promise((_, reject) => { refuse = reject }) })
+  view.show({ authoritative: true })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(submit(view.tree()))
+    await tick()
+    view.show({ offscreen: true })
+    // The copy now on screen edits the reply and saves it.
+    saveDrafts({ 'r-tone': { revision: 1, text: 'Casual, but warm', selected: [] } })
+    refuse(Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } }))
+    await tick(); await tick()
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual, but warm')
+    view.show({ offscreen: false })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual, but warm')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a file finishing off screen joins the files the other copy attached meanwhile', async () => {
+  const server = uploadServer()
+  const view = mount([tone])
+  try {
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'a.pdf', { type: 'application/pdf' })])
+    await tick()
+    view.show({ offscreen: true })
+    localStorage.setItem(SAVED, JSON.stringify({ version: 1, drafts: savedDrafts(),
+      files: [{ name: 'b.pdf', size: 3, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }] }))
+    server.release()
+    await tick(); await tick()
+    view.show({ offscreen: false })
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name).sort(), ['a.pdf', 'b.pdf'])
+  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+})
+
 test('a copy coming on screen shows the typing done in the other copy', () => {
   const view = mount([tone])
   view.show({ offscreen: true })

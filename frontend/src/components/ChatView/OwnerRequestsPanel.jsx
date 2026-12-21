@@ -246,13 +246,14 @@ export default function OwnerRequestsPanel({
   // What this panel last read from or saved to the chat's record: it saves
   // only what it changed since, so a copy that changed nothing never puts
   // its stale drafts over the other copy's, and an answer settled or an
-  // upload finished while this copy is off screen still reaches the record.
+  // upload finished while this copy is off screen still reaches the record
+  // (yielding to an edit the copy on screen made meanwhile).
   const syncedRef = useRef({ drafts: saved.drafts, files: saved.files })
   useEffect(() => {
     const after = { drafts: local.drafts, files: local.files }
-    saveOwnerRequestDraftChanges(chatId, { before: syncedRef.current, after })
+    saveOwnerRequestDraftChanges(chatId, { before: syncedRef.current, after, offscreen })
     syncedRef.current = after
-  }, [chatId, local.drafts, local.files])
+  }, [chatId, local.drafts, local.files]) // eslint-disable-line react-hooks/exhaustive-deps -- offscreen is read as of the save
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent): the list is the server's versioned projection,

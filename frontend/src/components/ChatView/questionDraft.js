@@ -174,29 +174,36 @@ export function readOwnerRequestDrafts(chatId, storage) {
  * Save only what one panel changed since it last read or saved the chat's
  * record (`before` -> `after`, each `{ drafts, files }` as the panel holds
  * them), over the record as it is now. The workspace keeps a copy of a chat
- * per world and each holds its own drafts, so a whole-record save from a
- * copy that changed nothing would put its stale drafts over the other's.
- * A draft is changed when its object is not the same; a request's files when
- * its finished uploads are not the same ones.
+ * per world and each holds its own drafts, so neither may put its view over
+ * the other's. The copy on screen is where the owner types, so its changes
+ * are written as they are; an offscreen copy (`offscreen`) writes a changed
+ * draft only while the record still holds what it last saw there (otherwise
+ * the other copy changed it since, and that change stands). Files are added
+ * and removed one by one.
+ * A draft is changed when its object is not the same; a file is one of this
+ * panel's finished uploads, matched in the record by name, size and type.
  */
-export function saveOwnerRequestDraftChanges(chatId, { before, after }, storage) {
-  const doneIds = (files, group) => (files || []).filter(file => file.group === group && file.status === 'done').map(file => file.id).join('\n')
+export function saveOwnerRequestDraftChanges(chatId, { before, after, offscreen = false }, storage) {
+  const done = files => (files || []).filter(file => file.status === 'done')
+  const fileKey = file => `${file.group}\n${file.name}\n${file.size}\n${file.mime_type}`
   const draftIds = [...new Set([...Object.keys(before.drafts || {}), ...Object.keys(after.drafts || {})])]
     .filter(id => before.drafts?.[id] !== after.drafts?.[id])
-  const groups = [...new Set([...(before.files || []), ...(after.files || [])].map(file => file.group))]
-    .filter(group => doneIds(before.files, group) !== doneIds(after.files, group))
-  if (!draftIds.length && !groups.length) return
+  const beforeFiles = new Set(done(before.files).map(fileKey))
+  const afterFiles = new Set(done(after.files).map(fileKey))
+  const added = done(after.files).filter(file => !beforeFiles.has(fileKey(file)))
+  const removed = new Set([...beforeFiles].filter(key => !afterFiles.has(key)))
+  if (!draftIds.length && !added.length && !removed.size) return
   const now = readOwnerRequestDrafts(chatId, storage)
+  const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
   const drafts = { ...now.drafts }
   for (const id of draftIds) {
+    if (offscreen && !same(now.drafts[id], before.drafts?.[id])) continue
     if (after.drafts?.[id]) drafts[id] = after.drafts[id]
     else delete drafts[id]
   }
-  const changedGroups = new Set(groups)
-  const files = [
-    ...now.files.filter(file => !changedGroups.has(file.group)),
-    ...(after.files || []).filter(file => changedGroups.has(file.group)),
-  ]
+  const kept = now.files.filter(file => !removed.has(fileKey(file)))
+  const present = new Set(kept.map(fileKey))
+  const files = [...kept, ...added.filter(file => !present.has(fileKey(file)))]
   writeOwnerRequestDrafts(chatId, { drafts, files }, storage)
 }
 
