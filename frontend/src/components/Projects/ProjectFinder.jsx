@@ -227,12 +227,19 @@ export default function ProjectFinder({
   heldRef.current ??= heldTyping()
   // The file that was shown, for keeping its edit when another takes its place.
   const shownRef = useRef(null)
-  // A file whose typing Keep as a new file copied: { path, content, waiting }.
-  // From the moment the copy is saved, the copy owns exactly that text, so
-  // no save writes it, or typing added since, to the original (`saveFile`);
-  // typing added since keeps the choice it had (`waiting`) when the file is
-  // left.
+  // A shown file whose typing Keep as a new file copied: { path, content,
+  // waiting }. From the moment the copy is saved, the copy owns exactly that
+  // text: no save writes it, or typing added since, to the original
+  // (`saveFile`), and it is not kept in this browser for the original
+  // (`unsavedText`). Typing added since is the original's, kept, and keeps
+  // the choice it had (`waiting`) when the file is left. It lasts until that
+  // file is left, whatever else reruns the editor (a new role, say).
   const settledRef = useRef(null)
+  const [copySettled, setCopySettled] = useState(null)
+  const settleCopy = useCallback(copy => {
+    settledRef.current = copy
+    setCopySettled(copy)
+  }, [])
 
   const setDrafts = useCallback(update => {
     draftsRef.current = update(draftsRef.current)
@@ -406,6 +413,10 @@ export default function ProjectFinder({
   const [baseline, setBaseline] = useState('')
   const [revision, setRevision] = useState(null)
   const [remoteChange, setRemoteChange] = useState(null)
+  // The shown typing waits for a choice (`waiting` below). Kept apart from
+  // what the card says of the file now (`remoteChange`): reading the file
+  // again only changes what the card offers; only a choice ends the wait.
+  const [choiceWaits, setChoiceWaits] = useState(false)
   const [htmlPreview, setHtmlPreview] = useState('')
   const [htmlPreviewError, setHtmlPreviewError] = useState('')
   const [objectUrl, setObjectUrl] = useState(null)
@@ -431,9 +442,10 @@ export default function ProjectFinder({
   // The changed-elsewhere card whose typing saves only once a choice is made:
   // a reopened draft (a save would combine it unasked), or text whose file
   // was replaced by one that is not text. It goes with the typing to another
-  // file and back, and to a new name.
-  const waiting = remoteChange?.reopened || remoteChange?.replaced ? remoteChange : null
-  const saveWaits = !!waiting
+  // file and back, and to a new name. The file going, coming back or
+  // changing again meanwhile only changes the card.
+  const waiting = choiceWaits ? remoteChange : null
+  const saveWaits = choiceWaits
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline, waiting }
   // The file whose text the editor holds: just after a switch, `selected`
   // already names the next one while the text is still the last one's.
@@ -445,8 +457,10 @@ export default function ProjectFinder({
     if (firstSourceRef.current !== source.id) return {}
     const kept = Object.fromEntries([...draftPaths].map(path => [path, draftsRef.current[path]]))
     const shown = loadedFileRef.current
-    return dirty && shown ? { ...kept, [shown]: { content, baseline, revision } } : kept
-  }, [baseline, content, dirty, draftPaths, revision, source.id])
+    // The text a copy holds is the copy's (`settledRef`); typing since is kept.
+    const copied = copySettled?.path === shown && copySettled.content === content
+    return dirty && shown && !copied ? { ...kept, [shown]: { content, baseline, revision } } : kept
+  }, [baseline, content, copySettled, dirty, draftPaths, revision, source.id])
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
   const keptDrafts = useKeptFileDrafts(source.id, unsavedText, () => pendingSaveRef.current?.())
@@ -707,13 +721,16 @@ export default function ProjectFinder({
     // A file of another source (another project) is never kept here.
     const previous = shownRef.current?.sourceId === source.id ? shownRef.current : null
     const settled = settledRef.current
-    settledRef.current = null
     // Only what this editor may do changed (a member's new role): the file,
-    // and any typing in it, stay as they are.
+    // any typing in it, its choice and what a copy settled stay as they are.
     if (selected && previous?.selected === selected && loadedFileRef.current === selected) {
       if (readOnly && !previous.dirty) setEditing(false)
       return undefined
     }
+    // A copy settles its file until that file is left.
+    if (settled && settled.path !== selected) settleCopy(null)
+    // A file shown anew waits for a choice only if its typing does.
+    setChoiceWaits(false)
     const copied = settled?.path === previous?.selected ? settled : null
     if (previous?.selected && previous.selected !== selected && previous.dirty && previous.content !== copied?.content
       && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
@@ -742,7 +759,7 @@ export default function ProjectFinder({
       loadedFileRef.current = selected
       dropDrafts(path => path === selected)
       setContent(draft.content); setBaseline(draft.baseline); setRevision(draft.revision)
-      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.waiting || null)
+      setFileKind('text'); setEditing(true); setFileError(''); setRemoteChange(draft.waiting || null); setChoiceWaits(!!draft.waiting)
       setPdfData(null); replaceObjectUrl(null)
       // A restored draft is already being edited: no later plain load may
       // inherit its pending edit.
@@ -768,7 +785,7 @@ export default function ProjectFinder({
             pendingEditRef.current = null
             keptDrafts.adopt(selected, kept)
             setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
-            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere)
+            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere); setChoiceWaits(true)
             setPdfData(null); replaceObjectUrl(null)
             return
           }
@@ -797,7 +814,7 @@ export default function ProjectFinder({
           if (reopened) {
             keptDrafts.adopt(selected, kept)
             setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
-            setRemoteChange(reopened.changedElsewhere)
+            setRemoteChange(reopened.changedElsewhere); setChoiceWaits(true)
             setEditing(true)
             pendingEditRef.current = null
           }
@@ -810,7 +827,7 @@ export default function ProjectFinder({
             pendingEditRef.current = null
             keptDrafts.adopt(selected, kept)
             setContent(reopened.content); setBaseline(reopened.baseline); setRevision(reopened.revision)
-            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere)
+            setFileKind('text'); setEditing(true); setRemoteChange(reopened.changedElsewhere); setChoiceWaits(true)
             setPdfData(null); replaceObjectUrl(null)
             return
           }
@@ -843,7 +860,7 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, keptDrafts])
+  }, [source, selected, replaceObjectUrl, readOnly, dropDrafts, setDrafts, saveDraftInBackground, keptDrafts, settleCopy])
   // Recorded after the effect above runs, so a switch still sees the file
   // being left.
   useEffect(() => {
@@ -897,7 +914,16 @@ export default function ProjectFinder({
       // A reopened draft waiting for its choice keeps waiting, beside the
       // newest version.
       if (!force && live?.dirty && live.waiting) {
-        setRemoteChange(reopenKeptDraft(live, { content: data.content, revision: nextRevision })?.changedElsewhere || null)
+        const offered = reopenKeptDraft(live, { content: data.content, revision: nextRevision })
+        if (offered) {
+          setRemoteChange(offered.changedElsewhere)
+          return
+        }
+        // The file holds exactly this typing now: nothing is left to choose.
+        setBaseline(data.content)
+        setRevision(nextRevision)
+        setRemoteChange(null)
+        setChoiceWaits(false)
         return
       }
       if (!force && live?.dirty) {
@@ -922,6 +948,8 @@ export default function ProjectFinder({
       setFileKind('text')
       setRevision(nextRevision)
       setRemoteChange(null)
+      // No typing is left to wait for a choice.
+      setChoiceWaits(false)
       setPdfData(null)
       replaceObjectUrl(null)
       if (force) setEditing(false)
@@ -935,6 +963,7 @@ export default function ProjectFinder({
     // saved yet: the typing stays, unsaved and kept, for a choice.
     if (!force && liveFileRef.current?.dirty) {
       setRemoteChange({ replaced: true })
+      setChoiceWaits(true)
       return
     }
     const blob = await res.blob()
@@ -957,6 +986,7 @@ export default function ProjectFinder({
     setBaseline('')
     setRevision(nextRevision)
     setRemoteChange(null)
+    setChoiceWaits(false)
     if (force) setEditing(false)
     return true
   }, [noteTypedFrom, replaceObjectUrl, source])
@@ -1234,7 +1264,7 @@ export default function ProjectFinder({
   // No Save button: typing saves itself shortly after each pause, or at once
   // when the page is hidden (pendingSaveRef).
   useEffect(() => {
-    if (readOnly || !dirty || busy || saving || remoteChange || content === failedTextRef.current) return undefined
+    if (readOnly || !dirty || busy || saving || remoteChange || choiceWaits || content === failedTextRef.current) return undefined
     if (settledRef.current?.path === selected) return undefined // the copy holds it (saveFile)
     const save = () => { window.clearTimeout(timer); void saveFile() }
     const timer = window.setTimeout(save, AUTOSAVE_MS)
@@ -1243,7 +1273,7 @@ export default function ProjectFinder({
     // saveFile reads the current render's state; the timer restarts with it,
     // and once held typing lands (notSaved clears).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [readOnly, dirty, busy, saving, remoteChange, content, notSaved])
+  }, [readOnly, dirty, busy, saving, remoteChange, choiceWaits, content, notSaved])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
 
   // Load latest for a file replaced by one that is not text: the typing goes
@@ -1269,28 +1299,38 @@ export default function ProjectFinder({
     const suffix = dot > 0 ? name.slice(dot) : ''
     const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
     const target = `${dir}${stem}-draft-${stamp}${suffix}`
+    const original = selected
     const copiedText = content
+    const card = remoteChange
     setBusy(true); setError('')
     try {
       await jsonOrThrow(
         await source.writeFile(target, copiedText, null),
         'Draft copy failed:',
       )
-      const original = selected
-      const removed = !!remoteChange?.deleted
-      // The copy holds this text from now on, before anything else is
-      // awaited: the original's tab reloads the shared version, or closes
-      // when that file is gone, and no save meanwhile writes to it.
-      settledRef.current = { path: original, content: copiedText, waiting: remoteChange }
-      // Nor is it kept in the browser to be offered back: the copy has it.
-      keptDrafts.discard(original)
-      setRemoteChange(null)
+      // The copy holds exactly this text from now on, before anything else
+      // is awaited, and settles only the file it copied, wherever that is
+      // now: never the file shown in its place. Typing added since is the
+      // original's, kept with its choice; nothing writes it unasked.
+      const copy = { path: original, content: copiedText, waiting: card }
+      if (liveFileRef.current?.selected === original) settleCopy(copy)
+      else {
+        const held = draftsRef.current[original]
+        if (held?.content === copiedText) dropDrafts(path => path === original)
+        else if (held && !held.waiting && card) {
+          setDrafts(current => (current[original] === held ? { ...current, [original]: { ...held, waiting: card } } : current))
+        }
+      }
       try {
         await refetchWorkspace()
         await refreshOutputAfterSourceChange(target)
       } catch { /* the copy is saved; the views catch up on their next refresh */ }
-      openFileAt(target)
-      if (removed) forgetRemoved(original)
+      const shown = liveFileRef.current?.selected === original ? liveFileRef.current : null
+      const rest = shown ? (shown.dirty ? shown.content : null) : draftsRef.current[original]?.content ?? null
+      // The copy opens in its file's place; a file shown instead stays.
+      if (shown) openFileAt(target)
+      // A removed file's tab closes once nothing but the copied text is left.
+      if (card?.deleted && (rest == null || rest === copiedText)) forgetRemoved(original)
     } catch (cause) {
       setError(cause?.message || 'Could not preserve the draft as a copy.')
     } finally { setBusy(false) }
@@ -1720,7 +1760,7 @@ export default function ProjectFinder({
                     {!readOnly && remoteChange.restored && (
                       // The person says this typing is for this file: it
                       // saves itself from now on, like any typing.
-                      <button type="button" disabled={busy || saving} onClick={() => setRemoteChange(null)}>
+                      <button type="button" disabled={busy || saving} onClick={() => { setRemoteChange(null); setChoiceWaits(false) }}>
                         Save here
                       </button>
                     )}
@@ -1740,6 +1780,7 @@ export default function ProjectFinder({
                           setBaseline(remoteChange.content)
                           setRevision(remoteChange.revision)
                           setRemoteChange(null)
+                          setChoiceWaits(false)
                         }}
                       >
                         Combine
@@ -1759,6 +1800,7 @@ export default function ProjectFinder({
                           return
                         }
                         setRemoteChange(null)
+                        setChoiceWaits(false)
                         setEditing(false)
                         if (remoteChange.deleted) {
                           forgetRemoved(selected)

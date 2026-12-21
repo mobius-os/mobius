@@ -108,9 +108,9 @@ function openFinder(source = fileSource(), extra = {}) {
   }
 }
 
-function keepEarlierTyping(content, { baseline = 'one\ntwo\n', revision = 'r1', scope = 'project-1' } = {}) {
+function keepEarlierTyping(content, { baseline = 'one\ntwo\n', revision = 'r1', scope = 'project-1', path = 'notes.txt' } = {}) {
   const earlier = fileDraftKeeper(scope, { storage: () => globalThis.localStorage })
-  earlier.note({ 'notes.txt': { content, baseline, revision } })
+  earlier.note({ [path]: { content, baseline, revision } })
   earlier.flush()
 }
 
@@ -558,4 +558,149 @@ test('a rename whose new typing the size bound refuses keeps the copy kept befor
     assert.equal(editor?.props.value, `one\ntwo\n${'k'.repeat(100_000)}\n`)
     assert.match(reopened.text(), /Restored typing that hasn’t saved/)
   } finally { reopened.view.unmount() }
+})
+
+// A source whose Keep as a new file write waits until `release()`.
+function heldCopySource(options) {
+  const source = fileSource(options)
+  let release
+  const held = new Promise(resolve => { release = resolve })
+  const state = { copying: false, release: () => release() }
+  const write = source.writeFile
+  source.writeFile = async (path, ...rest) => {
+    if (/-draft-/.test(path)) { state.copying = true; await held }
+    return write(path, ...rest)
+  }
+  return { source, state }
+}
+
+test('a member\u2019s new role while Keep as a new file\u2019s refresh is pending keeps the copy\u2019s hold: nothing writes the original', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n', { scope: 'member:project-1' })
+  const finder = openFinder(fileSource({ id: 'member:project-1' }), { onSourceChanged: () => new Promise(() => {}) })
+  try {
+    await settle()
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.equal(server.writes.length, 1)
+    // The owner makes the invited editor a maintainer, on the same file.
+    finder.rerender({ fileSource: fileSource({ id: 'member:project-1' }) })
+    await settle()
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    finder.editor().props.onChange('one\ntwo\nmine\nmore\n')
+    await settle()
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes.map(write => write.path), [server.writes[0].path], 'only the copy was written')
+    assert.equal(server.files['notes.txt'].content, 'one\ntwo\n')
+  } finally { finder.view.unmount() }
+})
+
+test('typing added while Keep as a new file saves stays kept in this browser once the copy lands; only the copied text is let go', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const { source, state } = heldCopySource()
+  const finder = openFinder(source, { onSourceChanged: () => new Promise(() => {}) })
+  const kept = () => keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content ?? null
+  try {
+    await settle()
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.ok(state.copying)
+    // More typing while the copy is being written, past the pause after
+    // which typing is kept.
+    finder.editor().props.onChange('one\ntwo\nmine\nnewer\n')
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(kept(), 'one\ntwo\nmine\nnewer\n')
+    state.release()
+    await settle()
+    assert.match(server.writes[0].path, /^notes-draft-\d{6}\.txt$/)
+    assert.equal(server.writes[0].content, 'one\ntwo\nmine\n')
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(kept(), 'one\ntwo\nmine\nnewer\n', 'the newer typing is still kept')
+  } finally { finder.view.unmount() }
+  assert.equal(kept(), 'one\ntwo\nmine\nnewer\n', 'and kept after the editor closes')
+  assert.deepEqual(server.writes.map(write => write.content), ['one\ntwo\nmine\n'], 'only the copy was written')
+})
+
+test('typing the copy holds all of is let go from this browser once the copy lands', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  const finder = openFinder(fileSource(), { onSourceChanged: () => new Promise(() => {}) })
+  try {
+    await settle()
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.equal(server.writes.length, 1)
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
+  } finally { finder.view.unmount() }
+  assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null)
+})
+
+test('typing reopened for a removed file keeps waiting for its choice when the file is read missing again and another file appears there', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  delete server.files['notes.txt']
+  const finder = openFinder(fileSource({ liveSync: true }))
+  try {
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nmine\n')
+    assert.match(finder.text(), /This file was removed elsewhere/)
+    // Read again, still missing.
+    projectChange({ path: 'notes.txt' })
+    await settle()
+    assert.match(finder.text(), /This file was removed elsewhere/)
+    // Another file appears at that name, whose lines the typing could
+    // combine with.
+    server.files['notes.txt'] = { content: 'zero\none\ntwo\n', revision: 'r9' }
+    projectChange({ path: 'notes.txt' })
+    await settle()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nmine\n', 'not combined unasked')
+    assert.match(finder.text(), /This file changed since your unsaved typing/)
+    assert.deepEqual(server.writes, [], 'nothing is written into the new file')
+    finder.button('Done')?.props.onClick()
+    finder.editor().props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [])
+  } finally { finder.view.unmount() }
+})
+
+test('a copy finishing after another file took its place settles only the file it copied: the other keeps its typing and its choice', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  server.files['other.txt'] = { content: 'other\n', revision: 'o1' }
+  keepEarlierTyping('other\nyours\n', { path: 'other.txt', baseline: 'other\n', revision: 'o1' })
+  const { source, state } = heldCopySource()
+  const openFiles = ['notes.txt', 'other.txt']
+  let finder
+  // The project's tabs follow the Finder: opening a file shows it.
+  finder = openFinder(source, { openFiles, onOpenFile: path => finder.rerender({ file: path, openFiles: [...openFiles, path] }) })
+  const edits = path => finder.all().find(element => typeof element.props.onChange === 'function' && element.props.label === `Edit ${path}`)
+  try {
+    await settle()
+    finder.button('Keep as a new file').props.onClick()
+    await settle()
+    assert.ok(state.copying)
+    finder.rerender({ file: 'other.txt' })
+    await settle()
+    assert.equal(edits('other.txt')?.props.value, 'other\nyours\n')
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    state.release()
+    await settle()
+    finder.button('Done')?.props.onClick()
+    edits('other.txt').props.onSave()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.equal(edits('other.txt')?.props.value, 'other\nyours\n', 'the other file stays shown, with its typing')
+    assert.match(finder.text(), /Restored typing that hasn’t saved/, 'and its choice')
+    assert.deepEqual(server.writes.map(write => write.content), ['one\ntwo\nmine\n'], 'only the copy was written')
+    assert.equal(keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage }), null, 'the copied typing is let go')
+    assert.equal(keptFileDraft('project-1', 'other.txt', { storage: globalThis.localStorage })?.content, 'other\nyours\n')
+  } finally { finder.view.unmount() }
 })

@@ -242,8 +242,16 @@ const ended = async () => {
   throw new Error('EMBED_AUTH_EXPIRED')
 }
 // Until the page's asynchronous steps (a digest, a request) have settled.
+// Waits until `done()`, for up to five seconds. Some steps finish off the
+// event loop (an invitation's digest is hashed on another thread), so a
+// count of its turns says nothing of how long they had: on a busy machine
+// that ran out before the page was ready.
 async function settle(done) {
-  for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
+  const until = Date.now() + 5_000
+  while (!done() && Date.now() < until) {
+    await flush()
+    if (!done()) await new Promise(resolve => setTimeout(resolve, 1))
+  }
 }
 
 // A tab's own storage over `values`, as a browser's: it lists its entries.
