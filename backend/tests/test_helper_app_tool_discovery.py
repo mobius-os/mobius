@@ -167,7 +167,7 @@ def test_discovery_distinguishes_valid_empty_from_denied_unavailable_and_malform
   if diagnostic:
     assert "not an empty catalogue" in diagnostic[0]["description"]
     if status != 200:
-      assert f"Refused ({status})" in diagnostic[0]["description"]
+      assert f"HTTP {status})" in diagnostic[0]["description"]
     else:
       assert "malformed" in diagnostic[0]["description"]
     assert diagnostic[0]["_meta"] == {"anthropic/alwaysLoad": True}
@@ -242,7 +242,7 @@ async def test_shared_catalogue_cannot_authorize_calls_or_lend_one_childs_bearer
 
 
 @pytest.mark.parametrize("listing,status,reason", [
-  ({"detail": "Run is no longer authorized."}, 403, "Refused (403)"),
+  ({"detail": "Run is no longer authorized."}, 403, "(forbidden, HTTP 403)"),
   ({"tools": []}, 200, "Tool is unavailable"),
 ])
 def test_shared_snapshot_never_substitutes_for_live_call_authority(tmp_path, listing, status, reason):
