@@ -595,16 +595,27 @@ def no_real_in_process_restart(request, monkeypatch):
 # never imported: importing every module only to deselect four fifths of
 # them cost each CI shard a minute. Any narrower run (named files or node
 # ids, --ignore, --lf, --sw) or one whose discovery settings differ (-o, -c,
-# a python_files the disk scan does not mirror) still shards what it
-# collected.
+# or a config file that changes which files, classes or functions hold tests)
+# still shards what it collected.
 import collections as _collections
 import json as _json
 import statistics as _statistics
 
 _SHARD_WEIGHTS = _Path(__file__).with_name("shard_weights.json")
 _TESTS_DIR = _Path(__file__).parent
-# pytest's default python_files: the files the plan's disk scan finds.
-_SUITE_FILE_PATTERNS = ("test_*.py", "*_test.py")
+# pytest's stock discovery settings, which the plan's disk scan assumes: every
+# file under tests/ matching python_files is collected and holds tests. A
+# config file pytest finds by itself can change any of them, for example a
+# python_functions that leaves most files without tests, and the
+# post-collection assignment counts only files that hold collected tests.
+_SUITE_DISCOVERY = {
+  "python_files": ("test_*.py", "*_test.py"),
+  "python_classes": ("Test",),
+  "python_functions": ("test",),
+  "norecursedirs": ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}"),
+  "collect_imported_tests": True,
+}
+_SUITE_FILE_PATTERNS = _SUITE_DISCOVERY["python_files"]
 _SHARD_PLAN = pytest.StashKey[dict]()
 _recorded_weights: _collections.Counter = _collections.Counter()
 
@@ -639,6 +650,14 @@ def _shard_owners(files, total):
   return owner
 
 
+def _discovery_setting(config, name):
+  try:
+    value = config.getini(name)
+  except ValueError:  # a pytest too old to have the setting discovers as stock
+    return _SUITE_DISCOVERY[name]
+  return tuple(value) if isinstance(value, list) else value
+
+
 def _collects_whole_suite(config):
   narrowing = ("ignore", "ignore_glob", "lf", "stepwise")
   # -o and -c can change what pytest discovers (python_files, norecursedirs,
@@ -646,7 +665,7 @@ def _collects_whole_suite(config):
   discovery = ("override_ini", "inifilename")
   if any(config.getoption(name, None) for name in (*narrowing, *discovery)):
     return False
-  if tuple(config.getini("python_files")) != _SUITE_FILE_PATTERNS:
+  if any(_discovery_setting(config, name) != stock for name, stock in _SUITE_DISCOVERY.items()):
     return False
   tests = _TESTS_DIR.resolve()
   return bool(config.args) and all(

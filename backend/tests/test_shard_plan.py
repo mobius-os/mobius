@@ -6,6 +6,7 @@ whole suite to deselect four fifths of it; the plan must match the
 assignment made after collection, so every file still runs in one slice.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -19,14 +20,20 @@ from tests import conftest
 BACKEND = Path(conftest.__file__).resolve().parents[1]
 
 
-def _config(*args, python_files=conftest._SUITE_FILE_PATTERNS, **options):
+def _config(*args, ini=None, **options):
+  settings = {**conftest._SUITE_DISCOVERY, **(ini or {})}
+
+  def getini(name):
+    value = settings.get(name, [])
+    return list(value) if isinstance(value, tuple) else value
+
   return SimpleNamespace(
     args=[str(arg) for arg in args],
     invocation_params=SimpleNamespace(dir=BACKEND),
     rootpath=BACKEND,
     stash=pytest.Stash(),
     getoption=lambda name, default=None: options.get(name, default),
-    getini=lambda name: list(python_files) if name == "python_files" else [],
+    getini=getini,
   )
 
 
@@ -65,7 +72,12 @@ def test_directories_and_files_outside_tests_are_never_skipped(monkeypatch):
   ([BACKEND], {"override_ini": ["python_files=test_theme.py"]}),
   ([BACKEND], {"override_ini": ["norecursedirs=fixtures"]}),
   ([BACKEND], {"inifilename": "other.ini"}),
-  ([BACKEND], {"python_files": ["check_*.py"]}),
+  # Settings a config file sets without any command-line flag.
+  ([BACKEND], {"ini": {"python_files": ["check_*.py"]}}),
+  ([BACKEND], {"ini": {"python_classes": ["Check"]}}),
+  ([BACKEND], {"ini": {"python_functions": ["test_contribution_broker_binds_body_and_request_id"]}}),
+  ([BACKEND], {"ini": {"norecursedirs": ["fixtures"]}}),
+  ([BACKEND], {"ini": {"collect_imported_tests": False}}),
 ])
 def test_narrower_runs_shard_what_they_collected(monkeypatch, args, options):
   monkeypatch.setenv("MOBIUS_TEST_SHARD", "1/5")
@@ -101,3 +113,44 @@ def test_a_discovery_override_keeps_the_file_it_collects_in_slice_one(tmp_path):
     cwd=BACKEND, env=env, capture_output=True, text=True, check=False)
   collected = {line.split("::", 1)[0] for line in run.stdout.splitlines() if "::" in line}
   assert collected == {f"tests/{only}"}, run.stdout + run.stderr
+
+
+def _discovery_settings_pytest_loads(directory):
+  """The discovery settings a plain `pytest` run in directory reads, config
+  file included, reported by a throwaway conftest there."""
+  (directory / "conftest.py").write_text(
+    "import json\n"
+    "def pytest_configure(config):\n"
+    "  names = " + repr(list(conftest._SUITE_DISCOVERY)) + "\n"
+    "  print('SETTINGS', json.dumps({n: config.getini(n) for n in names}))\n")
+  env = {name: value for name, value in os.environ.items()
+         if not name.startswith(("PYTEST_", "COV_CORE_"))}
+  run = subprocess.run(
+    [sys.executable, "-m", "pytest", "--collect-only", "-q", "-s", "-p", "no:cacheprovider",
+     "-p", "no:xdist", "-p", "no:cov", "--rootdir", str(directory), str(directory)],
+    cwd=directory, env=env, capture_output=True, text=True, check=False)
+  line = next((line for line in run.stdout.splitlines() if line.startswith("SETTINGS ")), None)
+  assert line, run.stdout + run.stderr
+  return json.loads(line.removeprefix("SETTINGS "))
+
+
+def test_the_plan_assumes_stock_pytest_discovery(tmp_path, monkeypatch):
+  # A config file that leaves discovery alone gets the settings the plan
+  # assumes, so CI's plain run still plans from the disk scan. (The file
+  # also keeps pytest from picking up a config file above tmp_path.)
+  (tmp_path / "pytest.ini").write_text("[pytest]\n")
+  settings = _discovery_settings_pytest_loads(tmp_path)
+  assert {name: tuple(v) if isinstance(v, list) else v for name, v in settings.items()} \
+    == conftest._SUITE_DISCOVERY
+  monkeypatch.setenv("MOBIUS_TEST_SHARD", "1/5")
+  assert conftest._shard_plan(_config(BACKEND, ini=settings)) is not None
+
+
+def test_a_config_file_narrowing_discovery_shards_what_it_collected(tmp_path, monkeypatch):
+  # pytest loads pytest.ini by itself: no -o or -c on the command line.
+  (tmp_path / "pytest.ini").write_text(
+    "[pytest]\npython_functions = test_contribution_broker_binds_body_and_request_id\n")
+  settings = _discovery_settings_pytest_loads(tmp_path)
+  assert settings["python_functions"] == ["test_contribution_broker_binds_body_and_request_id"]
+  monkeypatch.setenv("MOBIUS_TEST_SHARD", "1/5")
+  assert conftest._shard_plan(_config(BACKEND, ini=settings)) is None
