@@ -1686,6 +1686,34 @@ def test_claude_steer_cut_event_is_published_at_the_seal_not_at_http_arrival(
   assert _read_messages(chat_id)[1]["id"] == "run-cut-order"
 
 
+def test_a_section_sealed_by_a_steer_cut_can_start_a_branch_while_the_run_continues(
+  client, auth,
+):
+  """The cut finalizes A1 before it saves Q2 after it, so Branch may copy A1
+  while the run still writes its next section."""
+  from app.chat import _ChatEventSink
+
+  chat_id = "branchaftercut"
+  with SessionLocal() as db:
+    db.add(create_chat(
+      id=chat_id, title="Claude chat", provider="claude",
+      messages=[{"role": "user", "content": "Q1", "ts": 1}],
+      active_assistant_message_id="run-branch-cut",
+      agent_settings_json={"model": "claude-opus-4-8"},
+    ))
+    db.commit()
+  sink = _ChatEventSink(create_broadcast(chat_id), chat_id, run_token="run-branch-cut")
+  sink.publish({"type": "text", "content": "A1"})
+  asyncio.run(sink.commit_steer_cut({"role": "user", "content": "Q2", "cid": "q2", "ts": 2}, []))
+  sink.publish({"type": "text", "content": "A2 head"})
+
+  res = client.post(f"/api/chats/{chat_id}/branch", json={"through_id": "run-branch-cut"}, headers=auth)
+  assert res.status_code == 200, res.text
+  with SessionLocal() as db:
+    branch = db.get(models.Chat, res.json()["id"])
+    assert [row.get("content") for row in transcript_rows.read_all(db, branch)] == ["Q1", "A1"]
+
+
 def test_codex_steer_publishes_cut_from_handle_owned_settlement(
   client, auth, monkeypatch,
 ):

@@ -79,7 +79,7 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
-from app.storage_io import ParentIsFile, atomic_write
+from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -107,7 +107,7 @@ from app.routes import (
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router,
+  contribution_reviews_router, owner_grants_router, standing_pull_grants_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
@@ -492,6 +492,22 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   )
 
 
+@app.exception_handler(ParentFolderMissing)
+async def _parent_folder_missing_handler(_request: Request, exc: ParentFolderMissing):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "parent_folder_missing", "message": str(exc), "source": exc.source}},
+  )
+
+
+@app.exception_handler(SourceChanged)
+async def _source_changed_handler(_request: Request, exc: SourceChanged):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "source_changed", "message": str(exc)}},
+  )
+
+
 # Global request-body backstop. Endpoints that read raw bodies stream-cap
 # themselves (storage PUT 50 MB, icon 12 MB via storage_io.read_capped_body),
 # but FastAPI buffers the WHOLE body for Pydantic-parsed endpoints (e.g. a
@@ -576,9 +592,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -690,25 +703,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
-_ARTIFACT_OUTPUT_CSP = (
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -755,7 +749,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -776,8 +769,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {
@@ -1276,6 +1267,7 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
+app.include_router(standing_pull_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)

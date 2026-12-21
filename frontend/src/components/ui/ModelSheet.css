@@ -37,23 +37,21 @@
 }
 
 .model-sheet {
+  --own-dialog-shadow: 0 -4px 8px rgba(0, 0, 0, 0.24);
   width: 100%;
   max-width: 440px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 16px 16px 0 0;
+  border-radius: var(--m-radius-sheet, 16px) var(--m-radius-sheet, 16px) 0 0;
   max-height: calc(100vh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   max-height: calc(100dvh - 16px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
-  box-shadow: 0 -4px 8px rgba(0, 0, 0, 0.24);
   animation: model-sheet-in 0.18s ease;
   overflow: hidden;
   min-height: 0;
 }
 
 @media (min-width: 620px) {
-  .model-sheet { border-radius: 16px; }
+  .model-sheet { border-radius: var(--m-radius-dialog, 16px); }
 }
 
 @keyframes model-sheet-in {

@@ -32,15 +32,12 @@ from sqlalchemy.orm import Session
 
 from app import chat_writer, generated_files, models, transcript_rows
 from app.codex_rollouts import rollout_paths
+from app.providers import CHAT_MODEL_KEYS
 from app.session_links import resume_retired
 from app.tool_edit_preview import edit_diff_sidecar_id
 from app.upload_lifecycle import attachment_names
 
 BRANCH_TITLE_PREFIX = "Branch · "
-# Model choice an ordinary owner chat snapshots (providers.snapshot_chat_agent_settings).
-# App-only settings (embedded scope, visibility, report briefs) stay with the
-# source: a branch is the owner's own chat.
-_BRANCHED_SETTINGS = ("model", "effort", "effort_by_provider")
 
 
 class BranchPointError(ValueError):
@@ -57,12 +54,28 @@ def branch_rows(source: models.Chat, messages: list, through_id: str) -> list:
     raise BranchPointError("That reply is no longer in this chat.")
   if row.get("role") != "assistant":
     raise BranchPointError("Only a reply can start a branch.")
-  # A run's rows are its token and, after a mid-turn owner message, its
-  # `<token>:assistant:<n>` continuations (chat_event_sink); none is final yet.
+  # A run's rows are its token and, after a mid-turn message, its
+  # `<token>:assistant:<n>` continuations (chat_event_sink). A section of the
+  # running run is final once the steered message that sealed it is saved
+  # directly after it: the steer cut finalizes the section before saving that
+  # row (split_for_steer). Until then the run may still be writing it.
   active = source.active_assistant_message_id
   if active is not None and (through_id == str(active) or through_id.startswith(f"{active}:")):
-    raise BranchPointError("That reply is still being written.")
+    segment = through_id.removeprefix(f"{active}:assistant:")
+    known = through_id == str(active) or (segment != through_id and segment.isdecimal())
+    following = messages[index + 1] if index + 1 < len(messages) else None
+    if not (known and _visible_steer(following)):
+      raise BranchPointError("That reply is still being written.")
   return [_inert_copy(row) for row in messages[: index + 1]]
+
+
+def _visible_steer(row) -> bool:
+  """Whether ``row`` is a visible message steered into the running turn, the
+  boundary the reply footer also shows as closing the section before it."""
+  return (
+    isinstance(row, dict) and row.get("role") == "user" and row.get("steered") is True
+    and not row.get("hidden") and row.get("kind") is None
+  )
 
 
 def _inert_copy(row):
@@ -415,7 +428,7 @@ def branch_chat(
   branch_id = str(uuid.uuid4())
   edit_diffs = _rekey_edit_diffs(rows, branch_id, {})
   settings = source.agent_settings_json if isinstance(source.agent_settings_json, dict) else {}
-  branched_settings = {k: copy.deepcopy(settings[k]) for k in _BRANCHED_SETTINGS if k in settings}
+  branched_settings = {k: copy.deepcopy(settings[k]) for k in CHAT_MODEL_KEYS if k in settings}
   title = f"{BRANCH_TITLE_PREFIX}{source.title or 'New chat'}"[:256]
   branch = chat_writer.create_chat(
     id=branch_id,

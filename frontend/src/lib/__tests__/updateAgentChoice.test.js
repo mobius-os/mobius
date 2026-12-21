@@ -8,7 +8,7 @@ import useUpdateAgentChoice from '../../components/SettingsView/useUpdateAgentCh
 // The catalog hook only combines query hooks (mocked here) and keeps no React
 // state, so a test may read it outside a render.
 import {
-  agentModelRows, useAgentModelCatalog as readAgentModelCatalog,
+  agentModelChoices, agentModelRows, useAgentModelCatalog as readAgentModelCatalog,
 } from '../../components/ui/AgentModelList.jsx'
 import { chooserNotice, resolveAgentChoice } from '../../components/ui/AgentChooserDialog.jsx'
 
@@ -91,6 +91,21 @@ test('a disconnected active provider keeps only its active row, for context', ()
     selection: { provider: 'mobius', model: 'b' },
   })
   assert.deepEqual(rows.filter(row => row.pid === 'mobius').map(row => row.model.id), ['b'])
+})
+
+test('the Brain recovery can list one provider and reveal hidden models without new prefs', t => {
+  const catalog = mockCatalog(t)
+  const base = { registry, prefs, configuredProviders: catalog.availability.configuredProviders }
+  const ids = rows => rows.map(({ pid, model }) => `${pid}:${model.id}`)
+  assert.deepEqual(ids(agentModelRows({ ...base, onlyProvider: 'codex' })), ['codex:codex-test'])
+  assert.deepEqual(
+    ids(agentModelRows({ ...base, onlyProvider: 'codex', revealHidden: true })),
+    ['codex:codex-test', 'codex:hidden'],
+  )
+  const { order, displayed } = agentModelChoices({ registry, prefs, onlyProvider: 'codex' })
+  assert.deepEqual(order, ['codex'])
+  assert.deepEqual(displayed.codex.map(m => m.id), ['codex-test'])
+  assert.deepEqual(prefs.hidden_ids, ['hidden'], 'revealing never edits preferences')
 })
 
 test('the job agent starts as the latest chat agent and a pick only stages another', t => {

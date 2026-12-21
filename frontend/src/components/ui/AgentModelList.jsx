@@ -92,37 +92,78 @@ function withoutHiddenModels(entries, hiddenIds, selectedId) {
 }
 
 /**
- * The picker's rows as `{ pid, model }`, in display order. `selection` is the
- * highlighted row (which stays visible even when hidden); `active` is what the
- * chat or job currently uses, which stays visible even when its provider is
- * disconnected. Both are `{ provider, model }`.
+ * Each listed provider's catalogue models after hiding, as
+ * `{ order, displayed }`: `order` is the providers shown, and
+ * `displayed[pid]` that provider's models with hidden ones removed (the
+ * selected or active model always stays). `onlyProvider` limits the list to
+ * one provider; `revealHidden` shows hidden models too, without changing
+ * preferences (the Brain's recovery after a hidden choice).
  */
-export function agentModelRows({ registry, prefs, configuredProviders, selection, active = selection }) {
-  const hiddenIds = prefs?.hidden_ids || []
-  const rows = providerOrderFor(registry).flatMap(pid => {
+export function agentModelChoices({
+  registry, prefs, selection, active = selection, onlyProvider = null, revealHidden = false,
+}) {
+  const hiddenIds = revealHidden ? null : prefs?.hidden_ids
+  const order = onlyProvider ? [onlyProvider] : providerOrderFor(registry)
+  const displayed = {}
+  for (const pid of order) {
     const live = catalogProviders(registry)?.[pid]
     const retained = selection?.provider === pid
       ? selection.model
       : (active?.provider === pid ? active.model : null)
-    const displayed = withoutHiddenModels(
+    displayed[pid] = withoutHiddenModels(
       Array.isArray(live) ? live : [],
       hiddenIds,
       selectedCatalogModel(registry, pid, retained),
     )
-    return visibleProviderModels(
-      pid, displayed, configuredProviders, active?.provider, active?.model,
-    ).map(model => ({ pid, model }))
+  }
+  return { order, displayed }
+}
+
+/**
+ * The picker's rows as `{ pid, model }`, in display order. `selection` is the
+ * highlighted row (which stays visible even when hidden); `active` is what the
+ * chat or job currently uses, which stays visible even when its provider is
+ * disconnected. Both are `{ provider, model }`. `onlyProvider` and
+ * `revealHidden` are as for agentModelChoices.
+ */
+export function agentModelRows({ registry, prefs, configuredProviders, selection, active = selection, onlyProvider, revealHidden }) {
+  const { order, displayed } = agentModelChoices({
+    registry, prefs, selection, active, onlyProvider, revealHidden,
   })
+  const rows = order.flatMap(pid => visibleProviderModels(
+    pid, displayed[pid], configuredProviders, active?.provider, active?.model,
+  ).map(model => ({ pid, model })))
   return orderPickerModels(rows, prefs?.recent_ids)
+}
+
+/**
+ * Whether catalogue row `m` of provider `pid` is `selection`. When the
+ * selection names an `installation` (even an unknown one), an app provider's
+ * row must also match it, so a reinstalled app's model is a different row
+ * than the one saved before. A selection without that key matches by model.
+ */
+function isSelectedRow(registry, pid, m, selection) {
+  if (selection?.provider !== pid) return false
+  if (selectedCatalogModel(registry, pid, selection.model) !== m.id) return false
+  if (!pid.startsWith('app-') || !Object.hasOwn(selection, 'installation')) return true
+  return !!m.model_installation && m.model_installation === selection.installation
 }
 
 /**
  * Props:
  *   catalog        useAgentModelCatalog()'s result, read once by the caller.
- *   selection      `{ provider, model }` of the highlighted row.
+ *   selection      `{ provider, model }` of the highlighted row, plus
+ *                  `installation` where an app provider's row must match
+ *                  its installation too (the Brain menu).
  *   active         `{ provider, model }` in use now (defaults to selection).
  *   effort         the selected row's effort; `onEffortChange(value)` sets it.
- *   onPick         `(modelId, providerId, efforts, modelDefault)` for a row's tap.
+ *   onPick         `(model, providerId, efforts)` for a row's tap, with the
+ *                  row's catalogue entry (`id`, `default_effort`,
+ *                  `model_installation`).
+ *   showSelection  false marks no row selected (no stepper or footer), as
+ *                  when the Brain asks for a fresh choice.
+ *   onlyProvider   list only this provider's models.
+ *   revealHidden   also list hidden models; preferences stay unchanged.
  *   disabled       every row and the stepper are unavailable (a handoff runs).
  *   providerRow    `(providerId) => ({ locked, title })` for one provider's
  *                  rows: a locked row cannot be picked; title is its tooltip.
@@ -147,11 +188,16 @@ export default function AgentModelList({
   providerSetup,
   selectedFooter = null,
   notice = null,
+  showSelection = true,
+  onlyProvider = null,
+  revealHidden = false,
 }) {
   const { registry, prefs, statuses, availability, dataReady } = catalog
   const configuredProviders = availability.configuredProviders
   // A few dozen catalog rows at most: cheaper to derive than to memoize.
-  const orderedRows = agentModelRows({ registry, prefs, configuredProviders, selection, active })
+  const orderedRows = agentModelRows({
+    registry, prefs, configuredProviders, selection, active, onlyProvider, revealHidden,
+  })
 
   return (
     <>
@@ -194,8 +240,7 @@ export default function AgentModelList({
         const providerConfigured = configuredProviders.has(pid)
         const { locked = false, title } = providerRow?.(pid) || {}
         const rowEfforts = modelEfforts(info.efforts, m)
-        const selected = selection?.provider === pid
-          && selectedCatalogModel(registry, pid, selection?.model) === m.id
+        const selected = showSelection && isSelectedRow(registry, pid, m, selection)
         return (
             <div key={`${pid}-${m.id}`}>
               <ModelPickerRow
@@ -211,7 +256,7 @@ export default function AgentModelList({
                 disabled={disabled || locked || !providerConfigured}
                 title={title}
                 onSelect={() => {
-                  if (!locked) onPick(m.id, pid, rowEfforts, m.default_effort)
+                  if (!locked) onPick(m, pid, rowEfforts)
                 }}
               />
               {selected && !selectedFooter && (

@@ -38,10 +38,13 @@ IMAGES = STATE_DIR / "images.json"
 # revision: keep it backward compatible.
 TRANSACTION = STATE_DIR / "transaction.json"
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 OPERATION_RE = re.compile(r"^[0-9a-f]{32}$")
 CONTAINER_RE = re.compile(r"^[0-9a-f]{12,64}$")
 IMAGE = "ghcr.io/mobius-os/mobius"
 IMAGE_SOURCE = "https://github.com/mobius-os/mobius"
+# Official releases are published for this platform only.
+IMAGE_PLATFORM = "linux/amd64"
 ROLLBACK_TAG = f"{IMAGE}:mobius-rebuild-last-good"
 # Helper-owned local tag pointed at the verified image ID right before Compose
 # starts it, so a concurrent pull of the release tag cannot change what runs.
@@ -50,12 +53,15 @@ ACTIVE_STATES = {"queued", "preparing", "replacing", "verifying"}
 HANDOFF_VERSION = "external-cutover-v1"
 # Version 2 requests carry the app's nonce, echoed as ``request_nonce`` so the
 # app can tell its exact replacement's outcome from any earlier one.
-REQUEST_VERSIONS = [1, 2]
+# Version 3 adds ``image_digest``: the manifest digest of the exact image to
+# pull (a Stable release's proven image), so a rebuilt ``sha-<commit>`` tag
+# cannot stand in for it.
+REQUEST_VERSIONS = [1, 2, 3]
 # The frozen launcher (scripts/mobius-rebuild-launcher.py) adopts a worker from
 # each requested official image only when this number is higher than every
 # worker it has run. Increase it with every change to this file; never lower
 # it. The launcher reads it as text, so keep it a plain literal on one line.
-WORKER_REVISION = 15
+WORKER_REVISION = 17
 # The frozen launcher runs the worker selected here; see offer_worker().
 WORKERS = STATE_DIR / "workers"
 WORKER_INDEX = STATE_DIR / "workers.json"
@@ -1629,19 +1635,25 @@ def adopt_from_image(image_id: str) -> str:
         return f"not adopted: {str(exc)[:160]}"
 
 
-def parse_request(payload: dict) -> tuple[str, str | None]:
-    """The requested target and, for a version 2 request, the app's nonce."""
+def parse_request(payload: dict) -> tuple[str, str | None, str | None]:
+    """The requested target, the app's nonce (version 2 and 3) and the image
+    digest to pull (version 3)."""
     version = payload.get("version")
-    keys = {"version", "expected_sha"} | ({"nonce"} if version == 2 else set())
+    keys = {"version", "expected_sha"} | (
+        {"nonce"} if version in (2, 3) else set()
+    ) | ({"image_digest"} if version == 3 else set())
     if version not in REQUEST_VERSIONS or set(payload) != keys:
         raise ValueError("invalid replacement request")
     expected = str(payload["expected_sha"])
     if not SHA_RE.fullmatch(expected):
         raise ValueError("invalid replacement target")
-    nonce = str(payload["nonce"]) if version == 2 else None
+    nonce = str(payload["nonce"]) if version in (2, 3) else None
     if nonce is not None and not OPERATION_RE.fullmatch(nonce):
         raise ValueError("invalid replacement nonce")
-    return expected, nonce
+    pinned = str(payload["image_digest"]) if version == 3 else None
+    if pinned is not None and not DIGEST_RE.fullmatch(pinned):
+        raise ValueError("invalid replacement image digest")
+    return expected, nonce, pinned
 
 
 def read_request(request: Path) -> tuple[dict | None, tuple[int, int, bytes] | None]:
@@ -1773,9 +1785,9 @@ def run() -> int:
             if identity is None:
                 return 0  # withdrawn before this worker looked
             try:
-                expected, nonce = parse_request(payload or {})
+                expected, nonce, pinned = parse_request(payload or {})
             except ValueError:
-                expected = nonce = None
+                expected = nonce = pinned = None
             if expected:
                 # Publish this operation's nonce before claiming: while the
                 # request is in the inbox the app sees it queued, and once it
@@ -1804,12 +1816,26 @@ def run() -> int:
             write_status(config_value, operation_id=operation, state="preparing",
                          expected_sha=expected, code=None,
                          message="Downloading and checking the official image.")
-            docker_command(["docker", "pull", image_ref], timeout=3600)
+            # A pinned request pulls the release's proven image by digest: the
+            # commit's tag can be rebuilt after its proof. That image is then
+            # tagged as the commit's image, which everything after this reads
+            # and retires. Name the platform too: an arm64 host that emulates
+            # amd64 (Rosetta on a desktop-hosted workspace) would otherwise ask
+            # for its own.
+            pull_ref = f"{IMAGE}@{pinned}" if pinned else image_ref
+            docker_command(["docker", "pull", "--platform", IMAGE_PLATFORM, pull_ref],
+                           timeout=3600)
             record_pulled_image(image_ref)
             pulled_recorded = True
+            if pinned:
+                docker_command(["docker", "tag", pull_ref, image_ref], timeout=30)
             # Bind everything that follows to the exact image this pull
             # produced: labels, deployment and worker adoption.
             digest = inspect_image(image_ref, "{{.Id}}")
+            if pinned and pull_ref not in json.loads(
+                inspect_image(digest, "{{json .RepoDigests}}") or "[]",
+            ):
+                raise RuntimeError("the downloaded image is not the release's proven image")
             revision = inspect_image(
                 digest, '{{index .Config.Labels "org.opencontainers.image.revision"}}',
             )

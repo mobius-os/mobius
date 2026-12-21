@@ -88,6 +88,12 @@ export function conflictContextItems(context) {
   return context == null ? [] : [context]
 }
 
+function fitsConflictContext(encoded) {
+  // JSON string length counts UTF-16 code units, not the queued UTF-8 bytes.
+  return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES
+    && new Blob([encoded]).size <= MAX_CONFLICT_CONTEXT_BYTES
+}
+
 function combineConflictContexts(ops, next) {
   if (next == null) return next
   const previous = ops.flatMap((op) => conflictContextItems(op.conflictContext))
@@ -95,7 +101,7 @@ function combineConflictContexts(ops, next) {
   const items = [...previous, ...conflictContextItems(next)]
   const combined = { kind: CONFLICT_CONTEXT_BATCH_KIND, version: 1, items }
   const encoded = JSON.stringify(combined)
-  return encoded.length <= MAX_CONFLICT_CONTEXT_BYTES ? combined : null
+  return fitsConflictContext(encoded) ? combined : null
 }
 
 // Bound a fetch so a stalled offline request (Android: navigator.onLine reads a
@@ -612,6 +618,20 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         if (!cursor) return
         if (belongsToInstance(cursor.value)) box.value.push(cursor.value)
         cursor.continue()
+      }
+    })
+  }
+
+  // Check one path without materializing the entire outbox on every read.
+  function hasPendingWrite(path) {
+    return withStore(STORE, 'readonly', (store, box) => {
+      box.value = false
+      store.openCursor().onsuccess = (e) => {
+        const cursor = e.target.result
+        if (!cursor) return
+        const op = cursor.value
+        if (op.path === path && belongsToInstance(op)) box.value = true
+        else cursor.continue()
       }
     })
   }
@@ -1455,6 +1475,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   async function listServer(prefix, options = {}) {
     try {
       const entries = []
+      const cursors = new Set()
       let cursor = null
       for (let guard = 0; guard < 10000; guard++) {
         const include = options.includeContent ? '&include_content=true' : ''
@@ -1473,11 +1494,21 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         )
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const body = await res.json()
-        for (const e of body.entries || []) entries.push(e)
+        // A partial walk must never replace a complete offline snapshot.
+        // An empty page can still advance when a child disappears mid-scan.
+        if (!Array.isArray(body?.entries)) return null
+        for (const entry of body.entries) {
+          if (typeof entry?.name !== 'string' || !entry.name
+              || typeof entry.path !== 'string' || !entry.path
+              || (entry.type !== 'file' && entry.type !== 'directory')) return null
+          entries.push(entry)
+        }
         cursor = body.next_cursor
-        if (!cursor) break
+        if (cursor === null) return entries
+        if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return null
+        cursors.add(cursor)
       }
-      return entries
+      return null
     } catch (e) {
       return null
     }
@@ -1729,11 +1760,11 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // worth slowing every read for single-owner, server-arrival-LWW data.
   function scheduleRevalidate(path, kind = 'json') {
     withPathLock(path, async () => {
-      if ((await listOps()).some((op) => op.path === path)) return
+      if (await hasPendingWrite(path)) return
       let refreshed
       try { refreshed = await fetchValueWithVersion(path, kind, true) } catch (e) { return }
       const { value: data, version } = refreshed
-      if ((await listOps()).some((op) => op.path === path)) return
+      if (await hasPendingWrite(path)) return
       const prev = await cacheGet(path)
       if (prev && sameJson(prev.data, data)) {
         await cacheConfirmVersion(path, prev.ver, version)
@@ -1764,7 +1795,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // below re-fetch it; a PRESENT blob still serves from cache (no wasteful
     // re-download of a large binary).
     const staleBlobTombstone =
-      cached && cached.present === false && kind === 'blob' && onlineNow()
+      cached && cached.present === false && kind === 'blob' && onlineNow() &&
+      !await hasPendingWrite(path)
     if (cached && !staleBlobTombstone) {
       // Present value: the stored kind is authoritative — a wrong-typed read
       // throws (loud) instead of handing back a string-as-Blob. A tombstone
@@ -1869,7 +1901,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       try { encoded = JSON.stringify(opts.conflictContext) } catch {
         throw new TypeError('mobius.storage: conflictContext must be JSON-serializable')
       }
-      if (encoded === undefined || encoded.length > MAX_CONFLICT_CONTEXT_BYTES) {
+      if (encoded === undefined || !fitsConflictContext(encoded)) {
         throw new TypeError('mobius.storage: conflictContext exceeds the 64 KiB limit')
       }
       // Store the exact JSON value that was validated, not a caller-owned
@@ -1877,6 +1909,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       conflictContext = JSON.parse(encoded)
     }
     const prev = await cacheGet(path)
+    // The last cancellable wait before updating the mirror. Once started,
+    // the mirror and outbox must finish together even if the caller leaves.
+    throwIfAborted(opts.signal)
     const ver = nextVer()                 // same nonce on the mirror + the op, for the reconcile CAS
     await cachePut(path, data, kind, contentType, ver)
     let queued
@@ -1976,7 +2011,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       contentType = opts.contentType || value.type || 'application/octet-stream'
     }
     const op = await withPathLock(path, async () => {
-      if (!await hasIndexedDb()) {
+      const hasIdb = await hasIndexedDb()
+      // The path lock and storage probe may both have waited since entry.
+      throwIfAborted(opts.signal)
+      if (!hasIdb) {
         const sent = await writeDirect(path, value, kind, contentType, {
           ifMatch: opts.ifMatch,
           ifNoneMatch: opts.ifNoneMatch,
@@ -1985,6 +2023,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
         return { direct: true, sent }
       }
       return writeLocal(path, value, kind, contentType, {
+        signal: opts.signal,
         ifMatch: opts.ifMatch,
         ifNoneMatch: opts.ifNoneMatch,
         conflictContext: opts.conflictContext,
@@ -2051,8 +2090,12 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
           offline: true,
         }
       }
+      // A pending operation owns the mirror and its confirmation nonce.
+      // Check before fetching: the drain can finish while this GET is in
+      // flight. Return the authoritative CAS base without caching over it.
+      const pending = hasIdb && await hasPendingWrite(path)
       const { value, version } = await fetchValueWithVersion(path, kind, true)
-      if (!hasIdb) {
+      if (!hasIdb || pending) {
         return { value: finalizeRead(value, kind, null, path), version }
       }
       const ct = kind === 'blob'
@@ -2261,6 +2304,24 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
   return reconcileIdentity(mine, merged, identity)
 }
 
+// onError observes a failure; it never changes it. The caller's promise always
+// rejects with the original error, so a throwing or rejecting observer is
+// logged on its own instead of replacing that error or going unhandled.
+function reportDocumentError(onError, error, info) {
+  if (typeof onError !== 'function') return
+  const logObserverFailure = (failure) => {
+    console.error('mobius: useDocument onError callback failed', failure)
+  }
+  try {
+    const result = onError(error, info)
+    if (result && typeof result.then === 'function') {
+      Promise.resolve(result).catch(logObserverFailure)
+    }
+  } catch (failure) {
+    logObserverFailure(failure)
+  }
+}
+
 export function createUseDocument(storage, reactProvider = null) {
   return function useDocument(path, opts = {}) {
     const React = reactProvider || (typeof window !== 'undefined' ? window.React : null)
@@ -2338,9 +2399,7 @@ export function createUseDocument(storage, reactProvider = null) {
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
-        if (typeof onError === 'function') {
-          onError(e, { path, phase: 'refresh' })
-        }
+        reportDocumentError(onError, e, { path, phase: 'refresh' })
         throw e
       }
     }, [path, initialValue, identity, controller, enabled, onError, setValue])
@@ -2410,17 +2469,19 @@ export function createUseDocument(storage, reactProvider = null) {
               attempt += 1
               continue
             }
-            setState((previous) => previous.controller === controller
-              ? { controller, value: controller.value, status: 'error', lastError: e }
-              : previous)
-            if (typeof onError === 'function') {
-              onError(e, { path, phase: 'update' })
-            }
             throw e
           }
         }
       }
-      const next = controller.chain.then(run, run)
+      // Reading the base and preparing the merge can fail before durableWrite.
+      // Report terminal failures for the entire edit, not each conflict retry.
+      const next = controller.chain.then(run, run).catch((e) => {
+        setState((previous) => previous.controller === controller
+          ? { controller, value: controller.value, status: 'error', lastError: e }
+          : previous)
+        reportDocumentError(onError, e, { path, phase: 'update' })
+        throw e
+      })
       controller.chain = next.then(() => {}, () => {})
       return next
     }, [path, initialValue, identity, customMerge, makeConflictContext, mode, maxRetries, controller, enabled, onError, setValue])

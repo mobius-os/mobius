@@ -16,3 +16,19 @@
   width: 15px;
   height: 15px;
 }
+
+/* An app provider shows its app's icon at the Möbius logo's size, with the
+   app's initials on its colour until the artwork loads. */
+.csp__app-logo {
+  width: 23px;
+  height: 23px;
+  border-radius: 6px;
+  font-size: 9px;
+}
+.model-sheet__group-icon .csp__app-logo,
+.model-trigger__icon .csp__app-logo {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 7px;
+}

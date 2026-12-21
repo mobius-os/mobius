@@ -143,10 +143,10 @@ export default function AgentChooserDialog({
             selection={choice.selection}
             effort={choice.effort}
             onEffortChange={effort => setDraft({ ...staged, effort })}
-            onPick={(model, provider, efforts, modelDefault) => setDraft({
+            onPick={(row, provider, efforts) => setDraft({
               provider,
-              model,
-              effort: validEffort(efforts, provider === staged.provider ? staged.effort : undefined, modelDefault),
+              model: row.id,
+              effort: validEffort(efforts, provider === staged.provider ? staged.effort : undefined, row.default_effort),
             })}
             notice={notice}
           />

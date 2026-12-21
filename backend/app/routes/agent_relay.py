@@ -6,8 +6,12 @@ adds the guest's own login, and calls the provider, streaming the reply back
 (``agent_relay``). The login never leaves this server.
 
 The host proves itself with the relay secret this Möbius gave it when the
-guest accepted the invitation; the secret only asks for a ticket, and the
-ticket is what a model request presents.
+guest accepted the invitation; the secret only asks for a ticket, given only
+soon after the guest acted in that project (``agent_relay.create_ticket``),
+and the ticket is what a model request presents.
+A request carries only what the Agent Gateway lets a confined agent ask:
+no hosted MCP servers, containers or provider-run tools other than web
+search, and no content the provider would fetch (``agent_gateway.filter_body``).
 """
 
 from __future__ import annotations
@@ -31,6 +35,9 @@ class TicketRequest(BaseModel):
   model_config = ConfigDict(extra="ignore")
   run: str = Field(min_length=1, max_length=64)
   provider: str = Field(min_length=1, max_length=16)
+  # The guest's chat on the host the run belongs to. A host from before it
+  # was sent names none; its runs then need any recent action in the project.
+  chat: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -53,7 +60,14 @@ def create_ticket(
   if body.provider not in agent_gateway.WIRE:
     raise HTTPException(400, "That provider is not relayed.")
   try:
-    row = agent_relay.create_ticket(db, grant, run=body.run, provider=body.provider)
+    row = agent_relay.create_ticket(
+      db, grant, run=body.run, provider=body.provider, chat=body.chat,
+    )
+  except agent_relay.NotOwnersRun as exc:
+    raise HTTPException(403, {
+      "code": agent_relay.OWNER_INACTIVE,
+      "message": "This Möbius's owner has not asked for work there lately.",
+    }) from exc
   except agent_relay.TooManyTickets as exc:
     raise HTTPException(429, "Too many runs were started for that host recently.") from exc
   db.commit()
@@ -121,10 +135,13 @@ async def relay_model_request(ticket_id: str, path: str, request: Request):
   raw = await request.body()
   try:
     target = agent_gateway.endpoint_for(provider, path)
+    # Provider web search stays, as a project's agents may search; anything
+    # else the provider would run or fetch outside the request goes.
+    body, _removed = agent_gateway.filter_body(raw, web=True)
     upstream = await agent_gateway.provider_upstream(
       provider, target, request.url.query, dict(request.headers),
       data_dir=get_settings().data_dir,
     )
   except agent_gateway.GatewayError as exc:
     return _error(exc.status, exc.message)
-  return await _relay(upstream, raw)
+  return await _relay(upstream, body)

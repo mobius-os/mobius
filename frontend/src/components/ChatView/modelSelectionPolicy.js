@@ -1,5 +1,10 @@
 /* Owns the model choice the interactive composer presents and sends. */
 
+// Missing identity in an old cached app choice is not a new selection.
+export function expectedInstallation(provider, installation) {
+  return provider?.startsWith('app-') ? { expected_model_installation: installation ?? null } : {}
+}
+
 export function resolvedChatSettings(chatInfo) {
   const explicit = chatInfo?.agent_settings_json
   const effective = chatInfo?.effective

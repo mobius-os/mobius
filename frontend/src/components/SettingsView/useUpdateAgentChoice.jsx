@@ -25,20 +25,21 @@ export default function useUpdateAgentChoice() {
     setWording(null)
     request?.resolve(choice)
   }, [])
-  const cancel = useCallback(() => settle(null), [settle])
+  const cancelChoice = useCallback(() => settle(null), [settle])
   useEffect(() => () => {
     pending.current?.resolve(null)
     pending.current = null
   }, [])
   return {
     chooseAgent,
+    cancelChoice,
     agentPicker: wording
       ? <AgentChooserDialog
         title="Update agent"
         description={wording.notice}
         confirmLabel={wording.confirmLabel}
         onChoose={settle}
-        onCancel={cancel}
+        onCancel={cancelChoice}
       />
       : null,
   }
