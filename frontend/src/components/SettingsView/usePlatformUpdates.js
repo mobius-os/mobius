@@ -16,6 +16,7 @@ async function responseBody(response) {
     const error = new Error(body?.error || detail?.message || (typeof detail === 'string' && detail)
       || body?.message || 'Möbius could not complete this request. Try again.')
     error.code = detail?.code || ''
+    error.reason = detail?.reason || ''
     error.definitive = response.status >= 400 && response.status < 500
     throw error
   }
@@ -304,6 +305,9 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       setReconnect({ kind: 'restart', bootId: before.bootId })
     } catch (cause) {
       setError(cause.message || 'The restart could not be confirmed. Check its status before trying again.')
+      // The refusal's reason (``platform_source_off_main``) names which
+      // refusal Settings may show word for word beside the repair action.
+      setErrorCode(cause.reason || cause.code || '')
       if (!cause.definitive) setReconnect({ kind: 'restart', bootId: before.bootId })
       else setPhase('idle')
     } finally { pending.current = false }

@@ -17,6 +17,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -95,7 +96,17 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     value = float(response.headers.get("retry-after", ""))
   except ValueError:
     return None
-  return value if value > 0 else None
+  return value if math.isfinite(value) and value > 0 else None
+
+
+def _refusal_backoff(refusals: int) -> float:
+  # Stop doubling at the ceiling, even after days of continuous refusals.
+  delay = _PROVIDER_USAGE_REFUSED_BACKOFF_SECONDS
+  for _ in range(refusals - 1):
+    if delay >= _PROVIDER_USAGE_STALE_SECONDS:
+      break
+    delay *= 2
+  return min(delay, _PROVIDER_USAGE_STALE_SECONDS)
 
 
 # Readers and invalidators all run on the server's one event loop: the
@@ -442,11 +453,12 @@ def normalize_codex_usage(
 
 def _epoch_to_iso(value: Any) -> str | None:
   """Codex reports credit timestamps as Unix seconds; the UI wants ISO-8601."""
-  try:
-    seconds = int(value)
-  except (TypeError, ValueError):
+  if isinstance(value, bool):
     return None
-  return datetime.fromtimestamp(seconds, tz=UTC).isoformat()
+  try:
+    return datetime.fromtimestamp(int(value), tz=UTC).isoformat()
+  except (TypeError, ValueError, OverflowError, OSError):
+    return None
 
 
 def _codex_reset_credits(summary: Any) -> dict[str, Any] | None:
@@ -1223,9 +1235,11 @@ def _restored_reading(
   """
   try:
     saved = json.loads(_last_reading_path(data_dir, provider_id).read_text())
-    age = max(0.0, time.time() - float(saved["observed_at"]))
+    age = time.time() - float(saved["observed_at"])
     snapshot = saved["snapshot"]
-  except (OSError, ValueError, KeyError, TypeError):
+  except (OSError, ValueError, KeyError, TypeError, OverflowError):
+    return None
+  if not 0 <= age <= _PROVIDER_USAGE_STALE_SECONDS:
     return None
   if not isinstance(snapshot, dict) or snapshot.get("state") != "ready":
     return None
@@ -1370,10 +1384,7 @@ async def read_provider_usage(
         next_check_at = time.monotonic() + _PROVIDER_USAGE_FRESH_SECONDS
       except ProviderUsageRefused as refused:
         refusals = (prior.consecutive_refusals if prior else 0) + 1
-        backoff = refused.retry_after or min(
-          _PROVIDER_USAGE_REFUSED_BACKOFF_SECONDS * 2 ** (refusals - 1),
-          _PROVIDER_USAGE_STALE_SECONDS,
-        )
+        backoff = refused.retry_after or _refusal_backoff(refusals)
         log.info(
           "%s usage read rate-limited; next probe in %.0fs",
           provider_id, backoff,

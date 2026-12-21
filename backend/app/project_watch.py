@@ -109,7 +109,6 @@ def look(project_id: str, chat_id: str) -> bool:
     if current is None:
       return False
     before = _fingerprints.get(project_id)
-    _fingerprints[project_id] = current
     if before == current:
       return False
     chat = db.get(models.Chat, chat_id)
@@ -120,6 +119,8 @@ def look(project_id: str, chat_id: str) -> bool:
       builds=False,
     )
     db.commit()
+    # Only a durable change can serve as the next look’s baseline.
+    _fingerprints[project_id] = current
     _publish_project_change(project_id, row)
     return True
 

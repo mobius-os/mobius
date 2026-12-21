@@ -2137,8 +2137,12 @@ const SIGNAL_EVENT_BYTES_MAX = 4e3;
 function _signalServerBytes(value) {
 	const json = JSON.stringify(value);
 	let bytes = 0;
-	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) <= 127 ? 1 : 6;
+	for (let index = 0; index < json.length; index += 1) bytes += json.charCodeAt(index) < 127 ? 1 : 6;
 	return bytes;
+}
+function signalText(text, limit) {
+	const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(limit - 1, limit + 1));
+	return text.slice(0, splitsPair ? limit - 1 : limit).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, (unit) => unit.length === 2 ? unit : "�");
 }
 function makeSignal(appId, storage, appInstanceId = null) {
 	if (!storage || !appId || typeof storage._queueSignals !== "function") return () => {};
@@ -2158,15 +2162,15 @@ function makeSignal(appId, storage, appInstanceId = null) {
 		const entry = {
 			id: _signalId(),
 			occurred_at: (/* @__PURE__ */ new Date()).toISOString(),
-			name: name.trim().slice(0, SIGNAL_NAME_MAX),
+			name: signalText(name.trim(), SIGNAL_NAME_MAX),
 			payload: {}
 		};
 		if (typeof appInstanceId === "string" && appInstanceId) entry.app_instance_id = appInstanceId.slice(0, 64);
 		if (payload && typeof payload === "object" && !Array.isArray(payload)) for (const [rawKey, rawValue] of Object.entries(payload).slice(0, SIGNAL_PAYLOAD_KEYS_MAX)) {
-			const key = String(rawKey).slice(0, SIGNAL_PAYLOAD_KEY_MAX);
-			if (!key) continue;
+			const key = signalText(rawKey, SIGNAL_PAYLOAD_KEY_MAX);
+			if (!key || Object.prototype.hasOwnProperty.call(entry.payload, key)) continue;
 			let value = rawValue;
-			if (typeof value === "string") value = value.slice(0, SIGNAL_PAYLOAD_STRING_MAX);
+			if (typeof value === "string") value = signalText(value, SIGNAL_PAYLOAD_STRING_MAX);
 			const t = typeof value;
 			if (t === "string" || t === "boolean" || t === "number" && Number.isFinite(value)) {
 				entry.payload[key] = value;

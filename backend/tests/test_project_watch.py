@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app import models, project_watch
 from app.routes.projects import _project_root
 
@@ -24,6 +26,31 @@ def test_a_direct_edit_between_two_looks_is_recorded_once(client, auth, db):
   rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
   assert len(rows) == 2 and rows[0].path is None and rows[0].actor_key == f"agent:{chat_id}"
   project_watch.reset_for_tests()
+
+
+@pytest.mark.parametrize("failure", ["append", "commit"])
+def test_a_failed_record_does_not_consume_the_edit(client, auth, db, monkeypatch, failure):
+  from app import project_activity
+  project_id = client.post("/api/projects", headers=auth, json={"name": "Retry", "template_id": "blank"}).json()["id"]
+  chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  root = _project_root(db.get(models.Project, project_id))
+  assert project_watch.look(project_id, chat_id)
+  (root / "second.md").write_text("changed\n")
+
+  def fail(*args, **kwargs):
+    raise OSError("write failed")
+
+  with monkeypatch.context() as patch:
+    if failure == "append":
+      patch.setattr(project_activity, "append_project_change", fail)
+    else:
+      patch.setattr(type(db), "commit", fail)
+    with pytest.raises(OSError, match="write failed"):
+      project_watch.look(project_id, chat_id)
+  assert project_watch.look(project_id, chat_id)
+  assert not project_watch.look(project_id, chat_id)
+  db.expire_all()
+  assert db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").count() == 2
 
 
 def test_mid_turn_edits_refresh_screens_but_rebuild_only_at_the_turn_end(client, auth, db, monkeypatch):
