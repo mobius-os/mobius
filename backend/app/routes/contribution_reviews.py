@@ -19,6 +19,9 @@ from sqlalchemy import Text, and_, cast, or_
 from sqlalchemy.orm import Session, load_only
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
+from app import owner_typed_messages
+from app.owner_typed_messages import OwnerMessageCitation
+from app.timeutil import now_naive_utc
 from app import contribution_review_list as list_view
 from app import contribution_review_lifecycle as review_lifecycle
 from app import contribution_review_queries as queries
@@ -1808,6 +1811,10 @@ class ChatStatusIntent(BaseModel):
   action: Literal["close", "draft", "request-review", "request-reviewers", "ask-approval",
                   "ready", "merge", "repair-push", "repair-scope"]
   payload: dict
+  # The owner's approval given in chat: a message they typed in their own
+  # session, cited instead of asking with a card. The server checks only its
+  # provenance (owner_typed_messages); the agent judges what it approves.
+  owner_message: OwnerMessageCitation | None = None
 
 
 def _chat_status_actor(db, principal):
@@ -1866,8 +1873,13 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
   return await sheets._describe_status(ask, action, chat_approval=True)
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize) -> dict:
-  """Spend an approved card through the guarded path the owner's own button uses."""
+async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize,
+                             owner_message=None) -> dict:
+  """Spend an approval through the guarded path the owner's own button uses.
+
+  The approval is an answered card or, with ``owner_message``, the owner's own
+  cited chat message; a repair's saved receipt names whichever it was.
+  """
   cwd = Path(get_settings().data_dir) / "platform"
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -1876,7 +1888,8 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       authorize()
       _parent(db, row, principal)
 
-    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
+    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id,
+                **({"owner_message": owner_message} if owner_message else {})}
     if action == "repair-scope":
       if scope_identity(row) != identity:
         raise HTTPException(409, "The review run or its GitHub account changed. Nothing was recorded.")
@@ -1900,7 +1913,13 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
 @router.post("/api/github/pulls/status-approval", dependencies=[Depends(reject_cross_site)])
 async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depends(get_db),
                                    principal: Principal = Depends(get_agent_run_principal)):
-  """Ask the owner with platform-written, exact-scope words; never an agent label."""
+  """Ask the owner with platform-written, exact-scope words; never an agent label.
+
+  With ``owner_message`` the owner already approved in chat: the cited
+  message's provenance is verified (owner_typed_messages.verify) and the
+  approval is saved answered by it, with no card; the same one-use apply
+  spends it. Every guard of the apply path is unchanged.
+  """
   _chat_status_actor(db, principal)
   body = _chat_status_payload(intent)
   # The same live reads that build the owner-tap sheet.
@@ -1918,9 +1937,20 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
   from app.agent_work_claims import claim_work
   async with chat_queue.get_transition_lock(f"pr-status-ask:{binding}"):
     _chat_status_actor(db, principal)
+    cited = (owner_typed_messages.verify(db, principal, intent.owner_message)
+             if intent.owner_message is not None else None)
     existing = owner_input_requests.open_request_by_key(db, principal.chat_id, key)
     if existing is not None:
-      return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+      if cited is None:
+        return {"approval_id": existing.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+      # The owner already said yes in chat: their message settles the open card.
+      if not owner_input_requests.stage_answered(
+          db, existing, _owner_message_answer(cited), revision=existing.revision,
+          by=owner_input_requests.OWNER_MESSAGE_ANSWER):
+        db.rollback()
+        raise HTTPException(409, "The open approval changed. Ask again.")
+      db.commit()
+      return _approved_by_message(existing.id, spec, cited)
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
@@ -1937,9 +1967,33 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     row = models.OwnerInputRequest(id=str(uuid.uuid4()), chat_id=principal.chat_id,
       goal_id=claim["owner_goal_id"], created_by_run_id=principal.run_id, key=key, revision=1,
       spec_json=normalized, blocks_json={}, status="open")
+    if cited is not None:
+      # Saved already answered by the owner's message: no card is shown, and
+      # the same one-use apply below spends it.
+      row.status, row.answer_json, row.answered_revision = "answered", _owner_message_answer(cited), 1
+      row.answered_by, row.answered_at = owner_input_requests.OWNER_MESSAGE_ANSWER, now_naive_utc()
     db.add(row)
     db.commit()
+    if cited is not None:
+      return _approved_by_message(row.id, spec, cited)
     return {"approval_id": row.id, "state": "waiting_for_owner", "work_key": spec["work_key"]}
+
+
+def _owner_message_answer(cited: dict) -> dict:
+  return {"selected": ["0"], "owner_message": cited}
+
+
+def _approved_by_message(approval_id: str, spec: dict, cited: dict) -> dict:
+  return {"approval_id": approval_id, "state": "approved_by_owner_message",
+          "work_key": spec["work_key"], "owner_message": cited}
+
+
+def _recheck_owner_message(db, principal, cited) -> None:
+  """The cited message still verifies and still has the words it was approved with."""
+  again = owner_typed_messages.verify(db, principal, OwnerMessageCitation(
+    chat_id=cited["chat_id"], cid=cited["cid"]))
+  if again["content_sha256"] != cited["content_sha256"]:
+    raise HTTPException(403, owner_typed_messages.NOT_OWNER_TYPED)
 
 
 @asynccontextmanager
@@ -1966,13 +2020,21 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   body = _chat_status_payload(intent)
   binding = _chat_status_binding(intent, body)
   row = db.query(models.OwnerInputRequest).filter_by(id=approval_id, chat_id=principal.chat_id).first()
-  if (row is None or row.status != "answered" or row.answered_by != owner_input_requests.OWNER_ANSWER
+  if (row is None or row.status != "answered" or row.answered_by not in owner_input_requests.OWNER_APPROVERS
       or row.answered_revision != row.revision or (row.spec_json or {}).get("platform_status") != binding
       or (row.answer_json or {}).get("selected") != ["0"]):
     raise HTTPException(403, "The owner has not approved this exact status change.")
+  cited = None
+  if row.answered_by == owner_input_requests.OWNER_MESSAGE_ANSWER:
+    cited = (row.answer_json or {}).get("owner_message")
+    if not isinstance(cited, dict):
+      raise HTTPException(403, "The owner has not approved this exact status change.")
   # A released or transferred claim cannot carry consent into another acquisition.
   def authorize():
     _chat_status_actor(db, principal)
+    if cited is not None:
+      # A deleted or rewritten message withdraws the approval it gave.
+      _recheck_owner_message(db, principal, cited)
     newest = db.query(models.OwnerInputRequest.id).filter_by(
       chat_id=principal.chat_id, key=row.key).order_by(
         models.OwnerInputRequest.created_at.desc(), models.OwnerInputRequest.id.desc()).first()
@@ -1991,8 +2053,9 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if burned != 1:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  return await _apply_chat_action(db, principal, approval_id, intent.action, body,
-                                  row.spec_json["github_identity"], authorize)
+  result = await _apply_chat_action(db, principal, approval_id, intent.action, body,
+                                    row.spec_json["github_identity"], authorize, owner_message=cited)
+  return {**result, "owner_message": cited} if cited is not None and isinstance(result, dict) else result
 
 
 @router.post(APP_PREFIX + "/{app_id}/pulls/ready",
@@ -2777,9 +2840,10 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 def _repair_resume_note(target, attempt) -> str:
   pr = f"{target['repo']}#{target['number']}"
   return {
-    "pushed": (f"The owner pushed your repair of {pr}; its head is now {attempt['head_sha'][:12]}. Start a fresh "
-               "independent review of that exact head through /reviewers before reporting. Never merge or mark it "
-               "ready for review without the owner's own tap or their approval card for that exact action."),
+    "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
+               f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
+               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap "
+               "or their approval for that exact action (a card, or their own chat message cited as owner_message)."),
     "push_unknown": (f"The owner pushed your repair of {pr}, but GitHub did not confirm it. Do not push again: "
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "

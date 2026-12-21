@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from app import chat_archive, models, schemas, transcript_rows
+from app import chat_archive, models, owner_typed_messages, schemas, transcript_rows
 from app.chat_message_identity import assistant_message_run_id
 from app.owner_input_requests import set_pending_question_id
 from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
@@ -778,6 +778,10 @@ class StartTurn(_Command):
   allow_low_storage: bool = False
   restore_archived: bool = False
   owner_input: bool = False
+  # The owner's id when the owner typed this in their own session
+  # (deps.is_owner_typed_principal): recorded as citable provenance
+  # (owner_typed_messages). None for every other sender.
+  owner_typed_by: int | None = None
   resume_goal_id: str | None = None
   resume_goal_revision: int | None = None
   # (app_id, scope) when POST /api/app-chats/start sent this turn: see
@@ -1054,6 +1058,8 @@ class AppendPending(_Command):
   initiated_by_app_id: int | None = None
   browser_grant_id: str | None = None
   owner_input: bool = False
+  # As on StartTurn: the owner's id for a message they typed themselves.
+  owner_typed_by: int | None = None
   front: bool = False
   require_answer_match: bool = False
   restore_archived: bool = False
@@ -1208,6 +1214,8 @@ class UpdatePending(_Command):
   # Whether the editor is direct owner input; any other editor's text loses
   # the row's owner-input proof and becomes an agent's row.
   owner_input: bool = False
+  # As on StartTurn: the owner's id when they typed the new words themselves.
+  owner_typed_by: int | None = None
   # The guest grant a browser guest's own send would stamp; a non-owner may
   # only rewrite a row carrying exactly this grant (None: no guest's row).
   browser_grant_id: str | None = None
@@ -3976,6 +3984,7 @@ class ChatWriterActor:
       existing.append(cmd.user_msg)
     if not resuming:
       transcript_rows.append(db, chat, cmd.user_msg)
+      owner_typed_messages.stage(db, cmd.chat_id, cmd.user_msg, cmd.owner_typed_by)
       claim_uploads(chat, cmd.user_msg.get("attachments"))
       # Same commit as the accepted message: see app_chat_scopes.
       admit_scoped_first_turn(db, chat, cmd.scoped_start)
@@ -5189,6 +5198,7 @@ class ChatWriterActor:
     else:
       pending.append(new_msg)
     _replace_pending(chat, pending)
+    owner_typed_messages.stage(db, cmd.chat_id, new_msg, cmd.owner_typed_by)
     claim_uploads(chat, new_msg.get("attachments"))
     # Same commit as the accepted message: see app_chat_scopes.
     admit_scoped_first_turn(db, chat, cmd.scoped_start)
@@ -6329,6 +6339,7 @@ class ChatWriterActor:
           if cmd.owner_input:
             replacement.pop("_agent_input", None)
             replacement["_owner_input_at"] = datetime.now(UTC).isoformat()
+            owner_typed_messages.stage(db, cmd.chat_id, replacement, cmd.owner_typed_by)
           else:
             replacement.pop("_owner_input_at", None)
             if (replacement.get("_initiated_by_app_id") is None

@@ -159,6 +159,7 @@ def purge_expired_chat_tombstones(db: Session) -> list[str]:
     models.ThinkingTrace,
     models.ChatSessionLink,
     models.GeneratedFile,
+    models.OwnerTypedMessage,
   )
   for model in dependent_models:
     db.query(model).filter(
