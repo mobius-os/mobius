@@ -45,9 +45,16 @@ export function remoteSyncPresentation(status) {
   if (status.ahead && !status.push_branch) return { tone: 'warn', title: 'No GitHub branch to push to', copy: 'Switch to a branch that tracks a branch on the connected repository before publishing.' }
   if (status.ahead) {
     const title = `${status.ahead} ${status.ahead === 1 ? 'commit' : 'commits'} ready to push`
-    // The commit preview can be empty, for example when one subject fills
-    // the whole history read; never point the owner at a missing list.
-    if (!status.commits?.length) return { tone: 'warn', title, copy: 'No preview is available for these commits. Review them locally before publishing.' }
+    // The commit preview can be shorter than the outgoing count, or empty: it
+    // keeps at most 20 rows and drops a record that a long subject cut off at
+    // the history read's byte cap. Push still publishes every outgoing commit,
+    // so never present an incomplete list as the whole review step.
+    const listed = status.commits?.length || 0
+    if (!listed) return { tone: 'warn', title, copy: 'No preview is available for these commits. Review them locally before publishing.' }
+    if (listed < status.ahead) {
+      const unlisted = status.ahead - listed
+      return { tone: 'warn', title, copy: `The list below shows ${listed} of ${status.ahead}. Review the ${unlisted} unlisted ${unlisted === 1 ? 'commit' : 'commits'} locally before publishing.` }
+    }
     return { tone: 'ready', title, copy: 'Review the list below, then publish explicitly.' }
   }
   if (status.behind) return { tone: 'info', title: `${status.behind} ${status.behind === 1 ? 'commit' : 'commits'} ready to pull`, copy: 'Your clean project can fast-forward safely.' }
