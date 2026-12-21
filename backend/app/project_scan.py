@@ -7,11 +7,9 @@ part. The rules:
 - Only project files: everything the people working on the project share,
   including its saved data, uploads, build output and its own ``.mobius/``
   folder, but never version control, dependencies and caches, credentials
-  (``eligible``), or the managed ``artifacts/`` folder at the root; never a
-  file an atomic write is still making (``storage_io.atomic_write``, or a
-  move's new file before it takes its name); symbolic links never; nothing
-  over the file API's 10 MB write limit; and nothing the project's root
-  ``.gitignore`` excludes. Share a copy has its own, stricter
+  (``eligible``), or the managed ``artifacts/`` folder at the root; symbolic
+  links never; nothing over the file API's 10 MB write limit; and nothing the
+  project's root ``.gitignore`` excludes. Share a copy has its own, stricter
   rule for a snapshot handed to a stranger (``project_copies.eligible``). A
   path that is (or becomes) excluded simply stops taking part; becoming
   excluded never deletes anything.
@@ -32,7 +30,7 @@ from stat import S_ISREG
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from app import storage_io, workspace_files
+from app import workspace_files
 from app.credential_files import is_credential_file
 from app.project_git import PROJECT_VISIBILITY
 
@@ -180,7 +178,7 @@ def eligible(path: str) -> bool:
     lower = part.lower()
     if lower in EXCLUDED or lower.startswith(".env.") or lower.endswith(_CREDENTIAL_SUFFIXES):
       return False
-  return not is_credential_file(rel.name) and not storage_io.is_atomic_write_temp_name(rel.name)
+  return not is_credential_file(rel.name)
 
 
 def included(path: str, rules: IgnoreRules) -> bool:

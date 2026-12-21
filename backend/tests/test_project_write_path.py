@@ -269,7 +269,10 @@ def test_the_files_of_one_changeset_share_one_transaction(client, auth, db):
   assert {row.txn_id for row in rows} == {txn}
 
 
-def test_a_move_that_cannot_remove_its_source_leaves_no_copy(client, auth, db, monkeypatch):
+def test_a_move_that_cannot_remove_its_source_keeps_both_names_and_says_so(client, auth, db, monkeypatch):
+  # Taking the new file back could take a save made to it directly after
+  # any check (nothing holds an editor off), so it stays, and the changeset
+  # does not claim that nothing changed.
   project_id = _project(client, auth)
   root = _root(db, project_id)
   base = _save(client, auth, project_id, "old.txt", "old\n", None)
@@ -280,24 +283,31 @@ def test_a_move_that_cannot_remove_its_source_leaves_no_copy(client, auth, db, m
       raise OSError("source still in use")
     return unlink(path, *args, **kwargs)
 
+  before = len(_rows(db, project_id))
   with monkeypatch.context() as patch:
     patch.setattr(Path, "unlink", fail_source)
-    with pytest.raises(OSError, match="source still in use"):
+    with pytest.raises(project_writes.NotPutBack) as both:
       _apply(
         db, project_id,
         pm.Change("other.txt", b"another\n", None),
         pm.Change("new.txt", b"new\n", base, from_path="old.txt"),
       )
+  assert isinstance(both.value.__cause__, OSError)
   assert (root / "old.txt").read_bytes() == b"old\n"
-  assert not (root / "other.txt").exists()
-  assert not (root / "new.txt").exists()
-  _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
   assert (root / "new.txt").read_bytes() == b"new\n"
-  assert not (root / "old.txt").exists()
+  assert not (root / "other.txt").exists()
+  assert len(_rows(db, project_id)) == before
+  assert not _temps(root)
 
 
 def _temps(root: Path) -> list[Path]:
   return [path for path in root.rglob("*") if storage_io.is_atomic_write_temp_name(path.name)]
+
+
+def _linked(dst, kwargs) -> Path:
+  """The path an ``os.link`` call names (a move links into a folder fd)."""
+  folder = kwargs.get("dst_dir_fd")
+  return Path(dst) if folder is None else Path(os.readlink(f"/proc/self/fd/{folder}")) / dst
 
 
 def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destination(client, auth, db, monkeypatch):
@@ -317,7 +327,7 @@ def test_a_move_that_cannot_remove_its_source_keeps_a_file_saved_at_its_destinat
   before = len(_rows(db, project_id))
   with monkeypatch.context() as patch:
     patch.setattr(Path, "unlink", saved_meanwhile_then_fail)
-    with pytest.raises(OSError, match="source still in use"):
+    with pytest.raises(project_writes.NotPutBack):
       _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
   assert (root / "new.txt").read_bytes() == b"saved directly\n"
   assert (root / "old.txt").read_bytes() == b"old\n"
@@ -339,7 +349,7 @@ def test_a_move_that_cannot_remove_its_source_keeps_a_file_that_replaced_its_des
 
   with monkeypatch.context() as patch:
     patch.setattr(Path, "unlink", replaced_meanwhile_then_fail)
-    with pytest.raises(OSError, match="source still in use"):
+    with pytest.raises(project_writes.NotPutBack):
       _apply(db, project_id, pm.Change("new.txt", b"new\n", base, from_path="old.txt"))
   assert (root / "new.txt").read_bytes() == b"saved directly\n"
   assert (root / "old.txt").read_bytes() == b"old\n"
@@ -359,7 +369,7 @@ def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exa
   link = os.link
 
   def saved_meanwhile(src, dst, *args, **kwargs):
-    if Path(dst) == destination:
+    if _linked(dst, kwargs) == destination:
       destination.write_bytes(b"saved directly\n")
     return link(src, dst, *args, **kwargs)
 
@@ -374,7 +384,10 @@ def test_a_move_whose_destination_is_taken_before_it_lands_leaves_its_source_exa
   assert not _temps(root)
 
 
-def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch):
+@pytest.mark.parametrize("nameless", [True, False])
+def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(client, auth, db, monkeypatch, nameless):
+  if not nameless:
+    monkeypatch.setattr(project_writes, "_NAMELESS", 0)  # no O_TMPFILE: a private name instead
   project_id = _project(client, auth)
   root = _root(db, project_id)
   base = _save(client, auth, project_id, "old.txt", "old\n", None)
@@ -382,8 +395,8 @@ def test_a_file_saved_at_a_move_destination_before_it_lands_blocks_the_move(clie
   link = os.link
 
   def saved_meanwhile(src, dst, *args, **kwargs):
-    if Path(dst) == root / "new.txt":
-      Path(dst).write_bytes(b"saved directly\n")
+    if _linked(dst, kwargs) == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
     return link(src, dst, *args, **kwargs)
 
   before = len(_rows(db, project_id))
@@ -409,8 +422,8 @@ def test_a_file_saved_at_a_move_destination_before_it_lands_is_a_named_conflict(
   link = os.link
 
   def saved_meanwhile(src, dst, *args, **kwargs):
-    if Path(dst) == root / "new.txt":
-      Path(dst).write_bytes(b"saved directly\n")
+    if _linked(dst, kwargs) == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
     return link(src, dst, *args, **kwargs)
 
   monkeypatch.setattr(os, "link", saved_meanwhile)
@@ -434,8 +447,8 @@ def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(cli
   unlink = Path.unlink
 
   def saved_meanwhile(src, dst, *args, **kwargs):
-    if Path(dst) == root / "new.txt":
-      Path(dst).write_bytes(b"saved directly\n")
+    if _linked(dst, kwargs) == root / "new.txt":
+      (root / "new.txt").write_bytes(b"saved directly\n")
     return link(src, dst, *args, **kwargs)
 
   def stuck(path, *args, **kwargs):
@@ -454,7 +467,7 @@ def test_a_late_taken_destination_whose_changeset_cannot_be_put_back_says_so(cli
 
 
 def test_a_move_lands_when_its_staging_name_cannot_be_removed(client, auth, db, monkeypatch):
-  from app import project_scan
+  monkeypatch.setattr(project_writes, "_NAMELESS", 0)  # no O_TMPFILE: a private name instead
   project_id = _project(client, auth)
   root = _root(db, project_id)
   base = _save(client, auth, project_id, "old.txt", "old\n", None)
@@ -474,16 +487,13 @@ def test_a_move_lands_when_its_staging_name_cannot_be_removed(client, auth, db, 
   assert [(row.kind, row.prior_path) for row in _rows(db, project_id)][-2:] == [
     ("path_moved", "old.txt"), ("file_saved", None),
   ]
-  # The stray staging name left behind is no project file.
-  assert len(_temps(root)) == 1
-  assert set(project_scan.scan(root).files) >= {"new.txt"}
-  assert not any(storage_io.is_atomic_write_temp_name(Path(path).name) for path in project_scan.scan(root).files)
+  assert len(_temps(root)) == 1  # left behind, and logged
 
 
 def test_a_move_holds_a_project_file_name_at_every_step(client, auth, db, monkeypatch):
   """Stopped at any point, a move leaves its file under the old name, the
   new one, or both, as a scan sees them; never under neither, and never
-  under a staging name."""
+  under any other name (the new file has none until it takes its own)."""
   from app import project_scan
   project_id = _project(client, auth)
   root = _root(db, project_id)
@@ -511,14 +521,16 @@ def test_a_move_holds_a_project_file_name_at_every_step(client, auth, db, monkey
   assert seen and all(names & {"old.txt", "new.txt"} for names in seen)
   assert all(names <= {"old.txt", "new.txt"} for names in seen)
   assert seen[-1] == {"new.txt"}
+  assert len(seen) == 4  # around the link and the source's removal; no staging name to remove
 
 
-def test_a_scan_passes_over_an_atomic_writes_unfinished_file():
+def test_a_file_named_like_a_temp_file_is_still_a_project_file():
+  # A person's own file may look like one (a workspace rename to
+  # .draft.20261221.tmp): leaving it out would publish its rename as a
+  # deletion and let reclaiming the workspace drop the edit.
   from app import project_scan
-  assert not project_scan.included(".notes.txt.abcd1234.tmp", project_scan.IgnoreRules())
-  assert not project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
-  assert project_scan.included("docs/notes.tmp", project_scan.IgnoreRules())
-  assert project_scan.included(".notes.txt.tmp", project_scan.IgnoreRules())
+  assert project_scan.included(".draft.20261221.tmp", project_scan.IgnoreRules())
+  assert project_scan.included("docs/.notes.txt.abcd_234.tmp", project_scan.IgnoreRules())
 
 
 def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, monkeypatch):
