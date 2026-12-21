@@ -43,6 +43,8 @@ while it writes and records.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import logging
 import os
 import stat
@@ -308,58 +310,142 @@ def _mode_of(write: Write, source: Path) -> int:
 
 
 def _expose(write: Write, target: Path, source: Path, before: str | None) -> None:
+  """Make one write. One that fails leaves its files as they were (the
+  caller puts back only the writes made before it), and a file saved
+  directly since it was kept is never removed or written over by a removal."""
   if write.deletes:
     _remove(write, target, before)
     return
-  storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
-  if write.moves_from:
+  mode = 0o755 if write.executable else 0o644
+  if not write.moves_from:
+    storage_io.atomic_write(target, write.content, mode=mode)
+    return
+  if before is None:  # nothing was kept at the old path to check against
+    storage_io.atomic_write(target, write.content, mode=mode)
+    source.unlink(missing_ok=True)
+    return
+  # A move takes its old path (and checks it) before it writes its new one:
+  # a direct save at the old path refuses the move before anything is
+  # written, so there is never a new path to clean up after that.
+  taken = _take(write, source, before)
+  try:
+    storage_io.atomic_write(target, write.content, mode=mode)
+  except BaseException:
+    if taken is not None:
+      _restore_taken(write, taken, source)
+    raise
+  if taken is None:  # its old path was removed directly meanwhile
+    return
+  try:
+    _drop(write, taken, source)
+  except BaseException:
+    # The old path is back: the new one goes, only while it holds what was just written.
     try:
-      _remove(write, source, before)
-    except BaseException:
-      target.unlink(missing_ok=True)  # the move did not happen: its new path goes
-      raise
+      _remove(write, target, project_versions.revision_of(write.content))
+    except Exception:
+      log.exception("could not take back the move of %s to %s in %s", write.moves_from, write.path, write.project_id)
+    raise
 
 
 def _remove(write: Write, path: Path, before: str | None) -> None:
-  """Remove the file at ``path`` only if it is still the version kept
-  (``before``). A direct writer works outside the source lock, so the file
-  is first taken aside under a name the direct-edit watcher passes over,
-  and what was taken is checked: an edit saved since it was kept goes back
-  and the changeset is refused (``ChangedMeanwhile``) rather than lost."""
+  """Remove the file at ``path`` only if it still holds ``before`` (the
+  version kept); otherwise it stays and ``ChangedMeanwhile`` is raised."""
   if before is None:  # nothing was kept, so nothing here to check against
     path.unlink(missing_ok=True)
     return
-  aside = path.parent / f".{path.name[:200]}.{os.urandom(4).hex()}.tmp"
+  taken = _take(write, path, before)
+  if taken is not None:
+    _drop(write, taken, path)
+
+
+def _take(write: Write, path: Path, before: str) -> Path | None:
+  """Take the file at ``path`` aside (a rename), if it still holds
+  ``before``; None when nothing is there any more. A direct writer works
+  outside the source lock, so what is checked is the file actually taken,
+  not one read before: a save made since goes back (``_restore_taken``) and
+  ``ChangedMeanwhile`` is raised. The aside name is short and fixed in
+  length, whatever the file's name; while the caller holds the source lock
+  the direct-edit watcher never sees it, and it never outlasts this landing."""
+  aside = path.parent / f".mobius-taken.{os.urandom(8).hex()}.tmp"
   try:
     os.rename(path, aside)
   except FileNotFoundError:
-    return
+    return None  # removed directly meanwhile
   try:
     taken = workspace_files.file_revision(aside)
-  except OSError:
-    taken = None
-  if taken == before:
-    aside.unlink()
-    return
-  _bring_back(write, aside, path)
-  raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+  except BaseException:
+    _restore_taken(write, aside, path)
+    raise
+  if taken != before:
+    _restore_taken(write, aside, path)
+    raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+  return aside
 
 
-def _bring_back(write: Write, aside: Path, path: Path) -> None:
-  """Put what ``_remove`` took aside back at ``path``, never over a file
-  written there since: then it stays aside, and is logged."""
+def _drop(write: Write, aside: Path, path: Path) -> None:
+  """Finish removing a file ``_take`` took: one that cannot be removed goes
+  back to ``path``, and the error is raised (the removal did not happen)."""
   try:
-    os.link(aside, path, follow_symlinks=False)
-  except FileExistsError:
-    log.warning("kept %s in %s aside as %s: a newer file took its place", write.path, write.project_id, aside.name)
+    aside.unlink()
+  except BaseException:
+    _restore_taken(write, aside, path)
+    raise
+
+
+_RENAME_NOREPLACE = 1
+
+
+def _rename_noreplace(source: Path, dest: Path) -> None:
+  """Rename ``source`` to ``dest`` unless something is there
+  (``FileExistsError``): one atomic step, with no moment when a file saved
+  at ``dest`` could be replaced. Raises another ``OSError`` where the
+  filesystem or C library cannot."""
+  renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+  if renameat2 is None:
+    raise OSError(errno.ENOSYS, "renameat2 is unavailable")
+  renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+  renameat2.restype = ctypes.c_int
+  if renameat2(-100, os.fsencode(source), -100, os.fsencode(dest), _RENAME_NOREPLACE) != 0:  # -100: AT_FDCWD
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), str(dest))
+
+
+def _restore_taken(write: Write, aside: Path, path: Path) -> None:
+  """Put what ``_take`` took back at ``path``, never over a file made there
+  since. Where it cannot go back (a newer file is there, or the filesystem
+  can neither rename without replacing nor link), it is kept in the version
+  store instead, outside the project's files, and logged."""
+  try:
+    _rename_noreplace(aside, path)
     return
+  except FileExistsError:
+    pass
   except OSError:
     try:
-      os.rename(aside, path)  # not a file (a folder): moved back as it is
+      os.link(aside, path, follow_symlinks=False)  # never replaces either
     except OSError:
-      log.exception("could not put back %s in %s from %s", write.path, write.project_id, aside.name)
+      pass
+    else:
+      try:
+        aside.unlink()
+      except OSError:
+        log.exception("put back %s in %s, but could not remove its second name %s",
+                      write.path, write.project_id, aside.name)
+      return
+  try:
+    held = project_versions.keep_original(write.project_id, aside, txn_id=str(uuid.uuid4()), path=write.path)
+  except OSError:
+    log.exception("could not keep %s in %s from %s", write.path, write.project_id, aside.name)
+    held = None
+  if held is None:
+    log.error("could not put back %s in %s: it is left as %s", write.path, write.project_id, aside.name)
     return
-  aside.unlink()
+  try:
+    aside.unlink()
+  except OSError:
+    log.exception("kept %s in %s, but could not remove %s", write.path, write.project_id, aside.name)
+  log.warning("%s in %s was saved again while it was being put back: the save before is kept as version %s%s",
+              write.path, write.project_id, held.revision, f" ({held.original})" if held.original else "")
 
 
 def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],

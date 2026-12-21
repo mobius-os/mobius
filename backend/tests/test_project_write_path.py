@@ -664,6 +664,11 @@ def _save_directly_after_the_last_check(monkeypatch, path: Path, text: bytes):
   monkeypatch.setattr(project_writes, "_mode_of", mode_then_save)
 
 
+def _left_aside(root: Path) -> list[str]:
+  """Files a landing took aside and left in the project's folder."""
+  return [path.name for path in root.rglob("*") if path.name.endswith(".tmp")]
+
+
 def test_a_removal_never_takes_a_direct_save_made_after_the_last_check(client, auth, db, monkeypatch):
   project_id = _project(client, auth)
   root = _root(db, project_id)
@@ -673,7 +678,7 @@ def test_a_removal_never_takes_a_direct_save_made_after_the_last_check(client, a
   with pytest.raises(project_writes.ChangedMeanwhile):
     _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
   assert source.read_bytes() == b"saved directly\n"
-  assert [path.name for path in root.iterdir() if path.name.startswith(".notes.txt")] == []
+  assert _left_aside(root) == []
   assert [row for row in _rows(db, project_id) if row.path == "notes.txt"] == []
 
 
@@ -687,7 +692,7 @@ def test_a_move_never_takes_a_direct_save_made_after_the_last_check(client, auth
     _apply(db, project_id, pm.Change("new.txt", b"old\n", _rev("old\n"), from_path="old.txt"))
   assert source.read_bytes() == b"saved directly\n"
   assert not (root / "new.txt").exists()
-  assert [path.name for path in root.iterdir() if path.name.startswith(".old.txt")] == []
+  assert _left_aside(root) == []
 
 
 def test_a_removal_still_removes_the_file_it_kept(client, auth, db):
@@ -697,7 +702,165 @@ def test_a_removal_still_removes_the_file_it_kept(client, auth, db):
   _txn, [outcome] = _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
   assert outcome.result == pm.APPLIED
   assert not (root / "notes.txt").exists()
-  assert [path.name for path in root.iterdir() if path.name.startswith(".notes.txt")] == []
+  assert _left_aside(root) == []
+
+
+def _fail_once_to_remove_what_landing_took(monkeypatch):
+  """The first removal of a file landing took aside fails (an I/O error)."""
+  real_unlink = os.unlink
+  failed = []
+
+  def unlink(path, *args, **kwargs):
+    if not failed and Path(path).name.startswith(".mobius-taken."):
+      failed.append(path)
+      raise OSError(errno.EIO, "I/O error")
+    return real_unlink(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes.os, "unlink", unlink)
+
+
+def test_a_removal_that_cannot_finish_leaves_the_file_where_it_was(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  (root / "notes.txt").write_bytes(b"old\n")
+  _fail_once_to_remove_what_landing_took(monkeypatch)
+  with pytest.raises(OSError) as raised:
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert raised.value.errno == errno.EIO
+  assert (root / "notes.txt").read_bytes() == b"old\n"
+  assert _left_aside(root) == []
+  assert [row for row in _rows(db, project_id) if row.path == "notes.txt"] == []
+
+
+@pytest.mark.parametrize("saved_at_new", [None, b"saved at the new path\n"])
+def test_a_move_that_cannot_finish_takes_back_only_its_own_new_file(client, auth, db, monkeypatch, saved_at_new):
+  # The old path cannot be removed once the new one is written: the move is
+  # taken back, but a direct save made at the new path meanwhile stays.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  (root / "old.txt").write_bytes(b"old\n")
+  real_atomic_write = storage_io.atomic_write
+
+  def write_then_save_directly(path, content, *args, **kwargs):
+    real_atomic_write(path, content, *args, **kwargs)
+    if Path(path).name == "new.txt" and saved_at_new is not None:
+      Path(path).write_bytes(saved_at_new)
+
+  monkeypatch.setattr(project_writes.storage_io, "atomic_write", write_then_save_directly)
+  _fail_once_to_remove_what_landing_took(monkeypatch)
+  with pytest.raises(OSError) as raised:
+    _apply(db, project_id, pm.Change("new.txt", b"old\n", _rev("old\n"), from_path="old.txt"))
+  assert raised.value.errno == errno.EIO
+  assert (root / "old.txt").read_bytes() == b"old\n"
+  if saved_at_new is None:
+    assert not (root / "new.txt").exists()
+  else:
+    assert (root / "new.txt").read_bytes() == saved_at_new
+  assert _left_aside(root) == []
+  assert [row for row in _rows(db, project_id) if row.path in ("old.txt", "new.txt")] == []
+
+
+def test_a_move_refused_for_a_direct_save_never_touches_its_new_path(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  (root / "old.txt").write_bytes(b"old\n")
+  real_mode_of = project_writes._mode_of
+
+  def mode_then_save_both(write, source):
+    mode = real_mode_of(write, source)
+    (root / "old.txt").write_bytes(b"saved directly\n")
+    (root / "new.txt").write_bytes(b"saved at the new path\n")
+    return mode
+
+  monkeypatch.setattr(project_writes, "_mode_of", mode_then_save_both)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("new.txt", b"old\n", _rev("old\n"), from_path="old.txt"))
+  assert (root / "old.txt").read_bytes() == b"saved directly\n"
+  assert (root / "new.txt").read_bytes() == b"saved at the new path\n"
+  assert _left_aside(root) == []
+
+
+@pytest.mark.parametrize("renames_without_replacing", [True, False])
+def test_a_save_made_again_while_a_taken_file_goes_back_is_never_replaced(
+  client, auth, db, monkeypatch, renames_without_replacing,
+):
+  # The editor saves once after the last check (the removal takes that save
+  # aside) and again before it is back: the newest save keeps the path, and
+  # the one before is kept as a version, never left among the project's files.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"first save\n")
+  real_rename_noreplace = project_writes._rename_noreplace
+  real_link = os.link
+
+  def save_again_then_rename(aside, path):
+    path.write_bytes(b"second save\n")
+    if renames_without_replacing:
+      return real_rename_noreplace(aside, path)
+    raise OSError(errno.EOPNOTSUPP, "not supported")
+
+  def no_links(src, dst, *args, **kwargs):
+    if Path(src).name.startswith(".mobius-taken."):
+      raise OSError(errno.EOPNOTSUPP, "not supported")
+    return real_link(src, dst, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "_rename_noreplace", save_again_then_rename)
+  monkeypatch.setattr(project_writes.os, "link", no_links)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert source.read_bytes() == b"second save\n"
+  assert project_versions.read(project_id, _rev("first save\n")) == b"first save\n"
+  assert _left_aside(root) == []
+
+
+def test_a_taken_file_goes_back_by_a_link_where_a_rename_would_replace(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"saved directly\n")
+
+  def unsupported(aside, path):
+    raise OSError(errno.EINVAL, "Invalid argument")
+
+  monkeypatch.setattr(project_writes, "_rename_noreplace", unsupported)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert source.read_bytes() == b"saved directly\n"
+  assert _left_aside(root) == []
+
+
+def test_a_file_whose_name_is_near_the_length_limit_can_be_deleted(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  name = "é" * 123 + ".txt"
+  assert len(name.encode()) == 250
+  (root / name).write_bytes(b"old\n")
+  response = client.delete(f"/api/projects/{project_id}/file", params={"path": name}, headers=auth)
+  assert response.status_code == 200, response.text
+  assert not (root / name).exists()
+  assert _left_aside(root) == []
+
+
+@pytest.mark.parametrize("route", ["delete", "changeset"])
+def test_a_direct_save_after_the_last_check_answers_a_retryable_conflict(client, auth, db, monkeypatch, route):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"saved directly\n")
+  if route == "delete":
+    response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=auth)
+  else:
+    response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+      "txn_id": "txn-late-save", "changes": [{"path": "notes.txt", "content": None, "base_revision": _rev("old\n")}],
+    })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "file_changed_meanwhile"
+  assert source.read_bytes() == b"saved directly\n"
+  assert _left_aside(root) == []
 
 
 def test_kept_versions_survive_losing_the_repository(client, auth, db):

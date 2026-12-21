@@ -3367,6 +3367,11 @@ async def apply_project_changeset(
     }) from None
   except project_mutations.AuthorMayNotWrite:
     raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
+  except project_writes.ChangedMeanwhile:
+    raise HTTPException(status_code=409, detail={
+      "code": "file_changed_meanwhile",
+      "message": "A file changed elsewhere while this changeset was being saved. Nothing was changed; send it again.",
+    }) from None
   _publish_landed(db, project.id, outcomes)
   return {"txn_id": txn_id, "outcomes": [{
     "path": o.path, "result": o.result, "revision": o.revision,
@@ -3445,6 +3450,12 @@ async def delete_project_file(
           "message": "This file changed elsewhere. Your draft was not overwritten.",
           "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
           **({"current_path": exc.moved_to} if exc.moved_to else {}),
+        }) from None
+      except project_writes.ChangedMeanwhile:
+        raise HTTPException(status_code=409, detail={
+          "code": "file_changed_meanwhile",
+          "message": "This file changed elsewhere while it was being deleted. It was kept; try again.",
+          "path": path,
         }) from None
       if outcomes[0].result == project_mutations.NO_ROOM:
         raise _no_room_for_backup(path)
