@@ -25,7 +25,7 @@ from app import chat_writer, transcript_rows
 from app.app_chat_scopes import (
   SCOPE_MAX, ScopedStartRefused, chat_scope, chat_scope_is,
 )
-from app.chat_handoffs import project_handoff
+from app.chat_handoffs import project_handoff, read_page_handoff_facts
 from app import (
   activity,
   agent_relay,
@@ -57,12 +57,8 @@ from app.owner_input_requests import (
 from app.chat_activity import chat_activity_page
 from app.chat_waits import (
   outstanding_wait_chat_ids,
-  outstanding_waits_by_chat,
   outstanding_waits_for_chat,
   serialize_wait,
-  wait_delivery_pending,
-  wait_handoff_facts,
-  wait_resume_carriers,
 )
 from app.config import get_settings
 from app.chat import (
@@ -76,7 +72,6 @@ from app.chat import (
   stop_chat_for,
   continuation_handoff_for_chat,
   continuation_wait_for_chat,
-  read_chat_lifecycle_facts,
 )
 from app.broadcast import get_system_broadcast
 from app.chat_compaction_state import compaction_kind
@@ -1308,37 +1303,27 @@ def _drawer_handoffs(
   attention: _DrawerAttention,
   owner_kinds: dict[str, OwnerInputKind | None],
 ) -> dict[str, dict]:
-  """Each drawer row's handoff, from facts read once for all of these rows:
-  their Waits and Goals, and the lifecycle rows and resume carriers that
-  classify a fired Wait or a park (``read_chat_lifecycle_facts``). The
-  classification itself is the per-chat one; only its reads are shared.
+  """Each drawer row's handoff, from facts read once for all of these rows
+  (``read_page_handoff_facts``): their Waits, parks and helpers, and the
+  lifecycle rows and resume carriers that classify them. The Goals the rows
+  present classify from those same facts. The classification itself is the
+  per-chat one; only its reads are shared.
   """
   goal_chats = [chat.id for chat in chats if chat.id in attention.goal_chat_ids]
-  dependency_goals = presented_dependency_goals(db, goal_chats)
-  deferred_goals = presented_deferred_goals(db, goal_chats)
-  waits = outstanding_waits_by_chat(
-    db, [chat.id for chat in chats if chat.id in attention.wait_chat_ids],
+  page = read_page_handoff_facts(
+    db, [chat.id for chat in chats], wait_chat_ids=attention.wait_chat_ids,
+    park_chat_ids=attention.park_chat_ids, goal_chat_ids=attention.goal_chat_ids,
   )
-  owed = [row for rows in waits.values() for row in rows if wait_delivery_pending(row)]
-  lifecycle = read_chat_lifecycle_facts(db, [
-    *(row.chat_id for row in owed),
-    *(chat.id for chat in chats if chat.id in attention.park_chat_ids),
-  ])
-  carriers = wait_resume_carriers(db, owed)
+  dependency_goals = presented_dependency_goals(db, goal_chats, page=page)
+  deferred_goals = presented_deferred_goals(db, goal_chats)
   handoffs = {}
   for chat in chats:
-    facts = lifecycle.get(chat.id)
-    park = continuation_handoff_for_chat(db, chat.id, facts=facts) \
-      if chat.id in attention.park_chat_ids else {"kind": "none", "reason": None}
     handoffs[chat.id] = project_handoff(
       owner_input=bool(owner_kinds[chat.id]),
       running=attention.running(chat.id),
-      waits=[
-        wait_handoff_facts(db, row, facts=facts, carriers=carriers)
-        for row in waits.get(chat.id, ())
-      ],
+      waits=[page.wait_facts[row.id] for row in page.waits.get(chat.id, ())],
       helper_count=1 if chat.id in attention.helper_chat_ids else 0,
-      park=park,
+      park=page.parks.get(chat.id) or {"kind": "none", "reason": None},
       goal=deferred_goals.get(chat.id) or dependency_goals.get(chat.id),
     )
   return handoffs

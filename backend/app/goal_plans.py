@@ -527,11 +527,13 @@ def presented_deferred_goals(db: Session, chat_ids) -> dict[str, dict]:
   return result
 
 
-def presented_dependency_goals(db: Session, chat_ids) -> dict[str, dict]:
+def presented_dependency_goals(db: Session, chat_ids, *, page=None) -> dict[str, dict]:
   """Drawer handoffs for retained exact Goals with outstanding dependencies.
 
   Avoid hydrating plans and unrelated chats. Native precedence remains owned by
   the shared Goal handoff projection, not a second drawer-only source checker.
+  ``page`` (``chat_handoffs.PageHandoffFacts``) shares the page's Wait and
+  park reads with these Goals.
   """
   ids = list(chat_ids)
   if not ids:
@@ -547,7 +549,7 @@ def presented_dependency_goals(db: Session, chat_ids) -> dict[str, dict]:
   from app.chat_handoffs import goal_handoffs
   result = {}
   for physical, goal in rows:
-    native = goal_handoffs(db, goal)
+    native = goal_handoffs(db, goal, page=page)
     result[physical.chat_id] = {"id": goal.id,
       "dependencies": [item.view() for item in native.dependencies],
       "handoff": _goal_handoff(db, physical, goal, native=native)}

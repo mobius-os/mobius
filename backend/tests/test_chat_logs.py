@@ -1030,3 +1030,180 @@ def test_chat_logs_refresh_reads_fired_waits_and_parks_at_once(client, owner_tok
 
   one = lifecycle_reads(pages[0])
   assert lifecycle_reads([chat_id for page in pages for chat_id in page]) == one
+
+
+def _dependency_goal(db, chat_id, *, run_status="completed", resolved=False, **run_fields):
+  """An open Goal in ``chat_id`` presented by its latest run, waiting on an
+  outstanding dependency (a drawer Goal handoff)."""
+  from datetime import datetime, timedelta
+
+  goal_id = f"goal-{chat_id}"
+  db.add(models.ChatGoal(id=goal_id, chat_id=chat_id, objective="Ship", status="open"))
+  if run_status == "parked":
+    run_fields.setdefault("parked_until", datetime.now() + timedelta(hours=1))
+  _run(db, chat_id, f"goal-run-{chat_id}", at=10, status=run_status, goal_id=goal_id,
+       goal_objective="Ship", **run_fields)
+  db.add(models.GoalDependency(
+    id=f"dep-{chat_id}", waiting_chat_id=chat_id, waiting_goal_id=goal_id,
+    created_by_run_id=f"goal-run-{chat_id}", target_kind="owner_card",
+    target_key=f"card:source:{chat_id}", target_chat_id="source",
+    target_question_id=f"choice-{chat_id}",
+    resolved_at=datetime.now() if resolved else None,
+    outcome_json={"summary": "Pick one", "source_chat_title": "Source"} if resolved else None,
+  ))
+  db.commit()
+  return goal_id
+
+
+def _goal_wait(db, chat_id, goal_id, *, status="met"):
+  row = _wait(db, chat_id, status=status)
+  row.goal_id = goal_id
+  db.commit()
+  return row
+
+
+def test_chat_logs_refresh_reads_dependency_goals_waits_and_parks_at_once(
+  client, owner_token, db,
+):
+  """A chat whose Goal waits on a dependency classifies that Goal from the
+  page's Wait, park and helper reads too: the lifecycle reads stay the same
+  for one such chat of each kind as for many."""
+  from sqlalchemy import event
+
+  from app.database import engine
+
+  db.add(create_chat(id="source", title="Source", messages=[]))
+  db.commit()
+
+  def group(n):
+    ids = [f"dpark{n}", f"dwait{n}", f"dboth{n}"]
+    for chat_id in ids:
+      _seed_chat(db, chat_id=chat_id)
+    for chat_id in ids:
+      db.get(models.Chat, chat_id).auto_resume_on_limit = True
+    _dependency_goal(db, f"dpark{n}", run_status="parked", park_reason="rate_limit")
+    _goal_wait(db, f"dwait{n}", _dependency_goal(db, f"dwait{n}"))
+    both = _dependency_goal(db, f"dboth{n}", run_status="parked", park_reason="rate_limit")
+    _goal_wait(db, f"dboth{n}", both)
+    return ids
+
+  pages = [group(n) for n in range(4)]
+  auth = _reader_auth(client, owner_token, db)
+  lifecycle_tables = (
+    "FROM chat_runs", "FROM chat_waits", "FROM delegations", "FROM chat_goals", "FROM apps",
+  )
+
+  def lifecycle_reads(ids):
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+      statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+      r = client.get("/api/chat-logs", params={"ids": ids}, headers=auth)
+    finally:
+      event.remove(engine, "before_cursor_execute", record)
+    assert r.status_code == 200, r.text
+    items = r.json()["items"]
+    assert len(items) == len(ids)
+    assert all(item["waiting"] for item in items), items
+    return sum(
+      statement.lstrip().startswith("SELECT") and any(t in statement for t in lifecycle_tables)
+      for statement in statements
+    )
+
+  one = lifecycle_reads(pages[0])
+  assert lifecycle_reads([chat_id for page in pages for chat_id in page]) == one
+
+
+def test_goal_handoffs_from_page_facts_match_their_own_reads(db, monkeypatch):
+  """A Goal classified from its page's shared facts gets exactly the handoffs
+  its own per-Goal reads give: its Waits (and no other Goal's), park, helpers,
+  card and resolved dependencies."""
+  from app import restart_ledger
+  from app.chat_handoffs import goal_handoffs, read_page_handoff_facts
+  from app.chat_waits import outstanding_wait_chat_ids
+  from app.goal_plans import goal_handoff_candidate_chat_ids
+
+  monkeypatch.setattr(restart_ledger, "authorized_restart_nonce", lambda: "approved")
+  db.add(create_chat(id="source", title="Source", messages=[]))
+  chat_ids = [
+    "g-plain", "g-limit-auto", "g-limit-manual", "g-busy", "g-wait-fired", "g-wait-armed",
+    "g-wait-question", "g-other-goal-wait", "g-resolved", "g-resolved-parked",
+    "g-helper", "g-card", "g-not-latest",
+  ]
+  for chat_id in chat_ids:
+    db.add(create_chat(id=chat_id, title=chat_id, messages=[]))
+  db.commit()
+  for chat_id in ("g-limit-auto", "g-busy", "g-resolved-parked"):
+    db.get(models.Chat, chat_id).auto_resume_on_limit = True
+  goals = {
+    "g-plain": _dependency_goal(db, "g-plain"),
+    "g-limit-auto": _dependency_goal(db, "g-limit-auto", run_status="parked",
+                                     park_reason="rate_limit"),
+    "g-limit-manual": _dependency_goal(db, "g-limit-manual", run_status="parked",
+                                       park_reason="rate_limit"),
+    "g-busy": _dependency_goal(db, "g-busy", run_status="parked", park_reason="model_capacity"),
+    "g-wait-fired": _dependency_goal(db, "g-wait-fired"),
+    "g-wait-armed": _dependency_goal(db, "g-wait-armed"),
+    "g-wait-question": _dependency_goal(db, "g-wait-question"),
+    "g-other-goal-wait": _dependency_goal(db, "g-other-goal-wait"),
+    "g-resolved": _dependency_goal(db, "g-resolved", resolved=True),
+    "g-resolved-parked": _dependency_goal(db, "g-resolved-parked", resolved=True,
+                                          run_status="parked", park_reason="rate_limit"),
+    "g-helper": _dependency_goal(db, "g-helper"),
+    "g-card": _dependency_goal(db, "g-card"),
+    "g-not-latest": _dependency_goal(db, "g-not-latest"),
+  }
+  _goal_wait(db, "g-wait-fired", goals["g-wait-fired"])
+  _goal_wait(db, "g-wait-armed", goals["g-wait-armed"], status="armed")
+  _goal_wait(db, "g-wait-question", goals["g-wait-question"])
+  db.get(models.Chat, "g-wait-question").pending_question_id = "q-g-wait-question"
+  _goal_wait(db, "g-other-goal-wait", "another-goal")
+  db.get(models.Chat, "g-card").pending_question_id = "q-g-card"
+  _run(db, "g-not-latest", "plain-after", at=20, status="completed")
+  db.add(create_chat(id="g-helper-child", title="child", messages=[]))
+  _helper(db, "g-helper-child", "g-helper", goal_id=goals["g-helper"],
+          startup_prompt="Do the thing", notify_parent_on_complete=True)
+  db.commit()
+
+  parked = {
+    row[0] for row in db.query(models.ChatRun.chat_id).filter(
+      models.ChatRun.status.in_(models.CONTINUATION_RUN_STATUSES),
+    )
+  }
+  page = read_page_handoff_facts(
+    db, chat_ids, wait_chat_ids=outstanding_wait_chat_ids(db), park_chat_ids=parked,
+    goal_chat_ids=goal_handoff_candidate_chat_ids(db),
+  )
+  assert all(page.covers(chat_id) for chat_id in chat_ids)
+  own = {chat_id: goal_handoffs(db, db.get(models.ChatGoal, goal_id))
+         for chat_id, goal_id in goals.items()}
+  for chat_id, goal_id in goals.items():
+    shared = goal_handoffs(db, db.get(models.ChatGoal, goal_id), page=page)
+    assert shared == own[chat_id], chat_id
+
+  # The states really differ, so agreement is not vacuous.
+  summary = {chat_id: (
+    h.card.kind if h.card else None,
+    h.park.kind if h.park else None,
+    tuple((w.delivery_pending, w.resume_blocker) for w in h.waits),
+    len(h.helpers),
+    tuple(d.resume_blocker for d in h.dependencies),
+  ) for chat_id, h in own.items()}
+  assert summary == {
+    "g-plain": (None, None, (), 0, (None,)),
+    "g-limit-auto": (None, "automatic", (), 0, (None,)),
+    "g-limit-manual": (None, "recovery", (), 0, (None,)),
+    "g-busy": (None, "automatic", (), 0, (None,)),
+    "g-wait-fired": (None, None, ((True, None),), 0, (None,)),
+    "g-wait-armed": (None, None, ((False, None),), 0, (None,)),
+    "g-wait-question": ("saved", None, ((True, "owner_input"),), 0, (None,)),
+    "g-other-goal-wait": (None, None, (), 0, (None,)),
+    "g-resolved": (None, None, (), 0, (None,)),
+    "g-resolved-parked": (None, "automatic", (), 0, ("provider_park",)),
+    "g-helper": (None, None, (), 1, (None,)),
+    "g-card": ("saved", None, (), 0, (None,)),
+    "g-not-latest": (None, None, (), 0, (None,)),
+  }, summary
