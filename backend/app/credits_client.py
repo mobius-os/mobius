@@ -786,11 +786,12 @@ def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str,
     booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
                            read_only=read_only)
     if pending_key is not None:
-      # Before clearing the reference OR inviting a retry, rule out competing
-      # histories. Another key's refund or conflict says nothing about this
-      # dispatch. Two bookings could otherwise swap receipts on the next read.
-      if any(_has_booking(credentials, other) for other in keys if other != key):
-        raise _charge_outcome_unknown()
+      # A confirmed booking under the first-choice key will still win on
+      # the next read. On a miss or recovery under a lower-priority key,
+      # another booking could instead mask a late charge or swap receipts.
+      if booked is None or key != keys[0]:
+        if any(_has_booking(credentials, other) for other in keys if other != key):
+          raise _charge_outcome_unknown()
       if booked is not None:
         settle_charge(key, credentials["pairing"])
     if booked is not None:
