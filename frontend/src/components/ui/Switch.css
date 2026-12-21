@@ -1,17 +1,21 @@
-/* Switches use the theme's ink rather than the SDK's default blue, the same
-   treatment as the chat menu's .chat-policy-switch: "on" is a --text track
-   with a --bg knob, so knob position and fill say on/off without colour;
-   disabled-on is a mid grey that reads as asleep. The keyboard ring stays
-   the accent. */
-.settings-switch {
+/* Switches: "on" is the accent fill track with the matching foreground knob, so
+   it reads as on at a glance (>= 3:1 against the page in dark and light) and
+   the knob position says it again without colour. Off is the neutral --border
+   track with the knob on the left. Disabled-on is the accent washed into the
+   page (still knob right), disabled-off is the plain --surface track, so
+   disabled differs from both on and off by more than colour. Rules start with
+   :root; the on track names the accent directly instead of a variable,
+   because the theme's neutral step 110 overrides --switch-track-color-checked
+   (it made the on track grey). The keyboard ring stays the accent. */
+:root .settings-switch {
   --switch-track-color: var(--border);
   --switch-track-color-hover: var(--surface-2);
-  --switch-track-color-checked: var(--text);
+  --switch-thumb-color-checked: var(--accent-fg, #fff);
   --switch-track-color-disabled: var(--surface);
-  --switch-track-color-checked-disabled: color-mix(in srgb, var(--text) 30%, var(--surface));
+  --switch-track-color-checked-disabled: color-mix(in srgb, var(--accent-fill, var(--accent)) 40%, var(--bg));
   --color-ring: var(--accent);
 }
-.settings-switch button[role="switch"] { background: var(--switch-track-color); border-radius: var(--radius-full, 9999px); }
-.settings-switch button[role="switch"][data-state="checked"] { --switch-thumb-color: var(--bg); background: var(--switch-track-color-checked); }
-.settings-switch button[role="switch"][data-disabled] { background: var(--switch-track-color-disabled); }
-.settings-switch button[role="switch"][data-disabled][data-state="checked"] { background: var(--switch-track-color-checked-disabled); }
+:root .settings-switch button[role="switch"] { background: var(--switch-track-color); border-radius: var(--radius-full, 9999px); }
+:root .settings-switch button[role="switch"][data-state="checked"] { --switch-thumb-color: var(--switch-thumb-color-checked); background: var(--accent-fill, var(--accent)); }
+:root .settings-switch button[role="switch"][data-disabled] { background: var(--switch-track-color-disabled); }
+:root .settings-switch button[role="switch"][data-disabled][data-state="checked"] { background: var(--switch-track-color-checked-disabled); }

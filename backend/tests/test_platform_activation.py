@@ -14,6 +14,7 @@ _BAKED_BOOT_INPUTS = (
   "backend/app/memory_observability.py",
   "backend/app/platform_boot.py",
   "backend/app/platform_update.py",
+  "backend/app/platform_channel.py",
   "backend/app/local_change_tests.py",
   "backend/app/removed_references.py",
   "backend/app/platform_activation.py",

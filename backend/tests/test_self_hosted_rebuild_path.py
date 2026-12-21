@@ -55,9 +55,11 @@ class SettingsDocker(Docker):
     self.log.append(args)
     check = kwargs.get("check", True)
     if args[1] == "pull":
-      digest, meta = self.registry[args[2]]
-      self.pulls.append(args[2])
-      self.images[digest], self.refs[args[2]] = meta, digest
+      # Official releases are amd64; an emulating arm64 host must ask for it.
+      assert args[2:4] == ["--platform", "linux/amd64"] and len(args) == 5, args
+      digest, meta = self.registry[args[4]]
+      self.pulls.append(args[4])
+      self.images[digest], self.refs[args[4]] = meta, digest
       return self._reply(args)
     if args[1] == "tag":
       digest, meta = self._image(args[2])
@@ -189,6 +191,9 @@ def deployment(tmp_path, monkeypatch):
   # Synthetic targets are not commits here; they require what is served.
   served = dc._required_helper_protocol()
   monkeypatch.setattr(dc, "_required_helper_protocol", lambda target_sha=None, repo=None: served)
+  # There is no served checkout here; the admission checks its branch, so it
+  # stands for one on main rather than reading whatever /data/platform holds.
+  monkeypatch.setattr(dc.platform_update, "require_update_branch", lambda repo=None: None)
   # The installer certifies its completed protocol, then publishes capability;
   # not a hand-written status file.
   certified = tmp_path / "helper-protocol"
