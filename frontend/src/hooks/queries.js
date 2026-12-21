@@ -688,10 +688,11 @@ async function fetchPlatformAutoUpdate() {
   return jsonOrThrow(res, 'automatic update schedule fetch failed:')
 }
 
-function usePlatformAutoUpdateQuery({ enabled = true } = {}) {
+function usePlatformAutoUpdateQuery({ enabled = true, ...refresh } = {}) {
   // Persisted like the status above: the row paints its last-known schedule
-  // at once and refreshes on every Settings visit.
-  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0 })
+  // at once and refreshes on every Settings visit. ``refresh`` lets the
+  // sidebar's dot add its own re-check rules to the same cached read.
+  return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0, ...refresh })
 }
 
 export const platformAutoUpdateQueries = {

@@ -190,6 +190,10 @@ export default function Drawer({
   // Truthy when local provider credentials are missing or their status could
   // not be checked. Drives a small warning dot on Settings.
   settingsWarning,
+  // Truthy when the last automatic update left the owner a step to take.
+  // Drives an amber dot on Settings, in the chats' status column. The row
+  // shows one dot: this one outranks the provider dot.
+  updateNeedsOwner,
   // Shared flag raised while a row is being dragged into the workspace. The
   // swipe-to-close handlers stand down for that same pointer stream.
   dragActiveRef,
@@ -1393,12 +1397,22 @@ export default function Drawer({
                   longer valid. No banner, no modal: just a quiet dot
                   that says "look here." Settings already owns the
                   reconnect UI. */}
-              {settingsWarning && (
+              {settingsWarning && !updateNeedsOwner && (
                 <span
                   className="drawer__settings-warning-dot"
                   aria-label="A provider needs attention"
                   title="A provider needs attention"
                 />
+              )}
+              {updateNeedsOwner && (
+                <span className="drawer__status-slot">
+                  <span
+                    className="drawer__update-dot"
+                    role="img"
+                    aria-label="An automatic update is waiting for you"
+                    title="An automatic update is waiting for you"
+                  />
+                </span>
               )}
             </button>
           </div>

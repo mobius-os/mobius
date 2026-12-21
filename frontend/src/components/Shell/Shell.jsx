@@ -49,6 +49,7 @@ import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import { useManagedAppEvents } from '../../hooks/useManagedAppEvents.js'
 import useTheme from '../../hooks/useTheme.js'
 import useProviderAuthStatus from '../../hooks/useProviderAuthStatus.js'
+import useUpdateNeedsOwner from '../../hooks/useUpdateNeedsOwner.js'
 import {
   useReachabilityPhase,
   useDeliveryReady,
@@ -68,6 +69,7 @@ import {
   chatQueries,
   modelQueries,
   ownerQueries,
+  platformAutoUpdateQueries,
   projectQueries,
   settingsQueries,
   WaitingPaymentsPushedContext,
@@ -2875,6 +2877,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Drives the small warning dot on the drawer's Settings row when local
   // provider credentials are missing or their status cannot be checked.
   const providerAuth = useProviderAuthStatus()
+  // Marks the same row when an automatic update left the owner a step to take.
+  const updateNeedsOwner = useUpdateNeedsOwner()
 
   // The warm LRU is now maintained by the synchronous cache-derivation effect
   // above (keyed on visibleAppIds), which pins every visible app and retires an
@@ -3941,6 +3945,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       // Keeping this behind the notification-center interface prevents the
       // shell event switch from learning preview implementation details.
       onNotificationCreated()
+      // An automatic update run notifies its outcome, so the same nudge keeps
+      // the sidebar's Settings dot current.
+      void queryClient.invalidateQueries({ queryKey: platformAutoUpdateQueries.current.key, exact: true })
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots
@@ -5499,6 +5506,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         attentionChatIds={attentionChatIds}
         newAppIds={appAttentionSet}
         settingsWarning={providerAuth.needsAttention}
+        updateNeedsOwner={updateNeedsOwner}
         dragActiveRef={dragActiveRef}
         drawerRowGesturesRef={drawerRowGesturesRef}
       />

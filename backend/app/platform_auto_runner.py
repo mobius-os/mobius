@@ -21,8 +21,8 @@ from app import (
 )
 from app.platform_auto_schedule import AutoUpdateSchedule, due_slot
 from app.platform_auto_update import (
-  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, now, parse_time, pending_step,
-  read_state, record_run, update_state,
+  OUTCOMES, WAITS_FOR_OWNER, PendingStep, claim_slot, needs_owner, now, parse_time,
+  pending_step, read_state, record_run, update_state,
 )
 from app.run_state import running_chat_ids
 
@@ -90,6 +90,11 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
     state["pending"] = res.pending
+    if res.outcome == "skipped_unfinished" and needs_owner(state.get("last_run")):
+      # The earlier line still names the owner's step. A skip would bury it
+      # and send a second notice, so the record stays as that run left it.
+      applied["result"] = RunResult(None)
+      return
     # A postponed restart stays owed to its release until the next run retries it.
     state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
     if res.outcome is not None:
@@ -292,6 +297,7 @@ async def _catch_up_finished(state: dict) -> None:
     log.warning("automatic update could not read status: %r", exc)
     return
   if not await asyncio.to_thread(_installed, status, last["target_sha"]):
+    await _stand_down(state, last, status)
     return
 
   def mutate(fresh: dict) -> None:
@@ -299,6 +305,22 @@ async def _catch_up_finished(state: dict) -> None:
       return
     record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
     fresh["last_run"]["at"] = last["at"]
+
+  await asyncio.to_thread(update_state, mutate)
+
+
+async def _stand_down(state: dict, last: dict, status: dict) -> None:
+  """With the schedule off no later run looks at the update again, so a line
+  that asked for the owner stops asking once nothing is half-done: they
+  cancelled or declined it, and Settings offers it again by itself."""
+  if state["schedule"].enabled or not needs_owner(last):
+    return
+  if await asyncio.to_thread(_half_done, status, last["target_sha"]):
+    return
+
+  def mutate(fresh: dict) -> None:
+    if fresh.get("last_run") == last and not fresh["schedule"].enabled:
+      fresh["last_run"]["stood_down"] = True
 
   await asyncio.to_thread(update_state, mutate)
 
@@ -326,6 +348,16 @@ def _installed(status: dict, target: str | None) -> bool:
   one a run stopped on."""
   return (
     not status["needs_restart"] and status["unfinished_update"] is None
+    and platform_update.release_contains(target, status["installed_release_sha"])
+  )
+
+
+def _half_done(status: dict, target: str | None) -> bool:
+  """The update is parked, prepared, or installed and waiting for its restart."""
+  if status["unfinished_update"] is not None or status["state"] == "conflict":
+    return True
+  return bool(
+    status["needs_restart"]
     and platform_update.release_contains(target, status["installed_release_sha"])
   )
 

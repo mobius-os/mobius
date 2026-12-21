@@ -21,7 +21,7 @@ import json
 import logging
 from pathlib import Path
 import threading
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 from pydantic import ValidationError
 
@@ -86,6 +86,10 @@ WAITS_FOR_OWNER = frozenset({
   "container_ready", "restart_postponed", "turned_off",
 })
 
+# Outcomes that leave the owner a step to take, which Settings marks with a
+# dot. A merge the owner cancelled is their own choice and asks for nothing.
+NEEDS_OWNER = WAITS_FOR_OWNER - {"stopped_overlap"}
+
 PENDING_TEXT = {
   "restart": "Ready. Restarts when no chat is working.",
   "restarting": "Restarting to finish the update.",
@@ -100,6 +104,9 @@ class RunRecord(TypedDict):
   target_sha: str | None
   chat_id: str | None
   detail: str | None
+  # Set once a step the run left to the owner (NEEDS_OWNER) is no longer
+  # theirs to take: the schedule is off and nothing is half-done.
+  stood_down: NotRequired[bool]
 
 
 class PendingStep(TypedDict):
@@ -118,6 +125,9 @@ class AutoUpdateView(TypedDict):
   # Each carries its Settings wording ("tone", "text") from OUTCOMES.
   last_run: dict | None
   pending: dict | None
+  # The last run left the owner a step and no step of its own is under way:
+  # the sidebar's Settings row and the Automatic updates row show a dot.
+  needs_owner: bool
 
 
 # ── record ────────────────────────────────────────────────────────────────
@@ -218,6 +228,11 @@ def record_run(state: dict, outcome: str, *, target_sha=None, chat_id=None, deta
   return run
 
 
+def needs_owner(run: RunRecord | None) -> bool:
+  """Whether this run left the owner a step that is still theirs to take."""
+  return bool(run) and run["outcome"] in NEEDS_OWNER and not run.get("stood_down")
+
+
 def pending_step(stage: str, target_sha: str | None, chat_id: str | None = None) -> PendingStep:
   return PendingStep(stage=stage, target_sha=target_sha, since=iso(now()), chat_id=chat_id)
 
@@ -238,9 +253,11 @@ def _pending_with_text(pending: PendingStep | None) -> dict | None:
 def view(path: Path | None = None) -> AutoUpdateView:
   state = read_state(path)
   schedule: AutoUpdateSchedule = state["schedule"]
+  last_run, pending = state.get("last_run"), state.get("pending")
   return AutoUpdateView(
     schedule=schedule.model_dump(mode="json"),
     next_run=iso(next_slot(schedule, now())),
-    last_run=_with_text(state.get("last_run")),
-    pending=_pending_with_text(state.get("pending")),
+    last_run=_with_text(last_run),
+    pending=_pending_with_text(pending),
+    needs_owner=needs_owner(last_run) and not pending,
   )

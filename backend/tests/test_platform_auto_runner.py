@@ -666,3 +666,77 @@ def test_only_a_run_waiting_on_that_exact_release_owns_the_agents_finish(world):
   assert not record.automatic_run_awaits_agent("3" * 40)
   record.write_state({"schedule": _schedule(), "pending": record.pending_step("restart", "2" * 40)})
   assert not record.automatic_run_awaits_agent("2" * 40)
+
+
+# ── the Settings dot: is a step still the owner's to take? ────────────────
+
+@pytest.mark.parametrize("outcome,expected", [
+  ("needs_review", True), ("container_ready", True), ("checks_failed", True),
+  ("needs_help", True), ("restart_postponed", True), ("turned_off", True),
+  # Cancelling the agent's merge is the owner's own choice; the rest ask nothing.
+  ("stopped_overlap", False), ("agent_fixing", False), ("updated", False),
+  ("no_update", False), ("failed", False), ("skipped_unfinished", False),
+])
+def test_only_outcomes_that_leave_the_owner_a_step_light_the_dot(world, outcome, expected):
+  _stopped_for_owner(outcome)
+
+  assert record.view()["needs_owner"] is expected
+
+
+def test_a_step_still_under_way_does_not_light_the_dot(world):
+  saved = {"schedule": _schedule(), "pending": record.pending_step("restart", "2" * 40)}
+  record.record_run(saved, "restart_postponed", target_sha="2" * 40)
+  record.write_state(saved)
+
+  assert record.view()["needs_owner"] is False
+
+
+def test_a_skipped_run_keeps_the_line_that_waits_for_the_owner(world, monkeypatch):
+  # An agent's merge ran past its limit: the run asks for help. The next
+  # scheduled run finds that update unfinished and must not bury the line.
+  state, calls = world
+  state["status"] = _status(state="conflict", unfinished_update={"stage": "merge", "target_sha": "2" * 40})
+  stuck = record.pending_step("agent", "2" * 40, "resolver-chat")
+  stuck["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+  record.write_state({"schedule": _schedule(), "last_handled": None, "pending": stuck})
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+
+  asyncio.run(runner.tick(_Session))
+  asked = record.read_state()["last_run"]
+  asyncio.run(runner.tick(_Session))
+
+  assert asked["outcome"] == "needs_help"
+  assert record.read_state()["last_run"] == asked and record.view()["needs_owner"] is True
+  assert [call for call in calls if call[0] == "notify"] == [("notify", "needs_help")]
+
+
+def _schedule_turned_off(outcome: str) -> None:
+  _stopped_for_owner(outcome)
+  record.update_state(lambda saved: saved.update(schedule=AutoUpdateSchedule(enabled=False)))
+
+
+def test_with_the_schedule_off_the_dot_goes_once_nothing_is_half_done(world):
+  # No later run re-checks a declined update, so the line stops asking.
+  state, _ = world
+  state["status"] = _status(state="available", installed_release_sha="1" * 40)
+  _schedule_turned_off("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is False
+  assert record.read_state()["last_run"]["outcome"] == "needs_review"
+
+
+@pytest.mark.parametrize("half_done", [
+  {"needs_restart": True},
+  {"unfinished_update": {"stage": "finish", "action": "restart", "target_sha": "2" * 40},
+   "installed_release_sha": "1" * 40},
+])
+def test_with_the_schedule_off_a_half_done_update_keeps_the_dot(world, half_done):
+  state, _ = world
+  state["status"] = _status(**half_done)
+  _schedule_turned_off("turned_off")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is True

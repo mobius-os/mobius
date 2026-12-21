@@ -17,6 +17,12 @@ function lastRunLine(view, loadError) {
   return `Last run ${last.when}${brief ? ` · ${brief}` : ''}`
 }
 
+/** The icon's dot: amber while the last run waits for the owner, else the schedule's on or off. */
+function dotTone(view) {
+  if (view.needs_owner) return 'waiting'
+  return view.schedule.enabled ? 'on' : 'off'
+}
+
 /** "Every day at 03:00 · next Tue 15 Dec", or Off, or the loading state. */
 function scheduleLine(view, loadError) {
   if (!view) return loadError ? 'Unavailable' : 'Checking…'
@@ -79,7 +85,7 @@ export default function AutomaticUpdatesRows({ active }) {
 
   return <section className="platform-updates__group auto-update__group" aria-label="Automatic updates">
     <div className="settings-item settings-item--icon-row auto-update__heading">
-      <span className={`settings-item__icon${view ? ` settings-item__icon--dot settings-item__icon--dot-${view.schedule.enabled ? 'on' : 'off'}` : ''}`} aria-hidden="true"><Calendar width={18} height={18} /></span>
+      <span className={`settings-item__icon${view ? ` settings-item__icon--dot settings-item__icon--dot-${dotTone(view)}` : ''}`} aria-hidden="true"><Calendar width={18} height={18} /></span>
       <span className="settings-item__body">
         <h3 className="settings-item__title">Automatic updates</h3>
         <span key={savedAt} className={`settings-item__sub settings-item__sub--wrap${savedAt ? ' auto-update__saved' : ''}`}>{scheduleLine(view, loadError)}</span>

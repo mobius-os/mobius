@@ -1172,6 +1172,19 @@
   box-shadow: 0 0 0 2px var(--accent-dim);
 }
 
+/* An automatic update left the owner a step (Review update, Finish update, a
+   restart, help). The chats' 6px status circle, in amber mixed toward --text
+   for 3:1 contrast in both themes. Drawn as a border, not a fill, so it
+   survives forced-colors mode, which drops backgrounds. */
+.drawer__update-dot {
+  flex-shrink: 0;
+  box-sizing: border-box;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 3px solid color-mix(in srgb, var(--warning) 60%, var(--text));
+}
+
 /* ── Recents / Archived tabs ──────────────────────── */
 .drawer__tabs {
   gap: 2px;
