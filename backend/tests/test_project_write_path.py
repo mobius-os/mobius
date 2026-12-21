@@ -665,8 +665,18 @@ def _save_directly_after_the_last_check(monkeypatch, path: Path, text: bytes):
 
 
 def _left_aside(root: Path) -> list[str]:
-  """Files a landing took aside and left in the project's folder."""
-  return [path.name for path in root.rglob("*") if path.name.endswith(".tmp")]
+  """Files a landing took aside (or made to put back) and left in the project's folder."""
+  return [path.name for path in root.rglob("*") if path.name.endswith(".tmp") or path.name.startswith(".mobius-")]
+
+
+def _taken(project_id) -> dict[str, bytes]:
+  """What landing took and left in the version store (``taken_folder``)."""
+  folder = project_versions.taken_folder(project_id)
+  return {path.name: path.read_bytes() for path in folder.glob(".mobius-taken.*")}
+
+
+def _sweep_past_the_grace() -> None:
+  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
 
 
 def test_a_removal_never_takes_a_direct_save_made_after_the_last_check(client, auth, db, monkeypatch):
@@ -813,6 +823,218 @@ def test_a_save_made_again_while_a_taken_file_goes_back_is_never_replaced(
   assert source.read_bytes() == b"second save\n"
   assert project_versions.read(project_id, _rev("first save\n")) == b"first save\n"
   assert _left_aside(root) == []
+
+
+def _save_again_while_it_goes_back(monkeypatch, path: Path, text: bytes) -> None:
+  """A second direct save lands at ``path`` just before what landing took
+  from it goes back there."""
+  real_rename = project_writes._rename_noreplace
+
+  def save_again_then_rename(source, dest):
+    if Path(dest) == path and Path(source).name.startswith(".mobius-taken."):
+      path.write_bytes(text)
+    return real_rename(source, dest)
+
+  monkeypatch.setattr(project_writes, "_rename_noreplace", save_again_then_rename)
+
+
+def test_a_save_that_cannot_go_back_is_in_the_history_and_survives_the_sweep(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"first save\n")
+  _save_again_while_it_goes_back(monkeypatch, source, b"second save\n")
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert source.read_bytes() == b"second save\n"
+  [row] = [row for row in _rows(db, project_id) if row.path == "notes.txt"]
+  assert (row.kind, row.revision, row.base_revision, row.actor_key) == (
+    "file_saved", _rev("first save\n"), _rev("old\n"), "owner",
+  )
+  _sweep_past_the_grace()
+  assert project_versions.read(project_id, _rev("first save\n")) == b"first save\n"
+  assert _left_aside(root) == [] and _taken(project_id) == {}
+
+
+def test_a_large_save_that_cannot_go_back_stays_outside_the_project_through_the_sweep(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, old_revision = _large_file(db, project_id, monkeypatch)
+  first = b"first,save\n" * 20
+  _save_directly_after_the_last_check(monkeypatch, target, first)
+  _save_again_while_it_goes_back(monkeypatch, target, b"second save\n")
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("data/big.csv", None, old_revision))
+  assert target.read_bytes() == b"second save\n"
+  [row] = [row for row in _rows(db, project_id) if row.path == "data/big.csv"]
+  assert row.revision == hashlib.sha256(first).hexdigest()
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  for taken in project_versions.taken_folder(project_id).glob(".mobius-taken.*"):
+    os.utime(taken, (long_ago, long_ago))
+  _sweep_past_the_grace()
+  assert list(_taken(project_id).values()) == [first]
+  assert _left_aside(_root(db, project_id)) == []
+
+
+@pytest.mark.parametrize("fails", ["keep", "record"])
+def test_a_save_that_cannot_go_back_or_be_recorded_never_becomes_a_project_file(
+  client, auth, db, monkeypatch, fails,
+):
+  from app import project_activity, project_scan
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"first save\n")
+  _save_again_while_it_goes_back(monkeypatch, source, b"second save\n")
+
+  def full(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  real_keep_file = project_versions.keep_file
+
+  def keep_file(project_id, target):
+    if Path(target).name.startswith(".mobius-taken."):
+      full()
+    return real_keep_file(project_id, target)
+
+  if fails == "keep":
+    monkeypatch.setattr(project_versions, "keep_file", keep_file)
+  else:
+    monkeypatch.setattr(project_activity, "append_project_change", full)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert source.read_bytes() == b"second save\n"
+  assert list(project_scan.scan(root).files) == ["notes.txt"]
+  assert _left_aside(root) == []
+  assert list(_taken(project_id).values()) == [b"first save\n"]
+  _sweep_past_the_grace()
+  assert list(_taken(project_id).values()) == [b"first save\n"]
+
+
+@pytest.mark.parametrize("saved_again", [False, True])
+def test_where_the_store_is_on_another_volume_a_file_is_taken_aside_in_its_folder(
+  client, auth, db, monkeypatch, saved_again,
+):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  real_rename = os.rename
+
+  def across_volumes(src, dst, *args, **kwargs):
+    if Path(dst).parent == project_versions.taken_folder(project_id):
+      raise OSError(errno.EXDEV, "Invalid cross-device link")
+    return real_rename(src, dst, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes.os, "rename", across_volumes)
+  if not saved_again:
+    _txn, [outcome] = _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+    assert outcome.result == pm.APPLIED and not source.exists()
+  else:
+    _save_directly_after_the_last_check(monkeypatch, source, b"first save\n")
+    _save_again_while_it_goes_back(monkeypatch, source, b"second save\n")
+    with pytest.raises(project_writes.ChangedMeanwhile):
+      _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+    assert source.read_bytes() == b"second save\n"
+    assert [row.revision for row in _rows(db, project_id) if row.path == "notes.txt"] == [_rev("first save\n")]
+  assert _left_aside(root) == [] and _taken(project_id) == {}
+
+
+@pytest.mark.parametrize("kind", ["edit", "new", "move", "removal"])
+def test_a_changeset_put_back_never_writes_over_a_direct_save_made_while_it_landed(
+  client, auth, db, monkeypatch, kind,
+):
+  # The changeset lands a.txt, the owner's editor then saves a.txt and
+  # b.txt, and the changeset's removal of b.txt is refused for that save:
+  # putting a.txt back leaves both direct saves as they are.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  (root / "b.txt").write_bytes(b"b\n")
+  first = {
+    "edit": pm.Change("a.txt", b"landed\n", _rev("old\n")),
+    "new": pm.Change("a.txt", b"landed\n", None),
+    "move": pm.Change("a.txt", b"old\n", _rev("old\n"), from_path="old.txt"),
+    "removal": pm.Change("a.txt", None, _rev("old\n")),
+  }[kind]
+  if kind in ("edit", "removal"):
+    (root / "a.txt").write_bytes(b"old\n")
+  elif kind == "move":
+    (root / "old.txt").write_bytes(b"old\n")
+  real_expose = project_writes._expose
+
+  def expose_then_save(write, target, source, before):
+    real_expose(write, target, source, before)
+    if write.path == "a.txt":
+      (root / "a.txt").write_bytes(b"a saved directly\n")
+      (root / "b.txt").write_bytes(b"b saved directly\n")
+
+  monkeypatch.setattr(project_writes, "_expose", expose_then_save)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, first, pm.Change("b.txt", None, _rev("b\n")))
+  assert (root / "a.txt").read_bytes() == b"a saved directly\n"
+  assert (root / "b.txt").read_bytes() == b"b saved directly\n"
+  if kind == "move":
+    assert (root / "old.txt").read_bytes() == b"old\n"
+  assert _left_aside(root) == [] and _taken(project_id) == {}
+  assert [row for row in _rows(db, project_id) if row.path in ("a.txt", "b.txt", "old.txt")] == []
+
+
+@pytest.mark.parametrize("kind", ["edit", "new", "move", "removal"])
+def test_a_changeset_put_back_still_puts_back_what_nobody_changed(client, auth, db, monkeypatch, kind):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  first = {
+    "edit": pm.Change("a.txt", b"landed\n", _rev("old\n")),
+    "new": pm.Change("a.txt", b"landed\n", None),
+    "move": pm.Change("a.txt", b"old\n", _rev("old\n"), from_path="old.txt"),
+    "removal": pm.Change("a.txt", None, _rev("old\n")),
+  }[kind]
+  if kind in ("edit", "removal"):
+    (root / "a.txt").write_bytes(b"old\n")
+  elif kind == "move":
+    (root / "old.txt").write_bytes(b"old\n")
+
+  def record_failed(*_args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", record_failed)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, first)
+  if kind == "new":
+    assert not (root / "a.txt").exists()
+  elif kind == "move":
+    assert (root / "old.txt").read_bytes() == b"old\n" and not (root / "a.txt").exists()
+  else:
+    assert (root / "a.txt").read_bytes() == b"old\n"
+  assert _left_aside(root) == [] and _taken(project_id) == {}
+
+
+def test_a_large_original_goes_back_only_where_no_direct_save_is(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, old_revision = _large_file(db, project_id, monkeypatch)
+  real_record = project_writes._record
+
+  def save_then_fail(*_args):
+    target.write_bytes(b"saved directly\n")
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", save_then_fail)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("data/big.csv", None, old_revision))
+  assert target.read_bytes() == b"saved directly\n"
+  monkeypatch.setattr(project_writes, "_record", real_record)
+  target.unlink()
+  target.write_bytes(big)
+
+  def fail(*_args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("data/big.csv", None, old_revision))
+  assert target.read_bytes() == big
+  assert _left_aside(_root(db, project_id)) == []
 
 
 def test_a_taken_file_goes_back_by_a_link_where_a_rename_would_replace(client, auth, db, monkeypatch):

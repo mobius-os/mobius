@@ -13,7 +13,11 @@ history. ``land_many`` does it in this order, under the caller's source lock:
 2. Write every file atomically (or remove or move it), then record every
    change row and clash in one database commit. If a write or the commit
    fails, every file already written gets its kept version back, and a
-   large original kept for a write never made is dropped.
+   large original kept for a write never made is dropped. A file saved
+   directly since it was written keeps that save: taking a file back or
+   putting a version back never replaces a file landing did not write, and
+   a direct save it took and cannot put back is recorded in the file's
+   history (``_keep_displaced``).
 3. For a clash, tell the person whose edit was replaced.
 
 What landing does is planned first (``plan``): the version each file holds
@@ -43,11 +47,14 @@ while it writes and records.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import errno
 import logging
 import os
+import shutil
 import stat
+import tempfile
 import threading
 import uuid
 from collections.abc import Sequence
@@ -332,12 +339,12 @@ def _expose(write: Write, target: Path, source: Path, before: str | None) -> Non
     storage_io.atomic_write(target, write.content, mode=mode)
   except BaseException:
     if taken is not None:
-      _restore_taken(write, taken, source)
+      _restore_taken(write, taken, source, before)
     raise
   if taken is None:  # its old path was removed directly meanwhile
     return
   try:
-    _drop(write, taken, source)
+    _drop(write, taken, source, before)
   except BaseException:
     # The old path is back: the new one goes, only while it holds what was just written.
     try:
@@ -355,40 +362,55 @@ def _remove(write: Write, path: Path, before: str | None) -> None:
     return
   taken = _take(write, path, before)
   if taken is not None:
-    _drop(write, taken, path)
+    _drop(write, taken, path, before)
 
 
 def _take(write: Write, path: Path, before: str) -> Path | None:
-  """Take the file at ``path`` aside (a rename), if it still holds
-  ``before``; None when nothing is there any more. A direct writer works
-  outside the source lock, so what is checked is the file actually taken,
-  not one read before: a save made since goes back (``_restore_taken``) and
-  ``ChangedMeanwhile`` is raised. The aside name is short and fixed in
-  length, whatever the file's name; while the caller holds the source lock
-  the direct-edit watcher never sees it, and it never outlasts this landing."""
-  aside = path.parent / f".mobius-taken.{os.urandom(8).hex()}.tmp"
+  """Take the file at ``path`` out of the project's folder, if it still
+  holds ``before``; None when nothing is there any more. A direct writer
+  works outside the source lock, so what is checked is the file actually
+  taken, not one read before: a save made since goes back
+  (``_restore_taken``) and ``ChangedMeanwhile`` is raised.
+
+  It is taken by a rename into the version store (``taken_folder``), so
+  whatever happens to it next, it is never one of the project's files. Only
+  where the store is on another volume is it taken aside within its own
+  folder instead, under a short name of fixed length (while the caller
+  holds the source lock the direct-edit watcher never sees it)."""
+  name = f"{project_versions.TAKEN_PREFIX}{os.urandom(8).hex()}"
+  folder = project_versions.taken_folder(write.project_id)
+  folder.mkdir(parents=True, exist_ok=True)
+  aside = folder / name
   try:
     os.rename(path, aside)
   except FileNotFoundError:
     return None  # removed directly meanwhile
+  except OSError as error:
+    if error.errno != errno.EXDEV:
+      raise
+    aside = path.parent / name
+    try:
+      os.rename(path, aside)
+    except FileNotFoundError:
+      return None
   try:
     taken = workspace_files.file_revision(aside)
   except BaseException:
-    _restore_taken(write, aside, path)
+    _restore_taken(write, aside, path, before)
     raise
   if taken != before:
-    _restore_taken(write, aside, path)
+    _restore_taken(write, aside, path, before)
     raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
   return aside
 
 
-def _drop(write: Write, aside: Path, path: Path) -> None:
+def _drop(write: Write, aside: Path, path: Path, before: str) -> None:
   """Finish removing a file ``_take`` took: one that cannot be removed goes
   back to ``path``, and the error is raised (the removal did not happen)."""
   try:
     aside.unlink()
   except BaseException:
-    _restore_taken(write, aside, path)
+    _restore_taken(write, aside, path, before)
     raise
 
 
@@ -410,63 +432,169 @@ def _rename_noreplace(source: Path, dest: Path) -> None:
     raise OSError(error, os.strerror(error), str(dest))
 
 
-def _restore_taken(write: Write, aside: Path, path: Path) -> None:
-  """Put what ``_take`` took back at ``path``, never over a file made there
-  since. Where it cannot go back (a newer file is there, or the filesystem
-  can neither rename without replacing nor link), it is kept in the version
-  store instead, outside the project's files, and logged."""
+def _move_noreplace(source: Path, dest: Path) -> None:
+  """Move ``source`` to ``dest`` (on the same volume) unless something is
+  there (``FileExistsError``), never replacing it: a rename that cannot
+  replace, or where the filesystem has none, a hard link and then removing
+  ``source``. Raises another ``OSError`` when neither can be made."""
   try:
-    _rename_noreplace(aside, path)
+    _rename_noreplace(source, dest)
     return
   except FileExistsError:
-    pass
-  except OSError:
-    try:
-      os.link(aside, path, follow_symlinks=False)  # never replaces either
-    except OSError:
-      pass
-    else:
-      try:
-        aside.unlink()
-      except OSError:
-        log.exception("put back %s in %s, but could not remove its second name %s",
-                      write.path, write.project_id, aside.name)
-      return
+    raise
+  except OSError as error:
+    if error.errno == errno.EXDEV:
+      raise
+  os.link(source, dest, follow_symlinks=False)
   try:
-    held = project_versions.keep_original(write.project_id, aside, txn_id=str(uuid.uuid4()), path=write.path)
+    source.unlink()
   except OSError:
-    log.exception("could not keep %s in %s from %s", write.path, write.project_id, aside.name)
-    held = None
-  if held is None:
-    log.error("could not put back %s in %s: it is left as %s", write.path, write.project_id, aside.name)
+    log.exception("moved %s to %s, but could not remove its first name", source.name, dest)
+
+
+def _restore_taken(write: Write, aside: Path, path: Path, before: str) -> None:
+  """Put what ``_take`` took (expecting ``before``) back at ``path``, never
+  over a file made there since. One that cannot go back is kept as the
+  direct save it was (``_keep_displaced``)."""
+  try:
+    _move_noreplace(aside, path)
     return
-  try:
-    aside.unlink()
   except OSError:
-    log.exception("kept %s in %s, but could not remove %s", write.path, write.project_id, aside.name)
-  log.warning("%s in %s was saved again while it was being put back: the save before is kept as version %s%s",
-              write.path, write.project_id, held.revision, f" ({held.original})" if held.original else "")
+    pass  # a newer file is there, or the filesystem can neither rename without replacing nor link
+  _keep_displaced(write, aside, before)
+
+
+def _keep_displaced(write: Write, aside: Path, before: str) -> None:
+  """A save taken from ``write.path`` that cannot go back there (a newer
+  save holds the path) is recorded in the file's history as the owner's
+  direct edit it was, after the version it replaced (``before``): its
+  version is then kept, and found, as long as that history is, and only
+  then does the taken file go. A file too large for a version stays taken
+  (``taken_folder``), outside the project's files and never swept. Until it
+  is recorded (a full disk, a database that cannot commit) it stays where
+  it was taken, and the log says where."""
+  from app import project_direct_edits
+  from app.project_activity import append_project_change
+  try:
+    size = os.lstat(aside).st_size
+    revision = project_versions.keep_file(write.project_id, aside)
+    if revision is None:
+      raise OSError(errno.EINVAL, "what was taken is not a file")
+    with SessionLocal() as db:
+      append_project_change(
+        db, project_id=write.project_id, kind="file_saved", path=write.path, revision=revision,
+        base_revision=before, txn_id=str(uuid.uuid4()),
+        actor_key=project_direct_edits.DIRECT_ACTOR, display_name=project_direct_edits.DIRECT_NAME,
+      )
+      db.commit()
+  except Exception:
+    log.exception("could not put back %s in %s, nor record it: it is left as %s", write.path, write.project_id, aside)
+    return
+  log.warning("%s in %s was saved again while it was being put back: the save before is in its history as %s",
+              write.path, write.project_id, revision)
+  try:
+    if project_versions.keeps_file_of(size):
+      aside.unlink()
+    elif aside.parent != project_versions.taken_folder(write.project_id):
+      # Taken aside in the project's folder (the store is on another volume): a copy stays taken.
+      folder = project_versions.taken_folder(write.project_id)
+      folder.mkdir(parents=True, exist_ok=True)
+      shutil.copy2(aside, folder / aside.name, follow_symlinks=False)
+      aside.unlink()
+  except OSError:
+    log.exception("recorded %s in %s, but could not finish with %s", write.path, write.project_id, aside)
 
 
 def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],
               kept: list[project_versions.Kept | None], modes: list[int]) -> None:
   """A changeset failed part way: every file it wrote gets its kept
   version back, with its own mode (and a moved file its old path); a large
-  file its own original, exactly."""
+  file its own original, exactly. A direct save made since (or a direct
+  removal) is never written over: a file is taken back only while it holds
+  what the changeset wrote, and a kept version goes back only where no file
+  is. A file whose kept version cannot be read stays as it was written."""
   for write, target, source, held, mode in zip(writes, targets, sources, kept, modes):
     try:
-      if write.moves_from or held is None:
-        target.unlink(missing_ok=True)
-      if held is not None and held.original is not None:
-        project_versions.restore_original(write.project_id, held.original, source)
-      elif held is not None:
+      content = None
+      if held is not None and held.original is None:
         content = project_versions.read(write.project_id, held.revision)
         if content is None:
           log.warning("could not put back %s in %s: its old version is not kept", write.path, write.project_id)
           continue
-        storage_io.atomic_write(source, content, mode=mode)
+      written = None if write.deletes else project_versions.revision_of(write.content)
+      taken, free = None, True  # free: the kept version may go back to ``source``
+      if written is not None:
+        try:
+          taken = _take(write, target, written)
+        except ChangedMeanwhile:  # saved directly since: that save stays
+          free = bool(write.moves_from)
+        else:
+          free = taken is not None or bool(write.moves_from)  # else removed directly since
+      try:
+        if held is not None and free and not _place_kept(write, held, content, source, mode):
+          log.warning("did not put back %s in %s: a file was saved there directly since", write.path, write.project_id)
+      except BaseException:
+        if taken is not None:
+          _restore_taken(write, taken, target, written)
+        raise
+      if taken is not None:
+        taken.unlink()  # what this changeset wrote, kept as a version
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
+
+
+def _place_kept(write: Write, held: project_versions.Kept, content: bytes | None, path: Path, mode: int) -> bool:
+  """Put a kept version (``content``, or a large original itself) back at
+  ``path`` with ``mode``, unless a file is there; whether it went back."""
+  storage_io.make_parent_folders(path)
+  if held.original is not None:
+    return _place_original(write, held.original, path)
+  # Written whole first, under a name the direct-edit watcher passes over, like any atomic write.
+  fd, name = tempfile.mkstemp(dir=path.parent, prefix=".mobius-back.", suffix=".tmp")
+  temp = Path(name)
+  try:
+    with os.fdopen(fd, "wb") as file:
+      file.write(content)
+      file.flush()
+      os.fsync(file.fileno())
+    os.chmod(temp, mode)
+  except BaseException:
+    temp.unlink(missing_ok=True)
+    raise
+  return _place_made(temp, path)
+
+
+def _place_original(write: Write, original: Path, path: Path) -> bool:
+  """Put a large original back at ``path`` unless a file is there: the
+  original itself, or where the store is on another volume a copy
+  (``restore_original``)."""
+  try:
+    _move_noreplace(original, path)
+  except FileExistsError:
+    return False
+  except OSError as error:
+    if error.errno != errno.EXDEV:
+      raise
+    temp = path.parent / f".mobius-back.{os.urandom(4).hex()}.tmp"
+    project_versions.restore_original(write.project_id, original, temp)
+    return _place_made(temp, path)
+  with contextlib.suppress(OSError):
+    original.parent.rmdir()
+  return True
+
+
+def _place_made(temp: Path, path: Path) -> bool:
+  """Move a file just made (``temp``) to ``path`` unless a file is there;
+  whether it moved. ``temp`` never stays."""
+  try:
+    _move_noreplace(temp, path)
+  except FileExistsError:
+    temp.unlink(missing_ok=True)
+    return False
+  except BaseException:
+    temp.unlink(missing_ok=True)
+    raise
+  return True
 
 
 def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:

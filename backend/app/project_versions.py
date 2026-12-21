@@ -88,6 +88,8 @@ MAX_VERSION_BYTES = workspace_files.WRITE_MAX
 # Larger files a write replaced or removed, kept whole (``keep_original``).
 ORIGINALS_DIRNAME = "originals"
 ORIGINAL_NAME = "file"
+# What a landing takes out of a project to check it (``taken_folder``).
+TAKEN_PREFIX = ".mobius-taken."
 
 
 class NoRoomToKeep(OSError):
@@ -367,6 +369,15 @@ def restore_original(project_id: str, original: Path, target: Path) -> None:
     _fsync_dir(target.parent)
 
 
+def taken_folder(project_id: str) -> Path:
+  """Where a landing takes a file it removes, to check what it took
+  (``project_writes``): the project's store folder itself, which keeping
+  its version made, on the data volume every project folder is on, so
+  taking is a rename. What is left here (named ``TAKEN_PREFIX``...) is
+  never one of the project's files, and no sweep removes it."""
+  return _project_dir(project_id)
+
+
 def discard_original(project_id: str, original: Path) -> None:
   """Drop a large original whose write was never made: still linked to the
   live file, it would change with it."""
@@ -435,7 +446,8 @@ def _past_grace(project_dir: Path, cutoff: float) -> bool:
 
 def sweep(*, now: float | None = None) -> SweepResult:
   """Remove blobs no retained record names and nobody kept recently, and
-  large originals kept longer ago than the grace."""
+  large originals kept longer ago than the grace. What a landing took and
+  left (``taken_folder``) stays."""
   from app import models
   from app.database import SessionLocal
 
@@ -462,8 +474,8 @@ def sweep(*, now: float | None = None) -> SweepResult:
           log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
       for blob in project_dir.glob("*/*"):
-        if blob.parent.name == ORIGINALS_DIRNAME:
-          continue
+        if blob.parent.name == ORIGINALS_DIRNAME or blob.parent.name.startswith(TAKEN_PREFIX):
+          continue  # a folder a landing took (``taken_folder``) is not the store's
         name = blob.name
         # An interrupted keep leaves only its temp file; it names nothing.
         temp = storage_io.is_atomic_write_temp_name(name)
