@@ -670,7 +670,7 @@ def test_owned_app_skill_summaries_expose_complete_initial_read_sets():
 def test_visual_testing_explains_full_chrome_is_unavailable_on_small_servers():
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   assert "**headless shell**" in visual
@@ -687,7 +687,7 @@ def test_full_chrome_recipe_gives_each_session_its_own_profile_and_removes_it():
   # session's reset end another session's browser.
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   # Missing values stop the command instead of collapsing every caller onto
@@ -729,7 +729,7 @@ def test_visual_testing_names_the_working_app_frame_pointer_path():
   """
   repo = Path(__file__).resolve().parents[2]
   visual = (
-    repo / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+    repo / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
   ).read_text(encoding="utf-8")
 
   assert "`eval` always runs in the shell document" in visual
