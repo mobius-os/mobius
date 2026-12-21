@@ -1,0 +1,40 @@
+/* Menu — the shell's one floating menu.
+
+   Every menu that floats over the page (the composer's +, the / list, a
+   chat's menu, the workspace menu and the project menus) takes its fill,
+   edge, corner and shadow from here, so a theme changes them all with the
+   --m-menu-* and --m-radius-menu tokens. A menu keeps what makes it its own
+   (padding, size, place) in its own file; where its corner or shadow differs
+   from the default it says so with --own-menu-radius, --own-menu-shadow,
+   --own-menu-line, --own-menu-fill or --own-menu-row-radius, never by restyling.
+   New menus write class="m-menu" and rows class="m-menu__row". */
+.m-menu,
+.composer-popover,
+.slash-menu,
+.drawer__item-action-menu,
+.workspace__menu,
+.projects-sort__menu,
+.project-menu__popover,
+.project-finder__add-menu,
+.project-tree__menu,
+.project-create-menu__popover {
+  background: var(--m-menu-fill, var(--own-menu-fill, var(--surface)));
+  border: 1px solid var(--m-menu-line, var(--own-menu-line, var(--border-light)));
+  border-radius: var(--m-radius-menu, var(--own-menu-radius, 12px));
+  box-shadow: var(--m-menu-shadow, var(--own-menu-shadow, 0 14px 38px rgba(0, 0, 0, 0.38)));
+  -webkit-backdrop-filter: var(--m-menu-blur, none);
+  backdrop-filter: var(--m-menu-blur, none);
+}
+
+.m-menu__row,
+.composer-popover__row,
+.slash-menu__item,
+.drawer__item-action-item,
+.workspace__menu-item,
+.projects-sort__menu button,
+.project-menu__popover button,
+.project-finder__add-menu button,
+.project-tree__menu button,
+.project-create-menu__popover > button {
+  border-radius: var(--m-radius-menu-row, var(--own-menu-row-radius, 8px));
+}

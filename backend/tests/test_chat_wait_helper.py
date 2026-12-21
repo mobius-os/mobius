@@ -96,7 +96,7 @@ def test_wait_for_decision_is_exact_top_level_operation_not_an_external_poll(mon
   assert control.WAIT_FOR_DECISION_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
   assert control._call_wait_for_decision({"chat_id": "source", "question_id": "card"}) == {"status": "waiting"}
   assert captured == [("POST", "/api/chat-waits/decision", {"chat_id": "source", "question_id": "card"})]
-  assert "wait_for_decision" in control.DECLARE_WAIT_DESCRIPTION
+  assert "wait_for_decision" in control._TOOL_DEFINITIONS[control.DECLARE_WAIT_TOOL]["description"]
   for bad in ({}, {"chat_id": "source", "question_id": "card", "deadline_secs": 1},
               {"chat_id": "source", "question_id": ""}):
     with pytest.raises(ValueError):
