@@ -206,9 +206,9 @@ broker (so the platform choice stays whole) but starts the root-owned image
 copy, after checking that only root can write it. It also refuses a served
 platform whose `BROKER_ROUTE_EPOCH` is ahead of the image's, because the image
 broker cannot serve those routes: that boot uses the baked platform. The first
-rule already refuses a served epoch behind the image, so with the switch on the
-two epochs must match.
-Activation and provenance follow the same choice: with the switch on, an edit to
+rule already refuses a served epoch behind the image, so with the switch at `0`
+the two epochs must match.
+Activation and provenance follow the same choice: with the switch at `0`, an edit to
 the broker is classified as needing a new image (not a restart), and runtime
 parity compares the broker like any other image-owned module.
 
