@@ -95,6 +95,8 @@ export default function ProjectWorkspace({
   onRenameEnd,
   membership = null,
   onDelete,
+  // A link member's way out (SharedProjectWorkspace), offered in Settings › People.
+  onLeave = null,
 }) {
   const member = membership != null
   const canEdit = !member || roleAllows(membership.role, 'editor')
@@ -803,6 +805,7 @@ export default function ProjectWorkspace({
         membership={membership}
         onRename={onRename}
         onDelete={onDelete}
+        onLeave={onLeave}
         onOpenChat={onOpenChat}
       />}
     </section>
