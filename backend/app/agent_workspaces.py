@@ -116,6 +116,9 @@ class Workspace:
   told_partial: bool = False
   no_room: str | None = None  # why the last publish was refused for room (a member's chat)
   reused: list = field(default_factory=list)  # names more than one change of the last publish wrote
+  # The old names of the renames that last publish held back with its batch:
+  # taking in keeps them as they are, so each is still a rename (``publish``).
+  reused_moves: list = field(default_factory=list)
   kept_private: list = field(default_factory=list)  # kept from an earlier sharing rule (last publish)
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
@@ -147,7 +150,8 @@ class StepReport:
   # A member's changes refused for room (``project_member_storage.StorageRefused``): what they were told.
   no_room: str | None = None
   # Nothing published: two changes of the publish need the same name, as when
-  # a rename's old name was moved in the project meanwhile (``project_mutations.PathReused``).
+  # a renamed or edited file was moved onto a name this copy also writes
+  # (``project_mutations.PathReused``). It waits for the agent to free that name.
   reused: list[str] = field(default_factory=list)
   # Files an earlier sharing rule kept private to this copy, still unpublished
   # (``_keep_earlier_private_files``), and those of them where the project
@@ -212,9 +216,10 @@ class StepReport:
       parts.append(f"Nothing was published: {self.no_room} Your changes stay in your copy.")
     if self.reused:
       parts.append(
-        f"Nothing was published: two of your changes need {_names(self.reused)}, because a file was moved "
-        "in the project meanwhile. Your changes stay in your copy and publish once the project's change "
-        "is taken in; check that file then."
+        f"Nothing was published: two of your changes need {_names(self.reused)}, because a file you renamed "
+        "or edited was moved to that name in the project meanwhile. Your changes stay in your copy and wait. "
+        f"Rename your own {_names(self.reused)} to a name the project does not use; then everything "
+        "publishes together, and the project's file follows your change."
       )
     if self.unread:
       what = "your copy's folder" if "" in self.unread else _names(self.unread)
@@ -845,7 +850,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
   ws.no_room = None
-  ws.reused = []
+  ws.reused, ws.reused_moves = [], []
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
   stale = await asyncio.to_thread(_stale_bases, ws, bases, local)
@@ -867,8 +872,10 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
     except pm.PathReused as reused:
       # Planned against files moved meanwhile: splitting the renames into
       # removals and new files would land this copy's older files over the
-      # newer ones. Nothing lands until the move is taken in.
-      ws.reused = [reused.path]
+      # newer ones. Nothing lands until the agent frees the name, and its
+      # renames' old names are kept from taking in (``_take_in``): forgetting
+      # one would publish its file later as a new one, not as the move.
+      ws.reused, ws.reused_moves = [reused.path], sorted(renames)
       return []
     except pm.MoveBlocked as taken:
       # That new name is taken in the project meanwhile: its old file goes
@@ -1137,12 +1144,17 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
+  # A held batch's renames keep their old names' bases, so each still
+  # publishes as a move once the agent frees the name (``publish``).
+  held = set(ws.reused_moves)
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
   for path in sorted(set(project_seen.files) | set(bases)):
     if path in private:
       continue  # the agent's own, not published: the project's version is not taken over it
+    if path in held:
+      continue
     theirs = _file_state(project_seen.files, project_seen.executable, path)
     base = _file_state(bases, agreed, path)
     mine = _file_state(local_seen.files, local_seen.executable, path)

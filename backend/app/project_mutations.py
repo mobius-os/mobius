@@ -120,8 +120,8 @@ class PathReused(Exception):
   moved meanwhile), or a file where another change puts a folder. Every
   change was planned against the same files, so nothing lands. Unlike a
   taken name (``MoveBlocked``), splitting a move into a removal and a new
-  file does not help: the writer sends its changes again once it has taken
-  in what changed."""
+  file does not help: the writer frees the name and sends its changes
+  again."""
 
   def __init__(self, path: str):
     super().__init__(f"{path} is used by more than one change of the changeset")
