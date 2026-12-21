@@ -115,6 +115,11 @@ export function returnBlockedReason(view) {
   if (view?.waiting === 'installed_not_in_release') {
     return 'Stable takes over when a release includes this version. Going back to an older Stable would need a database downgrade, which Möbius never does.'
   }
+  // Git cannot save one, so Return refuses it (local_changes_nested_checkout).
+  const nested = view?.local?.left_out
+  if (nested?.length) {
+    return `A Git folder inside Möbius has no commits yet: ${nested.join(', ')}. Commit or remove it, then try again.`
+  }
   return ''
 }
 

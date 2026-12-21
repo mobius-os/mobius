@@ -203,6 +203,15 @@ test('Return is not offered back to an older Stable', async () => {
   assert.match(s.text(), /Return to clean Stable ?Stable takes over when a release includes this version\. Going back to an older Stable would need a database downgrade, which Möbius never does\./)
 })
 
+test('Return is not offered while a Git folder with no commits is inside, and says which', async () => {
+  const nested = { ...view, local: { ...view.local, left_out: ['experiments/'] } }
+  const s = sheet({ shown: nested })
+  await settle()
+  assert.equal(s.button('Return to Main…').hasAttribute('disabled'), true)
+  assert.match(s.text(), /Return to clean Main ?A Git folder inside Möbius has no commits yet: experiments\/\. Commit or remove it, then try again\./)
+  assert.deepEqual(s.calls.filter(([name]) => name === 'returnToRelease'), [])
+})
+
 test('with no local changes there is nothing to return, and no saved section without sets', async () => {
   const clean = { ...view, saved: 0, local: { ...view.local, head_sha: installed, commits: 0, uncommitted: false, files: 0 } }
   const s = sheet({ shown: clean })

@@ -1437,13 +1437,11 @@ def _preserve_checkout_state(
   a split index's companion is part of that same saved index, not optional.
   Naming each blob also keeps it reachable through Git garbage collection.
   Callers removing a whole worktree include every ignored path they displace.
-  A nested checkout with no commit that neither checkout writes into stays
-  where it is, uncopied (``_nested_left_in_place``).
+  A nested checkout with no commit cannot be snapshotted, so this raises
+  rather than leave it out.
   """
   ignored = sorted(set(_ignored_checkout_obstructions(repo, restoring)) | set(force_paths or []))
-  working = _working_tree_oid(
-    repo, current, force_paths=ignored, undisplaced_by=(current, restoring),
-  )
+  working = _working_tree_oid(repo, current, force_paths=ignored)
   work_ref = None
   if working != _commit_tree_oid(repo, current):
     snapshot = app_git._run(repo, "commit-tree", working, "-p", current,
@@ -3437,31 +3435,6 @@ def _carry_working_edits(repo: Path, local: str) -> _Carried:
   return _Carried(served=served, pre=pre, working=pre if pre != served else None)
 
 
-def _nested_left_in_place(repo: Path, index: Path, revs: tuple[str, ...]) -> list[str]:
-  """Untracked nested Git checkouts with no commit yet (Git cannot stage
-  one) that no checkout of ``revs`` writes into, so they stay where they
-  are; the preview leaves the same ones out (``source_status``).
-
-  A tracked path writes into one when it is the checkout's own path, lies
-  under it, or lies above it: a file ``box`` put back over ``box/nested/``
-  replaces the directory that holds it."""
-  listed = app_git._run_with_index(
-    repo, index, "ls-files", "--others", "--exclude-standard", "-z", "--",
-  ).stdout.split("\0")
-  nested = [
-    path for path in listed if path.endswith("/") and _git(
-      "rev-parse", "--verify", "--quiet", "HEAD^{commit}", repo=repo / path, check=False,
-    ).returncode
-  ]
-  tracked = {
-    path for rev in revs
-    for path in _git("ls-tree", "-r", "--name-only", "-z", rev, repo=repo).stdout.split("\0")
-  }
-  if any(_writes_into(tracked, checkout) for checkout in nested):
-    return []  # a checkout would write into one: it cannot be left out
-  return nested
-
-
 def _writes_into(tracked: set[str], checkout: str) -> bool:
   """Whether a tracked path is the nested checkout ``checkout`` (``dir/``),
   lies under it, or lies above it."""
@@ -3481,29 +3454,39 @@ def _nested_checkouts_in_the_way(repo: Path, target: str) -> list[str]:
   ]
 
 
-def _working_tree_oid(
-  repo: Path, base: str, *, force_paths: list[str] | None = None,
-  undisplaced_by: tuple[str, ...] = (),
-) -> str:
-  """Snapshot tracked and unignored files without changing the shared index.
+def _nested_checkouts_under(worktree: Path) -> list[str]:
+  """Every Git checkout inside ``worktree`` but its own, ignored or not, with
+  a commit or without: a directory holding a ``.git``. Removing ``worktree``
+  whole would delete each, its history and uncommitted files with it, and no
+  snapshot of ``worktree`` holds those (a commit is only a gitlink)."""
+  found = []
+  for top, dirs, files in os.walk(worktree):
+    here = Path(top)
+    if here != worktree and (".git" in dirs or ".git" in files):
+      found.append(f"{here.relative_to(worktree).as_posix()}/")
+      dirs.clear()
+    else:
+      dirs[:] = [name for name in dirs if name != ".git"]
+  return sorted(found)
 
-  With ``undisplaced_by``, a nested checkout with no commit that no checkout
-  of those revisions touches is left out rather than failing the snapshot
-  (``_nested_left_in_place``): nothing displaces it, so it needs no copy.
-  """
+
+def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
+  """Remove the resolver's copy (the update candidate worktree) whole, only
+  while no Git checkout is inside it (``_nested_checkouts_under``). With one,
+  nothing is removed and this returns False: the copy stays where it is."""
+  if worktree.is_dir() and (nested := _nested_checkouts_under(worktree)):
+    log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
+    return False
+  app_git.remove_overlay_worktree(repo, worktree)
+  return True
+
+
+def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
+  """Snapshot tracked and unignored files without changing the shared index."""
   with tempfile.TemporaryDirectory(prefix="mobius-platform-index-") as tmp:
     index = Path(tmp) / "index"
     app_git._run_with_index(repo, index, "-c", "core.sparseCheckout=false", "read-tree", base)
-    added = app_git._run_with_index(
-      repo, index, "-c", "core.sparseCheckout=false", "add", "-A", ".", check=False,
-    )
-    if added.returncode:
-      left = _nested_left_in_place(repo, index, undisplaced_by) if undisplaced_by else []
-      # Without any to leave out, this fails as the first did.
-      app_git._run_with_index(
-        repo, index, "-c", "core.sparseCheckout=false", "add", "-A", "--", ".",
-        *(f":(exclude,literal){path}" for path in left),
-      )
+    app_git._run_with_index(repo, index, "-c", "core.sparseCheckout=false", "add", "-A", ".")
     if force_paths:
       app_git._run_with_index(
         repo, index, "-c", "core.sparseCheckout=false", "add", "-f",
@@ -3658,7 +3641,7 @@ def _reconcile_pass(
     # Nothing here is actionable by a resolver, and any earlier flag belonged
     # to an attempt this pass already superseded: leave the served tree at PRE
     # with no stale conflict/rollback state to mislead the next status read.
-    app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+    _remove_resolver_copy(repo, _overlay_candidate_path(repo))
     CONFLICT_FLAG.unlink(missing_ok=True)
     ROLLED_BACK_FLAG.unlink(missing_ok=True)
     marked_pre, marked_tip = _read_reconcile_pre()
@@ -3745,7 +3728,7 @@ def _finalize_update(
     # latest replaced chain reachable for undo; main's reflog has older ones.
     _git("update-ref", _PRE_UPDATE_REF, pre, repo=repo)
   _activate_candidate(repo, local, pre, tip)
-  app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+  _remove_resolver_copy(repo, _overlay_candidate_path(repo))
 
   # A text-clean merge can fail at import or the candidate startup smoke. Roll it
   # back before accepting the update. Skip the probe when no served backend
@@ -4020,7 +4003,8 @@ def _park_net_conflict(
   local copies; the resolver starts there (``left``).
   """
   worktree = _overlay_candidate_path(repo)
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), source, repo=repo)
   paths = app_git.start_conflict_merge(
     worktree, merge_base=base, local_branch="HEAD", upstream_branch=right,
@@ -4136,7 +4120,8 @@ def _park_for_repair(
     return
   left = merged.local_oid
   worktree = _overlay_candidate_path(repo)
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
   _git("worktree", "add", "--detach", "-q", str(worktree), left, repo=repo)
   # Leave the clean merge open so the agent's staged answer is picked up by
   # the same continue step a conflict resolution uses.
@@ -5384,12 +5369,16 @@ def _revert_swap(repo: Path, record: PreparedUpdate, *, reason: str) -> None:
   # Snapshots are journaled by _keep_set_aside before they return, including
   # a resolver answer whose worktree may be removed before a process dies.
   if _replay_parked(record):
-    _set_aside_resolver_work(repo)
     flag = _read_conflict_flag() or {}
     worktree = Path(str(
       (flag.get("overlay") or {}).get("worktree") or _overlay_candidate_path(repo)
     ))
-    app_git.remove_overlay_worktree(repo, worktree)
+    # Its snapshot cannot hold a checkout inside it: stop, never delete one.
+    if worktree.is_dir() and _nested_checkouts_under(worktree):
+      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
+    _set_aside_resolver_work(repo, worktree)
+    if not _remove_resolver_copy(repo, worktree):
+      raise BootTransactionError("A Git checkout is inside the resolver's copy; recovery marker retained")
     CONFLICT_FLAG.unlink(missing_ok=True)
   _set_aside_unsaved_update_work(repo, local, record)
   _abort_interrupted(repo)
@@ -5829,6 +5818,13 @@ def _parked_worktree(repo: Path, parked: dict) -> Path:
   return Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
 
 
+def _refuse_checkout_in_resolver_copy(worktree: Path) -> None:
+  """Refuse, before anything is read or moved, to finish a parked merge whose
+  copy holds a Git checkout: finishing removes that copy whole."""
+  if worktree.is_dir() and _nested_checkouts_under(worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")
+
+
 def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
   """The parked net merge and its resolver's staged answer tree.
 
@@ -5845,6 +5841,7 @@ def _parked_answer(repo: Path) -> tuple[dict, dict, str]:
     or not (worktree / ".git").exists()
   ):
     raise PlatformUpdateError("The parked net merge is incomplete.")
+  _refuse_checkout_in_resolver_copy(worktree)
   return flag, parked, _resolved_tree(parked, worktree)
 
 
@@ -5891,7 +5888,7 @@ def _continue_parked_resolution(
       image_digest=parked.get("image_digest"), progress=progress,
     )
     keep_candidate()
-    app_git.remove_overlay_worktree(repo, worktree)
+    _remove_resolver_copy(repo, worktree)
     if flag.get("chat_id"):
       _atomic_write_text(_completed_resolver_path(repo), json.dumps({
         "target": target, "chat_id": flag["chat_id"],
@@ -6061,7 +6058,8 @@ def _drop_parked_resolution(repo: Path) -> None:
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
   worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-  app_git.remove_overlay_worktree(repo, worktree)
+  if not _remove_resolver_copy(repo, worktree):
+    raise PlatformUpdateError("resolver_nested_checkout")  # still parked
   CONFLICT_FLAG.unlink(missing_ok=True)
   _restore_working_edits(repo, _local_branch(repo))
   if parked.get("replay"):
@@ -6558,15 +6556,17 @@ def _index_file(repo: Path) -> tuple[bytes, int] | None:
     return None
 
 
-def _swap_index(repo: Path, expected: bytes | None) -> bool:
+def _swap_index(repo: Path, expected: str | None) -> bool:
   """Replace the shared index with the prepared file (``_prepare_lock``),
-  bytes and time, only while it still holds exactly ``expected``; False
-  changes nothing. Git's lock is held for the replacement alone."""
+  bytes and time, only while it still holds exactly the bytes whose SHA-256
+  is ``expected`` (None: no index), checked under Git's lock, which no Git
+  writer can complete a stage past; False changes nothing. The lock is held
+  for the replacement alone."""
   index, _lock, _staged = _index_files(repo)
   lock = _take_index_lock(repo)
   replaced = False
   try:
-    if (_index_file(repo) or (None,))[0] != expected:
+    if _file_sha256(index) != expected:
       return False
     os.replace(lock, index)
     replaced = True
@@ -6610,9 +6610,12 @@ def _settle_capture(repo: Path, local: str, journal: dict) -> None:
   swapped in is carried, as when capture returns: its journal becomes that
   plain one, recovered as any carried checkout. Any other capture is
   undone: the branch moves back; it never touched the index. A give-back
-  is finished: the owner's index goes back from the private file, proven
-  by its bytes, and the branch moves back. Any other lock is another
-  writer's: it stays, and boot stops when it needs it.
+  is finished as the give-back itself runs: the branch moves back, the
+  journal says ``ref_moved`` before Git's lock is taken, and the owner's
+  index goes back from the private file, proven by its bytes, only while
+  the index is still the one the journal recorded (``_swap_index``); a
+  stage completed meanwhile is kept and boot stops. Any other lock is
+  another writer's: it stays, and boot stops when it needs it.
   """
   record = journal["capture"]
   carried, served, phase = journal["pre"], record["served"], record["phase"]
@@ -6634,7 +6637,17 @@ def _settle_capture(repo: Path, local: str, journal: dict) -> None:
   if record["action"] == "give_back" and current == record["replaces"] != record["sha256"]:
     if lock.exists() or _file_sha256(staged) != record["sha256"]:
       raise BootTransactionError("Interrupted give-back cannot swap its index; marker retained")
-    _swap_index(repo, _index_file(repo)[0])
+    # As the give-back itself: the branch back first, then ``ref_moved``
+    # journaled before the lock is taken, so a boot that dies holding it
+    # leaves a lock the next boot proves is its own and removes.
+    if tip == carried:
+      _git("update-ref", f"refs/heads/{local}", served, carried, repo=repo)
+      tip = served
+    if phase != "ref_moved":
+      _write_reconcile_pre(carried, capture={**record, "phase": "ref_moved"})
+    if not _swap_index(repo, record["replaces"]):
+      # A stage completed since the index was checked: it is kept.
+      raise BootTransactionError("Interrupted give-back's index changed meanwhile; marker retained")
   if tip == carried:
     _git("update-ref", f"refs/heads/{local}", served, carried, repo=repo)
   staged.unlink(missing_ok=True)
@@ -6733,11 +6746,13 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
   read, or refuse before anything moves.
 
   Refused while Git itself owns the checkout (``_sequencer_in_progress``).
-  The tree is ``source_status.working_tree_snapshot``'s, with its rules:
-  ignored files and nested checkouts it leaves out stay where they are.
-  ``tree``, when given, is the one the owner read; any other is
-  ``version_changed``. A staged version that tree would not keep is refused
-  too (``_staged_outside``). All of that is read under Git's index lock.
+  The tree is ``source_status.working_tree_snapshot``'s; ignored files stay
+  where they are. A nested checkout with no commit, which that snapshot can
+  only leave out and no saved set could hold, is refused
+  (``local_changes_nested_checkout``) before anything moves. ``tree``,
+  when given, is the one the owner read; any other is ``version_changed``.
+  A staged version that tree would not keep is refused too
+  (``_staged_outside``). All of that is read under Git's index lock.
   Only then, with the lock released, is ``local`` moved, compare-and-swap,
   to the transient ``working-tree`` commit ``_restore_working_edits`` and
   boot recovery unwind; the snapshot's own index then replaces the shared
@@ -6760,6 +6775,10 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
     ) as snapshot:
       if snapshot is None:
         raise PlatformUpdateError("local_changes_unreadable")
+      if snapshot.left_out:
+        # Git cannot save a nested checkout with no commit, and nothing
+        # carries it past this point: refused before anything moves.
+        raise PlatformUpdateError("local_changes_nested_checkout")
       if tree is not None and snapshot.tree != tree:
         raise PlatformUpdateError("version_changed")
       if _staged_outside(repo, served, snapshot.tree, original and original[0]):
@@ -6781,7 +6800,7 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
     _write_reconcile_pre(pre, capture=record)
     _git("update-ref", f"refs/heads/{local}", pre, served, repo=repo)
     _write_reconcile_pre(pre, capture={**record, "phase": "ref_moved"})
-    if not _swap_index(repo, original and original[0]):
+    if not _swap_index(repo, record["replaces"]):
       raise PlatformUpdateError("local_changes_busy")  # staged meanwhile
   except BaseException:
     if _rev(repo, local) == pre:
@@ -6835,7 +6854,7 @@ def _give_back(repo: Path, local: str, capture: _Capture) -> None:
       _write_reconcile_pre(carried.pre, capture={**record, "phase": "ref_moved"})
       # Staged meanwhile, the newer index stays: it holds every carried file.
       with contextlib.suppress(PlatformUpdateError):
-        _swap_index(repo, shared[0])
+        _swap_index(repo, record["replaces"])
     staged.unlink(missing_ok=True)
     _clear_reconcile_pre()
     if moved:
@@ -6924,7 +6943,7 @@ def _settle_failed_transition(repo: Path, pre: str) -> bool:
   served tree is provably back at ``pre``. False leaves it for boot recovery,
   as a failed update pass does (``_reconcile_pass``)."""
   _abort_interrupted(repo)
-  app_git.remove_overlay_worktree(repo, _overlay_candidate_path(repo))
+  _remove_resolver_copy(repo, _overlay_candidate_path(repo))
   marked_pre, marked_tip = _read_reconcile_pre()
   if marked_pre == pre and (
     marked_tip is None or _checkout_matches_transition_target(repo, pre, marked_tip)
@@ -6947,7 +6966,8 @@ def return_to_release(
   so it gets the startup check, the frontend rebuild and the rollback of an
   update; a failure before the new checkout is proven puts the branch and
   the index file back exactly, keeps every file, and drops the saved ref
-  again. Ignored files and nested checkouts with no commit stay.
+  again. Ignored files stay. A nested checkout with no commit is refused
+  first (``_capture_working_tree``).
 
   It never installs anything newer: Update offers that afterwards. On Stable
   it is refused while the running code is newer than the newest release,
@@ -8552,6 +8572,7 @@ def _finish_overlay_operation_sync(
         # It already ended and cleared its park (a lost reply): report it.
         return latest
       raise PlatformUpdateError("No parked net-tree platform resolution.")
+    _refuse_checkout_in_resolver_copy(_parked_worktree(repo, parked))
     candidate = _candidate_state(_parked_worktree(repo, parked))
     flag, parked, answer = _parked_answer(repo)
     if parked.get("target") != target_sha:

@@ -10,6 +10,7 @@ Delete change nothing else.
 """
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -21,7 +22,8 @@ import pytest
 from app import platform_update as pu, platform_version
 from .test_platform_channel import published  # noqa: F401 (fixture)
 from .test_platform_update import (  # noqa: F401 (fixtures)
-  _MAIN_PY, _advance_origin, _checkout_state, _git, _local_commit, clone_env,
+  _MAIN_PY, _advance_origin, _boot_image, _bound_late_conflict, _checkout_state, _git,
+  _local_commit, clone_env,
 )
 
 
@@ -846,52 +848,123 @@ def test_return_after_a_rewrite_in_the_index_tick_saves_what_the_preview_showed(
 
 def _nested_checkout(platform) -> dict:
   """A nested Git checkout with no commit yet, which Git cannot stage."""
-  nested = platform / "experiments"
-  nested.mkdir()
-  _git(nested, "init", "-q")
-  (nested / "idea.txt").write_text("not committed yet\n")
-  return _nested_files(platform)
+  return _make_checkout(platform / "experiments", committed=False)
 
 
 def _nested_files(platform) -> dict:
-  nested = platform / "experiments"
-  return {str(p.relative_to(nested)): p.read_bytes() for p in sorted(nested.rglob("*")) if p.is_file()}
+  return _all_files(platform / "experiments")
 
 
-def test_return_and_restore_leave_a_nested_checkout_the_preview_left_out(clone_env, published):
-  _origin, platform = clone_env
-  _owner_work(platform)
-  nested = _nested_checkout(platform)
-  work = _files(platform)
-  local = platform_version.version_view(platform)["local"]
-  assert local["left_out"] == ["experiments/"]
-
-  name = _return(platform)["saved"]
-
-  assert _tree(platform, _saved(platform)[name]) == local["tree_sha"]
-  assert _nested_files(platform) == nested
-  assert pu.restore_saved_changes(name, platform)["state"] == "restored"
-  assert _files(platform) == work
-  assert _nested_files(platform) == nested
-
-
-def test_finishing_a_parked_restore_leaves_a_nested_checkout_in_place(clone_env, published):
+@pytest.mark.parametrize("action", ["return", "restore", "finish"])
+def test_a_nested_checkout_with_no_commit_is_refused_before_anything_moves(clone_env, published, action):
+  """Git cannot save a nested checkout with no commit, so Return, Restore
+  and Finish restore refuse while one is in the checkout, before any
+  capture, ref, index or file changes. The preview names it, and Settings
+  shows the same refusal instead of offering Return."""
   origin, platform = clone_env
-  name, served = _parked(origin, platform)
-  saved = _saved(platform)
+  if action == "finish":
+    _parked(origin, platform)
+    worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+    (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+    _git(worktree, "add", "backend/app/main.py")
+  else:
+    if action == "restore":
+      _local_commit(platform, edits={"saved.txt": "saved\n"}, msg="saved work")
+      name = _return(platform)["saved"]
+    _owner_work(platform)
   nested = _nested_checkout(platform)
-  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
-  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
-  _git(worktree, "add", "backend/app/main.py")
+  view = platform_version.version_view(platform)
+  assert view["local"]["left_out"] == ["experiments/"]
+  exact, saved = _exact(platform), _saved(platform)
 
-  assert pu.continue_platform_overlay_update(platform) == "updated"
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_nested_checkout$"):
+    if action == "return":
+      _return(platform, view)
+    elif action == "restore":
+      pu.restore_saved_changes(name, platform)
+    else:
+      pu.continue_platform_overlay_update(platform)
 
+  assert _exact(platform) == exact
   assert _nested_files(platform) == nested
-  assert "LINE_A = 'BOTH'" in (platform / "backend/app/main.py").read_text()
-  assert (platform / "notes.txt").read_text() == "saved draft\n"
-  assert (platform / "live.txt").read_text() == "live before the restore\n"
   assert _saved(platform) == saved
-  assert not pu.CONFLICT_FLAG.exists() and not pu.RECONCILE_PRE_FLAG.exists()
+  assert _index_files(platform) == ["index"]
+  if action == "finish":
+    assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+  else:
+    assert not pu.RECONCILE_PRE_FLAG.exists()
+
+
+def _make_checkout(path, committed: bool) -> dict:
+  """A Git checkout at ``path``, with or without a commit, and every file in
+  it, its own Git directory included."""
+  path.mkdir(parents=True)
+  _git(path, "init", "-q")
+  (path / "idea.txt").write_text("not committed yet\n")
+  if committed:
+    _git(path, "add", "idea.txt")
+    _git(path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "idea")
+    (path / "idea.txt").write_text("edited, not committed\n")
+  return _all_files(path)
+
+
+def _all_files(path) -> dict:
+  return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("place", ["experiments", "frontend/dist/experiments"], ids=["beside the source", "ignored"])
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+@pytest.mark.parametrize("action", ["cancel", "finish"])
+def test_a_nested_checkout_in_the_resolver_copy_is_never_removed_with_it(
+  clone_env, published, action, committed, place,
+):
+  """Removing the resolver's copy whole would delete a checkout made inside
+  it while the restore waits, its history and uncommitted files with it,
+  and no snapshot holds those. Cancel and Finish refuse and leave it all."""
+  origin, platform = clone_env
+  _parked(origin, platform)
+  saved = _saved(platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  if action == "finish":
+    (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+    _git(worktree, "add", "backend/app/main.py")
+  kept = _make_checkout(worktree / place, committed)
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
+    if action == "cancel":
+      pu.cancel_unfinished_update(platform)
+    else:
+      pu.continue_platform_overlay_update(platform)
+
+  assert _all_files(worktree / place) == kept
+  assert _exact(platform) == exact
+  assert _saved(platform) == saved
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
+def test_an_image_revert_stops_rather_than_remove_a_nested_checkout_in_the_resolver(
+  clone_env, tmp_path, committed,
+):
+  """Boot's revert of an image that failed its startup check removes the
+  late-edit resolver's copy. A checkout made inside that copy is never
+  removed with it: boot stops, journal kept, until it is moved out."""
+  origin, platform = clone_env
+  record, resolver = _bound_late_conflict(platform, origin, uncommitted=False)
+  kept = _make_checkout(resolver / "experiments", committed)
+  _boot_image(record["snapshot"])
+
+  with pytest.raises(pu.BootTransactionError):
+    pu.settle_prepared_update_for_this_image(platform)
+
+  assert _all_files(resolver / "experiments") == kept
+  assert pu.CONFLICT_FLAG.exists() and pu.RECONCILE_PRE_FLAG.exists()
+  # Moved out of the copy, the next boot finishes the revert.
+  shutil.move(resolver / "experiments", tmp_path / "experiments")
+  assert pu.settle_prepared_update_for_this_image(platform) == "reverted"
+  assert not resolver.exists()
+  assert _all_files(tmp_path / "experiments") == kept
 
 
 def test_finishing_a_parked_restore_on_a_detached_head_never_moves_main(clone_env, published):
@@ -954,12 +1027,14 @@ def test_the_restore_preview_counts_uncommitted_edits_as_restore_does(clone_env,
 
 # ── Boot recovery finishes whatever Return left ───────────────────────────
 
-def test_boot_recovers_an_interrupted_return_beside_a_nested_checkout(clone_env, published, monkeypatch):
-  """The nested checkout the preview leaves out stays out of recovery too,
-  so the restart Return asks for can put the previous checkout back."""
+def test_boot_stops_rather_than_lose_a_nested_checkout_made_after_a_return_stopped(
+  clone_env, published, monkeypatch, tmp_path,
+):
+  """Return refuses while a nested checkout with no commit is there, but one
+  can appear after Return stopped. Boot recovery cannot save it, so it stops,
+  journal and saved set kept, and recovers once it is moved out."""
   _origin, platform = clone_env
   _owner_work(platform)
-  nested = _nested_checkout(platform)
   served = _head(platform)
   work = _files(platform)
   with monkeypatch.context() as mp:
@@ -967,13 +1042,19 @@ def test_boot_recovers_an_interrupted_return_beside_a_nested_checkout(clone_env,
     with pytest.raises(pu.PlatformUpdateError, match="^return_incomplete$"):
       _return(platform)
   [(name, commit)] = pu._saved_refs(platform)
-  assert pu.RECONCILE_PRE_FLAG.exists()
+  journal = pu.RECONCILE_PRE_FLAG.read_bytes()
+  nested = _nested_checkout(platform)
 
+  with pytest.raises(Exception):
+    pu.boot_guard_clean_served_tree(platform)
+
+  assert pu.RECONCILE_PRE_FLAG.read_bytes() == journal
+  assert _nested_files(platform) == nested
+  assert _saved(platform) == {name: commit}
+  shutil.move(platform / "experiments", tmp_path / "experiments")
   pu.boot_guard_clean_served_tree(platform)
-
   assert not pu.RECONCILE_PRE_FLAG.exists()
   assert _head(platform) == served and _files(platform) == work
-  assert _nested_files(platform) == nested
   assert _saved(platform) == {name: commit}
 
 
@@ -1218,14 +1299,14 @@ def _index_files(platform) -> list[str]:
   return sorted(p.name for p in (platform / ".git").iterdir() if p.name.startswith("index"))
 
 
-def _die_during(platform, view, arrange) -> None:
-  """Run Return in a forked process that ``arrange`` kills with exit 17 at
+def _die_in_child(run, arrange) -> None:
+  """Run ``run`` in a forked process that ``arrange`` kills with exit 17 at
   one exact point: a real death, so no cleanup of the dying process runs."""
   child = os.fork()
   if child == 0:
     try:
       arrange()
-      _return(platform, view)
+      run()
     finally:
       os._exit(1)
   deadline = time.monotonic() + 120
@@ -1233,9 +1314,14 @@ def _die_during(platform, view, arrange) -> None:
     if time.monotonic() > deadline:
       os.kill(child, 9)
       os.waitpid(child, 0)
-      pytest.fail("the Return process neither died nor finished")
+      pytest.fail("the process neither died nor finished")
     time.sleep(0.05)
   assert os.waitstatus_to_exitcode(ended[1]) == 17
+
+
+def _die_during(platform, view, arrange) -> None:
+  """Return, dying where ``arrange`` says."""
+  _die_in_child(lambda: _return(platform, view), arrange)
 
 
 def _kill_on_git(served, *, before: bool, giving_back: bool = False):
@@ -1398,3 +1484,85 @@ def test_boot_never_removes_an_index_lock_it_did_not_create(clone_env, published
     pu.boot_guard_clean_served_tree(platform)
     assert _exact(platform) == exact
   assert lock.read_bytes() == FOREIGN_LOCK
+
+
+# ── Boot's own give-back: compare-and-swap, and safe to die in ──────────────
+
+GIVE_BACK_DEATHS = ("giving back, before the branch moves back", "giving back, after the branch moved back")
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+@pytest.mark.parametrize("point", GIVE_BACK_DEATHS)
+def test_boot_that_dies_inside_its_own_give_back_is_settled_by_the_next(clone_env, published, point):
+  """A give-back dies before it records the branch move; boot then dies
+  holding the index lock it took to put the owner's index back. The next
+  boot proves that lock is its own (journaled phase and the lock's bytes),
+  removes it and puts back exactly what the owner had."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  view = platform_version.version_view(platform)
+  exact = _exact(platform)
+
+  _die_during(platform, view, CAPTURE_DEATHS[point](platform, served))
+  _die_in_child(
+    lambda: pu.boot_guard_clean_served_tree(platform),
+    _kill_on_index_rename(platform, nth=1, after=False),
+  )
+  assert (platform / ".git/index.lock").exists()  # boot died holding it
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert _exact(platform) == exact
+  assert _index_files(platform) == ["index"]
+
+
+def _stage_at_boot_s_last_index_read(platform, monkeypatch, rel: str, staged: str, on_disk: str):
+  """A Git writer completes a stage right after boot checked the index:
+  at boot's next read of the index or its lock, whichever comes first. The
+  staged version differs from the file on disk."""
+  done = []
+
+  def stage():
+    if not done:
+      done.append(1)
+      (platform / rel).write_text(staged)
+      _git(platform, "add", rel)
+      (platform / rel).write_text(on_disk)
+
+  for name in ("_index_file", "_take_index_lock"):
+    real = getattr(pu, name)
+    monkeypatch.setattr(pu, name, lambda *a, _real=real, **k: (stage(), _real(*a, **k))[1])
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_boot_never_puts_an_older_index_over_a_stage_made_while_it_gave_back(
+  clone_env, published, monkeypatch,
+):
+  """Boot's give-back swaps the owner's index in only while the index holds
+  exactly the one its journal recorded, checked under Git's lock. A stage
+  completed between boot's check and the swap is kept: boot stops, journal
+  kept, and the next boot settles around it."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  view = platform_version.version_view(platform)
+  _die_during(platform, view, CAPTURE_DEATHS["giving back, before the branch moves back"](platform, served))
+  files = _files(platform)
+  rel = "backend/app/foo.py"
+  staged, on_disk = "VALUE = 'staged while boot ran'\n", files[rel][2].decode()
+
+  with monkeypatch.context() as mp:
+    _stage_at_boot_s_last_index_read(platform, mp, rel, staged, on_disk)
+    with pytest.raises(pu.BootTransactionError):
+      pu.boot_guard_clean_served_tree(platform)
+
+  assert pu.RECONCILE_PRE_FLAG.exists()
+  assert _git(platform, "show", f":{rel}").stdout == staged
+  assert _files(platform) == files
+  assert not (platform / ".git/index.lock").exists()
+  pu.boot_guard_clean_served_tree(platform)
+  assert not pu.RECONCILE_PRE_FLAG.exists()
+  assert _head(platform) == served
+  assert _git(platform, "show", f":{rel}").stdout == staged
+  assert _files(platform) == files
+  assert _index_files(platform) == ["index"]

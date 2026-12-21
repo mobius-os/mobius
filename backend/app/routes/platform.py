@@ -145,6 +145,15 @@ _PLAN_ERROR_MESSAGES = {
     "saved changes can't keep. Ask an agent to commit or unstage it, then "
     "try again; nothing was changed."
   ),
+  "local_changes_nested_checkout": (
+    "A Git folder inside Möbius has no commits yet, so it can't be saved. "
+    "Commit or remove it, then try again; nothing was changed."
+  ),
+  "resolver_nested_checkout": (
+    "A Git folder was made inside the copy where the conflict is resolved, "
+    "and finishing or cancelling would delete that copy. Move the folder out, "
+    "then try again; nothing was changed."
+  ),
   "local_changes_unreadable": (
     "Möbius could not read its local changes. Try again; nothing was changed."
   ),
