@@ -12,7 +12,7 @@ import ImageLightbox from './ImageLightbox.jsx'
 import PanePortal from '../../ui/PanePortal.jsx'
 import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFileDownload.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
-import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
+import '../../../lib/softKeyboard.js'
 import { saveBlobAs } from '../../../lib/saveFile.js'
 import { isPlainLeftClick } from '../internalLink.js'
 import '../lightbox.css'
@@ -293,19 +293,7 @@ export function ExpandableImage({
   // not a layout transport. This value is available on the first render, before
   // token resolution or image bytes, so decode can never resize the frame.
   const dims = imageDimensionsForHref(rawSrc, mediaDimensions)
-  const viewportClientHeight = dims
-    ? ((typeof window !== 'undefined'
-      && (window.visualViewport?.height || window.innerHeight)) || 800)
-    : 0
-  const viewportH = dims && typeof document !== 'undefined'
-    ? clientLengthToLayout(
-      viewportClientHeight,
-      captureLayoutSpace(document.documentElement),
-    )
-    : viewportClientHeight
-  const imageVars = dims
-    ? imageVarsFromDims(dims.width, dims.height, viewportH)
-    : null
+  const imageVars = dims ? imageVarsFromDims(dims.width, dims.height) : null
   // Only an explicit server verdict is an error. A path the map does not
   // mention keeps the default frame until a fresher response sizes it.
   const dimensionError = !!mediaChatId
