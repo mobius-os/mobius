@@ -289,6 +289,34 @@ def test_a_spent_ticket_is_refused_before_the_guests_login_is_touched(client, db
   assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json={}).status_code == 403
 
 
+def test_a_refused_request_still_uses_one_of_the_tickets_requests(client, db, monkeypatch):
+  sent = _sent_bodies(monkeypatch)
+  _grant_row, secret = _grant(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  def used():
+    db.expire_all()
+    row = db.get(models.AgentRelayTicket, ticket)
+    return row.requests, row.tokens_used
+
+  url = f"/api/agent-relay/{ticket}/v1/messages"
+  # A body that is not JSON, one the guest refuses, and an endpoint that is not
+  # relayed are each counted as on the base, and cost no tokens.
+  assert client.post(url, content=b"not json").status_code == 400
+  assert client.post(url, json={"model": "claude-sonnet-4-6", "max_tokens": "many"}).status_code == 400
+  assert client.post(f"/api/agent-relay/{ticket}/v1/nothing", json={}).status_code == 404
+  assert used() == (3, 0)
+
+  # So is a request whose provider login cannot be prepared.
+  async def no_login(*_args, **_kwargs):
+    raise agent_gateway.GatewayError(503, "Claude is not connected or its login has expired.")
+
+  monkeypatch.setattr(agent_gateway, "provider_upstream", no_login)
+  assert client.post(url, json={"model": "claude-sonnet-4-6", "max_tokens": 5}).status_code == 503
+  assert used() == (4, 0)
+  assert sent == []
+
+
 def test_a_ticket_stops_relaying_once_its_token_budget_is_used(client, db, monkeypatch):
   sent = _sent_bodies(monkeypatch)
   monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 3 * 1000 + 100)
@@ -305,33 +333,147 @@ def test_a_ticket_stops_relaying_once_its_token_budget_is_used(client, db, monke
   assert len(sent) == 3
 
 
-def test_a_request_is_confined_by_the_wire_it_speaks():
+def _confine(provider, path, body, **kwargs):
   import json
 
-  def confine(provider, path, body):
-    out, tokens = agent_relay_limits.confine_request(
-      provider, path, json.dumps(body).encode(), data_dir="/nonexistent",
-    )
-    return json.loads(out), tokens
+  out, tokens = agent_relay_limits.confine_request(
+    provider, path, json.dumps(body).encode(), data_dir="/nonexistent", **kwargs,
+  )
+  return json.loads(out), tokens
 
+
+def test_a_request_is_confined_by_the_wire_it_speaks():
   ceiling = agent_relay_limits.MAX_OUTPUT_TOKENS
-  # Codex asks for no output limit: it is counted at the ceiling, not rewritten.
-  body, tokens = confine("codex", "v1/responses", {"model": "gpt-5.5", "input": []})
-  assert "max_output_tokens" not in body and tokens >= ceiling
-  body, _ = confine("codex", "v1/responses", {"model": "gpt-5.5", "max_output_tokens": 10**7})
+  body, _ = _confine("codex", "v1/responses", {"model": "gpt-5.5", "max_output_tokens": 10**7})
   assert body["max_output_tokens"] == ceiling
+  # An honest limit under the ceiling goes on unchanged.
+  body, _ = _confine("codex", "v1/responses", {"model": "gpt-5.5", "max_output_tokens": 4096})
+  assert body["max_output_tokens"] == 4096
   # Counting tokens generates nothing.
-  _, tokens = confine("claude", "v1/messages/count_tokens", {"model": "claude-sonnet-4-6", "messages": []})
-  assert tokens < 100
+  body, tokens = _confine("claude", "v1/messages/count_tokens", {"model": "claude-sonnet-4-6", "messages": []})
+  assert tokens < 100 and "max_tokens" not in body
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    _confine("claude", "v1/messages", {"max_tokens": True})
+  assert refused.value.status == 400
+
+
+@pytest.mark.parametrize("provider, path, field", [
+  ("codex", "v1/responses", "max_output_tokens"),
+  ("claude", "v1/messages", "max_tokens"),
+])
+@pytest.mark.parametrize("asked", ["omitted", "null", "too large"])
+def test_a_missing_or_excessive_output_limit_is_sent_on_as_the_ceiling(provider, path, field, asked):
+  request = {"model": "gpt-5.5" if provider == "codex" else "claude-sonnet-4-6", "input": []}
+  if asked != "omitted":
+    request[field] = None if asked == "null" else 10**7
+
+  body, tokens = _confine(provider, path, request)
+
+  assert body[field] == agent_relay_limits.MAX_OUTPUT_TOKENS
+  assert tokens >= agent_relay_limits.MAX_OUTPUT_TOKENS
+
+
+def test_where_the_provider_takes_no_output_limit_the_models_own_maximum_is_reserved():
+  body, tokens = _confine("codex", "v1/responses", {"model": "gpt-5.5", "input": []}, output_limit=False)
+  assert "max_output_tokens" not in body
+  assert tokens >= agent_relay_limits.UNCAPPED_OUTPUT_TOKENS
+
+
+def test_the_chatgpt_login_upstream_is_the_one_that_takes_no_output_limit(tmp_path):
+  import asyncio
+  import base64
+  import json
+  import time
+
+  auth = tmp_path / "cli-auth" / "codex"
+  auth.mkdir(parents=True)
+  claims = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + 3600}).encode()).decode()
+  (auth / "auth.json").write_text(json.dumps({"tokens": {"access_token": f"x.{claims}.y"}}))
+  upstream = asyncio.run(agent_gateway.provider_upstream("codex", "v1/responses", "", {}, data_dir=str(tmp_path)))
+  assert upstream.takes_output_limit is False
+  (auth / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-test"}))
+  upstream = asyncio.run(agent_gateway.provider_upstream("codex", "v1/responses", "", {}, data_dir=str(tmp_path)))
+  assert upstream.takes_output_limit is True
+
+
+def test_the_provider_bound_request_carries_the_ceiling_when_the_caller_names_none(client, db, monkeypatch):
+  sent = _sent_bodies(monkeypatch)
+  _grant_row, secret = _grant(db)
+  ticket = _ask_ticket(client, secret).json()["ticket"]
+
+  for limit in ({}, {"max_tokens": None}, {"max_tokens": 10**7}, {"max_tokens": 1234}):
+    request = {"model": "claude-sonnet-4-6", "messages": [], **limit}
+    assert client.post(f"/api/agent-relay/{ticket}/v1/messages", json=request).status_code == 200
+
+  assert [body["max_tokens"] for body in sent] == [agent_relay_limits.MAX_OUTPUT_TOKENS] * 3 + [1234]
+
+
+def test_provider_web_search_reserves_a_call_for_each_search_it_may_make():
+  search = {"type": "web_search_20250305", "name": "web_search"}
+
+  def ask(tool=None, limit=1000):
+    request = {"model": "claude-sonnet-4-6", "max_tokens": limit, "messages": []}
+    return _confine("claude", "v1/messages", {**request, **({"tools": [tool]} if tool else {})})
+
+  plain = ask()[1]
+  body, tokens = ask({**search, "max_uses": 3})
+  assert body["tools"][0]["max_uses"] == 3 and plain + 3 * 1000 <= tokens < plain + 3 * 1000 + 200
+  # No bound is given one, so the reservation covers what can really run.
+  body, tokens = ask(search)
+  assert body["tools"][0]["max_uses"] == agent_relay_limits.DEFAULT_SEARCHES
+  assert plain + agent_relay_limits.DEFAULT_SEARCHES * 1000 <= tokens < plain + agent_relay_limits.DEFAULT_SEARCHES * 1000 + 200
+  body, _ = ask({**search, "max_uses": 10**6})
+  assert body["tools"][0]["max_uses"] == agent_relay_limits.MAX_SEARCHES
+  body, _ = ask({**search, "max_uses": None})
+  assert body["tools"][0]["max_uses"] == agent_relay_limits.DEFAULT_SEARCHES
+  # An agent's own tools are not searches, and counting tokens makes none.
+  custom = {"name": "lookup", "input_schema": {"type": "object"}}
+  body, tokens = ask(custom)
+  assert body["tools"] == [custom] and tokens < plain + 100
+  _, counted = _confine("claude", "v1/messages/count_tokens", {"model": "claude-sonnet-4-6", "tools": [search]})
+  assert counted < 200
+
+
+def _pdf(pages: int, filler: int = 0) -> str:
+  import base64
+
+  body = b"%%PDF-1.4\n1 0 obj << /Type /Pages /Count %d >> endobj\n" % pages
+  body += b"".join(b"%d 0 obj << /Type /Page >> endobj\n" % (n + 2) for n in range(pages))
+  return base64.b64encode(body + b"\0" * filler).decode()
+
+
+def _message_with(block):
+  return {"model": "claude-sonnet-4-6", "max_tokens": 10, "messages": [{"role": "user", "content": [block]}]}
+
+
+def test_media_is_reserved_for_what_it_costs_the_provider(monkeypatch):
+  per_image, per_page = agent_relay_limits.MEDIA_TOKENS, agent_relay_limits.PDF_PAGE_TOKENS
+  empty = _confine("claude", "v1/messages", _message_with({"type": "text", "text": ""}))[1]
+
+  def cost(block):
+    return _confine("claude", "v1/messages", _message_with(block))[1] - empty
+
   # A screenshot sent again with every request costs its tokens, not its bytes.
   screenshot = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 4_000_000}}
-  _, tokens = confine("claude", "v1/messages", {
-    "model": "claude-sonnet-4-6", "max_tokens": 10, "messages": [{"role": "user", "content": [screenshot]}],
+  assert per_image <= cost(screenshot) < per_image + 500
+  # A document costs a page's text and image for each of its pages (the
+  # ``/Pages`` tree node is not one), and 12 pages are not a flat 2,000.
+  pdf = lambda data: {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+  assert 12 * per_page <= cost(pdf(_pdf(12))) < 12 * per_page + 500
+  # Pages hidden in compressed streams are still bounded by the file's size.
+  assert cost(pdf(_pdf(1, filler=2_000_000))) >= 100 * per_page
+  # Other files are counted by size as text, not as one flat item.
+  text = {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": "QUJD" * 100_000}}
+  assert cost(text) >= 300_000 // agent_relay_limits.BYTES_PER_TOKEN
+  # Responses carries the same files as data: values.
+  data_uri = "data:application/pdf;base64," + _pdf(7)
+  _, tokens = _confine("codex", "v1/responses", {
+    "model": "gpt-5.5", "max_output_tokens": 10, "input": [{"content": [{"type": "input_file", "file_data": data_uri}]}],
   })
-  assert tokens < 10 + 2 * agent_relay_limits.MEDIA_TOKENS
-  with pytest.raises(agent_gateway.GatewayError) as refused:
-    confine("claude", "v1/messages", {"max_tokens": True})
-  assert refused.value.status == 400
+  assert 7 * per_page <= tokens < 7 * per_page + 600
+  # No document is reserved past the pages the provider takes.
+  monkeypatch.setattr(agent_relay_limits, "MAX_PDF_PAGES", 3)
+  assert cost(pdf(_pdf(12))) < 3 * per_page + 500
 
 
 def test_a_model_the_guest_cannot_use_falls_back_to_their_default_or_is_refused(monkeypatch):
@@ -359,10 +501,10 @@ def test_concurrent_requests_cannot_both_spend_the_last_of_a_ticket_budget(db, m
   monkeypatch.setattr(agent_relay, "TICKET_MAX_TOKENS", 100)
   # Two requests that each passed an earlier look at the same row.
   other = db.get(models.AgentRelayTicket, row.id)
-  assert agent_relay.ticket_allows(db, row, 60) is True
-  assert agent_relay.ticket_allows(db, other, 60) is False
+  assert agent_relay.ticket_spends(db, row, 60) is True
+  assert agent_relay.ticket_spends(db, other, 60) is False
   db.expire_all()
-  assert (db.get(models.AgentRelayTicket, row.id).requests, db.get(models.AgentRelayTicket, row.id).tokens_used) == (1, 60)
+  assert db.get(models.AgentRelayTicket, row.id).tokens_used == 60
 
 
 def test_tickets_from_before_the_token_budget_gain_the_count_on_upgrade(tmp_path):

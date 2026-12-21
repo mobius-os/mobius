@@ -81,6 +81,10 @@ class Upstream:
   # TLS server name (``federation_transport.pin_request``).
   host_header: str | None = None
   sni_hostname: str | None = None
+  # Whether the provider takes an output limit on this request. The ChatGPT
+  # login's Codex backend does not take ``max_output_tokens``, so a relay
+  # cannot cap output there and must reserve for the model's own maximum.
+  takes_output_limit: bool = True
 
   @property
   def pinned(self) -> bool:
@@ -106,9 +110,14 @@ def endpoint(key: AgentKey, path: str) -> str:
   return path
 
 
+def is_provider_web(tool: dict) -> bool:
+  """Whether this tool is the provider's own web search."""
+  return str(tool.get("type") or "").startswith(_PROVIDER_WEB)
+
+
 def _keep(tool: dict, web: bool) -> bool:
   kind = str(tool.get("type") or "")
-  if kind.startswith(_PROVIDER_WEB):
+  if is_provider_web(tool):
     return web
   environment = tool.get("environment")
   local = isinstance(environment, dict) and environment.get("type") == "local"
@@ -295,6 +304,7 @@ async def provider_upstream(
     return Upstream(
       f"https://chatgpt.com/backend-api/codex/{path.removeprefix('v1/')}{suffix}",
       out,
+      takes_output_limit=False,
     )
   if (
     isinstance(auth, dict) and auth.get("OPENAI_API_KEY") and path not in WEB_ENDPOINTS

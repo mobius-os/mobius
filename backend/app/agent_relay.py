@@ -278,30 +278,33 @@ def ticket(db: Session, ticket_id: str) -> models.AgentRelayTicket | None:
   return db.get(models.AgentRelayTicket, ticket_id)
 
 
-def ticket_open(row: models.AgentRelayTicket) -> bool:
-  """Whether this ticket could still carry a request, without counting one:
-  a cheap look before the body is read or the guest's login is prepared."""
-  return (
-    row.expires_at > now_naive_utc()
-    and row.requests < TICKET_MAX_REQUESTS
-    and row.tokens_used < TICKET_MAX_TOKENS
-  )
-
-
-def ticket_allows(db: Session, row: models.AgentRelayTicket, tokens: int = 0) -> bool:
-  """Whether this ticket may carry one more model request of ``tokens``,
-  counting it. One statement checks and counts, so requests in flight at
-  once cannot each pass on the same remaining budget."""
+def ticket_allows(db: Session, row: models.AgentRelayTicket) -> bool:
+  """Whether this ticket may carry one more model request, counting it. It
+  counts at admission, before the body is read, so a request that is then
+  refused still uses one of the ticket's requests. One statement checks and
+  counts, so requests in flight at once cannot each pass on the last one."""
   tickets = models.AgentRelayTicket
   counted = db.query(tickets).filter(
     tickets.id == row.id,
     tickets.expires_at > now_naive_utc(),
     tickets.requests < TICKET_MAX_REQUESTS,
+    tickets.tokens_used < TICKET_MAX_TOKENS,
+  ).update({tickets.requests: tickets.requests + 1}, synchronize_session="fetch")
+  db.commit()
+  return counted == 1
+
+
+def ticket_spends(db: Session, row: models.AgentRelayTicket, tokens: int) -> bool:
+  """Whether this ticket's token budget covers a request of ``tokens`` about
+  to go to the provider, counting them. Separate from the request count, as
+  the tokens are known only once the body is read; one statement, for the
+  same reason as ``ticket_allows``."""
+  tickets = models.AgentRelayTicket
+  counted = db.query(tickets).filter(
+    tickets.id == row.id,
+    tickets.expires_at > now_naive_utc(),
     tickets.tokens_used + tokens <= TICKET_MAX_TOKENS,
-  ).update({
-    tickets.requests: tickets.requests + 1,
-    tickets.tokens_used: tickets.tokens_used + tokens,
-  }, synchronize_session="fetch")
+  ).update({tickets.tokens_used: tickets.tokens_used + tokens}, synchronize_session="fetch")
   db.commit()
   return counted == 1
 

@@ -110,11 +110,14 @@ async def _relay(upstream: agent_gateway.Upstream, body: bytes):
 
 
 def _admit(ticket_id: str) -> str | JSONResponse:
-  """The provider a ticket's model request goes to, or the refusal to send
-  back, before the body is read or the guest's login is prepared, without
-  counting the request (``_charge`` does). Runs in a worker thread with its own
-  session, as a database wait on the event loop would stall every other
-  request and stream."""
+  """The provider a ticket's model request goes to, counting the request, or
+  the refusal to send back, before the body is read or the guest's login is
+  prepared: a request refused later still used one of the ticket's requests.
+  The tokens are counted apart (``_charge``), once the body is read.
+
+  Runs in a worker thread with its own session: it commits on every model
+  request, and a commit on the event loop would stall every other request
+  and stream while it waits for the database."""
   with SessionLocal() as db:
     row = agent_relay.ticket(db, ticket_id)
     grant = db.get(models.AgentRelayGrant, row.grant_id) if row is not None else None
@@ -123,18 +126,18 @@ def _admit(ticket_id: str) -> str | JSONResponse:
     if not agent_relay.grant_current(db, grant):
       # The guest removed the project here or its access ran out.
       return _error(403, "This Möbius no longer relays for that project.")
-    if not agent_relay.ticket_open(row):
+    if not agent_relay.ticket_allows(db, row):
       return _error(403, "This relay ticket has expired.")
     return row.provider
 
 
 def _charge(ticket_id: str, tokens: int) -> JSONResponse | None:
   """Count one model request's tokens against its ticket, or the refusal to
-  send back once it has expired or used up its requests or token budget.
-  Off the event loop, as it commits on every model request."""
+  send back once it has expired or its token budget cannot cover them. Off the
+  event loop, as it commits on every model request."""
   with SessionLocal() as db:
     row = agent_relay.ticket(db, ticket_id)
-    if row is None or not agent_relay.ticket_allows(db, row, tokens):
+    if row is None or not agent_relay.ticket_spends(db, row, tokens):
       return _error(403, "This relay ticket has expired or used up its budget.")
   return None
 
@@ -151,14 +154,16 @@ async def relay_model_request(ticket_id: str, path: str, request: Request):
     # Provider web search stays, as a project's agents may search; anything
     # else the provider would run or fetch outside the request goes.
     body, _removed = agent_gateway.filter_body(raw, web=True)
-    # The host chose this body, so the guest holds it to its own models and an
-    # output ceiling, and counts it against the ticket's token budget.
-    body, tokens = agent_relay_limits.confine_request(
-      provider, target, body, data_dir=get_settings().data_dir,
-    )
     upstream = await agent_gateway.provider_upstream(
       provider, target, request.url.query, dict(request.headers),
       data_dir=get_settings().data_dir,
+    )
+    # The host chose this body, so the guest holds it to its own models and an
+    # output ceiling, and counts it against the ticket's token budget. It
+    # follows the upstream, as only that says whether it takes an output limit.
+    body, tokens = agent_relay_limits.confine_request(
+      provider, target, body, data_dir=get_settings().data_dir,
+      output_limit=upstream.takes_output_limit,
     )
   except agent_gateway.GatewayError as exc:
     return _error(exc.status, exc.message)
