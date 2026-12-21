@@ -164,17 +164,19 @@ export function keySpotCardBox(rect, width, clip = null) {
   return { top: rect.top, left, width: cardWidth }
 }
 
-// Below this a capped card can't show a question and its answers.
-export const KEY_SPOT_MIN_HEIGHT = 200
+// Below this a capped card is too small a window onto its form.
+export const KEY_SPOT_MIN_HEIGHT = 120
 
 /**
- * The tallest a spot's card may be: the height of the part of the page it
- * shows in (``clip``), so even when the whole card doesn't fit, its form can
- * be scrolled by swiping on it, like the dialog's card. The clip's height
- * holds while the page scrolls, so the room the page reserves stays put; the
- * floor keeps a card in a sliver (or a container scrolled away) usable rather
- * than collapsing it. With no clip (an older frame), the canvas's height.
+ * The tallest a spot's card at ``rect`` may be: from its top to the bottom of
+ * the part of the page it shows in (``clip``), so a card cut off below can
+ * always be scrolled by swiping on it, like the dialog's card (a swipe that
+ * starts on the shell's card can't scroll the app's page). It changes as the
+ * page scrolls, but the page reserves the card's whole height (KeySpotCard
+ * reports that, not the capped box), so nothing reflows. The floor keeps a
+ * spot near the bottom a usable window; the rest scrolls into view with the
+ * page. With no clip (an older frame), the canvas's height.
  */
-export function keySpotCardMaxHeight(clip) {
-  return clip ? Math.max(clip.bottom - clip.top, KEY_SPOT_MIN_HEIGHT) : '100%'
+export function keySpotCardMaxHeight(rect, clip) {
+  return clip ? Math.max(clip.bottom - rect.top, KEY_SPOT_MIN_HEIGHT) : '100%'
 }

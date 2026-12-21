@@ -160,12 +160,18 @@ test("a spot scrolled out of its container's sides keeps its place, so its card 
   assert.deepEqual(keySpotCardBox({ top: 100, left: 32, width: 326 }, 390, clip), { top: 100, left: 32, width: 326 })
 })
 
-test("a spot's card is never taller than the part of the page it shows in, so its form scrolls on a swipe", () => {
-  // A 360 x 520 phone with a 56 px header: the card is capped at 464 px.
-  assert.equal(keySpotCardMaxHeight({ top: 56, left: 0, bottom: 520, right: 360 }), 464)
-  // A sliver, or a container scrolled away: still a usable card, never collapsed.
-  assert.equal(keySpotCardMaxHeight({ top: 300, left: 0, bottom: 340, right: 360 }), 200)
-  assert.equal(keySpotCardMaxHeight({ top: 300, left: 0, bottom: 300, right: 360 }), 200)
+test("a spot's card never runs past the bottom of the part of the page it shows in, so its form scrolls on a swipe", () => {
+  // A 360 x 520 phone with a 56 px header; the spot's top at y 150: the card
+  // ends at the bottom of the screen, and the rest of its form scrolls inside.
+  const clip = { top: 56, left: 0, bottom: 520, right: 360 }
+  const at = top => ({ top, left: 16, width: 328 })
+  assert.equal(keySpotCardMaxHeight(at(150), clip), 370)
+  // Scrolled up with the page, it has more room.
+  assert.equal(keySpotCardMaxHeight(at(60), clip), 460)
+  // Its top under the app's header: as far as the bottom still.
+  assert.equal(keySpotCardMaxHeight(at(20), clip), 500)
+  // A spot near the bottom keeps a usable window; the rest comes with the page.
+  assert.equal(keySpotCardMaxHeight(at(480), clip), 120)
   // An older frame reports no clip: the canvas's height.
-  assert.equal(keySpotCardMaxHeight(null), '100%')
+  assert.equal(keySpotCardMaxHeight(at(150), null), '100%')
 })

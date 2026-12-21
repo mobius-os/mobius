@@ -125,6 +125,14 @@ export default function AppKeyRequestCard({ appId, covered = false, spots = [], 
   )
 }
 
+// The card's whole height, past any cap: its border box less what the cap
+// hides, plus everything that scrolls inside it.
+function wholeHeight(node) {
+  const box = node.getBoundingClientRect().height
+  if (!Number.isFinite(node.scrollHeight) || !Number.isFinite(node.clientHeight)) return Math.ceil(box)
+  return Math.ceil(box - node.clientHeight + node.scrollHeight)
+}
+
 function focusVisible(element) {
   try { return element.matches(':focus-visible') } catch { return true }
 }
@@ -153,9 +161,11 @@ function KeySpotLayer({ children }) {
  * its scroll-padding declares, is neither painted nor tapped.
  * Keyboard focus entering it asks the page to scroll the focused control into
  * view, as a browser does with its own controls; until then it may be out of
- * sight, never out of reach. It is never taller than the part of the page it
- * shows in (keySpotCardMaxHeight): a swipe on the app's page can't start on
- * the shell's card, so a taller form scrolls inside the card, as in the dialog.
+ * sight, never out of reach. It never runs past the bottom of the part of the
+ * page it shows in (keySpotCardMaxHeight): a swipe that starts on the shell's
+ * card can't scroll the app's page, so the form scrolls inside the card, as in
+ * the dialog. The page still reserves the card's whole height (wholeHeight),
+ * so that cap never makes it reflow.
  */
 export function KeySpotCard({ spot, width, onMessage, children }) {
   const ref = useRef(null)
@@ -172,12 +182,14 @@ export function KeySpotCard({ spot, width, onMessage, children }) {
     const send = message => onMessage?.(owner, message)
     let last = -1
     const report = () => {
-      const height = Math.ceil(node.getBoundingClientRect().height)
+      const height = wholeHeight(node)
       if (height !== last) { last = height; send({ type: 'moebius:key-spot-size', height }) }
     }
     report()
+    // The card's box (capped) and its content (its whole height) both count.
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(report)
     observer?.observe(node)
+    if (node.firstElementChild) observer?.observe(node.firstElementChild)
     return () => { observer?.disconnect(); send({ type: 'moebius:key-spot-size', height: 0 }) }
   }, [doc, id, onMessage])
   const reveal = event => {
@@ -189,7 +201,7 @@ export function KeySpotCard({ spot, width, onMessage, children }) {
     const target = event.target.getBoundingClientRect()
     onMessage?.(spotRef.current, {
       type: 'moebius:key-spot-reveal',
-      height: Math.ceil(card.height),
+      height: wholeHeight(node),
       from: Math.max(0, Math.floor(target.top - card.top) - KEY_SPOT_REVEAL_MARGIN),
       to: Math.ceil(target.bottom - card.top) + KEY_SPOT_REVEAL_MARGIN,
     })
@@ -203,7 +215,7 @@ export function KeySpotCard({ spot, width, onMessage, children }) {
   return (
     <div className="app-key-request__spot-clip" style={band}>
       <section ref={ref} className="app-key-request__card app-key-request__card--spot" onFocus={reveal}
-        style={{ top: box.top - band.top, left: box.left - band.left, width: box.width, maxHeight: keySpotCardMaxHeight(spot.clip) }}>
+        style={{ top: box.top - band.top, left: box.left - band.left, width: box.width, maxHeight: keySpotCardMaxHeight(spot.rect, spot.clip) }}>
         {children}
       </section>
     </div>

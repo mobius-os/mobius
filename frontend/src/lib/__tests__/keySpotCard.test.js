@@ -56,8 +56,9 @@ test("the card is cut to the part of the page its spot shows in", () => {
   assert.equal(band.props.className, 'app-key-request__spot-clip')
   assert.deepEqual(band.props.style, { top: 56, left: 0, width: 800, height: 744 })
   // The card keeps its place in the page: 36 px of it are above the band, cut off.
-  // Capped at the 744 px it can show in, so a taller form scrolls inside it.
-  assert.deepEqual(card.props.style, { top: -36, left: 24, width: 480, maxHeight: 744 })
+  // Capped at the 780 px from its top to the bottom of what shows, so a
+  // taller form scrolls inside it.
+  assert.deepEqual(card.props.style, { top: -36, left: 24, width: 480, maxHeight: 780 })
   // The next step of a sideways setup, scrolled wholly out to the right of
   // the 390 px scrollport: the card stays at its spot, outside the box that
   // cuts it, instead of being pulled over the current step.
@@ -81,4 +82,13 @@ test('keyboard focus entering the card asks its page to reveal the focused contr
   // A tap's focus scrolls nothing under the pointer.
   card.props.onFocus({ target: control(false, 300, 330) })
   assert.equal(full.length, 1)
+})
+
+test("a capped card tells the page its whole height, so the page's room doesn't change with the cap", () => {
+  const sent = []
+  // Capped at 370 px, with 520 px of form inside it (plus its 1 px borders).
+  const capped = { getBoundingClientRect: () => ({ top: 150, bottom: 520, height: 370 }), clientHeight: 368, scrollHeight: 518, firstElementChild: null }
+  renderHook(props => withRefs(KeySpotCard(props), () => capped),
+    { spot: spotOf(3, 11), width: 800, onMessage: (to, message) => sent.push(message), children: null })
+  assert.deepEqual(sent, [{ type: 'moebius:key-spot-size', height: 520 }])
 })
