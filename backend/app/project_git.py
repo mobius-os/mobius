@@ -519,7 +519,8 @@ def project_remote_status(root: Path) -> dict:
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range,
+      context.repo, "log", "-n", "20", "--encoding=UTF-8", "--format=%h%x09%s",
+      revision_range,
       limit=32 * 1024,
     )
     if code == 0:

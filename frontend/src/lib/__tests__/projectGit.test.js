@@ -88,3 +88,19 @@ test('only a complete shared status of untracked files is described as new files
   assert.equal(onlyUntrackedSharedFiles({ ...shared, counts: {} }), false)
   assert.equal(onlyUntrackedSharedFiles({ ...shared, available: false }), false)
 })
+
+test('an empty commit preview never points the owner at a missing list', () => {
+  const ready = {
+    available: true, connected: true, github_connected: true,
+    ahead: 1, behind: 0, dirty: false, diverged: false, push_branch: 'main',
+  }
+  const listed = remoteSyncPresentation({ ...ready, commits: [{ id: 'abc1234', subject: 'Complete' }] })
+  assert.equal(listed.copy, 'Review the list below, then publish explicitly.')
+  for (const commits of [[], undefined]) {
+    const unlisted = remoteSyncPresentation({ ...ready, commits })
+    assert.equal(unlisted.title, '1 commit ready to push')
+    assert.equal(unlisted.tone, 'warn')
+    assert.doesNotMatch(unlisted.copy, /list below/)
+    assert.match(unlisted.copy, /Review them locally before publishing/)
+  }
+})
