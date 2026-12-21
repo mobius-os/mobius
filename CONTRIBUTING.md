@@ -382,10 +382,11 @@ There is no enforced linter config in-repo — match surrounding code.
 ## Daily agent runtime proposals
 
 `agent-runtime-updates.yml` checks stable releases daily at 05:23 UTC in
-`mobius-os/mobius` only. It maintains one automation-owned draft PR; it never
-merges, redeploys an instance, or installs packages on an owner's volume.
-New changes return the proposal to draft. Keep required human review, stale
-approval dismissal, required checks, and the merge queue enabled on `main`.
+`mobius-os/mobius` only. It maintains one automation-owned PR, opened ready
+for review with the runtime reviewers named in the workflow requested; it
+never merges, redeploys an instance, or installs packages on an owner's
+volume. Keep required human review, stale approval dismissal, required
+checks, and the merge queue enabled on `main`.
 GitHub must allow Actions to create pull requests. These are repository-owned
 settings, not permissions the updater changes for itself.
 
@@ -400,9 +401,9 @@ unrelated pins where compatible.
 The repository token cannot trigger PR checks through a bot-created PR, so the
 proposal workflow explicitly dispatches the existing full `Tests` workflow on
 the updated branch. A failed check/dispatch stays visible; there is no auto-merge
-or separate, weaker acceptance suite. Review the diff and checks, mark the PR
-ready, and use the ordinary protected merge process. Changes to this workflow
-need to reach the default branch before its schedule exists.
+or separate, weaker acceptance suite. Review the diff and checks, then use the
+ordinary protected merge process. Changes to this workflow need to reach the
+default branch before its schedule exists.
 
 Preview without changing or installing anything:
 

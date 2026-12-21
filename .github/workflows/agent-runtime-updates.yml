@@ -51,9 +51,15 @@ jobs:
           base: main
           title: 'Update bundled agent runtimes'
           commit-message: 'Update bundled agent runtimes'
-          # A changed proposal returns to draft. Human review and the normal
-          # protected merge queue remain mandatory; this workflow never merges.
-          draft: always-true
+          # The proposal opens ready for review and requests the runtime
+          # reviewers. Human review and the normal protected merge queue remain
+          # mandatory; this workflow never merges.
+          draft: false
+          reviewers: |
+            alenbrkic-cod
+            ArminKorajlic
+            EdinCodecta
+            IrfanCodecta
           add-paths: |
             Dockerfile
             backend/requirements.txt
@@ -73,13 +79,24 @@ jobs:
               list in `backend/app/providers.py` is re-traced on the new version
               and its `CODEX_TOOLS_OFF_VERIFIED_FOR` updated on the default branch.
             - The full Tests workflow is explicitly requested on this branch.
-              Review its results and the diff before marking ready for review.
+              Review its results and the diff before approving.
             - Merge only through ordinary review/protected merge-queue rules.
               This builds a new image; it does not redeploy any owner's instance.
             - No persistent owner files or local installations are deleted.
 
             This branch is automation-owned. Requested fixes belong in the updater
             or the default branch; the next daily check refreshes this proposal.
+      - name: Mark an existing draft proposal ready for review
+        # The action can convert a PR to draft but never back, so a proposal
+        # left as a draft by an earlier run is marked ready here.
+        if: steps.pr.outputs.pull-request-number && steps.pr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.pull-request-number }}
+        run: |
+          if [ "$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh pr ready "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+          fi
       - name: Run the existing full checks on the changed proposal
         # GITHUB_TOKEN-created PRs do not trigger pull_request workflows.
         # Dispatch is the documented exception; no extra PAT or duplicate suite.

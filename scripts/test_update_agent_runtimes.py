@@ -208,10 +208,16 @@ class RuntimeUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not declare its matching CLI"):
             self.propose()
 
-    def test_workflow_is_upstream_only_review_gated_and_dispatches_real_suite(self):
+    def test_workflow_is_upstream_only_opens_for_review_and_dispatches_real_suite(self):
         workflow = (ROOT / ".github/workflows/agent-runtime-updates.yml").read_text()
         self.assertIn("github.repository == 'mobius-os/mobius'", workflow)
-        self.assertIn("draft: always-true", workflow)
+        self.assertIn("draft: false", workflow)
+        self.assertNotIn("draft: always-true", workflow)
+        self.assertIn('gh pr ready "$PR_NUMBER"', workflow)
+        for reviewer in [
+            "alenbrkic-cod", "ArminKorajlic", "EdinCodecta", "IrfanCodecta",
+        ]:
+            self.assertIn(reviewer, workflow)
         self.assertIn("gh workflow run test.yml --ref automation/agent-runtimes", workflow)
         self.assertNotIn("gh pr merge", workflow)
         self.assertNotIn("enable-pull-request-automerge", workflow)
