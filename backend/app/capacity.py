@@ -34,7 +34,6 @@ per-probe readiness path.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import threading
 import time
@@ -129,32 +128,53 @@ _MOUNTINFO = Path("/proc/self/mountinfo")
 _FIXED_SIZE_FILESYSTEMS = frozenset({"ext2", "ext3", "ext4", "xfs"})
 
 
-def _unescape_mount_path(field: str) -> str:
-  return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+def _mount_id(path: str | Path) -> int | None:
+  """The kernel's id for the mount that serves ``path``, from its open fd.
+
+  This is the mount a lookup of ``path`` actually reaches, so a mount stacked
+  over a parent directory that hides an earlier child mount is the answer,
+  whatever mount-point strings mountinfo still lists.
+  """
+  try:
+    fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    info = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+  except (OSError, ValueError):
+    return None
+  finally:
+    os.close(fd)
+  for line in info.splitlines():
+    key, _, value = line.partition(":")
+    if key == "mnt_id":
+      try:
+        return int(value.strip())
+      except ValueError:
+        return None
+  return None
 
 
 def _filesystem_type(path: str | Path) -> str | None:
-  """The type of the filesystem mounted over ``path``, from mountinfo."""
+  """The type of the filesystem that serves ``path``, or None if unknown.
+
+  Matched by mount id, not by the longest mount-point string: mountinfo keeps
+  listing a child mount after another mount covers its parent directory.
+  """
+  mount_id = _mount_id(path)
+  if mount_id is None:
+    return None
   try:
-    target = os.path.realpath(path)
     lines = _MOUNTINFO.read_text(encoding="utf-8").splitlines()
   except (OSError, ValueError):
     return None
-  best, best_len = None, -1
   for line in lines:
     fields = line.split()
-    if "-" not in fields:
+    if not fields or fields[0] != str(mount_id) or "-" not in fields:
       continue
     sep = fields.index("-")
-    if sep < 5 or sep + 1 >= len(fields):
-      continue
-    mount_point = _unescape_mount_path(fields[4])
-    inside = (mount_point == "/" or target == mount_point
-              or target.startswith(mount_point.rstrip("/") + "/"))
-    # A later mount over the same point hides the earlier one.
-    if inside and len(mount_point) >= best_len:
-      best, best_len = fields[sep + 1], len(mount_point)
-  return best
+    return fields[sep + 1] if sep + 1 < len(fields) else None
+  return None
 
 
 def _size_is_fixed(path: str | Path) -> bool:

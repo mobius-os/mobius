@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -226,13 +227,19 @@ def test_capacity_snapshot_leaves_an_overlay_root_on_the_data_disk_to_the_data_t
   assert snap["system_alert_tier"] is None
 
 
-def _mountinfo(tmp_path, monkeypatch, *mounts):
+def _mountinfo(tmp_path, monkeypatch, *mounts, serving=None):
+  """A synthetic mount table with ids 20, 21, ...; ``serving`` maps a path to
+  the id of the mount the kernel reports for it."""
   path = tmp_path / "mountinfo"
   path.write_text("".join(
-    f"{i} 1 0:{i} / {point} rw,relatime - {fstype} src rw\n"
+    f"{i} 1 0:{i} / {point} rw,relatime shared:{i} - {fstype} src rw\n"
     for i, (point, fstype) in enumerate(mounts, start=20)
   ))
   monkeypatch.setattr(capacity, "_MOUNTINFO", path)
+  serving = {os.path.realpath(k): v for k, v in (serving or {}).items()}
+  monkeypatch.setattr(
+    capacity, "_mount_id", lambda p: serving.get(os.path.realpath(p)),
+  )
 
 
 @pytest.mark.parametrize("fstype,fixed", [
@@ -241,30 +248,117 @@ def _mountinfo(tmp_path, monkeypatch, *mounts):
 def test_capacity_snapshot_marks_whether_the_data_volume_size_is_fixed(
   tmp_path, monkeypatch, fstype, fixed,
 ):
-  data = tmp_path / "my data"
+  data = tmp_path / "data"
   data.mkdir()
-  mount_point = str(data).replace(" ", "\\040")
-  _mountinfo(tmp_path, monkeypatch, ("/", "overlay"), (mount_point, fstype))
+  _mountinfo(
+    tmp_path, monkeypatch, ("/", "overlay"), (str(data), fstype),
+    serving={data: 21},
+  )
   reader = _fake_status({"/": 20 * GIB, str(data): 3 * GIB})
   snap = capacity.capacity_snapshot(str(data), status_reader=reader)
   assert snap["data_size_fixed"] is fixed
 
 
-def test_filesystem_type_uses_the_innermost_and_latest_mount(tmp_path, monkeypatch):
+def test_filesystem_type_follows_the_serving_mount_not_a_covered_child(
+  tmp_path, monkeypatch,
+):
+  # An ext4 volume was mounted at data/child, then a ZFS dataset was mounted
+  # over data. mountinfo still lists the ext4 child, and its mount point is
+  # the longest match, but lookups of data/child now reach the ZFS mount.
   data = tmp_path / "data"
-  (data / "sub").mkdir(parents=True)
+  child = data / "child"
+  child.mkdir(parents=True)
   _mountinfo(
     tmp_path, monkeypatch,
-    ("/", "overlay"), (str(tmp_path), "zfs"), (str(data), "zfs"),
-    (str(data), "ext4"), (str(data) + "-other", "xfs"),
+    ("/", "overlay"), (str(child), "ext4"), (str(data), "zfs"),
+    serving={child: 22, data: 22},
   )
-  assert capacity._filesystem_type(data / "sub") == "ext4"
-  assert capacity._filesystem_type(tmp_path / "data-x") == "zfs"
+  assert capacity._filesystem_type(child) == "zfs"
+  assert capacity._size_is_fixed(child) is False
+
+
+def test_tick_keeps_the_trend_when_a_zfs_mount_covers_an_ext4_child(
+  tmp_path, monkeypatch,
+):
+  # The reviewer's topology, through the real snapshot and monitor tick: the
+  # hidden ext4 entry must not mark the ZFS dataset's moving size as fixed.
+  from app import capacity_monitor
+
+  data = tmp_path / "data"
+  child = data / "child"
+  child.mkdir(parents=True)
+  _mountinfo(
+    tmp_path, monkeypatch,
+    ("/", "overlay"), (str(child), "ext4"), (str(data), "zfs"),
+    serving={child: 22},
+  )
+  calls = []
+  for i, free_gib in enumerate([8.5, 7, 5.5, 4]):
+    free, total = int(free_gib * GIB), int((18 + free_gib) * GIB)
+
+    def reader(path, free=free, total=total):
+      size = (free, total) if path == str(child) else (20 * GIB, 40 * GIB)
+      return {
+        "facts": {"disk": {
+          "path": path, "available": True, "free_bytes": size[0],
+          "total_bytes": size[1], "used_bytes": size[1] - size[0],
+        }},
+        "pressure": {"disk": {"state": "ok"}},
+      }
+
+    clock = SimpleNamespace(time=lambda i=i: 1000.0 + i * 300)
+    monkeypatch.setattr(capacity_history, "time", clock)
+    capacity_monitor.run_capacity_tick(
+      str(child),
+      snapshot_fn=lambda dd: capacity.capacity_snapshot(dd, status_reader=reader),
+      domains_reader=_folders,
+      notify=lambda **kw: calls.append(kw), day="20260901",
+    )
+  rows = capacity_history.load_samples(str(child))
+  assert [r.get("data_size_fixed") for r in rows] == [False] * 4
+  assert calls[-1]["notification_id"] == "capacity-warning-20260901"
+  assert "fills in about 0.2h" in calls[-1]["body"]
+
+
+def test_filesystem_type_takes_the_type_of_the_matching_mount_id(
+  tmp_path, monkeypatch,
+):
+  data = tmp_path / "data"
+  data.mkdir()
+  _mountinfo(
+    tmp_path, monkeypatch,
+    ("/", "overlay"), (str(data), "zfs"), (str(data), "ext4"),
+    serving={data: 21},
+  )
+  assert capacity._filesystem_type(data) == "zfs"
+
+
+@pytest.mark.parametrize("mount_id", [None, 99])
+def test_unknown_serving_mount_does_not_mark_the_size_fixed(
+  tmp_path, monkeypatch, mount_id,
+):
+  # No mount id for the path, or an id mountinfo does not list.
+  data = tmp_path / "data"
+  data.mkdir()
+  _mountinfo(
+    tmp_path, monkeypatch, ("/", "ext4"), (str(data), "ext4"),
+    serving={data: mount_id},
+  )
+  assert capacity._size_is_fixed(data) is False
 
 
 def test_unreadable_mountinfo_does_not_mark_the_size_fixed(tmp_path, monkeypatch):
   monkeypatch.setattr(capacity, "_MOUNTINFO", tmp_path / "missing")
   assert capacity._size_is_fixed(tmp_path) is False
+
+
+def test_mount_id_reads_the_kernel_id_of_the_serving_mount(tmp_path):
+  ids = {
+    line.split()[0]
+    for line in Path("/proc/self/mountinfo").read_text().splitlines()
+  }
+  assert str(capacity._mount_id(tmp_path)) in ids
+  assert capacity._mount_id(tmp_path / "missing") is None
 
 
 # --- capacity_history.py: ring ----------------------------------------------
