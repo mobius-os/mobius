@@ -157,10 +157,24 @@ def test_plain_lines_follow_the_wall_clock_of_the_servers_zone_through_a_clock_c
 @pytest.mark.parametrize(("after", "line", "expected"), [
   # Chatham skips from 02:44 to 03:45 in spring and repeats from 02:45 in autumn.
   (utc(2026, 9, 26, 13, 30), "50 3 * * *", utc(2026, 9, 26, 14, 5)),
-  (utc(2026, 4, 4, 13, 30), "50 2 * * *", utc(2026, 4, 4, 14, 5)),
+  # A wildcard line runs again in the repeated hour, at its second 02:50.
+  (utc(2026, 4, 4, 13, 30), "*/10 2 * * *", utc(2026, 4, 4, 14, 5)),
+  (utc(2026, 4, 4, 13, 30), "50 * * * *", utc(2026, 4, 4, 14, 5)),
 ])
 def test_plain_lines_find_the_partial_hour_after_a_clock_change(after, line, expected):
   assert fire(line, after, ZoneInfo("Pacific/Chatham")) == expected
+
+
+@pytest.mark.parametrize("after", [
+  utc(2026, 4, 4, 13, 30),  # 03:15, after the first 02:50 (13:05 UTC) ran
+  utc(2026, 4, 4, 13, 56),  # 03:41, just before the clock goes back
+  utc(2026, 4, 4, 14, 1),  # 02:46 again, inside the repeated hour
+])
+def test_a_fixed_time_line_is_not_due_again_in_the_hour_the_clock_repeats(after):
+  # Debian cron does not rerun a fixed-time job when the clock is set back.
+  chatham = ZoneInfo("Pacific/Chatham")
+  assert fire("50 2 * * *", after, chatham) == utc(2026, 4, 5, 14, 5)
+  assert fire("50 2 * * *", utc(2026, 4, 4, 13, 0), chatham) == utc(2026, 4, 4, 13, 5)
 
 
 def test_the_zone_decides_the_calendar_day_not_utc():

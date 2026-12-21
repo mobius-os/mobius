@@ -71,6 +71,9 @@ class CronSchedule:
   weekdays: frozenset[int]  # Sunday is 0; cron's 7 is folded into it
   every_day_of_month: bool  # the field begins with "*"
   every_weekday: bool
+  # Neither the minute nor the hour field begins with "*". Debian cron runs
+  # such a job once per wall time, so it skips the hour a clock repeats.
+  fixed_time: bool
 
   def runs_on(self, day: date) -> bool:
     if day.month not in self.months:
@@ -99,6 +102,7 @@ def parse_cron_expression(expression: str) -> CronSchedule:
     weekdays=frozenset(day % 7 for day in _parse_field(weekday, _WEEKDAYS)),
     every_day_of_month=day_of_month.startswith("*"),
     every_weekday=weekday.startswith("*"),
+    fixed_time=not (minute.startswith("*") or hour.startswith("*")),
   )
 
 
@@ -153,8 +157,10 @@ def next_fire(
   ``None`` when nothing matches within ``SEARCH_HORIZON`` (``0 0 31 2 *``).
   Fields are matched against the wall clock of ``zone``; stepping through UTC
   and reading the zone each time keeps the answer right across a clock change
-  without a case for it. Around such a change a plain line can differ from what
-  the daemon runs by up to the shift: this is a due-time estimate, not a runner.
+  without a case for it. When the clock is set back, a fixed-time line is not
+  due again in the repeated span, as the daemon does not rerun it there. When
+  the clock jumps forward, the daemon runs skipped fixed-time jobs at the jump
+  and this estimate does not: it is a due-time estimate, not a runner.
   """
   moment = _whole_minute(after) + _MINUTE
   end = moment + SEARCH_HORIZON
@@ -173,6 +179,10 @@ def next_fire(
       else:
         moment += _MINUTE
     elif local.minute not in schedule.minutes:
+      moment += _MINUTE
+    elif schedule.fixed_time and local.fold:
+      # The second pass of a repeated wall time: Debian cron runs only the
+      # wildcard jobs there, because the fixed-time ones already ran.
       moment += _MINUTE
     else:
       return moment
