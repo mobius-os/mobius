@@ -1,4 +1,5 @@
-/* Back from a cold-opened file link reaches the empty-chat home in both modes. */
+/* Back from a cold-opened file link reaches the empty-chat home in both modes,
+   in the same task as the Back and whatever happens to the chat's allocation. */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
@@ -12,7 +13,7 @@ function memoryStorage(initial = {}) {
   }
 }
 
-test('Back from a direct file link with no previous chat lands on a new chat and keeps other tabs', async () => {
+test('Back from a direct file link with no previous chat lands on a new chat at once and keeps other tabs', async () => {
   const listeners = new Map()
   const search = `?${new URLSearchParams({ file: '/data/notes.txt' })}`
   globalThis.window = {
@@ -52,35 +53,56 @@ test('Back from a direct file link with no previous chat lands on a new chat and
       workspaceStateRef.current = paneModel.workspaceReducer(workspaceStateRef.current, action)
     }
     const landings = []
-    // Shell owns chat creation; like its New chat, it opens the new chat in the focused pane.
+    const allocations = []
+    // Shell's Builder New chat: the client-minted chat becomes the focused
+    // pane's tab synchronously; its server row is allocated afterwards. Here
+    // that allocation never settles, as when offline, failing, or slow.
     const openEmptyChatHomeRef = {
       current: () => {
         landings.push(mode)
         const ws = workspaceStateRef.current.ws
-        dispatchWorkspace({ type: 'OPEN_TAB', paneId: ws.focusedPaneId, tab: { kind: 'chat', id: 'new-chat' }, activate: true })
+        dispatchWorkspace({ type: 'OPEN_TAB', paneId: ws.focusedPaneId, tab: { kind: 'chat', id: 'draft-1' }, activate: true })
+        allocations.push(new Promise(() => {}))
       },
     }
-    const mounted = renderHook(useNavigation, {
-      workspace: saved, workspaceStateRef, dispatchWorkspace,
-      visiblePaneIds: new Set(Object.keys(saved.panes)), blobValid: true,
+    const props = () => ({
+      workspace: workspaceStateRef.current.ws, workspaceStateRef, dispatchWorkspace,
+      visiblePaneIds: new Set(Object.keys(workspaceStateRef.current.ws.panes)), blobValid: true,
       replaceImplicitBootTab: false, dragActiveRef: { current: false }, openEmptyChatHomeRef,
     })
-    assert.equal(paneModel.activeContentRoute(workspaceStateRef.current.ws).filePath, '/data/notes.txt', mode)
+    const mounted = renderHook(useNavigation, props())
+    const shown = () => paneModel.activeContentRoute(workspaceStateRef.current.ws)
+    // Shell re-renders after every workspace change; so does this harness.
+    const traverse = (step) => { step(); mounted.rerender(props()) }
+    mounted.rerender(props())
+    assert.equal(shown().filePath, '/data/notes.txt', mode)
     assert.equal(entries[1].state.route.view, 'file', mode)
 
-    history.back()
-    const route = paneModel.activeContentRoute(workspaceStateRef.current.ws)
-    assert.equal(route.view, 'chat', mode)
-    if (mode === 'single') {
-      // Standard's null slot is already the New Chat landing.
-      assert.equal(route.chatId, null)
-      assert.deepEqual(landings, [])
-    } else {
-      assert.equal(route.chatId, 'new-chat')
-      assert.deepEqual(landings, ['panes'])
-      const keys = Object.values(workspaceStateRef.current.ws.panes).flatMap(pane => pane.tabs.map(tabModel.tabKey))
-      assert.ok(keys.includes('app:7') && keys.includes(fileKey), 'unrelated tabs stay open')
+    const assertHome = (label) => {
+      const route = shown()
+      assert.equal(route.view, 'chat', `${mode}: ${label}`)
+      assert.equal(route.filePath ?? null, null, `${mode}: ${label}`)
+      if (mode === 'single') {
+        // Standard's null slot is already the New Chat landing.
+        assert.equal(route.chatId, null)
+        assert.deepEqual(landings, [])
+      } else {
+        assert.equal(route.chatId, 'draft-1')
+        // One landing only: a later Back restores the same chat from history.
+        assert.deepEqual(landings, ['panes'])
+        const keys = Object.values(workspaceStateRef.current.ws.panes).flatMap(pane => pane.tabs.map(tabModel.tabKey))
+        assert.ok(keys.includes('app:7') && keys.includes(fileKey), 'unrelated tabs stay open')
+      }
     }
+    traverse(() => history.back())
+    assertHome('Back')
+    assert.equal(index, 0, mode)
+    // Back → Forward → Back while allocation is still pending.
+    traverse(() => history.forward())
+    assert.equal(shown().filePath, '/data/notes.txt', `${mode}: Forward`)
+    traverse(() => history.back())
+    assertHome('Back again')
+    assert.equal(allocations.length, mode === 'single' ? 0 : 1)
     mounted.unmount()
   }
 })

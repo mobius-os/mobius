@@ -167,7 +167,9 @@ export const coldRestoredCanvasAppId =
  *   beforeRestoreRouteRef optional synchronous Back/Forward destination hook,
  *                       run after validation but before workspace mutation.
  *   openEmptyChatHomeRef  Shell's Builder New chat for a Back that reaches the
- *                       empty home with no previous chat; Shell owns creation.
+ *                       empty home with no previous chat. It must make that
+ *                       chat the focused tab synchronously, before and apart
+ *                       from allocation, which Shell owns.
  *
  * Three load-bearing pieces remain: `openDrawer` pushes one mobile sentinel;
  * `navTo` retags that sentinel or pushes one ordinary destination; every modal

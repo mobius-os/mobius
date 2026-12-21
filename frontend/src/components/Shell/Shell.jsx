@@ -4497,7 +4497,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     retryDraftFirstNewChat()
   }, [deliveryReady, recoveryGeneration, retryDraftFirstNewChat])
 
-  function startUserNewChatPresentation({ forceNew = false } = {}) {
+  // fromHistory: Back already moved to the entry this chat now fills, so it
+  // records no navigation and, with no tap to answer, summons no keyboard.
+  function startUserNewChatPresentation({ forceNew = false, fromHistory = false } = {}) {
     const ws = workspaceStateRef.current.ws
     // An explicit owner action supersedes the automatic null-slot repair. Its
     // late result must never replace the UUID-backed composer mounted below.
@@ -4509,7 +4511,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     }
     const currentPresentation = newChatPresentationRef.current
     if (currentPresentation && draftFirstPresentationIsCurrent(currentPresentation)) {
-      requestComposer(currentPresentation.chatId, {
+      if (!fromHistory) requestComposer(currentPresentation.chatId, {
         focus: true,
         restoreExistingDraft: true,
       })
@@ -4570,7 +4572,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     newChatPresentationSeqRef.current += 1
     const token = newChatPresentationSeqRef.current
     const leaseOwner = {}
-    const touchFocusLeased = beginTouchComposerFocusLease(
+    const touchFocusLeased = !fromHistory && beginTouchComposerFocusLease(
       composerFocusLeaseRef.current,
       { owner: leaseOwner, initialValue: saved?.input || '' },
     )
@@ -4597,7 +4599,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     // before the destination is applied, while the route being left is still
     // current. A later id rotation needs no retag here: the current entry is
     // re-stamped from the active route when the replacement is applied.
-    recordChatNavigation(chatId, { paneId: ws.focusedPaneId })
+    if (!fromHistory) recordChatNavigation(chatId, { paneId: ws.focusedPaneId })
     // The client-minted id is the workspace destination immediately. This
     // mounts ChatView's one canonical composer before the tap task ends; row
     // allocation only unlocks its server runtime and never swaps its owner.
@@ -4611,8 +4613,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         paneId: ws.focusedPaneId,
       })
     })
-    closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
-    requestComposer(chatId, { focus: true, restoreExistingDraft: true })
+    if (!fromHistory) {
+      closeDrawer(modalDrawerOpen ? { preserveModalUntilTraversal: true } : undefined)
+      requestComposer(chatId, { focus: true, restoreExistingDraft: true })
+    }
     void settleDraftFirstNewChat(presentation)
   }
 
@@ -5234,10 +5238,13 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   }, [chats, activeChatId, activeView, chatsQuery.isSuccess,
       chatsQuery.isFetchedAfterMount, requestEmptySingleNewChat, workspaceStateRef])
 
-  // Back reached Builder's home with no previous chat: open a new chat in the
-  // focused pane, as the bootstrap above does, unless the owner moves on first.
+  // Back reached Builder's home with no previous chat. Show the home now, as
+  // Builder's New chat does: its client-minted chat becomes the focused pane's
+  // tab in this same task, before and regardless of allocation, so offline, a
+  // failed create, or a later Forward/Back cannot leave the file on screen.
+  // Allocation then settles (or fails and retries) on that visible chat.
   openEmptyChatHomeRef.current = () => {
-    void newChat({ expectedNavigationEpoch: navigationEpochRef.current })
+    startUserNewChatPresentation({ forceNew: true, fromHistory: true })
   }
 
   // A project's chat tab hosts the same chat view a shell pane would, wired to
