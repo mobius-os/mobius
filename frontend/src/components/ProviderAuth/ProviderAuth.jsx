@@ -4,6 +4,7 @@ import { api } from '../../api/client.js'
 import { authQueries } from '../../hooks/queries.js'
 import { closeAuthWindow, navigateAuthWindow, reserveAuthWindow } from '../../utils/authWindow.js'
 import { detailToMessage } from '../../lib/errorDetail.js'
+import Button from '../ui/Button.jsx'
 import './ProviderAuth.css'
 
 /**
@@ -130,13 +131,13 @@ export default function ProviderAuth({ authenticated, onDone, compact = false, c
               spellCheck={false}
             />
           </label>
-          <button
-            className="pa__btn"
+          <Button
+            size="lg" className="pa__btn"
             type="submit"
             disabled={submitting || !authCode.trim()}
           >
             {submitting ? 'Connecting…' : 'Connect'}
-          </button>
+          </Button>
         </form>
         {error && <p className="pa__error" role="alert">{error}</p>}
       </div>
@@ -151,9 +152,9 @@ export default function ProviderAuth({ authenticated, onDone, compact = false, c
           <span className="pa__label">
             {justConnected ? <span className="pa__success" role="status">Connected</span> : 'Connected'}
           </span>
-          <button className="pa__btn pa__btn--sm" onClick={startAuth} disabled={starting}>
+          <Button variant="outline" size="sm" className="pa__btn" onClick={startAuth} disabled={starting}>
             Reconnect
-          </button>
+          </Button>
         </div>
       )
     }
@@ -173,9 +174,9 @@ export default function ProviderAuth({ authenticated, onDone, compact = false, c
       {compact && (
         <p className="pa__muted">Not connected. Sign in to use the agent.</p>
       )}
-      <button className="pa__btn" onClick={startAuth} disabled={starting}>
+      <Button size="lg" className="pa__btn" onClick={startAuth} disabled={starting}>
         {starting ? 'Starting…' : 'Sign in with Claude'}
-      </button>
+      </Button>
       {error && <p className="pa__error" role="alert">{error}</p>}
     </div>
   )

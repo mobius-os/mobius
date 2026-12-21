@@ -8,9 +8,12 @@ import {
   Camera,
   ChevronDown,
   Credits,
-  ExternalLink,
   Lock,
   Pencil,
+  Trash,
+  SettingsSlider,
+  ArrowRotateCw,
+  Globe,
   Sparkle,
   Warning,
   X,
@@ -36,12 +39,11 @@ import {
   formatMembershipMonth,
   formatTokenRate,
   mergeDeployments,
-  meterPercent,
+  deploymentMeterPercent,
   mobiusAccessRequest,
   parseDeploymentMetrics,
   profileInitial,
   railwayAccountChanged,
-  resourceSummary,
 } from '../../lib/mobiusAccount.js'
 import { AppleMark, GoogleMark } from '../ui/AccountProviderMarks.jsx'
 import { showsCreditsRow, walletGlance } from '../../lib/creditsWallet.js'
@@ -68,14 +70,17 @@ const json = body => ({
 /* A protected deployment action: always a link to the signed-in account
    dashboard, never a local mutation. Without a dashboard address the action
    stays visible but unavailable, with the reason. */
-function DashboardLink({ url, label, ariaLabel, danger = false }) {
-  const className = `settings__btn settings__btn--sm ${danger ? 'settings__btn--danger' : 'settings__btn--outline'} mobius-account__btn`
+function DashboardLink({ url, label, ariaLabel, danger = false, row: RowIcon = null }) {
+  const className = RowIcon
+    ? `mobius-account__menu-row${danger ? ' mobius-account__menu-row--danger' : ''}`
+    : `settings__btn settings__btn--sm ${danger ? 'settings__btn--danger' : 'settings__btn--outline'} mobius-account__btn`
+  const lead = RowIcon ? <RowIcon width={16} height={16} aria-hidden="true" /> : null
   if (!url) {
-    return <button type="button" className={className} disabled title={DASHBOARD_MISSING}>{label}</button>
+    return <button type="button" className={className} disabled title={DASHBOARD_MISSING}>{lead}{label}</button>
   }
   return (
     <a className={className} href={url} target="_blank" rel="noopener noreferrer" aria-label={`${ariaLabel || label} on mobius.you (opens in a new tab)`}>
-      {label}<ExternalLink width={13} height={13} aria-hidden="true" />
+      {lead}{label}<ArrowUpRight className="mobius-account__out" width={16} height={16} aria-hidden="true" />
     </a>
   )
 }
@@ -662,15 +667,17 @@ function ModelsLink({ onOpenModels }) {
 // ── Deployments ───────────────────────────────────────────────────────────
 
 function MetricMeter({ label, value, limit, percent }) {
-  const pct = meterPercent(percent)
-  const tone = pct >= 90 ? ' settings-meter--danger' : pct >= 75 ? ' settings-meter--warning' : ''
+  // A numeric ratio without a known capacity is not a utilization bar.
+  const pct = deploymentMeterPercent(percent, limit)
+  const hasCapacity = pct != null
+  const tone = pct != null && pct >= 90 ? ' settings-meter--danger' : pct != null && pct >= 75 ? ' settings-meter--warning' : ''
   return (
     <div className={`settings-meter${tone}`}>
       <div className="settings-meter__label">
         <span>{label}</span>
         <span className="settings-meter__value">{value || '—'}{limit ? <span className="mobius-account__meter-limit"> / {limit}</span> : null}</span>
       </div>
-      <div className="settings-meter__track"><div className="settings-meter__fill" style={{ width: `${pct}%` }} /></div>
+      {hasCapacity && <div className="settings-meter__track"><div className="settings-meter__fill" style={{ width: `${pct}%` }} /></div>}
     </div>
   )
 }
@@ -735,21 +742,21 @@ function DeploymentMetrics({ source, active }) {
   return (
     <div className="mobius-account__metrics" aria-busy={!metrics || undefined}>
       {metrics
-        ? runtimeLine.length > 0 && <p className="mobius-account__runtime">{runtimeLine.join(' · ')}</p>
+        ? runtimeLine.length > 0 && <ul className="mobius-account__runtime">{runtimeLine.map((part, index) => <li key={index}>{part}</li>)}</ul>
         : <p className="mobius-account__runtime" role="status"><Spinner size={12} /> Loading live metrics…</p>}
       <div className="mobius-account__meters">
+        <h3>Resource utilization</h3>
         <MetricMeter label="CPU" value={metrics?.cpu.label} limit={metrics?.cpu.limit_label} percent={metrics?.cpu.percent} />
         <MetricMeter label="Memory" value={metrics?.memory.label} limit={metrics?.memory.limit_label} percent={metrics?.memory.percent} />
         <MetricMeter label="Storage" value={metrics?.volume.used_label} limit={metrics?.volume.allocated_label} percent={metrics?.volume.percent} />
         <MetricMeter
           label="Network"
-          value={metrics?.network.rx_label || metrics?.network.tx_label ? `↓ ${metrics.network.rx_label || '0'} · ↑ ${metrics.network.tx_label || '0'}` : ''}
-          percent={metrics?.network.percent}
+          value={metrics?.network.rx_label || metrics?.network.tx_label ? `↓ ${metrics.network.rx_label || '—'} · ↑ ${metrics.network.tx_label || '—'}` : ''}
         />
       </div>
       {metrics?.cost && (
         <div className="mobius-account__cost">
-          <MetricMeter label={metrics.cost.heading} value="" percent={metrics.cost.percent} />
+          <p className="mobius-account__cost-heading">{metrics.cost.heading}{metrics.cost.percent ? ` · ${metrics.cost.percent}` : ''}</p>
           {metrics.cost.note && <p className="settings-item-panel__text">{metrics.cost.note}</p>}
         </div>
       )}
@@ -813,6 +820,8 @@ function EnvironmentTag({ side }) {
 
 function DeploymentCard({ card, dashboard, selfHosted, active, canManage, environment, onRename }) {
   const [renaming, setRenaming] = useState(false)
+  const menuRef = useRef(null)
+  const menuId = `deploy-menu-${String(card.railway?.id ?? card.name).replace(/\W/g, '')}`
   const instance = card.railway
   const name = instance?.name || card.name
   const state = deploymentPresentation(instance || card)
@@ -826,8 +835,10 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
   const localActive = localCurrent && state.tone === 'success'
   const meta = [card.region, localCurrent ? 'Self-hosted' : ''].filter(Boolean).join(' · ')
   const openable = card.url && !card.current && canOpen
-  const hasActions = instance && (openable || instance.railway_url || deploymentCanRecover(instance) || (instance.actions.retry && failed) || instance.actions.delete || (ready && canManage))
+  const hasActions = instance && (openable || instance.railway_url || deploymentCanRecover(instance) || (instance.actions.retry && failed) || instance.actions.delete || (ready && (canManage || instance.actions.edit_resources)))
   const hasPanel = (state.detail && state.detail !== state.label) || hasActions || ready || localActive || failed || renaming
+  const railwayPrimary = !openable && Boolean(instance?.railway_url) && instance?.status !== 'deleting'
+  const hasMenu = instance && (ready && canManage || instance.actions.edit_resources && ready || deploymentCanRecover(instance) || instance.actions.delete || instance.railway_url && !railwayPrimary)
 
   return (
     <div className="mobius-account__deployment">
@@ -858,43 +869,29 @@ function DeploymentCard({ card, dashboard, selfHosted, active, canManage, enviro
       {hasPanel && (
         <div className="settings-item-panel mobius-account__deploy-panel">
           {state.detail && state.detail !== state.label && (
-            <p className={`settings-item-panel__text${state.tone === 'danger' ? ' mobius-account__danger-text' : ''}`}>{state.detail}</p>
+            <p className="settings-item-panel__text">{state.detail}</p>
           )}
           {ready && <DeploymentMetrics source={`/identity/railway/deployments/${encodeURIComponent(instance.id)}/metrics?cost=1`} active={active} />}
           {localActive && <DeploymentMetrics source="/identity/local/metrics" active={active} />}
-          {ready && (
-            <div className="mobius-account__resources">
-              <span><strong>Resources</strong> {resourceSummary(instance.resources)}</span>
-              {instance.actions.edit_resources && <DashboardLink url={dashboard} label="Change on mobius.you" ariaLabel={`Change resources for ${name}`} />}
-            </div>
-          )}
           {renaming && <RenameForm name={name} onSave={nextName => onRename(instance.id, nextName)} onClose={() => setRenaming(false)} />}
           {hasActions && !renaming && (
             <div className="settings-actions mobius-account__deploy-actions">
-              {openable && (
-                <a className="settings__btn settings__btn--sm mobius-account__btn" href={card.url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${name} in a new tab`}>
-                  Open<ExternalLink width={13} height={13} aria-hidden="true" />
-                </a>
-              )}
-              {ready && canManage && (
-                <button type="button" className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" disabled={deploymentNeedsTracking(instance)} onClick={() => setRenaming(true)} aria-label={`Rename ${name}`}>
-                  <Pencil width={13} height={13} aria-hidden="true" />Rename
-                </button>
-              )}
-              {instance.railway_url && (instance.status === 'deleting'
-                ? <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" disabled>Railway</button>
-                : (
-                  <a className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" href={instance.railway_url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${name} on Railway (opens in a new tab)`}>
-                    Railway<ArrowUpRight width={13} height={13} aria-hidden="true" />
-                  </a>
-                ))}
-              {deploymentCanRecover(instance) && <DashboardLink url={dashboard} label="Recover" ariaLabel={`Recover ${name}`} />}
-              {instance.actions.retry && failed && (
-                <DashboardLink url={dashboard} label={instance.status === 'delete_failed' ? 'Try delete again' : 'Try again'} ariaLabel={`Retry ${name}`} />
-              )}
-              {instance.actions.delete && (
-                <DashboardLink url={dashboard} danger label={building ? 'Cancel deployment' : 'Delete'} ariaLabel={`${building ? 'Cancel deployment' : 'Delete'} ${name}`} />
-              )}
+              {openable && <a className="settings__btn settings__btn--sm mobius-account__btn" href={card.url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${name} in a new tab`}>Open<ArrowUpRight width={16} height={16} aria-hidden="true" /></a>}
+              {railwayPrimary && <a className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" href={instance.railway_url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${name} on Railway (opens in a new tab)`}>Open Railway<ArrowUpRight width={16} height={16} aria-hidden="true" /></a>}
+              {instance.actions.retry && failed && <DashboardLink url={dashboard} label={instance.status === 'delete_failed' ? 'Try delete again' : 'Try again'} ariaLabel={`Retry ${name}`} />}
+              {hasMenu && <>
+                <button type="button" className="mobius-account__more" popoverTarget={menuId} style={{ anchorName: `--${menuId}` }} aria-label={`More actions for ${name}`}><span aria-hidden="true">•••</span>More</button>
+                <div ref={menuRef} id={menuId} popover="auto" className="mobius-account__deployment-menu-items" style={{ positionAnchor: `--${menuId}` }} aria-label={`Actions for ${name}`}
+                  onToggle={event => { if (event.newState === 'open') event.currentTarget.querySelector('.mobius-account__menu-row:not(:disabled)')?.focus({ preventScroll: true }) }}
+                  onClick={event => { if (event.target.closest('a, button')) menuRef.current?.hidePopover() }}>
+                  <button type="button" className="mobius-account__menu-handle" aria-label="Close actions"><span /></button>
+                  {ready && canManage && <button type="button" className="mobius-account__menu-row" disabled={deploymentNeedsTracking(instance)} onClick={() => setRenaming(true)} aria-label={`Rename ${name}`}><Pencil width={16} height={16} aria-hidden="true" />Rename</button>}
+                  {ready && instance.actions.edit_resources && <DashboardLink row={SettingsSlider} url={dashboard} label="Manage resources" ariaLabel={`Change resources for ${name}`} />}
+                  {instance.railway_url && !railwayPrimary && (instance.status === 'deleting' ? <button type="button" className="mobius-account__menu-row" disabled><Globe width={16} height={16} aria-hidden="true" />Railway</button> : <a className="mobius-account__menu-row" href={instance.railway_url} target="_blank" rel="noopener noreferrer" aria-label={`Open ${name} on Railway (opens in a new tab)`}><Globe width={16} height={16} aria-hidden="true" />Railway<ArrowUpRight className="mobius-account__out" width={16} height={16} aria-hidden="true" /></a>)}
+                  {deploymentCanRecover(instance) && <DashboardLink row={ArrowRotateCw} url={dashboard} label="Recover" ariaLabel={`Recover ${name}`} />}
+                  {instance.actions.delete && <div className="mobius-account__deployment-danger"><DashboardLink row={Trash} url={dashboard} danger label={building ? 'Cancel deployment' : 'Delete'} ariaLabel={`${building ? 'Cancel deployment' : 'Delete'} ${name}`} /></div>}
+                </div>
+              </>}
             </div>
           )}
           {failed && (
@@ -1039,7 +1036,7 @@ function RailwayRows({ railway, connect, onReconnectAccount }) {
               {connect.connecting ? <><Spinner size={14} /> Connecting…</> : 'Change account'}
             </button>
             <a className="settings__btn settings__btn--outline settings__btn--sm mobius-account__btn" href="https://railway.com/workspace/plans" target="_blank" rel="noopener noreferrer" aria-label="Manage your Railway plan (opens in a new tab)">
-              Railway plan<ArrowUpRight width={13} height={13} aria-hidden="true" />
+              Railway plan<ArrowUpRight width={16} height={16} aria-hidden="true" />
             </a>
             <DashboardLink url={railway.dashboard_url} danger label="Disconnect" ariaLabel="Disconnect Railway" />
           </div>

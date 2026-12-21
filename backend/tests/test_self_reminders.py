@@ -80,6 +80,41 @@ def test_enqueue_rejects_overlong_note():
 # --- Helper: cap -------------------------------------------------------
 
 
+@pytest.mark.parametrize("race", ["last_slot", "settle"])
+def test_writers_decide_against_the_latest_state(monkeypatch, race):
+  from concurrent.futures import ThreadPoolExecutor
+  import threading
+
+  reminder = self_reminders.enqueue("a", "first", due_at=2, now=0)
+  monkeypatch.setattr(self_reminders, "MAX_PENDING_PER_CHAT", 2)
+  lock = self_reminders._write_lock
+  together = threading.Barrier(2, timeout=5)
+
+  class SimultaneousWriters:
+    def __enter__(self):
+      together.wait()
+      lock.acquire()
+
+    def __exit__(self, *exc):
+      lock.release()
+
+  monkeypatch.setattr(self_reminders, "_write_lock", SimultaneousWriters())
+
+  def attempt(transition):
+    try:
+      if race == "last_slot":
+        return self_reminders.enqueue("a", "next", due_at=3, now=0)
+      return transition(reminder["id"])
+    except self_reminders.ReminderError:
+      return None
+
+  with ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(attempt, [self_reminders.mark_done, self_reminders.cancel]))
+  assert sum(result is not None for result in results) == 1
+  assert len(_store_lines()) == 2
+  assert self_reminders.count_pending("a") == (2 if race == "last_slot" else 0)
+
+
 def test_per_chat_cap_blocks_overflow_but_not_other_chats():
   for i in range(self_reminders.MAX_PENDING_PER_CHAT):
     self_reminders.enqueue("capped", f"n{i}", due_in_seconds=60 + i,
@@ -106,6 +141,28 @@ def test_cancelling_frees_a_cap_slot():
 
 
 # --- Helper: list_due --------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [
+  {"due_at": "later"}, {"due_at": None}, {"due_at": True}, {"note": None},
+  {"chat_id": []}, {"created_at": {}},
+])
+def test_unusable_pending_record_does_not_block_other_checkins(bad):
+  valid = self_reminders.enqueue("a", "ready", due_at=2, now=0)
+  with self_reminders._store_path().open("a") as f:
+    f.write(json.dumps({**valid, "id": "bad", **bad}) + "\n")
+
+  assert self_reminders.list_due(now=3) == [valid]
+  assert self_reminders.list_pending() == [valid]
+  assert self_reminders.count_pending("a") == 1
+
+
+def test_incomplete_latest_record_does_not_revive_a_previous_note():
+  reminder = self_reminders.enqueue("a", "old", due_at=2, now=0)
+  with self_reminders._store_path().open("a") as f:
+    f.write(json.dumps({"id": reminder["id"], "status": "pending", "chat_id": "a"}) + "\n")
+  assert self_reminders.list_due(now=3) == []
+  assert self_reminders.count_pending("a") == 0
 
 
 def test_list_due_returns_only_ripe_pending_oldest_first():
@@ -142,6 +199,28 @@ def test_mark_done_appends_terminal_record_and_is_idempotent():
 def test_cancel_unknown_id_raises():
   with pytest.raises(self_reminders.ReminderError):
     self_reminders.cancel("does-not-exist")
+
+
+@pytest.mark.parametrize("tail", [b'{"id":', b'{"note":"\xe2\x82', b''])
+def test_append_after_interrupted_line_preserves_both_reminders(tail):
+  first = self_reminders.enqueue("a", "first", due_at=2, now=0)
+  path = self_reminders._store_path()
+  original = path.read_bytes()
+  interrupted = original + tail if tail else original.rstrip(b"\n")
+  path.write_bytes(interrupted)
+
+  second = self_reminders.enqueue("a", "second", due_at=3, now=0)
+
+  assert path.read_bytes().startswith(interrupted)
+  assert self_reminders.list_due(now=3) == [first, second]
+
+
+def test_cancel_after_interrupted_line_stays_cancelled():
+  reminder = self_reminders.enqueue("a", "later", due_at=3, now=0)
+  with self_reminders._store_path().open("ab") as f:
+    f.write(b'{"unfinished":')
+  self_reminders.cancel(reminder["id"])
+  assert self_reminders.list_pending() == []
 
 
 def test_store_is_append_only():
