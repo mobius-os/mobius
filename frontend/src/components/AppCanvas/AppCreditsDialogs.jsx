@@ -71,11 +71,22 @@ function CreditsSheetHead({ appId, name, eyebrow, titleId, title }) {
   )
 }
 
-// Every credits charge an app makes waits here for the owner's Pay: nothing
-// leaves their credits until they have seen who is paid, for what, and how much.
-// With `refusal` ({ title, message, failed }, see answerRefusalSheet), the
-// payment is no longer waiting and the sheet says why: it lapsed (`failed`),
-// or was answered already, so there is nothing left to pay.
+// A vanished question may have been superseded by a settled purchase.
+// Even an older server's suggestion to try again isn't evidence of failure.
+function closedPaymentNotice(payment, refusal) {
+  if (!refusal) return null
+  if (payment.retrying) return {
+    title: 'This retry is no longer waiting',
+    message: 'Check your wallet for the earlier payment.',
+  }
+  if (refusal.failed) return {
+    title: 'This request is no longer open',
+    message: 'Check your wallet for the payment status.',
+  }
+  return refusal
+}
+
+// Every credits charge an app makes waits here for the owner's Pay.
 export function AppCreditsPaymentDialog({
   appId, appName, payment, busy, error, refusal = null, onCancel, onPay, onClose,
 }) {
@@ -88,7 +99,7 @@ export function AppCreditsPaymentDialog({
   })
   const name = appName || payment.app_name || 'This app'
   const figure = paymentAmount(payment)
-  const retryEnded = payment.retrying && refusal
+  const notice = closedPaymentNotice(payment, refusal)
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -96,7 +107,7 @@ export function AppCreditsPaymentDialog({
       <section className="app-consent canvas-credits__sheet">
         <CreditsSheetHead appId={appId} name={name} titleId={titleId}
           eyebrow="Credits payment"
-          title={retryEnded ? 'This retry is no longer waiting' : refusal?.title || 'Confirm your purchase'} />
+          title={notice?.title || 'Confirm your purchase'} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
           <span className="canvas-credits__unit">in credits</span>
@@ -110,17 +121,18 @@ export function AppCreditsPaymentDialog({
               <span>{payment.listing_id ? 'Credits wallet' : 'By'} @{payment.seller} · in {name}</span>
             </div>
           </li>
-          <li className="app-consent__row">
-            <div>
-              <strong>Möbius credits</strong>
-              <span>Taken from your Möbius credits balance.</span>
-            </div>
-          </li>
+          {!notice && (
+            <li className="app-consent__row">
+              <div>
+                <strong>Möbius credits</strong>
+                <span>Taken from your Möbius credits balance.</span>
+              </div>
+            </li>
+          )}
         </ul>
-        {refusal ? (
+        {notice ? (
           <>
-            <p className={refusal.failed ? 'app-consent__error' : 'app-consent__meta'}
-              role="alert">{retryEnded ? 'Check your wallet for the earlier payment.' : refusal.message}</p>
+            <p className="app-consent__meta" role="alert">{notice.message}</p>
             <div className="app-consent__actions">
               <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</Button>
             </div>

@@ -310,7 +310,7 @@ def answer_payment(
   if outcome != credits_confirmations.ANSWERED:
     raise HTTPException(status_code=409, detail={
       "code": "payment_gone",
-      "message": "That payment is no longer waiting. Try it again in the app.",
+      "message": "This request is no longer open. Check your wallet for the payment status.",
     })
   activity.log_event("app_credits_payment", app_id=app.id, slug=app.slug,
                      action=("paid" if body.pay else "cancelled"))

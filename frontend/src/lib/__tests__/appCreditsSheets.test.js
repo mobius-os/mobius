@@ -1,5 +1,6 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { answerRefusalSheet } from '../creditsPayment.js'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -100,20 +101,19 @@ test('the account page Credits row reads its figure like the wallet', () => {
   for (const html of [held, owed]) assert.doesNotMatch(html, /\d credits|>credits( owed)?</)
 })
 
-test('a payment no longer waiting keeps its sheet with the reason and only a Close', () => {
+test('a superseded question says nothing about settlement, even with an older server', () => {
+  const refusal = answerRefusalSheet({ detail: {
+    code: 'payment_gone', message: 'That payment is no longer waiting. Try it again in the app.',
+  } })
   const html = render(createElement(AppCreditsPaymentDialog, {
-    appId: 1, appName: 'Market', payment: PAYMENT,
-    busy: false, error: '', refusal: {
-      title: 'This payment didn’t go through', failed: true,
-      message: 'That payment is no longer waiting. Try it again in the app.',
-    },
+    appId: 1, appName: 'Market', payment: PAYMENT, busy: false, error: '', refusal,
     onCancel: noop, onPay: noop, onClose: noop,
   }))
-  assert.match(html, /role="alert">That payment is no longer waiting. Try it again in the app.</)
-  assert.match(html, /didn’t go through/)
+  assert.match(html, /This request is no longer open/)
+  assert.match(html, /role="alert">Check your wallet for the payment status\.</)
+  assert.doesNotMatch(html, /didn’t go through|Try it again|failed|Taken from|>Pay |>Cancel</)
   button(html, 'Close')
-  assert.doesNotMatch(html, />Pay /)
-  assert.match(html, /0.40/)
+  assert.match(html, /0\.40/)
 })
 
 test('a payment answered already says so, and never that it failed', () => {

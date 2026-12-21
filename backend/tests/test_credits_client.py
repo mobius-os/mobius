@@ -692,9 +692,10 @@ def test_a_marketplace_pays_any_creator_of_its_app_and_nothing_else(client, auth
   headers = _as(db, app, "private")
   paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.50"})
   for seller in ("ana", "bob"):
-    paid = client.post("/api/identity/credits/charges", json={**CHARGE, "seller": seller},
-                       headers=headers)
+    purchase = {**CHARGE, "seller": seller, "idempotency_key": f"prompts-{seller}"}
+    paid = client.post("/api/identity/credits/charges", json=purchase, headers=headers)
     assert paid.status_code == 200, paid.text
+  assert [call["json"]["seller"] for call in _charges_upstream(paired)] == ["ana", "bob"]
   calls = len(paired.calls)
   refused = client.post("/api/identity/credits/charges", json={**CHARGE, "app": "notes"},
                         headers=headers)
@@ -1517,7 +1518,8 @@ def _charges_upstream(service):
 def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, real_payments):
   app = _app(db, "payer")
   headers = _as(db, app, "private")
-  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.40"})
+  identifier = "12345678-1234-4567-89ab-123456789abc"
+  paired.answers["charges"] = (200, {"replayed": False, "charge_id": identifier, "amount": "0.40"})
 
   held = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert held.status_code == 409
@@ -1541,14 +1543,16 @@ def test_every_charge_waits_for_the_owners_pay(client, auth, db, paired, chat, r
                      headers=auth)
   assert paid.status_code == 200 and paid.json()["state"] == "confirmed"
   charged = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
-  assert charged.status_code == 200 and charged.json()["charge_id"] == "c1"
+  assert charged.status_code == 200 and charged.json()["charge_id"] == identifier
   [request] = _charges_upstream(paired)
   assert request["json"]["max_price_micro"] == waiting[0]["price_micro"] == 400_000
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
   # The app's next step failed and it retries the same charge: the owner is
   # not asked to pay again, and the credits service replays the one charge.
+  _replay_charge(paired)
   retried = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
-  assert retried.status_code == 200 and retried.json()["charge_id"] == "c1"
+  assert retried.status_code == 200 and retried.json()["charge_id"] == identifier
+  assert retried.json()["replayed"] and _charges_upstream(paired) == [request]
   assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
@@ -1836,29 +1840,41 @@ def test_an_apps_waiting_payments_are_bounded(client, auth, db, paired, real_pay
   assert len(waiting) == credits_confirmations.MAX_WAITING_PER_APP
 
 
+@pytest.mark.parametrize("settled", [False, True])
 def test_a_replay_does_not_extend_a_confirmations_life(
-  client, auth, db, paired, real_payments, monkeypatch,
+  client, auth, db, paired, real_payments, monkeypatch, settled,
 ):
-  """After Pay, the confirmation expires ten minutes later however often the
-  app replays the charge, so a stale app is asked to pay again."""
+  """Pay expires after ten minutes, independently of any recorded settlement."""
   app = _app(db, "payer")
   headers = _as(db, app, "private")
   clock = [credits_confirmations.time.monotonic()]
   monkeypatch.setattr(credits_confirmations.time, "monotonic", lambda: clock[0])
-  paired.answers["charges"] = (200, {"replayed": False, "charge_id": "c1", "amount": "0.50"})
-
-  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 409
-  pid = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"][0]["id"]
-  client.post(f"/api/apps/{app.id}/credits-charges/{pid}", json={"pay": True}, headers=auth)
-  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
-
-  # A replay just before ten minutes still reads the confirmed answer.
+  path = "/api/identity/credits/charges"
+  questions = f"/api/apps/{app.id}/credits-charges"
+  assert client.post(path, json=CHARGE, headers=headers).status_code == 409
+  pid = client.get(questions, headers=auth).json()["payments"][0]["id"]
+  assert client.post(f"{questions}/{pid}", json={"pay": True}, headers=auth).status_code == 200
+  if settled:
+    paired.answers["charges"] = (200, {"replayed": False, "charge_id": "12345678-1234-4567-89ab-123456789abc"})
+  else:
+    paired.answers["charges"] = httpx.ReadTimeout("no response")
+  assert client.post(path, json=CHARGE, headers=headers).status_code == (200 if settled else 503)
+  if settled:
+    _replay_charge(paired)
   clock[0] += credits_confirmations.CONFIRM_SECONDS - 1
-  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 200
-  # Past ten minutes from Pay, the confirmation is gone: the owner is asked anew.
+  assert client.post(path, json=CHARGE, headers=headers).status_code == (200 if settled else 503)
+  assert client.post(f"{questions}/{pid}", json={"pay": True}, headers=auth).json()["detail"]["code"] == (
+    "payment_already_answered")
   clock[0] += 2
-  again = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
-  assert again.status_code == 409 and again.json()["detail"]["code"] == "confirmation_required"
+  again = client.post(path, json=CHARGE, headers=headers)
+  assert client.post(f"{questions}/{pid}", json={"pay": True}, headers=auth).json()["detail"]["code"] == (
+    "payment_gone")
+  if settled:
+    assert again.status_code == 200 and again.json()["replayed"]
+    assert len(_charges_upstream(paired)) == 1
+  else:
+    assert again.status_code == 409 and again.json()["detail"]["code"] == "confirmation_required"
+    assert len(_charges_upstream(paired)) == 2
 
 
 def test_a_definite_refusal_forgets_the_confirmation(client, auth, db, paired, real_payments):

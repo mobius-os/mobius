@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import credits_client, credits_confirmations, models
+from app import app_consent, credits_client, credits_confirmations, models
 from app.database import get_db
 from app.deps import (
   app_manages_credits,
@@ -42,6 +42,7 @@ from app.deps import (
   get_credits_spender,
   reject_cross_site,
   spend_credits_allows,
+  spend_credits_targets,
   stable_creator_can_be_paid,
 )
 
@@ -210,13 +211,35 @@ def charge_credits_for_call(
       "code": "payment_method_unsupported",
       "message": "Only payments from Möbius credits are supported.",
     })
-  # Apply the same payer view to lookup, quote and charge, including refusals.
-  manages = app_manages_credits(app)
+  # A grant may be taken back while the wallet answers, even after dispatch.
+  # Only disclose balances if the caller has management at admission and disclosure.
+  def manages() -> bool:
+    return app_manages_credits(app) and _current_payer(db, app, manage=True)
+
   try:
     charged = _pay_or_recover(db, app, body)
   except credits_client.CreditsUnavailable as error:
-    raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
-  return charged if manages else credits_client.payer_charge_view(charged)
+    raise credits_client.as_http(error if manages() else credits_client.payer_refusal_view(error)) from error
+  return charged if manages() else credits_client.payer_charge_view(charged)
+
+
+def _current_payer(db: Session, app: models.App, *, manage: bool = False) -> bool:
+  """Recheck the request's authority without refreshing its original snapshot."""
+  # Project the fields used by the consent rules, not the cached ORM object.
+  row = db.execute(select(
+    models.App.manifest_url, models.App.capability_contract, models.App.accepted_consent,
+    models.App.project_templates_json,
+  ).where(
+    models.App.id == app.id, models.App.deleted_at.is_(None),
+    models.App.install_id == app.install_id, models.App.package_id == app.package_id,
+    models.App.token_nonce == app.token_nonce,
+  )).one_or_none()
+  # Compare the targets checked for this request, including for a local app
+  # without a consent id. Re-acceptance never revives an old request.
+  return (row is not None and app_consent.gated(row) == app_consent.gated(app)
+          and app_consent.session_valid(row, app_consent.session_id(app))
+          and spend_credits_targets(row) == spend_credits_targets(app)
+          and (not manage or app_manages_credits(row)))
 
 
 def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
@@ -251,12 +274,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
   decision = credits_confirmations.held(app.install_id, key)
   identity = (app.install_id, app.package_id)
 
-  def current_payer() -> bool:
-    row = db.execute(select(models.App.install_id, models.App.package_id).where(
-      models.App.id == app.id, models.App.deleted_at.is_(None))).one_or_none()
-    return row == identity
-
-  if not current_payer():
+  if not _current_payer(db, app):
     raise credits_confirmations.retry_same_key()
   previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
   legacy = credits_client.legacy_keys(db, app, body.idempotency_key)
@@ -305,10 +323,10 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       resolved(connection)
     return booked, connection
 
-  # A settled payment in either scope is read-only after packaging.
+  # A settled payment in either scope is always read-only.
   # A confirmed retry of an unresolved charge checks again at dispatch.
   if read_only or (reconcile and decision.state != credits_confirmations.CONFIRMED) or (
-      package and reference and reference.settled):
+      reference and reference.settled):
     booked, _ = lookup()
     if booked is not None:
       return booked
@@ -329,7 +347,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       return booked
     quote = _quote(body.seller, body.app, body.action, body.max_price_micro,
                    listing_id=body.listing_id, paying_app=app, pairing=wallet)
-    return quote if current_payer() else None
+    return quote if _current_payer(db, app) else None
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
@@ -350,7 +368,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     credits_client.reserve_charge(key, package, payment.wallet_key, payment.pairing, expected=reference)
     # Recheck after reservation: a later adoption can now see the journal.
     # No POST left yet. Release only a new reservation, never a prior attempt.
-    if not current_payer():
+    if not _current_payer(db, app):
       credits_client.settle_charge(payment.wallet_key, payment.pairing, refused=True)
       raise credits_confirmations.retry_same_key()
     try:

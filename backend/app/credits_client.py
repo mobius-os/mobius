@@ -885,7 +885,7 @@ def reserve_charge(installation: str, package: str | None, sent: str, pairing: s
       raise _charge_outcome_unknown()
     if reference is None:
       db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 0)", (installation, package, sent, pairing))
-    elif (reference.sent, reference.pairing) == (sent, pairing) and not (package and reference.settled):
+    elif (reference.sent, reference.pairing) == (sent, pairing) and not reference.settled:
       db.execute("UPDATE pending SET retried = 1 WHERE sent = ?", (sent,))
     else:
       raise _charge_outcome_unknown()
@@ -954,7 +954,7 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
         remember(key)
         raise
       if reference:
-        if reference.settled and len(keys) > 1 and booked is None:
+        if reference.settled and booked is None:
           raise _charge_outcome_unknown()
         # A confirmed booking under the first-choice key will still win on
         # the next read. On a miss or recovery under a lower-priority key,

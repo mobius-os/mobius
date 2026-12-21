@@ -2412,3 +2412,101 @@ def test_unreadable_history_is_not_a_local_question_conflict(client, auth, db, b
     assert response.status_code == 503 and response.json()["detail"]["code"] == "charge_outcome_unknown"
   assert credits_confirmations.waiting(app.install_id) == [waiting]
   assert not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("stage", [
+  "lookup", "reaccept", "reserve", "retry", "success", "refusal", "targets", "manager",
+])
+def test_charges_use_current_consent_at_dispatch_and_disclosure(
+  client, auth, db, bound, monkeypatch, listing, stage,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",), credits_manage=True)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers, body)
+  if stage == "retry":
+    bound.answers[post] = httpx.ReadTimeout("no response")
+    assert client.post(path, json=body, headers=headers).status_code == 503
+    credits_confirmations.clear()
+    _ask_and_pay(client, auth, app, headers, body)
+    bound.calls.clear()
+  elif stage in ("lookup", "reaccept"):
+    app.package_id = "pkg-payer"
+    db.commit()
+
+  bound.answers[post] = _booking(replayed=False)
+  if stage == "refusal":
+    bound.answers[post] = (409, {"detail": {
+      "code": "insufficient_credits", "message": "Insufficient credits.", "balance_micro": 9}})
+  operation = {
+    "reserve": "reserve_charge", "targets": "reserve_charge",
+    "success": "_checked_charge", "manager": "_checked_charge", "refusal": "_call",
+  }.get(stage, "booked_charge")
+  original = getattr(credits_client, operation)
+
+  def change_consent(*args, **kwargs):
+    monkeypatch.setattr(credits_client, operation, original)
+    try:
+      return original(*args, **kwargs)
+    finally:
+      if stage in ("targets", "manager"):
+        data = dict(app.capability_contract["data"])
+        data.pop("spend_credits" if stage == "targets" else "credits_manage")
+        app.capability_contract = {"data": data}
+        db.commit()
+      else:
+        revoked = client.delete(f"/api/apps/{app.id}/consent", headers=auth)
+        assert revoked.status_code == 200 and revoked.json()["status"] == "required"
+      if stage == "reaccept":
+        db.refresh(app)
+        labels = credits_client.creator_review_labels(app_consent.creator_review_targets(app))
+        digest = app_consent._review_digest(app_consent.current_rows(app), labels)
+        assert app_consent.accept(app, digest, creator_labels=labels)
+        db.commit()
+
+  monkeypatch.setattr(credits_client, operation, change_consent)
+  reply = client.post(path, json=body, headers=headers)
+  assert "balance" not in reply.text
+  if stage in ("success", "manager", "refusal"):
+    assert reply.status_code == (409 if stage == "refusal" else 200)
+    assert len(_calls(bound, post)) == 1
+  else:
+    assert not _calls(bound, post)
+    assert reply.status_code in (403, 503)
+    reference = credits_client.charge_reference(_booked_key(app), None)
+    if stage == "retry":
+      assert reference and not reference.settled and reference.sent == _booked_key(app)
+    else:
+      assert reference is None
+
+
+@pytest.mark.parametrize("listing", [False, True])
+def test_local_settlement_is_read_only_even_if_the_wallet_denies_the_booking(
+  client, auth, db, bound, monkeypatch, listing,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  post = "v2/charges" if listing else "charges"
+  bound.answers[post] = _booking(replayed=False)
+  body = CHARGE if listing else NO_LISTING
+  headers = _as(db, app, "private")
+  path = "/api/identity/credits/charges"
+  _ask_and_pay(client, auth, app, headers, body)
+  assert client.post(path, json=body, headers=headers).status_code == 200
+  for restart in (False, True):
+    if restart:
+      credits_confirmations.clear()
+    missing = client.post(path, json=body, headers=headers)
+    assert missing.status_code == 503 and missing.json()["detail"]["code"] == "charge_outcome_unknown"
+    assert not credits_confirmations.waiting(app.install_id)
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  assert client.post(path, json=body, headers=headers).json()["replayed"] is True
+  assert len(_calls(bound, post)) == 1
