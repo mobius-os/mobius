@@ -57,6 +57,9 @@ function makeStore(initialFiles) {
   }
 }
 
+/** Test seam: forget every shared list, as a fresh page would. */
+export function forgetSharedFileStores() { sharedStores.clear() }
+
 function releaseIdleStore(store, shareKey) {
   // This also runs during effect cleanup, after an owner may have retired its
   // draft. `retainWhile` must only observe that draft, never resolve/create it.

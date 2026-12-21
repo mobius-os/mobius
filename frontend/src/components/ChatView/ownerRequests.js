@@ -253,9 +253,6 @@ export function ownerRequestsReducer(state, action) {
     case 'attach':
       // A file is part of the reply, so attaching one does too.
       return edited(state, action.request, () => (pickOrReply(action.request) ? { selected: [] } : {}))
-    case 'restored':
-      // The saved drafts, taken as they are now on coming on screen.
-      return { ...state, drafts: action.drafts }
     case 'closed': {
       // Requests that left the open list (not merely hidden): their drafts go.
       const drafts = { ...state.drafts }

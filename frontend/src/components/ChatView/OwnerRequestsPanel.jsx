@@ -1,6 +1,6 @@
 /* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
@@ -12,11 +12,11 @@ import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
-import { readOwnerRequestDrafts, saveOwnerRequestDraftChanges } from './questionDraft.js'
+import { useOwnerRequestsLocal } from './ownerRequestsStore.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
-  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
+  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, isEditable,
+  isRestartPress, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -103,11 +103,11 @@ function newCid() {
  * listed are kept.
  *
  * `offscreen` says this chat view is a retained copy not on screen (the
- * workspace keeps one per world). The saved drafts are one record per chat
- * and the message box is chat-scoped: each copy saves only the drafts it
- * changed, only the copy on screen rescues into the message box, and a copy
- * coming on screen takes the saved drafts as they are now and judges once
- * more which of them belong to closed requests.
+ * workspace keeps one per world). Both copies render the chat's one record
+ * of picks, replies, files and sends (ownerRequestsStore.js), and the message
+ * box is chat-scoped, so only the copy on screen rescues into it; a copy
+ * coming on screen judges once which of the record's drafts belong to
+ * requests closed meanwhile.
  *
  * `attachControl({ requestId, revision }, { disabled })` gives an entry's
  * paperclip the props that make it the label of the chat's file chooser
@@ -142,26 +142,20 @@ function newCid() {
  * the owner, and nothing about them changes here. Each request says whether
  * it is muted (`request.muted`); a new or reworded one is not.
  */
-// The chat's saved drafts, their files given ids unique to this read.
-function readSavedDrafts(chatId, read) {
-  const { drafts, files } = readOwnerRequestDrafts(chatId)
-  return { drafts, files: files.map((file, index) => ({ ...file, id: `restored-${read}-${index}-${file.name}` })) }
-}
-
 export default function OwnerRequestsPanel({
   chatId, requests, authoritative = false, hidden = false, offscreen = false, placementHidden = false, presentation = null, onSubmitAnswers, onPressRestart, onMute, onInternalNav,
   onEngagedChange, onSubmitAccepted, onDrawsChange, onRescue, attachControl, attachRef, attachClosedAtOnce,
   rowNodeRef,
   recorded = NONE,
 }) {
-  const [saved] = useState(() => readSavedDrafts(chatId, 0))
-  const [local, dispatch] = useReducer(ownerRequestsReducer, saved, ({ drafts, files }) => initialOwnerRequestsLocal(drafts, files))
-  // The composer's upload path; each chip's group is the request it answers.
-  const filesRef = useRef(saved.files)
-  const { addFiles, removeFile, restoreFiles, releaseFiles } = useFileUpload({
+  const [local, dispatch, savedFiles] = useOwnerRequestsLocal(chatId)
+  // The composer's upload path, shared with the other world's copy like the
+  // record; each chip's group is the request it answers.
+  const { addFiles, removeFile, restoreFiles, releaseFiles, getFiles } = useFileUpload({
     chatId,
-    initialFiles: saved.files,
-    onFilesChange: files => { filesRef.current = files; dispatch({ type: 'files', files }) },
+    shareKey: `owner-requests:${chatId}`,
+    initialFiles: savedFiles,
+    onFilesChange: files => dispatch({ type: 'files', files }),
   })
   // Why files offered to an answer were not all attached, shown until the next attach.
   const [fileNote, setFileNote] = useState('')
@@ -243,17 +237,6 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }
-  // What this panel last read from or saved to the chat's record: it saves
-  // only what it changed since, so a copy that changed nothing never puts
-  // its stale drafts over the other copy's, and an answer settled or an
-  // upload finished while this copy is off screen still reaches the record
-  // (yielding to an edit the copy on screen made meanwhile).
-  const syncedRef = useRef({ drafts: saved.drafts, files: saved.files })
-  useEffect(() => {
-    const after = { drafts: local.drafts, files: local.files }
-    saveOwnerRequestDraftChanges(chatId, { before: syncedRef.current, after, offscreen })
-    syncedRef.current = after
-  }, [chatId, local.drafts, local.files]) // eslint-disable-line react-hooks/exhaustive-deps -- offscreen is read as of the save
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent): the list is the server's versioned projection,
@@ -274,7 +257,7 @@ export default function OwnerRequestsPanel({
   // use the same rescue-before-delete path. Choices alone are discarded.
   const rescueClosed = (ids, drafts = local.drafts) => {
     if (!ids.length) return
-    const rescue = rescuedDrafts(ids, drafts, filesRef.current)
+    const rescue = rescuedDrafts(ids, drafts, getFiles())
     if (rescue.ids.length) {
       const active = typeof document === 'undefined' ? null : document.activeElement
       const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
@@ -286,10 +269,10 @@ export default function OwnerRequestsPanel({
     dispatch({ type: 'closed', ids })
     const dropped = new Set(ids)
     const kept = file => !dropped.has(file.group) || (rescueGroupsRef.current.has(file.group) && file.status === 'uploading')
-    if (filesRef.current.some(file => !kept(file))) restoreFiles(filesRef.current.filter(kept))
+    if (getFiles().some(file => !kept(file))) restoreFiles(getFiles().filter(kept))
   }
-  // Closed requests among the drafts, files and entries this panel holds,
-  // judged once against an authoritative list.
+  // Closed requests among the record's drafts and files and the entries this
+  // copy showed, judged once against an authoritative list.
   const judgeClosed = (drafts, files) => {
     const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
     for (const id of open) shownRef.current.add(id)
@@ -297,26 +280,17 @@ export default function OwnerRequestsPanel({
       .filter(id => id && !open.has(id) && !local.held[id])
     rescueClosed(closed, drafts)
   }
-  // Coming on screen: the record holds this copy's own saved changes and the
-  // other copy's, so take it as it is now (files still uploading here stay),
-  // then judge closed requests against it, as on a remount. Declared before
-  // the live closure below, which then finds nothing left to judge.
-  const savedReadsRef = useRef(0)
+  // Coming on screen: requests may have closed while no copy was on screen
+  // to rescue their typing, so judge the record once, as on a remount.
+  // Declared before the live closure below, which then finds nothing left.
   const wasOffscreenRef = useRef(offscreen)
   useLayoutEffect(() => {
     const cameOnScreen = wasOffscreenRef.current && !offscreen
     wasOffscreenRef.current = offscreen
     if (!cameOnScreen) return
-    savedReadsRef.current += 1
-    const next = readSavedDrafts(chatId, savedReadsRef.current)
-    const files = [...next.files, ...filesRef.current.filter(file => file.status === 'uploading')]
-    syncedRef.current = { drafts: next.drafts, files }
-    dispatch({ type: 'restored', drafts: next.drafts })
-    restoreFiles(files)
-    filesRef.current = files
     restoredDraftsCheckedRef.current = true
     judgePendingRef.current = hidden || !authoritative
-    if (!judgePendingRef.current) judgeClosed(next.drafts, files)
+    if (!judgePendingRef.current) judgeClosed(local.drafts, getFiles())
   }, [offscreen]) // eslint-disable-line react-hooks/exhaustive-deps -- judged at the visibility boundary
   useLayoutEffect(() => {
     // A barring card hides the list but never closes anything; an offscreen
@@ -325,7 +299,7 @@ export default function OwnerRequestsPanel({
     if (judgePendingRef.current) {
       if (!authoritative) return
       judgePendingRef.current = false
-      judgeClosed(local.drafts, filesRef.current)
+      judgeClosed(local.drafts, getFiles())
       return
     }
     const open = new Set((requests || []).filter(request => request?.id).map(request => request.id))
@@ -339,7 +313,7 @@ export default function OwnerRequestsPanel({
     if (restoredDraftsCheckedRef.current || !authoritative || hidden || offscreen) return
     restoredDraftsCheckedRef.current = true
     const open = new Set((requests || []).map(request => request.id))
-    const stale = [...new Set([...Object.keys(local.drafts), ...filesRef.current.map(file => file.group)])]
+    const stale = [...new Set([...Object.keys(local.drafts), ...getFiles().map(file => file.group)])]
       .filter(id => id && !open.has(id) && !shownRef.current.has(id))
     rescueClosed(stale)
   }, [authoritative, hidden, offscreen, requests]) // eslint-disable-line react-hooks/exhaustive-deps -- one authoritative check after hydration
@@ -351,7 +325,7 @@ export default function OwnerRequestsPanel({
     if (!settled.length) return
     if (landed.length) onRescue?.({ text: '', files: landed, focus: false })
     for (const group of groups) if (!local.files.some(file => file.group === group && file.status === 'uploading')) groups.delete(group)
-    restoreFiles(filesRef.current.filter(file => !settled.includes(file)))
+    restoreFiles(getFiles().filter(file => !settled.includes(file)))
   }, [local.files]) // eslint-disable-line react-hooks/exhaustive-deps -- judged per upload change
   // Focus can leave without a blur: the entry or the whole block it was in
   // left the page. Then the owner is no longer in the block.
@@ -367,7 +341,7 @@ export default function OwnerRequestsPanel({
   // barring card is pending, when they must survive its return).
   function fileRoom() {
     const open = new Set(view.entries.filter(entry => isEditable(entry.state)).map(entry => entry.id))
-    return Math.max(0, MAX_ANSWER_FILES - filesRef.current.filter(file => open.has(file.group)).length)
+    return Math.max(0, MAX_ANSWER_FILES - getFiles().filter(file => open.has(file.group)).length)
   }
   function attach(list, request) {
     const room = fileRoom()
@@ -460,8 +434,8 @@ export default function OwnerRequestsPanel({
     // box rather than being lost with the entry.
     const aside = sending.map(asideReply).filter(Boolean)
     const moved = new Set(aside.flatMap(reply => reply.files.map(file => file.id)))
-    releaseFiles(filesRef.current.filter(file => sent.has(file.id)))
-    restoreFiles(filesRef.current.filter(file => !sent.has(file.id) && !moved.has(file.id)))
+    releaseFiles(getFiles().filter(file => sent.has(file.id)))
+    restoreFiles(getFiles().filter(file => !sent.has(file.id) && !moved.has(file.id)))
     dispatch({ type: 'submit_ok' })
     completed(sending)
     moveAside(aside)

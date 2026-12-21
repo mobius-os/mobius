@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
   option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  dispatchOwnerRequests, ownerRequestsRecord, forgetOwnerRequestsRecords, forgetSharedFileStores,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
 
@@ -34,7 +35,10 @@ const LIVE = ownerBlockPresentation({})
 // `picks` lists every chooser the block opened, through the chat's real
 // paperclip control (ownerAnswerFiles.jsx); `attachRef` is the chat's, kept
 // across mounts as the chat view keeps it.
-function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null } } = {}) {
+function mount(requests, { answer = () => ({ status: 'started' }), press = () => ({ status: 'restart_requested' }), attachRef = { current: null }, fresh = true } = {}) {
+  // Each test is a fresh page unless it says otherwise: the chat's shared
+  // record is read again from the saved drafts.
+  if (fresh) { forgetOwnerRequestsRecords(); forgetSharedFileStores() }
   const sent = []
   const picks = []
   const chooser = renderHook(useOwnerAnswerFiles, { onUnplaced: () => {} })
@@ -814,29 +818,31 @@ test('an answer whose response was lost is not moved to the message box when its
   } finally { view.panel.unmount() }
 })
 
-// The workspace keeps a copy of a chat mounted in each world; the saved
-// drafts and the message box are the chat's, owned by the copy on screen.
-// The harness runs one panel at a time, so the copy on screen in the other
-// world acts here through the saved drafts it owns.
+// The workspace keeps a copy of a chat mounted in each world; both render
+// the chat's one record (ownerRequestsStore.js), and only the copy on screen
+// rescues into the chat's message box. The harness runs one panel at a time,
+// so the other world's copy acts here on the shared record directly.
 const SAVED = 'qa-draft:panel-chat:owner-requests'
-const saveDrafts = drafts => localStorage.setItem(SAVED, JSON.stringify({ version: 1, drafts, files: [] }))
 const savedDrafts = () => JSON.parse(localStorage.getItem(SAVED) || '{"drafts":{}}').drafts
+const otherCopy = action => dispatchOwnerRequests(ownerRequestsRecord('panel-chat'), action)
+const changed = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } })
 
-test('an offscreen copy holding typing the other copy then sent never rescues it', () => {
-  saveDrafts({ 'r-tone': { revision: 1, text: 'Casual', selected: [] } })
+test('an offscreen copy never rescues an answer the copy on screen sent, and shows it sent', () => {
   const view = mount([tone, regions])
   view.show({ offscreen: true, authoritative: true })
   try {
-    // The copy on screen sends it: its saved draft is marked sent.
-    saveDrafts({ 'r-tone': { revision: 1, text: 'Casual', selected: [], sent: true } })
+    type(view, 'How formal?', 'Casual')
+    // The other copy, on screen, submits it.
+    const entry = view => ({ id: 'r-tone', index: 0, request: tone, answer: ownerRequestsRecord('panel-chat').state.drafts['r-tone'], files: [] })
+    otherCopy({ type: 'submit', entries: [entry()], cid: 'cid-other' })
     view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [], 'an offscreen copy moves nothing to the message box')
-    assert.equal(savedDrafts()['r-tone'].sent, true, 'nor saves its stale copy over the other\'s')
-    // On screen, it takes the saved drafts: the answer was sent.
     view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [], 'nor on coming on screen: the answer is on its way')
+    otherCopy({ type: 'submit_ok' })
+    view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [])
-    assert.equal(entryNode(view, 'r-tone'), undefined)
-    assert.equal(savedDrafts()['r-tone'], undefined, 'the closed request\'s draft goes')
+    assert.equal(savedDrafts()['r-tone'], undefined, 'accepted: its draft goes')
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
@@ -871,21 +877,17 @@ test('coming on screen under a barring card, typing on a request closed meanwhil
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
-test('a file that finishes uploading while its copy is off screen is still there on coming back', async () => {
-  const server = uploadServer()
+test('typing in the other copy shows here at once', () => {
   const view = mount([tone])
+  view.show({ offscreen: true })
   try {
-    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
-    await tick()
-    view.show({ offscreen: true })
-    server.release()
-    await tick(); await tick()
-    view.show({ offscreen: false })
-    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
-  } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
+    otherCopy({ type: 'type', request: tone, text: 'Formal' })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Formal')
+    assert.equal(savedDrafts()['r-tone'].text, 'Formal', 'and is saved')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
-test('an answer refused while its copy is off screen is typing again, rescued if its request then closes', async () => {
+test('an answer refused while its copy is off screen is typing again here, rescued when its request closes', async () => {
   let refuse
   const view = mount([tone, regions], { answer: () => new Promise((_, reject) => { refuse = reject }) })
   view.show({ authoritative: true })
@@ -893,17 +895,20 @@ test('an answer refused while its copy is off screen is typing again, rescued if
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
     await tick()
+    // This copy leaves the screen with the answer on its way; the refusal
+    // lands in the chat's record, which the copy on screen renders.
     view.show({ offscreen: true })
-    refuse(Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } }))
+    refuse(changed)
     await tick(); await tick()
-    assert.equal(savedDrafts()['r-tone'].sent, undefined, 'the refusal reaches the saved drafts')
+    assert.equal(savedDrafts()['r-tone'].sent, undefined, 'saved as typing again')
+    assert.equal(ownerRequestsRecord('panel-chat').state.drafts['r-tone'].sent, undefined)
     view.show({ offscreen: false })
     view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
-test('a refusal landing off screen never puts its reply over an edit made meanwhile in the other copy', async () => {
+test('a refusal landing never puts its reply over an edit made meanwhile in the other copy', async () => {
   let refuse
   const view = mount([tone], { answer: () => new Promise((_, reject) => { refuse = reject }) })
   view.show({ authoritative: true })
@@ -912,41 +917,28 @@ test('a refusal landing off screen never puts its reply over an edit made meanwh
     click(submit(view.tree()))
     await tick()
     view.show({ offscreen: true })
-    // The copy now on screen edits the reply and saves it.
-    saveDrafts({ 'r-tone': { revision: 1, text: 'Casual, but warm', selected: [] } })
-    refuse(Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-tone'] } }))
+    refuse(changed)
     await tick(); await tick()
+    otherCopy({ type: 'type', request: tone, text: 'Casual, but warm' })
     assert.equal(savedDrafts()['r-tone'].text, 'Casual, but warm')
     view.show({ offscreen: false })
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual, but warm')
   } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
-test('a file finishing off screen joins the files the other copy attached meanwhile', async () => {
+test('a file that finishes uploading while its copy is off screen is attached for both copies and saved', async () => {
   const server = uploadServer()
   const view = mount([tone])
   try {
-    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'a.pdf', { type: 'application/pdf' })])
+    editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
     await tick()
     view.show({ offscreen: true })
-    localStorage.setItem(SAVED, JSON.stringify({ version: 1, drafts: savedDrafts(),
-      files: [{ name: 'b.pdf', size: 3, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }] }))
     server.release()
     await tick(); await tick()
+    assert.deepEqual(ownerRequestsRecord('panel-chat').state.files.map(file => file.name), ['brief.pdf'])
     view.show({ offscreen: false })
-    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name).sort(), ['a.pdf', 'b.pdf'])
+    assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['brief.pdf'])
   } finally { view.panel.unmount(); server.restore(); localStorage.removeItem(SAVED) }
-})
-
-test('a copy coming on screen shows the typing done in the other copy', () => {
-  const view = mount([tone])
-  view.show({ offscreen: true })
-  try {
-    saveDrafts({ 'r-tone': { revision: 1, text: 'Formal', selected: [] } })
-    view.show({ requests: [tone] })
-    view.show({ offscreen: false })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Formal')
-  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
 })
 
 test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {
