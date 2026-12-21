@@ -298,3 +298,26 @@ export function adoptOwnerRequestDraftChange(mine, change, newId) {
   }
   return { ids, drafts, files }
 }
+
+
+/**
+ * What a panel counts as saved (`saved`, the `{drafts, files}` its next save
+ * compares against) once it took in `adopted` (adoptOwnerRequestDraftChange):
+ * the adopted requests as the other panel saved them, every other request as
+ * this panel last saved it. An edit or a finished upload of its own to
+ * another request, not yet saved, stays unsaved, so its next save writes it.
+ */
+export function savedAfterAdopting(saved, adopted) {
+  const drafts = { ...saved.drafts }
+  for (const id of adopted.ids) {
+    if (adopted.drafts[id] === undefined) delete drafts[id]
+    else drafts[id] = adopted.drafts[id]
+  }
+  return {
+    drafts,
+    files: [
+      ...saved.files.filter(file => !adopted.ids.includes(file.group)),
+      ...adopted.files.filter(file => adopted.ids.includes(file.group)),
+    ],
+  }
+}

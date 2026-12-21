@@ -13,7 +13,8 @@ import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import {
-  adoptOwnerRequestDraftChange, readOwnerRequestDrafts, saveOwnerRequestDraftChanges, subscribeOwnerRequestDrafts,
+  adoptOwnerRequestDraftChange, readOwnerRequestDrafts, saveOwnerRequestDraftChanges, savedAfterAdopting,
+  subscribeOwnerRequestDrafts,
 } from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
@@ -258,8 +259,10 @@ export default function OwnerRequestsPanel({
     const adopted = adoptOwnerRequestDraftChange({ drafts: localRef.current.drafts, files: filesRef.current }, change,
       file => `adopted-${adoptedIdRef.current += 1}-${file.name}`)
     if (!adopted) return
-    // Saved already, by the panel that made it: nothing to write back.
-    savedDraftsRef.current = { drafts: adopted.drafts, files: adopted.files }
+    // The adopted requests are saved already, by the panel that made them:
+    // nothing to write back. Only those: this panel's own unsaved edits to
+    // other requests (an upload that finished in the same batch) still save.
+    savedDraftsRef.current = savedAfterAdopting(savedDraftsRef.current, adopted)
     dispatch({ type: 'adopt', ids: adopted.ids, drafts: adopted.drafts, files: adopted.files })
     restoreFiles(adopted.files)
   }

@@ -46,7 +46,9 @@ const vite = await createSsrRenderServer({
     },
   }],
 })
-export const { renderHook } = await vite.ssrLoadModule(hooksPath)
+// `setRerender` stands in for React's scheduler: a test can hold a panel's
+// renders (and their effects) to batch state updates as React does.
+export const { renderHook, __setRerender: setRerender } = await vite.ssrLoadModule(hooksPath)
 export const { default: QuestionCard, CustomAnswerArea } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
 export const { default: OwnerRequestsPanel, SecretEntry, AnsweredBlock, AsideTrace, PICKER_CLOSED_NOTE } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 export const { default: SecureInputCard } = await vite.ssrLoadModule('/src/components/ChatView/SecureInputCard.jsx')

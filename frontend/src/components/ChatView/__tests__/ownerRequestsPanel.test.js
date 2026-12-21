@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
-  option, renderHook, saveOwnerRequestDraftChanges, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  option, renderHook, saveOwnerRequestDraftChanges, setRerender, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
 
@@ -617,6 +617,37 @@ test('an answer another panel sent leaves the block’s copy too: its closing re
     assert.deepEqual(block.rescued, [], 'the sent reply is never offered again')
     assert.equal(editor(block.tree(), 'How formal?').props.value, 'Casual', 'the block’s other drafts are its own')
   } finally { block.panel.unmount() }
+})
+
+test('a file the block finishes as another panel saves a different request is still saved, and survives a reload', async () => {
+  // The chat's block uploads to one question while the app's sheet saves a
+  // file on another; both uploads finish in one batch, so the sheet's save
+  // reaches the block before the block's own save effect runs. Taking in the
+  // sheet's request must not count the block's finished file as saved.
+  const server = uploadServer()
+  let block = mount([tone, publish])
+  try {
+    editor(block.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'tone.pdf', { type: 'application/pdf' })])
+    await tick()
+    // As React batches: state updates land now, the render and its effects later.
+    let pending = false
+    setRerender(() => { pending = true })
+    server.release()
+    await tick(); await tick()
+    assert.equal(pending, true, 'the block’s upload finished, its save not yet run')
+    const hydrated = storedDrafts()
+    saveFromOtherPanel(hydrated, { ...hydrated, files: [...hydrated.files, brief] })
+    setRerender(() => block.panel.rerender())
+    block.panel.rerender()
+    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
+    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
+    assert.deepEqual(storedDrafts().files.map(file => `${file.group}:${file.name}`).sort(),
+      ['r-publish:brief.pdf', 'r-tone:tone.pdf'])
+    block.panel.unmount()
+    block = mount([tone, publish])
+    assert.deepEqual(filesOf(block, 'r-tone').props.files.map(file => file.name), ['tone.pdf'])
+    assert.deepEqual(filesOf(block, 'r-publish').props.files.map(file => file.name), ['brief.pdf'])
+  } finally { block.panel.unmount(); server.restore() }
 })
 
 test('returning to a chat rescues closed restored text and completed files before clearing their drafts', () => {
