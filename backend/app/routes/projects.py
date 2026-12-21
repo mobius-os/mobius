@@ -717,6 +717,16 @@ def _require_save_precondition(
 DISK_FULL = "This Möbius is out of disk space, so this could not be saved. Once some space is free, try again."
 
 
+def is_disk_full(error: BaseException | None) -> bool:
+  """Whether the data volume refused a write for room: its files, or the
+  database."""
+  if isinstance(error, OSError):
+    return error.errno in (errno.ENOSPC, errno.EDQUOT)
+  if isinstance(error, OperationalError):
+    return getattr(error.orig, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+  return False
+
+
 @contextlib.contextmanager
 def _storage_refusals():
   """A write refused for room says why: a member's write past the room
@@ -727,12 +737,8 @@ def _storage_refusals():
     yield
   except project_member_storage.StorageRefused as exc:
     raise HTTPException(413, {"code": exc.code, "message": exc.message}) from None
-  except OSError as exc:
-    if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
-      raise
-    raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
-  except OperationalError as exc:
-    if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+  except (OSError, OperationalError) as exc:
+    if not is_disk_full(exc):
       raise
     raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
 

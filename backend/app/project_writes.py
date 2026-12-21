@@ -211,15 +211,23 @@ class ChangedMeanwhile(RuntimeError):
 
 
 class RollbackIncomplete(RuntimeError):
-  """A changeset failed and could not be wholly undone: something took the
-  place of a file it had to put back. Each original not put back stays kept:
-  in the version store, among the large originals, or in the attempt's
-  private folder outside the project (swept
-  ``project_versions.UNREFERENCED_GRACE_S`` after the attempt began)."""
+  """A changeset failed and could not be wholly undone: a file it had to put
+  back did not go back. ``paths`` names every such file; ``taken_over`` those
+  whose place something new took meanwhile (it stays), the rest could not be
+  put back at all (no room, say). ``cause`` is why the changeset failed in
+  the first place (a full disk still answers as one). Never started again:
+  a retry would meet the paths as they are now and land over what is
+  missing. Each original not put back stays kept: in the version store,
+  among the large originals, or in the attempt's private folder outside the
+  project (swept ``project_versions.UNREFERENCED_GRACE_S`` after the attempt
+  began)."""
 
-  def __init__(self, paths: list[str]):
+  def __init__(self, paths: list[str], *, taken_over: list[str] | None = None,
+               cause: BaseException | None = None):
     super().__init__(f"could not put back {', '.join(paths)}")
     self.paths = paths
+    self.taken_over = list(paths if taken_over is None else taken_over)
+    self.cause = cause
 
 
 _locks: dict[str, threading.Lock] = {}
@@ -334,7 +342,7 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
       with SessionLocal() as db:
         recorded = [_record(db, write, write.replaces, txn_id, at, builds) for write in writes]
         db.commit()
-    except BaseException:
+    except BaseException as failure:
       stranded = _undo(landed, writes, targets, sources, modes, originals, attempt)
       # A large original of a file that is as it was would stay linked to
       # it; one that could not go back is all that is left of its file.
@@ -345,12 +353,15 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
       if stranded:
         log.error("a failed changeset in %s could not put back %s; what it holds stays in %s",
                   project_id, ", ".join(path for path, _ in stranded.values()), attempt.where())
-        taken_over = [path for path, by_later_edit in stranded.values() if by_later_edit]
-        if taken_over:
-          raise RollbackIncomplete(taken_over) from None
-        # Nothing took a path's place: the failure itself is the answer (a
-        # full disk, say), and what could not go back stays kept.
-        raise
+        if not isinstance(failure, Exception):
+          raise  # cancelled or exiting: what could not go back stays kept
+        # The rollback's outcome, apart from why the changeset failed: an
+        # undo that left any file out is never retried as if it were whole.
+        raise RollbackIncomplete(
+          [path for path, _ in stranded.values()],
+          taken_over=[path for path, by_later_edit in stranded.values() if by_later_edit],
+          cause=failure,
+        ) from failure
       attempt.discard()
       raise
   attempt.discard()

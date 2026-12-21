@@ -655,6 +655,43 @@ def test_a_folder_delete_whose_rollback_is_incomplete_is_not_started_again(clien
   assert len(_rows(db, project_id)) == before
 
 
+def test_a_folder_delete_whose_put_back_fails_reports_the_file_and_is_not_started_again(
+  client, auth, db, monkeypatch,
+):
+  """A file edited after its folder delete kept it, then taken: the changeset
+  stops as changed meanwhile. When that newer file cannot go back (an I/O
+  error), the delete is not started again over the missing file: it answers
+  as incomplete, names the file, removes nothing else, and the newer bytes
+  stay kept."""
+  import errno
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "only.md").write_text("first\n")
+  real_take = project_versions.Attempt.take
+  taken = []
+
+  def edit_then_take(self, path):
+    path.write_text("newer\n")  # edited after it was kept, before it is taken
+    taken.append(path.name)
+    return real_take(self, path)
+
+  def put_back_fails(self, slot, path):
+    raise OSError(errno.EIO, "Input/output error")
+
+  monkeypatch.setattr(project_versions.Attempt, "take", edit_then_take)
+  monkeypatch.setattr(project_versions.Attempt, "put_back", put_back_fails)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["paths"]) == ("rollback_incomplete", ["web/only.md"])
+  assert "could not be put back" in detail["message"]
+  assert taken == ["only.md"]  # one attempt only
+  assert (root / "web").is_dir()  # the folder was not removed after it
+  assert len(_rows(db, project_id)) == before
+  assert [path.read_text() for path in _attempt_files(project_id)] == ["newer\n"]
+
+
 def test_a_later_attempt_never_discards_what_an_earlier_one_could_not_put_back(client, auth, db, monkeypatch):
   """Each attempt has its own folder, even when a request is retried with
   the same changeset id: a later attempt that succeeds cleans up only what
@@ -2236,9 +2273,10 @@ def test_a_change_whose_put_back_fails_keeps_the_charge_for_what_the_file_holds(
   monkeypatch.setattr(project_writes, "_record", fail)
   monkeypatch.setattr(project_writes.project_versions, "read", lambda *_args: None)  # nothing to put back
   member = f"member:{_member_id(db, project_id)}"
-  with pytest.raises(OSError):
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
     _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
            pm.Change(path="new.txt", content=b"n" * 50, base_revision=None), actor=member, name="Mo")
+  assert failed.value.paths == ["a.txt"] and isinstance(failed.value.cause, OSError)
   assert (root / "a.txt").stat().st_size == 300
   # The new file was removed again: only the file left changed keeps its charge.
   assert not (root / "new.txt").exists()
