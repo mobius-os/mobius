@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
 import uuid
 from collections.abc import Sequence
@@ -245,9 +246,7 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
       # The file still holds the version planned, so the room planned is the room taken.
       if (held.revision if held else None) != before:
         raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
-      # A failed edit or removal must restore the source's mode, not the
-      # executable flag requested for its replacement.
-      modes.append(source.stat().st_mode & 0o777 if held is not None else 0)
+      modes.append(_mode_of(write, source) if held is not None else 0)
       if not write.deletes:
         project_versions.keep(write.project_id, write.content)
   except BaseException:
@@ -274,8 +273,8 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], mo
   with _lock(project_id):
     written = 0
     try:
-      for write, target, source in zip(writes, targets, sources):
-        _expose(write, target, source)
+      for write, target, source, before in zip(writes, targets, sources, replaced):
+        _expose(write, target, source, before)
         written += 1
       with SessionLocal() as db:
         recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
@@ -295,13 +294,72 @@ def _discard_originals(writes: list[Write], kept: list[project_versions.Kept | N
       project_versions.discard_original(write.project_id, held.original)
 
 
-def _expose(write: Write, target: Path, source: Path) -> None:
+def _mode_of(write: Write, source: Path) -> int:
+  """The permission bits of the file just kept at ``source`` (not
+  following a link). A file removed or swapped for something else since it
+  was kept changed meanwhile; any other error reading it is raised as is."""
+  try:
+    mode = os.lstat(source).st_mode
+  except (FileNotFoundError, NotADirectoryError):
+    mode = None
+  if mode is None or not stat.S_ISREG(mode):
+    raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+  return stat.S_IMODE(mode) & 0o777
+
+
+def _expose(write: Write, target: Path, source: Path, before: str | None) -> None:
   if write.deletes:
-    target.unlink(missing_ok=True)
+    _remove(write, target, before)
     return
   storage_io.atomic_write(target, write.content, mode=0o755 if write.executable else 0o644)
   if write.moves_from:
-    source.unlink(missing_ok=True)
+    try:
+      _remove(write, source, before)
+    except BaseException:
+      target.unlink(missing_ok=True)  # the move did not happen: its new path goes
+      raise
+
+
+def _remove(write: Write, path: Path, before: str | None) -> None:
+  """Remove the file at ``path`` only if it is still the version kept
+  (``before``). A direct writer works outside the source lock, so the file
+  is first taken aside under a name the direct-edit watcher passes over,
+  and what was taken is checked: an edit saved since it was kept goes back
+  and the changeset is refused (``ChangedMeanwhile``) rather than lost."""
+  if before is None:  # nothing was kept, so nothing here to check against
+    path.unlink(missing_ok=True)
+    return
+  aside = path.parent / f".{path.name[:200]}.{os.urandom(4).hex()}.tmp"
+  try:
+    os.rename(path, aside)
+  except FileNotFoundError:
+    return
+  try:
+    taken = workspace_files.file_revision(aside)
+  except OSError:
+    taken = None
+  if taken == before:
+    aside.unlink()
+    return
+  _bring_back(write, aside, path)
+  raise ChangedMeanwhile(f"{write.path} changed while it was being saved")
+
+
+def _bring_back(write: Write, aside: Path, path: Path) -> None:
+  """Put what ``_remove`` took aside back at ``path``, never over a file
+  written there since: then it stays aside, and is logged."""
+  try:
+    os.link(aside, path, follow_symlinks=False)
+  except FileExistsError:
+    log.warning("kept %s in %s aside as %s: a newer file took its place", write.path, write.project_id, aside.name)
+    return
+  except OSError:
+    try:
+      os.rename(aside, path)  # not a file (a folder): moved back as it is
+    except OSError:
+      log.exception("could not put back %s in %s from %s", write.path, write.project_id, aside.name)
+    return
+  aside.unlink()
 
 
 def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],

@@ -600,6 +600,106 @@ def test_rollback_restores_the_original_file_mode(client, auth, db, monkeypatch,
   assert source.stat().st_mode & 0o777 == mode
 
 
+@pytest.mark.parametrize("content", [None, b"new\n"])
+def test_a_file_removed_directly_before_its_mode_is_read_is_a_change_meanwhile(
+  client, auth, db, monkeypatch, content,
+):
+  # The file goes between keeping its version and reading its mode: the
+  # same conflict as any change meanwhile (the Discard route's 409), and
+  # nothing is written.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "run.sh"
+  source.write_bytes(b"old\n")
+  real_keep_original = project_versions.keep_original
+
+  def keep_then_remove(*args, **kwargs):
+    held = real_keep_original(*args, **kwargs)
+    source.unlink()
+    return held
+
+  monkeypatch.setattr(project_versions, "keep_original", keep_then_remove)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("run.sh", content, _rev("old\n")))
+  assert not source.exists()
+  assert [row for row in _rows(db, project_id) if row.path == "run.sh"] == []
+
+
+def test_a_mode_that_cannot_be_read_is_an_error_not_a_change_meanwhile(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  source = _root(db, project_id) / "run.sh"
+  source.write_bytes(b"old\n")
+  real_lstat = os.lstat
+
+  def failing_lstat(path, *args, **kwargs):
+    if Path(path) == source:
+      raise OSError(errno.EIO, "I/O error")
+    return real_lstat(path, *args, **kwargs)
+
+  real_keep_original = project_versions.keep_original
+
+  def keep_then_fail_lstat(*args, **kwargs):
+    held = real_keep_original(*args, **kwargs)
+    monkeypatch.setattr(project_writes.os, "lstat", failing_lstat)
+    return held
+
+  monkeypatch.setattr(project_versions, "keep_original", keep_then_fail_lstat)
+  with pytest.raises(OSError) as raised:
+    _apply(db, project_id, pm.Change("run.sh", b"new\n", _rev("old\n")))
+  assert not isinstance(raised.value, project_writes.ChangedMeanwhile)
+  assert raised.value.errno == errno.EIO
+  assert source.read_bytes() == b"old\n"
+
+
+def _save_directly_after_the_last_check(monkeypatch, path: Path, text: bytes):
+  """An owner's editor saves ``path`` after landing made its last check
+  (kept the file and read its mode) and before the file is removed."""
+  real_mode_of = project_writes._mode_of
+
+  def mode_then_save(write, source):
+    mode = real_mode_of(write, source)
+    path.write_bytes(text)
+    return mode
+
+  monkeypatch.setattr(project_writes, "_mode_of", mode_then_save)
+
+
+def test_a_removal_never_takes_a_direct_save_made_after_the_last_check(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "notes.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"saved directly\n")
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert source.read_bytes() == b"saved directly\n"
+  assert [path.name for path in root.iterdir() if path.name.startswith(".notes.txt")] == []
+  assert [row for row in _rows(db, project_id) if row.path == "notes.txt"] == []
+
+
+def test_a_move_never_takes_a_direct_save_made_after_the_last_check(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  source = root / "old.txt"
+  source.write_bytes(b"old\n")
+  _save_directly_after_the_last_check(monkeypatch, source, b"saved directly\n")
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    _apply(db, project_id, pm.Change("new.txt", b"old\n", _rev("old\n"), from_path="old.txt"))
+  assert source.read_bytes() == b"saved directly\n"
+  assert not (root / "new.txt").exists()
+  assert [path.name for path in root.iterdir() if path.name.startswith(".old.txt")] == []
+
+
+def test_a_removal_still_removes_the_file_it_kept(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  (root / "notes.txt").write_bytes(b"old\n")
+  _txn, [outcome] = _apply(db, project_id, pm.Change("notes.txt", None, _rev("old\n")))
+  assert outcome.result == pm.APPLIED
+  assert not (root / "notes.txt").exists()
+  assert [path.name for path in root.iterdir() if path.name.startswith(".notes.txt")] == []
+
+
 def test_kept_versions_survive_losing_the_repository(client, auth, db):
   project_id, mo, root = _shared_file(client, auth, db, "v1\n")
   _save(client, mo, project_id, "notes.txt", "v2\n", _rev("v1\n"))
@@ -954,7 +1054,7 @@ def test_a_full_database_answers_as_a_full_disk_and_promises_nothing_it_cannot_c
   assert (root / "notes.txt").read_text() == "one\n"
   # Put back cannot allocate either: still the same honest answer, not a 500.
   monkeypatch.setattr(project_writes.storage_io, "atomic_write", no_room_to_put_back)
-  monkeypatch.setattr(project_writes, "_expose", lambda write, target, source: target.write_bytes(write.content))
+  monkeypatch.setattr(project_writes, "_expose", lambda write, target, source, before: target.write_bytes(write.content))
   refused = client.put(
     f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
     json={"content": "two\n", "expected_revision": _rev("one\n")},
