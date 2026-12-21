@@ -122,14 +122,14 @@ export function resizeComposerTextarea(textarea, value = textarea?.value) {
  * rest. The stylesheet stays the one owner of the cap, and a border-box field
  * counts its vertical borders, which `scrollHeight` leaves out.
  */
-export function autoGrowTextarea(textarea) {
+export function autoGrowTextarea(textarea, getStyle = globalThis.getComputedStyle) {
   if (!textarea?.style || textareaUsesNativeSizing()) return
   textarea.style.height = 'auto'
   const contentHeight = Number(textarea.scrollHeight) || 0
   // A display:none pane reports 0; leave the intrinsic height rather than
   // collapsing the field to nothing.
   if (contentHeight <= 0) return
-  const style = globalThis.getComputedStyle?.(textarea)
+  const style = typeof getStyle === 'function' ? getStyle(textarea) : null
   const borders = style?.boxSizing === 'border-box'
     ? (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0)
     : 0
