@@ -42,3 +42,31 @@ def test_reading_skips_damaged_lines_and_honors_the_limit(tmp_path):
   assert [record["n"] for record in read_jsonl_records(ring)] == [1, 2, 3]
   assert [record["n"] for record in read_jsonl_records(ring, limit=2)] == [2, 3]
   assert read_jsonl_records(tmp_path / "missing.jsonl") == []
+
+
+def test_a_truncated_last_record_does_not_consume_the_next_append(tmp_path):
+  ring = tmp_path / "ring.jsonl"
+  ring.write_bytes(b'{"n":1}\n{"n":')
+  assert _append(ring, 2)
+  assert read_jsonl_records(ring) == [{"n": 1}, {"n": 2}]
+
+
+def test_an_unterminated_complete_record_is_preserved(tmp_path):
+  ring = tmp_path / "ring.jsonl"
+  ring.write_bytes(b'{"n":1}')
+  assert _append(ring, 2)
+  assert read_jsonl_records(ring) == [{"n": 1}, {"n": 2}]
+
+
+def test_only_readable_objects_count_towards_the_limit(tmp_path):
+  ring = tmp_path / "ring.jsonl"
+  ring.write_bytes(b'{"n":1}\nnull\n{"n":2}\n[]\n')
+  assert read_jsonl_records(ring, limit=2) == [{"n": 1}, {"n": 2}]
+
+
+def test_invalid_bytes_do_not_stop_reads_or_trimming(tmp_path):
+  ring = tmp_path / "ring.jsonl"
+  ring.write_bytes(b'{"n":1}\n\xff\n{"n":2}\n')
+  assert read_jsonl_records(ring) == [{"n": 1}, {"n": 2}]
+  assert _append(ring, 3, high_water=3, trim_target=2)
+  assert read_jsonl_records(ring) == [{"n": 2}, {"n": 3}]

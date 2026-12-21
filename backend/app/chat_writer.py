@@ -6037,6 +6037,8 @@ class ChatWriterActor:
       )
       if not settings.get("model") and effective.get("model"):
         settings["model"] = effective["model"]
+        if effective.get("model_installation"):
+          settings["model_installation"] = effective["model_installation"]
         chat.agent_settings_json = settings
       self._remember_admitted_owner_model_use(db, effective.get("model"))
     notification_failed = self._commit_admitted_run_start(

@@ -305,14 +305,14 @@ def normalize_codex_usage(
   final_total = _codex_breakdown(_member(final_usage, "total"))
   final_last = _codex_breakdown(_member(final_usage, "last"))
 
-  # A cumulative provider counter must contain its own latest call and never
-  # move backwards between notifications. If an SDK/server reset violates
-  # either invariant, the only honest bounded fallback is the latest call;
+  # The thread total can increase across a reset but still leave less
+  # than the latest call once the pre-turn baseline is removed. If any
+  # counter is inconsistent, use the latest call as a lower bound;
   # retain the calculation label so benchmark consumers can exclude it.
   counter_reset = any(
     first_total[field] < first_last[field]
     or final_total[field] < first_total[field]
-    or final_total[field] < final_last[field]
+    or final_total[field] - baseline[field] < final_last[field]
     for field in _CODEX_FIELDS
   )
   if counter_reset:

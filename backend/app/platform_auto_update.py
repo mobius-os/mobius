@@ -150,6 +150,8 @@ def read_state(path: Path | None = None) -> dict:
     raw = json.loads((path or STATE_PATH).read_text())
   except (OSError, ValueError):
     return {"schedule": AutoUpdateSchedule()}
+  if not isinstance(raw, dict):
+    return {"schedule": AutoUpdateSchedule()}
   try:
     schedule = AutoUpdateSchedule.model_validate(raw.get("schedule") or {})
   except ValidationError:
@@ -201,12 +203,15 @@ def save_schedule(schedule: AutoUpdateSchedule, path: Path | None = None) -> dic
   return update_state(mutate, path)
 
 
-def claim_slot(slot: datetime, path: Path | None = None) -> None:
-  """Mark a scheduled time as handled before its run starts, keeping a schedule
-  the owner saves in the same moment."""
-  def mutate(state: dict) -> None:
+def claim_slot(slot: datetime, snapshot: dict, path: Path | None = None) -> bool:
+  """Claim the due time only if the schedule and run record are still current."""
+  with _LOCK:
+    state = read_state(path)
+    if state != snapshot:
+      return False
     state["last_handled"] = iso(slot)
-  update_state(mutate, path)
+    write_state(state, path)
+    return True
 
 
 def record_run(state: dict, outcome: str, *, target_sha=None, chat_id=None, detail=None) -> RunRecord:

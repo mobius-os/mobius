@@ -4,6 +4,7 @@ from datetime import timedelta
 
 from urllib.parse import urlsplit
 
+from app import auth as auth_tokens
 from app import models
 from app.timeutil import now_naive_utc
 
@@ -258,3 +259,129 @@ def test_people_name_the_owner_by_their_handle_not_the_local_username(client, au
   monkeypatch.setattr(identity, "owner_handle", unreachable)
   owner = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["members"][0]
   assert owner["display_name"] and not owner["display_name"].startswith("@")
+
+
+# -- a link guest's session, kept across tab closes ------------------------------------
+
+def _renew(client, project_id, headers):
+  return client.post(f"/api/projects/{project_id}/member-access/renew", headers=headers)
+
+
+def _leave(client, project_id, headers):
+  return client.post(f"/api/projects/{project_id}/member-access/leave", headers=headers)
+
+
+def test_a_link_guest_renews_into_a_fresh_session_for_the_same_project_and_member(client, auth):
+  project = _project(client, auth)
+  other = _project(client, auth, "Not shared")
+  _row, secret = _invite(client, auth, project["id"])
+  session, guest = _redeem(client, secret)
+
+  renewed = _renew(client, project["id"], guest)
+  assert renewed.status_code == 200, renewed.text
+  assert renewed.headers["cache-control"] == "no-store"
+  claims = auth_tokens.decode_access_token(renewed.json()["access_token"])
+  original = auth_tokens.decode_access_token(session["access_token"])
+  assert claims["scope"] == "project_collaborator"
+  assert (claims["project_id"], claims["project_member"], claims["member_epoch"]) == (
+    project["id"], session["member_id"], original["member_epoch"],
+  )
+  assert claims["exp"] >= original["exp"]
+  fresh = {"Authorization": f"Bearer {renewed.json()['access_token']}"}
+  assert client.get(f"/api/projects/{project['id']}", headers=fresh).status_code == 200
+  # Still confined to this one project.
+  assert client.get("/api/projects", headers=fresh).status_code == 403
+  assert client.get(f"/api/projects/{other['id']}", headers=fresh).status_code == 404
+  assert _renew(client, other["id"], fresh).status_code == 404
+
+
+def test_an_expired_guest_session_cannot_be_renewed(client, auth, db):
+  project = _project(client, auth)
+  _row, secret = _invite(client, auth, project["id"])
+  session, _guest = _redeem(client, secret)
+  owner = db.query(models.Owner).first()
+  expired = auth_tokens.create_project_collaborator_token(
+    owner_username=owner.username, owner_epoch=owner.token_epoch,
+    project_id=project["id"], member_id=session["member_id"], member_epoch=0,
+    expires_delta=timedelta(seconds=-5),
+  )
+  assert _renew(client, project["id"], {"Authorization": f"Bearer {expired}"}).status_code == 401
+
+
+def test_removing_a_guest_voids_every_session_they_renewed(client, auth):
+  project = _project(client, auth)
+  _row, secret = _invite(client, auth, project["id"])
+  session, guest = _redeem(client, secret)
+  renewed = {"Authorization": f"Bearer {_renew(client, project['id'], guest).json()['access_token']}"}
+
+  assert client.delete(
+    f"/api/projects/{project['id']}/members/{session['member_id']}", headers=auth,
+  ).status_code == 204
+  for headers in (guest, renewed):
+    assert client.get(f"/api/projects/{project['id']}", headers=headers).status_code == 401
+    assert _renew(client, project["id"], headers).status_code == 401
+
+
+def test_the_owner_has_no_member_session_to_renew_or_leave(client, auth):
+  project = _project(client, auth)
+  assert _renew(client, project["id"], auth).status_code == 403
+  assert _leave(client, project["id"], auth).status_code == 403
+
+
+def test_leaving_ends_the_guests_membership_on_the_server(client, auth):
+  project = _project(client, auth)
+  _row, sam_secret = _invite(client, auth, project["id"], name="Sam")
+  _row, kim_secret = _invite(client, auth, project["id"], name="Kim")
+  sam_session, sam = _redeem(client, sam_secret, "Sam")
+  _kim_session, kim = _redeem(client, kim_secret, "Kim")
+  renewed = {"Authorization": f"Bearer {_renew(client, project['id'], sam).json()['access_token']}"}
+
+  assert _leave(client, project["id"], sam).status_code == 204
+  # Every copy of their session ends at once, on every device.
+  for headers in (sam, renewed):
+    assert client.get(f"/api/projects/{project['id']}", headers=headers).status_code == 401
+    assert _renew(client, project["id"], headers).status_code == 401
+    assert _leave(client, project["id"], headers).status_code == 401
+  # The owner sees them gone; the other guest keeps working.
+  members = client.get(f"/api/projects/{project['id']}/collaboration", headers=auth).json()["members"]
+  assert sam_session["member_id"] not in {member["id"] for member in members}
+  assert client.get(f"/api/projects/{project['id']}", headers=kim).status_code == 200
+  assert _renew(client, project["id"], kim).status_code == 200
+
+
+def test_a_guest_leaves_only_their_own_project(client, auth):
+  project = _project(client, auth)
+  other = _project(client, auth, "Not shared")
+  _row, secret = _invite(client, auth, project["id"])
+  _session, guest = _redeem(client, secret)
+
+  assert _leave(client, other["id"], guest).status_code == 404
+  assert client.get(f"/api/projects/{project['id']}", headers=guest).status_code == 200
+
+
+def test_leaving_refuses_a_cross_site_request(client, auth):
+  project = _project(client, auth)
+  _row, secret = _invite(client, auth, project["id"])
+  _session, guest = _redeem(client, secret)
+
+  refused = _leave(client, project["id"], {**guest, "Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"})
+  assert refused.status_code == 403
+  assert client.get(f"/api/projects/{project['id']}", headers=guest).status_code == 200
+
+
+def test_a_deleted_project_renews_no_session_but_its_guest_can_still_leave(client, auth, db):
+  project = _project(client, auth)
+  _row, secret = _invite(client, auth, project["id"])
+  session, guest = _redeem(client, secret)
+  db.get(models.Project, project["id"]).deleted_at = now_naive_utc()
+  db.commit()
+
+  # No fresh session for a deleted project, so a kept one runs out.
+  assert _renew(client, project["id"], guest).status_code == 404
+  assert _leave(client, project["id"], guest).status_code == 204
+  # Recovering the project does not bring back someone who left.
+  db.get(models.Project, project["id"]).deleted_at = None
+  db.commit()
+  db.expire_all()
+  assert db.get(models.ProjectMember, session["member_id"]).revoked_at is not None
+  assert client.get(f"/api/projects/{project['id']}", headers=guest).status_code == 401

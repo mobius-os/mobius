@@ -186,10 +186,31 @@ function GlobalSearchResult({
   )
 }
 
+const SEARCH_PLACEHOLDER = 'Search commands, chats, projects, apps, and app details'
+const NARROW_SEARCH_PLACEHOLDER = 'Search everything'
+const NARROW_SEARCH_QUERY = '(max-width: 519px)'
+
+/** The full placeholder does not fit a phone-width field, so narrow screens get a short one. */
+function useNarrowSearchField() {
+  const [narrow, setNarrow] = useState(() => (
+    typeof window !== 'undefined' && !!window.matchMedia?.(NARROW_SEARCH_QUERY).matches
+  ))
+  useEffect(() => {
+    const query = window.matchMedia?.(NARROW_SEARCH_QUERY)
+    if (!query) return undefined
+    const update = () => setNarrow(query.matches)
+    update()
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
+  return narrow
+}
+
 export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onRunCommand }) {
   // Window-scoped by design (PaneHost.jsx): search spans the whole workspace.
   const windowHost = useOverlayHost('window').host
   const dialogRef = useRef(null)
+  const narrowField = useNarrowSearchField()
   const inputRef = useRef(null)
   const contentRef = useRef(null)
   const chatSearchControllerRef = useRef(null)
@@ -471,8 +492,8 @@ export default function GlobalSearch({ commands = [], onClose, onOpenTarget, onR
               if (contentRef.current) contentRef.current.scrollTop = 0
             }}
             onKeyDown={handleSearchKeyDown}
-            placeholder="Search commands, chats, projects, apps, and app details"
-            aria-label="Search commands, chats, projects, apps, and app details"
+            placeholder={narrowField ? NARROW_SEARCH_PLACEHOLDER : SEARCH_PLACEHOLDER}
+            aria-label={SEARCH_PLACEHOLDER}
             role="combobox"
             aria-autocomplete="list"
             aria-controls={resultListIds || undefined}

@@ -102,6 +102,10 @@ def merge3(base: bytes, ours: bytes, theirs: bytes) -> bytes | None:
   merged = list(lines)
   for first, last, new in sorted(edits, key=lambda edit: (edit[0], edit[1] != edit[0], edit[1]), reverse=True):
     merged[first:last] = list(new)
+  # An edit removed the last newline while the other side appended a
+  # line. Joining these bytes would silently turn two lines into one.
+  if any(not line.endswith((b"\n", b"\r")) for line in merged[:-1]):
+    return None
   if _counted_twice(lines, ours.splitlines(keepends=True), theirs.splitlines(keepends=True), merged):
     # Both sides made the same change but their diffs placed it differently,
     # so it would land twice (or a line both removed would go twice): git's
