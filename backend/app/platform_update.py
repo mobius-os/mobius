@@ -2799,7 +2799,31 @@ def _image_work_owed(
       platform_activation.path_is_image_owned(path)
       and _image_runs(repo, path, baked, _git_blob(repo, release, path))
     )
+    and not _image_copy_runs(path, _git_blob(repo, release, path))
   ]
+
+
+def _image_copy_runs(path: str, content: bytes | None) -> bool:
+  """Whether the image copy that boot runs in place of ``path`` (agent root
+  off: the broker and the linked helper commands) is exactly ``content``.
+
+  The build record carries no hash for these, so the root-owned image copy
+  itself is the baseline. Unreadable counts as not running it, so the work
+  stays owed."""
+  if not platform_activation.runs_from_image_when_agent_root_is_off(path):
+    return False
+  prefix = "backend/runtime/"
+  copy = (
+    runtime_provenance.deployed_runtime_root() / path[len(prefix):]
+    if path.startswith(prefix)
+    else platform_activation.IMAGE_SCRIPTS_DIR / path.rpartition("/")[2]
+  )
+  try:
+    return copy.read_bytes() == content
+  except FileNotFoundError:
+    return content is None
+  except OSError:
+    return False
 
 
 def _image_runs(

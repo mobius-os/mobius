@@ -740,13 +740,16 @@ def test_drain_requires_root_open_prepare_accept_order(tmp_path, monkeypatch):
 
 def _drain_argv(tmp_path, monkeypatch, env_reply):
   """The argv of the one `docker exec` request_drain runs, given the Docker
-  record of the container's environment (`env_reply`: JSON text or None)."""
+  record of the container's environment (`env_reply`: JSON text, None for a
+  failed inspect, or an exception instance the inspect raises)."""
   data = tmp_path / "data"
   data.mkdir(exist_ok=True)
   exec_calls = []
 
   def command(args, **_kwargs):
     if args[1:3] == ["container", "inspect"]:
+      if isinstance(env_reply, BaseException):
+        raise env_reply
       if env_reply is None:
         return subprocess.CompletedProcess(args, 1, stdout="", stderr="gone")
       return subprocess.CompletedProcess(args, 0, stdout=env_reply, stderr="")
@@ -791,6 +794,38 @@ def test_drain_treats_an_unreadable_container_record_as_sudo_off(
     argv = _drain_argv(tmp_path, monkeypatch, reply)
     assert argv[2:4] == ["-u", "mobius"]
     assert not any("/data/" in part for part in argv)
+
+
+def test_drain_treats_a_timed_out_container_lookup_as_sudo_off(
+  tmp_path, monkeypatch
+):
+  # docker_command raises even with check=False; the lookup must fall back to
+  # the unprivileged drain like any other failed read.
+  argv = _drain_argv(
+    tmp_path, monkeypatch, subprocess.TimeoutExpired(["docker", "container"], 30),
+  )
+
+  assert argv[2:4] == ["-u", "mobius"]
+  assert "-I" in argv
+  assert not any("/data/" in part for part in argv)
+
+
+def test_a_timed_out_drain_itself_is_not_swallowed(tmp_path, monkeypatch):
+  data = tmp_path / "data"
+  data.mkdir()
+
+  def command(args, **_kwargs):
+    if args[1:3] == ["container", "inspect"]:
+      return subprocess.CompletedProcess(args, 0, stdout="[]", stderr="")
+    raise subprocess.TimeoutExpired(args, 90)
+
+  monkeypatch.setattr(host, "restart_ledger", lambda *_a, **_k: True)
+  monkeypatch.setattr(host, "docker_command", command)
+
+  with pytest.raises(subprocess.TimeoutExpired):
+    host.request_drain(
+      {"data_dir": data, "control_dir": data / "mobius-rebuild"}, "a" * 32, "cid",
+    )
 
 
 def test_docker_observations_and_drain_use_finite_deadlines(tmp_path, monkeypatch):

@@ -209,8 +209,12 @@ broker cannot serve those routes: that boot uses the baked platform. The first
 rule already refuses a served epoch behind the image, so with the switch at `0`
 the two epochs must match.
 Activation and provenance follow the same choice: with the switch at `0`, an edit to
-the broker is classified as needing a new image (not a restart), and runtime
-parity compares the broker like any other image-owned module.
+the broker, or to a helper command the entrypoint links from `/app/scripts`, is
+classified as needing a new image (not a restart), and a served broker whose epoch
+is ahead of the image's is reported as behind. A local broker edit is a custom-image
+need, never image damage: the build record does not carry the broker, so runtime
+parity does not compare it in either mode. The release check judges the broker and
+those helpers against the root-owned image copy.
 
 The same rule covers the rest of boot: the root-run service-token refresh
 imports `app` from `/app/platform-baked/backend` and the `/usr/local/bin` helper

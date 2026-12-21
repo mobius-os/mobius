@@ -137,6 +137,27 @@ _IMAGE_RUN_RUNTIME_MODULE_RULE = _Rule(
   exact=_SERVED_RUNTIME_MODULE_RULE.exact,
 )
 
+# Where the image keeps the scripts boot links into ``/usr/local/bin`` once
+# agent root is disabled (see the helper loop in ``entrypoint.sh``).
+IMAGE_SCRIPTS_DIR = Path("/app/scripts")
+
+_LIVE_MAINTENANCE_RULE = _Rule(
+  "live_maintenance_tooling",
+  ActivationLevel.LIVE,
+  "Maintenance tooling is executed from the live platform checkout.",
+  prefixes=("backend/scripts/",),
+)
+
+# Boot links these from ``IMAGE_SCRIPTS_DIR`` instead of the checkout when
+# agent root is disabled, so a served edit never changes the command that runs.
+_IMAGE_LINKED_HELPER_RULE = _Rule(
+  "image_linked_helper",
+  ActivationLevel.IMAGE_REBUILD,
+  "Agent root is disabled, so this helper command is linked from the image, "
+  "not the served checkout; a restart does not load an edit to it.",
+  prefixes=("backend/scripts/",),
+)
+
 # Ordered first-match rules.  Narrow baked/deployment inputs precede the broad
 # backend runtime rule.  A path may require only one owning activation boundary;
 # mixed updates still report every distinct rule they touch.
@@ -276,12 +297,7 @@ _RULES = (
     "The commit launcher changed and is refreshed during server startup.",
     exact=("backend/scripts/pm-commit",),
   ),
-  _Rule(
-    "live_maintenance_tooling",
-    ActivationLevel.LIVE,
-    "Maintenance tooling is executed from the live platform checkout.",
-    prefixes=("backend/scripts/",),
-  ),
+  _LIVE_MAINTENANCE_RULE,
   _Rule(
     "backend_development_source",
     ActivationLevel.LIVE,
@@ -331,31 +347,58 @@ def _rule_for_path(path: str) -> _Rule | None:
   return next((rule for rule in _RULES if rule.matches(normalized)), None)
 
 
+def _is_image_linked_helper(path: str) -> bool:
+  """Whether boot links this script from the image when agent root is off.
+
+  Mirrors the helper loop in ``entrypoint.sh``: a direct child of the image's
+  scripts directory that is executable, except ``entrypoint.sh`` itself.
+  ``pm-commit`` and the bootstrap scripts have their own earlier rules, so
+  only a path the live-tooling rule would claim reaches this check.
+  """
+  directory, _, name = path.rpartition("/")
+  if directory != "backend/scripts" or name == "entrypoint.sh":
+    return False
+  baked = IMAGE_SCRIPTS_DIR / name
+  return baked.is_file() and os.access(baked, os.X_OK)
+
+
 def _rule_for_activation(path: str) -> _Rule | None:
   """The rule that says what activates a change to ``path`` on this host.
 
-  Differs from ``_rule_for_path`` only for the served protected-runtime module
-  when agent root is disabled: the launcher then runs the image copy, so the
-  served edit is not what runs. ``path_is_image_owned`` deliberately keeps
-  using ``_rule_for_path``: the image's recorded input hashes are built
-  without this switch and must keep the same path set.
+  Differs from ``_rule_for_path`` only when agent root is disabled and boot
+  runs the image copy of a path that is otherwise served source: the broker
+  module the launcher starts, and the helper commands linked into
+  ``/usr/local/bin``. A served edit to those is never loaded, so only a new
+  image changes them. ``path_is_image_owned`` deliberately keeps using
+  ``_rule_for_path``: the image's recorded input hashes are built without this
+  switch and must keep the same path set.
   """
   rule = _rule_for_path(path)
-  if rule is _SERVED_RUNTIME_MODULE_RULE and agent_root_disabled():
+  if not agent_root_disabled():
+    return rule
+  if rule is _SERVED_RUNTIME_MODULE_RULE:
     return _IMAGE_RUN_RUNTIME_MODULE_RULE
+  if rule is _LIVE_MAINTENANCE_RULE and _is_image_linked_helper(path):
+    return _IMAGE_LINKED_HELPER_RULE
   return rule
+
+
+def runs_from_image_when_agent_root_is_off(path: str) -> bool:
+  """Whether boot runs the image copy of ``path`` only because agent root is off."""
+  return _rule_for_activation(path) is not _rule_for_path(path)
 
 
 def runtime_module_is_image_owned(relative_name: str) -> bool:
   """Whether a protected-runtime module must still come verbatim from the image.
 
   Modules the frozen launcher starts from the served checkout are ordinary
-  source, so a served/image difference there is expected rather than a fault
-  (unless agent root is disabled: the launcher then runs the image copy).
+  source, so a served/image difference there is expected rather than a fault.
+  That holds with agent root disabled too: the build record never carried the
+  broker, so a local broker edit is not image damage (activation reports it as
+  needing an image through ``_rule_for_activation``).
   Everything else under ``backend/runtime`` stays image-owned.
   """
-  rule = _rule_for_activation(f"backend/runtime/{relative_name}")
-  return bool(rule and rule.level is ActivationLevel.IMAGE_REBUILD)
+  return path_is_image_owned(f"backend/runtime/{relative_name}")
 
 
 def backend_import_probe_required(paths: Iterable[str]) -> bool:

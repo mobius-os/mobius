@@ -228,11 +228,13 @@ def test_sudo_on_edited_served_broker_stays_current(
 
 
 @pytest.mark.parametrize(("served_epoch", "image_epoch"), [(2, 2), (3, 2)])
-def test_sudo_off_edited_served_broker_is_not_reported_current(
+def test_sudo_off_edited_served_broker_is_never_image_damage(
   tmp_path, monkeypatch, served_epoch, image_epoch,
 ):
-  """Agent root off: the launcher runs the image copy, so the edit is not what
-  runs and the activation path asks for a new image rather than a restart."""
+  """Agent root off: the edit is not what runs, but it is a local edit that
+  needs a custom image (activation says so), not damage to the running image.
+  The build record never carried the broker, so a mismatch here could never be
+  cleared by an official replacement; only the route-epoch check reports it."""
   monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
   source, deployed = _edited_broker_trees(
     tmp_path, served_epoch=served_epoch, image_epoch=image_epoch,
@@ -240,11 +242,8 @@ def test_sudo_off_edited_served_broker_is_not_reported_current(
 
   parity = provenance.protected_runtime_status(source, deployed)
 
-  assert parity["state"] == "stale"
-  assert parity["mismatched_paths"] == ["identity_broker.py"]
-  assert provenance.activation_paths(parity) == [
-    "backend/runtime/identity_broker.py",
-  ]
+  assert parity["state"] == "current"
+  assert provenance.activation_paths(parity) == []
   served = provenance.served_runtime_status(source, deployed)[0]
   # Same epoch: the image broker has every route the served backend needs.
   # Newer epoch: the launcher falls back to the image, which is behind.

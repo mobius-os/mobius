@@ -11995,3 +11995,90 @@ def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
   assert detail["code"] == "platform_main_held_elsewhere"
   assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
   assert "free main" in detail["message"] and "switch" not in detail["message"]
+
+
+# --- Agent root off: the image runs its own broker and linked helper commands.
+
+_BROKER_PATH = "backend/runtime/identity_broker.py"
+_HELPER_PATH = "backend/scripts/mapi"
+
+
+@pytest.fixture
+def sudo_off_image_copies(tmp_path, monkeypatch):
+  """An image whose broker and ``mapi`` are the bytes ``image``, and a release
+  whose blobs the test sets through the returned dict."""
+  runtime = tmp_path / "image-runtime"
+  scripts = tmp_path / "image-scripts"
+  runtime.mkdir()
+  scripts.mkdir()
+  (runtime / "identity_broker.py").write_bytes(b"image\n")
+  (scripts / "mapi").write_bytes(b"image\n")
+  (scripts / "mapi").chmod(0o755)
+  release_blobs: dict[str, bytes | None] = {}
+  monkeypatch.setenv("MOBIUS_PROTECTED_RUNTIME_DIR", str(runtime))
+  monkeypatch.setattr(platform_activation, "IMAGE_SCRIPTS_DIR", scripts)
+  monkeypatch.setattr(pu, "_build_info", lambda: {"image_inputs": {"Dockerfile": "x"}})
+  monkeypatch.setattr(pu, "_rev", lambda repo, ref: "r" * 40)
+  monkeypatch.setattr(pu, "_git_blob", lambda repo, rev, path: release_blobs.get(path))
+  return release_blobs
+
+
+@pytest.mark.parametrize("path", [_BROKER_PATH, _HELPER_PATH])
+def test_sudo_off_official_update_is_owed_only_where_it_differs_from_the_image(
+  sudo_off_image_copies, monkeypatch, path,
+):
+  """Official update still owed vs. an official image that already runs the
+  release's bytes (a local edit then needs a custom image, which
+  ``local_image_changes`` reports through the classifier)."""
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+
+  sudo_off_image_copies[path] = b"newer official\n"
+  assert pu._image_work_owed(Path("."), [path], "release") == [path]
+  sudo_off_image_copies[path] = b"image\n"
+  assert pu._image_work_owed(Path("."), [path], "release") == []
+  sudo_off_image_copies[path] = None
+  assert pu._image_work_owed(Path("."), [path], "release") == [path]
+
+
+@pytest.mark.parametrize("path", [_BROKER_PATH, _HELPER_PATH])
+def test_sudo_on_release_check_is_unchanged_for_broker_and_helpers(
+  sudo_off_image_copies, monkeypatch, path,
+):
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+  sudo_off_image_copies[path] = b"image\n"
+
+  assert pu._image_work_owed(Path("."), [path], "release") == [path]
+
+
+@pytest.mark.parametrize("sudo", [None, "0"])
+def test_local_broker_edit_is_never_image_damage(
+  tmp_path, monkeypatch, sudo,
+):
+  """Real image damage (an image-owned module that differs) stays owed whatever
+  the release says; a served broker edit does not, in either mode, so one
+  official replacement settles it."""
+  if sudo is None:
+    monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+  else:
+    monkeypatch.setenv("MOBIUS_AGENT_SUDO", sudo)
+  source = tmp_path / "source"
+  deployed = tmp_path / "deployed"
+  for tree, ledger in ((source, b"damaged\n"), (deployed, b"image\n")):
+    tree.mkdir()
+    (tree / "restart_ledger.py").write_bytes(ledger)
+  (source / "identity_broker.py").write_bytes(b"BROKER_ROUTE_EPOCH = 2\n# edit\n")
+  (deployed / "identity_broker.py").write_bytes(b"BROKER_ROUTE_EPOCH = 2\n")
+  monkeypatch.setenv("MOBIUS_PROTECTED_RUNTIME_DIR", str(deployed))
+  monkeypatch.setattr(pu, "RESTART_NEEDED_FLAG", tmp_path / "none.json")
+  monkeypatch.setattr(pu, "_served_platform_sha", lambda: None)
+  monkeypatch.setattr(pu, "image_input_drift", lambda repo: [])
+  monkeypatch.setattr(pu, "_image_work_owed", lambda repo, paths, release: [])
+  monkeypatch.setattr(pu, "_protected_runtime_status", lambda repo: (
+    pu.runtime_provenance.protected_runtime_status(source, deployed)
+  ))
+  # The deployed ledger differs from the served one and is not proven the image's own.
+  monkeypatch.setattr(pu, "_deployed_runtime_is_image_own", lambda path: False)
+
+  owed, _ = pu._pending_activation_work(tmp_path, release="r" * 40)
+
+  assert owed == ["backend/runtime/restart_ledger.py"]

@@ -192,9 +192,11 @@ def test_served_runtime_module_needs_an_image_when_agent_root_is_off(agent_sudo_
 
   assert impact["level"] == "image_rebuild"
   assert [reason["code"] for reason in impact["reasons"]] == ["image_run_runtime_module"]
-  assert activation.runtime_module_is_image_owned("identity_broker.py") is True
-  # Other runtime modules are unchanged by the switch.
+  # Ownership for the damage check does not follow the switch: the build record
+  # never carried the broker, so a local edit is not image damage.
+  assert activation.runtime_module_is_image_owned("identity_broker.py") is False
   assert activation.runtime_module_is_image_owned("restart_ledger.py") is True
+  assert activation.runs_from_image_when_agent_root_is_off(_BROKER) is True
 
 
 def test_served_runtime_module_still_restarts_when_agent_root_is_on(monkeypatch):
@@ -205,6 +207,7 @@ def test_served_runtime_module_still_restarts_when_agent_root_is_on(monkeypatch)
     impact = activation.classify_activation([_BROKER], deployment="self_hosted")
     assert impact["level"] == "server_restart", value
     assert activation.runtime_module_is_image_owned("identity_broker.py") is False
+    assert activation.runs_from_image_when_agent_root_is_off(_BROKER) is False
 
 
 def test_agent_root_switch_does_not_change_the_image_input_record(
@@ -223,6 +226,89 @@ def test_agent_root_switch_does_not_change_the_image_input_record(
 
   assert activation.image_input_paths(tmp_path) == on
   assert activation.path_is_image_owned(_BROKER) is False
+
+
+@pytest.fixture
+def image_scripts(tmp_path, monkeypatch):
+  """A stand-in for the image's scripts directory the helper loop links from."""
+  directory = tmp_path / "image-scripts"
+  directory.mkdir()
+  monkeypatch.setattr(activation, "IMAGE_SCRIPTS_DIR", directory)
+  return directory
+
+
+def _executable(directory, name, mode=0o755):
+  path = directory / name
+  path.write_text("#!/bin/sh\n")
+  path.chmod(mode)
+
+
+def test_linked_helper_needs_an_image_when_agent_root_is_off(
+  agent_sudo_off, image_scripts,
+):
+  _executable(image_scripts, "mapi")
+  _executable(image_scripts, "pm-commit")
+  _executable(image_scripts, "chat_wait.py", 0o644)
+
+  impact = activation.classify_activation(
+    ["backend/scripts/mapi"], deployment="self_hosted",
+  )
+
+  assert impact["level"] == "image_rebuild"
+  assert [reason["code"] for reason in impact["reasons"]] == ["image_linked_helper"]
+  # Not linked by the loop, or covered by an earlier rule: unchanged.
+  for path, level in (
+    ("backend/scripts/chat_wait.py", "live"),
+    ("backend/scripts/not_in_the_image.py", "live"),
+    ("backend/scripts/pm-commit", "server_restart"),
+    ("backend/scripts/entrypoint.sh", "image_rebuild"),
+    ("backend/scripts/sub/mapi", "live"),
+  ):
+    got = activation.classify_activation([path], deployment="self_hosted")
+    assert got["level"] == level, path
+
+
+def test_linked_helper_stays_live_when_agent_root_is_on(image_scripts):
+  _executable(image_scripts, "mapi")
+
+  impact = activation.classify_activation(
+    ["backend/scripts/mapi"], deployment="self_hosted",
+  )
+
+  assert impact["level"] == "live"
+  assert activation.runs_from_image_when_agent_root_is_off("backend/scripts/mapi") is False
+
+
+def test_linked_helper_rule_follows_the_entrypoint_loop():
+  """Pin the classifier to the loop it mirrors: image directory, executable
+  bit, and the entrypoint exclusion."""
+  loop = (
+    Path(__file__).resolve().parents[1] / "scripts" / "entrypoint.sh"
+  ).read_text()
+
+  assert "root_trusted_dir /data/platform/backend/scripts /app/scripts" in loop
+  assert '[ -x "$_helper" ] || continue' in loop
+  assert '[ "$_hname" = entrypoint.sh ] && continue' in loop
+  assert str(activation.IMAGE_SCRIPTS_DIR) == "/app/scripts"
+
+
+def test_every_executable_repo_helper_is_image_bound_when_agent_root_is_off(
+  agent_sudo_off, image_scripts,
+):
+  """The image copies the repo's scripts, so each executable one the loop links
+  must classify as image work (or by an earlier, stricter rule)."""
+  scripts = Path(__file__).resolve().parents[1] / "scripts"
+  names = sorted(
+    path.name for path in scripts.iterdir()
+    if path.is_file() and path.stat().st_mode & 0o111
+  )
+  assert "mapi" in names
+  for name in names:
+    _executable(image_scripts, name)
+    level = activation.classify_activation(
+      [f"backend/scripts/{name}"], deployment="self_hosted",
+    )["level"]
+    assert level != "live", name
 
 
 def test_runtime_module_ownership_agrees_with_the_classifier():

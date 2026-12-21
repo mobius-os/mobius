@@ -61,7 +61,7 @@ REQUEST_VERSIONS = [1, 2, 3]
 # each requested official image only when this number is higher than every
 # worker it has run. Increase it with every change to this file; never lower
 # it. The launcher reads it as text, so keep it a plain literal on one line.
-WORKER_REVISION = 18
+WORKER_REVISION = 19
 # The frozen launcher runs the worker selected here; see offer_worker().
 WORKERS = STATE_DIR / "workers"
 WORKER_INDEX = STATE_DIR / "workers.json"
@@ -921,12 +921,17 @@ def agent_root_disabled(cid: str) -> bool:
 
     Docker's own record is the only source the container's agent cannot write.
     An unreadable record counts as disabled: the unprivileged drain below works
-    in either mode, so a failed read can only choose the safer command.
+    in either mode, so a failed read can only choose the safer command. A timed
+    out inspect is a failed read too (``docker_command`` raises even with
+    ``check=False``); only this read-only lookup may swallow it, never the drain.
     """
-    result = docker_command(
-        ["docker", "container", "inspect", "--format", "{{json .Config.Env}}", cid],
-        check=False, timeout=30,
-    )
+    try:
+        result = docker_command(
+            ["docker", "container", "inspect", "--format", "{{json .Config.Env}}", cid],
+            check=False, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return True
     if result.returncode != 0:
         return True
     try:
