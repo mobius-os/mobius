@@ -5,7 +5,7 @@ import { isSharedBrowserAuth } from '../../api/client.js'
 import KeyRequest from '../SettingsView/KeyRequest.jsx'
 import { KEYS_QUERY, useAppNames, useKeys } from '../SettingsView/keysQueries.js'
 import { requestAppPaused, requestFormKey } from '../../lib/keysSettingsText.js'
-import { appKeyRequestsToShow, keySpotCardBox, placeAppKeyRequests } from '../../lib/keyRequestPlaces.js'
+import { appKeyRequestsToShow, keySpotCardBox, keySpotCardMaxHeight, placeAppKeyRequests } from '../../lib/keyRequestPlaces.js'
 import './AppKeyRequestCard.css'
 
 function subscribeToPageVisibility(onChange) {
@@ -153,7 +153,9 @@ function KeySpotLayer({ children }) {
  * its scroll-padding declares, is neither painted nor tapped.
  * Keyboard focus entering it asks the page to scroll the focused control into
  * view, as a browser does with its own controls; until then it may be out of
- * sight, never out of reach.
+ * sight, never out of reach. It is never taller than the part of the page it
+ * shows in (keySpotCardMaxHeight): a swipe on the app's page can't start on
+ * the shell's card, so a taller form scrolls inside the card, as in the dialog.
  */
 export function KeySpotCard({ spot, width, onMessage, children }) {
   const ref = useRef(null)
@@ -201,7 +203,7 @@ export function KeySpotCard({ spot, width, onMessage, children }) {
   return (
     <div className="app-key-request__spot-clip" style={band}>
       <section ref={ref} className="app-key-request__card app-key-request__card--spot" onFocus={reveal}
-        style={{ top: box.top - band.top, left: box.left - band.left, width: box.width }}>
+        style={{ top: box.top - band.top, left: box.left - band.left, width: box.width, maxHeight: keySpotCardMaxHeight(spot.clip) }}>
         {children}
       </section>
     </div>

@@ -61,10 +61,11 @@
   pointer-events: none;
 }
 
+/* Scrolls inside itself like the dialog's card (overflow-y and overscroll
+   from .app-key-request__card), capped inline at the height of the part of
+   the page it shows in: a swipe on it can't scroll the app's page. */
 .app-key-request__card--spot {
   position: absolute;
-  max-height: none;
-  overflow: visible;
   pointer-events: auto;
   box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
 }

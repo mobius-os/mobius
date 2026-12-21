@@ -56,7 +56,8 @@ test("the card is cut to the part of the page its spot shows in", () => {
   assert.equal(band.props.className, 'app-key-request__spot-clip')
   assert.deepEqual(band.props.style, { top: 56, left: 0, width: 800, height: 744 })
   // The card keeps its place in the page: 36 px of it are above the band, cut off.
-  assert.deepEqual(card.props.style, { top: -36, left: 24, width: 480 })
+  // Capped at the 744 px it can show in, so a taller form scrolls inside it.
+  assert.deepEqual(card.props.style, { top: -36, left: 24, width: 480, maxHeight: 744 })
   // The next step of a sideways setup, scrolled wholly out to the right of
   // the 390 px scrollport: the card stays at its spot, outside the box that
   // cuts it, instead of being pulled over the current step.

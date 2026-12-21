@@ -10,7 +10,7 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 const vite = await createSsrRenderServer()
 const {
   appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests, keySpotFromMessage, placeAppKeyRequests, keySpotCardBox,
-  recordKeySpot, forgetKeySpots, liveKeySpots,
+  recordKeySpot, forgetKeySpots, liveKeySpots, keySpotCardMaxHeight,
 } = await vite.ssrLoadModule('/src/lib/keyRequestPlaces.js')
 const { requestAppPaused } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
@@ -158,4 +158,14 @@ test("a spot scrolled out of its container's sides keeps its place, so its card 
   assert.deepEqual(keySpotCardBox({ top: 100, left: -120, width: 60 }, 390, clip), { top: 100, left: -340, width: 280 })
   // Back inside: pulled within the container's sides as before.
   assert.deepEqual(keySpotCardBox({ top: 100, left: 32, width: 326 }, 390, clip), { top: 100, left: 32, width: 326 })
+})
+
+test("a spot's card is never taller than the part of the page it shows in, so its form scrolls on a swipe", () => {
+  // A 360 x 520 phone with a 56 px header: the card is capped at 464 px.
+  assert.equal(keySpotCardMaxHeight({ top: 56, left: 0, bottom: 520, right: 360 }), 464)
+  // A sliver, or a container scrolled away: still a usable card, never collapsed.
+  assert.equal(keySpotCardMaxHeight({ top: 300, left: 0, bottom: 340, right: 360 }), 200)
+  assert.equal(keySpotCardMaxHeight({ top: 300, left: 0, bottom: 300, right: 360 }), 200)
+  // An older frame reports no clip: the canvas's height.
+  assert.equal(keySpotCardMaxHeight(null), '100%')
 })
