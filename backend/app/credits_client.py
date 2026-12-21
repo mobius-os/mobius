@@ -46,7 +46,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import Column, String, event, inspect, select
+from sqlalchemy import Column, Integer, String, event, inspect, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -733,6 +733,26 @@ def _remember_adoption(mapper, connection, app):
     ).on_conflict_do_nothing(index_elements=["package_id", "install_id"]))
 
 
+class CreditsStableInstallation(Base):
+  """An installation that existed when this Möbius stopped paying by row number.
+
+  The stable release paid a local app under its row number. Only these
+  installations can have such a booking: the 0141 migration records them once
+  at upgrade, and later installations are never added, so one that reuses a
+  purged row number never inherits another app's history.
+  """
+
+  __tablename__ = "credits_stable_installations"
+  install_id = Column(String(32), primary_key=True)
+  app_id = Column(Integer, nullable=False)
+
+
+def stable_release_key(db: Session, app: models.App, call: str) -> str | None:
+  """The row-number key the stable release could have paid this call under."""
+  recorded = db.get(CreditsStableInstallation, app.install_id)
+  return app_scoped_key(f"app:{recorded.app_id}", call) if recorded else None
+
+
 def previous_local_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
   if not app.package_id:
     return ()
@@ -939,9 +959,10 @@ def booked_charge(keys: tuple[str, ...], app: str, action: str, *,
   A pending dispatch identifies the one reference that can settle it.
   Otherwise prefer the package, then this installation, never another's.
 
-  ``stable_key`` is the row-number key the stable release paid local apps
-  under. A booking there cannot be attributed to this installation, so it is
-  never a receipt, but it stops a new Pay until the owner checks the wallet.
+  ``stable_key`` is the row-number key the stable release could have paid
+  this installation's call under (see ``stable_release_key``). A booking there
+  cannot be attributed to this installation, so it is never a receipt, but it
+  stops a new Pay until the owner checks the wallet.
 
   A recorded dispatch belongs to the wallet it was sent to, not to the key
   that reached it: after the owner reconnects with a replacement key, the

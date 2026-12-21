@@ -162,9 +162,11 @@ with the wallet data: loss or rollback of the entire directory cannot be
 distinguished from first use or an older state. Reconcile with the wallet
 before retrying after data loss.
 A matching, still-paid call returns its receipt without another price
-quote or question. If neither key was used, the wallet must also rule out
-a booking under the app's row number, the key the stable release paid
-local apps under. Such a booking is never returned as a receipt: it answers
+quote or question. If neither key was used and the installation already
+existed when this version was installed, the wallet must also rule out a
+booking under its row number, the key the stable release paid local apps
+under. A later installation that reuses a purged row number never inherits
+that history. Such a booking is never returned as a receipt: it answers
 409 `legacy_payment_unverified` before any question, missing-listing or
 changed-price refusal, and nothing is charged. Stop and check the wallet; do
 not rotate the key. In listing mode a handle retry with no booking under any

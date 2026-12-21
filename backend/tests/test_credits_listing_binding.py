@@ -206,10 +206,10 @@ def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
   refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, stable_app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
-  # Both lookups are read-only: nothing was put to the owner or charged.
-  old = credits_client.app_scoped_key(f"app:{stable_app.id}", CHARGE["idempotency_key"])
+  # The lookup is read-only: nothing was put to the owner or charged. An
+  # installation made after the upgrade has no row-number history to read.
   assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in paired.calls] == [
-    ("GET", f"v2/charges/by-key/{key}"), ("GET", f"v2/charges/by-key/{old}")]
+    ("GET", f"v2/charges/by-key/{key}")]
   assert client.get(f"/api/apps/{stable_app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
@@ -218,6 +218,12 @@ def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
 
 def _booked_key(app):
   return credits_client.app_scoped_key(f"install:{app.install_id}", CHARGE["idempotency_key"])
+
+
+def _present_at_upgrade(db, app):
+  """Record ``app`` as installed before row-number keys were retired (migration 0141)."""
+  db.add(credits_client.CreditsStableInstallation(install_id=app.install_id, app_id=app.id))
+  db.commit()
 
 
 def _only_read_back(service, key, wallet_key):
@@ -275,6 +281,7 @@ def test_a_stable_release_booking_stops_a_second_pay_without_a_receipt(
   # can't be attributed to this installation, but it must never be bought
   # again as a fresh Pay, nor hidden behind listing_required.
   app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  _present_at_upgrade(db, app)
   monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
   bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
     {"action": "run", "price_micro": 400_000}]})
@@ -295,6 +302,7 @@ def test_an_unreadable_stable_release_lookup_cannot_open_pay(
   client, auth, db, bound, monkeypatch, answer, listing,
 ):
   app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  _present_at_upgrade(db, app)
   monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
   bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
     {"action": "run", "price_micro": 400_000}]})
@@ -304,6 +312,41 @@ def test_an_unreadable_stable_release_lookup_cannot_open_pay(
                        headers=_as(db, app, "private"))
   assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
   assert not credits_confirmations.waiting(app.install_id)
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("listing", [False, True])
+def test_a_replacement_reusing_a_purged_row_number_can_still_pay(
+  client, auth, db, bound, monkeypatch, listing, packaged,
+):
+  # The original installation keeps its stable-release stop. A replacement
+  # that SQLite gives the same row number after purge is a new installation:
+  # the old booking is not its history and never blocks its first Pay.
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  path = "/api/identity/credits/charges"
+  original = _payer(db, "payer", grants=grants)
+  _present_at_upgrade(db, original)
+  row = original.id
+  old = credits_client.app_scoped_key(f"app:{row}", body["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{old}"] = _booking()
+  blocked = client.post(path, json=body, headers=_as(db, original, "private"))
+  assert blocked.json()["detail"]["code"] == "legacy_payment_unverified"
+  db.delete(original)
+  db.commit()
+  replacement = _payer(db, "payer", grants=grants, row_id=row)
+  if packaged:
+    replacement.package_id = "pkg-payer"
+    db.commit()
+  assert replacement.id == row and replacement.install_id != original.install_id
+  bound.calls.clear()
+  fresh = client.post(path, json=body, headers=_as(db, replacement, "private"))
+  assert fresh.status_code == 409 and fresh.json()["detail"]["code"] == "confirmation_required"
+  assert not _calls(bound, f"v2/charges/by-key/{old}")
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 
@@ -972,6 +1015,7 @@ def test_handle_checkout_only_uses_v2_to_check_the_installation_and_stable_keys(
     {"action": "run", "description": "Run", "price_micro": 400_000}]})
   paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False})
   app = _store_app(db, "payer", ["ana/prompts"])
+  _present_at_upgrade(db, app)
   view = client.get(f"/api/apps/{app.id}/consent", headers=auth).json()
   # Identity-bound even without listing Pay; no creator lookup is required.
   assert view["digest"] != app_consent.request_digest(app_consent.current_rows(app))

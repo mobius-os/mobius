@@ -287,8 +287,9 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     raise credits_confirmations.retry_same_key()
   previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
   # The stable release paid local apps under the row number: never a receipt,
-  # but a booking there blocks a second Pay for the same call.
-  stable_key = credits_client.app_scoped_key(f"app:{app.id}", body.idempotency_key)
+  # but a booking there blocks a second Pay for the same call. Only an
+  # installation present at upgrade can have one.
+  stable_key = credits_client.stable_release_key(db, app, body.idempotency_key)
   held = decision.payment
   keys = (wallet_key, key) if app.package_id else (key,)
   package = wallet_key if app.package_id else None
