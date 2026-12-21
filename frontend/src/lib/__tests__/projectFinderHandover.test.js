@@ -79,6 +79,7 @@ const currentServer = () => server
 beforeEach(() => {
   // Typing an earlier test left kept goes with it.
   takeKeptTyping('project-1', 'notes.txt')
+  takeKeptTyping('project-1', 'other.txt')
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 }
   server = { files: { 'notes.txt': 'one\ntwo\n', 'other.txt': 'other\n' }, reads: [], writes: [], down: false }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
@@ -179,12 +180,12 @@ test('kept typing that clashed with a newer save opens beside it for a choice, a
 
 // Typing a closed editor left, which clashed with a newer save of the same
 // lines: kept for a choice beside that newer version.
-async function keepClashedTyping() {
-  server.files['notes.txt'] = 'one\nTWO\n'
-  const latest = { content: 'one\nTWO\n', revision: await revisionOf('one\nTWO\n') }
-  const typing = { content: 'one\nmine\n', baseline: 'one\ntwo\n', revision: await revisionOf('one\ntwo\n'), typedFrom: null }
+async function keepClashedTyping(path = 'notes.txt', first = 'one') {
+  server.files[path] = `${first}\nTWO\n`
+  const latest = { content: `${first}\nTWO\n`, revision: await revisionOf(`${first}\nTWO\n`) }
+  const typing = { content: `${first}\nmine\n`, baseline: `${first}\ntwo\n`, revision: await revisionOf(`${first}\ntwo\n`), typedFrom: null }
   const outcome = await keepTypingUntilSaved({
-    sourceId: 'project-1', path: 'notes.txt', typing,
+    sourceId: 'project-1', path, typing,
     save: async () => { throw Object.assign(new Error('This file changed elsewhere on the same lines.'), { code: 'file_changed', latest }) },
   })
   assert.equal(outcome, 'kept')
@@ -413,4 +414,52 @@ test('typing added after Keep as a new file copied the draft keeps waiting for i
   assert.equal(kept?.content, 'one\nmine\nmore\n', 'the later typing is kept')
   assert.equal(kept?.latest?.content, 'one\nTWO\n', 'beside the version it clashed with, for a choice')
 })
+
+for (const done of [false, true]) {
+  test(`a copy finishing after another file took its place settles only the file it copied${done ? ', with Done pressed there' : ''}`, async () => {
+    await keepClashedTyping('notes.txt', 'one')
+    await keepClashedTyping('other.txt', 'other')
+    // The copy's write is held until the other file is shown.
+    let release
+    let copying = false
+    const held = new Promise(resolve => { release = resolve })
+    const plain = fileSource()
+    const source = { ...plain, writeFile: async (path, ...rest) => {
+      if (/-draft-/.test(path)) { copying = true; await held }
+      return plain.writeFile(path, ...rest)
+    } }
+    const openFiles = ['notes.txt', 'other.txt']
+    let finder
+    // The project's tabs follow the Finder: opening a file shows it.
+    finder = openFinder({ source, openFiles, onOpenFile: path => finder.rerender({ file: path, openFiles: [...openFiles, path] }) })
+    const edits = path => finder.view.result.current && elementsOf(finder.view.result.current).find(element => element.props.label === `Edit ${path}`)
+    try {
+      assert.ok(await until(() => edits('notes.txt')?.props.value === 'one\nmine\n'))
+      finder.button('Keep as a new file').props.onClick()
+      assert.ok(await until(() => copying))
+      finder.rerender({ file: 'other.txt' })
+      assert.ok(await until(() => edits('other.txt')?.props.value === 'other\nmine\n'))
+      assert.match(finder.text(), /changed elsewhere/, 'its own choice is offered')
+      release()
+      assert.ok(await until(() => server.files[server.writes[0]?.path] === 'one\nmine\n'), 'the copy is saved')
+      await settle()
+      if (done) {
+        finder.button('Done')?.props.onClick()
+        edits('other.txt').props.onSave()
+      }
+      await new Promise(resolve => setTimeout(resolve, 1_200))
+      await settle()
+      assert.equal(edits('other.txt')?.props.value, 'other\nmine\n', 'the other file stays shown, with its typing')
+      assert.match(finder.text(), /changed elsewhere/, 'still waiting for its choice')
+      assert.deepEqual(server.writes.map(write => write.path), [server.writes[0].path], 'only the copy was written')
+      assert.equal(server.files['other.txt'], 'other\nTWO\n')
+      assert.equal(server.files['notes.txt'], 'one\nTWO\n')
+    } finally { finder.view.unmount() }
+    await settle()
+    assert.equal(takeKeptTyping('project-1', 'notes.txt'), null, 'the copied file\u2019s typing is settled by the copy')
+    const kept = takeKeptTyping('project-1', 'other.txt')
+    assert.equal(kept?.content, 'other\nmine\n', 'the other file\u2019s typing is kept')
+    assert.equal(kept?.latest?.content, 'other\nTWO\n', 'still waiting for its choice')
+  })
+}
 

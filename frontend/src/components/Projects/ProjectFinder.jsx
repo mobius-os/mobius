@@ -723,7 +723,9 @@ export default function ProjectFinder({
     const copied = copiedRef.current
     // A file shown anew waits for a choice only if its restored typing does.
     setChoiceWaits(false)
-    copiedRef.current = null
+    // The copy settles its file once that file is left (below), not when
+    // anything else reruns this.
+    if (copied?.path !== selected) copiedRef.current = null
     const left = previous?.selected && previous.selected !== selected && previous.dirty
       ? leftAfterCopy(previous.selected, previous, copied) : null
     if (left && (!openFilesRef.current || openFilesRef.current.includes(previous.selected))) {
@@ -1231,19 +1233,31 @@ export default function ProjectFinder({
       setBusy(false)
       return
     }
-    // The copy holds this text from now on, before anything else is awaited:
-    // the original's tab reloads the shared version, or closes when that
-    // file is gone, and leaving meanwhile writes none of it to the original.
-    copiedRef.current = { path: original, content: copiedText, latest }
+    // The copy holds this text from now on, before anything else is awaited.
+    // It settles the file it copied, wherever that is now, and never the
+    // file shown in its place (another tab may be shown by now, its typing
+    // waiting for its own choice): shown, its card goes and leaving it
+    // writes none of the copied text to the original (`copiedRef`); left
+    // meanwhile, its held typing is settled the same way (`leftAfterCopy`).
+    const copy = { path: original, content: copiedText, latest }
     const removed = !!remoteChange?.deleted
-    setRemoteChange(null)
-    setChoiceWaits(false)
+    if (liveFileRef.current?.selected === original) {
+      copiedRef.current = copy
+      setRemoteChange(null)
+      setChoiceWaits(false)
+    } else {
+      const held = draftsRef.current[original]
+      const left = held ? leftAfterCopy(original, held, copy) : null
+      if (held && !left) dropDrafts(path => path === original)
+      else if (left) setDrafts(current => (current[original] === held ? { ...current, [original]: left } : current))
+    }
     try {
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
     } catch { /* the copy is saved; the views catch up on their next refresh */ }
     setBusy(false)
-    openFileAt(target)
+    // The copy opens in the original's place; another file shown by now stays.
+    if (liveFileRef.current?.selected === original) openFileAt(target)
     if (removed) forgetRemoved(original)
   }
 
