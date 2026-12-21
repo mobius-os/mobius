@@ -496,6 +496,76 @@ for (const overlap of [true, false]) {
   })
 }
 
+test('a stalled listing blocks neither a retry nor an offline listing', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const list = () => s.listWithStatus('records', { includeContent: true })
+  const pending = (promise) => Promise.race([promise.then(() => false), tick(500).then(() => true)])
+  const gates = holdListings(t, [1])
+  server.seed('records/a.json', { n: 1 })
+  assert.equal((await list()).complete, true)
+
+  // The second walk's response stalls after the server produced it.
+  const stalled = list()
+  await gates.get(1).captured.promise
+  server.seed('records/b.json', { n: 2 })
+  const retry = list()
+  assert.equal(await pending(retry), false)
+  assert.deepEqual((await retry).entries.map(e => e.content), [{ n: 1 }, { n: 2 }])
+  server.setOnline(false)
+  const offline = list()
+  assert.equal(await pending(offline), false)
+  assert.equal((await offline).source, 'cache')
+  assert.deepEqual((await offline).entries.map(e => e.content), [{ n: 1 }, { n: 2 }])
+
+  // The stalled walk still returns its own response, but cannot replace the
+  // later walk's offline snapshot.
+  gates.get(1).release.resolve()
+  assert.deepEqual((await stalled).entries.map(e => e.content), [{ n: 1 }])
+  const after = await list()
+  assert.equal(after.complete, true)
+  assert.deepEqual(after.entries.map(e => e.content), [{ n: 1 }, { n: 2 }])
+})
+
+test('an older background read does not keep a newer listing body out of the cache', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'records/a.json'
+  server.seed(path, { n: 1 })
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+
+  // Hold the cache-first read's background GET after the server produced {n:1}.
+  const original = globalThis.fetch
+  const captured = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let held = false
+  const listingSeen = Promise.withResolvers()
+  globalThis.fetch = async (url, opts) => {
+    const result = await original(url, opts)
+    if (String(url).includes('/apps-list/')) listingSeen.resolve()
+    else if (String(url).endsWith(path) && !held) {
+      held = true
+      captured.resolve()
+      await release.promise
+    }
+    return result
+  }
+  t.after(() => { globalThis.fetch = original; release.resolve() })
+
+  assert.deepEqual(await s.get(path), { n: 1 })
+  await captured.promise
+  server.seed(path, { n: 2 })
+  const listing = s.listWithStatus('records', { includeContent: true })
+  await listingSeen.promise
+  release.resolve()
+  assert.deepEqual((await listing).entries.map(e => e.content), [{ n: 2 }])
+
+  server.setOnline(false)
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 2 })
+  const offline = await s.listWithStatus('records', { includeContent: true })
+  assert.deepEqual(offline.entries.map(e => e.content), [{ n: 2 }])
+})
+
 test('a delayed old listing cannot hide a concurrent confirmed create or restore a delete', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
