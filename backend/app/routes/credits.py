@@ -244,7 +244,12 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
   legacy_key = credits_client.app_scoped_key(f"app:{app.id}", body.idempotency_key)
   held = credits_confirmations.held(app.install_id, key)
   keys = (wallet_key, key) if app.package_id else (key,)
+  package = wallet_key if app.package_id else None
+  pending = credits_client.pending_charge(key, package)
   pairing = held.pairing if held else None
+  send_key = wallet_key
+  if pending:
+    send_key, pairing = pending
   read_only = stable and body.listing_id is None
 
   def lookup(wallet: str | None):
@@ -274,7 +279,7 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
-    wallet_key=wallet_key, expected=held, describe=quote_or_receipt)
+    wallet_key=send_key, expected=held, describe=quote_or_receipt)
   if isinstance(payment, dict):
     return payment
   refused = False
@@ -287,20 +292,26 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
       booked, _ = lookup(payment.pairing)
       if booked is not None:
         return booked
+    credits_client.reserve_charge(key, package, payment.wallet_key, payment.pairing)
     try:
       if payment.binding:
-        return credits_client.charge_bound(
+        result = credits_client.charge_bound(
           payment.binding, payment.wallet_key, payment.price_micro, app=payment.priced_app,
           action=payment.action, buyer_app=app.package_id or app.slug)
-      return credits_client.charge(
-        body.seller, body.app, body.action, payment.wallet_key, payment.price_micro,
-        buyer_app=app.package_id or app.slug, pairing=payment.pairing)
+      else:
+        result = credits_client.charge(
+          body.seller, body.app, body.action, payment.wallet_key, payment.price_micro,
+          buyer_app=app.package_id or app.slug, pairing=payment.pairing)
     except credits_client.CreditsUnavailable as error:
       # Neither disconnecting nor switching wallets settles an earlier attempt.
       refused = error.code not in (
         credits_client.CHARGE_OUTCOME_UNKNOWN, credits_client.CHARGE_PAIRING_CHANGED,
         "not_paired", "charge_reversed")
+      if refused:
+        credits_client.settle_charge(payment.wallet_key, payment.pairing, refused=True)
       raise
+    credits_client.settle_charge(payment.wallet_key, payment.pairing)
+    return result
   finally:
     credits_confirmations.finish(payment, refused=refused)
 

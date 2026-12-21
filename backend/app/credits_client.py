@@ -30,6 +30,7 @@ hostile one, which is why that grant is critical at install.
 from __future__ import annotations
 
 import base64
+from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -37,6 +38,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import tempfile
 import threading
 from urllib.parse import urlsplit
@@ -48,6 +50,7 @@ from fastapi import HTTPException
 from app.config import get_settings
 from app.launcher_side import STAGING, boot_side
 from app.runtime_identity import broker_client
+from app.sqlite_policy import connection_pragmas
 
 TIMEOUT_SECONDS = 20.0
 KEY_PREFIX = "mbc_"
@@ -681,6 +684,73 @@ def _payment_credentials(pairing: str | None) -> dict:
   return credentials
 
 
+@contextmanager
+def _pending_charges():
+  """Short transactions only. A missing or unreadable journal cannot authorize a POST."""
+  path = _credentials_path().with_suffix(".payments.sqlite3")
+  try:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+      for statement in connection_pragmas():
+        db.execute(statement)
+      db.execute("BEGIN IMMEDIATE")
+      db.execute("""CREATE TABLE IF NOT EXISTS pending (
+        installation TEXT PRIMARY KEY, package TEXT UNIQUE,
+        sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL
+      )""")
+      yield db
+  except (OSError, sqlite3.Error) as error:
+    raise _charge_outcome_unknown() from error
+
+
+def _pending(db: sqlite3.Connection, installation: str, package: str | None):
+  rows = db.execute("SELECT sent, pairing FROM pending WHERE installation = ? OR package = ?",
+                    (installation, package)).fetchall()
+  if not rows:
+    return None
+  # Different histories, or a reference belonging only to a purged local
+  # install, cannot be attributed to this caller.
+  if len(rows) != 1 or rows[0][0] not in (installation, package):
+    raise _charge_outcome_unknown()
+  return rows[0]
+
+
+def pending_charge(installation: str, package: str | None) -> tuple[str, str] | None:
+  """A timeout can outlive the Pay prompt and even the process.
+
+  Remember only scoped hashes and the wallet fingerprint, not consent,
+  credentials, the app's raw key, prices or receipts.
+  """
+  with _pending_charges() as db:
+    pending = _pending(db, installation, package)
+    if pending and package:
+      # First package assignment also makes the unresolved local attempt
+      # relevant to a subsequent reinstall of that package.
+      db.execute("UPDATE pending SET package = ? WHERE installation = ? AND package IS NULL",
+                 (package, installation))
+    return pending
+
+
+def reserve_charge(installation: str, package: str | None, sent: str, pairing: str) -> None:
+  """Commit the exact destination before dispatch, rechecking after any quote."""
+  _payment_credentials(pairing)
+  with _pending_charges() as db:
+    pending = _pending(db, installation, package)
+    if pending is None:
+      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0)", (installation, package, sent, pairing))
+    elif pending == (sent, pairing):
+      db.execute("UPDATE pending SET retried = 1 WHERE sent = ?", (sent,))
+    else:
+      raise _charge_outcome_unknown()
+
+
+def settle_charge(sent: str, pairing: str, *, refused: bool = False) -> None:
+  # A refusal settles only this POST. An earlier attempt could still commit.
+  with _pending_charges() as db:
+    db.execute("DELETE FROM pending WHERE sent = ? AND pairing = ? AND (retried = 0 OR NOT ?)",
+               (sent, pairing, refused))
+
+
 def _check_legacy_payment(credentials: dict, old_key: str) -> None:
   """Only an explicit miss permits a new Pay under the installation key.
 
@@ -712,6 +782,7 @@ def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str,
     booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
                            read_only=read_only)
     if booked is not None:
+      settle_charge(key, credentials["pairing"])
       return booked, credentials["pairing"]
   _check_legacy_payment(credentials, legacy_key)
   return None, credentials["pairing"]
@@ -760,7 +831,15 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
     raise CreditsUnavailable(
       "The payment made under this key was refunded, so it no longer pays for this call.",
       status=409, code="charge_reversed")
+  _check_no_refund(booked)
   return {**booked, "replayed": True}
+
+
+def _check_no_refund(receipt: dict) -> None:
+  reversed_micro = receipt.get("reversed_micro", 0)
+  if (receipt.get("status", _STANDING) != _STANDING
+      or type(reversed_micro) is not int or reversed_micro != 0):
+    raise _charge_outcome_unknown()
 
 
 def charge_bound(binding: StableListing, scoped_key: str, price_micro: int, *,
@@ -786,6 +865,7 @@ def _checked_charge(result: dict, credentials: dict, scoped_key: str, app: str, 
       or not isinstance(charge_id, str) or not charge_id
       or (listing_id is not None and not _UUID.fullmatch(charge_id))):
     raise _charge_outcome_unknown()
+  _check_no_refund(result)
   if result["replayed"]:
     # POST repeats the original receipt even after a refund. Read its current
     # status under the same wallet and key, never a newly paired wallet.

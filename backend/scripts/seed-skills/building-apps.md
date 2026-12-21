@@ -1316,7 +1316,9 @@ charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 The key is scoped to your app, so another app's identical key never replays
 your charge. For an unpackaged app the scope is one installation. Keep
 the same key after a package ID is assigned: Möbius checks for a payment
-made by that installation before it became a package. Even after a restart,
+made by that installation before it became a package. After a timeout,
+keep the original wallet connected. A later refusal does not establish
+that the first charge failed. Never replace the key. Even after a restart,
 a matching paid call can return its receipt without a new Pay prompt,
 including when you pay by handle. If an old
 charge cannot be attributed to this installation (`legacy_payment_unverified`),

@@ -1347,3 +1347,90 @@ def test_handle_replay_needs_a_matching_booking(paired, lookup):
     credits_client.charge("ana", "prompts", "run", key, 400_000, buyer_app="payer", pairing=pairing)
   assert error.value.code == "charge_outcome_unknown"
   assert len(_calls(paired, "charges")) == 1
+
+
+def _unresolved_payment(client, auth, db, bound, monkeypatch, listing):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers, body)
+  bound.answers[post] = httpx.ReadTimeout("no response")
+  lost = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
+  [first] = _calls(bound, post)
+  assert first["json"]["idempotency_key"] == _booked_key(app)
+  return app, body, post
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("visible", [False, True])
+def test_unresolved_charge_keeps_the_sent_key_through_adoption(
+  client, auth, db, bound, monkeypatch, listing, restart, visible,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  if restart:
+    credits_confirmations.clear()
+  else:
+    body = {**body, "max_price_micro": 499_999}
+  app.package_id = "pkg-payer"
+  db.commit()
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers, body)
+  # The first charge may commit after the miss, even after the last read.
+  if visible:
+    bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking()
+  bound.calls.clear()
+  retry = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  if visible:
+    assert retry.json()["charge_id"] == CHARGE_ID and retry.json()["replayed"]
+    assert not _calls(bound, post)
+  else:
+    assert retry.status_code == 503
+    [sent] = _calls(bound, post)
+    assert sent["json"]["idempotency_key"] == _booked_key(app)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("status, code", [(401, "invalid_api_key"), (429, "rate_limited")])
+def test_refused_retry_cannot_release_an_unresolved_wallet(
+  client, auth, db, bound, monkeypatch, listing, status, code,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  headers = _as(db, app, "private")
+  path = "/api/identity/credits/charges"
+  bound.answers[post] = (status, {"detail": {"code": code}})
+  assert client.post(path, json=body, headers=headers).json()["detail"]["code"] == code
+  credits_confirmations.clear()
+  credits_client.pair(SERVICE_URL, "mbc_another_key")
+  bound.calls.clear()
+  retry = client.post(path, json=body, headers=headers)
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+  assert not bound.calls and not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+def test_contradictory_refund_cannot_prove_payment(client, auth, db, bound, monkeypatch, listing):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  bound.answers[post] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "replayed": True})
+  bound.answers[f"v2/charges/by-key/{_booked_key(app)}"] = _booking(reversed_micro=100_000)
+  for _ in range(2):
+    retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+    assert retry.status_code == 503 and retry.json()["detail"]["code"] == "charge_outcome_unknown"
+    credits_confirmations.clear()
+
+
+def test_an_unreadable_journal_never_dispatches_a_charge(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers)
+
+  journal = credits_client._credentials_path().with_suffix(".payments.sqlite3")
+  journal.write_bytes(b"not a database" * 100)
+  result = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not _calls(bound, "v2/charges")

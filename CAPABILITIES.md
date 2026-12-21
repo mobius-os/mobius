@@ -122,6 +122,11 @@ installation's decision. A charge still in progress at confirmation expiry
 or a quote overtaken by a charge can return 503 `charge_outcome_unknown`:
 retry with the same key. Disconnecting credits does not release a held
 confirmation for use with another wallet.
+Before sending a payment, Möbius saves the scoped key and wallet fingerprint,
+not consent or credentials. If the result is uncertain, retries stay on that
+wallet and key even after a restart, package assignment, or a refused retry.
+A changed limit or expired confirmation may require Pay again on a booking
+miss; this never authorizes switching payment references.
 When the wallet replays a charge in either mode, Möbius checks its current
 booking on the same wallet. A full or partial refund returns 409
 `charge_reversed`; an unverifiable replay returns 503 `charge_outcome_unknown`.
