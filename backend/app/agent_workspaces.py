@@ -84,8 +84,9 @@ BACKGROUND_PUBLISH_SECS = 3.0
 # and databases private to the copy; 2 shares them as the project does, but
 # skipped every folder the .gitignore matched through its contents
 # (``assets/*``), with any file re-included in it (``!assets/logo.png``);
-# 3 shares those files too.
-SHARING_RULE = 3
+# 3 shares those files too; 4 reads runs of stars as Git does, so a rule like
+# ``src/**.txt`` no longer hides files in subfolders (``src/a/note.txt``).
+SHARING_RULE = 4
 
 
 def workspaces_root() -> Path:
@@ -730,15 +731,25 @@ def _write_identity(ws: Workspace) -> None:
 
 
 def _shared_before(path: str, rule: int, rules: project_scan.IgnoreRules) -> bool:
-  """Whether sharing rule ``rule`` published ``path``, beside what the
-  .gitignore (``rules``) excludes under every rule."""
+  """Whether sharing rule ``rule`` published ``path``, a file the current
+  rule publishes. ``rules`` is the .gitignore as that rule read it."""
   from app.routes import project_copies
   if rule < 2 and not project_copies.eligible(path, project_copies.EXCLUDED - {".mobius"}):
+    return False
+  if rules.ignores(path):
     return False
   # Before rule 3 a folder was skipped when the rules ignored a file in it,
   # so a file re-included there (``assets/*``, ``!assets/logo.png``) was not.
   parts = path.split("/")
-  return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
+  if rule < 3:
+    return not any(rules.ignores("/".join(parts[:depth]) + "/x") for depth in range(1, len(parts)))
+  return len(parts) < 2 or not rules.ignores("/".join(parts[:-1]), folder=True)
+
+
+def _earlier_rules(ws: Workspace, rule: int) -> project_scan.IgnoreRules:
+  """The project's .gitignore as sharing rule ``rule`` read it: before rule 4
+  runs of stars were not read as Git reads them."""
+  return project_scan.IgnoreRules.for_root(ws.root, git_star_runs=rule >= 4)
 
 
 def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
@@ -759,12 +770,13 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   publish classifies what it can read first, so nothing escapes unclassified."""
   rules = project_scan.IgnoreRules.for_root(ws.root)
   rule = _recorded(ws).get("sharing_rule", 1)
+  earlier = _earlier_rules(ws, rule)
   bases = _read_bases(ws)
   agreed = _read_executable(ws, bases)
   held = _meta_json(ws, "kept-private.json")
   project = _scan_published(ws.root, rules, ws.project_cache)
   for path, revision in seen.files.items():
-    if path in bases or path in held or _shared_before(path, rule, rules):
+    if path in bases or path in held or _shared_before(path, rule, earlier):
       continue
     executable = path in seen.executable
     if (project.files.get(path) == revision and (path in project.executable) == executable
@@ -776,7 +788,7 @@ def _keep_earlier_private_files(ws: Workspace, seen: project_scan.Scan) -> None:
   _write_executable(ws, agreed, bases)
   _write_meta_json(ws, "kept-private.json", held)
   unknown = [path for path in _unread(seen, rules)
-             if path in seen.unread_folders or not _shared_before(path, rule, rules)]
+             if path in seen.unread_folders or not _shared_before(path, rule, earlier)]
   if seen.complete and not unknown:
     _write_identity(ws)
 

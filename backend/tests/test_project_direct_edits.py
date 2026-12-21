@@ -457,6 +457,18 @@ def test_stars_ending_after_a_literal_prefix_match_files_in_a_reincluded_folder(
   assert "src/keep.txt" in files and "src/keep.txt" in copied
 
 
+def test_a_folder_is_judged_by_itself_not_by_an_invented_child(tmp_path):
+  # src/***/? matches one-letter names at any depth under src, as src/a, but
+  # not src itself: Git keeps the longer names, so scan and preview do too.
+  from app import agent_workspaces, project_scan
+  kept = {"src/keep.txt", "src/sub/keep.txt"}
+  files, copied = _scanned_and_copied(tmp_path, "src/***/?", [*kept, "src/a", "src/sub/b"])
+  assert files - {".gitignore"} == copied - {".gitignore"} == kept
+  root = tmp_path / "project"
+  seeded, _size = agent_workspaces._seed_files(root, project_scan.IgnoreRules.for_root(root))
+  assert set(seeded) - {".gitignore"} == kept
+
+
 def test_stars_after_another_wildcard_stay_in_one_folder(tmp_path):
   notes = {"src/archive/note.txt", "src/archive/deeper/note.txt"}
   files, copied = _scanned_and_copied(tmp_path, "src/a?**/note.txt", notes)

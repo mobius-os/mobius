@@ -1659,3 +1659,30 @@ def test_a_copy_from_rule_2_still_publishes_what_rule_2_shared(client, auth, db)
   report = _step(ws)
   assert {o.path for o in report.published} == {"notes.md"}
   assert (root / "notes.md").read_text() == "new work\n"
+
+
+# -- files an earlier reading of the .gitignore's star runs kept private -------------
+
+@pytest.mark.parametrize("rule", [2, 3])
+def test_a_draft_the_earlier_star_reading_ignored_stays_private_until_edited(client, auth, db, rule):
+  # Before sharing rule 4, src/**.txt also hid src/archive/note.txt, so the
+  # copy's own draft there was never published, and has no base.
+  project, _mo = _project(client, auth, files={".gitignore": "src/**.txt\n", "app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, f"agent-stars-{rule}")
+  (ws.folder / "src" / "archive").mkdir(parents=True)
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft\n")
+  (ws.folder / "src" / "new.md").write_text("new work\n")  # the earlier rule published this
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id, "sharing_rule": rule}))
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/new.md"]
+  assert report.kept_private == ["src/archive/note.txt"]
+  assert not (root / "src" / "archive" / "note.txt").exists()
+  assert not [row for row in _rows(db, project) if row.path == "src/archive/note.txt"]
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  # A deliberate edit in the copy publishes as usual.
+  (ws.folder / "src" / "archive" / "note.txt").write_text("private draft, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["src/archive/note.txt"] and report.kept_private == []
+  assert (root / "src" / "archive" / "note.txt").read_text() == "private draft, edited\n"
