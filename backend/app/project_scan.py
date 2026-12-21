@@ -266,9 +266,8 @@ def observe(root: Path, paths, rules: IgnoreRules, cache: RevisionCache | None =
   for path in list(paths)[:MAX_TRACKED_FILES]:
     parts = path.split("/")
     folders = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
-    if not included(path, rules) or any(not eligible(f"{folder}/x") or rules.ignores(f"{folder}/x")
-                                        for folder in folders):
-      continue
+    if not included(path, rules) or not all(enters(folder, rules) for folder in folders):
+      continue  # the walk would not reach it (the same folder check as ``scan``)
     try:
       if not all(stat_mode.S_ISDIR(os.lstat(root / folder).st_mode) for folder in folders):
         continue  # a folder of it is a link (or not a folder now)

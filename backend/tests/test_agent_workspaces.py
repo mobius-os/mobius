@@ -1637,6 +1637,28 @@ def test_a_divergent_file_the_earlier_scan_never_saw_survives_the_first_sync(cli
   assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
 
 
+def test_a_held_file_stays_private_while_an_ignore_rule_hides_it_for_a_while(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-hidden"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  assert _step(ws).kept_private == ["assets/logo.png"]
+  # The project ignores the logo for a while, then shares it again.
+  (root / ".gitignore").write_text("assets/\n")
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  (root / ".gitignore").write_text(_LOGO_RULES)
+  report = _step(ws)
+  # The unchanged copy is still the agent's own: nothing of it reaches the project.
+  assert report.published == [] and report.kept_private == ["assets/logo.png"]
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  # An edit the agent makes publishes as usual.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"] and report.kept_private == []
+
+
 def test_a_matching_file_the_earlier_scan_never_saw_is_agreed_without_publishing(client, auth, db):
   project, _mo, root = _logo_project(client, auth, db)
   chat_id = _as_copied_under_rule_2(_ws(db, project, "agent-rule2-same"), b"project logo\n")
