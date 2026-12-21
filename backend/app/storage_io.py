@@ -203,6 +203,25 @@ def make_parent_folders(target: Path) -> None:
   target.parent.mkdir(parents=True, exist_ok=True)
 
 
+def missing_parent_folders(target: Path) -> list[Path]:
+  """The folders ``make_parent_folders(target)`` would create."""
+  missing = []
+  for parent in target.parents:
+    if os.path.lexists(parent):
+      break
+    missing.append(parent)
+  return missing
+
+
+# The volume gives every file and folder whole blocks.
+BLOCK_BYTES = 4096
+
+
+def on_volume(size: int) -> int:
+  """The room a file of ``size`` bytes takes on the volume."""
+  return -(-size // BLOCK_BYTES) * BLOCK_BYTES
+
+
 def atomic_write(
   file_path: Path, content: str | bytes, *, mode: int = 0o644,
 ) -> None:

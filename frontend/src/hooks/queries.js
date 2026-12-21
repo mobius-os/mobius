@@ -112,10 +112,11 @@ function useProviderUsageQuery(provider, { enabled = true } = {}) {
   })
 }
 
-function useSettingsQuery() {
+function useSettingsQuery({ enabled = true } = {}) {
   return useQuery({
     queryKey: settingsKey,
     queryFn: fetchSettings,
+    enabled,
     // Settings is persisted to IndexedDB (see queryClient.js), so the
     // panel paints the cached provider config + CLI versions the instant
     // it opens — the hydrated cache is what gives the instant render. We

@@ -31,8 +31,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app import models, project_agent_access
+from app import models, project_agent_access, project_knowledge
 from app.chat_visibility import visible_in_owner_drawer
+from app.config import get_settings
 from app.project_templates import linked_app_id
 
 # Helpers nest only a few levels; the bound also stops a corrupt cycle.
@@ -90,10 +91,13 @@ def _owner_chat(db: Session, chat_id: str) -> models.Chat | None:
   return chat
 
 
-def _file(chat: models.Chat | None, project: models.Project) -> bool:
+def _file(db: Session, chat: models.Chat | None, project: models.Project) -> bool:
   if chat is None or chat.deleted_at is not None or chat.project_id is not None:
     return False
   chat.project_id = project.id
+  project_knowledge.forget_history_of_filed_chat(
+    db, Path(get_settings().data_dir), project, chat,
+  )
   return True
 
 
@@ -117,7 +121,7 @@ def file_chat(db: Session, chat_id: str, app: models.App) -> str | None:
   ).all()
   if any(_root_chat_id(db, str(other)) == chat.id for (other,) in earlier):
     return None
-  if not _file(chat, project):
+  if not _file(db, chat, project):
     return None
   return str(project.id)
 
@@ -135,6 +139,6 @@ def file_app_chats(db: Session, project: models.Project, app: models.App) -> lis
   filed: list[str] = []
   for (chat_id,) in touches:
     chat = _owner_chat(db, str(chat_id))
-    if _file(chat, project):
+    if _file(db, chat, project):
       filed.append(str(chat.id))
   return filed

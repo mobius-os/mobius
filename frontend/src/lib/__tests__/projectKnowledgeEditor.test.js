@@ -16,6 +16,8 @@ const hooks = shimHooksFor({
     '../../api/client.js': `export const api = { projects: { readFile: (...args) => globalThis.__knowledge.read(...args), knowledge: (...args) => globalThis.__knowledge.knowledge(...args) } }
       export async function jsonOrThrow(response) { if (response.error) throw response.error; return response.body }`,
     '../../api/projectFiles.js': 'export function writeProjectFile(...args) { return globalThis.__knowledge.write(...args) }',
+    // The owner's settings are read only for a pending review, which these hook tests never show.
+    '../../hooks/queries.js': 'export const settingsQueries = { owner: { useQuery: () => ({ data: undefined }) } }',
   },
 })
 
@@ -781,4 +783,30 @@ test('Knowledge follows the member’s role: a viewer reads it, an editor edits 
   const editorView = knowledgeFor('editor')
   assert.doesNotMatch(editorView, /readOnly=""/i)
   assert.match(editorView, />Save<[^]*>Add skill</)
+})
+
+// The pending-review banner of a saved copy, as the owner or a member sees it,
+// with the owner's settings as loaded (`undefined`: not loaded yet).
+function pendingReviewFor({ membership = null, settings } = {}) {
+  const seeded = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  seeded.setQueryData(['projects', 'knowledge', PROJECT_ID], { ...KNOWLEDGE, review_pending: true })
+  seeded.setQueryData(fileKey(PATH), { content: 'Be kind.', revision: 'r1' })
+  seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
+  if (settings !== undefined) seeded.setQueryData(['settings'], settings)
+  return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
+    React.createElement(ProjectSettingsCard, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'knowledge', membership, onSection() {}, onClose() {} })))
+}
+
+test('a saved copy’s pending review says Claude can still find its skills only while Claude’s own skill loading is on', () => {
+  const onNote = /Claude’s own skill loading is on, so Claude can still find them in the files\./
+  const on = pendingReviewFor({ settings: { skills_enabled: true } })
+  assert.match(on, /You can read them in Files first\. Claude’s own skill loading is on/)
+  for (const settings of [{ skills_enabled: false }, {}, undefined]) {
+    const plain = pendingReviewFor({ settings })
+    assert.match(plain, /Möbius doesn’t give them to agents until you turn them on, because someone else wrote them\. You can read them in Files first\.</)
+    assert.doesNotMatch(plain, onNote)
+  }
+  const member = pendingReviewFor({ membership: { role: 'editor', members: [] }, settings: { skills_enabled: true } })
+  assert.match(member, /Möbius doesn’t give them to agents until the project owner turns them on\.</)
+  assert.doesNotMatch(member, onNote)
 })

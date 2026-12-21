@@ -23,7 +23,8 @@ import {
   keepProjectVersion, projectDocumentToken, projectDocumentUrl, renewProjectDocumentToken, writeProjectFile,
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
-import { saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { heldTyping } from '../../lib/heldTyping.js'
 import { combineWithLatest, keptFileDraftPaths, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
 import useKeptFileDrafts from '../../hooks/useKeptFileDrafts.js'
 import { peerColor } from '../../lib/peerColor.js'
@@ -220,6 +221,10 @@ export default function ProjectFinder({
   const draftsRef = useRef({})
   const [draftPaths, setDraftPaths] = useState(() => new Set())
   const liveFileRef = useRef(null)
+  // Files whose co-editing session holds typing it has not written
+  // (lib/heldTyping.js): typing here on top of it is not saved until it is.
+  const heldRef = useRef(null)
+  heldRef.current ??= heldTyping()
   // The file that was shown, for keeping its edit when another takes its place.
   const shownRef = useRef(null)
   // A file whose typing Keep as a new file copied: { path, content, waiting }.
@@ -286,6 +291,7 @@ export default function ProjectFinder({
         ? { [movedPath(live.selected, from, to)]: { content: live.content, baseline: live.baseline, revision: live.revision, waiting: live.waiting } }
         : {}),
     }))
+    heldRef.current.moved(from, to)
     if (inProject) onFilesMoved?.(from, to)
     else setOwnSelected(current => (current ? movedPath(current, from, to) : current))
   }, [inProject, onFilesMoved, setDrafts])
@@ -296,6 +302,7 @@ export default function ProjectFinder({
   // A deleted file or folder closes what was open inside it.
   const forgetRemoved = useCallback(path => {
     dropDrafts(draft => isAtOrUnder(draft, path))
+    heldRef.current.removed(path)
     if (inProject) onFilesRemoved?.(path)
     else setOwnSelected(current => (current && isAtOrUnder(current, path) ? null : current))
   }, [dropDrafts, inProject, onFilesRemoved])
@@ -327,6 +334,7 @@ export default function ProjectFinder({
     setExpanded(new Set())
     setFolder('')
     setDrafts(() => ({}))
+    heldRef.current = heldTyping()
   }, [setDrafts, source.id])
 
   // ── Root listing (open folders load their own): only reveal a spinner if
@@ -467,6 +475,13 @@ export default function ProjectFinder({
   // The text whose save just failed: autosave waits for more typing (or
   // Done) instead of retrying the same failure.
   const failedTextRef = useRef(null)
+  // Why a file's text is not saved, shown beside it: { path, message, held }.
+  // `held`: the co-editing session keeps typing the server will not write
+  // yet, and this editor's own typing waits for it (heldRef); it stays
+  // until that typing is in the file. Otherwise this editor's save was
+  // refused; it stays until a save lands.
+  const [notSaved, setNotSaved] = useState(null)
+  useEffect(() => { setNotSaved(null) }, [selected])
 
   // Per file with unsaved typing that replaced someone else's lines when it
   // took their edit in: the revision (and text) that typing started from.
@@ -482,6 +497,7 @@ export default function ProjectFinder({
   // Write typed text into the file, combined with anything that reached it
   // meanwhile (lib/projectTextSave.js). Resolves to { saved, revision }.
   const persistText = useCallback(async (path, text, base, baseRevision) => {
+    heldRef.current.check(path)
     const typedFrom = typedFromRef.current[path] || (baseRevision ? { revision: baseRevision, text: base } : null)
     const result = await saveTypedText(source, { path, text, base, baseRevision, typedFrom })
     if (typedFromRef.current[path] === typedFrom) delete typedFromRef.current[path]
@@ -517,12 +533,23 @@ export default function ProjectFinder({
   // accept is already in the file, so it combines as the same change). With
   // access ended too, that save's refusal is what tells the person, rather
   // than the typing quietly showing as saved.
+  // Held (`held`): the session keeps the typing it took (the handoff's
+  // base) and this editor's typing on top stays unsaved until that is in
+  // the file. A clash on joining means the session held nothing (it says
+  // so before its text).
   const liveEnded = useCallback(async (path, handoff) => {
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
+    if (handoff.reason === 'conflict') heldRef.current.release(path)
+    if (handoff.reason === 'held') {
+      heldRef.current.hold(path, handoff.message)
+      setNotSaved({ path, message: handoff.message, held: true })
+    }
     if (handoff.mounted) setLivePending(false)
-    if (handoff.base === handoff.text && !handoff.mounted) return
+    // The base is only what this editor's typing merges with; whether the
+    // session still holds its typing is the session's to say (heldTyping.js).
     const baseRevision = await textRevision(handoff.base)
+    if (handoff.base === handoff.text && !handoff.mounted) return
     if (handoff.mounted && liveFileRef.current?.selected === path) {
       setContent(handoff.text); setBaseline(handoff.base); setRevision(baseRevision)
       return
@@ -543,8 +570,9 @@ export default function ProjectFinder({
         opened: baseline,
         onUp: text => {
           liveUpRef.current = selected
+          heldRef.current.release(selected)
           if (liveFileRef.current?.selected !== selected) return
-          setContent(text); setBaseline(text); setRemoteChange(null)
+          setContent(text); setBaseline(text); setRemoteChange(null); setNotSaved(null)
         },
         onPending: pending => { if (liveUpRef.current === selected) setLivePending(pending) },
         onPeers: list => {
@@ -560,6 +588,7 @@ export default function ProjectFinder({
       }
     : null
   const unconfirmed = livePending && liveUpRef.current === selected
+  const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   const pendingEditRef = useRef(null)
 
@@ -827,6 +856,7 @@ export default function ProjectFinder({
     const snapshot = liveFileRef.current
     if (!snapshot?.selected) return
     const selectedAtStart = snapshot.selected
+    const heldAtStart = heldRef.current.readStarts(selectedAtStart)
     const res = await source.readFile(selectedAtStart)
     if (res.status === 404) {
       if (liveFileRef.current?.selected !== selectedAtStart) return
@@ -848,6 +878,18 @@ export default function ProjectFinder({
       // Co-edited: changes from elsewhere reach the editor through its session.
       if (liveUpRef.current === selectedAtStart) return
       const nextRevision = data.revision || null
+      // The session says whether it still holds typing it has not written,
+      // whatever this file's view: once it does not, typing on top saves as
+      // usual, merged with this version below like any change from elsewhere.
+      const hold = 'held' in data ? heldRef.current.settle(selectedAtStart, data.held, heldAtStart) : null
+      if (hold === 'released') {
+        failedTextRef.current = null
+        setNotSaved(current => (current?.path === selectedAtStart && current.held ? null : current))
+      }
+      // Still held: the file lacks the session's typing this editor's text
+      // sits on, so taking the file in now would read as that typing removed.
+      // The read that finds the hold ended takes it in.
+      if (hold === 'held') return
       if (!force && nextRevision === liveFileRef.current?.revision) return
       // A save in flight settles this itself (persistText combines on conflict).
       if (!force && savingRef.current) return
@@ -930,18 +972,25 @@ export default function ProjectFinder({
     let timer = null
     let delay = PROJECT_CHANGES_ACTIVE_MS
     const handleChanges = async (changes, truncated = false) => {
-      if (!active || (!truncated && (!changes || changes.length === 0))) return false
-      await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
+      if (!active) return false
+      const changed = truncated || (changes?.length ?? 0) > 0
       const selectedNow = liveFileRef.current?.selected
+      // A held file is read again at every check, changed or not: its
+      // session's typing can land with no change left to hear of (already in
+      // the file when an earlier change was read), and only a read says the
+      // hold ended (lib/heldTyping.js).
+      const held = !!(selectedNow && heldRef.current.of(selectedNow))
+      if (!changed && !held) return false
+      if (changed) await refreshSourceViews(queryClient, source, projectQueries.keys.artifacts(projectId))
       if (
         selectedNow
-        && (truncated || changes.some(change => (
+        && (held || truncated || (changes || []).some(change => (
           !change?.path
           || change.path === selectedNow
           || change.prior_path === selectedNow
         )))
       ) {
-        const selectedChange = changes.find(change => (
+        const selectedChange = (changes || []).find(change => (
           !change?.path
           || change.path === selectedNow
           || change.prior_path === selectedNow
@@ -950,7 +999,7 @@ export default function ProjectFinder({
           await refreshSelectedFromRemote({ change: selectedChange })
         } catch { /* the completion-scheduled poll retries */ }
       }
-      return true
+      return changed
     }
     const schedule = (wait = delay) => {
       if (!active) return
@@ -1159,6 +1208,7 @@ export default function ProjectFinder({
       setBaseline(result.saved)
       setRevision(result.revision)
       setRemoteChange(null)
+      setNotSaved(null)
       if (finish && liveFileRef.current.content === text) setEditing(false)
       window.clearTimeout(afterSaveTimer.current)
       afterSaveTimer.current = window.setTimeout(() => {
@@ -1173,7 +1223,7 @@ export default function ProjectFinder({
       else if (cause?.code === 'file_changed') setRemoteChange(cause.latest)
       else {
         failedTextRef.current = text
-        setError(cause?.message || 'Could not save that file.')
+        setNotSaved({ path, message: cause?.message || 'Could not save that file.', held: cause?.code === 'held' })
       }
     } finally {
       savingRef.current = false
@@ -1190,9 +1240,10 @@ export default function ProjectFinder({
     const timer = window.setTimeout(save, AUTOSAVE_MS)
     pendingSaveRef.current = save
     return () => { window.clearTimeout(timer); pendingSaveRef.current = null }
-    // saveFile reads the current render's state; the timer restarts with it.
+    // saveFile reads the current render's state; the timer restarts with it,
+    // and once held typing lands (notSaved clears).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [readOnly, dirty, busy, saving, remoteChange, content])
+  }, [readOnly, dirty, busy, saving, remoteChange, content, notSaved])
   useEffect(() => () => window.clearTimeout(afterSaveTimer.current), [])
 
   // Load latest for a file replaced by one that is not text: the typing goes
@@ -1602,7 +1653,7 @@ export default function ProjectFinder({
                           ))}
                         </span>
                       )}
-                      <span className="project-source-editor__state" role="status">{saving ? 'Saving…' : readOnly && dirty ? 'Not saved' : dirty || unconfirmed ? 'Typing…' : 'Saved'}</span>
+                      <span className="project-source-editor__state" role="status">{saveStatus({ saving, refused: Boolean(shownNotSaved) || (readOnly && dirty), typing: dirty || unconfirmed })}</span>
                       {!readOnly && <button type="button" disabled={saving || saveWaits} onClick={() => void saveFile({ finish: true })}>Done</button>}
                     </>
                   )}
@@ -1620,6 +1671,13 @@ export default function ProjectFinder({
                 )}
               </div>}
               {fileError && <p className="projects-error" role="alert">{fileError}</p>}
+              {shownNotSaved && (
+                <p className="projects-error" role="alert">
+                  {shownNotSaved.message} {shownNotSaved.held
+                    ? 'What was typed here together is kept and saved once it can be. Anything you type now stays here and is saved as your own after that.'
+                    : 'Your text is still here: keep typing or press Done to try again.'}
+                </p>
+              )}
               {readOnly && dirty && (
                 <div className="project-finder__conflict" role="status">
                   <div>
