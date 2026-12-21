@@ -747,7 +747,13 @@ def save_outcome(db, row, item_key, outcome, *, expected=None):
 def view(row):
   outcomes = row.outcomes_json or {}
   def projected(item):
-    outcome = outcomes.get(key(item), {"state": "reviewing"})
+    # An item without a verdict yet is being reviewed, even when its outcome
+    # already holds private metadata (a review-only revision or its reviewer).
+    outcome = {"state": "reviewing", **outcomes.get(key(item), {})}
+    private = private_review_pending(row, item, outcome)
+    if private:
+      # The live private reviewer is a job on this PR, apart from the selected verdict.
+      outcome["private_review"] = private
     attempt = outcome.get("ready_attempt") or {}
     # Readiness is a public-attempt overlay, not a replacement for saved
     # private-review evidence. Unknown must be visible and block new actions.
@@ -1011,6 +1017,49 @@ def review_only_target(row, original):
   return {**original, "head_sha": revision["head_sha"], "base_sha": revision["base_sha"]}
 
 
+# The server-chosen purpose of a reviewer started on a review-only revision.
+# Its reviewer step and receipt carry it for good, so that evidence can never
+# count for an action, even if the same head and base later become the
+# confirmed target. Steps and receipts without a purpose are action evidence.
+PRIVATE_REVIEW = "private_review"
+# Earlier review-only revisions kept for the audit trail; older ones drop off.
+REVIEW_ONLY_HISTORY_MAX = 20
+
+
+def is_private_review(entry) -> bool:
+  return isinstance(entry, dict) and entry.get("purpose") == PRIVATE_REVIEW
+
+
+def private_admission_fenced(outcome) -> bool:
+  """Whether an unresolved merge attempt still fences private review admission.
+
+  A proved queue exit of the exact attempted head (``queue_removal``) means
+  that attempt can no longer land, so a private review of another revision
+  may start. The public retry fence (``merge_pending``) is left untouched:
+  the removed head still never merges or retries.
+  """
+  removal = outcome.get("queue_removal")
+  proved_exit = isinstance(removal, dict) and removal.get("head_sha") == outcome.get("head_sha")
+  return merge_pending(outcome) and not proved_exit
+
+
+def private_review_pending(row, original, outcome) -> dict | None:
+  """The private reviewer of the current review-only revision that has not reported, or None."""
+  try:
+    target = review_only_target(row, original)
+  except HTTPException:
+    return None
+  if target is None:
+    return None
+  steps = [s for s in outcome.get("reviewer_steps", []) if is_private_review(s)
+           and s.get("head_sha") == target["head_sha"] and s.get("base_sha") == target["base_sha"]]
+  if not steps or any(r.get("delegation_id") == steps[-1].get("delegation_id")
+                      and r.get("head_sha") == target["head_sha"] and r.get("base_sha") == target["base_sha"]
+                      for r in outcome.get("independent_reviews", [])):
+    return None
+  return {"state": "reviewing", "head_sha": target["head_sha"], "base_sha": target["base_sha"]}
+
+
 def _receipted_target(original, outcome):
   successor = outcome.get("successor")
   if successor is None:
@@ -1107,7 +1156,8 @@ def base_advance_review_context(gh, cwd, target, live, compare, previous) -> dic
   that reviewer reports. Unreadable parts are None, and the brief says so.
   """
   verdict = next((r for r in reversed(previous.get("independent_reviews", []))
-                  if r.get("head_sha") == target["head_sha"] and r.get("base_sha") != live
+                  if not is_private_review(r)
+                  and r.get("head_sha") == target["head_sha"] and r.get("base_sha") != live
                   and r.get("state") in {"all_clear", "needs_you"}), None)
   since = verdict["base_sha"] if verdict else target["base_sha"]
   if since != target["base_sha"]:
@@ -1152,8 +1202,9 @@ def require_independent_clear(row, target, body):
   if body.tests_passed is not True or body.reviewed_base_sha != target["base_sha"]:
     raise HTTPException(422, "Fresh passing tests and the exact reviewed target base are required.")
   outcome = (row.outcomes_json or {}).get(key(target), {})
+  # A private receipt is never action evidence, whatever head and base it names.
   receipt = next((r for r in outcome.get("independent_reviews", [])
-    if r.get("id") == body.independent_receipt_id), None)
+    if r.get("id") == body.independent_receipt_id and not is_private_review(r)), None)
   if receipt:
     # One delegation is one independent reviewer. A later verdict supersedes
     # earlier evidence; a needs-you verdict cannot be laundered by replaying
@@ -1236,6 +1287,8 @@ If the owner explicitly asks this owning chat to examine an externally changed
 revision without adopting a repair or public action, POST {endpoint}/review-only-revision
 with repo, number, exact current head_sha, base_ref and exact current base_sha.
 Then POST /reviewers for that head and have its child report /independent-reviews.
+When the target branch moves, call /reviewers again for that head: the server repins
+the private review to the new base and starts a fresh reviewer for it.
 This only records private evidence; the old selection, findings and public-action
 boundaries remain unchanged. Never use its receipt to claim readiness or merge.
 The child must POST {endpoint}/independent-reviews with repo, number, head_sha,

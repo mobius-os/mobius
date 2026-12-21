@@ -97,6 +97,16 @@ def test_echoing_the_exact_target_fields_is_not_an_unknown_key(setup, monkeypatc
   assert routes.independent_unknown_keys(body, target) == []
 
 
+@pytest.mark.parametrize("field", ["base_sha", "base_ref"])
+def test_an_echoed_target_field_with_another_value_is_refused(setup, monkeypatch, field):
+  """An echo is valid only when it says what the target says; otherwise it would pass unread."""
+  db, row, agent = reviewer(setup, monkeypatch)
+  refused = submit(db, row, agent, **{field: "e" * 40})
+  assert refused.status_code == 422 and f"Unknown keys ['{field}']" in refused.detail
+  assert routes.independent_unknown_keys(routes.IndependentReviewOutcome(**{**ITEM, "state": "needs_you",
+    "summary": "s", field: row.targets_json[0][field]}), row.targets_json[0]) == []
+
+
 @pytest.mark.parametrize("scope,says", [
   ({name: True for name in SIX}, "scope must be a flat list"),
   ("correctness", "scope must be a flat list"),

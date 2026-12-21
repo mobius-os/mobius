@@ -292,8 +292,14 @@ six-scope evidence. This does **not** make the revision a repair successor,
 alter sibling items or historical findings, or authorize push, readiness,
 review posting or merge. Those actions still target only the original
 selection or a confirmed guarded repair successor and need their own grant.
-Unresolved public attempts and Stop still fence admission. A new review-only
-revision never replaces a prior review receipt or consumes its approval.
+Unresolved public attempts and Stop still fence admission; a proved merge-queue
+exit of the attempted head does not. The private reviewer holds the PR like any
+other agent job until it reports. Its receipt is marked private and never counts
+as action evidence, even if that head later becomes the selected target. When
+the target branch moves, POST `<run>/reviewers` again for the same head: the
+server repins the private review to the new base and starts a fresh reviewer.
+A new review-only revision never replaces a prior review receipt or consumes
+its approval.
 
 `/repairs` validates the repair from its server checkout and saves it as a
 *proposal* (`repair_attempts` entry with state `proposed`: the head before,
