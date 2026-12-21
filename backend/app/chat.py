@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 import uuid
 import weakref
@@ -289,6 +290,9 @@ def _take_park_handoff(chat_id: str, run_gen: int) -> bool:
 DRAIN_TIMEOUT = 25.0
 # The SDK gives a closing CLI five seconds to flush its session after EOF.
 _RESTART_RELEASE_JOIN_SECONDS = 6.0
+# Stop joins its chat's Claude process releases for at most this long: the
+# flush above plus the SDK's terminate and kill escalation.
+_STOP_RELEASE_JOIN_SECONDS = 10.0
 # Provider interrupts run together, not serially. Five live turns exposed that
 # the old two-second-per-handle loop was both too short for ordinary Codex
 # teardown and spent the drain budget on early chats while later chats waited.
@@ -3856,7 +3860,8 @@ class ChatStopOutcome(NamedTuple):
   different run id, so a caller binds its cancellation to `run_id` and treats
   any later run as newer work. A Stop that left the queue runnable (a
   preserving caller or a failed hold) or could not close the run issues
-  none. `run_id` comes from the writer's Stop boundary
+  none, and so does one whose chat's Claude process had not closed within
+  its bound. `run_id` comes from the writer's Stop boundary
   (`ChatStopPrepared`), never from a read after the interrupt.
   """
 
@@ -3921,7 +3926,8 @@ async def _stop_chat_for_locked(
   # cancellation could release A's hold just as the old turn promotes B.
   if not (repeated_stop or drain_takeover):
     bump_run_generation(chat_id)
-  # Stop also ends a Claude process kept for this chat's next turn.
+  # Stop also ends a Claude process kept for this chat's next turn; it joins
+  # that release with the others below.
   from app import claude_warm
   claude_warm.POOL.evict(chat_id, "stopped")
   if handles and not (repeated_stop or drain_takeover):
@@ -4015,6 +4021,15 @@ async def _stop_chat_for_locked(
     # At least one runner is still alive — leave run-status + broadcast for it.
     registry.discard_starting(chat_id)
     return ChatStopOutcome(False)
+  # One completion for every Claude process of this chat, whichever state
+  # Stop found it in: a turn that ended on its own (even while Stop waited
+  # above) closes its process in the background, and a kept process evicted
+  # above closes the same way. Stop certifies only what has gone. Without a
+  # loaded Claude runtime there is nothing to join, and none is loaded for it.
+  claude_runner = sys.modules.get("app.claude_sdk_runner")
+  released = claude_runner is None or await claude_runner.await_claude_release(
+    chat_id=chat_id, timeout=_STOP_RELEASE_JOIN_SECONDS,
+  )
   # With no active handle there is no runner-side final save left to
   # await, so clear immediately (via the actor's FinishRun). This is the
   # path that resolves the orphaned-run-after-restart case (a ChatRun left
@@ -4039,7 +4054,7 @@ async def _stop_chat_for_locked(
       )
   _finalize_broadcast_if_running(chat_id)
   registry.discard_starting(chat_id)
-  if prepared is None:
+  if prepared is None or not released:
     return ChatStopOutcome(False)
   receipt = (
     {"chat_id": chat_id, "run_id": prepared.run_id}

@@ -440,9 +440,11 @@ def _terminate_claude_processes(pgid: int | None, run_marker: str | None) -> boo
 # the same session transcript waits for that release: the same chat's next
 # turn (`--resume` must see the fully flushed file) and a branch that forks
 # the session. Other chats never wait. A Stop or a failed queue withdrawal
-# keeps the release in the foreground, so Stop still returns only after the
-# process has gone. A top-level turn's process may instead be parked for the
-# chat's next turn (claude_warm); evicting it later is a release like these.
+# keeps the release in the foreground, and Stop also joins every release of
+# its chat (a turn that ended on its own just before, or a kept process it
+# evicted), so Stop returns only after the process has gone. A top-level
+# turn's process may instead be parked for the chat's next turn
+# (claude_warm); evicting it later is a release like these.
 _RELEASE_WAIT_SECONDS = 30.0
 
 
@@ -517,11 +519,13 @@ def _close_warm_process(process: "claude_warm.WarmProcess", reason: str) -> asyn
 # PreToolUse round trip.
 _TURN_IDENTITY_MATCHER = f"^(Bash|mcp__{CONTROL_SERVER_NAME}__.+)$"
 # Options a turn may change without a new process. Everything else was fixed
-# when the CLI started and is part of its configuration fingerprint; the model
-# is compared on its own, since `set_model` switches it in place.
+# when the CLI started and is part of its configuration fingerprint. The model
+# is part of it too: a model change starts a new process rather than switching
+# a kept one in place, so a reused process never waits on the CLI before its
+# prompt except for the control-tools check.
 _PER_TURN_OPTIONS = frozenset({
   "can_use_tool", "hooks", "stderr", "env", "mcp_servers", "system_prompt",
-  "model", "resume", "fork_session", "resume_session_at",
+  "resume", "fork_session", "resume_session_at",
 })
 # The chat's scratch is stable for the chat, and the CLI's own temporary files
 # belong on that bounded volume too, so the process keeps it.
@@ -732,12 +736,13 @@ async def await_claude_release(
   chat_id: str | None = None,
   session_ids: tuple[str | None, ...] = (),
   timeout: float = _RELEASE_WAIT_SECONDS,
-) -> None:
+) -> bool:
   """Wait until earlier Claude processes of this chat or these sessions are gone.
 
   Returns at once when none is still closing, which is the usual case. A
   release that outlives ``timeout`` is logged and no longer waited for; the
   SDK bounds its own close, so this only guards against a wedged one.
+  Returns whether every such release has finished.
   """
   loop = asyncio.get_running_loop()
   tasks = [
@@ -745,7 +750,7 @@ async def await_claude_release(
     if record.task.get_loop() is loop
   ]
   if not tasks:
-    return
+    return True
   with tracing.span("claude.wait_previous_teardown", {"mobius.chat_id": chat_id or ""}):
     _, pending = await asyncio.wait(tasks, timeout=timeout)
   if pending:
@@ -753,6 +758,7 @@ async def await_claude_release(
       "Claude process release still running after %.0fs chat_id=%s",
       timeout, chat_id,
     )
+  return not pending
 
 
 def wait_for_session_release_blocking(
@@ -1266,9 +1272,20 @@ class ActiveClaudeClient:
   def set_process_group_id(self, pgid: int | None) -> None:
     self._process_group_id = pgid
 
+  def _owned_process_group_id(self) -> int | None:
+    """This turn's verified CLI process group, also before the runner records it.
+
+    A warm-mode CLI (claude_warm) carries no turn's run marker, so while it
+    connects or answers the control-tools check its group is the only way a
+    hard stop can end it.
+    """
+    if self._process_group_id is None:
+      self._process_group_id = _claude_process_group_id(self._client)
+    return self._process_group_id
+
   async def force_stop(self, timeout: float = 5.0) -> bool:
     """One-shot hard stop for this turn's verified private process group."""
-    if self._process_group_id is None and not self._run_marker:
+    if self._owned_process_group_id() is None and not self._run_marker:
       return False
     await self.terminate_owned_processes()
     try:
@@ -1287,7 +1304,7 @@ class ActiveClaudeClient:
   async def terminate_owned_processes(self) -> None:
     """Reap this run once, completing signal escalation despite cancellation."""
     if self._force_stop_started or (
-      self._process_group_id is None and not self._run_marker
+      self._owned_process_group_id() is None and not self._run_marker
     ):
       return
     self._force_stop_started = True
@@ -2365,7 +2382,7 @@ async def run_claude_sdk_turn(
         raise
       if warm:
         warm_process = claude_warm.WarmProcess(
-          chat_id=chat_id, config=config, model=_model, client=client,
+          chat_id=chat_id, config=config, client=client,
           files=startup_file_stack, router=sdk_callbacks,
         )
         claude_warm.POOL.adopt(warm_process)
@@ -2375,6 +2392,9 @@ async def run_claude_sdk_turn(
       run_generation=run_generation,
       model=_model,
     )
+    if reused:
+      # Known already: a Stop during the control-tools check can end it.
+      active_client.set_process_group_id(warm_process.process_group_id)
     if not registry.register(active_client, run_generation=run_generation):
       active_client.mark_finished()
       log.info("Claude turn superseded before registration chat_id=%s", chat_id)
@@ -2395,6 +2415,9 @@ async def run_claude_sdk_turn(
     turn_started = False
     # A clean result that leaves the process fit to keep (see the finally).
     clean_result = False
+    # A process whose control tools never became ready is not kept: its next
+    # turn would only wait for them again.
+    control_degraded = False
 
     def _kept_process_lost(why: object) -> RunnerResult | None:
       nonlocal warm_lost_before_prompt
@@ -2418,11 +2441,6 @@ async def run_claude_sdk_turn(
           }):
             if not reused:
               await asyncio.wait_for(client.connect(), timeout=30.0)
-            elif warm_process.model != _model:
-              # Only once registered, so a Stop or restart drain during the
-              # switch finds this turn and waits for its process to close.
-              await client.set_model(_model)
-              warm_process.model = _model
           active_client.mark_connected()
           with tracing.span("claude.control_mcp_ready", {
             "mobius.claude.process": "reused" if reused else "fresh",
@@ -2448,6 +2466,7 @@ async def run_claude_sdk_turn(
           if control_ready_error:
             if reused:
               raise RuntimeError(f"control tools not ready: {control_ready_error}")
+            control_degraded = True
             log.warning(
               "Claude control MCP unavailable before query chat_id=%s: %s",
               chat_id,
@@ -2750,7 +2769,7 @@ async def run_claude_sdk_turn(
         ended_on_its_own() and warm_process is not None and clean_result
         # A withdrawn queue, a compaction or a task still running can each
         # make the CLI act again after this turn: such a process is not kept.
-        and not queue_withdrawn and not session_compacted
+        and not queue_withdrawn and not session_compacted and not control_degraded
         and native_work is not None and not native_work.left_tasks_running
         and current_session_id
       ):

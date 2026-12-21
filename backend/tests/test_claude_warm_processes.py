@@ -161,52 +161,15 @@ async def test_a_changed_configuration_starts_a_fresh_process(warm, tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_a_model_change_switches_the_kept_process_in_place(warm, tmp_path):
+async def test_a_model_change_starts_a_fresh_process(warm, tmp_path):
   await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
-  await _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"})
-
-  [client] = warm.clients
-  assert client.models == ["claude-sonnet-5"] and client.connects == 1
-  assert client.queries == ["message 1", "message 2"]
-
-
-@pytest.mark.asyncio
-async def test_a_kept_process_that_cannot_switch_model_runs_the_turn_in_a_new_one(warm, tmp_path):
-  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
-  [kept] = warm.clients
-
-  async def failing_set_model(model):
-    raise RuntimeError("model switch refused")
-
-  kept.set_model = failing_set_model
+  [first] = warm.clients
   result = await _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"})
 
-  assert result["error"] is None and kept.disconnected
-  assert kept.queries == ["message 1"] and warm.clients[1].queries == ["message 2"]
-
-
-@pytest.mark.asyncio
-async def test_a_turn_cancelled_while_switching_a_kept_process_model_closes_it(warm, tmp_path):
-  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
-  [client] = warm.clients
-  switching = asyncio.Event()
-
-  async def hanging_set_model(model):
-    switching.set()
-    await asyncio.Event().wait()
-
-  client.set_model = hanging_set_model
-  turn = asyncio.create_task(
-    _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"}),
-  )
-  await switching.wait()
-  turn.cancel()
-  with pytest.raises(asyncio.CancelledError):
-    await turn
-  await claude_sdk_runner.join_claude_releases(timeout=5)
-
-  assert client.disconnected
-  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+  assert result["error"] is None and len(warm.clients) == 2
+  assert first.disconnected and first.models == [] and first.queries == ["message 1"]
+  second = warm.clients[1]
+  assert second.options.model == "claude-sonnet-5" and second.queries == ["message 2"]
 
 
 @pytest.mark.asyncio
@@ -251,25 +214,67 @@ async def _stop_while_paused(client, resume: asyncio.Event) -> bool:
   return await stopping
 
 
+def _killable_process_group(monkeypatch, pgid: int) -> asyncio.Event:
+  """A fake CLI process group ``pgid``: the returned event is set once a hard
+  stop signals that group (and only that one)."""
+  loop = asyncio.get_running_loop()
+  killed = asyncio.Event()
+
+  def terminate(group, run_marker):
+    if group == pgid:
+      loop.call_soon_threadsafe(killed.set)
+    return True
+
+  monkeypatch.setattr(claude_sdk_runner, "_claude_process_group_id", lambda client: pgid)
+  monkeypatch.setattr(claude_sdk_runner, "lower_process_group_priority", lambda *a, **k: True)
+  monkeypatch.setattr(claude_sdk_runner, "_terminate_claude_processes", terminate)
+  return killed
+
+
 @pytest.mark.asyncio
-async def test_stop_while_a_kept_process_switches_model_closes_it_before_returning(warm, tmp_path):
-  await _turn(tmp_path, session_id=None, agent_settings={"model": "claude-opus-5"})
+async def test_stop_during_a_reused_turns_control_check_ends_its_process(warm, tmp_path, monkeypatch):
+  # The kept CLI holds no turn's run marker, and its control-tools check never
+  # answers by itself: only a hard stop of its known group can end the turn.
+  killed = _killable_process_group(monkeypatch, 4242)
+  await _turn(tmp_path, session_id=None)
   [client] = warm.clients
-  switching, resume = asyncio.Event(), asyncio.Event()
+  checking = asyncio.Event()
 
-  async def paused_set_model(model):
-    switching.set()
-    await resume.wait()
+  async def get_mcp_status():
+    checking.set()
+    await killed.wait()
+    raise ConnectionError("CLI exited")
 
-  client.set_model = paused_set_model
-  turn = asyncio.create_task(
-    _turn(tmp_path, turn=2, agent_settings={"model": "claude-sonnet-5"}),
-  )
-  await switching.wait()
+  client.get_mcp_status = get_mcp_status
+  turn = asyncio.create_task(_turn(tmp_path, turn=2))
+  await checking.wait()
 
-  assert await _stop_while_paused(client, resume)
-  result = await turn
-  assert result.get("prompt_sent") is False and client.queries == ["message 1"]
+  outcome = await chat_mod.stop_chat_for("chat-a")
+  assert outcome.stopped and killed.is_set() and client.disconnected
+  await turn
+  assert client.queries == ["message 1"]
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_stop_while_a_kept_mode_process_connects_ends_it(warm, tmp_path, monkeypatch):
+  killed = _killable_process_group(monkeypatch, 4343)
+  connecting = asyncio.Event()
+
+  async def connect(self):
+    connecting.set()
+    await killed.wait()
+    raise ConnectionError("CLI exited")
+
+  monkeypatch.setattr(_WarmClient, "connect", connect)
+  turn = asyncio.create_task(_turn(tmp_path, session_id=None))
+  await connecting.wait()
+
+  outcome = await chat_mod.stop_chat_for("chat-a")
+  assert outcome.stopped and killed.is_set()
+  await turn
+  [client] = warm.clients
+  assert client.disconnected and client.queries == []
   assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
 
 
@@ -292,6 +297,65 @@ async def test_stop_while_a_finished_turn_checks_room_to_park_closes_it_before_r
   assert await _stop_while_paused(client, resume)
   await turn
   assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_stop_whose_turn_ends_while_it_prepares_joins_the_process_close(
+  warm, tmp_path, monkeypatch,
+):
+  # Stop has fenced the turn but still waits for its own prepare step when the
+  # parking check finishes: the turn ends by itself and closes its process in
+  # the background. Stop's success must still mean that process has gone.
+  checking, resume = asyncio.Event(), asyncio.Event()
+
+  async def paused_resource_check():
+    checking.set()
+    await resume.wait()
+    return True
+
+  monkeypatch.setattr(claude_warm, "resources_allow_parking", paused_resource_check)
+  turn = asyncio.create_task(_turn(tmp_path, session_id=None))
+  await checking.wait()
+  [client] = warm.clients
+  handle = registry.get_handle("chat-a", RunnerKind.CLAUDE_SDK)
+
+  async def slow_disconnect():
+    await asyncio.sleep(0.2)
+    client.disconnected = True
+
+  client.disconnect = slow_disconnect
+  real_await_ack = chat_mod._await_ack
+  prepared = False
+
+  async def ack_once_the_turn_finished(future):
+    nonlocal prepared
+    if not prepared:
+      prepared = True
+      resume.set()
+      await asyncio.wait_for(asyncio.shield(handle._finished), timeout=5)
+    return await real_await_ack(future)
+
+  monkeypatch.setattr(chat_mod, "_await_ack", ack_once_the_turn_finished)
+  outcome = await chat_mod.stop_chat_for("chat-a")
+
+  assert prepared and outcome.stopped and client.disconnected
+  await turn
+  assert warm.pool.parked_chat_ids() == [] and not warm.pool.holds_live_process()
+
+
+@pytest.mark.asyncio
+async def test_a_process_whose_control_tools_never_became_ready_is_not_kept(
+  warm, tmp_path, monkeypatch,
+):
+  async def get_mcp_status(self):
+    raise ConnectionError("control server pending")
+
+  monkeypatch.setattr(_WarmClient, "get_mcp_status", get_mcp_status, raising=False)
+  result = await _turn(tmp_path, session_id=None)
+
+  [client] = warm.clients
+  assert result["error"] is None and client.queries == ["message 1"]
+  assert client.disconnected and warm.pool.parked_chat_ids() == []
 
 
 @pytest.mark.asyncio

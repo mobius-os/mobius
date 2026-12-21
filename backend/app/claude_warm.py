@@ -92,7 +92,7 @@ def enabled() -> bool:
 
 
 def config_fingerprint(parts: dict[str, Any]) -> str:
-  """A digest of everything a process fixed at its start, except the model."""
+  """A digest of everything a process fixed at its start, the model included."""
   raw = json.dumps(parts, sort_keys=True, default=str).encode()
   return hashlib.sha256(raw).hexdigest()
 
@@ -203,7 +203,6 @@ class WarmProcess:
 
   chat_id: str
   config: str
-  model: str | None
   client: Any
   # The system prompt, MCP configuration and app-tool catalogue the CLI reads
   # from: they live exactly as long as the process.
