@@ -18,9 +18,6 @@ for command in docker git python3 systemctl; do command -v "$command" >/dev/null
 docker compose version >/dev/null
 [[ -d /run/systemd/system ]] \
   || { echo "This helper requires systemd as the host service manager." >&2; exit 1; }
-ARCH=$(docker info --format '{{.Architecture}}')
-[[ $ARCH == x86_64 || $ARCH == amd64 ]] \
-  || { echo "Official Möbius images currently support amd64 hosts only." >&2; exit 1; }
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$ROOT"
@@ -58,6 +55,14 @@ CID=$(discover_app)
 CURRENT_IMAGE=$(docker inspect "$CID" --format '{{.Config.Image}}')
 [[ -n $CURRENT_IMAGE && $CURRENT_IMAGE != *$'\n'* ]] \
   || { echo "Could not resolve the running app image." >&2; exit 1; }
+# Official images are amd64. The running app proves this host runs them: an
+# amd64 Docker host natively, or an arm64 one through emulation (a workspace
+# the Möbius desktop app hosts on Apple silicon runs it under Rosetta). The
+# worker pulls each release for that platform and verifies it again.
+APP_ARCH=$(docker image inspect --format '{{.Architecture}}' \
+  "$(docker inspect "$CID" --format '{{.Image}}')")
+[[ $APP_ARCH == amd64 ]] \
+  || { echo "Official Möbius images are amd64; the running app is '$APP_ARCH'." >&2; exit 1; }
 readarray -t LABELS < <(docker inspect "$CID" --format \
   '{{index .Config.Labels "com.docker.compose.project"}}{{println}}{{index .Config.Labels "com.docker.compose.project.working_dir"}}{{println}}{{index .Config.Labels "com.docker.compose.project.config_files"}}{{println}}{{index .Config.Labels "com.docker.compose.project.environment_file"}}{{println}}{{index .Config.Labels "io.mobius.admission.project"}}')
 ADMISSION_MANAGED=0

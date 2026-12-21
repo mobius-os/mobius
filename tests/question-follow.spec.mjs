@@ -107,6 +107,9 @@ const questionFollowScenarios = [
     name: 'reader scroll immediately before Submit cancels stale follow restoration',
     readerScrollBeforeSubmit: true,
     expectedMode: 'ANCHOR_AT',
+    // A short first turn has no scroll travel at this height, so an upward
+    // scroll could not leave the tail. The long turn gives it room to move.
+    longTurn: true,
     viewport: { width: 1512, initialHeight: 520, expandedHeight: 861 },
   },
 ]

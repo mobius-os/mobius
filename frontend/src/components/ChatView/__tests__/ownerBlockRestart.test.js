@@ -125,15 +125,19 @@ test('a Submit whose response the restart lost, unread: the requests asked after
 test('a Submit whose response was lost but whose answers were saved shows them recorded, never unsent, and sends them once (desktop)', { skip }, async () => {
   await withPage(DESKTOP, false, '&lose=1', async page => {
     await pick(page, 'Formal')
-    // Whether the block ever says the answers were not sent, or offers them again.
-    await page.evaluate(() => {
-      window.seen = { error: false, offered: false }
-      new MutationObserver(() => {
-        if (document.querySelector('.owner-requests__error')) window.seen.error = true
-        if (document.querySelector('.owner-requests-row [data-request-id="r-tone"][data-state="drafted"]')) window.seen.offered = true
-      }).observe(document.body, { subtree: true, childList: true, attributes: true })
+    // The draft is expected before Submit. Watch from the click itself,
+    // before the handler runs, so unrelated pre-click mutations don't count.
+    const submit = row(page).locator('.qcard__submit')
+    await submit.evaluate(button => {
+      button.addEventListener('click', () => {
+        window.seen = { error: false, offered: false }
+        new MutationObserver(() => {
+          if (document.querySelector('.owner-requests__error')) window.seen.error = true
+          if (document.querySelector('.owner-requests-row [data-request-id="r-tone"][data-state="drafted"]')) window.seen.offered = true
+        }).observe(document.body, { subtree: true, childList: true, attributes: true })
+      }, { capture: true, once: true })
     })
-    await row(page).locator('.qcard__submit').click()
+    await submit.click()
     await until(page, () => window.calls.answers === 1)
     // The response is lost, but the platform answers the read that follows.
     await page.evaluate(() => { window.server.restart(); window.server.up() })

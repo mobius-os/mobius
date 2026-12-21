@@ -1,3 +1,4 @@
+import Button from '../ui/Button.jsx'
 import StatusDot from '../ui/StatusDot.jsx'
 import '../ui/StatusDot.css'
 import './ProviderAuth.css'
@@ -74,8 +75,9 @@ export default function ProviderRow({
   return (
     <div className={`provider-row${disabled ? ' provider-row--disabled' : ''}`}>
       <div className="provider-row__main">{info}</div>
-      <button
-        type="button"
+      <Button
+        variant="outline"
+        size="sm"
         className="provider-row__action"
         onClick={() => onToggleExpand?.()}
         disabled={disabled}
@@ -90,7 +92,7 @@ export default function ProviderRow({
         {expanded
           ? 'Close'
           : (actionLabel || (connected ? 'Reconnect' : 'Connect'))}
-      </button>
+      </Button>
       {detailNode && (
         <div className="provider-row__detail">
           {detailNode}

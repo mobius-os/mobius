@@ -91,3 +91,30 @@ def test_environment_files_reject_symlinks(tmp_path):
 
   with pytest.raises(ValueError, match="symlinks"):
     topology.environment_files(str(linked))
+
+
+def test_desktop_topology_gives_the_replacement_helper_what_it_needs():
+  """The desktop app starts this tracked file in its private Linux machine; the
+  helper can only manage it if it keeps the invariants a replacement relies on."""
+  import yaml
+
+  root = SCRIPT.parents[1]
+  compose = root / "deploy" / "desktop" / "compose.yml"
+  assert topology.compose_files(root, compose.parent, str(compose)) == [compose.resolve()]
+
+  model = yaml.safe_load(compose.read_text(encoding="utf-8"))
+  app = model["services"]["app"]
+  assert set(model["services"]) == {"app"}
+  # The installer resolves the running image through ${MOBIUS_IMAGE}; never build.
+  assert app["image"].startswith("${MOBIUS_IMAGE") and "build" not in app
+  # Official images are amd64; Apple silicon runs them under Rosetta.
+  assert app["platform"] == "linux/amd64"
+  # The helper keeps this name, and the desktop app addresses the container by it.
+  assert app["container_name"] == "mobius"
+  # The worker admits a container only once Docker reports it healthy.
+  assert "/api/ready" in " ".join(app["healthcheck"]["test"])
+  # Loopback only: the desktop forwards this port to the computer's 127.0.0.1.
+  assert all(str(port).startswith("127.0.0.1:") for port in app["ports"])
+  # Data outlives every Compose project, including the helper's attempts.
+  assert app["volumes"] == ["mobius_app_data:/data"]
+  assert model["volumes"]["mobius_app_data"]["external"] is True

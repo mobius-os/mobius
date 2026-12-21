@@ -1,3 +1,4 @@
+import { expectedInstallation } from './modelSelectionPolicy.js'
 import { modelSelectionSettings, rememberEffort, validEffort } from '../ui/modelEfforts.js'
 
 export function resolveSwitchEffort(request, currentEffort, effortsByProvider) {
@@ -23,9 +24,11 @@ export function providerSwitchPayload({
   effort,
   effortByProvider,
   switchId,
+  installation,
 }) {
   return {
     provider,
+    ...expectedInstallation(provider, installation),
     switch_id: switchId,
     agent_settings_json: modelSelectionSettings(model, effort, effortByProvider),
   }

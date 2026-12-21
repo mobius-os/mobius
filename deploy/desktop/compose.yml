@@ -1,0 +1,51 @@
+# Runtime topology for a workspace the Möbius desktop app hosts on the owner's
+# computer, inside a private Linux machine (Lima on macOS). The desktop app
+# provisions a root-owned checkout there and starts this file from it, so the
+# self-hosted replacement helper (scripts/install-rebuild-helper.sh) can verify
+# it as tracked topology and replace the container with reviewed releases.
+#
+#   docker compose -p mobius --env-file /etc/mobius/desktop.env \
+#     -f deploy/desktop/compose.yml up -d
+#
+# The env file holds SECRET_KEY, MOBIUS_IMAGE and MOBIUS_PORT; it never leaves
+# the machine. What this topology promises:
+#   * the app is reachable only on the machine's loopback port, which the
+#     desktop app forwards to the computer's own 127.0.0.1;
+#   * the data volume is external, so no Compose command can delete it;
+#   * official images are amd64: on Apple silicon the machine runs them under
+#     Rosetta, and the helper pulls each release for that platform;
+#   * a health check, which the replacement helper waits on before it admits a
+#     new container or settles a rollback;
+#   * the fixed container name the desktop app addresses (`docker stop mobius`),
+#     which the helper keeps across replacements.
+name: mobius
+services:
+  app:
+    image: ${MOBIUS_IMAGE:?set MOBIUS_IMAGE in the desktop env file}
+    platform: linux/amd64
+    container_name: mobius
+    # No `init:` — the image runs tini as PID 1 via its ENTRYPOINT.
+    restart: unless-stopped
+    environment:
+      - SECRET_KEY=${SECRET_KEY:?set SECRET_KEY in the desktop env file}
+      - FRONTEND_ORIGIN=http://127.0.0.1:${MOBIUS_PORT:?set MOBIUS_PORT in the desktop env file}
+      - MOBIUS_ACCOUNT_ORIGIN=${MOBIUS_ACCOUNT_ORIGIN:-https://www.mobius.you}
+      - DATABASE_URL=sqlite:////data/db/ultimate.db
+      - DATA_DIR=/data
+      - MOBIUS_AGENT_SUDO=${MOBIUS_AGENT_SUDO:-1}
+    volumes:
+      - mobius_app_data:/data
+    ports:
+      - "127.0.0.1:${MOBIUS_PORT}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # Emulated first boots are slower than native ones.
+      start_period: 60s
+
+volumes:
+  mobius_app_data:
+    # Created once by the desktop app, outside every Compose project.
+    external: true

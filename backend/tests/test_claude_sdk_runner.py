@@ -2161,8 +2161,11 @@ async def test_a_long_system_prompt_reaches_claude_whole_without_a_long_argument
 
   assert len(long_prompt.encode()) > 128 * 1024
   assert clients[0].system_prompt.startswith(long_prompt)
-  assert "--system-prompt-file" in commands[0]
-  assert "--system-prompt" not in commands[0]
+  prompt_path = clients[0].options.system_prompt["path"]
+  assert f"--system-prompt-file={prompt_path}" in commands[0]
+  assert not any(
+    arg.split("=", 1)[0] == "--system-prompt" for arg in commands[0]
+  )
   assert max(len(arg.encode()) for arg in commands[0]) < 128 * 1024
 
 

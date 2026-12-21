@@ -32,6 +32,7 @@ OWNER_CREDENTIAL_OUTCOMES = {
   8: (False, 1, "New passwords do not match."),
   9: (False, 1, "Credentials could not be changed."),
   10: (True, 0, "Credentials changed. Sign in again, then restart Möbius to refresh background access."),
+  11: (False, 1, "Another sign-in change happened at the same time; nothing was changed. Try again."),
 }
 SAFE_OUTCOMES = {
   "success": "Secure input was consumed without exposing its values.",

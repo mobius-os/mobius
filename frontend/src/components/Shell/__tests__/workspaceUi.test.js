@@ -60,10 +60,14 @@ const walkthroughCss = readFileSync(
 )
 
 test('the workspace menu avoids an oversized border-and-shadow card', () => {
+  // The shared Menu (ui/Menu.css) draws the 1px edge; the workspace menu only names its own small shadow.
   const rule = css.match(/\.workspace__menu\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.match(rule, /border:\s*1px/)
-  assert.match(rule, /box-shadow:\s*0 4px 8px/)
-  assert.doesNotMatch(rule, /box-shadow:[^;]*(?:1[6-9]|[2-9]\d)px/)
+  const menu = readFileSync(new URL('../../ui/Menu.css', import.meta.url), 'utf8')
+  const shared = menu.match(/\.m-menu,[\s\S]*?\{[\s\S]*?\}/)?.[0] || ''
+  assert.match(shared, /\.workspace__menu\b/)
+  assert.match(shared, /border:\s*1px/)
+  assert.match(rule, /--own-menu-shadow:\s*0 4px 8px/)
+  assert.doesNotMatch(rule, /(?:box-shadow|--own-menu-shadow):[^;]*(?:1[6-9]|[2-9]\d)px/)
 })
 
 test('the app catalog runs the bounded storage cutover before any app opens', () => {
@@ -577,6 +581,11 @@ test('ShellBrand shows the Staging badge only on the staging launcher side', () 
   assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*font-size: 0;/)
   // In the rail the dot sits on the logo's corner; in a narrow sidebar it keeps its own slot.
   assert.match(shellCss, /\.shell:not\(\.shell--drawer-docked\) \.shell__launcher-badge \{[^}]*position: absolute;/)
+  // The dot alone is the cue there, so it keeps the contrast-safe warning role
+  // (3:1 against the light bar), not the paler fill amber (Review Bot, #2730).
+  assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*background: var\(--warning\);/)
+  // The badge's text is not in the button's name: the description leads with it.
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
 })
 
 test('ShellBrand isolates gesture state and wires the brand ref + Shift+Enter', () => {
@@ -790,7 +799,7 @@ test('the logo keeps the stable "Toggle navigation" name; gesture rides aria-des
   // it); the hold/keyboard path is a supplementary aria-description, and mode state
   // rides a polite live region (not a conflicting aria-pressed).
   assert.match(shellBrand, /aria-label="Toggle navigation"/)
-  assert.match(shellBrand, /aria-description="Hold or press Shift\+Enter for builder mode"/)
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
   assert.match(shellBrand, /role="status" aria-live="polite"/)
   assert.match(shellBrand, /builderModeActive \? 'Builder mode' : 'Single screen'/)
 })
@@ -904,7 +913,7 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
     'long titles must not accelerate through a duration cap')
   assert.match(paneStrip, /const TITLE_CYCLE_MS_PER_PX = 1000 \/ 14\.4/)
   assert.match(paneStrip, /className="shell__tab-text-inner"/)
-  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 both/)?.[0] || ''
+  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 backwards/)?.[0] || ''
   assert.match(cycle, /\.workspace__strip--focused/)
   assert.doesNotMatch(cycle, /infinite/)
   const keyframes = shellCss.match(/@keyframes shell-tab-title-cycle\s*\{[\s\S]*?\n\}/)?.[0] || ''
@@ -913,6 +922,44 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
   assert.match(keyframes, /95%, 100% \{ transform: translate3d\(0, 0, 0\)/,
     'the one pass returns to the beginning and rests there')
   assert.match(shellCss, /\.shell__tab-text-inner \{ animation: none !important; \}/)
+})
+
+test('mouse hover slides any clipped tab title to its end; one shared observer keeps the fade current', () => {
+  assert.match(paneStrip, /const TITLE_HOVER_PX_PER_S = 40/)
+  assert.match(paneStrip, /\(shift \/ TITLE_HOVER_PX_PER_S\)\.toFixed\(2\)\}s/,
+    'duration is the measured distance divided by 40px/s')
+  assert.match(paneStrip, /onPointerEnter=\{\(e\) => \{ if \(e\.pointerType === 'mouse'\) measureTitleClip\(titleRef\.current\) \}\}/,
+    'only a mouse pointerenter measures; touch and pen do nothing')
+  const effect = paneStrip.match(/Marks clipped titles so they[\s\S]*?\}, \[label\]\)/)?.[0] || ''
+  assert.match(effect, /measureTitleClip\(titleRef\.current\)/)
+  assert.doesNotMatch(effect, /ResizeObserver/, 'hover adds no observer')
+  // A width change (wider or narrower strip) re-measures without a pointer, so
+  // touch gets a correct fade too, through one observer shared by every title.
+  assert.match(paneStrip, /let titleClipObserver = null/)
+  assert.match(paneStrip, /titleClipObserver \|\|= new ResizeObserver\(entries => \{\s*for \(const entry of entries\) measureTitleClip\(entry\.target\)/)
+  assert.match(paneStrip, /return \(\) => titleClipObserver\.unobserve\(title\)/)
+  assert.match(paneStrip, /useLayoutEffect\(\(\) => watchTitleClip\(titleRef\.current\), \[\]\)/)
+  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
+    'the focused-title cycle observer plus one shared title observer, never one per tab')
+  const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
+  assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-hover-ready="true"\]\)/,
+    'hover waits for a pending or running cycle')
+  assert.doesNotMatch(hover, /animation/, 'hover never touches the cycle animation')
+  assert.match(paneStrip, /e\.animationName !== 'shell-tab-title-cycle'\) return/)
+  assert.match(paneStrip, /setAttribute\('data-cycled', 'true'\)\s*requestAnimationFrame\(\(\) => requestAnimationFrame\([\s\S]*?setAttribute\('data-hover-ready', 'true'\)/,
+    'hover is enabled frames after the animation is removed, so the transition starts instead of jumping')
+  assert.match(shellCss, /\[data-cycled="true"\] \.shell__tab-text-inner \{\s*animation: none !important;/,
+    'a finished cycle is removed so it can never restart')
+  assert.match(hover, /transform: translate3d\(var\(--tab-hover-shift\), 0, 0\)/)
+  assert.match(hover, /transition: transform var\(--tab-hover-duration\) linear 300ms/,
+    'slide starts after 300ms at constant speed')
+  assert.match(hover, /--tab-fade: 0px/, 'the edge fade leaves as the end is reached')
+  assert.match(shellCss, /\.shell__tab-text\[data-clipped="true"\] \{\s*-webkit-mask-image: linear-gradient\(to right, #000 calc\(100% - var\(--tab-fade\)\), transparent\)/,
+    'only clipped titles get the 16px edge fade (alpha mask, no colour)')
+  assert.match(shellCss, /initial-value: 16px/)
+  assert.match(shellCss, /transform var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\),\s*--tab-fade var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\)/,
+    'leaving returns in about 200ms on a smooth curve, fade on the same one')
+  assert.doesNotMatch(hover, /width|padding|margin/, 'hover never changes tab geometry')
 })
 
 test('tab hover and selection never change a tab\'s size or tint its text', () => {
@@ -1222,7 +1269,7 @@ test('a selected Recent is a full-contrast title on the composer pigment with a 
 })
 
 test('the Pinned heading and the Recents switch share one section level without excluding the switch', () => {
-  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label"/)
+  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label drawer__label--section"/)
   assert.match(drawer, /className="drawer__label drawer__tabs"/)
   assert.match(drawerCss, /\n\.drawer__label \{[^}]*font-size: 13px;[^}]*color: var\(--drawer-heading\);/)
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
