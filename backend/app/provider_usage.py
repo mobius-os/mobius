@@ -1420,18 +1420,19 @@ async def read_provider_usage(
     if snapshot.get("state") == "ready":
       # A lagging provider may still return a window past its reset. Hold
       # what remains rather than triggering another request on every poll.
-      snapshot = _without_past_reset_windows(snapshot)
-    if snapshot.get("state") == "ready":
-      ready = copy.deepcopy(snapshot)
-      ready["observed_at"] = datetime.now(UTC).isoformat()
-      ready["stale"] = False
+      # It is still a successful read: even with no gauge left, its account
+      # facts supersede the older reading here and on disk. A saved reading
+      # that is not ready is never restored, so no fallback revives it.
+      observed = copy.deepcopy(_without_past_reset_windows(snapshot))
+      observed["observed_at"] = datetime.now(UTC).isoformat()
+      observed["stale"] = False
       _provider_usage_cache[key] = _CachedProviderUsage(
         observed_at=now,
         next_check_at=next_check_at,
-        snapshot=ready,
+        snapshot=observed,
       )
-      _remember_reading(provider_id, data_dir, ready)
-      return copy.deepcopy(ready)
+      _remember_reading(provider_id, data_dir, observed)
+      return copy.deepcopy(observed)
 
     if snapshot.get("state") == "disconnected":
       _provider_usage_cache.pop(key, None)
