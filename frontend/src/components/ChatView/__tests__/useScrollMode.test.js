@@ -2811,3 +2811,21 @@ test('submitting the block ends the hold on the entry worked in for a reader at 
     'an ordinary reading hold is not an entry hold')
   assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
 })
+
+test('only an exact keyboard resize at the original pin qualifies for a follow-up Send', () => {
+  const row = { offsetTop: 304 }
+  const scrollEl = {
+    clientWidth: 426, clientHeight: 488, scrollTop: 300, scrollHeight: 1114,
+    querySelector: selector => selector.includes('"sent"') ? row : null,
+  }
+  const mode = { kind: 'PIN_USER_MSG', cid: 'sent' }
+  const viewport = { element: scrollEl, width: 426, pinHeight: 814 }
+  const pin = keyboardPinViewport => shouldPinSend({ scrollEl, mode, keyboardPinViewport })
+  assert.equal(pin(viewport), true)
+  assert.equal(pin(null), false, 'no direct composer intent')
+  assert.equal(pin({ ...viewport, width: 425 }), false, 'reflow')
+  assert.equal(pin({ ...viewport, element: {} }), false, 'different scroller')
+  assert.equal(pin({ ...viewport, pinHeight: 800 }), false, 'unrelated gap')
+  scrollEl.scrollTop -= 1
+  assert.equal(pin(viewport), false, 'reader movement before gesture settlement')
+})

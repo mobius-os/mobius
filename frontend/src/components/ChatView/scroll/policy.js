@@ -1,6 +1,7 @@
 /** Pure intent transitions and input classification for chat scroll. */
 
 import {
+  _pinnedUserEl,
   _topmostVisibleMsg,
   _scrollTopOf,
   anchorModeDisplaced,
@@ -10,6 +11,7 @@ import {
   isQuestionSubmissionMode,
   physicalBottomAnchorModeFromScroll,
 } from './geometry.js'
+import { PIN_OFFSET } from '../chatContract.js'
 import { dpx, dpxTolerance } from '../../../lib/desktopDensity.js'
 
 const PHYSICAL_BOTTOM_EPSILON_PX = 4
@@ -69,7 +71,7 @@ export function paginationViewportCompensationAllowed({
  *  remains synchronous even while ScrollMode settlement trails by a frame;
  *  ScrollMode alone is a DOM-less fallback only.
  *
- *  Live output is the one exception to reading the raw gap. A reply commits
+ *  Live output can temporarily increase the raw gap. A reply commits
  *  between frames and FOLLOW_BOTTOM reaches the new tail only at the next
  *  layout observation, so for that interval the physical gap includes output
  *  the follower has not been moved past yet (several lines when a backlog is
@@ -83,9 +85,20 @@ export function shouldPinSend({
   mode,
   isFirstUserMsg,
   followTailTop = null,
+  keyboardPinViewport = null,
 }) {
   if (isFirstUserMsg) return true
   if (!scrollEl) return mode?.kind === 'FOLLOW_BOTTOM'
+  // Only a direct Send from the untouched pin can use its pre-keyboard
+  // height. Check the actual row too: scroll events can lag the DOM.
+  if (mode?.kind === 'PIN_USER_MSG' && keyboardPinViewport?.element === scrollEl
+      && keyboardPinViewport.width === scrollEl.clientWidth
+      && keyboardPinViewport.pinHeight > scrollEl.clientHeight
+      && Math.abs(scrollEl.scrollHeight - scrollEl.scrollTop - keyboardPinViewport.pinHeight) <= 1) {
+    const row = _pinnedUserEl(scrollEl, mode.cid)
+    if (row && Math.abs(scrollEl.scrollTop - Math.max(0, row.offsetTop - PIN_OFFSET))
+        <= AUTOSCROLL_POSITION_EPSILON_PX) return true
+  }
   return isNearPhysicalBottom(scrollEl)
     || (mode?.kind === 'FOLLOW_BOTTOM'
       && Number.isFinite(followTailTop)
