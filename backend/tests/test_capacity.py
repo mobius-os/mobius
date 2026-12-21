@@ -315,6 +315,45 @@ def test_root_still_absent_after_du_keeps_ranking(tmp_path, monkeypatch):
   assert "largest use is logs" in capacity_history.alert_body({"domains": sizes}, None)
 
 
+def test_regular_file_at_a_domain_root_is_measured_and_ranked(tmp_path):
+  (tmp_path / "work").write_bytes(b"w" * (2 * MIB))
+  (tmp_path / "logs").mkdir()
+  (tmp_path / "logs" / "payload").write_bytes(b"l" * MIB)
+  sizes = capacity._du_domain_sizes(
+    {"work": tmp_path / "work", "logs": tmp_path / "logs"},
+  )
+  assert sizes["work"]["exists"] is True
+  assert sizes["work"]["truncated"] is False
+  assert sizes["work"]["bytes"] >= 2 * MIB
+  assert "largest use is work" in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_dir_size_measures_a_regular_file_root(tmp_path):
+  root = tmp_path / "work"
+  root.write_bytes(b"w" * 4096)
+  assert capacity._dir_size(root) == {
+    "exists": True, "bytes": root.stat().st_blocks * 512, "entries": 1,
+    "truncated": False,
+  }
+
+
+def test_symlink_domain_root_stays_an_unfollowed_absent_zero(tmp_path, monkeypatch):
+  target = tmp_path / "target"
+  target.mkdir()
+  (target / "payload").write_bytes(b"x" * MIB)
+  link = tmp_path / "work"
+  link.symlink_to(target)
+
+  def unexpected(*args, **kwargs):
+    pytest.fail("A symlink root must not be passed to du")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  assert capacity._du_domain_sizes({"work": link})["work"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert capacity._dir_size(link)["bytes"] == 0
+
+
 # --- capacity.py: snapshot ---------------------------------------------------
 
 

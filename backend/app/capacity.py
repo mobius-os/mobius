@@ -146,10 +146,15 @@ def _files_size(paths: list[Path]) -> dict[str, Any]:
   return {"exists": present > 0, "bytes": total, "entries": present, "truncated": truncated}
 
 
-def _domain_directory(path: Path) -> bool | None:
-  """Distinguish a missing optional directory from a failed measurement."""
+def _domain_root(path: Path) -> bool | None:
+  """Whether a domain root is present, distinguishing absent from unreadable.
+
+  A symlink counts as absent because it is never followed. Any other entry,
+  including a regular file where a directory is expected, is present and must
+  be measured rather than ranked as a complete zero.
+  """
   try:
-    return stat.S_ISDIR(path.lstat().st_mode)
+    return not stat.S_ISLNK(path.lstat().st_mode)
   except FileNotFoundError:
     return False
   except OSError:
@@ -169,9 +174,15 @@ def _dir_size(
   budget or entry cap — reporting ``truncated: True`` rather than silently
   undercounting.
   """
-  exists = _domain_directory(root)
+  exists = _domain_root(root)
   if not exists:
     return {"exists": False, "bytes": 0, "entries": 0, "truncated": exists is None}
+  try:
+    root_stat = root.lstat()
+  except OSError:
+    return {"exists": True, "bytes": 0, "entries": 0, "truncated": True}
+  if not stat.S_ISDIR(root_stat.st_mode):
+    return {"exists": True, "bytes": root_stat.st_blocks * 512, "entries": 1, "truncated": False}
   total = 0
   entries = 0
   truncated = False
@@ -205,12 +216,14 @@ def _dir_size(
 
 def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   """Return exact allocated totals from one bounded, non-following du pass."""
-  # An absent optional directory must not make the entire pass fail.
+  # An absent optional root must not make the entire pass fail. A present
+  # non-directory (say a regular file) is still a du operand: du measures it
+  # without following, exactly as it would a directory.
   # Never run du with no operands: that would measure the working directory.
   result = {}
   roots = []
   for name, path in paths.items():
-    exists = _domain_directory(path)
+    exists = _domain_root(path)
     if exists:
       roots.append(str(path))
     else:
@@ -267,7 +280,7 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   # A root that appeared or became unreadable while du ran was never
   # measured, so its zero is not a complete total.
   for name in skipped:
-    exists = _domain_directory(paths[name])
+    exists = _domain_root(paths[name])
     if exists is not False:
       result[name] = {**result[name], "exists": bool(exists), "truncated": True}
   return result
