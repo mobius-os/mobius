@@ -10,7 +10,8 @@ import './ModelOption.css'
  * The logo and the name are two separate buttons when `setup` is passed
  * (`{ label, open }`): the logo opens that provider's setup and never changes
  * the selection, so a disconnected provider stays reachable while its model
- * cannot be picked. Without `setup` the logo is plain.
+ * cannot be picked. Without `setup` the logo is part of the one selection
+ * button, so the whole row picks the model.
  *
  * The selected row shows its reasoning-effort stepper underneath when
  * `efforts` lists any (each model has its own scale, see modelEfforts.js);
@@ -38,7 +39,7 @@ export default function ModelOption({
   return (
     <div>
       <div className={`model-option${selected ? ' model-option--selected' : ''}`}>
-        {setup ? (
+        {setup && (
           <button
             type="button"
             className="model-option__icon-button"
@@ -48,17 +49,16 @@ export default function ModelOption({
           >
             {icon}
           </button>
-        ) : (
-          <span className="model-option__icon-slot">{icon}</span>
         )}
         <button
           type="button"
-          className="model-option__button"
+          className={`model-option__button${setup ? '' : ' model-option__button--whole'}`}
           onClick={onSelect}
           disabled={disabled}
           aria-pressed={selected}
           title={title}
         >
+          {!setup && icon}
           <span className="model-option__main">
             <span className="model-option__title"><span>{label}</span></span>
             {subtitle && (

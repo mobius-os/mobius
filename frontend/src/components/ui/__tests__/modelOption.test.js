@@ -28,3 +28,12 @@ test('a surface follow-up renders under the row, in the stepper’s place', () =
   const html = render({ selected: true, efforts: [], children: createElement('p', { className: 'confirm' }, 'Switch?') })
   assert.match(html, /<\/div><p class="confirm">Switch\?<\/p><\/div>$/)
 })
+
+test('without a separate setup the whole row, logo included, is the one selection button', () => {
+  const html = render({})
+  assert.equal(html.match(/<button/g).length, 1)
+  assert.match(html, /<button type="button" class="model-option__button model-option__button--whole" aria-pressed="false"><span class="model-option__icon">/)
+  // With setup, the logo is its own button and never selects the model.
+  const withSetup = render({ setup: { label: 'Set up Provider', open() {} } })
+  assert.match(withSetup, /<button type="button" class="model-option__icon-button" aria-label="Set up Provider"[^>]*><span class="model-option__icon">[^]*<\/button><button type="button" class="model-option__button" aria-pressed="false"><span class="model-option__main">/)
+})

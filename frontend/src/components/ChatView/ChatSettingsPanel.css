@@ -209,9 +209,9 @@
 
   /* The chat's model rows (ui/ModelOption) a little tighter on a phone. */
   .csp .model-option { min-height: 44px; }
-  .csp .model-option__icon-button,
-  .csp .model-option__icon-slot { padding: 7px 0 7px 8px; }
+  .csp .model-option__icon-button { padding: 7px 0 7px 8px; }
   .csp .model-option__button { padding: 7px 8px 7px 10px; }
+  .csp .model-option__button--whole { padding-left: 8px; }
 
   .csp .model-option__icon {
     width: 28px;

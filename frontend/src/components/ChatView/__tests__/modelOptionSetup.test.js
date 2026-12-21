@@ -84,14 +84,14 @@ test('an app provider opens its app, never a Settings page', () => {
   assert.deepEqual(opened, [['app', 7]])
 })
 
-test('without a way to navigate (embedded chats) the logo is plain, not a dead button', () => {
+test('without a way to navigate (embedded chats) the logo is part of the model button, not a dead button', () => {
   for (const id of ['claude', 'app-7', 'other']) {
     const setup = providerSetupLink(id, 'Provider', {})
     assert.equal(setup, null)
     const { element, html } = row(() => ({ setup }))
     assert.equal(buttons(element).length, 1, 'only the model button remains')
     assert.doesNotMatch(html, /setup in Settings|disabled=""/)
-    assert.match(html, /class="model-option__icon-slot"/)
+    assert.match(html, /<button[^>]*class="model-option__button model-option__button--whole"[^>]*><span class="model-option__icon">/)
   }
   // An app provider link needs the app opener; Settings alone is not enough.
   assert.equal(providerSetupLink('app-7', 'Provider', { onOpenProviderSettings: () => {} }), null)
