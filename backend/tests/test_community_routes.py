@@ -571,7 +571,7 @@ async def test_local_publish_rejects_an_incomplete_listing_before_github_writes(
   assert source_called is False
 
 
-def _ready_listing_files(license: str) -> list[dict[str, str]]:
+def _ready_listing_files(license: str, **fields) -> list[dict[str, str]]:
   manifest = {
     "id": "pocket-list",
     "name": "Pocket List",
@@ -585,6 +585,7 @@ def _ready_listing_files(license: str) -> list[dict[str, str]]:
       "description": "A calm list for the things that matter.",
       "screenshots": [{"src": "static/store/screen.png", "alt": "Three items."}],
     },
+    **fields,
   }
   return [
     {"path": path, "content_base64": base64.b64encode(content).decode()}
@@ -668,6 +669,125 @@ async def test_local_publish_keeps_another_free_license_only_for_a_listed_app(
     assert raised.value.detail["code"] == "listing_incomplete"
   assert asked[0] == "/identity"
   assert len(asked) == (1 if publications is None else 3)
+
+
+_NO_PAYOUTS = {"allowed": False, "code": "payouts_required", "message": "Set up payouts first."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("permissions", "answer", "status", "code"),
+  [
+    # Free to install, but people can pay inside it.
+    ({"take_payments": True}, _NO_PAYOUTS, 400, "payouts_required"),
+    ({"spend_credits": ["maker/prompts"]}, _NO_PAYOUTS, 400, "payouts_required"),
+    ({"check_credits_charges": ["prompts"]}, _NO_PAYOUTS, 400, "payouts_required"),
+    # No answer is not a yes: the source must not become public on a guess.
+    ({"take_payments": True}, None, 503, "payments_unchecked"),
+    ({"take_payments": True}, {}, 503, "payments_unchecked"),
+    ({"take_payments": True}, {"allowed": True}, None, None),
+    # An app without payments never asks.
+    ({"take_payments": False, "spend_credits": []}, "unasked", None, None),
+  ],
+)
+async def test_an_app_with_payments_goes_public_only_for_a_creator_who_can_be_paid(
+  monkeypatch, db, permissions, answer, status, code,
+):
+  _local_app(db)
+
+  @asynccontextmanager
+  async def source_lock(_):
+    yield
+
+  async def fake_broker(method, path, **_kwargs):
+    if path == "/identity":
+      return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    assert (method, path) == ("GET", "/v1/community/payments")
+    assert answer != "unasked"
+    if answer is None:
+      raise community.CommunityBrokerError(502, "central identity request failed")
+    return answer, 200, {}
+
+  class SourceStarted(Exception):
+    pass
+
+  async def source_started(**_kwargs):
+    raise SourceStarted
+
+  monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
+  monkeypatch.setattr(community.community_broker, "request", fake_broker)
+  monkeypatch.setattr(community.fs_locks, "source_dir_lock", source_lock)
+  monkeypatch.setattr(
+    community, "build_public_snapshot",
+    lambda _: ("a" * 40, _ready_listing_files("MIT", permissions=permissions)),
+  )
+  monkeypatch.setattr(community, "_publish_local_source", source_started)
+  publish = community.publish_local_app_to_github(
+    community.PublishLocalGitHubAppIn(
+      app_id=42, repository_name="pocket-list", confirm_source_public=True,
+    ),
+    db,
+    None,
+    "store:publish-local:payments-0001",
+  )
+
+  if status is None:
+    with pytest.raises(SourceStarted):
+      await publish
+    return
+  with pytest.raises(HTTPException) as raised:
+    await publish
+  assert raised.value.status_code == status
+  assert raised.value.detail["code"] == code
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("answer", "refused"), [(_NO_PAYOUTS, True), ({"allowed": True}, False), (None, False)],
+)
+async def test_publication_preview_says_why_an_app_with_payments_cannot_be_listed(
+  monkeypatch, answer, refused,
+):
+  app = SimpleNamespace(id=42, slug="pocket-list", name="Pocket List",
+                        source_dir="/data/apps/pocket-list")
+  query = SimpleNamespace(first=lambda: app)
+  query.filter = lambda *_: query
+  database = SimpleNamespace(query=lambda *_: query)
+
+  @asynccontextmanager
+  async def source_lock(_):
+    yield
+
+  async def fake_broker(_method, path, **_kwargs):
+    assert path == "/v1/community/payments"
+    if answer is None:
+      raise community.CommunityBrokerError(503, "The Store is unavailable.")
+    return answer, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", fake_broker)
+  monkeypatch.setattr(community.fs_locks, "source_dir_lock", source_lock)
+  monkeypatch.setattr(
+    community, "read_public_snapshot",
+    lambda _: ("a" * 40, _ready_listing_files("MIT", permissions={"take_payments": True}), []),
+  )
+  monkeypatch.setattr(
+    community.store_listing_source, "note_what_saving_fixes", lambda *_: None,
+  )
+
+  preview = await community.preview_local_app_publication(42, database, None)
+
+  assert preview["ready"] is not refused
+  payments = [item for item in preview["checklist"] if item["id"] == "payments"]
+  assert payments == ([{
+    "id": "payments", "label": "Payments", "optional": False, "done": False,
+    "code": "payouts_required", "message": "Set up payouts first.", "automatic": True,
+  }] if refused else [])
+
+
+def test_a_payout_refusal_keeps_the_same_version_publishable():
+  for code in ("creator_market_disabled", "payouts_required", "payouts_unavailable"):
+    assert community._retryable_admission(409, code)
 
 
 @pytest.mark.asyncio

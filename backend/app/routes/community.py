@@ -37,6 +37,7 @@ from app.community_publish import (
   new_publication_journal,
   public_store_listing,
   store_listing_review,
+  takes_payments,
   read_public_snapshot,
   public_store_asset,
   read_public_store_asset_bytes,
@@ -60,6 +61,10 @@ _RETRYABLE_ADMISSION_CODES = {
   "request_in_progress",
   "rate_limited",
   "temporarily_unavailable",
+  # The same version is listed once its creator can be paid.
+  "creator_market_disabled",
+  "payouts_required",
+  "payouts_unavailable",
 }
 _publication_locks: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
 
@@ -363,6 +368,38 @@ async def _listed_in_store(app: models.App, files: list[dict[str, str]]) -> bool
   return False
 
 
+async def _payments_refusal(
+  files: list[dict[str, str]],
+) -> CommunityPublicationError | None:
+  """Why the Store will not list this app with payments in it, or None.
+
+  Asked before the source goes to GitHub, because the Host refuses such a
+  listing only once the source is already public. Raises when there is no
+  answer: an app with payments then waits rather than becoming public.
+  """
+  if not takes_payments(files):
+    return None
+  try:
+    answer, _, _ = await community_broker.request("GET", f"{COMMUNITY_PREFIX}/payments")
+  except CommunityBrokerError:
+    answer = None
+  allowed = answer.get("allowed") if isinstance(answer, dict) else None
+  if allowed is True:
+    return None
+  if allowed is not False:
+    raise HTTPException(503, {
+      "code": "payments_unchecked",
+      "message": (
+        "Möbius couldn't check whether you can be paid, which an app with payments "
+        "needs. Nothing was made public. Try again in a few minutes."
+      ),
+    })
+  return CommunityPublicationError(
+    str(answer.get("message") or "Your apps can't take payments yet.")[:400],
+    str(answer.get("code") or "payouts_required")[:128],
+  )
+
+
 def _publication_journal(
   *,
   local_app_id: str,
@@ -631,7 +668,10 @@ async def publish_local_app_to_github(
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
     listed = await _listed_in_store(app, files)
-    await asyncio.to_thread(public_store_listing, files, listed=listed)
+    payments_refusal = await _payments_refusal(files)
+    await asyncio.to_thread(
+      public_store_listing, files, listed=listed, payments_refusal=payments_refusal,
+    )
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
@@ -803,10 +843,15 @@ async def preview_local_app_publication(
       # Without the Store's answer, the License item says what a new
       # listing needs; publishing asks again.
       listed = False
+    try:
+      payments_refusal = await _payments_refusal(files)
+    except HTTPException:
+      payments_refusal = None  # As above: publishing asks again.
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(
       store_listing_review, files, problems, listed=listed,
+      payments_refusal=payments_refusal,
     )
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       await settled.run_settled(
