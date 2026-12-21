@@ -1,6 +1,11 @@
 """OOM diagnostics ring, victim diff, and capture assembly."""
 
+import asyncio
+import logging
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import app.oom_diagnostics as oom
 
@@ -115,3 +120,45 @@ def test_pid_with_unavailable_rss_is_still_present(tmp_path):
   (tmp_path / "cgroup.procs").write_text("7\n")
   post = oom.lightweight_process_sample(proc_root=tmp_path, cgroup_root=tmp_path)
   assert oom._vanished_processes(pre, post) == [{"pid": 9}]
+
+
+@pytest.mark.asyncio
+async def test_watchdog_resamples_after_a_kill_it_sampled_before(monkeypatch, tmp_path):
+  """A victim still listed when the tick sampled, gone once the kill is seen, is named."""
+  import app.runtime_supervisors as supervisors_module
+  from app.runtime_supervisors import RuntimeSupervisors
+
+  def sample(*pids):
+    return {"processes": [{"pid": pid, "name": "p", "rss_bytes": None} for pid in pids]}
+
+  samples = iter([sample(7, 9), sample(7, 9), sample(7)])
+  counts = iter([0, 0, 1])
+  loop, recorded = asyncio.get_running_loop(), asyncio.Event()
+  append = oom.record_oom_event
+
+  def record(data_dir, event):
+    append(data_dir, event)
+    loop.call_soon_threadsafe(recorded.set)
+
+  monkeypatch.setattr(oom, "lightweight_process_sample", lambda: next(samples, sample(7)))
+  monkeypatch.setattr(oom, "cgroup_oom_kill_count", lambda: next(counts, 1))
+  monkeypatch.setattr(oom, "record_oom_event", record)
+  monkeypatch.setattr(oom, "cgroup_memory_snapshot", lambda: {})
+  monkeypatch.setattr(oom, "process_inventory", lambda limit=30: {})
+  monkeypatch.setattr(oom, "active_turn_summary", lambda: {})
+  monkeypatch.setattr(supervisors_module, "OOM_WATCHDOG_FAST_INTERVAL_SECS", 0)
+  supervisors = RuntimeSupervisors(
+    settings=SimpleNamespace(data_dir=str(tmp_path)),
+    logger=logging.getLogger("test.oom-watchdog"),
+    restart_authorization=None,
+    restart_fallback_chats=[],
+  )
+  task = asyncio.create_task(supervisors._oom_watchdog_loop())
+  try:
+    await asyncio.wait_for(recorded.wait(), timeout=2)
+  finally:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+  [event] = oom.recent_oom_events(tmp_path)
+  assert [v["pid"] for v in event["likely_victims"]] == [9]

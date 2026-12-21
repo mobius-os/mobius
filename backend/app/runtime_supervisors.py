@@ -226,6 +226,12 @@ class RuntimeSupervisors:
         count = oom_diagnostics.cgroup_oom_kill_count()
         if count is not None and baseline is not None and count > baseline:
           kills = count - baseline
+          # The sample above predates this counter read, so a victim killed in
+          # between can still be listed there. Diff against membership read
+          # after the kill was seen.
+          sample = await asyncio.to_thread(
+            oom_diagnostics.lightweight_process_sample,
+          )
           event = await asyncio.to_thread(
             oom_diagnostics.capture_oom_event,
             oom_kill_count=count,
