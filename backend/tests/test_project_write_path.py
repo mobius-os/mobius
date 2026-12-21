@@ -1395,6 +1395,51 @@ def test_a_write_on_a_volume_with_no_room_outside_the_project_is_refused_before_
   assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
 
 
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_mount_a_rename_cannot_leave_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, change):
+  # The project's folder is a separate mount of the store's filesystem (a
+  # bind mount): the same device, yet no rename crosses it. Only a real
+  # rename shows that, so the attempt makes one before anything changes,
+  # and the change is refused with nothing written.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  real = os.rename
+
+  def inside(name):
+    found = Path(os.path.realpath(name))
+    return found == root or root in found.parents
+
+  def across_the_mount(source, dest, *args, **kwargs):
+    if inside(source) != inside(Path(dest).parent):
+      raise OSError(18, "Invalid cross-device link", str(dest))
+    return real(source, dest, *args, **kwargs)
+
+  monkeypatch.setattr(os, "rename", across_the_mount)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
 def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
     client, auth, db, monkeypatch, other_filesystem):
   project_id, _mo, root = _shared_file(client, auth, db)

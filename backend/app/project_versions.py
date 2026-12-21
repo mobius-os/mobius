@@ -225,6 +225,7 @@ class Attempt:
     self.root = Path(root)
     self.name = f"{int(time.time())}-{uuid.uuid4().hex}"
     self._folders: dict[int, Path] = {}  # by volume (device): this attempt's folder there
+    self._renames_from: set[Path] = set()  # folders a rename into those was made from (``prepare``)
     self._count = 0
 
   def _slot_on(self, device: int, folder: Path) -> Path:
@@ -237,13 +238,20 @@ class Attempt:
 
   def prepare(self, path: Path) -> None:
     """Make sure this attempt can take, and so undo, whatever it will put
-    at ``path`` (or take from there): its folder on ``path``'s volume is
-    made now, before anything changes. Raises ``OSError`` when there is no
-    such place (``_holding_area``); the caller then changes nothing."""
+    at ``path`` (or take from there), before anything changes: its folder
+    on ``path``'s volume is made, and a rename from ``path``'s folder into
+    it is made for real (``_try_rename``), so a boundary no device number
+    shows (a bind mount of the same filesystem) is met here, not by a
+    rollback. Raises ``OSError`` when there is no such place; the caller
+    then changes nothing."""
     folder = path.parent
     while not folder.exists() and folder != folder.parent:
-      folder = folder.parent  # a new file's folders are made on this volume
-    self._held_on(_device(folder), folder)
+      folder = folder.parent  # a new file's folders are made under this one
+    if folder in self._renames_from:
+      return
+    held = self._held_on(_device(folder), folder)
+    _try_rename(folder, held)
+    self._renames_from.add(folder)
 
   def _held_on(self, device: int, folder: Path) -> Path:
     held = self._folders.get(device)
@@ -323,6 +331,24 @@ class Attempt:
   def discard(self) -> None:
     for folder in self._folders.values():
       shutil.rmtree(folder, ignore_errors=True)  # what is left goes with the sweep
+
+
+def _try_rename(folder: Path, held: Path) -> None:
+  """Rename a new empty file from ``folder`` into ``held`` (an attempt's
+  folder), and remove it: whether a rename between them works at all is
+  only known by making one. Raises ``OSError`` when it does not; the file
+  is removed either way. Named like an atomic write's temp file
+  (``storage_io.is_atomic_write_temp_name``), which watchers pass over."""
+  fd, name = tempfile.mkstemp(dir=folder, prefix=".attempt-check.", suffix=".tmp")
+  os.close(fd)
+  probe = Path(name)
+  try:
+    os.rename(probe, held / probe.name)
+  except OSError as exc:
+    with contextlib.suppress(OSError):
+      probe.unlink()
+    raise OSError(exc.errno, "no place outside the project that a rename from the file's folder reaches", str(folder)) from exc
+  (held / probe.name).unlink()
 
 
 # On a volume other than the store's: the folder, at the top of that volume
