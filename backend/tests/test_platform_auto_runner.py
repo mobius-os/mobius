@@ -157,27 +157,54 @@ def test_another_unfinished_update_is_never_touched(world):
   assert calls == [] and result.outcome == "skipped_unfinished"
 
 
-@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
-@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
-def test_a_pending_step_without_a_usable_clock_hands_back_once(world, stage, since):
-  state, calls = world
-  state["status"] = _status(needs_restart=True, state="conflict")
-  state["running"] = {"busy-chat"}
+def _tick_with_a_damaged_clock(stage: str, since: str | None) -> dict:
   pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
   if since is None:
     del pending["since"]
   else:
     pending["since"] = since
   record.write_state({"schedule": _schedule(), "pending": pending})
-
   asyncio.run(runner.tick(_Session))
+  return record.read_state()
 
-  saved = record.read_state()
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_pending_step_without_a_usable_clock_hands_back_once(
+  world, monkeypatch, stage, since, readable,
+):
+  state, calls = world
+  state["status"] = _status(needs_restart=True, state="conflict")
+  state["running"] = {"busy-chat"}
+  if not readable:
+    def unreadable(**_):
+      raise RuntimeError("release ref unavailable")
+    monkeypatch.setattr(runner.platform_update, "platform_status", unreadable)
+
+  saved = _tick_with_a_damaged_clock(stage, since)
+
   assert saved["pending"] is None
   assert saved["last_run"]["outcome"] == "needs_help"
   assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
   assert saved["last_run"]["chat_id"] == "update-chat"
   assert calls == [("notify", "needs_help")]
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("since", [None, "invalid", "2026-03-10T12:00:00"])
+def test_a_pending_step_without_a_usable_clock_reports_a_confirmed_install(world, stage, since):
+  # The target is installed with nothing left to activate: the update is done,
+  # so the owner hears Updated rather than an alert with nothing to do.
+  _, calls = world
+
+  saved = _tick_with_a_damaged_clock(stage, since)
+
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "updated"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "updated")]
 
 
 def test_restart_waits_while_a_chat_is_working(world):
