@@ -14,6 +14,30 @@ function capabilityError(code, message, name = 'CapabilityError') {
   return error
 }
 
+// The relay answers 403 with this code when the app's reviewed download
+// origins do not cover the asset host (or a redirect hop). Only the code is
+// trusted; the response text is never shown to the app.
+async function relayFailure(response) {
+  if (response?.status === 403 && await relayErrorCode(response) === 'origin_not_reviewed') {
+    return capabilityError(
+      'origin_not_reviewed',
+      "This download was blocked because its host is not in the app's reviewed download sites. Review the app's download sites to allow it.",
+    )
+  }
+  return capabilityError(
+    'download_failed',
+    `The device asset source returned ${response?.status || 'an error'}.`,
+  )
+}
+
+async function relayErrorCode(response) {
+  try {
+    return (await response.json())?.detail?.code
+  } catch {
+    return null
+  }
+}
+
 function assertKey(value, label) {
   if (typeof value !== 'string' || !KEY_PATTERN.test(value)) {
     throw capabilityError(
@@ -501,12 +525,7 @@ export function createDeviceAssetCacheProvider({
               length: chunk.bytes,
               signal: controller.signal,
             })
-            if (!response?.ok) {
-              throw capabilityError(
-                'download_failed',
-                `The device asset source returned ${response?.status || 'an error'}.`,
-              )
-            }
+            if (!response?.ok) throw await relayFailure(response)
             const upstreamTotal = response.headers.get('X-Mobius-Asset-Total')
             if (upstreamTotal !== null && upstreamTotal !== String(asset.bytes)) {
               throw capabilityError(

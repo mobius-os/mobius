@@ -1044,6 +1044,8 @@ again. A declaration that omits `origins` uses the app's reviewed
 relay refuses any asset URL, and any redirect hop, that is not on a reviewed
 origin, so list the host a redirect lands on too (a GitHub release download
 ends on `https://release-assets.githubusercontent.com`).
+When it refuses one, the install fails with the capability error
+`origin_not_reviewed`; the owner can review the app's download sites to allow it.
 
 No asset is retained on the server. Browser persistence is best-effort: an app
 must state that installation is per device and browser profile, report whether

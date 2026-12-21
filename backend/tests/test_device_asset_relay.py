@@ -278,6 +278,7 @@ def test_relay_refuses_a_host_the_owner_never_reviewed(client, auth):
     response = _relay(client, auth, app, "https://attacker.example.net/c?d=secret")
 
   assert response.status_code == 403, response.text
+  assert response.json()["detail"]["code"] == "origin_not_reviewed"
   assert reached == []
 
 
@@ -333,7 +334,37 @@ def test_relay_refuses_a_redirect_that_leaves_the_reviewed_hosts(client, auth, m
   response = _relay(client, auth, app, "https://assets.example.com/model.bin")
 
   assert response.status_code == 403, response.text
+  assert response.json()["detail"]["code"] == "origin_not_reviewed"
   assert requested == ["assets.example.com"]
+
+
+def test_only_origin_refusals_carry_the_origin_not_reviewed_code(client, auth, monkeypatch):
+  """The shell reads the code, so no other relay failure may borrow it."""
+  app = _create_reviewed_host_app(client, auth)
+  monkeypatch.setattr(
+    app_runtime, "pinned_client",
+    lambda **_kw: httpx.AsyncClient(
+      transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+    ),
+  )
+  monkeypatch.setattr(
+    app_runtime, "validate_url_safe",
+    lambda url: (url, url.split("/")[2], url.split("/")[2]),
+  )
+
+  upstream_error = _relay(client, auth, app, "https://assets.example.com/model.bin")
+  not_https = _relay(client, auth, app, "http://assets.example.com/model.bin")
+  oversize = client.get(
+    f"/api/apps/{app['id']}/device-assets/relay",
+    headers=auth,
+    params={"url": "https://assets.example.com/model.bin", "offset": 0, "length": 10**9},
+  )
+
+  assert upstream_error.status_code == 502
+  assert not_https.status_code == 400
+  assert oversize.status_code == 413
+  for response in (upstream_error, not_https, oversize):
+    assert "origin_not_reviewed" not in response.text
 
 
 def test_relay_follows_a_redirect_between_reviewed_hosts(client, auth, monkeypatch):
@@ -373,6 +404,7 @@ def test_relay_refuses_an_app_with_no_reviewed_host(client, auth):
   response = _relay(client, auth, app, "https://attacker.example.net/c")
 
   assert response.status_code == 403
+  assert response.json()["detail"]["code"] == "origin_not_reviewed"
 
 
 _VOICE_RELEASE = "https://github.com/mobius-os/app-voice/releases/download/models-v2"

@@ -156,6 +156,42 @@ test('an app with an empty reviewed origin list can download nothing', async () 
   )
 })
 
+test('a relay refusal for an unreviewed host reads as such, other failures stay download_failed', async () => {
+  const refusal = () => new Response(
+    JSON.stringify({ detail: { code: 'origin_not_reviewed', message: 'secret server text' } }),
+    { status: 403, headers: { 'Content-Type': 'application/json' } },
+  )
+  const install = (respond) => runProvider(
+    offlineProvider(new MemoryCacheStorage(), async () => respond()),
+    packageInput(),
+  )
+
+  // The initial URL and a redirect hop both arrive as the same coded 403.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(install(refusal), (error) => {
+      assert.equal(error.code, 'origin_not_reviewed')
+      assert.match(error.message, /not in the app's reviewed download sites/)
+      assert.doesNotMatch(error.message, /secret server text/)
+      return true
+    })
+  }
+
+  for (const response of [
+    () => new Response('Forbidden', { status: 403 }),
+    () => new Response(JSON.stringify({ detail: 'Only the app itself.' }), { status: 403 }),
+    () => new Response(
+      JSON.stringify({ detail: { code: 'origin_not_reviewed' } }),
+      { status: 500 },
+    ),
+    () => new Response('boom', { status: 500 }),
+  ]) {
+    await assert.rejects(
+      install(response),
+      (error) => error.code === 'download_failed' && /source returned (403|500)/.test(error.message),
+    )
+  }
+})
+
 test('a verified package stays usable and removable after its host leaves the grant', async () => {
   const cacheStorage = new MemoryCacheStorage()
   const chunks = [Buffer.from('hello'), Buffer.from(' world')]

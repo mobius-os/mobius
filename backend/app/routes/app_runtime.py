@@ -140,6 +140,15 @@ def _is_https_device_asset_url(url: str) -> bool:
   )
 
 
+def _origin_not_reviewed(message: str) -> HTTPException:
+  """The 403 for a host outside the app's reviewed download origins.
+
+  The code is what lets the shell tell this policy refusal from any other
+  403, without reading the message.
+  """
+  return HTTPException(403, {"code": "origin_not_reviewed", "message": message})
+
+
 async def _open_device_asset_range(
   url: str,
   offset: int,
@@ -192,7 +201,7 @@ async def _open_device_asset_range(
         if not _is_https_device_asset_url(current_url):
           raise HTTPException(502, "Device asset redirect requires a public HTTPS URL.")
         if not _origin_allowed(current_url, allowed_origins):
-          raise HTTPException(403, "Device asset redirect left the reviewed hosts.")
+          raise _origin_not_reviewed("Device asset redirect left the reviewed hosts.")
         continue
 
       content_encoding = upstream.headers.get("content-encoding", "identity")
@@ -260,7 +269,7 @@ async def relay_device_asset_range(
     raise HTTPException(400, "Device assets require a public HTTPS URL.")
   allowed_origins = _origins_for_download(url, app_origins, speech_models)
   if not _origin_allowed(url, allowed_origins):
-    raise HTTPException(403, "This asset host was not reviewed for this app.")
+    raise _origin_not_reviewed("This asset host was not reviewed for this app.")
   db.close()
 
   client, upstream, total_bytes = await _open_device_asset_range(
