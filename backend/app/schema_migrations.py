@@ -8341,6 +8341,177 @@ def _close_legacy_owner_cards(eng) -> dict[str, int]:
   return counts
 
 
+def _add_app_badge_kind(eng) -> None:
+  """Say what an app's sidebar count means; every existing count is unread,
+  which is all a badge could mean before."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "app_badge_state" not in inspector.get_table_names():
+    return
+  if "kind" not in {c["name"] for c in inspector.get_columns("app_badge_state")}:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE app_badge_state ADD COLUMN kind VARCHAR NOT NULL DEFAULT 'unread'"
+      ))
+
+
+def _add_app_runtime_models(eng) -> None:
+  """Model rows an app adds to its accepted model provider while installed
+  (app_runtime_models.py). Existing apps start with none. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "apps" not in set(inspector.get_table_names()):
+    return
+  if "runtime_models" in {c["name"] for c in inspector.get_columns("apps")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
+
+
+def _add_app_source_reviews(eng) -> None:
+  """App source folders whose next build the owner reviews first
+  (``app_source_review``). Every app source a project with members (now or
+  before) works on starts out needing it: edits made there before this
+  table were never noted. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"projects", "project_members"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data")).resolve()
+  apps_root = data_dir / "apps"
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS app_source_reviews ("
+      "source_dir VARCHAR(512) NOT NULL PRIMARY KEY, changed_at DATETIME NOT NULL)"
+    ))
+    shared = conn.execute(text(
+      "SELECT DISTINCT projects.root_path FROM projects "
+      "JOIN project_members ON project_members.project_id = projects.id"
+    )).scalars().all()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for stored in shared:
+      root = Path(stored)
+      root = (root if root.is_absolute() else data_dir / root).resolve()
+      if root.parent == apps_root and not root.name.isdigit() and not root.name.startswith("."):
+        conn.execute(text(
+          "INSERT OR IGNORE INTO app_source_reviews (source_dir, changed_at) VALUES (:source, :at)"
+        ), {"source": str(root), "at": now})
+
+
+def _bound_remote_project_access(eng) -> None:
+  """Access to a remote project is kept here for at most 31 days from when
+  it is stored, whatever its host says (``remote_project_access``). Access
+  stored before that may say longer, or never end: bound it once, from now,
+  as if just stored. A model relay grant needs current access
+  (``agent_relay.grant_current``), so a row the host stretched keeps one open
+  no longer than any other, without a check that moves with the clock.
+  Idempotent: a bounded row stays within a later bound."""
+  from datetime import timedelta
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "received_project_invites" not in set(sa_inspect(eng).get_table_names()):
+    return
+  limit = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=31)
+  with eng.begin() as conn:
+    conn.execute(text(
+      "UPDATE received_project_invites SET access_expires_at = :limit "
+      "WHERE status = 'accepted' AND remote_project = :remote "
+      "AND (access_expires_at IS NULL OR access_expires_at > :limit)"
+    ), {"limit": limit, "remote": True})
+
+
+def _bind_agent_relay_grants_to_invites(eng) -> None:
+  """A model relay grant belongs to the accepted invitation whose membership
+  registered it (``agent_relay``). Grants made before that was kept are bound
+  to their project's latest accepted invitation, the membership a rejoin
+  left current; a grant with none stays unbound, which keeps nothing open.
+  Idempotent: only unbound grants are bound."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if not {"agent_relay_grants", "received_project_invites"} <= tables:
+    return
+  with eng.begin() as conn:
+    if "invite_id" not in {c["name"] for c in inspector.get_columns("agent_relay_grants")}:
+      conn.execute(text("ALTER TABLE agent_relay_grants ADD COLUMN invite_id VARCHAR(64)"))
+    conn.execute(text(
+      "UPDATE agent_relay_grants SET invite_id = ("
+      "SELECT i.id FROM received_project_invites i "
+      "WHERE i.status = 'accepted' AND i.remote_project = :remote "
+      "AND i.from_host = agent_relay_grants.host "
+      "AND i.remote_project_id = agent_relay_grants.remote_project_id "
+      "ORDER BY i.responded_at DESC, i.id DESC LIMIT 1"
+      ") WHERE invite_id IS NULL"
+    ), {"remote": True})
+
+
+def _retire_saved_copy_sessions(eng) -> None:
+  """Never resume or fork provider history that may hold a saved copy's
+  knowledge.
+
+  Before this release a project saved from someone else's shared copy handed
+  its AGENTS.md / CLAUDE.md and skills to every project chat as always-follow
+  instructions, inside the turn text. They are now withheld until the owner
+  reviews them (project_knowledge.from_outside), but a resumed session, or a
+  branch forked from an earlier reply, keeps the earlier block in its own
+  history. Each chat in such a project inherits no provider history on its
+  next turn, by the same rule as session_links.forget_provider_history:
+  every session its links, its run records and its current pointer name is
+  retired (a session known only from a run or the pointer gets a link added
+  already retired, since recording a link is best-effort), and an unstarted
+  branch's deferred fork of another chat's session is dropped. The chat's
+  next turn starts fresh, reseeded from its transcript. The files are not
+  visible here, so a copy that shipped none is included too; that costs one
+  fresh start. A chat taken out of a copy before this upgrade is covered
+  when it is filed into one again
+  (project_knowledge.forget_history_of_filed_chat). Helpers never received
+  the block. Idempotent; chat history is untouched.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chat_session_links", "chats", "chat_runs", "projects"} <= tables:
+    return
+  copy_chats = """
+    SELECT c.id FROM chats c JOIN projects p ON p.id = c.project_id
+    WHERE json_type(p.template_snapshot_json, '$.source_copy') IS NOT NULL
+  """
+  sessions = f"""
+    SELECT c.provider AS provider, c.session_id AS session_id, c.id AS chat_id
+    FROM chats c WHERE c.session_id IS NOT NULL AND c.id IN ({copy_chats})
+    UNION
+    SELECT COALESCE(NULLIF(r.provider, ''), c.provider), r.provider_session_id, r.chat_id
+    FROM chat_runs r JOIN chats c ON c.id = r.chat_id
+    WHERE r.provider_session_id IS NOT NULL AND r.chat_id IN ({copy_chats})
+  """
+  now = datetime.now(UTC).replace(tzinfo=None)
+  with eng.begin() as conn:
+    conn.execute(text(f"""
+      UPDATE chat_session_links SET resume_retired_at = :now
+      WHERE resume_retired_at IS NULL AND (
+        chat_id IN ({copy_chats})
+        OR session_id IN (SELECT session_id FROM ({sessions}))
+      )
+    """), {"now": now})
+    conn.execute(text(f"""
+      INSERT INTO chat_session_links
+        (provider, session_id, chat_id, first_seen_at, last_seen_at, resume_retired_at)
+      SELECT s.provider, s.session_id, MIN(s.chat_id), :now, :now, :now FROM ({sessions}) s
+      WHERE s.provider IS NOT NULL AND s.provider <> '' AND length(s.session_id) <= 128
+        AND NOT EXISTS (
+          SELECT 1 FROM chat_session_links l WHERE l.session_id = s.session_id
+        )
+      GROUP BY s.provider, s.session_id
+    """), {"now": now})
+    conn.execute(text(f"""
+      UPDATE chats SET branch_origin = json_set(branch_origin, '$.fork', NULL)
+      WHERE json_type(branch_origin, '$.fork') = 'object' AND id IN ({copy_chats})
+    """))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8501,6 +8672,12 @@ _SCHEMA_MIGRATIONS = (
   # are identities, not sequence positions) and is appended after main's
   # ledger, so it runs once wherever it has not.
   ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
+  ("0135_app_badge_kind", _add_app_badge_kind),
+  ("0136_app_runtime_models", _add_app_runtime_models),
+  ("0138_app_source_reviews", _add_app_source_reviews),
+  ("0137_bound_remote_project_access", _bound_remote_project_access),
+  ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
+  ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
 )
 
 

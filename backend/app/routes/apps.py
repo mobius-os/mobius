@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session, defer
 
 from app import chat_writer
 from app import (
-  activity, app_activity, app_apply, app_badge, app_capability_acceptance, app_consent,
+  activity, app_activity, app_apply, app_badge, app_source_review, app_capability_acceptance, app_consent,
   app_cron, cron_activation, app_git, app_jobs, app_recency, chat_app_artifacts, chat_queue, drawer_pins, fs_locks,
   git_transfers, icon_cache, models, pending_update, private_shares, project_git,
   providers, schemas,
@@ -57,7 +57,9 @@ from app.storage_io import (
   delete_content_type_tree,
   make_parent_folders,
   read_capped_body,
+  require_existing_parent_folder,
   require_parent_folders,
+  require_same_source,
   rmtree_strict as _rmtree_strict,
 )
 from app.terminal_output import readable_output
@@ -90,7 +92,8 @@ from app.deps import (
   require_owner_or_full_access_control,
   get_current_owner_for_full_access_control,
   get_current_owner_or_app, get_principal, get_principal_or_public_service,
-  Principal, revocable_browser_stream,
+  Principal, revocable_browser_stream, acts_for_guest, get_owner_principal,
+  is_owner_input_principal,
   get_owner_or_app_with_manage_apps, install_reads_signed_in, reject_cross_site,
   update_reads_signed_in,
   require_nondelegated_owner_control, require_nondelegated_owner_or_app_control,
@@ -152,6 +155,11 @@ class AppSourcePathMove(BaseModel):
 
   from_path: str = Field(min_length=1, max_length=2048)
   to_path: str = Field(min_length=1, max_length=2048)
+  # As for a project move: False refuses a missing destination folder.
+  create_parents: bool = True
+  # A move confirmed after ``parent_folder_missing`` sends back that answer's
+  # ``source``: only the same item moves (``SourceChanged`` otherwise).
+  expect_source: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _app_source_root(db: Session, app_id: int) -> tuple[models.App, Path]:
@@ -343,11 +351,15 @@ async def move_app_source_path(
       raise HTTPException(400, "The app source root cannot be moved.")
     if destination == source or destination.is_relative_to(source):
       raise HTTPException(400, "Cannot move a path into itself or a descendant.")
+    require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if destination.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    make_parent_folders(destination)
+    if body.create_parents:
+      make_parent_folders(destination)
+    else:
+      require_existing_parent_folder(destination, source=source)
     try:
       os.replace(source, destination)
     except OSError as exc:
@@ -2354,9 +2366,13 @@ async def create_conflict_resolver_chat(
 async def apply_app_source(
   body: schemas.AppApply,
   db: Session = Depends(get_db),
-  _: models.Owner = Depends(get_current_owner),
+  principal: Principal = Depends(get_owner_principal),
 ):
   """Accept and publish one coherent revision from an app source directory."""
+  if body.reviewed_tree is not None and (
+    acts_for_guest(principal) or not is_owner_input_principal(principal)
+  ):
+    raise HTTPException(403, "Only the owner can confirm reviewed app source.")
   source_dir = _validate_source_dir(body.source_dir, get_settings().data_dir)
   source_path = Path(source_dir)
   if not source_path.is_dir():
@@ -2371,13 +2387,18 @@ async def apply_app_source(
   # Settled under the locks: a cancelled request must not release them while
   # Apply's threads still write, nor cut Apply short before its rollback.
   async def _apply(app: models.App | None):
-    return await _apply_source_or_http(
+    checked_at = now_naive_utc()
+    result = await _apply_source_or_http(
       db,
       source_dir=source_dir,
       app=app,
       chat_id=body.chat_id,
       accept_local_package=body.accept_local_package,
+      expected_tree=await _owner_reviewed_tree(db, source_path, app, body.reviewed_tree),
     )
+    # What it built has been through review, built anew or not.
+    await settled.run_settled(app_source_review.reviewed, db, source_path, checked_at)
+    return result
 
   async with fs_locks.install_uninstall_lock():
     matched = (
@@ -2427,6 +2448,72 @@ async def apply_app_source(
       "Some of this app's running agents did not stop after its agent access changed."
     )
   return schemas.AppApplyOut(mode=result.mode, app=result.app, warnings=warnings)
+
+
+# Enough of a diff to read in a confirmation; the changed files are always
+# listed in full.
+_SOURCE_REVIEW_DIFF_LIMIT = 256 * 1024
+
+
+async def _owner_reviewed_tree(
+  db: Session, source: Path, app: models.App | None, reviewed_tree: str | None,
+) -> app_git.WorktreeTree | None:
+  """The candidate Apply may accept, pinned, while this source needs the
+  owner's review (``app_source_review``) or the owner confirmed a tree.
+
+  Apply runs a revision's service, schedule, skills and Python packages as
+  the backend user, and members of a project on this folder can write all
+  of them. So source that differs from the last accepted revision is
+  published only as the exact tree the owner saw and confirmed; any other
+  source is refused with what changed. A confirmed tree is held to even
+  when the source no longer needs review (another build cleared it since).
+  None (no pin) when neither applies. Runs under Apply's locks.
+  """
+  if reviewed_tree is None and not await settled.run_settled(app_source_review.required, db, source):
+    return None
+  accepted = app.source_commit if app is not None else None
+
+  def review():
+    candidate = app_git.snapshot_worktree(source)
+    if candidate.tree_oid == reviewed_tree:
+      return candidate, set(), None
+    base = accepted or app_git.empty_tree(source)
+    files = app_git.endpoint_diff_paths(source, base, candidate.tree_oid, read_only=True)
+    diff = app_git.readable_diff(source, base, candidate.tree_oid, limit=_SOURCE_REVIEW_DIFF_LIMIT) if files else None
+    return candidate, files, diff
+
+  try:
+    candidate, files, diff = await settled.run_settled(review)
+  except app_git.SourceTreeChanged as exc:
+    # Apply's own wording, which says how to fix it (``_apply_source_or_http``).
+    raise HTTPException(409, {"code": "source_changed", "message": str(exc)}) from exc
+  except (OSError, RuntimeError, subprocess.SubprocessError):
+    files = diff = None
+  if files == set():
+    if reviewed_tree not in (None, candidate.tree_oid):
+      # A confirmation of other source, even with nothing new to show.
+      raise HTTPException(409, {
+        "code": "source_changed",
+        "message": "App source changed after it was reviewed. Build it again to see what changed.",
+      })
+    return candidate
+  if diff is None:
+    raise HTTPException(409, {
+      "code": "source_review_unavailable",
+      "message": "Could not read what changed in this app's shared source, so nothing was built.",
+    })
+  raise HTTPException(409, {
+    "code": "source_review_required",
+    "message": (
+      "Someone the owner shared this app's project with may have changed its "
+      "source, so nothing was built. The owner checks what changed since the "
+      "last build and confirms it with Build & update app in that project."
+    ),
+    "tree": candidate.tree_oid,
+    "files": sorted(files),
+    "diff": diff[0],
+    "diff_truncated": diff[1],
+  })
 
 
 @asynccontextmanager
@@ -2973,6 +3060,9 @@ class AppBadgeRequest(BaseModel):
   # The app's state revision captured with the count. A report not newer than
   # the stored revision is stale and ignored; omit it to reset the ordering.
   revision: int | None = Field(default=None, ge=0, le=app_badge.MAX_BADGE_INTEGER)
+  # What the count means. An unknown kind is refused rather than shown under
+  # the wrong label; a Möbius from before kinds ignores the field.
+  kind: app_badge.BadgeKind = "unread"
 
 
 @router.put(
@@ -2985,7 +3075,7 @@ async def set_app_badge(
   db: Session = Depends(get_db),
   principal: Principal = Depends(get_principal_or_public_service),
 ):
-  """Report the unread count shown on the app's sidebar row (0 clears it).
+  """Report the count shown on the app's sidebar row (0 clears it).
 
   The owner or the app itself may report, including its service while
   answering a public request: unread items usually arrive that way (another
@@ -3034,7 +3124,9 @@ async def set_app_badge(
     recheck_app_identity(db, app_id, expected_nonce)
     if live_app(db, app_id, populate=True) is None:
       raise HTTPException(status_code=404, detail="App not found.")
-    report = app_badge.apply_report(db, app_id, body.count, body.revision)
+    report = app_badge.apply_report(
+      db, app_id, body.count, body.revision, body.kind,
+    )
     db.commit()
     return report
 
@@ -3044,7 +3136,8 @@ async def set_app_badge(
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "app_activity", "appId": str(app_id)})
   return {
-    "count": report.count, "revision": report.revision, "applied": report.applied,
+    "count": report.count, "revision": report.revision, "kind": report.kind,
+    "applied": report.applied,
   }
 
 

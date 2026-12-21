@@ -155,7 +155,7 @@ def test_app_may_declare_an_id_discovery_also_lists(discovered_models, monkeypat
   monkeypatch.setattr(providers, "_app_provider_sync_at", 0.0)
   model = discovered_models["claude"]
   providers._apply_app_model_declarations([
-    (987654, _example_declaration([model]), ""),
+    providers.AppModelDeclaration(987654, "install", _example_declaration([model]), "", []),
   ])
   assert "app-987654" in providers.PROVIDERS
   # Each provider keeps its own pair; the saved provider resolves the tie.
@@ -165,7 +165,7 @@ def test_app_may_declare_an_id_discovery_also_lists(discovered_models, monkeypat
   assert providers.provider_of_model(model, preferred="claude") == "claude"
   # Built-in ids are still never shareable.
   providers._apply_app_model_declarations([
-    (987654, _example_declaration([providers.KNOWN_MODELS["codex"][0]]), ""),
+    providers.AppModelDeclaration(987654, "install", _example_declaration([providers.KNOWN_MODELS["codex"][0]]), "", []),
   ])
   assert "app-987654" not in providers.PROVIDERS
 
@@ -180,7 +180,7 @@ def test_saved_chat_model_keeps_the_saved_provider_on_the_send_path(
     monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
   monkeypatch.setattr(providers, "_app_provider_ids", set())
   monkeypatch.setattr(providers, "_read_app_model_declarations", lambda: [
-    (987654, _example_declaration([discovered_models["codex"]]), ""),
+    providers.AppModelDeclaration(987654, "install", _example_declaration([discovered_models["codex"]]), "", []),
   ])
   providers.sync_app_model_providers("", force=True)
   # A shared id resolves to the chat's own provider, not the first lister.
@@ -279,9 +279,9 @@ def test_app_update_adding_a_discovered_id_keeps_the_provider_and_its_chats(
   assert provider_id in providers.PROVIDERS
   assert not providers._model_belongs_to_other_provider(shared, provider_id)
   assert not providers._model_belongs_to_other_provider(shared, "codex")
-  assert providers.effective_agent_settings(
-    data_dir, {"model": shared}, provider=provider_id,
-  )["model"] == shared
+  choice = providers.snapshot_chat_agent_settings(data_dir, provider_id, model=shared)
+  assert choice["model_installation"] == providers.PROVIDERS[provider_id].model_installation
+  assert providers.effective_agent_settings(data_dir, choice, provider=provider_id)["model"] == shared
 
   chat.provider = provider_id
   chat.agent_settings_json = {"model": "app-only"}

@@ -6,6 +6,7 @@ import MessageCopyButton from './MessageCopyButton.jsx'
 import { isResourcePause } from './waitingPresentation.js'
 import { providerInfoFor } from './providerRegistry.jsx'
 import { isOwnerWorkspace } from '../../lib/workspaceStorage.js'
+import Notice from '../ui/Notice.jsx'
 
 // The single renderer for the error/pause/park card family. MsgContent consumes
 // both persisted blocks and the converted live stream, so source selection
@@ -46,6 +47,12 @@ export function errorCardViewModel(block) {
     )
   const settlementRecovery = block.code === 'goal_settlement_unfinished'
   const benign = !!block.pause || goalHandoff
+  // The shared Notice tone: a failure is an error; a limit, busy model,
+  // refusal or missing credits needs the owner's attention (warning); a
+  // restart, resource wait or Goal handoff is calm information.
+  const tone = !benign ? 'error'
+    : (credits || parked || modelCapacity || modelCapacityExhausted || providerRefusal) ? 'warning'
+    : 'info'
   return {
     credits,
     parked,
@@ -56,6 +63,7 @@ export function errorCardViewModel(block) {
     goalHandoff,
     settlementRecovery,
     benign,
+    tone,
     className: `chat__text--error${benign ? ' chat__text--parked' : ''}`,
     label: settlementRecovery ? 'Work interrupted' : credits ? 'Credits needed' : goalHandoff ? 'Goal paused' : providerRefusal ? 'Model declined' : modelCapacityExhausted ? 'Model still busy' : modelCapacity ? 'Model busy' : parked ? 'Rate limit' : (resourceWait ? 'Waiting' : (block.pause ? 'Paused' : 'Error')),
     checkLabel: formatResetTime(checkAt),
@@ -125,19 +133,51 @@ export default function ErrorCard({
       : 'Automatic model recovery is unavailable. Choose another model and Resume your saved work.'
     : vm.parked
     ? autoResume
-      ? `Your work is safe. ${recoveryCredit?.label ? `${recoveryCredit.label}. ` : ''}Möbius will check again${vm.checkLabel ? ` ${vm.checkLabel}` : ' automatically'}; the provider may still be limited.`
+      // The scheduler retries at a check time, which can come before the provider
+      // has reset (or with no known reset at all), so promise a retry, not a result.
+      ? 'Your work is saved. Möbius will retry automatically; the provider may still be limited.'
       : resetElapsed
         ? 'Your work is safe. You can retry now; the provider may still be limited.'
         : recoveryCredit?.label
           ? `Your work is safe. ${recoveryCredit.label}. Continuing now may use it.`
           : 'Your work is safe. Turn on auto-continue, or try again manually.'
     : null
+  // A queued retry names the check time once, in the title. A second line
+  // appears only when it adds something: the credit note, an unknown reset,
+  // or a provider reset that differs from that check.
+  const queued = vm.parked && autoResume
+  const queuedNote = queued ? [
+    recoveryCredit?.label ? `${recoveryCredit.label}.` : null,
+    !vm.resetLabel
+      ? 'Provider reset time unknown.'
+      : vm.resetLabel !== vm.checkLabel ? `Provider reports the limit resets ${vm.resetLabel}.` : null,
+  ].filter(Boolean).join(' ') : ''
+  const technicalDetails = block.message && (
+    <details className="chat__recovery-details">
+      <summary>
+        <ChevronRight
+          className="chat__recovery-details-chevron"
+          width={14}
+          height={14}
+          aria-hidden="true"
+        />
+        Technical details
+      </summary>
+      {/* Provider payloads sometimes carry useful quota links. Keep
+          them available without making internal codes the headline. */}
+      <StandardMarkdown text={block.message} />
+    </details>
+  )
   return (
-    <div className={vm.className} ref={cardRef}>
-      <LifecycleIcon>{vm.parked || vm.resourceWait
+    <Notice
+      tone={vm.tone}
+      className={vm.className + (queued ? ' chat__text--queued' : '')}
+      noticeRef={cardRef}
+      icon={<LifecycleIcon>{vm.parked || vm.resourceWait
         ? <Clock width={18} height={18} />
         : vm.benign ? <Pause width={18} height={18} />
-          : <Warning width={18} height={18} />}</LifecycleIcon>
+          : <Warning width={18} height={18} />}</LifecycleIcon>}
+    >
       {/* Keep the announced status body separate from interactive children.
           Otherwise a switch update or nested save alert makes the atomic
           status region re-announce the whole rate-limit card. */}
@@ -149,26 +189,11 @@ export default function ErrorCard({
           <>
             <div className="chat__recovery-title">{recoveryTitle}</div>
             <div className="chat__recovery-copy">{recoveryCopy}</div>
-            {vm.parked && <div className="chat__recovery-copy">
+            {queued ? (queuedNote && <div className="chat__recovery-copy">{queuedNote}</div>) : vm.parked && <div className="chat__recovery-copy">
               {vm.resetLabel ? `Provider reports the limit resets ${vm.resetLabel}.` : 'Provider reset time unknown.'}
               {vm.checkLabel ? ` Next retry check ${vm.checkLabel}.` : ''}
             </div>}
-            {block.message && (
-              <details className="chat__recovery-details">
-                <summary>
-                  <ChevronRight
-                    className="chat__recovery-details-chevron"
-                    width={14}
-                    height={14}
-                    aria-hidden="true"
-                  />
-                  Technical details
-                </summary>
-                {/* Provider payloads sometimes carry useful quota links. Keep
-                    them available without making internal codes the headline. */}
-                <StandardMarkdown text={block.message} />
-              </details>
-            )}
+            {!queued && technicalDetails}
           </>
         ) : vm.benign ? (
           <>
@@ -216,6 +241,8 @@ export default function ErrorCard({
         )}
       </div>
       {children}
-    </div>
+      {/* A queued retry keeps its details last, under the actions. */}
+      {queued && technicalDetails}
+    </Notice>
   )
 }
