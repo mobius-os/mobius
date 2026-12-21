@@ -527,9 +527,10 @@ class _BodySizeLimitMiddleware:
   runs: 413, or 401 when a bigger limit exists for the route but the request
   carries no usable login. Otherwise the body stream is wrapped with a running
   byte counter; once it crosses the limit we stop feeding the app and signal
-  `http.disconnect`, so the app aborts (a Pydantic endpoint sees a truncated
-  body and 422s) rather than buffering an unbounded body into memory. Pure
-  ASGI (not BaseHTTPMiddleware) so it never itself buffers the body.
+  `http.disconnect`, so the app aborts rather than buffering an unbounded body
+  into memory, and the client gets the same 413 (or 401) as a declared length,
+  not the app's "error parsing the body". Pure ASGI (not BaseHTTPMiddleware)
+  so it never itself buffers the body.
   """
 
   def __init__(self, app):
@@ -545,21 +546,39 @@ class _BodySizeLimitMiddleware:
     if declared is not None and declared > limit.max_bytes:
       return await self._reject(send, limit)
     received = 0
-    disconnected = False
+    exceeded = False
+    response_started = False
 
     async def limited_receive():
-      nonlocal received, disconnected
-      if disconnected:
+      nonlocal received, exceeded
+      if exceeded:
         return {"type": "http.disconnect"}
       message = await receive()
       if message["type"] == "http.request":
         received += len(message.get("body", b""))
         if received > limit.max_bytes:
-          disconnected = True
+          exceeded = True
           return {"type": "http.disconnect"}
       return message
 
-    return await self.app(scope, limited_receive, send)
+    async def limited_send(message):
+      # The app saw a disconnect and answers it with its own error (FastAPI:
+      # 400 "error parsing the body"). Hide that: the real reason is the size.
+      nonlocal response_started
+      if exceeded and not response_started:
+        return
+      response_started = response_started or message["type"] == "http.response.start"
+      await send(message)
+
+    try:
+      await self.app(scope, limited_receive, limited_send)
+    except Exception:
+      # A route that reads the raw stream may raise on our disconnect instead
+      # of answering; the size is still the reason to report.
+      if not (exceeded and not response_started):
+        raise
+    if exceeded and not response_started:
+      await self._reject(send, limit)
 
   @staticmethod
   def _request_headers(scope) -> tuple[int | None, str | None]:

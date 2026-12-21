@@ -1,6 +1,7 @@
 # backend/tests/test_request_body_limits.py
 """The per-path request-body limits and the middleware that enforces them."""
 import asyncio
+import json
 import re
 
 import pytest
@@ -130,6 +131,52 @@ def test_raw_body_routes_and_public_services_do_not_ask_for_a_login():
   assert _cap("PUT", "/api/storage/apps/7/a.bin", None) == limits.BodyLimit(64 * MIB)
 
 
+@pytest.mark.parametrize(
+  ("method", "path"),
+  [
+    ("POST", "/api/chats/c1/messages/"),
+    ("POST", "/api/chats/c1/uploads/"),
+    ("POST", "/api/chats/"),
+    ("PUT", "/api/chats/c1/"),
+  ],
+)
+def test_the_slash_form_of_a_big_route_gets_the_big_limit_so_the_router_can_redirect(method, path):
+  # FastAPI redirects it to the canonical route AFTER this limit is chosen.
+  assert _cap(method, path) == limits.BodyLimit(64 * MIB)
+  assert _cap(method, path, None).signed_out
+
+
+@pytest.mark.parametrize(
+  ("method", "path"),
+  [
+    ("POST", "/api/chats/c1/goal/"),
+    ("POST", "/api/chats/c1/messages/extra"),
+    ("POST", "/api/chats/c1/messages//"),
+    ("POST", "/api/chats/pinned-order/"),
+    ("PUT", "/api/chats/pinned-order/"),
+    ("POST", "/api/chats/c1/messagesx"),
+    ("POST", "/api/identity/avatars"),
+  ],
+)
+def test_only_the_exact_slash_twin_of_a_big_route_gets_its_limit(method, path):
+  assert _cap(method, path) == limits.BodyLimit(limits.DEFAULT_BODY_BYTES)
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS"])
+@pytest.mark.parametrize(
+  "path",
+  ["/api/apps/7/service/x/y", "/api/services/notes/x", "/api/app-services/notes/x"],
+)
+def test_app_services_keep_their_outer_cap_for_a_body_on_any_method(method, path):
+  # A service may declare a GET request ceiling, so the outer cap must not cut it.
+  assert _cap(method, path, None) == limits.BodyLimit(64 * MIB)
+
+
+@pytest.mark.parametrize("path", ["/api/chats/c1/messages", "/api/chats/c1/goal", "/api/auth/token"])
+def test_a_get_to_a_route_that_reads_no_body_stops_at_the_default(path):
+  assert _cap("GET", path, None) == limits.BodyLimit(limits.DEFAULT_BODY_BYTES)
+
+
 def test_no_limit_rule_exceeds_the_global_ceiling():
   assert all(rule.max_bytes <= limits.LARGEST_BODY_BYTES for rule in limits.BODY_RULES)
   assert limits.LARGEST_BODY_BYTES == 64 * MIB
@@ -209,6 +256,33 @@ def test_no_route_schema_declares_a_body_bigger_than_its_path_may_send():
 # --- the middleware ----------------------------------------------------------
 
 
+def test_a_signed_in_big_body_to_the_slash_form_follows_the_routers_redirect():
+  # A plain FastAPI router: its redirect_slashes answer comes AFTER the limit
+  # is chosen, so the slash form must not be refused for size first.
+  from fastapi import FastAPI
+  from fastapi.testclient import TestClient
+
+  plain = FastAPI()
+
+  @plain.post("/api/chats/{chat_id}/messages")
+  def message(chat_id: str):
+    return {"ok": True}
+
+  @plain.post("/api/chats/{chat_id}/goal")
+  def goal(chat_id: str):
+    return {"ok": True}
+
+  plain.add_middleware(_BodySizeLimitMiddleware)
+  http = TestClient(plain)
+  body = b"x" * (2 * MIB)
+  headers = {"authorization": GOOD}
+
+  message_slash = http.post("/api/chats/c1/messages/", content=body, headers=headers, follow_redirects=False)
+  goal_slash = http.post("/api/chats/c1/goal/", content=body, headers=headers, follow_redirects=False)
+
+  assert (message_slash.status_code, goal_slash.status_code) == (307, 413)
+
+
 class _Probe:
   """An ASGI app that records how much of the body it was given."""
 
@@ -252,11 +326,12 @@ def _drive(method, path, headers, chunks):
   }
   asyncio.run(_BodySizeLimitMiddleware(probe)(scope, receive, send))
   status = next(m["status"] for m in sent if m["type"] == "http.response.start")
-  return probe, status
+  body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+  return probe, status, body
 
 
 def test_a_declared_big_body_without_a_login_is_refused_with_401_before_it_is_read():
-  probe, status = _drive(
+  probe, status, _ = _drive(
     "POST", "/api/chats/c1/messages", {"content-length": str(5 * MIB)}, [b"x" * MIB],
   )
 
@@ -264,7 +339,7 @@ def test_a_declared_big_body_without_a_login_is_refused_with_401_before_it_is_re
 
 
 def test_a_declared_big_body_with_a_garbage_token_is_refused_with_401():
-  probe, status = _drive(
+  probe, status, _ = _drive(
     "POST", "/api/chats/c1/messages",
     {"content-length": str(5 * MIB), "authorization": "Bearer nope"}, [b"x"],
   )
@@ -272,17 +347,29 @@ def test_a_declared_big_body_with_a_garbage_token_is_refused_with_401():
   assert (status, probe.called) == (401, False)
 
 
+_TOO_LARGE = {"detail": "Request body too large."}
+
+
 def test_a_declared_body_over_the_default_on_an_ordinary_route_is_refused_with_413():
-  probe, status = _drive(
+  probe, status, body = _drive(
     "POST", "/api/chats/c1/goal",
     {"content-length": str(2 * MIB), "authorization": GOOD}, [b"x"],
   )
 
-  assert (status, probe.called) == (413, False)
+  assert (status, probe.called, json.loads(body)) == (413, False, _TOO_LARGE)
+
+
+def test_a_streamed_body_over_the_default_gets_the_same_413_as_a_declared_one():
+  # The probe answers a disconnect with 200 (a real app answers 400); the client
+  # must get the size error either way.
+  chunks = [b"x" * (MIB // 2)] * 4
+  probe, status, body = _drive("POST", "/api/chats/c1/goal", {"authorization": GOOD}, chunks)
+
+  assert (status, probe.disconnected, json.loads(body)) == (413, True, _TOO_LARGE)
 
 
 def test_a_signed_in_big_upload_reaches_the_route():
-  probe, status = _drive(
+  probe, status, _ = _drive(
     "POST", "/api/chats/c1/uploads",
     {"content-length": str(MIB + 10), "authorization": GOOD}, [b"x" * (MIB + 10)],
   )
@@ -290,23 +377,46 @@ def test_a_signed_in_big_upload_reaches_the_route():
   assert (status, probe.called, probe.received) == (200, True, MIB + 10)
 
 
-def test_a_chunked_body_with_no_login_is_cut_off_at_the_default():
+def test_a_chunked_body_with_no_login_is_cut_off_at_the_default_with_401():
   chunks = [b"x" * (MIB // 2)] * 8
-  probe, _ = _drive("POST", "/api/chats/c1/messages", {}, chunks)
+  probe, status, _ = _drive("POST", "/api/chats/c1/messages", {}, chunks)
 
-  assert probe.disconnected
+  assert (status, probe.disconnected) == (401, True)
   assert probe.received <= limits.DEFAULT_BODY_BYTES
+
+
+def test_an_app_that_raises_on_the_disconnect_still_gets_the_413_reported():
+  async def raising(scope, receive, send):
+    while (await receive())["type"] != "http.disconnect":
+      pass
+    raise RuntimeError("client went away")
+
+  sent: list[dict] = []
+  feed = iter([{"type": "http.request", "body": b"x" * (2 * MIB), "more_body": False}])
+
+  async def send(message):
+    sent.append(message)
+
+  scope = {"type": "http", "method": "POST", "path": "/api/chats/c1/goal",
+           "headers": [(b"authorization", GOOD.encode())]}
+  asyncio.run(_BodySizeLimitMiddleware(raising)(scope, lambda: _next(feed), send))
+
+  assert sent[0]["status"] == 413
+
+
+async def _next(feed):
+  return next(feed, {"type": "http.disconnect"})
 
 
 def test_a_chunked_signed_in_body_is_read_to_its_larger_limit():
   chunks = [b"x" * (MIB // 2)] * 8
-  probe, status = _drive("POST", "/api/chats/c1/messages", {"authorization": GOOD}, chunks)
+  probe, status, _ = _drive("POST", "/api/chats/c1/messages", {"authorization": GOOD}, chunks)
 
   assert (status, probe.disconnected, probe.received) == (200, False, 4 * MIB)
 
 
 def test_a_body_that_fits_the_default_passes_everywhere():
-  probe, status = _drive(
+  probe, status, _ = _drive(
     "POST", "/api/auth/token", {"content-length": "512"}, [b"x" * 512],
   )
 

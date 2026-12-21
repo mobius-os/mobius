@@ -15,10 +15,14 @@ rule exists only for a route that really takes more, and it keeps the old
   granted only to a request that carries a validly signed, unexpired token. It
   is the same cheap signature check the route's own login does (no database).
 * ``login="bearer"``: the same, for the host token of a paired computer. That
-  token is not a signed one, so only its presence can be checked here.
-* no login: the route reads its raw body itself AFTER its login dependency,
-  with its own tighter cap (storage 50 MB, app services, model relay...), or it
-  serves anonymous visitors by design (public app services).
+  token is not a signed one, so only its presence can be checked here. A made-up
+  token therefore still lets a 64 MiB body through, and Connect output/result
+  parse it before they verify the host (a gap that predates this table).
+* no login: the route reads its raw body itself, after its own login dependency
+  where it has one, with its own tighter cap (storage 50 MB, app services, model
+  relay...), or it serves anonymous visitors by design (public app services).
+  ``/api/fs/write`` is the exception: it declares a FastAPI body parameter, so
+  FastAPI reads its body before the login runs, as it did before this table.
 
 A route whose schema allows a larger body than its path's limit is caught by
 ``test_request_body_limits.py``, so a new big-body route cannot be forgotten.
@@ -103,10 +107,15 @@ BODY_RULES: tuple[BodyRule, ...] = (
     r"^/api/github/(?:contributions/[^/]+/)?review-runs/", 2 * MIB,
     methods=("POST",), login="token",
   ),
-  # A paired computer posts command output with its host token.
+  # A paired computer posts command output with its host token. Only the
+  # token's presence is checked here; both routes parse their body model before
+  # they verify the host, so a made-up token still reaches the 64 MiB parse.
   _rule(r"^/api/connect/(?:output|result)$", methods=("POST",), login="bearer"),
   # Raw bodies the route reads after its own login, with its own tighter cap.
   _rule(r"^/api/storage/(?:apps/[^/]+|shared)/", methods=("PUT",)),
+  # NOT login-gated here, and FastAPI parses this body before the route's login
+  # (``Body(...)``), so an anonymous caller can still make it read up to 64 MiB.
+  # Known gap, not changed by this table; it needs the route to read a raw body.
   _rule(r"^/api/fs/write$", methods=("PUT",)),
   _rule(r"^/api/projects/[^/]+/(?:file-bytes|versions/[^/]+)$", methods=("PUT",)),
   _rule(r"^/api/apps/[^/]+/(?:source/file-bytes|icon)$", methods=("PUT",)),
@@ -129,13 +138,25 @@ _DEFAULT_RULE = _rule(r"", DEFAULT_BODY_BYTES)
 
 
 _BODYLESS_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Browsers send no body with these, but app services and relays read one on any
+# method (a service route may declare a GET request ceiling). Only the rules
+# that name no method and need no login apply: they keep their old outer cap.
+_ANY_METHOD_RULES = tuple(
+  rule for rule in BODY_RULES if rule.methods is None and rule.login is None
+)
 
 
 def _rule_for(method: str, path: str) -> BodyRule:
-  if method in _BODYLESS_METHODS:
-    return _DEFAULT_RULE  # no route reads a body here: skip the table on hot paths
-  for rule in BODY_RULES:
-    if rule.pattern.match(path) and (rule.methods is None or method in rule.methods):
+  # FastAPI redirects "/x/" to the route "/x" after this middleware has run, so
+  # the slash form needs the limit of the route it leads to. Only that one
+  # direction: no route is declared with a trailing slash, and adding a slash
+  # would let "/api/agent-relay/ticket" match the prefix rule "/api/agent-relay/".
+  canonical = path[:-1] if path.endswith("/") else path
+  rules = _ANY_METHOD_RULES if method in _BODYLESS_METHODS else BODY_RULES
+  for rule in rules:
+    if (rule.pattern.match(path) or rule.pattern.match(canonical)) and (
+      rule.methods is None or method in rule.methods
+    ):
       return rule
   return _DEFAULT_RULE
 
