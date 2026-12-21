@@ -16,10 +16,11 @@ import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, earningsMoney, sentence } from '../../lib/creditsWallet.js'
 
-// The service pays any credits owed out of either move first, so neither
-// amount is necessarily what reaches Stripe or becomes spendable.
+// The service repays any credits owed from cleared earnings first. A
+// withdrawal's amount is already what is left after that, and is sent whole;
+// a conversion's is the gross amount, so the debt comes out of it.
 export const CONFIRM = {
-  withdraw: (amount, account) => `Withdraw ${amount}? Any credits you owe are paid from it first, and the rest is sent to your Stripe account${account ? ` (${account})` : ''}. Stripe then pays it out to your bank on your schedule.`,
+  withdraw: (amount, account) => `Send ${amount} to your Stripe account${account ? ` (${account})` : ''}? Any credits you owe are repaid from your cleared earnings first; this is what is left, and Stripe receives all of it. Stripe then pays it out to your bank on your schedule.`,
   convert: amount => `Turn ${amount} of earnings into credits? Any credits you owe are paid from it first, and the rest is added to what you can spend. This cannot be turned back into money.`,
 }
 

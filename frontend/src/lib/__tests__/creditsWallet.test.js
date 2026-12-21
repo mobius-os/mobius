@@ -498,8 +498,24 @@ test('payout outcomes say where the money went or that it is safe', () => {
   const review = payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd')
   assert.equal(review.provisional, true)
   assert.match(review.text, /person at Möbius/)
-  assert.deepEqual(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'),
-    { provisional: false, text: 'That did not go through. Your earnings are unchanged.' })
+  // Reversed: the transfer comes back to earnings, but any debt repaid before
+  // it stays repaid, so nothing promises the earnings are as they were.
+  const reversed = payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd')
+  assert.deepEqual(reversed,
+    { provisional: false, text: 'Stripe reversed this transfer, and $8 went back to your earnings.' })
+  assert.doesNotMatch(reversed.text, /unchanged/)
+})
+
+test('a receipt without a readable amount never states one', () => {
+  for (const amount of [undefined, null, '', 'NaN', 'abc', '-8.00', '8.00.1', {}, '1e3']) {
+    const sent = payoutOutcome('withdraw', { status: 'done', amount }, 'usd').text
+    assert.equal(sent, 'Your withdrawal is on its way to your Stripe account.', String(amount))
+    const returned = payoutOutcome('withdraw', { status: 'reversed', amount }, 'usd').text
+    assert.equal(returned, 'Stripe reversed this transfer, and the withdrawal amount went back to your earnings.')
+    const kept = payoutOutcome('convert', { status: 'done', amount }, 'usd').text
+    assert.equal(kept, 'Your earnings became credits, after paying off any credits you owed.')
+    for (const text of [sent, returned, kept]) assert.doesNotMatch(text, /\$|NaN/)
+  }
 })
 
 test('only a confirmed reversal says nothing moved; any other answer is unknown, not a failure', () => {

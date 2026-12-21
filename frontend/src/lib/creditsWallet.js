@@ -263,13 +263,19 @@ function centsOf(credits) {
  * becomes spendable, and its receipt names the whole amount converted, so
  * that amount is never promised as spendable.
  *
- * Only a receipt the service confirmed as reversed says nothing moved. Any
- * other answer (a missing or unrecognised status, an unreadable reply, a lost
+ * A withdrawal's amount is already net: the service repays credits owed
+ * from cleared earnings first and sends exactly the amount it showed. A
+ * reversed one returns that amount to earnings; the debt repaid stays repaid.
+ * A receipt names an amount only when its amount reads as one.
+ *
+ * Only a receipt the service confirmed as reversed says the transfer did not
+ * happen. Any other answer (a missing or unrecognised status, an unreadable reply, a lost
  * connection: `payoutUncertain`) may still have moved money, so it is told as
  * unknown and provisional until the wallet is read again.
  */
 export function payoutOutcome(action, result, currency) {
-  const amount = earningsMoney(result?.amount, currency)
+  const stated = /^\d+(?:\.\d+)?$/.test(String(result?.amount ?? '').trim())
+  const amount = stated ? earningsMoney(result.amount, currency) : ''
   if (result?.status === 'needs_review') {
     return { provisional: true, text: 'This withdrawal is being checked with Stripe by a person at Möbius. '
       + 'It is usually settled within two working days.' }
@@ -277,13 +283,17 @@ export function payoutOutcome(action, result, currency) {
   if (result?.status === 'pending') {
     return { provisional: true, text: 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.' }
   }
-  if (result?.status === 'reversed') return { provisional: false, text: 'That did not go through. Your earnings are unchanged.' }
+  if (result?.status === 'reversed') {
+    return { provisional: false, text: action === 'withdraw'
+      ? `Stripe reversed this transfer, and ${amount || 'the withdrawal amount'} went back to your earnings.`
+      : 'That did not go through.' }
+  }
   if (result?.status !== 'done') return payoutUncertain(action)
   return {
     provisional: false,
     text: action === 'withdraw'
-      ? `${amount} is on its way to your Stripe account.`
-      : `${amount} of earnings became credits, after paying off any credits you owed.`,
+      ? `${amount || 'Your withdrawal'} is on its way to your Stripe account.`
+      : `${amount ? `${amount} of earnings` : 'Your earnings'} became credits, after paying off any credits you owed.`,
   }
 }
 

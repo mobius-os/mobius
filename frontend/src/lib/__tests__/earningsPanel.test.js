@@ -114,10 +114,13 @@ test('an unsupported country shows cleared earnings, not a promise of an availab
   assert.doesNotMatch(html, /Ready to withdraw|keep them as credits now/)
 })
 
-test('confirming a withdrawal says credits owed are repaid before the rest is sent', () => {
+test('confirming a withdrawal says the shown amount is already net of debt and is sent whole', () => {
+  // The service repays debt from cleared earnings, then sends exactly withdrawable_micro.
   const text = CONFIRM.withdraw('$10', '…ab12')
-  assert.match(text, /^Withdraw \$10\? Any credits you owe are paid from it first, and the rest is sent to your Stripe account \(…ab12\)\./)
-  assert.doesNotMatch(text, /^Send \$10 to/)
+  assert.equal(text, 'Send $10 to your Stripe account (…ab12)? Any credits you owe are repaid from your cleared '
+    + 'earnings first; this is what is left, and Stripe receives all of it. Stripe then pays it out to your bank on your schedule.')
+  assert.doesNotMatch(text, /the rest|paid from it/)
   assert.doesNotMatch(CONFIRM.withdraw('$10', null), /\(/)
-  assert.match(CONFIRM.convert('$10'), /Any credits you owe are paid from it first/)
+  // A conversion's amount is gross: the debt still comes out of it.
+  assert.match(CONFIRM.convert('$10'), /Any credits you owe are paid from it first, and the rest is added/)
 })
