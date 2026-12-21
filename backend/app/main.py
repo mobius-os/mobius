@@ -79,7 +79,7 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
-from app.storage_io import ParentIsFile, atomic_write
+from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -489,6 +489,22 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(ParentFolderMissing)
+async def _parent_folder_missing_handler(_request: Request, exc: ParentFolderMissing):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "parent_folder_missing", "message": str(exc), "source": exc.source}},
+  )
+
+
+@app.exception_handler(SourceChanged)
+async def _source_changed_handler(_request: Request, exc: SourceChanged):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "source_changed", "message": str(exc)}},
   )
 
 

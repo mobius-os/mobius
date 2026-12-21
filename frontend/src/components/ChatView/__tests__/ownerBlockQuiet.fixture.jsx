@@ -294,7 +294,7 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',

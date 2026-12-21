@@ -16,6 +16,9 @@ import './ProjectShare.css'
 // link): the same project screen the owner and @handle members use
 // (MemberProject), filling the tab. `projectSeed` is the project as joining
 // returned it; `exit` ({ label, onClick }) leaves the project.
+// No shell owns this tab's history (HistoryDismissProvider), so the browser's
+// Back leaves the page rather than stepping back inside the project
+// (useProjectBackSteps) or closing its finder; the project's own buttons do.
 export default function SharedProjectWorkspace({ projectId, projectSeed, exit }) {
   // The owner's Möbius window reads at its desktop density (Shell.jsx), and
   // the shell publishes its tab strip height; this tab does both, so the
