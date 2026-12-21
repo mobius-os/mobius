@@ -794,16 +794,22 @@ def _reference(db: sqlite3.Connection, installation: str, package: str | None) -
                     (installation, package)).fetchall()
   if not rows:
     return None
-  # Different histories, or a reference belonging only to a purged local
-  # install, cannot be attributed to this caller.
+  # The installation and package each have their own dispatch. This
+  # blocks checkout, not the owner's entire list. Identify only the
+  # local retry's wallet; neither row can supply a receipt here.
+  if len(rows) == 2:
+    for sent, pairing, _ in rows:
+      if sent == installation:
+        raise ChargeHistoryConflict(pairing)
+  # An unattributable reference is not evidence of a local retry.
   if len(rows) != 1 or rows[0][0] not in (installation, package):
     raise _charge_outcome_unknown()
   sent, pairing, settled = rows[0]
   return ChargeReference(sent, pairing, bool(settled))
 
 
-class PreviousInstallationCharge(CreditsUnavailable):
-  """A previous local dispatch vetoes checkout, but is never a receipt."""
+class ChargeHistoryConflict(CreditsUnavailable):
+  """Known histories veto this key. Only the matching wallet question can be retired."""
 
   def __init__(self, pairing: str) -> None:
     reason = _charge_outcome_unknown()
@@ -820,7 +826,8 @@ def charge_reference(installation: str, package: str | None,
       # Its local key can veto a second charge, never supply a receipt.
       prior = db.execute("SELECT pairing FROM pending WHERE sent = ?", (old,)).fetchone()
       if prior:
-        raise PreviousInstallationCharge(prior[0])
+        local = db.execute("SELECT pairing FROM pending WHERE sent = ?", (installation,)).fetchone()
+        raise ChargeHistoryConflict((local or prior)[0])
     reference = _reference(db, installation, package)
     if associate and reference and package:
       db.execute("UPDATE pending SET package = ? WHERE installation = ? AND package IS NULL",

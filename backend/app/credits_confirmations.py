@@ -297,7 +297,7 @@ def reconcile_adoption(db: Session, app: models.App, payment_id: str | None = No
     previous = credits_client.previous_local_keys(db, app, call)
     try:
       ref = credits_client.charge_reference(key, package, previous, associate=False)
-    except credits_client.PreviousInstallationCharge as veto:
+    except credits_client.ChargeHistoryConflict as veto:
       resolved(app.install_id, key, veto.pairing, waiting_id=question)
     except credits_client.CreditsUnavailable as error:
       raise credits_client.as_http(error) from error

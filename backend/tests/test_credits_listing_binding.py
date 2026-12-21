@@ -2330,3 +2330,85 @@ def test_assignment_after_settlement_retires_only_the_obsolete_local_question(
   assert client.get(questions, headers=auth).json()["payments"] == [other]
   assert client.post(f"{questions}/{other['id']}", headers=auth, json={"pay": False}).status_code == 200
   assert len(bound.calls) == before and len(_calls(bound, post)) == 1
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("switch", [False, True])
+@pytest.mark.parametrize("first_local", [False, True])
+@pytest.mark.parametrize("entry", ["list", "pay", "cancel", "retry"])
+def test_conflicting_histories_retire_only_the_local_retry(
+  client, auth, db, bound, monkeypatch, listing, switch, first_local, entry,
+):
+  # A known package booking and a later, independently dispatched local
+  # purchase must not be joined or charged again when the package arrives.
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  first = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  body = CHARGE if listing else NO_LISTING
+  path = "/api/identity/credits/charges"
+  if first_local:
+    bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+      {"action": "run", "price_micro": 400_000}]})
+    headers = _as(db, first, "private")
+    _ask_and_pay(client, auth, first, headers, body)
+    bound.answers["v2/charges" if listing else "charges"] = _booking(replayed=False)
+    assert client.post(path, json=body, headers=headers).json()["charge_id"] == CHARGE_ID
+    first.package_id = "pkg-payer"
+    db.commit()
+    bound.calls.clear()
+  else:
+    first.package_id = "pkg-payer"
+    db.commit()
+    package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+    bound.answers[f"v2/charges/by-key/{package}"] = _booking()
+    recovered = client.post(path, json=body, headers=_as(db, first, "private"))
+    assert recovered.json()["charge_id"] == CHARGE_ID
+  db.delete(first)
+  db.commit()
+  if switch:
+    credits_client.pair(SERVICE_URL, "mbc_other_key")
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  headers = _as(db, app, "private")
+  retry = {**body, "max_price_micro": 450_000}
+  assert client.post(path, json=retry, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  [stale] = credits_confirmations.waiting(app.install_id)
+  assert stale["retrying"]
+  app.package_id = "pkg-payer"
+  db.commit()
+  other = {**body, "idempotency_key": "unrelated-call"}
+  assert client.post(path, json=other, headers=headers).json()["detail"]["code"] == "confirmation_required"
+  [alive] = [q for q in credits_confirmations.waiting(app.install_id) if q != stale]
+  questions = f"/api/apps/{app.id}/credits-charges"
+  before = len(bound.calls)
+  if entry == "retry":
+    assert client.post(path, json=retry, headers=headers).status_code == 503
+    assert credits_confirmations.waiting(app.install_id) == [alive]
+  if entry == "list":
+    assert client.get(questions, headers=auth).json() == {"payments": [alive]}
+  answer = client.post(f"{questions}/{stale['id']}", headers=auth, json={"pay": entry != "cancel"})
+  assert answer.status_code == 409 and answer.json()["detail"]["code"] == "payment_gone"
+  assert client.get(questions, headers=auth).json() == {"payments": [alive]}
+  assert client.post(f"{questions}/{alive['id']}", headers=auth, json={"pay": False}).status_code == 200
+  for _ in range(2):
+    blocked = client.post(path, json=retry, headers=headers)
+    assert blocked.status_code == 503 and blocked.json()["detail"]["code"] == "charge_outcome_unknown"
+    assert CHARGE_ID not in blocked.text
+    credits_confirmations.clear()
+  assert len(bound.calls) == before and len(_calls(bound, post)) == 1
+
+
+def test_unreadable_history_is_not_a_local_question_conflict(client, auth, db, bound, tmp_path):
+  app = _payer(db, "payer")
+  headers = _as(db, app, "private")
+  assert client.post("/api/identity/credits/charges", json=CHARGE, headers=headers).status_code == 409
+  [waiting] = credits_confirmations.waiting(app.install_id)
+  app.package_id = "pkg-payer"
+  db.commit()
+  journal = credits_client._credentials_path().with_suffix(".payments") / "pending.sqlite3"
+  assert journal.resolve().is_relative_to(tmp_path.resolve())
+  journal.write_bytes(b"not a database" * 100)
+  questions = f"/api/apps/{app.id}/credits-charges"
+  for response in (client.get(questions, headers=auth),
+                   client.post(f"{questions}/{waiting['id']}", headers=auth, json={"pay": True})):
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert credits_confirmations.waiting(app.install_id) == [waiting]
+  assert not _calls(bound, "v2/charges")

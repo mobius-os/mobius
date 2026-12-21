@@ -265,7 +265,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
   package = wallet_key if app.package_id else None
   try:
     reference = credits_client.charge_reference(key, package, previous)
-  except credits_client.PreviousInstallationCharge as veto:
+  except credits_client.ChargeHistoryConflict as veto:
     credits_confirmations.resolved(app.install_id, key, veto.pairing)
     raise
   pairing = held.pairing if held else None
