@@ -177,6 +177,42 @@ def test_a_fixed_time_line_is_not_due_again_in_the_hour_the_clock_repeats(after)
   assert fire("50 2 * * *", utc(2026, 4, 4, 13, 0), chatham) == utc(2026, 4, 4, 13, 5)
 
 
+# Belgrade sets 03:00 CEST back to 02:00 CET at 01:00 UTC on 25 October 2026;
+# its second 02:45 is 01:45 UTC.
+@pytest.mark.parametrize(("cron_started", "expected"), [
+  (None, utc(2026, 10, 26, 1, 45)),  # unknown: taken to have seen the change
+  (utc(2026, 10, 20, 8, 0), utc(2026, 10, 26, 1, 45)),  # running all week
+  (utc(2026, 10, 25, 0, 59), utc(2026, 10, 26, 1, 45)),  # 02:59 CEST, just before
+  (utc(2026, 10, 25, 1, 0), utc(2026, 10, 25, 1, 45)),  # the second 02:00
+  (utc(2026, 10, 25, 1, 1), utc(2026, 10, 25, 1, 45)),  # the second 02:01
+])
+def test_a_daemon_started_inside_the_repeated_hour_runs_a_fixed_time_line_there(
+  cron_started, expected,
+):
+  # Debian cron starts its clock at the current minute, so a daemon started
+  # after the clock went back never saw it and runs 02:45 on its usual tick.
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  after = utc(2026, 10, 25, 1, 40)
+  assert next_fire(schedule, after, belgrade, cron_started) == expected
+
+
+def test_a_start_inside_another_years_repeated_hour_does_not_count():
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  last_year = utc(2025, 10, 26, 1, 1)  # inside 2025's repeated hour
+  assert next_fire(schedule, utc(2026, 10, 25, 1, 40), belgrade, last_year) == utc(2026, 10, 26, 1, 45)
+
+
+def test_a_chatham_daemon_started_in_the_repeated_hour_runs_the_second_0250():
+  # Chatham repeats 02:45-03:45 from 14:00 UTC; a start at 14:01 is inside.
+  chatham = ZoneInfo("Pacific/Chatham")
+  schedule = parse_cron_expression("50 2 * * *")
+  started = utc(2026, 4, 4, 14, 1)
+  assert next_fire(schedule, utc(2026, 4, 4, 14, 1), chatham, started) == utc(2026, 4, 4, 14, 5)
+  assert next_fire(schedule, utc(2026, 4, 4, 14, 5), chatham, started) == utc(2026, 4, 5, 14, 5)
+
+
 def test_the_zone_decides_the_calendar_day_not_utc():
   auckland = ZoneInfo("Pacific/Auckland")
   # 22:00 UTC on the 8th is already the 9th, 11:00, in Auckland (UTC+13 in summer).

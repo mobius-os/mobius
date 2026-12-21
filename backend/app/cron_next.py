@@ -151,6 +151,7 @@ def _field_value(text: str, spec: _FieldSpec) -> int:
 
 def next_fire(
   schedule: CronSchedule, after: datetime, zone: tzinfo = UTC,
+  cron_started: datetime | None = None,
 ) -> datetime | None:
   """The first matching minute strictly after ``after``, in UTC.
 
@@ -158,9 +159,12 @@ def next_fire(
   Fields are matched against the wall clock of ``zone``; stepping through UTC
   and reading the zone each time keeps the answer right across a clock change
   without a case for it. When the clock is set back, a fixed-time line is not
-  due again in the repeated span, as the daemon does not rerun it there. When
-  the clock jumps forward, the daemon runs skipped fixed-time jobs at the jump
-  and this estimate does not: it is a due-time estimate, not a runner.
+  due again in the repeated span, as a daemon that saw the clock go back does
+  not rerun it there. A daemon started inside that span (``cron_started``)
+  never saw it, so it runs the line as usual; an unknown start is taken to be
+  before the change. When the clock jumps forward, the daemon runs skipped
+  fixed-time jobs at the jump and this estimate does not: it is a due-time
+  estimate, not a runner.
   """
   moment = _whole_minute(after) + _MINUTE
   end = moment + SEARCH_HORIZON
@@ -180,7 +184,9 @@ def next_fire(
         moment += _MINUTE
     elif local.minute not in schedule.minutes:
       moment += _MINUTE
-    elif schedule.fixed_time and local.fold:
+    elif schedule.fixed_time and local.fold and not _started_in_this_fold(
+      cron_started, moment, local, zone,
+    ):
       # The second pass of a repeated wall time: Debian cron runs only the
       # wildcard jobs there, because the fixed-time ones already ran.
       moment += _MINUTE
@@ -212,6 +218,20 @@ def next_wall_clock_fire(
   return None
 
 
+def _started_in_this_fold(
+  started: datetime | None, moment: datetime, local: datetime, zone: tzinfo,
+) -> bool:
+  """Whether cron started in the same repeated span as ``moment``'s second pass.
+
+  Debian cron sets its clock to the current minute at startup, so a daemon
+  started after the clock went back runs every job on its usual ticks.
+  """
+  if started is None:
+    return False
+  repeat = moment - local.replace(fold=0).astimezone(UTC)  # the clock's step back
+  return started.astimezone(zone).fold == 1 and abs(moment - started) < repeat
+
+
 def _whole_minute(moment: datetime) -> datetime:
   if moment.tzinfo is None:
     raise ValueError("a time must be timezone-aware")
@@ -237,6 +257,8 @@ class CronLine:
   # Why the line cannot be evaluated; its due time is then unknown, not never.
   problem: str | None = None
   managed_app_job: bool = False
+  # When the cron daemon started, if known; see ``next_fire``.
+  cron_started: datetime | None = None
 
   def next_fire(self, after: datetime) -> datetime | None:
     """Next due instant after ``after``; ``None`` for ``@reboot`` and a bad line."""
@@ -244,7 +266,7 @@ class CronLine:
       tz_name, zone_cron = self.wall_clock
       return next_wall_clock_fire(zone_cron, tz_name, after)
     if self.schedule is not None:
-      return next_fire(self.schedule, after, self.zone)
+      return next_fire(self.schedule, after, self.zone, self.cron_started)
     return None
 
 
@@ -253,14 +275,16 @@ class CronLine:
 _SETTING = re.compile(r"[^\s=]+\s*=")
 
 
-def crontab_lines(text: str, zone: tzinfo = UTC) -> list[CronLine]:
+def crontab_lines(
+  text: str, zone: tzinfo = UTC, cron_started: datetime | None = None,
+) -> list[CronLine]:
   """Every job line of a crontab; comments and variable settings are skipped."""
   jobs = []
   for raw in text.splitlines():
     line = raw.strip()
     if not line or line.startswith("#") or _SETTING.match(line):
       continue
-    job = _parse_job_line(line, zone)
+    job = replace(_parse_job_line(line, zone), cron_started=cron_started)
     jobs.append(replace(job, managed_app_job=True) if app_cron.is_installed_runner_entry(line) else job)
   return jobs
 
