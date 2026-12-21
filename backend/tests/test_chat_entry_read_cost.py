@@ -230,3 +230,75 @@ def test_cold_runtime_with_an_open_card_never_reads_transcript(
   assert body["goal"]["status"] == "paused"
   assert "wait_kind" not in body["goal"]
   assert not _transcript_reads(statements)
+
+
+@pytest.mark.parametrize("positioned", [True, False])
+@pytest.mark.parametrize("compact", [True, False])
+def test_goal_completion_reply_is_decoded_only_without_a_stored_position(
+  client, auth, db, monkeypatch, positioned, compact,
+):
+  """A Goal turn's whole reply is decoded for placement only when needed.
+
+  Coordinates mark every row with an ``update_goal`` call; their blocks are
+  read only by the legacy receipt search for a Goal without an immutable
+  outcome position. Either way the cards match an eager full decode.
+  """
+  import json
+
+  from app import transcript_rows
+  from app.chat_transcript import materialized_metadata
+  from tests.goal_fixtures import goal_run
+
+  base = datetime(2026, 8, 23, 12, 0, tzinfo=UTC)
+  blocks = [
+    {"type": "text", "content": "x" * 200_000},
+    {"type": "tool", "tool": "mobius_control:update_goal",
+     "input": json.dumps({"complete": True}), "output": "Goal completed",
+     "status": "done", "output_exit_code": 0, "tool_use_id": "complete-call"},
+    {"type": "text", "content": "Done"},
+  ]
+  chat_id = _new_chat(client, auth, [
+    {"role": "user", "content": "start"},
+    {"role": "assistant", "id": "goal-run", "blocks": blocks,
+     "ts": int((base + timedelta(seconds=4)).timestamp() * 1000)},
+    {"role": "user", "content": "thanks"},
+    {"role": "assistant", "id": "later-run", "content": "later",
+     "ts": int((base + timedelta(seconds=60)).timestamp() * 1000)},
+  ])
+  db.add(goal_run(db, id="goal-run", root_run_id="goal-run", chat_id=chat_id,
+                  status="completed", provider="codex", goal_objective="Ship",
+                  goal_id="goal", started_at=base, ended_at=base + timedelta(seconds=5)))
+  db.flush()
+  goal = db.get(models.ChatGoal, "goal")
+  goal.status = "completed"
+  goal.completed_at = base + timedelta(seconds=4)
+  goal.completion_run_id = "goal-run"
+  if positioned:
+    db.add(models.ChatActivityPosition(
+      chat_id=chat_id, event_id="goal-outcome:goal",
+      position={"assistant_message_id": "goal-run", "block_key": "tool:complete-call"},
+    ))
+  db.commit()
+
+  loads = []
+  value = transcript_rows.GoalCompletionBlocks.value
+  monkeypatch.setattr(transcript_rows.GoalCompletionBlocks, "value",
+                      lambda self: loads.append(self) or value(self))
+  response = client.get(
+    f"/api/chats/{chat_id}?limit=20&compact={str(compact).lower()}", headers=auth)
+  assert response.status_code == 200, response.text
+  cards = [block for block in response.json()["messages"][1]["blocks"]
+           if block.get("type") == "goal_history"]
+  assert [card["summary"]["completion_tool_use_id"] for card in cards] == ["complete-call"]
+  assert bool(loads) is not positioned
+
+  with SessionLocal() as cold:
+    chat = cold.get(models.Chat, chat_id)
+    coordinates = materialized_metadata(chat)
+    assert [isinstance(row.get("blocks"), transcript_rows.GoalCompletionBlocks)
+            for row in coordinates] == [False, True, False, False]
+    eager = [{**row, "blocks": body["blocks"]} if "blocks" in row else row
+             for row, body in zip(coordinates, transcript_rows.history(chat))]
+    assert coordinates[1]["blocks"] == blocks
+    assert (goal_plans.terminal_goal_summaries_by_message_index(cold, chat_id, coordinates)
+            == goal_plans.terminal_goal_summaries_by_message_index(cold, chat_id, eager))
