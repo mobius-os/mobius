@@ -76,20 +76,36 @@ export function shellUserActivation(nav = globalThis.navigator) {
  * pane has its own capability host, so a second pane's request must wait here
  * rather than stack a second modal that neither could operate. `take()`
  * returns the release for the slot, or null while another request holds it.
+ * `held()` and `subscribe(listener)` let the shell's other document-modal
+ * sheets (an app's credits payment, in any pane) wait while it is held, from
+ * the app's ask through the chat read and the sheet's loading.
  */
 export function createOwnerRequestAnswerSlot() {
   let holder = null
+  const listeners = new Set()
+  const changed = () => { for (const listener of [...listeners]) listener() }
   return {
     take() {
       if (holder) return null
       const held = {}
       holder = held
-      return () => { if (holder === held) holder = null }
+      changed()
+      return () => {
+        if (holder !== held) return
+        holder = null
+        changed()
+      }
+    },
+    held: () => holder !== null,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
     },
   }
 }
 
-const documentAnswerSlot = createOwnerRequestAnswerSlot()
+/** The shell document's one answer slot, shared by every app pane. */
+export const documentAnswerSlot = createOwnerRequestAnswerSlot()
 
 /**
  * The shell's provider. `isOwnerShell()` says whether this canvas is the

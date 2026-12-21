@@ -12,7 +12,9 @@ import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
-import { readOwnerRequestDrafts, saveOwnerRequestDraftChanges } from './questionDraft.js'
+import {
+  adoptOwnerRequestDraftChange, readOwnerRequestDrafts, saveOwnerRequestDraftChanges, subscribeOwnerRequestDrafts,
+} from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
   UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
@@ -242,15 +244,32 @@ export default function OwnerRequestsPanel({
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
   }
-  // Only what this panel changed is saved, request by request: another panel
-  // on this chat (an app's answer sheet over the chat's own block) keeps its
-  // edits to the other requests.
+  // One current draft per request across every panel open on this chat (an
+  // app's answer sheet over the chat's own block): only what this panel
+  // changed is saved, request by request, and what another panel saves is
+  // taken in here at once, so a pick, a Submit or a rescue here works from
+  // that draft, never from this panel's older copy of it.
   const savedDraftsRef = useRef(saved)
+  const localRef = useRef(local)
+  localRef.current = local
+  const adoptedIdRef = useRef(0)
+  const adoptRef = useRef(null)
+  adoptRef.current = change => {
+    const adopted = adoptOwnerRequestDraftChange({ drafts: localRef.current.drafts, files: filesRef.current }, change,
+      file => `adopted-${adoptedIdRef.current += 1}-${file.name}`)
+    if (!adopted) return
+    // Saved already, by the panel that made it: nothing to write back.
+    savedDraftsRef.current = { drafts: adopted.drafts, files: adopted.files }
+    dispatch({ type: 'adopt', ids: adopted.ids, drafts: adopted.drafts, files: adopted.files })
+    restoreFiles(adopted.files)
+  }
+  const onOtherSave = useCallback(change => adoptRef.current?.(change), [])
+  useEffect(() => subscribeOwnerRequestDrafts(chatId, onOtherSave), [chatId, onOtherSave])
   useEffect(() => {
     const next = { drafts: local.drafts, files: local.files }
-    saveOwnerRequestDraftChanges(chatId, savedDraftsRef.current, next)
+    saveOwnerRequestDraftChanges(chatId, savedDraftsRef.current, next, undefined, onOtherSave)
     savedDraftsRef.current = next
-  }, [chatId, local.drafts, local.files])
+  }, [chatId, local.drafts, local.files, onOtherSave])
   // A request this panel showed that left the open list closed elsewhere
   // (answered in another tab or by another participant, withdrawn or
   // resolved by the agent): the list is the server's versioned projection,

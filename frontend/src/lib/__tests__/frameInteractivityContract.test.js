@@ -82,6 +82,16 @@ test('a credits payment waits while the owner answers a chat’s request, the sh
   assert.match(canvas, /\{pendingOwnerAnswer && visible[^(]*\(\s*<Suspense fallback=\{null\}>\s*<OwnerRequestAnswerSheet/)
 })
 
+test('a credits payment in any pane waits while another pane holds the shell’s one answer sheet', () => {
+  // Both sheets are modal to the whole document, and each pane is its own
+  // canvas: the payment also keys on the document's answer slot, which the
+  // provider holds from the app's ask until the sheet settles.
+  const payment = canvas.match(/\{(shownPayment && visible[^(]*)\(\s*<AppCreditsPaymentDialog/)
+  assert.match(payment[1], /!ownerAnswerHeld\b/)
+  assert.match(canvas, /const ownerAnswerHeld = useSyncExternalStore\(documentAnswerSlot\.subscribe, documentAnswerSlot\.held\)/)
+  assert.match(canvas, /import \{ documentAnswerSlot \} from '\.\.\/\.\.\/lib\/ownerRequestAnswer\.js'/)
+})
+
 const appFrameAllow = allowListAfter(canvas, 'data-frame-version={v}')
 
 test('ordinary app frames may open the device share sheet from a tap', () => {

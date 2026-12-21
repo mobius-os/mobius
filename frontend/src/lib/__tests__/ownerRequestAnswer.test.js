@@ -204,6 +204,32 @@ test('the sheet is the whole shell’s: another pane’s request is busy until i
   assert.equal(left.sheets.length, 2)
 })
 
+test('the shell’s other sheets can tell the answer sheet is held, from the ask to its end, in any pane', async () => {
+  const slot = createOwnerRequestAnswerSlot()
+  const heard = []
+  const stop = slot.subscribe(() => heard.push(slot.held()))
+  const left = shell({ slot })
+  // Held from the ask (before the chat is read: see the test above) while
+  // the sheet shows.
+  left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  assert.deepEqual([slot.held(), heard, left.sheets.length], [true, [true], 1])
+  left.sheets[0].finish(DISMISSED)
+  assert.deepEqual([slot.held(), heard], [false, [true, false]])
+  // A request that ends without a sheet, and an abort, free it too.
+  left.ask({ chatId: 'chat-1', requestId: 'req-closed' })
+  await tick()
+  left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  left.host.deactivate()
+  assert.deepEqual([slot.held(), heard], [false, [true, false, true, false, true, false]])
+  stop()
+  left.ask({ chatId: 'chat-1', requestId: 'req-decide' })
+  await tick()
+  assert.equal(slot.held(), true)
+  assert.equal(heard.length, 6, 'an unsubscribed sheet hears nothing more')
+})
+
 test('a request that ends without a sheet (not found, refused, or an unreadable chat) leaves the shell’s sheet free', async () => {
   const slot = createOwnerRequestAnswerSlot()
   for (const [options, input] of [

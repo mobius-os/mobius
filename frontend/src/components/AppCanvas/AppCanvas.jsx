@@ -1,6 +1,6 @@
 import {
   forwardRef, lazy, Suspense, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
-  useReducer, useRef, useState,
+  useReducer, useRef, useState, useSyncExternalStore,
 } from 'react'
 import { flushSync } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -31,6 +31,7 @@ import { builtInCapabilityProviders } from '../../lib/capabilityProviders.js'
 import { clampCameraPreviewRect } from '../../lib/cameraPreview.js'
 import { createCallTileLayer } from '../../lib/callTileLayer.js'
 import { requestAppCodeWarm } from '../../lib/appPrecache.js'
+import { documentAnswerSlot } from '../../lib/ownerRequestAnswer.js'
 import AppConsentPanel from './AppConsentPanel.jsx'
 import { AppCreditsPaymentDialog } from './AppCreditsDialogs.jsx'
 import { appHostRequest } from '../../lib/appHostRequest.js'
@@ -585,6 +586,10 @@ const AppCanvas = forwardRef(function AppCanvas({
   // Another chat's request the owner is answering over this app:
   // {chatId, chatTitle, request, stale, suggested, finish}.
   const [pendingOwnerAnswer, setPendingOwnerAnswer] = useState(null)
+  // Whether any pane of this shell holds the one answer sheet, from the app's
+  // ask (before the chat is read and the sheet loads) until it settles. The
+  // sheet is modal to the whole document, so this pane's payment waits too.
+  const ownerAnswerHeld = useSyncExternalStore(documentAnswerSlot.subscribe, documentAnswerSlot.held)
   const ownerShellRef = useRef(ownerShell)
   ownerShellRef.current = ownerShell
   // A charge waiting for the owner's Pay (see AppCreditsPaymentDialog). Only
@@ -2310,10 +2315,10 @@ const AppCanvas = forwardRef(function AppCanvas({
             offer={pendingOwnerAnswer} onFinish={pendingOwnerAnswer.finish} onChatDraftSaved={onChatDraftSaved} />
         </Suspense>
       )}
-      {/* A payment waits while the owner answers a chat's request, from the
-          moment the app asks (the sheet may still be loading): one sheet at
-          a time holds focus and paints over the app. */}
-      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && (
+      {/* A payment waits while the owner answers a chat's request in this
+          pane or any other, from the moment the app asks (the sheet may
+          still be loading): one sheet at a time holds focus and paints. */}
+      {shownPayment && visible && !pendingFileExport && !pendingOwnerGrant && !pendingOwnerAnswer && !ownerAnswerHeld && (
         <AppCreditsPaymentDialog key={`${shownPayment.id}:${paymentRefusal ? 'refused' : 'waiting'}`}
           appId={appId} appName={appName} payment={shownPayment}
           busy={paymentBusy} error={paymentError} refusal={paymentRefusal}

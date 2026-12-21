@@ -2,10 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   AnsweredBlock, AsideTrace, CustomAnswerArea, OwnerRequestsPanel, SecretEntry, apiCalls, byClass, click, deliverAnswerFiles, editor, elements, fakeForm,
-  option, renderHook, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
+  option, renderHook, saveOwnerRequestDraftChanges, submit, text, tick, useOwnerAnswerFiles, PICKER_CLOSED_NOTE,
 } from './ownerCardHarness.js'
 import { ownerBlockPresentation } from '../ownerRequests.js'
-import { saveOwnerRequestDraftChanges } from '../questionDraft.js'
 
 // The owner-requests block: the chat's open requests as one block in the
 // conversation, where they were asked.
@@ -556,6 +555,67 @@ test('a panel saves only the requests it changed, never its stale copy of one an
     type(block, 'How formal?', 'Formal')
     assert.equal(saved().drafts['r-tone'].text, 'Formal')
     assert.deepEqual(saved().drafts['r-regions'].selected, ['1'])
+  } finally { block.panel.unmount() }
+})
+
+// Another panel on this chat (an app's answer sheet) saving its change to a
+// request, through the one save path both panels use: `before` is what that
+// panel hydrated, `after` what it holds now.
+const OTHER_PANEL = () => {}
+const saveFromOtherPanel = (before, after) => saveOwnerRequestDraftChanges('panel-chat', before, after, undefined, OTHER_PANEL)
+const brief = { name: 'brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-publish', status: 'done' }
+const storedDrafts = () => JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
+
+test('a pick on the chat’s block after the sheet extended its reply rescues the newest reply, files and all', async () => {
+  const block = mount([publish])
+  try {
+    type(block, 'Publish the notes?', 'why now?')
+    saveFromOtherPanel(storedDrafts(), {
+      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
+      files: [brief],
+    })
+    // The block shows the one current reply at once, not its own older copy.
+    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, 'why now? and who reviewed it?')
+    click(option(block.tree(), 'Not now'))
+    click(submit(block.tree()))
+    await tick(); await tick()
+    assert.deepEqual(block.sent[0].answers, [{ request_id: 'r-publish', revision: 1, selected: ['1'] }])
+    assert.deepEqual(block.sent[0].attachments, [])
+    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
+  } finally { block.panel.unmount() }
+})
+
+test('a request closed elsewhere rescues the reply another panel saved last, and only then clears it', () => {
+  const block = mount([publish, tone])
+  try {
+    block.show({ authoritative: true })
+    type(block, 'Publish the notes?', 'why now?')
+    saveFromOtherPanel(storedDrafts(), {
+      drafts: { 'r-publish': { revision: 1, selected: [], text: 'why now? and who reviewed it?' } },
+      files: [brief],
+    })
+    // Nothing was written back over the other panel's save.
+    assert.equal(storedDrafts().drafts['r-publish'].text, 'why now? and who reviewed it?')
+    assert.deepEqual(storedDrafts().files.map(file => file.name), ['brief.pdf'])
+    block.show({ requests: [tone] })
+    assert.deepEqual(block.rescued, [{ text: 'why now? and who reviewed it?', files: ['brief.pdf'], focus: false }])
+    assert.equal(localStorage.getItem('qa-draft:panel-chat:owner-requests'), null)
+  } finally { block.panel.unmount() }
+})
+
+test('an answer another panel sent leaves the block’s copy too: its closing rescues nothing', () => {
+  const block = mount([publish, tone])
+  try {
+    block.show({ authoritative: true })
+    type(block, 'Publish the notes?', 'why now?')
+    type(block, 'How formal?', 'Casual')
+    const hydrated = storedDrafts()
+    // The sheet sent its reply to the approval: its draft is gone.
+    saveFromOtherPanel(hydrated, { drafts: { 'r-tone': hydrated.drafts['r-tone'] }, files: [] })
+    assert.equal(editor(block.tree(), 'Publish the notes?').props.value, '')
+    block.show({ requests: [tone] })
+    assert.deepEqual(block.rescued, [], 'the sent reply is never offered again')
+    assert.equal(editor(block.tree(), 'How formal?').props.value, 'Casual', 'the block’s other drafts are its own')
   } finally { block.panel.unmount() }
 })
 

@@ -50,6 +50,9 @@ export const { renderHook } = await vite.ssrLoadModule(hooksPath)
 export const { default: QuestionCard, CustomAnswerArea } = await vite.ssrLoadModule('/src/components/ChatView/QuestionCard.jsx')
 export const { default: OwnerRequestsPanel, SecretEntry, AnsweredBlock, AsideTrace, PICKER_CLOSED_NOTE } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
 export const { default: SecureInputCard } = await vite.ssrLoadModule('/src/components/ChatView/SecureInputCard.jsx')
+// The drafts module the panels above use (its own instance under the SSR
+// server): a test saving as another panel does must reach their listeners.
+export const { saveOwnerRequestDraftChanges } = await vite.ssrLoadModule('/src/components/ChatView/questionDraft.js')
 export const {
   default: useOwnerAnswerFiles, deliverAnswerFiles, CLOSED_AT_ONCE_MS,
 } = await vite.ssrLoadModule('/src/components/ChatView/ownerAnswerFiles.jsx')
