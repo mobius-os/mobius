@@ -424,8 +424,8 @@ def _connected_repository(context: "_GitContext") -> str | None:
   return pinned if pinned is not None and repository == pinned else None
 
 
-def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None]:
-  """Return ``(comparison ref, push branch)`` from the branch's upstream config.
+def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None, str | None]:
+  """Return ``(comparison ref, display name, push branch)`` from the branch's upstream config.
 
   The push branch is the branch on ``origin`` that Push updates. Git's own
   upstream config names it (``branch.<b>.remote`` and ``branch.<b>.merge``);
@@ -446,7 +446,7 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
       context.repo, "config", "--get", f"branch.{branch}.merge", limit=1024,
     )
     if code == 0:
-      return None, None
+      return None, None, None
     tracking_ref, tracking = f"refs/remotes/origin/{branch}", f"origin/{branch}"
     push_branch: str | None = branch
   elif remote == "origin" and remote_ref.startswith("refs/heads/"):
@@ -456,16 +456,18 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
   # A configured upstream that has not been fetched yet still names the push
   # branch; there is just nothing local to compare with until the next fetch.
   if not tracking_ref or not tracking:
-    return None, push_branch
+    return None, None, push_branch
   code, _output, _truncated = _run_git(
     context.repo, "show-ref", "--verify", "--quiet", tracking_ref, limit=128,
   )
-  return (tracking if code == 0 else None), push_branch
+  if code != 0:
+    return None, None, push_branch
+  return tracking_ref, tracking, push_branch
 
 
 def _revision_count(context: _GitContext, revision: str) -> int:
   code, output, _truncated = _run_git(
-    context.repo, "rev-list", "--count", revision, limit=128,
+    context.repo, "rev-list", "--count", revision, "--", limit=128,
   )
   if code != 0:
     return 0
@@ -477,6 +479,12 @@ def _revision_count(context: _GitContext, revision: str) -> int:
 
 def project_remote_status(root: Path) -> dict:
   """Fetch-free, credential-free GitHub synchronization projection."""
+  status, _ref = _remote_status(root)
+  return status
+
+
+def _remote_status(root: Path) -> tuple[dict, str | None]:
+  """Keep the exact ref for Git operations, separate from its display name."""
   root = root.resolve()
   context = _discover(root)
   if context is None or context.repo != root:
@@ -495,31 +503,33 @@ def project_remote_status(root: Path) -> dict:
       "diverged": False,
       "commits": [],
       "dirty": False,
-    }
+    }, None
   branch, head = _branch_and_head(context)
   status = project_status(root)
   repository = _connected_repository(context)
-  upstream, push_branch = _branch_upstream(context, branch) if branch else (None, None)
+  tracking_ref, upstream, push_branch = (
+    _branch_upstream(context, branch) if branch else (None, None, None)
+  )
   ahead = 0
   behind = 0
   commits: list[dict[str, str]] = []
-  if upstream:
+  if tracking_ref:
     code, counts, _truncated = _run_git(
       context.repo, "rev-list", "--left-right", "--count",
-      f"HEAD...{upstream}", limit=128,
+      f"HEAD...{tracking_ref}", "--", limit=128,
     )
     if code == 0:
       try:
         ahead, behind = [int(value) for value in counts.split()[:2]]
       except (TypeError, ValueError):
         ahead = behind = 0
-    revision_range = f"{upstream}..HEAD"
+    revision_range = f"{tracking_ref}..HEAD"
   else:
     ahead = _revision_count(context, "HEAD") if repository else 0
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range,
+      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range, "--",
       limit=32 * 1024,
     )
     if code == 0:
@@ -542,7 +552,7 @@ def project_remote_status(root: Path) -> dict:
     "diverged": ahead > 0 and behind > 0,
     "commits": commits,
     "dirty": bool(status.get("changes")),
-  }
+  }, tracking_ref
 
 
 def fetch_project(root: Path) -> dict:
@@ -566,14 +576,14 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before pulling.")
   _fetch_origin(context)
-  status = project_remote_status(root)
+  status, tracking_ref = _remote_status(root)
   if status["diverged"]:
     raise GitProjectError("Local and GitHub history diverged. Review them outside the fast-forward flow.")
   if not status["behind"]:
     return status
-  if not status["upstream"]:
+  if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
-  _run_git_write(context.repo, "merge", "--ff-only", status["upstream"], timeout=60)
+  _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
 
 
@@ -838,6 +848,20 @@ def _project_relative(
   return path
 
 
+def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tuple[str, ...]:
+  """Exclude hidden output from a Git read, so it never spends the read budget.
+
+  Mirrors ``SourceVisibility.hides`` for paths under ``context.scope``.
+  """
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  glob_prefix = re.sub(r"([*?\[\\])", r"\\\1", prefix)
+  specs = [f":(exclude,literal){prefix}{name}" for name in sorted(visibility.hidden_root_dirs)]
+  for name in sorted(visibility.hidden_dirs):
+    name = re.sub(r"([*?\[\\])", r"\\\1", name)
+    specs += [f":(exclude,glob){glob_prefix}**/{name}", f":(exclude,glob){glob_prefix}**/{name}/**"]
+  return tuple(specs)
+
+
 def _status_name(code: str) -> str:
   if "U" in code or code in {"AA", "DD"}:
     return "conflict"
@@ -887,7 +911,7 @@ def project_status(
   code, output, truncated = _run_git(
     context.repo,
     "status", "--porcelain=v1", "-z", "--untracked-files=all",
-    "--no-renames", "--", context.scope,
+    "--no-renames", "--", context.scope, *_hidden_pathspecs(context, visibility),
   )
   if code != 0:
     return {
@@ -943,6 +967,30 @@ def project_status(
   }
 
 
+def _decode_utf8_prefix(content: bytes, limit: int) -> str | None:
+  """Decode at most ``limit`` bytes of UTF-8, or return None when it is not text.
+
+  The limit may end inside a character. That character is left out only when the
+  bytes after the limit complete it validly; any other bad sequence means binary.
+  """
+  head = content[:limit]
+  try:
+    return head.decode("utf-8")
+  except UnicodeDecodeError as error:
+    start = error.start
+  if len(content) <= limit:
+    return None
+  lead = content[start]
+  size = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+  if start + size <= limit:
+    return None
+  try:
+    content[start:start + size].decode("utf-8")
+  except UnicodeDecodeError:
+    return None
+  return head[:start].decode("utf-8")
+
+
 def _untracked_diff(
   target: Path, status: str, *, limit: int | None = None,
 ) -> dict:
@@ -951,19 +999,17 @@ def _untracked_diff(
   read_failed = False
   try:
     if target.is_symlink():
-      content = os.readlink(target).encode()
+      content = os.fsencode(os.readlink(target))
     else:
       with target.open("rb") as stream:
-        content = stream.read(limit + 1)
+        # Three bytes past the limit are enough to validate a character that crosses it.
+        content = stream.read(limit + 3)
   except OSError:
     content = b""
     read_failed = True
   truncated = read_failed or len(content) > limit
+  text = _decode_utf8_prefix(content, limit)
   content = content[:limit]
-  try:
-    text = content.decode("utf-8")
-  except UnicodeDecodeError:
-    text = None
   if text is None or b"\0" in content:
     return {
       "status": status,
@@ -1109,13 +1155,15 @@ def applied_source_status(
   context = _discover(root)
   if context is None or context.repo != context.root:
     return unknown
-  code, output, truncated = _run_git(
-    root, "diff", "--name-only", "-z", "--no-ext-diff", accepted_commit, "--", ".",
+  # A yes/no answer over visible source only: listing paths could exceed the
+  # read budget. Without renames, a move out of visible source is a deletion.
+  code, _output, truncated = _run_git(
+    root, "diff", "--quiet", "--no-renames", "--no-ext-diff", accepted_commit,
+    "--", ".", *_hidden_pathspecs(context, visibility), limit=4096,
   )
-  if code != 0 or truncated:
+  if code not in (0, 1) or truncated:
     return unknown
-  changed = any(_project_relative(context, path.decode("utf-8", "replace"), visibility=visibility)
-                for path in output.split(b"\0") if path)
+  changed = code == 1
   # Git diff omits new, untracked source files. The existing bounded status read
   # already includes them and applies the Project's source visibility boundary.
   added = any(row["status"] == "untracked" for row in status.get("changes", []))
