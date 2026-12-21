@@ -176,6 +176,32 @@ test('a fresh project opens on its main result when built, else on that result\'
   assert.equal(projectEntryTarget({ template, artifacts: [] }), null)
 })
 
+test('a project reopened in this tab returns to its saved place before any default', async () => {
+  const { projectEntryTarget } = await import('../projectArtifacts.js')
+  const { readProjectOpenTabs, rememberProjectOpenTabs, projectOpenTabsKey } = await import('../projectOpenTabs.js')
+  const project = {
+    template: { previews: [{ id: 'document' }] },
+    artifacts: [{ id: 'document', source: 'main.tex', has_output: false }],
+  }
+  const kept = new Map()
+  const storage = {
+    getItem: key => (kept.has(key) ? kept.get(key) : null),
+    setItem: (key, value) => kept.set(key, String(value)),
+    removeItem: key => kept.delete(key),
+  }
+  const key = projectOpenTabsKey('p1')
+  const reopen = () => projectEntryTarget(project, { place: readProjectOpenTabs(key, storage) })
+  assert.deepEqual(reopen(), { kind: 'file', path: 'main.tex' }, 'nothing saved: the main file')
+  rememberProjectOpenTabs(key, { tabs: ['chat:c1'], activeTab: 'chat:c1', files: null }, storage)
+  assert.equal(reopen(), null, 'a saved chat in front stays in front')
+  rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: true }, storage)
+  assert.equal(reopen(), null, 'a phone’s saved empty drawer stays')
+  rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: false }, storage)
+  assert.deepEqual(reopen(), { kind: 'file', path: 'main.tex' }, 'an emptied place lets the default apply again')
+  const built = { ...project, artifacts: [{ ...project.artifacts[0], has_output: true }] }
+  assert.deepEqual(projectEntryTarget(built, { place: readProjectOpenTabs(key, storage) }), { kind: 'result', artifactId: 'document' })
+})
+
 test('the main result follows declared preview order, not registry order', async () => {
   const { projectEntryTarget } = await import('../projectArtifacts.js')
   const template = { previews: [{ id: 'primary' }, { id: 'secondary' }] }

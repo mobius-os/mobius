@@ -88,7 +88,7 @@ test('two members share saves and live edits, and a stale save never overwrites 
     // A write naming a revision someone else has since replaced is refused
     // and leaves the newer text in place.
     const stale = await bob.evaluate(async ({ projectId, apiUrl, expectedRevision }) => {
-      const guestToken = sessionStorage.getItem(`mobius:project-session:${projectId}`)
+      const guestToken = JSON.parse(localStorage.getItem(`mobius:project-session:${projectId}`))?.token
       const response = await fetch(`${apiUrl}/file?path=notes.txt`, {
         method: 'PUT', headers: { Authorization: `Bearer ${guestToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: 'Bob stale save', expected_revision: expectedRevision }),

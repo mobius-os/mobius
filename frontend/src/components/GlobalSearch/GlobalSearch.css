@@ -392,10 +392,10 @@
     height: min(720px, 100%);
     padding: 20px 22px 22px;
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    background: color-mix(in srgb, var(--bg) 96%, var(--surface));
-    box-shadow: 0 24px 72px rgba(0, 0, 0, 0.32);
+    border: 1px solid var(--m-dialog-line, var(--border));
+    border-radius: var(--m-radius-dialog, 18px);
+    background: var(--m-dialog-fill, color-mix(in srgb, var(--bg) 96%, var(--surface)));
+    box-shadow: var(--m-dialog-shadow, 0 24px 72px rgba(0, 0, 0, 0.32));
   }
 }
 

@@ -149,7 +149,11 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
   the fallback as a delayed test result. See ``run_candidate_startup_check``
   for what the check covers. A missing editable backend is valid for a
   baked-only installation; first-boot seeding remains owned by the entrypoint.
+  For the live source (no ``platform_root``), a restart that installs a
+  prepared update also needs main (``_refuse_a_prepared_swap_off_main``).
   """
+  if platform_root is None:
+    _refuse_a_prepared_swap_off_main()
   platform_root = platform_root or Path(
     os.environ.get("MOBIUS_PLATFORM_DIR", "/data/platform")
   )
@@ -168,6 +172,32 @@ def validate_restart_source(platform_root: Path | None = None) -> None:
     "Ask Möbius to repair it before restarting. "
     f"Details: {failure}"
   )
+
+
+def _refuse_a_prepared_swap_off_main() -> None:
+  """A restart that installs a prepared update needs the live source on main.
+
+  The swap carries working edits through ``app_git.commit_local``, which
+  refuses any other branch, so the restart would leave the update behind
+  without saying why: at shutdown the swap fails, and the update image's own
+  boot leaves it prepared (``_work_branch_holds_the_swap``). Refusing here
+  says why while nothing has stopped. A plain restart installs nothing and is
+  not affected by the branch.
+  """
+  from app import platform_update
+
+  if not platform_update.restart_swaps_prepared_update():
+    return
+  try:
+    platform_update.require_update_branch()
+  except platform_update.PlatformUpdateError as exc:
+    raise RestartSourceInvalid(
+      "Restart stopped: Möbius's own source is on a work branch instead of "
+      "main, so the prepared update can't be installed at this restart. Ask "
+      "an agent in chat to switch it back to main (your work on that branch "
+      "is kept), then restart again.",
+      {"reason": "platform_source_off_main"},
+    ) from exc
 
 
 _PACKAGE_CHECK_PROTOCOL = re.compile(r"^PACKAGE_CHECK_PROTOCOL = (\d+)$", re.MULTILINE)

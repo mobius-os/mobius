@@ -109,11 +109,8 @@ def look(project_id: str, chat_id: str) -> bool:
       _fingerprints.pop(project_id, None)
       return False
     current = project_builders.source_fingerprint(_project_root(project))
-    if current is not None:
-      before = _fingerprints.get(project_id)
-      _fingerprints[project_id] = current
-      if before == current:
-        return False
+    if current is not None and _fingerprints.get(project_id) == current:
+      return False
     chat = db.get(models.Chat, chat_id)
     row = append_project_change(
       db, project_id=project_id, kind="agent_edited", path=None,
@@ -122,6 +119,10 @@ def look(project_id: str, chat_id: str) -> bool:
       builds=False,
     )
     db.commit()
+    # Only a durable change can serve as the next look’s baseline, and only
+    # a complete look: an incomplete one keeps the last complete baseline.
+    if current is not None:
+      _fingerprints[project_id] = current
     _publish_project_change(project_id, row)
     return True
 
