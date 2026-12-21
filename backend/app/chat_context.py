@@ -339,7 +339,7 @@ def _build_app_context(
     # owner's personal-Memory rules.
     from app import project_guest_chats, project_knowledge
     knowledge_block = project_knowledge.agent_block(
-      project_knowledge.read(data_root, project.id, project.project_type, project_root),
+      project_knowledge.read(data_root, project, project_root),
       root=canonical_root,
       for_owner=project_guest_chats.member_of(db, chat.id) is None,
     )

@@ -158,22 +158,60 @@ def keep(project_id: str, content: bytes) -> str:
   return revision
 
 
+def kept_bytes_at_most(size: int) -> int:
+  """The most keeping a version of ``size`` bytes writes: compression adds
+  a few bytes to content it cannot shrink."""
+  return size + size // 1024 + 64
+
+
+def keeping_bytes(project_id: str, versions: dict[str, int]) -> int:
+  """At most what keeping ``versions`` (revision -> size) adds to the
+  volume: each one not kept yet, compressed at worst, and each store folder
+  that keeping makes. A version kept already writes nothing."""
+  needed = 0
+  folders: set[Path] = set()
+  for revision, size in versions.items():
+    blob = _blob_path(project_id, revision)
+    if blob.is_file():
+      continue
+    needed += storage_io.on_volume(kept_bytes_at_most(size))
+    folders.update(storage_io.missing_parent_folders(blob))
+  return needed + len(folders) * storage_io.BLOCK_BYTES
+
+
+def keeps_file_of(size: int) -> bool:
+  """Whether ``keep_file`` keeps a file of ``size`` bytes: only a process
+  writing the folder directly can make one larger than any project version."""
+  return size <= MAX_VERSION_BYTES
+
+
 def keep_file(project_id: str, target: Path) -> str | None:
   """Keep the file's current content and return its revision; None when
   there is no regular file there. A file larger than any project version is
-  not kept here (a write that replaces it keeps it whole first:
-  ``keep_original``), but its revision is still returned so callers record
-  the truth."""
+  not kept here (``keeps_file_of``; a write that replaces it keeps it whole
+  first: ``keep_original``), but its revision is still returned so callers
+  record the truth."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
-    if target.stat().st_size > MAX_VERSION_BYTES:
+    size = target.stat().st_size
+    if not keeps_file_of(size):
       return workspace_files.file_revision(target)
-    content = target.read_bytes()
+    with target.open("rb") as source:
+      # A direct writer can grow the file after the size check. Hash
+      # the rest on the same handle without buffering the whole file.
+      content = source.read(size + 1)
+      if len(content) > size:
+        extra = source.read(MAX_VERSION_BYTES - size)
+        if len(content) + len(extra) > MAX_VERSION_BYTES:
+          digest = hashlib.sha256(content)
+          digest.update(extra)
+          for chunk in iter(lambda: source.read(128 * 1024), b""):
+            digest.update(chunk)
+          return digest.hexdigest()
+        content += extra
   except OSError:
     return None
-  if len(content) > MAX_VERSION_BYTES:
-    return revision_of(content)
   return keep(project_id, content)
 
 
@@ -192,14 +230,36 @@ def _room_to_copy(size: int) -> bool:
   return int(status["facts"]["free_bytes"]) - size >= int(pressure["constrained_below_bytes"])
 
 
-def _link_or_copy(source: Path, dest: Path) -> None:
+def room_to_copy(size: int) -> bool:
+  """Whether keeping a large original of ``size`` bytes as a copy leaves
+  the data volume above its low-space line (``keep_original``)."""
+  return _room_to_copy(size)
+
+
+def links_into_store(source: Path) -> bool:
+  """Whether a large original of ``source`` is expected to be kept as a
+  link (``keep_original``), which takes no new room: it is on the volume
+  the store is on. Otherwise keeping it takes a copy of its full size."""
+  folder = _store_root()
+  while not folder.exists() and folder != folder.parent:
+    folder = folder.parent
+  try:
+    return os.stat(source, follow_symlinks=False).st_dev == folder.stat().st_dev
+  except OSError:
+    return False
+
+
+def _link_or_copy(source: Path, dest: Path, *, may_copy: bool = True) -> None:
   """``dest`` becomes ``source`` itself (a hard link) or, on another volume,
-  a durable copy with its mode and times."""
+  a durable copy with its mode and times. ``may_copy=False``: only a link
+  was planned, so a copy is refused (``NoRoomToKeep``)."""
   try:
     os.link(source, dest, follow_symlinks=False)
     return
   except OSError:
     pass
+  if not may_copy:
+    raise NoRoomToKeep("a link was planned, and a copy would take room nobody set aside")
   if not _room_to_copy(source.stat().st_size):
     raise NoRoomToKeep("not enough free space to keep a copy of the file")
   shutil.copy2(source, dest, follow_symlinks=False)
@@ -226,7 +286,7 @@ def _change_key(txn_id: str, path: str) -> str:
   return hashlib.sha256(f"{txn_id}\0{path}".encode()).hexdigest()[:32]
 
 
-def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> Kept | None:
+def keep_original(project_id: str, target: Path, *, txn_id: str, path: str, may_copy: bool = True) -> Kept | None:
   """Keep the file a write is about to replace or remove, whatever its
   size; None when there is no regular file there. ``txn_id`` and ``path``
   are what the write's change row records.
@@ -234,8 +294,9 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> K
   A file within ``MAX_VERSION_BYTES`` is kept as a version (``keep_file``).
   A larger one is kept whole as ``originals/<revision>.<change>.<nonce>/file``
   (see the module docstring). Raises ``NoRoomToKeep`` when only a copy would do
-  and there is no room for it, and ``OSError`` when the store cannot be
-  written: the caller has changed nothing yet."""
+  and there is no room for it (or, with ``may_copy=False``, whenever only a
+  copy would do: a link was planned), and ``OSError`` when the store cannot
+  be written: the caller has changed nothing yet."""
   try:
     if target.is_symlink() or not target.is_file():
       return None
@@ -252,7 +313,7 @@ def keep_original(project_id: str, target: Path, *, txn_id: str, path: str) -> K
     # time is when the original was kept, whatever the file's own times.
     staging = Path(tempfile.mkdtemp(dir=originals, prefix=".keep-"))
     try:
-      _link_or_copy(target, staging / ORIGINAL_NAME)
+      _link_or_copy(target, staging / ORIGINAL_NAME, may_copy=may_copy)
       revision = workspace_files.file_revision(staging / ORIGINAL_NAME)
       if revision is None:  # something other than a file was swapped in
         shutil.rmtree(staging)
@@ -360,6 +421,18 @@ def _remove(blob: Path) -> None:
   blob.unlink()
 
 
+def _past_grace(project_dir: Path, cutoff: float) -> bool:
+  """Only remove a deleted project after checking every kept file."""
+  def unreadable(error: OSError) -> None:
+    raise error
+
+  for folder, _, names in os.walk(project_dir, onerror=unreadable):
+    for name in names:
+      if name != LOCK_NAME and (Path(folder) / name).stat().st_mtime >= cutoff:
+        return False
+  return True
+
+
 def sweep(*, now: float | None = None) -> SweepResult:
   """Remove blobs no retained record names and nobody kept recently, and
   large originals kept longer ago than the grace."""
@@ -381,10 +454,12 @@ def sweep(*, now: float | None = None) -> SweepResult:
         exists = db.get(models.Project, project_id) is not None
         referenced = referenced_revisions(db, project_id) if exists else set()
       if not exists:
-        blobs = [p for p in project_dir.rglob("*") if p.is_file() and p.name != LOCK_NAME]
-        if max((p.stat().st_mtime for p in blobs), default=0.0) < cutoff:
-          shutil.rmtree(project_dir, ignore_errors=True)
-          removed_projects += 1
+        try:
+          if _past_grace(project_dir, cutoff):
+            shutil.rmtree(project_dir)
+            removed_projects += 1
+        except OSError:
+          log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
       for blob in project_dir.glob("*/*"):
         if blob.parent.name == ORIGINALS_DIRNAME:

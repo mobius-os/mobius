@@ -99,6 +99,8 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       if (cause?.code === 'opened_revision_unavailable' && !handedOver && opened && source.keepVersion) {
         handedOver = true
         const kept = await source.keepVersion(opened.revision, opened.text)
+        // Refused for room (413) or by a full disk (507): that is what to say.
+        if (kept.status === 413 || kept.status === 507) await jsonOrThrow(kept, 'File save failed:')
         if (!kept.ok) throw cause
         continue
       }
@@ -130,6 +132,16 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
     expected = data.revision || null
   }
   throw new Error('The file kept changing while saving. Your text is still here: keep typing or press Done to try again.')
+}
+
+/**
+ * What the editor's status says about its text: a refused save (or text the
+ * server holds unwritten) is "Not saved" until it lands, never "Typing…".
+ */
+export function saveStatus({ saving, refused, typing }) {
+  if (saving) return 'Saving…'
+  if (refused) return 'Not saved'
+  return typing ? 'Typing…' : 'Saved'
 }
 
 /**

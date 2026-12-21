@@ -139,6 +139,25 @@ def test_overlap_goes_to_an_update_agent_on_a_frozen_copy(world):
   assert result.pending["stage"] == "agent"
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_overlap_distinguishes_a_failed_start_from_an_existing_resolver(world, monkeypatch, created):
+  state, calls = world
+  state["preview"] = _preview(conflict_paths=["backend/app/main.py"])
+
+  async def resolver(db, **kwargs):
+    return {"chat_id": "resolver-chat", "created": created, "started": False}
+
+  monkeypatch.setattr(runner.platform_update, "create_platform_conflict_resolver_chat", resolver)
+  result = _run()
+
+  assert calls == [("park", PLAN)]
+  assert result.target_sha == PLAN["target_sha"] and result.chat_id == "resolver-chat"
+  if created:
+    assert result.outcome == "needs_help" and result.pending is None
+  else:
+    assert result.outcome == "agent_fixing" and result.pending["stage"] == "agent"
+
+
 def test_failed_checks_are_reported_and_nothing_waits(world):
   state, _ = world
   state["apply"] = {"state": "rolled_back", "error": "import probe failed"}
@@ -490,6 +509,36 @@ def test_automatic_container_update_falls_back_to_review_when_the_server_cannot_
 
 _PREPARED_REPLACE = {"stage": "finish", "action": "replace", "target_sha": "2" * 40}
 _IMAGE_PREVIEW = {"required_actions": ["image_rebuild"], "level": "image_rebuild"}
+
+
+@pytest.mark.parametrize("failure", ["release", "preview"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_prepared_agent_read_failures_respect_the_original_wait(world, monkeypatch, failure, expired):
+  rebuilds = []
+  _replace_world(world, monkeypatch, rebuilds=rebuilds)
+  pending = record.pending_step("agent", PLAN["target_sha"], "resolver-chat")
+  if expired:
+    pending["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+
+  async def offline():
+    raise runner.deployment_control.DeploymentControlError("offline", "Unavailable")
+
+  def refused(**kwargs):
+    raise runner.platform_update.PlatformUpdateError("No preview")
+
+  if failure == "release":
+    monkeypatch.setattr(runner, "_release_target", offline)
+  else:
+    monkeypatch.setattr(runner.platform_update, "platform_update_preview", refused)
+
+  result = _advance(pending)
+
+  assert rebuilds == []
+  if expired:
+    assert result.outcome == "needs_help" and result.pending is None
+    assert result.chat_id == "resolver-chat" and result.target_sha == PLAN["target_sha"]
+  else:
+    assert result.outcome is None and result.pending == pending
 
 
 def _replace_world(world, monkeypatch, *, rebuilds):
