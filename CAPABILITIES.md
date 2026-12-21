@@ -270,11 +270,18 @@ with 409 `pairing_changed`, so nothing is bought on another service's terms.
 Pass that same `pairing` on each `GET /transactions` page to pin the history.
 To move earnings, confirm the summary's terms and use
 `POST /v2/payouts/convert` with `pairing` and `amount_micro` (the exact
-`earnings.keepable_micro`), or `POST /v2/payouts/withdraw` with `pairing`,
-`amount_micro` (the exact `earnings.withdrawable_micro`) and the opaque
-`earnings.destination_ref` as `destination_ref`. The masked `destination` is
-only for display. The original `/convert` and `/withdraw` now require the same
-terms; never retry against them if the versioned operation is unavailable.
+`earnings.keepable_micro`); the original `/convert` requires the same terms.
+A withdrawal takes two steps, because Stripe's fee comes out of it:
+`POST /payouts/quote` with `pairing`, `amount_minor` (at least
+`earnings.minimum_withdrawal_minor`, at most what is withdrawable) and the
+opaque `earnings.destination_ref` as `destination_ref` reserves the earnings
+and answers the quote, which `earnings.quote` also shows. Show the owner its
+`send_minor`, `fee_minor` and `receive`, then send exactly that quote with
+`POST /payouts/{payout_id}/confirm`, `pairing` and its `quote_version`, or
+return the earnings with `POST /payouts/{payout_id}/cancel` and `pairing`.
+A quote that ran out or was replaced is never sent: confirming it answers a
+new quote (or 409 `quote_changed`) for the owner to confirm. The masked
+`destination` is only for display.
 
 ## Manifest contract
 

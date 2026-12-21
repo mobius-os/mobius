@@ -3,7 +3,7 @@
  * on the Credits page. Buying opens under the balance from Add credits; the
  * history lives in ActivityWindow, last on the page.
  *
- * Earnings, and the Stripe account they are withdrawn to, follow the wallet
+ * Earnings, and the bank account they are withdrawn to, follow the wallet
  * in `EarningsPanel`.
  */
 import { useEffect, useRef, useState } from 'react'

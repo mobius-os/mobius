@@ -71,9 +71,22 @@ class _PayoutRequest(BaseModel):
   amount_micro: int = Field(strict=True, gt=0)
 
 
-class _WithdrawalRequest(_PayoutRequest):
+class _WithdrawalRequest(BaseModel):
+  pairing: str = Field(min_length=1, max_length=64)
+  # Minor units of the wallet's currency.
+  amount_minor: int = Field(strict=True, gt=0)
   # The masked destination is for display, not an account identifier.
-  destination_ref: str = Field(pattern=r"\S")
+  destination_ref: str = Field(pattern=r"\S", max_length=64)
+
+
+class _ConfirmWithdrawalRequest(BaseModel):
+  pairing: str = Field(min_length=1, max_length=64)
+  # The exact quote the owner was shown.
+  quote_version: int = Field(strict=True, ge=0)
+
+
+class _CancelWithdrawalRequest(BaseModel):
+  pairing: str = Field(min_length=1, max_length=64)
 
 
 class _FundingRequest(BaseModel):
@@ -514,12 +527,33 @@ def convert_credits_earnings(
   return _credits(credits_client.convert_earnings, body.pairing, body.amount_micro)
 
 
-@router.post("/v2/payouts/withdraw")
-@router.post("/withdraw")
-def withdraw_credits_earnings(
+@router.post("/payouts/quote")
+def quote_credits_withdrawal(
   body: _WithdrawalRequest,
   _owner: models.Owner = Depends(get_credits_controller),
 ):
-  """Withdraw cleared earnings to the connected Stripe account."""
+  """Reserve cleared earnings for a withdrawal and say what Stripe's fee
+  leaves of them. Nothing is sent until that quote is confirmed."""
   return _credits(
-    credits_client.withdraw_earnings, body.pairing, body.amount_micro, body.destination_ref)
+    credits_client.quote_withdrawal, body.pairing, body.amount_minor, body.destination_ref)
+
+
+@router.post("/payouts/{payout_id}/confirm")
+def confirm_credits_withdrawal(
+  payout_id: str,
+  body: _ConfirmWithdrawalRequest,
+  _owner: models.Owner = Depends(get_credits_controller),
+):
+  """Send a quoted withdrawal, only on the exact quote the owner was shown."""
+  return _credits(
+    credits_client.confirm_withdrawal, body.pairing, payout_id, body.quote_version)
+
+
+@router.post("/payouts/{payout_id}/cancel")
+def cancel_credits_withdrawal(
+  payout_id: str,
+  body: _CancelWithdrawalRequest,
+  _owner: models.Owner = Depends(get_credits_controller),
+):
+  """Cancel a quoted withdrawal; its earnings come back."""
+  return _credits(credits_client.cancel_withdrawal, body.pairing, payout_id)
