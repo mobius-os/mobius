@@ -234,6 +234,80 @@ def test_typing_of_a_session_that_failed_reaches_the_file_on_the_versions_pass(l
   assert client.portal.call(text_sessions.recover_unsaved) == 0  # once
 
 
+# Typed on line 4, saved elsewhere on line 1: each fits the limit alone, not together.
+FOUR_LINES = "one\ntwo\nthree\nfour\n"
+TYPED = [14, [4, "FOUR by Mo"], 1]
+OUTSIDE = "ONE by owner\ntwo\nthree\nfour\n"
+BOTH = "ONE by owner\ntwo\nthree\nFOUR by Mo\n"
+
+
+def _typing_unsaved(project) -> bool:
+  return (project, "n.txt") in text_sessions._unsaved_sessions()
+
+
+def test_recovery_refused_as_too_large_keeps_the_typing_unsaved_and_unpruned(live, auth, db, monkeypatch):
+  from datetime import timedelta
+  from app import project_versions
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 30)
+  client = live
+  project, _member, mo_token = _shared(client, auth, FOUR_LINES)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, TYPED, "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+
+  async def _crash():
+    for session in list(text_sessions._sessions.values()):
+      session.task.cancel()
+    text_sessions._sessions.clear()
+  client.portal.call(_crash)
+  assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
+                    json={"content": OUTSIDE, "expected_revision": _rev(FOUR_LINES)}).status_code == 200
+
+  assert client.portal.call(text_sessions.recover_unsaved) == 0
+  assert _file(client, auth, project) == OUTSIDE
+  assert _typing_unsaved(project)
+  for row in db.query(models.TextSessionUpdate).all():
+    row.created_at -= timedelta(days=2)
+  db.commit()
+  assert text_sessions.prune_history() == 0  # never held by a checkpoint
+
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  assert _file(client, auth, project) == BOTH
+  assert not _typing_unsaved(project)
+
+
+def test_a_live_checkpoint_refused_as_too_large_hands_editors_to_the_ordinary_editor(live, auth, monkeypatch):
+  from app import project_versions
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_QUIET_S", 60)
+  monkeypatch.setattr(text_sessions, "CHECKPOINT_MAX_S", 60)
+  monkeypatch.setattr(text_sessions, "UNLOAD_IDLE_S", 600)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 30)
+  client = live
+  project, _member, mo_token = _shared(client, auth, FOUR_LINES)
+  with client.websocket_connect(f"/api/projects/{project}/document") as mo:
+    _open(mo, mo_token)
+    _push(mo, 0, TYPED, "mo-1")
+    assert _until(mo, "push-result")["ok"] is True
+    # The outside save is taken in with the typing: together too large.
+    assert client.put(f"/api/projects/{project}/file?path=n.txt", headers=auth,
+                      json={"content": OUTSIDE, "expected_revision": _rev(FOUR_LINES)}).status_code == 200
+    with pytest.raises(WebSocketDisconnect) as closed:
+      while True:
+        mo.receive_text()
+  assert closed.value.code == text_sessions.CLOSE_TOO_LARGE == 4404  # final: no reconnect loop
+  assert (project, "n.txt") not in text_sessions._sessions
+  assert _file(client, auth, project) == OUTSIDE
+  assert _typing_unsaved(project)
+
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  assert client.portal.call(text_sessions.recover_unsaved) == 1
+  assert _file(client, auth, project) == BOTH
+
+
 def test_a_save_from_elsewhere_reaches_open_editors(live, auth):
   client = live
   project, _member, mo_token = _shared(client, auth)

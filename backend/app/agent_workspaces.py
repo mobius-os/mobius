@@ -766,14 +766,19 @@ async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str,
     ws, [o.path for o in outcomes if o.path in removals and o.result in (pm.APPLIED, pm.UNCHANGED)],
     approved, list(sent),
   )
+  # A refused write did not land: it is still made on the older version, so
+  # the next try keeps that base (and the newer lines it never saw).
+  refused = {path for outcome in outcomes if outcome.result == pm.REFUSED
+             for path in (outcome.path, outcome.moved_from, sources.get(outcome.path)) if path}
   if sent:
     # Published: the next write of these files is made on what they hold now.
     taken = _meta_json(ws, "taken.json")
     for path in list(sent) + list(renames):
-      taken.pop(path, None)
+      if path not in refused:
+        taken.pop(path, None)
     _write_meta_json(ws, "taken.json", taken)
-  ws.kept_newer = [outcome.path for outcome in outcomes
-                   if outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale]
+  ws.kept_newer = [outcome.path for outcome in outcomes if outcome.result != pm.REFUSED and (
+    outcome.path in stale or outcome.moved_from in stale or sources.get(outcome.path) in stale)]
   return outcomes
 
 

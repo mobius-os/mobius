@@ -78,6 +78,10 @@ LISTENER_MAX_BYTES = 8 * 1024 * 1024
 CLOSE_BEHIND = 4408
 CLOSE_SESSION_ENDED = 4409
 CLOSE_DELETED = 4410
+# The file can no longer take the session's typing (``_refused``): the
+# editor carries on the ordinary way (``routes.project_documents``
+# ``CLOSE_UNAVAILABLE``), where a save is checked again and refused visibly.
+CLOSE_TOO_LARGE = 4404
 
 
 # -- CodeMirror change sets (UTF-16 positions, "\n" lines) -------------------------
@@ -493,7 +497,9 @@ async def push(session: Session, version: int, updates: list, actor_key: str, di
         return PushResult(False, session.version, refused="client")
     if session.authors and actor_key not in session.authors \
         and time.monotonic() - session.last_change >= TURN_GAP_S:
-      await _checkpoint(session)  # a new turn: the last one is credited to its typist
+      # A new turn: the last one is credited to its typist.
+      if not await _checkpoint(session):  # the file could not take that typing
+        return PushResult(False, session.version, refused="too_large")
       if version != session.version:  # it took an outside change in
         return PushResult(False, session.version)
     if session.line_break != "mixed" and any(
@@ -571,19 +577,22 @@ def _stored_updates(session: Session, after: int) -> list:
 
 # -- checkpoints and outside changes ---------------------------------------------------
 
-async def _checkpoint(session: Session) -> None:
+async def _checkpoint(session: Session) -> bool:
   """Write the session's text through the write path (the caller holds the
   session lock). What the write path combined in comes back as a change.
 
   Settled as a whole, like every lock-held section here that changes both
   the database and the session: a cancelled caller (a closing editor, a
   shutdown) never releases the lock while a step still runs, and never
-  leaves the file written but the session's record of it stale."""
+  leaves the file written but the session's record of it stale.
+
+  False when the write path refused the typing (``_refused``)."""
   if session.authors:
-    await settled.settle(_write_checkpoint(session), what="Writing a co-edited file")
+    return await settled.settle(_write_checkpoint(session), what="Writing a co-edited file")
+  return True
 
 
-async def _write_checkpoint(session: Session) -> None:
+async def _write_checkpoint(session: Session) -> bool:
   from app import project_mutations as pm
   content = to_file(session.text, session.line_break).encode("utf-8")
   actor_key = max(session.authors, key=lambda key: session.authors[key][1])
@@ -597,7 +606,8 @@ async def _write_checkpoint(session: Session) -> None:
     check_author=False,
   )
   if outcome.result == pm.REFUSED:
-    return
+    _refused(session)
+    return False
   await asyncio.to_thread(_publish, session.project_id, outcome)
   if outcome.moved_from:
     await _follow_move(session, outcome.path)
@@ -610,7 +620,7 @@ async def _write_checkpoint(session: Session) -> None:
     # The file is no longer text: its editors go back to the ordinary
     # editor; the typing is in the file's history.
     _fail(session)
-    return
+    return True
   landed, session.line_break = to_session(landed_bytes.decode("utf-8"))
   session.checkpoint_revision = landed_revision
   session.authors, session.dirty_since = {}, None
@@ -619,6 +629,7 @@ async def _write_checkpoint(session: Session) -> None:
   if landed != session.text:
     await _adopt(session, landed)
   await asyncio.to_thread(_save_checkpoint, session)
+  return True
 
 
 def _publish(project_id: str, outcome) -> None:
@@ -768,6 +779,8 @@ async def _tend(session: Session) -> None:
         ):
           async with session.lock:
             await _checkpoint(session)
+          if session.closed:
+            return
         if session.idle_since is not None and now - session.idle_since >= UNLOAD_IDLE_S:
           if await _unload(session):
             return
@@ -847,6 +860,22 @@ async def _gone(session: Session) -> None:
   _drop_key_lock(session.key)
 
 
+def _refused(session: Session) -> None:
+  """The write path refused the session's typing: combined with what the
+  file holds now it is too large. Trying the same combination again would
+  be refused again, so the session ends and its editors carry on the
+  ordinary way (``CLOSE_TOO_LARGE``). The typing stays stored and unwritten
+  (never checkpointed, so never pruned): ``recover_unsaved`` writes it once
+  the file can take it."""
+  log.warning("co-editing session for %s in %s: the file cannot take its typing (too large)",
+              session.path, session.project_id)
+  session.closed = True
+  if _sessions.get(session.key) is session:
+    _sessions.pop(session.key, None)
+  _end_all(session, CLOSE_TOO_LARGE)
+  _drop_key_lock(session.key)
+
+
 def _fail(session: Session) -> None:
   """A session that failed: its editors reconnect (their unconfirmed typing
   stays with them; accepted typing is stored) and get a new session rebuilt
@@ -917,16 +946,18 @@ async def recover_unsaved() -> int:
 
 async def _recover_file(project_id: str, root: Path, path: str) -> bool:
   """Write one file's accepted typing that no session holds, unless a
-  session is open on it now (that session writes it). True when it wrote."""
+  session is open on it now (that session writes it). True when it wrote
+  (or the file already held it); False when it was refused (``_refused``)."""
   key = (project_id, path)
   async with _key_lock(key):
     if key in _sessions:
       return False
     session = await settled.run_settled(_load, project_id, root, path)
     async with session.lock:
-      await _checkpoint(session)
-    if session.checkpoint_version < session.version:
+      written = await _checkpoint(session)
+    if written and session.checkpoint_version < session.version:
       # Only outside changes taken in (already in the file): note them as held.
       await settled.run_settled(_save_checkpoint, session)
   _drop_key_lock(key)
-  return True
+  # Refused: the typing stays unwritten, for a later pass.
+  return written

@@ -217,12 +217,12 @@ def apply_changes(
       # file where both edits alone did not is a clash too (``file_checks``).
       merged = file_checks.combine(change.path, theirs_base, ours, change.content)
       if merged is not None:
+        if merged == ours and not moving and executable == current_executable:
+          plans.append((change, UNCHANGED, None))
+          continue
         # Two individually valid edits can exceed the limit together.
         if len(merged) > project_versions.MAX_VERSION_BYTES:
           plans.append((change, REFUSED, None))
-          continue
-        if merged == ours and not moving and executable == current_executable:
-          plans.append((change, UNCHANGED, None))
           continue
         landed, result = merged, (APPLIED if merged == change.content else MERGED)
       else:

@@ -453,6 +453,31 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def test_a_refused_write_from_an_older_version_never_overwrites_the_newer_edit_when_retried(
+    client, auth, db, monkeypatch):
+  project, mo = _project(client, auth)
+  root = _root(db, project)
+  claude = _ws(db, project, "claude-retry")
+  newer = "ONE by Mo\ntwo\nthree\nfour\nfive\n"
+  assert client.put(f"/api/projects/{project}/file?path=app.py", headers=mo, json={
+    "content": newer, "expected_revision": _rev(FILE), "opened_revision": _rev(FILE),
+  }).status_code == 200
+  _step(claude)  # takes Mo's edit in
+  # Written from the version the agent had before (it never read Mo's): the
+  # two edits fit alone but not together.
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 36)
+  (claude.folder / "app.py").write_text("one\ntwo\nthree\nfour\nFIVE by Claude\n")
+  for _ in range(2):  # the retry is still made on the older version
+    report = _step(claude)
+    assert [o.result for o in report.published] == [pm.REFUSED]
+    assert report.kept_newer == []
+    assert (root / "app.py").read_text() == newer
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  report = _step(claude)
+  assert [o.result for o in report.published] == [pm.MERGED]
+  assert (root / "app.py").read_text() == "ONE by Mo\ntwo\nthree\nfour\nFIVE by Claude\n"
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):
