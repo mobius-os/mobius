@@ -149,7 +149,9 @@ export function artifactVisualKind(artifact) {
 // direct "PDF ready · Open" until the result is opened. A result whose source
 // changed after its build is out of date, whatever its last build did. One
 // whose freshness the server could not verify (`freshness_unknown`: the tree
-// could not be fully fingerprinted) may be out of date; Rebuild settles it.
+// could not be fully fingerprinted) may be out of date even right after a
+// watched build: the warning outranks "ready", while the card still opens the
+// result and offers Rebuild, which settles it.
 // A sidebar row's quiet status: App, Building, Build failed, Not built, or
 // when it was last built ("Built 2h ago" within a week, then a plain date).
 export function artifactRowStatus(artifact, now = Date.now()) {
@@ -172,8 +174,8 @@ export function artifactStatusPill(artifact, { building = false, justBuilt = fal
     case 'building': return { label: 'Building…', variant: 'building' }
     case 'ok':
       if (artifact?.out_of_date) return { label: 'Out of date', variant: 'stale' }
-      if (justBuilt) return { label: `${artifactTypeName(artifact)} ready · Open`, variant: 'ready' }
       if (artifact?.freshness_unknown) return { label: 'May be out of date', variant: 'stale' }
+      if (justBuilt) return { label: `${artifactTypeName(artifact)} ready · Open`, variant: 'ready' }
       return { label: 'Built', variant: 'ok' }
     case 'error': return { label: 'Build failed', variant: 'error' }
     default: return { label: 'Not built', variant: 'idle' }

@@ -132,3 +132,34 @@ def test_an_incomplete_look_refreshes_screens_and_keeps_the_last_baseline(client
   rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
   assert len(rows) == 4
   project_watch.reset_for_tests()
+
+
+def test_a_complete_look_after_an_incomplete_one_tells_screens_once(client, auth, db, monkeypatch):
+  # Results read while the tree could not be scanned say their freshness is
+  # unknown; a scan that works again, with no file edited, must still reach
+  # those screens once, and a recovery that failed to record stays owed.
+  from app import project_builders
+  project_watch.reset_for_tests()
+  project_id = client.post("/api/projects", headers=auth, json={"name": "Recover", "template_id": "blank"}).json()["id"]
+  chat_id = client.post("/api/chats", headers=auth, json={}).json()["id"]
+  assert project_watch.look(project_id, chat_id) is True
+  assert project_watch.look(project_id, chat_id) is False
+
+  with monkeypatch.context() as patch:
+    patch.setattr(project_builders, "source_fingerprint", lambda _root: None)
+    assert project_watch.look(project_id, chat_id) is True
+
+  def fail(*args, **kwargs):
+    raise OSError("write failed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(type(db), "commit", fail)
+    with pytest.raises(OSError, match="write failed"):
+      project_watch.look(project_id, chat_id)
+  assert project_watch.look(project_id, chat_id) is True  # the files match the baseline
+  assert project_watch.look(project_id, chat_id) is False
+
+  db.expire_all()
+  rows = db.query(models.ProjectChange).filter_by(project_id=project_id, kind="agent_edited").all()
+  assert len(rows) == 3
+  project_watch.reset_for_tests()

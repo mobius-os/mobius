@@ -20,9 +20,26 @@ const HELLO_REFUSED = 4401
 // Read again, so that the read that lands starts after what was observed.
 // TanStack would reuse a read already in flight that has no data yet, and
 // that read may have taken its snapshot before the change: it is cancelled
-// and started over instead.
+// and started over instead. Hints that arrive while one of these reads is in
+// flight do not cancel it (a steady stream of them would keep any read from
+// ever landing): they wait for it and then share one more read, which starts
+// after all of them.
+const rereads = new WeakMap()
+
 function readAfter(queryClient, filter) {
-  void queryClient.cancelQueries(filter).then(() => queryClient.invalidateQueries(filter))
+  let running = rereads.get(queryClient)
+  if (!running) rereads.set(queryClient, running = new Map())
+  const key = JSON.stringify([filter.queryKey, !!filter.exact])
+  const current = running.get(key)
+  if (current) { current.again = true; return }
+  const read = { again: false }
+  running.set(key, read)
+  void queryClient.cancelQueries(filter)
+    .then(() => queryClient.invalidateQueries(filter))
+    .finally(() => {
+      running.delete(key)
+      if (read.again) readAfter(queryClient, filter)
+    })
 }
 
 function topicFilters(id, topic) {

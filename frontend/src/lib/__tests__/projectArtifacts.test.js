@@ -66,10 +66,12 @@ test('a built result whose freshness could not be verified says it may be out of
   const unverified = { status: 'ok', has_output: true, freshness_unknown: true, updated_at: '2026-01-01T00:00:00Z' }
   assert.deepEqual(artifactStatusPill(unverified), { label: 'May be out of date', variant: 'stale' })
   assert.deepEqual(artifactRowStatus(unverified), { tone: '', text: 'May be out of date' })
-  // A known change outranks an unknown one; a build this view watched finish is ready.
+  // A known change outranks an unknown one, and an unknown one outranks a
+  // build this view watched finish: the same row reads the same either way.
   assert.equal(artifactStatusPill({ ...unverified, out_of_date: true }).label, 'Out of date')
   assert.equal(artifactRowStatus({ ...unverified, out_of_date: true }).text, 'Out of date')
-  assert.equal(artifactStatusPill({ ...unverified, type_name: 'PDF' }, { justBuilt: true }).label, 'PDF ready · Open')
+  assert.deepEqual(artifactStatusPill({ ...unverified, type_name: 'PDF' }, { justBuilt: true }), { label: 'May be out of date', variant: 'stale' })
+  assert.equal(artifactStatusPill({ ...unverified, type_name: 'PDF', freshness_unknown: false }, { justBuilt: true }).label, 'PDF ready · Open')
   assert.equal(artifactStatusPill({ ...unverified, freshness_unknown: false }).label, 'Built')
 })
 
