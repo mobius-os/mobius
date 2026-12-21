@@ -267,6 +267,15 @@ def _charge_outcome_unknown() -> CreditsUnavailable:
     status=503, code=CHARGE_OUTCOME_UNKNOWN)
 
 
+class KeyRefused(CreditsUnavailable):
+  """The service refused the stored key: reconnect, never a payment outcome."""
+
+  def __init__(self, code: str) -> None:
+    super().__init__(
+      "The credits service refused this installation's key. It may have been revoked.",
+      status=409, code=code or "key_refused")
+
+
 def _call(method: str, path: str, credentials: dict, payload: dict | None = None) -> dict:
   url = f"{credentials['operator_url']}/api/billing/{path}"
   try:
@@ -295,6 +304,10 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     fields = detail if isinstance(detail, dict) else {}
     code = str(fields.get("code") or "")
     if lookup:
+      if response.status_code == 401:
+        # A revoked key reads nothing; the owner reconnects their wallet.
+        # Nothing is settled or released: the same key retries afterwards.
+        raise KeyRefused(code)
       # An absent route is not proof that a legacy charge was never made.
       if response.status_code == 404 and code == "charge_not_found":
         raise CreditsUnavailable("No booking found.", status=404, code="charge_not_found")
@@ -306,9 +319,7 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     # Neither answer is about this Möbius's own request, so neither keeps its
     # status: a 401 here would read as the app's own sign-in expiring.
     if response.status_code == 401:
-      raise CreditsUnavailable(
-        "The credits service refused this installation's key. It may have been revoked.",
-        status=409, code=code or "key_refused")
+      raise KeyRefused(code)
     if response.status_code == 404 and not code:
       raise CreditsUnavailable(
         "That address is not running a credits service.", status=502, code="not_found")
@@ -790,7 +801,7 @@ def _pending_charges():
         db.execute("""CREATE TABLE pending (
           installation TEXT PRIMARY KEY, package TEXT UNIQUE,
           sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL,
-          settled INTEGER NOT NULL DEFAULT 0
+          settled INTEGER NOT NULL DEFAULT 0, service TEXT NOT NULL
         )""")
       yield db
   except (OSError, sqlite3.Error) as error:
@@ -800,12 +811,13 @@ def _pending_charges():
 @dataclass(frozen=True)
 class ChargeReference:
   sent: str
-  pairing: str
+  pairing: str  # the connection (service and key) the charge was sent with
   settled: bool
+  service: str  # that service's ``_authority``; a replacement key keeps it
 
 
 def _reference(db: sqlite3.Connection, installation: str, package: str | None) -> ChargeReference | None:
-  rows = db.execute("SELECT sent, pairing, settled FROM pending WHERE installation = ? OR package = ?",
+  rows = db.execute("SELECT sent, pairing, settled, service FROM pending WHERE installation = ? OR package = ?",
                     (installation, package)).fetchall()
   if not rows:
     return None
@@ -813,14 +825,14 @@ def _reference(db: sqlite3.Connection, installation: str, package: str | None) -
   # blocks checkout, not the owner's entire list. Identify only the
   # local retry's wallet; neither row can supply a receipt here.
   if len(rows) == 2:
-    for sent, pairing, _ in rows:
+    for sent, pairing, *_ in rows:
       if sent == installation:
         raise ChargeHistoryConflict(pairing)
   # An unattributable reference is not evidence of a local retry.
   if len(rows) != 1 or rows[0][0] not in (installation, package):
     raise _charge_outcome_unknown()
-  sent, pairing, settled = rows[0]
-  return ChargeReference(sent, pairing, bool(settled))
+  sent, pairing, settled, service = rows[0]
+  return ChargeReference(sent, pairing, bool(settled), service)
 
 
 class ChargeHistoryConflict(CreditsUnavailable):
@@ -834,7 +846,7 @@ class ChargeHistoryConflict(CreditsUnavailable):
 
 def charge_reference(installation: str, package: str | None,
                      previous: tuple[str, ...] = (), *, associate: bool = True) -> ChargeReference | None:
-  """Remember scoped hashes and the wallet fingerprint, not consent or receipts."""
+  """Remember scoped hashes, the wallet fingerprint and service, not consent or receipts."""
   with _pending_charges() as db:
     for old in previous:
       # An earlier installation may never have retried after adoption.
@@ -884,7 +896,7 @@ def _booking_wallet(package: str | None, pairing: str | None):
 def reserve_charge(installation: str, package: str | None, sent: str, pairing: str, *,
                    expected: ChargeReference | None) -> None:
   """Commit the exact destination before dispatch, rechecking after any quote."""
-  _payment_credentials(pairing)
+  service = _authority(_payment_credentials(pairing))
   with _pending_charges() as db:
     # A Pay may predate another wallet's lookup. Check inside the same
     # transaction as the journal read so a completed discovery is visible.
@@ -899,7 +911,8 @@ def reserve_charge(installation: str, package: str | None, sent: str, pairing: s
     if reference != expected:
       raise _charge_outcome_unknown()
     if reference is None:
-      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 0)", (installation, package, sent, pairing))
+      db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 0, ?)",
+                 (installation, package, sent, pairing, service))
     elif (reference.sent, reference.pairing) == (sent, pairing) and not reference.settled:
       db.execute("UPDATE pending SET retried = 1 WHERE sent = ?", (sent,))
     else:
@@ -907,7 +920,7 @@ def reserve_charge(installation: str, package: str | None, sent: str, pairing: s
 
 
 def settle_charge(sent: str, pairing: str, *, refused: bool = False,
-                  package_keys: tuple[str, str] | None = None) -> None:
+                  package_keys: tuple[str, str] | None = None, service: str = "") -> None:
   with _pending_charges() as db:
     if refused:
       # Refusing a retry cannot disprove an earlier charge.
@@ -920,8 +933,8 @@ def settle_charge(sent: str, pairing: str, *, refused: bool = False,
       package, installation = package_keys
       existing = _reference(db, installation, package)
       if not existing:
-        db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 1)",
-                   (installation, package, sent, pairing))
+        db.execute("INSERT INTO pending VALUES (?, ?, ?, ?, 0, 1, ?)",
+                   (installation, package, sent, pairing, service))
         return
       if existing.sent != sent or existing.pairing != pairing:
         raise _charge_outcome_unknown()
@@ -937,37 +950,75 @@ def _has_booking(credentials: dict, key: str) -> bool:
   except CreditsUnavailable as error:
     if error.code == "charge_not_found":
       return False
+    if isinstance(error, KeyRefused):
+      raise
     raise _charge_outcome_unknown() from error
   return True
 
 
 def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
-                  read_only: bool, reference: ChargeReference | None) -> tuple[dict | None, str]:
+                  read_only: bool, reference: ChargeReference | None,
+                  replayable: bool = False) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
 
   A pending dispatch identifies the one reference that can settle it.
   Otherwise prefer the package, then this installation, never another's.
   A legacy row number can only block a purchase, not establish ownership.
+
+  A recorded dispatch belongs to the wallet it was sent to, not to the key
+  that reached it: after the owner reconnects with a replacement key, the
+  wallet is asked for the recorded booking. The service searches only the
+  caller's own account, so a booking it holds under the exact key sent is its
+  proof that this connection reaches that payment. Nothing is ever sent to
+  charge on another connection; without that proof it stays ``pairing_changed``.
+
+  ``replayable`` is a handle checkout whose key is the one Möbius sent before
+  booking lookup existed (a package's). A wallet without the lookup route
+  still replays any earlier charge under that key when it is sent again, so
+  such a wallet may quote it as before. Any other checkout needs the lookup.
   """
+  journal = reference.pairing if reference else None
+
   def remember(key: str) -> None:
     if reference and reference.settled:
       return
     if len(keys) > 1:
-      settle_charge(key, credentials["pairing"], package_keys=(keys[0], keys[1]))
+      settle_charge(key, journal or credentials["pairing"], package_keys=(keys[0], keys[1]),
+                    service=_authority(credentials))
     elif reference:
-      settle_charge(key, credentials["pairing"])
+      settle_charge(key, journal)
 
   package = keys[0] if len(keys) > 1 and not reference else None
-  with _booking_wallet(package, pairing) as credentials:
-    for key in (reference.sent,) if reference else keys:
+  with _booking_wallet(package, None if reference else pairing) as credentials:
+    replaced = reference is not None and credentials["pairing"] != reference.pairing
+    if replaced and _authority(credentials) != reference.service:
+      # Another service never holds this dispatch; it is not asked.
+      raise _sent_elsewhere()
+    for index, key in enumerate((reference.sent,) if reference else keys):
       try:
         booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
-                               read_only=read_only)
-      except BookingRefusal:
+                               read_only=read_only or replaced)
+      except BookingRefusal as refusal:
         # A verified booking can rule out reuse without paying this call.
         remember(key)
+        refusal.pairing = journal or refusal.pairing
         raise
+      except LookupUnavailable:
+        if index:
+          raise  # One key was answered: the route exists, this answer is unknown.
+        if replayable and (reference is None or (not reference.settled and reference.sent == keys[0])):
+          # The same key resent to the same wallet replays, never charges twice.
+          return None, credentials["pairing"]
+        if reference is None:
+          raise CreditsUnavailable(
+            "This credits service can't check for an earlier payment yet, so this app can't pay "
+            "until the service is updated. Nothing was charged.",
+            status=409, code="credits_service_outdated") from None
+        raise
+      if replaced and booked is None:
+        # No proof this connection reaches the recorded payment's wallet.
+        raise _sent_elsewhere()
       if reference:
         if reference.settled and booked is None:
           raise _charge_outcome_unknown()
@@ -979,12 +1030,31 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
             raise _charge_outcome_unknown()
       if booked is not None:
         remember(key)
-        return booked, credentials["pairing"]
+        return booked, journal or credentials["pairing"]
   if any(_has_booking(credentials, old) for old in legacy_keys):
     raise CreditsUnavailable(
       "This payment cannot be attributed to this installation. Check the wallet before continuing.",
       status=409, code="legacy_payment_unverified")
   return None, credentials["pairing"]
+
+
+def _sent_elsewhere() -> CreditsUnavailable:
+  return CreditsUnavailable("The credits connection changed since this payment was sent.",
+                            status=409, code=CHARGE_PAIRING_CHANGED)
+
+
+def reconnected(reference: ChargeReference | None) -> bool:
+  """Whether a recorded dispatch's connection has since been replaced."""
+  credentials = load_credentials()
+  return bool(reference and credentials and credentials["pairing"] != reference.pairing)
+
+
+class LookupUnavailable(CreditsUnavailable):
+  """The wallet has no booking lookup: whether a payment was booked is unknown."""
+
+  def __init__(self) -> None:
+    reason = _charge_outcome_unknown()
+    super().__init__(reason.message, status=reason.status, code=reason.code)
 
 
 class BookingRefusal(CreditsUnavailable):
@@ -1008,7 +1078,7 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
       # A pre-cutover handle retry can never initiate a new payment.
       if read_only:
         return None
-      raise _charge_outcome_unknown() from error
+      raise LookupUnavailable() from error
     raise
 
   def field(name: str, pattern: re.Pattern[str]) -> str:

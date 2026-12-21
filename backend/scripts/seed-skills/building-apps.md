@@ -1327,8 +1327,11 @@ a matching paid call can return its receipt without a new Pay prompt,
 including when you pay by handle. If an old
 charge cannot be attributed to this installation (`legacy_payment_unverified`),
 stop and tell the owner to check the wallet. Do not retry under a new key or
-deliver paid work. A wallet without booking lookup cannot clear a new
-payment, even for a packaged app or a payment by handle. An overlapping
+deliver paid work. A credits service too old to look up bookings answers
+409 `credits_service_outdated` (nothing was asked or charged) unless a
+packaged app pays by handle. After the owner reconnects their wallet, keep
+retrying the same key: a recorded payment returns its receipt, and 409
+`pairing_changed` means it is not in the connected wallet. An overlapping
 retry may also answer 503 `charge_outcome_unknown`: keep the same key.
 For both handle and listing payments, a replay of a fully or partly
 refunded charge answers 409 `charge_reversed`. Do not deliver paid work.

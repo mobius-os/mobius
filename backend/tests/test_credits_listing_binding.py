@@ -220,6 +220,13 @@ def _booked_key(app):
   return credits_client.app_scoped_key(f"install:{app.install_id}", CHARGE["idempotency_key"])
 
 
+def _only_read_back(service, key, wallet_key):
+  """Every call was a read of the sent booking, made with ``wallet_key``."""
+  return bool(service.calls) and all(
+    c["method"] == "GET" and c["url"].endswith(f"/api/billing/v2/charges/by-key/{key}")
+    and c["headers"]["Authorization"] == f"Bearer {wallet_key}" for c in service.calls)
+
+
 def _booking(**fields):
   """The service's by-key answer: the replayed charge, the call it paid for,
   and how much of it still stands."""
@@ -435,7 +442,9 @@ def test_changed_ceiling_cannot_move_a_retry_to_another_wallet(client, auth, db,
   changed = {**CHARGE, "max_price_micro": 499_999}
   retry = client.post("/api/identity/credits/charges", json=changed, headers=headers)
   assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
-  assert not bound.calls and not credits_confirmations.waiting(app.install_id)
+  # The wallet is only asked for the sent booking; nothing is quoted or resent.
+  assert _only_read_back(bound, _booked_key(app), "mbc_another_key")
+  assert not credits_confirmations.waiting(app.install_id)
 
 
 def test_changed_ceiling_does_not_override_a_decline(client, auth, db, bound):
@@ -1199,7 +1208,8 @@ def test_a_disconnected_retry_keeps_the_wallet_after_a_lost_answer(client, auth,
   bound.calls.clear()  # Exclude the balance check made by pair() itself.
   retry = client.post(path, json=CHARGE, headers=headers)
   assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
-  assert not bound.calls and not credits_confirmations.waiting(app.install_id)
+  assert _only_read_back(bound, _booked_key(app), "mbc_another_key")
+  assert not credits_confirmations.waiting(app.install_id)
 
 
 @pytest.mark.parametrize("packaged", [False, True])
@@ -1235,7 +1245,8 @@ def test_handle_replay_checks_for_refunds(client, auth, db, paired, packaged, st
 @pytest.mark.parametrize("booking, status, code", [
   (_booking(), 200, None),
   (_booking(action="other"), 409, "idempotency_conflict"),
-  ((404, {"detail": "Not Found"}), 503, "charge_outcome_unknown"),
+  # A wallet without booking lookup can't rule out this app's older key.
+  ((404, {"detail": "Not Found"}), 409, "credits_service_outdated"),
   (httpx.ReadTimeout("no answer"), 503, "charge_outcome_unknown"),
 ])
 def test_local_handle_retry_checks_its_own_booking_before_prices(
@@ -1412,7 +1423,8 @@ def test_refused_retry_cannot_release_an_unresolved_wallet(
   bound.calls.clear()
   retry = client.post(path, json=body, headers=headers)
   assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
-  assert not bound.calls and not credits_confirmations.waiting(app.install_id)
+  assert _only_read_back(bound, _booked_key(app), "mbc_another_key")
+  assert not credits_confirmations.waiting(app.install_id)
 
 
 @pytest.mark.parametrize("listing", [False, True])
@@ -2631,3 +2643,190 @@ def test_public_prices_protect_wallet_figures(client, auth, db, bound, monkeypat
   result = client.get(path, headers=_as(db, manager, "private"))
   assert result.status_code == (409 if refusal else 200)
   assert all(key not in result.text for key in private)
+
+
+# --- Reconnecting the same wallet, and a wallet without booking lookup -----------
+
+
+REVOKED = {"detail": {"code": "invalid_api_key", "message": "Invalid API key."}}
+
+
+def _checkout(db, bound, monkeypatch, kind):
+  """A local app paying a listing, or a packaged app paying a handle."""
+  listing = kind == "local listing"
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  if not listing:
+    app.package_id = "pkg-payer"
+    db.commit()
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  return app, CHARGE if listing else NO_LISTING, "v2/charges" if listing else "charges"
+
+
+def _sent(client, auth, db, bound, app, body, post, *, settled):
+  """The owner pays and the charge leaves; its answer never reaches the app."""
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers, body)
+  bound.answers[post] = (200, {"charge_id": CHARGE_ID, "listing_id": LISTING, "amount_micro": 400_000,
+                               "replayed": False}) if settled else httpx.ReadTimeout("no answer")
+  first = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert first.status_code == (200 if settled else 503), first.text
+  [sent] = _calls(bound, post)
+  return sent["json"]["idempotency_key"]
+
+
+@pytest.mark.parametrize("kind", ["local listing", "packaged handle"])
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_replacement_key_on_the_same_wallet_recovers_the_recorded_payment(
+  client, auth, db, bound, monkeypatch, kind, settled, restart,
+):
+  app, body, post = _checkout(db, bound, monkeypatch, kind)
+  key = _sent(client, auth, db, bound, app, body, post, settled=settled)
+  if restart:
+    credits_confirmations.clear()
+  # The old key is revoked and the owner reconnects the same wallet.
+  bound.refused_keys["mbc_example_key"] = REVOKED
+  credits_client.pair(SERVICE_URL, "mbc_replacement_key")
+  bound.answers[f"v2/charges/by-key/{key}"] = _booking()
+  for _ in range(2):  # Recovered once, and still on a later retry.
+    bound.calls.clear()
+    retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["charge_id"] == CHARGE_ID and retry.json()["replayed"] is True
+    assert _only_read_back(bound, key, "mbc_replacement_key")
+    assert not credits_confirmations.waiting(app.install_id)
+  # The recorded payment is settled on that wallet; the same key never pays again.
+  reference = credits_client.charge_reference(
+    credits_client.app_scoped_key(f"install:{app.install_id}", body["idempotency_key"]),
+    key if app.package_id else None)
+  assert reference.sent == key and reference.settled
+
+
+@pytest.mark.parametrize("kind", ["local listing", "packaged handle"])
+@pytest.mark.parametrize("settled", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_replacement_key_never_resends_a_payment_its_wallet_does_not_hold(
+  client, auth, db, bound, monkeypatch, kind, settled, restart,
+):
+  app, body, post = _checkout(db, bound, monkeypatch, kind)
+  key = _sent(client, auth, db, bound, app, body, post, settled=settled)
+  if restart:
+    credits_confirmations.clear()
+  # Another wallet of this service: the booking isn't there.
+  credits_client.pair(SERVICE_URL, "mbc_other_wallet_key")
+  for _ in range(2):
+    bound.calls.clear()
+    retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+    assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+    assert _only_read_back(bound, key, "mbc_other_wallet_key")
+    assert not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("kind", ["local listing", "packaged handle"])
+def test_another_service_is_never_asked_for_a_recorded_payment(
+  client, auth, db, bound, monkeypatch, kind,
+):
+  app, body, post = _checkout(db, bound, monkeypatch, kind)
+  key = _sent(client, auth, db, bound, app, body, post, settled=False)
+  credits_confirmations.clear()
+  credits_client.pair("https://credits.example", "mbc_other_key")
+  bound.answers[f"v2/charges/by-key/{key}"] = _booking()
+  bound.calls.clear()
+  retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+  assert not bound.calls
+
+
+@pytest.mark.parametrize("kind", ["local listing", "packaged handle"])
+def test_an_unused_pay_stays_with_the_connection_it_was_shown_under(
+  client, auth, db, bound, monkeypatch, kind,
+):
+  app, body, post = _checkout(db, bound, monkeypatch, kind)
+  _ask_and_pay(client, auth, app, _as(db, app, "private"), body)
+  credits_client.pair(SERVICE_URL, "mbc_replacement_key")
+  retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
+  assert not _calls(bound, post)
+
+
+@pytest.mark.parametrize("kind", ["local listing", "packaged handle"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_a_revoked_key_asks_to_reconnect_and_keeps_the_payment_pending(
+  client, auth, db, bound, monkeypatch, kind, pending,
+):
+  app, body, post = _checkout(db, bound, monkeypatch, kind)
+  key = _sent(client, auth, db, bound, app, body, post, settled=False) if pending else None
+  credits_confirmations.clear()
+  bound.refused_keys["mbc_example_key"] = REVOKED
+  bound.calls.clear()
+  refused = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "invalid_api_key"
+  assert not _calls(bound, post) and not credits_confirmations.waiting(app.install_id)
+  if pending:
+    # Reconnecting recovers the same payment under the same key.
+    credits_client.pair(SERVICE_URL, "mbc_replacement_key")
+    bound.answers[f"v2/charges/by-key/{key}"] = _booking()
+    retry = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+    assert retry.status_code == 200 and retry.json()["charge_id"] == CHARGE_ID
+
+
+def _without_booking_lookup(monkeypatch, service):
+  """A credits service released before ``v2/charges/by-key`` existed."""
+  def older(method, url, **kwargs):
+    if "/api/billing/v2/" in url:
+      service.calls.append({"method": method, "url": url, "json": kwargs.get("json"),
+                            "headers": kwargs.get("headers")})
+      return httpx.Response(404, json={"detail": "Not Found"}, request=httpx.Request(method, url))
+    return service(method, url, **kwargs)
+  monkeypatch.setattr(credits_client.httpx, "request", older)
+
+
+def test_a_package_pays_by_handle_on_a_wallet_without_booking_lookup(
+  client, auth, db, paired, monkeypatch,
+):
+  app = _payer(db, "payer", grants=("ana/prompts",))
+  app.package_id = "pkg-payer"
+  db.commit()
+  paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  _without_booking_lookup(monkeypatch, paired)
+  headers = _as(db, app, "private")
+  package_key = credits_client.app_scoped_key("package:pkg-payer", NO_LISTING["idempotency_key"])
+  # The key every earlier Möbius sent: the wallet replays it rather than charge twice.
+  _ask_and_pay(client, auth, app, headers, NO_LISTING)
+  paired.answers["charges"] = httpx.ReadTimeout("no answer")
+  lost = client.post("/api/identity/credits/charges", json=NO_LISTING, headers=headers)
+  assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
+  # After a restart the owner is asked again, and only that key is resent.
+  credits_confirmations.clear()
+  question = _ask_and_pay(client, auth, app, headers, NO_LISTING)
+  assert question["retrying"] is True
+  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False})
+  paid = client.post("/api/identity/credits/charges", json=NO_LISTING, headers=headers)
+  assert paid.status_code == 200 and paid.json()["charge_id"] == CHARGE_ID
+  assert [c["json"]["idempotency_key"] for c in _calls(paired, "charges")] == [package_key] * 2
+
+
+@pytest.mark.parametrize("listing, packaged", [(False, False), (True, False), (True, True)])
+def test_a_wallet_without_booking_lookup_refuses_a_key_it_cannot_check(
+  client, auth, db, bound, monkeypatch, listing, packaged,
+):
+  # A local app's key changed in this release, and listing Pay needs the new
+  # service: an older booking can't be ruled out, so nothing is asked or charged.
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  _without_booking_lookup(monkeypatch, bound)
+  bound.calls.clear()
+  refused = client.post("/api/identity/credits/charges", json=CHARGE if listing else NO_LISTING,
+                        headers=_as(db, app, "private"))
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["code"] == "credits_service_outdated"
+  assert not credits_confirmations.waiting(app.install_id)
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")

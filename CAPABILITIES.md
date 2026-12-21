@@ -125,9 +125,15 @@ installation's decision. A charge still in progress at confirmation expiry
 or a quote overtaken by a charge can return 503 `charge_outcome_unknown`:
 retry with the same key. Disconnecting credits does not release a held
 confirmation for use with another wallet.
-Before sending a payment, Möbius saves the scoped key and wallet fingerprint,
-not consent or credentials. If the result is uncertain, retries stay on that
+Before sending a payment, Möbius saves the scoped key, wallet fingerprint and
+service, not consent or credentials. If the result is uncertain, retries stay on that
 wallet and key even after a restart, package assignment, or a refused retry.
+After the owner reconnects the same service with a replacement key, a retry
+asks the wallet for the recorded booking under the sent key: a booking there
+returns its receipt (the service searches only its caller's own account), and
+none returns 409 `pairing_changed`. Nothing is resent on a new connection, and
+another service is never asked. An unused Pay stays with the connection it was
+shown under.
 For an unresolved attempt, a changed limit or expired confirmation may
 require Pay again on a booking miss; this never authorizes switching payment references.
 Assignment records the package and installation IDs together, even if the
@@ -163,8 +169,13 @@ the package in the same transaction, even without an intervening payment.
 Numbers lost to a purge before this upgrade cannot be reconstructed.
 This check precedes a missing-listing or changed-price refusal. A numeric match returns
 409 `legacy_payment_unverified`, gives no receipt and starts no second payment:
-stop and check the wallet, do not rotate the key. If the lookup is unavailable
-(including an older service without it), the outcome remains unknown. Missing
+stop and check the wallet, do not rotate the key. A lookup that cannot answer
+leaves the outcome unknown. A credits service released before booking lookup
+answers a packaged app's handle checkout as before: it is asked to Pay and the
+package key the service already replays is sent. A local app's key or a listing
+payment on such a service refuses with 409 `credits_service_outdated` before any
+question, nothing charged. A revoked key reading a booking answers 409
+`key_refused` or `invalid_api_key` and leaves the payment pending under its key. Missing
 installation identity refuses checkout with 503 `installation_unavailable`.
 An upstream 5xx,
 transport failure or unreadable receipt on `/charges` answers 503
