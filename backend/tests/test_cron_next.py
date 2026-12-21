@@ -204,6 +204,18 @@ def test_a_start_inside_another_years_repeated_hour_does_not_count():
   assert next_fire(schedule, utc(2026, 10, 25, 1, 40), belgrade, last_year) == utc(2026, 10, 26, 1, 45)
 
 
+def test_repeated_hour_runs_counts_the_second_pass_whatever_the_start():
+  # For a daemon whose start is unknown to the caller (one already replaced).
+  schedule = parse_cron_expression("45 2 * * *")
+  belgrade = ZoneInfo("Europe/Belgrade")
+  after = utc(2026, 10, 25, 1, 40)
+  for started in (None, utc(2026, 10, 18, 9, 0)):
+    assert next_fire(schedule, after, belgrade, started) == utc(2026, 10, 26, 1, 45)
+    assert next_fire(
+      schedule, after, belgrade, started, repeated_hour_runs=True,
+    ) == utc(2026, 10, 25, 1, 45)
+
+
 def test_a_chatham_daemon_started_in_the_repeated_hour_runs_the_second_0250():
   # Chatham repeats 02:45-03:45 from 14:00 UTC; a start at 14:01 is inside.
   chatham = ZoneInfo("Pacific/Chatham")

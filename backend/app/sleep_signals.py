@@ -288,7 +288,17 @@ def _fired_between(line: cron_next.CronLine, since: datetime | None, now: dateti
   if since is None:
     return False
   fire_at = line.next_fire(since)
-  return fire_at is not None and fire_at <= now
+  if fire_at is not None and fire_at <= now:
+    return True
+  started = line.cron_started
+  if started is None or started <= since:
+    return False
+  # Cron was started or replaced between the looks. The running daemon's start
+  # says nothing about what its predecessor ran, and that one's start is
+  # unknown: it may have started in a repeated hour and run a fixed-time line
+  # there. Count such a run before the current daemon took over.
+  earlier = line.next_fire(since, repeated_hour_runs=True)
+  return earlier is not None and earlier <= min(started, now)
 
 
 def _soonest_cron(lines: list[cron_next.CronLine], now: datetime) -> DueItem | None:

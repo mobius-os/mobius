@@ -151,7 +151,7 @@ def _field_value(text: str, spec: _FieldSpec) -> int:
 
 def next_fire(
   schedule: CronSchedule, after: datetime, zone: tzinfo = UTC,
-  cron_started: datetime | None = None,
+  cron_started: datetime | None = None, *, repeated_hour_runs: bool = False,
 ) -> datetime | None:
   """The first matching minute strictly after ``after``, in UTC.
 
@@ -162,7 +162,8 @@ def next_fire(
   due again in the repeated span, as a daemon that saw the clock go back does
   not rerun it there. A daemon started inside that span (``cron_started``)
   never saw it, so it runs the line as usual; an unknown start is taken to be
-  before the change. When the clock jumps forward, the daemon runs skipped
+  before the change. ``repeated_hour_runs`` counts the second pass anyway, for a
+  daemon whose start cannot be known. When the clock jumps forward, the daemon runs skipped
   fixed-time jobs at the jump and this estimate does not: it is a due-time
   estimate, not a runner.
   """
@@ -184,8 +185,8 @@ def next_fire(
         moment += _MINUTE
     elif local.minute not in schedule.minutes:
       moment += _MINUTE
-    elif schedule.fixed_time and local.fold and not _started_in_this_fold(
-      cron_started, moment, local, zone,
+    elif schedule.fixed_time and local.fold and not repeated_hour_runs and not (
+      _started_in_this_fold(cron_started, moment, local, zone)
     ):
       # The second pass of a repeated wall time: Debian cron runs only the
       # wildcard jobs there, because the fixed-time ones already ran.
@@ -260,13 +261,19 @@ class CronLine:
   # When the cron daemon started, if known; see ``next_fire``.
   cron_started: datetime | None = None
 
-  def next_fire(self, after: datetime) -> datetime | None:
-    """Next due instant after ``after``; ``None`` for ``@reboot`` and a bad line."""
+  def next_fire(self, after: datetime, *, repeated_hour_runs: bool = False) -> datetime | None:
+    """Next due instant after ``after``; ``None`` for ``@reboot`` and a bad line.
+
+    ``repeated_hour_runs``: see ``next_fire``; it ignores ``cron_started``.
+    """
     if self.wall_clock is not None:
       tz_name, zone_cron = self.wall_clock
       return next_wall_clock_fire(zone_cron, tz_name, after)
     if self.schedule is not None:
-      return next_fire(self.schedule, after, self.zone, self.cron_started)
+      return next_fire(
+        self.schedule, after, self.zone, self.cron_started,
+        repeated_hour_runs=repeated_hour_runs,
+      )
     return None
 
 

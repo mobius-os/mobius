@@ -249,6 +249,31 @@ def test_a_daemon_started_after_the_clock_went_back_still_runs_a_fixed_time_job(
   assert sample.raw.busy == (("scheduled job ran since the last check: scripts/backup.sh",) if ran else ())
 
 
+# Belgrade's repeated 02:59 is 01:59 UTC. The look-back owes the run to
+# whichever daemon was running at the time, not to the one running now.
+@pytest.mark.parametrize(("line", "since", "cron_started", "now", "ran"), [
+  # Cron (started at 01:01 UTC, inside the repeated hour) ran 02:59 at 01:59
+  # UTC and was replaced just after 02:00 UTC: the replacement's start does
+  # not show that no run happened.
+  ("59 2", (1, 58, 59), (2, 0, 30), (2, 1), True),
+  # The same daemon, running since the day before, saw the clock go back.
+  ("59 2", (1, 58, 59), None, (2, 1), False),
+  # Replaced before the change: the replacement saw it and skipped 01:30 UTC.
+  ("30 2", (0, 50), (0, 55), (2, 5), False),
+])
+def test_a_cron_replaced_between_looks_does_not_hide_a_run_of_its_predecessor(
+  monkeypatch, line, since, cron_started, now, ran,
+):
+  monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "Europe/Belgrade")
+  def at(parts):
+    return datetime(2026, 10, 25, *parts, tzinfo=UTC)
+  started = at(cron_started) if cron_started else datetime(2026, 10, 24, 9, 0, tzinfo=UTC)
+
+  sample = sleep_signals._cron_reading(f"{line} * * * /scripts/backup.sh\n", at(now), at(since), started)
+
+  assert sample.raw.busy == (("scheduled job ran since the last check: scripts/backup.sh",) if ran else ())
+
+
 def test_the_whole_look_uses_the_cron_daemons_start(isolated_instance, monkeypatch):
   monkeypatch.setattr(sleep_signals.cron_tz, "server_timezone_name", lambda: "Europe/Belgrade")
   monkeypatch.setattr(
