@@ -1752,6 +1752,10 @@ export default function ChatView({
         pendingQueue.hydrateFromTranscript(
           data.pending_messages || [], data.messages || [], data.pending_revision,
         )
+      } else {
+        // The transcript was merged above, so every owner row it proves
+        // committed must leave the queue/steer surfaces in this same commit.
+        pendingQueue.completeFromTranscript(data.messages || [])
       }
       const runtime = {
         running: !!data.running,
@@ -1783,6 +1787,7 @@ export default function ChatView({
     applyOwnerProjection,
     commitMessages,
     pendingQueue.hydrateFromTranscript,
+    pendingQueue.completeFromTranscript,
     embedded,
     queryClient,
     reconcileFailedSendOutbox,
