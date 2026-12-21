@@ -707,6 +707,71 @@ async def test_delayed_usage_response_does_not_trigger_a_probe_loop(monkeypatch,
   assert len(calls) == 1
 
 
+# Account facts only: without utilization, extra usage adds no gauge window.
+_LAGGING_CLAUDE_ACCOUNT = {
+  "extra_usage": {"is_enabled": True},
+  "cedar_ember": {
+    "eligible": True,
+    "next_grant_id": "grant-next",
+    "grants": [{"id": "grant-next", "resets_left": 1, "usable_now": True}],
+  },
+}
+
+
+@pytest.mark.asyncio
+async def test_lagging_usage_window_drops_only_that_window(monkeypatch, tmp_path):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return provider_usage.normalize_claude_usage({
+      "five_hour": {"utilization": 99, "resets_at": "2020-01-01T00:00:00Z"},
+      "seven_day": {"utilization": 40, "resets_at": "2099-01-01T00:00:00Z"},
+      **_LAGGING_CLAUDE_ACCOUNT,
+    })
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(3):
+    result = await provider_usage.read_provider_usage("claude", str(tmp_path))
+    assert result["state"] == "ready"
+    assert [window["label"] for window in result["windows"]] == ["Weekly"]
+    assert result["extra_usage"]["enabled"] is True
+    assert result["reset_credits"]["next_credit_id"] == "grant-next"
+  assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force_refresh", [False, True])
+async def test_lagging_usage_windows_keep_account_controls(
+  monkeypatch, tmp_path, force_refresh,
+):
+  from app import provider_usage
+
+  calls = []
+
+  async def probe(*args):
+    calls.append(1)
+    return provider_usage.normalize_claude_usage({
+      "five_hour": {"utilization": 99, "resets_at": "2020-01-01T00:00:00Z"},
+      **_LAGGING_CLAUDE_ACCOUNT,
+    })
+
+  monkeypatch.setattr(provider_usage, "_provider_snapshot", probe)
+  for _ in range(2):
+    result = await provider_usage.read_provider_usage(
+      "claude", str(tmp_path), force_refresh=force_refresh,
+    )
+    assert result["state"] == "unavailable"
+    assert result["windows"] == []
+    # The extra-usage toggle's preflight and readback depend on these.
+    assert result["extra_usage"]["manageable"] is True
+    assert result["extra_usage"]["enabled"] is True
+    assert result["reset_credits"]["next_credit_id"] == "grant-next"
+  assert len(calls) == (2 if force_refresh else 1)
+
+
 def test_settings_provider_usage_endpoint(client, auth, monkeypatch):
   from app import provider_usage
 

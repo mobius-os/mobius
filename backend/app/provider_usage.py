@@ -1271,15 +1271,38 @@ def _snapshot_resets_are_current(
 ) -> bool:
   """Never carry an observation across a provider allowance reset."""
   current = now or datetime.now(UTC)
-  for window in snapshot.get("windows", []):
-    if not isinstance(window, dict):
-      continue
-    normalized = _reset_iso(window.get("resets_at"))
-    if normalized is None:
-      continue
-    if datetime.fromisoformat(normalized) <= current:
-      return False
-  return True
+  return not any(
+    _window_has_reset(window, current)
+    for window in snapshot.get("windows", [])
+  )
+
+
+def _window_has_reset(window: Any, current: datetime) -> bool:
+  if not isinstance(window, dict):
+    return False
+  normalized = _reset_iso(window.get("resets_at"))
+  return normalized is not None and datetime.fromisoformat(normalized) <= current
+
+
+def _without_past_reset_windows(snapshot: dict[str, Any]) -> dict[str, Any]:
+  """Drop windows a lagging provider still reports from before their reset.
+
+  Only those rows are stale. The other windows and the account facts in the
+  same response (extra usage, reset offers) are current and kept, even when
+  no window survives and the reading is no longer a ready gauge.
+  """
+  current = datetime.now(UTC)
+  windows = [
+    window for window in snapshot.get("windows", [])
+    if not _window_has_reset(window, current)
+  ]
+  if len(windows) == len(snapshot.get("windows", [])):
+    return snapshot
+  return {
+    **snapshot,
+    "state": "ready" if windows else "unavailable",
+    "windows": windows,
+  }
 
 
 async def _provider_snapshot(provider_id: str, data_dir: str) -> dict[str, Any]:
@@ -1394,10 +1417,10 @@ async def read_provider_usage(
       return _unavailable(_configured_plan_label(provider_id, data_dir))
 
     now = time.monotonic()
-    if snapshot.get("state") == "ready" and not _snapshot_resets_are_current(snapshot):
-      # A lagging provider may still return the old window. Hold a miss
-      # rather than immediately triggering another request on every poll.
-      snapshot = _unavailable(snapshot.get("plan_label"))
+    if snapshot.get("state") == "ready":
+      # A lagging provider may still return a window past its reset. Hold
+      # what remains rather than triggering another request on every poll.
+      snapshot = _without_past_reset_windows(snapshot)
     if snapshot.get("state") == "ready":
       ready = copy.deepcopy(snapshot)
       ready["observed_at"] = datetime.now(UTC).isoformat()
