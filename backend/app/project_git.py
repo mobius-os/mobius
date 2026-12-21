@@ -851,10 +851,15 @@ def _status_name(code: str) -> str:
 
 
 def _branch_and_head(context: _GitContext) -> tuple[str | None, str | None]:
-  code, output, _truncated = _run_git(
-    context.repo, "symbolic-ref", "--quiet", "--short", "HEAD", limit=512,
+  # --short can return "heads/main" for the branch "main" when a tag
+  # shares its name. Branch configuration uses the literal local name.
+  code, output, truncated = _run_git(
+    context.repo, "symbolic-ref", "--quiet", "HEAD", limit=4096,
   )
-  branch = output.decode("utf-8", "replace").strip() if code == 0 else None
+  ref = output.decode("utf-8", "replace").rstrip("\n")
+  branch = None
+  if code == 0 and not truncated and ref.startswith("refs/heads/"):
+    branch = ref.removeprefix("refs/heads/")
   code, output, _truncated = _run_git(
     context.repo, "rev-parse", "--short=8", "HEAD", limit=512,
   )
@@ -894,6 +899,8 @@ def project_status(
       "counts": {},
       "truncated": truncated,
     }
+  # Tracked totals come from numstat, but new files require a status entry.
+  incomplete_untracked = truncated
   changes = []
   counts: dict[str, int] = {}
   records = output.split(b"\0")
@@ -917,9 +924,13 @@ def project_status(
       })
     else:
       truncated = True
+      if status == "untracked":
+        incomplete_untracked = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
   line_stats = _status_line_stats(context, changes, visibility=visibility)
+  if incomplete_untracked:
+    line_stats["truncated"] = True
   return {
     "line_stats": line_stats,
     "available": True,
@@ -963,10 +974,12 @@ def _untracked_diff(
       "patch": "",
       "truncated": truncated,
     }
-  count = 0 if not text else len(text.splitlines())
+  # Git counts LF-delimited lines. Other separators are file content.
+  lines = text.removesuffix("\n").split("\n") if text else []
+  count = len(lines)
   return {
     "status": status,
-    "patch_lines": text.splitlines(),
+    "patch_lines": lines,
     "additions": count,
     "deletions": 0,
     "changed_lines": list(range(1, min(count, _LINE_LIMIT) + 1)),
@@ -1045,11 +1058,11 @@ def project_file_diff(
       "truncated": True,
     }
   text = output.decode("utf-8", "replace")
-  binary = "Binary files " in text or "GIT binary patch" in text
+  binary = re.search(r"^(?:Binary files .* differ|GIT binary patch)$", text, re.MULTILINE) is not None
   additions = deletions = 0
   changed_lines: list[int] = []
   number = None
-  for line in text.splitlines():
+  for line in text.split("\n"):
     match = _HUNK_RE.match(line)
     if match:
       number = int(match.group("new_start"))
@@ -1115,7 +1128,8 @@ def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dic
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
   )
   by_path = {}
-  for record in output.split(b"\0"):
+  # Only NUL-terminated paths are complete; a prefix can name another file.
+  for record in output.split(b"\0")[:-1]:
     fields = record.split(b"\t", 2)
     if len(fields) != 3:
       continue
