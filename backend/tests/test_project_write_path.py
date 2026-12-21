@@ -249,12 +249,13 @@ def test_move_after_deletion_never_edits_a_taken_destination(client, auth, db, d
   base = _save(client, auth, project_id, "old.txt", "old\n", None)
   _apply(db, project_id, pm.Change("old.txt", None, base))
   _save(client, auth, project_id, "new.txt", destination, None)
-  with pytest.raises(pm.MoveBlocked, match="new.txt"):
+  with pytest.raises(pm.MoveBlocked, match="new.txt") as blocked:
     _apply(
       db, project_id,
       pm.Change("sibling.txt", b"other\n", None),
       pm.Change("new.txt", b"edited\n", base, from_path="old.txt"),
     )
+  assert blocked.value.source_gone
   assert (root / "new.txt").read_text() == destination
   assert not (root / "sibling.txt").exists()
 
@@ -270,6 +271,32 @@ def test_retry_of_a_move_to_a_free_name_stays_harmless(client, auth, db, deleted
   _, (again,) = _apply(db, project_id, move)
   assert (first.result, again.result) == (pm.APPLIED, pm.UNCHANGED)
   assert (_root(db, project_id) / "new.txt").read_bytes() == b"edited\n"
+
+
+@pytest.mark.parametrize("content", ["old\n", "edited\n"])
+def test_a_move_never_carries_off_a_new_file_that_took_the_deleted_sources_name(client, auth, db, content):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _apply(db, project_id, pm.Change("old.txt", None, base))
+  _save(client, auth, project_id, "old.txt", "replacement\n", None)
+  _, (outcome,) = _apply(db, project_id, pm.Change("new.txt", content.encode(), base, from_path="old.txt"))
+  assert outcome.result == pm.APPLIED
+  assert (root / "old.txt").read_text() == "replacement\n"
+  assert (root / "new.txt").read_text() == content
+  assert not any(row.kind == "path_moved" for row in _rows(db, project_id))
+
+
+def test_move_after_deletion_never_lands_on_a_folder_at_the_new_name(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  base = _save(client, auth, project_id, "old.txt", "old\n", None)
+  _apply(db, project_id, pm.Change("old.txt", None, base))
+  _save(client, auth, project_id, "new.txt/inside.txt", "inside\n", None)
+  with pytest.raises(pm.MoveBlocked, match="new.txt") as blocked:
+    _apply(db, project_id, pm.Change("new.txt", b"old\n", base, from_path="old.txt"))
+  assert blocked.value.source_gone
+  assert (root / "new.txt" / "inside.txt").read_text() == "inside\n"
 
 
 def test_a_repeated_change_is_harmless(client, auth, db):

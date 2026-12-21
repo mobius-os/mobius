@@ -453,6 +453,73 @@ def test_a_file_changed_on_both_sides_since_the_last_publish_is_reported_not_sil
   assert report.waiting == []
 
 
+def _owner(db, project, *changes):
+  return pm.apply_changes(project_id=project, root=_root(db, project), changes=list(changes),
+                          actor_key="owner", display_name="Owner")
+
+
+def test_a_rename_into_a_name_taken_after_its_file_was_removed_waits_and_says_so(client, auth, db):
+  """The agent renames old.txt (unedited) and d.txt; meanwhile the owner
+  removes old.txt and creates another new.txt. Publishing the agent's new.txt
+  as a new file would replace hers, so the whole batch waits, naming the
+  taken name, until the agent picks another one."""
+  project, _mo = _project(client, auth, files={"old.txt": "old\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("old.txt", None, _rev("old\n")), pm.Change("new.txt", b"theirs\n", None))
+  for _ in range(2):  # still held at the next step: taking in left the rename alone
+    report = _step(claude)
+    assert report.published == [] and report.held_moves == ["new.txt"]
+    assert "new.txt" in report.note() and report.waiting == []
+    assert (root / "new.txt").read_text() == "theirs\n"
+    assert (root / "d.txt").exists() and not (root / "e.txt").exists()
+    assert (claude.folder / "new.txt").read_text() == "old\n"
+  assert _clashes(db, project) == []
+  (claude.folder / "new.txt").rename(claude.folder / "kept.txt")
+  report = _step(claude)
+  assert report.held_moves == [] and "renamed a file" not in (report.note() or "")
+  assert (root / "kept.txt").read_text() == "old\n" and (root / "new.txt").read_text() == "theirs\n"
+  assert (root / "e.txt").read_text() == "d\n" and not (root / "d.txt").exists()
+  assert any(row.kind == "path_moved" and row.path == "e.txt" for row in _rows(db, project))
+  assert (claude.folder / "new.txt").read_text() == "theirs\n"  # hers, taken in
+  assert _clashes(db, project) == []
+
+
+def test_a_held_rename_is_not_undone_by_another_renames_taken_name_in_the_batch(client, auth, db):
+  """A rename to a name taken while its file is still there publishes apart
+  (the old file goes, the new one combines with the one there); that must not
+  turn the batch's held rename into a new file replacing someone's."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "old.txt": "old\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "old.txt").rename(claude.folder / "new.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None), pm.Change("old.txt", None, _rev("old\n")),
+         pm.Change("new.txt", b"theirs\n", None))
+  report = _step(claude)
+  assert report.published == [] and report.held_moves == ["new.txt"]
+  assert (root / "new.txt").read_text() == "theirs\n" and (root / "b.txt").read_text() == "bee\n"
+  assert (root / "a.txt").read_text() == "a\n"
+  assert _clashes(db, project) == []
+
+
+def test_a_rename_to_a_taken_name_publishes_apart_and_the_others_still_move(client, auth, db):
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "d.txt": "d\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "d.txt").rename(claude.folder / "e.txt")
+  _owner(db, project, pm.Change("b.txt", b"bee\n", None))
+  report = _step(claude)
+  assert report.published
+  assert not (root / "a.txt").exists() and not (root / "d.txt").exists()
+  assert (root / "e.txt").read_text() == "d\n"
+  moves = [row.path for row in _rows(db, project) if row.kind == "path_moved"]
+  assert moves == ["e.txt"]
+
+
 # -- Codex hears of others' changes through its tool hook ------------------------------
 
 def test_the_note_endpoint_answers_only_the_agents_own_chat(client, auth, db):

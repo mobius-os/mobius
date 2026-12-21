@@ -101,6 +101,10 @@ class Workspace:
   unread: list = field(default_factory=list)  # files or folders the last publish's scan could not read
   partial: bool = False  # the last publish's scan stopped at the file cap
   told_partial: bool = False
+  # {old name: new name} of a rename the last publish held back, its whole
+  # batch with it: the file was removed from the project meanwhile and
+  # another file took the new name (``publish``).
+  held_moves: dict = field(default_factory=dict)
 
   @property
   def actor_key(self) -> str:
@@ -125,6 +129,8 @@ class StepReport:
   blocked: list[str] = field(default_factory=list)
   # Files or folders the scan could not read: neither published nor removed.
   unread: list[str] = field(default_factory=list)
+  # New names of renames held back with everything else (``Workspace.held_moves``).
+  held_moves: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
     from app import project_mutations as pm
@@ -148,6 +154,12 @@ class StepReport:
       parts.append(
         f"You wrote {_names(self.kept_newer)} from a version older than the one in your workspace; others' newer "
         "lines in it were kept alongside your changes. Read it again; if you meant to remove them, edit it again."
+      )
+    if self.held_moves:
+      parts.append(
+        f"Nothing was published: you renamed a file to {_names(self.held_moves)}, but someone removed that "
+        "file from the project meanwhile and another file now has that name. Rename yours to a free name "
+        "(or remove it) and your changes publish."
       )
     if self.held_deletions:
       earlier = f", after {self.removed_earlier} removed earlier in this chat" if self.removed_earlier else ""
@@ -678,12 +690,24 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
-  try:
-    return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
-  except pm.MoveBlocked:
-    # The new name is taken in the project meanwhile: the old file goes and
-    # the new one comes as separate changes (combined with the one there).
-    return await _publish_changes(ws, pm, bases, local, gone, stale, {}, modes, builds)
+  ws.held_moves = {}
+  while True:
+    try:
+      return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
+    except pm.MoveBlocked as blocked:
+      source = next((old for old, dest in renames.items() if dest == blocked.path), None)
+      if blocked.source_gone or source is None:
+        # The renamed file was removed in the project meanwhile and another
+        # file took the new name: there is nothing to move, and publishing
+        # the new name as a new file would replace that other file. The
+        # batch waits, its files kept from taking in (``_take_in``), until
+        # the agent picks another name.
+        ws.held_moves = {source or blocked.path: blocked.path}
+        return []
+      # The new name is taken in the project meanwhile: this rename's old
+      # file goes and its new one comes as separate changes (combined with
+      # the one there); every other rename still moves.
+      del renames[source]
 
 
 async def _publish_changes(ws, pm, bases, local, gone, stale, renames: dict[str, str], modes, builds: bool) -> list:
@@ -938,6 +962,9 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
 
   project_seen, contents = project_writes.consistent(ws.project_id, read_project)
   local_seen = _scan_published(ws.folder, rules, ws.workspace_cache)
+  # A held rename's two names stay as they are on both sides, so the rename
+  # is still there to publish (``publish``).
+  held = set(ws.held_moves) | set(ws.held_moves.values())
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -945,6 +972,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     theirs = _file_state(project_seen.files, project_seen.executable, path)
     base = _file_state(bases, agreed, path)
     mine = _file_state(local_seen.files, local_seen.executable, path)
+    if path in held:
+      continue
     if (theirs is None and not project_seen.gone(path)) or (mine is None and not local_seen.gone(path)):
       continue  # unknown on one side (too large, unreadable, or past a partial scan): never a removal
     if theirs == base:
@@ -1020,7 +1049,8 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
     ws.told_partial = ws.told_partial or ws.partial
     incoming, waiting, blocked = (await settled.run_settled(_take_in, ws)) if take_in else ([], [], [])
   return StepReport(published, incoming, waiting, kept_newer, held, removed_earlier(ws) if held else 0,
-                    list(ws.too_large), partial, blocked, unread=list(ws.unread))
+                    list(ws.too_large), partial, blocked, unread=list(ws.unread),
+                    held_moves=sorted(ws.held_moves.values()))
 
 
 async def step_note(chat_id: str) -> str | None:
