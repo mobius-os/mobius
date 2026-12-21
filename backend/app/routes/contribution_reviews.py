@@ -2948,7 +2948,9 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
         raise HTTPException(409, "An earlier merge or push for this item must be reconciled before a new reviewer starts.")
       if review_only:
         # The selected item's verdict may hold nothing, so ask the one-job-per-PR
-        # boundary directly before this run starts another job on the PR.
+        # boundary directly before this run starts another job on the PR. Like the
+        # repair push, this reads without the owner's admission lock; a run admitted
+        # in the same instant is the accepted, narrow race.
         job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
         if job and job["state"] != "stalled":
           raise HTTPException(409, pr_machine.JOB_BUSY)

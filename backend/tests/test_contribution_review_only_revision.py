@@ -286,3 +286,25 @@ def test_review_only_history_is_bounded(setup, monkeypatch):
   assert saved["review_only_revision"]["head_sha"] == heads[-1]
   assert len(saved["review_only_history"]) == reviews.REVIEW_ONLY_HISTORY_MAX
   assert saved["review_only_history"][-1]["head_sha"] == heads[-2]
+
+
+def test_standing_grant_evidence_never_takes_a_private_receipt():
+  """The standing approval's merge and repair-push proofs skip private receipts like the all-clear does."""
+  from app import standing_pull_grants as grants
+  target = {**ITEM, "head_sha": NEW_HEAD, "base_sha": NEW_BASE}
+  private = {"id": "private-receipt", "head_sha": NEW_HEAD, "base_sha": NEW_BASE, "state": "all_clear",
+             "tests_passed": True, "delegation_id": "private-reviewer", "purpose": reviews.PRIVATE_REVIEW}
+  item = {"state": "all_clear", "head_sha": NEW_HEAD, "independent_receipt_id": "private-receipt",
+          "independent_reviews": [private]}
+  attempt = {"id": "repair-1", "from_sha": NEW_HEAD, "head_sha": "e" * 40, "tests_passed": True}
+  with pytest.raises(HTTPException) as refused:
+    grants.all_clear_receipt(item, target)
+  assert refused.value.detail == grants.NOT_REVIEWED
+  with pytest.raises(HTTPException) as refused:
+    grants.repair_evidence(item, target, attempt)
+  assert refused.value.detail == grants.NOT_REVIEWED_PREDECESSOR
+  action = {**private, "id": "action-receipt", "delegation_id": "action-reviewer"}
+  action.pop("purpose")
+  item = {**item, "independent_receipt_id": "action-receipt", "independent_reviews": [action, private]}
+  assert grants.all_clear_receipt(item, target)["id"] == "action-receipt"
+  assert grants.repair_evidence(item, target, attempt)["independent_receipt_id"] == "action-receipt"
