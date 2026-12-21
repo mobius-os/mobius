@@ -240,3 +240,20 @@ def test_a_root_shell_commits_as_the_repository_owner(
     "-u", "owner", "--", str(SCRIPT), "--from",
   ]
   assert git(work, "log", "-1", "--format=%s") == "save a recovery repair"
+
+
+def test_scoped_commit_names_what_each_whole_file_carried(tmp_path):
+  """Git commits whole files, so another chat's unsaved edit in a declared
+  file rides along; the helper names each file's changes so the caller can
+  notice, without blocking the commit."""
+  work, start = repo(tmp_path)
+  (work / "owned.txt").write_text("my edit\nanother chat's unsaved line\n")
+  (work / "other.txt").write_text("not declared\n")
+
+  result = run(work, "--from", start, "own exact paths", "--", "owned.txt")
+
+  assert result.returncode == 0, result.stderr
+  assert "another chat's unsaved edits in them ride along" in result.stderr
+  assert "  +2 -1  owned.txt" in result.stderr.splitlines()
+  assert "other.txt" not in result.stderr
+  assert git(work, "show", "--format=", "--name-only", "HEAD") == "owned.txt"
