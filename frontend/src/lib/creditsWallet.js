@@ -262,6 +262,11 @@ function centsOf(credits) {
  * The service pays any credits owed out of a conversion before the rest
  * becomes spendable, and its receipt names the whole amount converted, so
  * that amount is never promised as spendable.
+ *
+ * Only a receipt the service confirmed as reversed says nothing moved. Any
+ * other answer (a missing or unrecognised status, an unreadable reply, a lost
+ * connection: `payoutUncertain`) may still have moved money, so it is told as
+ * unknown and provisional until the wallet is read again.
  */
 export function payoutOutcome(action, result, currency) {
   const amount = earningsMoney(result?.amount, currency)
@@ -272,13 +277,35 @@ export function payoutOutcome(action, result, currency) {
   if (result?.status === 'pending') {
     return { provisional: true, text: 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.' }
   }
-  if (result?.status !== 'done') return { provisional: false, text: 'That did not go through. Your earnings are unchanged.' }
+  if (result?.status === 'reversed') return { provisional: false, text: 'That did not go through. Your earnings are unchanged.' }
+  if (result?.status !== 'done') return payoutUncertain(action)
   return {
     provisional: false,
     text: action === 'withdraw'
       ? `${amount} is on its way to your Stripe account.`
       : `${amount} of earnings became credits, after paying off any credits you owed.`,
   }
+}
+
+/** An outcome nobody confirmed either way: never a failure, never a send again. */
+export function payoutUncertain(action) {
+  return {
+    provisional: true,
+    text: action === 'withdraw'
+      ? 'We could not confirm whether this withdrawal was sent. Check it before trying again; checking never starts another.'
+      : 'We could not confirm whether these earnings became credits. Your wallet below shows where they stand.',
+  }
+}
+
+/**
+ * Whether a failed payout request may still have reached the service: no
+ * answer at all, or a server-side failure other than one that says the
+ * request was never sent. A 4xx refusal is definite.
+ */
+export function payoutErrorUncertain(error) {
+  const status = Number(error?.status)
+  if (!status) return true
+  return status >= 500 && error?.code !== 'payouts_unsupported'
 }
 
 /** The service's reason a button is off, as a sentence. */

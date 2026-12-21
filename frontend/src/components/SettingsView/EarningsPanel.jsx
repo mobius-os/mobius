@@ -16,10 +16,10 @@ import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
 import { creditsMoney, earningsMoney, sentence } from '../../lib/creditsWallet.js'
 
-const CONFIRM = {
-  withdraw: (amount, account) => `Send ${amount} to your Stripe account${account ? ` (${account})` : ''}? Stripe then pays it out to your bank on your schedule.`,
-  // The service pays any credits owed out of a conversion first, so the
-  // amount converted is not necessarily what becomes spendable.
+// The service pays any credits owed out of either move first, so neither
+// amount is necessarily what reaches Stripe or becomes spendable.
+export const CONFIRM = {
+  withdraw: (amount, account) => `Withdraw ${amount}? Any credits you owe are paid from it first, and the rest is sent to your Stripe account${account ? ` (${account})` : ''}. Stripe then pays it out to your bank on your schedule.`,
   convert: amount => `Turn ${amount} of earnings into credits? Any credits you owe are paid from it first, and the rest is added to what you can spend. This cannot be turned back into money.`,
 }
 
@@ -34,10 +34,10 @@ export function confirmedMoney(micro, currency) {
 }
 
 /** A button-styled link to the payouts page on mobius.you, in a new tab. */
-function PayoutsLink({ url, outline = false, onOpen, children }) {
+function PayoutsLink({ url, outline = false, children }) {
   const className = `settings__btn settings__btn--sm${outline ? ' settings__btn--outline' : ''}`
   return (
-    <a className={className} href={url} target="_blank" rel="noopener noreferrer" onClick={onOpen}>
+    <a className={className} href={url} target="_blank" rel="noopener noreferrer">
       {children}
     </a>
   )
@@ -100,7 +100,7 @@ function stripeStatus(earnings) {
 
 export default function EarningsPanel({
   earnings, currency, pairing = null, busy = '',
-  payoutsUrl = '', serviceHost = '', onOpenPayouts = () => {},
+  payoutsUrl = '', serviceHost = '',
   onWithdraw = () => {}, onCheck = () => {}, onKeep = () => {},
 }) {
   const [confirming, setConfirming] = useState(null)
@@ -186,7 +186,7 @@ export default function EarningsPanel({
             </span>
             {payoutsUrl && (
               <span className="settings-item__trail">
-                <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Change country</PayoutsLink>
+                <PayoutsLink url={payoutsUrl} outline>Change country</PayoutsLink>
               </span>
             )}
           </div>
@@ -213,7 +213,7 @@ export default function EarningsPanel({
             </span>
             {payoutsUrl && (
               <span className="settings-item__trail">
-                <PayoutsLink url={payoutsUrl} onOpen={onOpenPayouts}>Connect with Stripe</PayoutsLink>
+                <PayoutsLink url={payoutsUrl}>Connect with Stripe</PayoutsLink>
               </span>
             )}
           </div>
@@ -225,7 +225,7 @@ export default function EarningsPanel({
             </p>
             {payoutsUrl && (
               <div className="settings-actions">
-                <PayoutsLink url={payoutsUrl} outline onOpen={onOpenPayouts}>Manage on mobius.you</PayoutsLink>
+                <PayoutsLink url={payoutsUrl} outline>Manage on mobius.you</PayoutsLink>
               </div>
             )}
           </div>

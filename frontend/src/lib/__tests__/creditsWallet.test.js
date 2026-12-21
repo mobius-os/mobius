@@ -10,7 +10,7 @@ import ActivityWindow, { RecentActivity } from '../../components/SettingsView/Ac
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
   activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  earningsMoney, openStripeWindow, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
+  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
   walletGlance,
 } from '../creditsWallet.js'
 
@@ -500,6 +500,30 @@ test('payout outcomes say where the money went or that it is safe', () => {
   assert.match(review.text, /person at Möbius/)
   assert.deepEqual(payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd'),
     { provisional: false, text: 'That did not go through. Your earnings are unchanged.' })
+})
+
+test('only a confirmed reversal says nothing moved; any other answer is unknown, not a failure', () => {
+  for (const result of [{}, null, undefined, { status: '' }, { status: 'processing', amount: '8.00' }]) {
+    for (const action of ['withdraw', 'convert']) {
+      const outcome = payoutOutcome(action, result, 'gbp')
+      assert.equal(outcome.provisional, true)
+      assert.doesNotMatch(outcome.text, /unchanged|did not go through|on its way|of earnings became credits/)
+      assert.match(outcome.text, /could not confirm/)
+    }
+  }
+  assert.match(payoutOutcome('withdraw', {}, 'gbp').text, /checking never starts another/)
+})
+
+test('a payout request lost on the way is uncertain; a refusal is definite', () => {
+  const error = (status, code) => Object.assign(new Error('x'), { status, code })
+  for (const lost of [new TypeError('Failed to fetch'), Object.assign(new Error('t'), { name: 'TimeoutError' }),
+    error(502), error(503), error(504), error(500, 'internal')]) {
+    assert.equal(payoutErrorUncertain(lost), true, String(lost?.status))
+  }
+  for (const refused of [error(409, 'pairing_changed'), error(409), error(422), error(400), error(403),
+    error(502, 'payouts_unsupported')]) {
+    assert.equal(payoutErrorUncertain(refused), false, `${refused.status} ${refused.code}`)
+  }
 })
 
 test('a conversion never promises its whole amount as spendable while credits may be owed', () => {

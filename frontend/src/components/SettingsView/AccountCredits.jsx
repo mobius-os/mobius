@@ -42,7 +42,6 @@ export default function AccountCredits({ wallet }) {
             pairing: summary.pairing ?? null,
             payoutsUrl: summary.payouts_url || '',
             serviceHost: summary.service_host || '',
-            onOpenPayouts: wallet.payoutsOpened,
             onWithdraw: wallet.withdraw,
             onCheck: wallet.checkWithdrawal,
             onKeep: wallet.keepAsCredits,

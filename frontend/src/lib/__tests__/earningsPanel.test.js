@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import EarningsPanel, {
-  allowedActions, confirmationHolds, confirmationTerms, confirmedMoney,
+  CONFIRM, allowedActions, confirmationHolds, confirmationTerms, confirmedMoney,
 } from '../../components/SettingsView/EarningsPanel.jsx'
 
 const earnings = {
@@ -112,4 +112,12 @@ test('an unsupported country shows cleared earnings, not a promise of an availab
   const html = render({ country: 'BA', payouts_available: false, convert_available: false, keepable_micro: 0 })
   assert.match(html, /Cleared earnings/)
   assert.doesNotMatch(html, /Ready to withdraw|keep them as credits now/)
+})
+
+test('confirming a withdrawal says credits owed are repaid before the rest is sent', () => {
+  const text = CONFIRM.withdraw('$10', '…ab12')
+  assert.match(text, /^Withdraw \$10\? Any credits you owe are paid from it first, and the rest is sent to your Stripe account \(…ab12\)\./)
+  assert.doesNotMatch(text, /^Send \$10 to/)
+  assert.doesNotMatch(CONFIRM.withdraw('$10', null), /\(/)
+  assert.match(CONFIRM.convert('$10'), /Any credits you owe are paid from it first/)
 })

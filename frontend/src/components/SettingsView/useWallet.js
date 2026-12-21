@@ -20,7 +20,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch, jsonOrThrow } from '../../api/client.js'
 import { restartHistory } from '../../lib/creditsActivity.js'
 import {
-  checkoutPage, openStripeWindow, payoutOutcome, settleTopup, termsFor,
+  checkoutPage, openStripeWindow, payoutErrorUncertain, payoutOutcome, payoutUncertain,
+  settleTopup, termsFor,
 } from '../../lib/creditsWallet.js'
 
 const read = async (path, signal) => jsonOrThrow(await apiFetch(path, { signal }))
@@ -56,7 +57,9 @@ export function useWallet({ queryClient, active }) {
   const pairing = useRef(null)
   const mounted = useRef(false)
   const checkout = useRef(null)
-  const returning = useRef(null)
+  // The pairing of a withdrawal sent from here whose outcome is not yet
+  // confirmed (pending, held, or unknown), until an earnings read states it.
+  const unsettled = useRef(null)
 
   useEffect(() => {
     mounted.current = true
@@ -64,7 +67,6 @@ export function useWallet({ queryClient, active }) {
       mounted.current = false
       generation.current += 1
       checkout.current?.abort()
-      if (returning.current) window.removeEventListener('focus', returning.current)
     }
   }, [])
 
@@ -89,11 +91,16 @@ export function useWallet({ queryClient, active }) {
     if (nextPairing) void restartHistory(queryClient, nextPairing)
     if (mine !== generation.current) return
     pairing.current = nextPairing
+    // Another wallet, or this one's earnings read again, settles what this
+    // screen knew about an unconfirmed withdrawal.
+    const sentHere = Boolean(nextPairing) && unsettled.current === nextPairing
+    if (!sentHere || next.earnings) unsettled.current = null
     setSummary(last => {
       const prior = nextPairing && last?.pairing === nextPairing ? last : null
       // With a balance, an error and no earnings means the payout read failed.
-      // During a full outage keep only an existing check for this same wallet.
-      const hadCheck = prior?.retryWithdrawal
+      // During a full outage keep only a check for this same wallet: one it
+      // already offered, or for a withdrawal just sent and not yet confirmed.
+      const hadCheck = sentHere || prior?.retryWithdrawal
         || (prior?.earnings?.withdrawal_unresolved && prior.earnings.withdraw_available)
       const failed = !next.earnings && (next.error || next.mode === 'unknown')
       return {
@@ -112,7 +119,13 @@ export function useWallet({ queryClient, active }) {
   useEffect(() => {
     if (!active) return undefined
     void load()
-    const again = () => { if (document.visibilityState !== 'hidden') void load() }
+    // Coming back to the window, from the payouts page on mobius.you too,
+    // fires both focus and visibilitychange: one read answers both.
+    let reading = null
+    const again = () => {
+      if (document.visibilityState === 'hidden' || reading) return
+      reading = load().finally(() => { reading = null })
+    }
     window.addEventListener('focus', again)
     document.addEventListener('visibilitychange', again)
     return () => {
@@ -216,21 +229,6 @@ export function useWallet({ queryClient, active }) {
 
   const currency = summary?.activityCurrency || terms?.currency
 
-  // The payout account is connected, changed or disconnected only on the
-  // credits service's own signed-in page, which opens in a new tab: a key in
-  // this Möbius can never send the owner's earnings elsewhere. The wallet is
-  // read again when the owner comes back to this tab.
-  const payoutsOpened = useCallback(() => {
-    if (returning.current) return
-    const back = () => {
-      window.removeEventListener('focus', back)
-      returning.current = null
-      if (mounted.current) void load()
-    }
-    returning.current = back
-    window.addEventListener('focus', back)
-  }, [load])
-
   // Don't unlock another wallet's action if its request started meanwhile.
   const refreshAfterAction = useCallback(async request => {
     await load()
@@ -253,9 +251,14 @@ export function useWallet({ queryClient, active }) {
         { pairing: shownUnder, amount_micro, destination_ref })
       outcome = payoutOutcome(action, result, currency)
     } catch (error) {
-      outcome = { refusal: error?.message || 'That could not be done just now.' }
+      // A request lost on the way may still have moved money: say so, never
+      // that it failed, and let the owner check rather than send it again.
+      outcome = payoutErrorUncertain(error)
+        ? payoutUncertain(action)
+        : { refusal: error?.message || 'That could not be done just now.' }
     }
     if (!mounted.current || pairing.current !== shownUnder) return
+    if (action === 'withdraw' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.
@@ -297,7 +300,7 @@ export function useWallet({ queryClient, active }) {
   return {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
-    payoutsOpened, checkWithdrawal,
+    checkWithdrawal,
     withdraw: terms => movePayout('withdraw', terms),
     keepAsCredits: terms => movePayout('convert', terms),
   }

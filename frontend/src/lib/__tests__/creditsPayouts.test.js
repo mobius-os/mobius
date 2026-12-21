@@ -22,7 +22,7 @@ const answer = (body, status = 200) => Response.json(body, { status })
 // failures where neither the balance nor the earnings panel may be present.
 async function openCredits(t, initial = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, ...initial }
+  const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, summaries: 0, ...initial }
   let hook, close
   t.after(() => {
     close?.()
@@ -45,6 +45,7 @@ async function openCredits(t, initial = {}) {
     const { pairing } = server
     const currency = pairing === 'A' ? 'gbp' : 'usd'
     if (pathname === '/api/identity/credits') {
+      server.summaries += 1
       if (server.holdRead) await server.holdRead
       if (server.failure === 'summary') return answer({}, 503)
       const outage = server.failure === 'outage'
@@ -72,6 +73,9 @@ async function openCredits(t, initial = {}) {
     if (pathname.endsWith('/v2/payouts/withdraw')) {
       if (server.holdWrite) await server.holdWrite
       if (server.refuse) return answer({ detail: { message: 'A refused the withdrawal' } }, 409)
+      if (server.lost === 'connection') throw new TypeError('Failed to fetch')
+      if (server.lost) return answer({ detail: { message: 'Could not reach the service.' } }, server.lost)
+      if (server.receipt) return answer(server.receipt)
       return answer({ status: server.pending ? 'pending' : 'done', amount: '5.00' })
     }
     throw new Error(`Unexpected request: ${pathname}`)
@@ -249,3 +253,109 @@ for (const refuse of [false, true]) {
     })
   }
 }
+
+// Unless the service confirms a reversal, a withdrawal it may have taken is
+// never told as failed, and only a read checks it.
+const uncertainWithdrawals = {
+  'an empty receipt': { receipt: {} },
+  'an unrecognised status': { receipt: { status: 'processing', amount: '5.00' } },
+  'a lost connection': { lost: 'connection' },
+  'a server failure': { lost: 503 },
+}
+
+for (const [scenario, outcome] of Object.entries(uncertainWithdrawals)) {
+  test(`${scenario} with a pending debit is reconciled, not reported as unchanged`, async t => {
+    const { server, withdraw, render } = await openCredits(t)
+    Object.assign(server, outcome, { unresolved: true, history: [debit] })
+    await withdraw()
+    await flush()
+    const html = render()
+    assert.match(html, /Withdrawal debit/)
+    assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal</)
+    assert.doesNotMatch(html, /unchanged|did not go through|Could not reach|Withdraw to Stripe/)
+    assert.equal(server.posts, 1)
+  })
+}
+
+test('a refused withdrawal is still a refusal, and offers no check', async t => {
+  const { server, withdraw, render } = await openCredits(t)
+  server.refuse = true
+  await withdraw()
+  const html = render()
+  assert.match(html, refusal)
+  assert.doesNotMatch(html, /could not confirm|Check again/)
+})
+
+const unconfirmed = { pending: { pending: true }, unknown: { receipt: {} }, 'lost connection': { lost: 'connection' } }
+for (const [sent, outcome] of Object.entries(unconfirmed)) {
+  for (const failure of ['summary', 'outage']) {
+    test(`a ${sent} withdrawal keeps a read-only check when the first wallet read is a ${failure} failure`, async t => {
+      const { server, withdraw, check, render } = await openCredits(t)
+      Object.assign(server, outcome, { failure })
+      await withdraw()
+      await flush()
+      const failed = render()
+      assert.match(failed, /could not check your withdrawal status/)
+      assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
+      assert.doesNotMatch(failed, /unchanged|did not go through|Withdraw to Stripe/)
+      // Still failing: the check stays offered for this wallet.
+      await check()
+      assert.match(render(), /<button(?![^>]*disabled)[^>]*>Check again</)
+      server.failure = null
+      server.unresolved = true
+      await check()
+      await flush()
+      const read = render()
+      assert.match(read, /<button(?![^>]*disabled)[^>]*>Check withdrawal</)
+      assert.doesNotMatch(read, /Check again/)
+      assert.equal(server.posts, 1)
+      assert.deepEqual(server.methods.slice(server.methods.indexOf('POST') + 1).filter(m => m !== 'GET'), [])
+    })
+  }
+}
+
+test('an unconfirmed withdrawal check is dropped once the wallet changes', async t => {
+  const { server, withdraw, check, render } = await openCredits(t)
+  Object.assign(server, { pending: true, failure: 'summary' })
+  await withdraw()
+  assert.match(render(), />Check again</)
+  server.pairing = 'B'
+  server.failure = 'outage'
+  await check()
+  assert.doesNotMatch(render(), /Check again|…aaaa/)
+  // Wallet A again: what was known about its withdrawal went with the change.
+  server.pairing = 'A'
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.doesNotMatch(render(), /Check again/)
+  assert.equal(server.posts, 1)
+})
+
+test('an unconfirmed withdrawal check ends once its earnings are read', async t => {
+  const { server, withdraw, check, render } = await openCredits(t)
+  Object.assign(server, { pending: true, failure: 'summary' })
+  await withdraw()
+  server.failure = null
+  await check()
+  assert.doesNotMatch(render(), /Check again/)
+  // A later, unrelated outage offers no check for a withdrawal already read.
+  server.failure = 'outage'
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.doesNotMatch(render(), /Check again/)
+  assert.equal(server.posts, 1)
+})
+
+test('coming back to the window reads the wallet and its history once', async t => {
+  const { server } = await openCredits(t)
+  server.summaries = 0
+  server.reads = []
+  window.dispatchEvent(new Event('focus'))
+  document.dispatchEvent(new Event('visibilitychange'))
+  await flush()
+  await flush()
+  assert.deepEqual([server.summaries, server.reads.length], [1, 1])
+  window.dispatchEvent(new Event('focus'))
+  await flush()
+  assert.equal(server.summaries, 2)
+})
