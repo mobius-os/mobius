@@ -1,0 +1,22 @@
+/* Dialog — the shell's one window over the page.
+
+   Confirmations, the model sheet, the Möbius account, sharing an app, a new
+   project, copying a project and the keyboard shortcuts take their fill,
+   edge, corner and shadow from here, so a theme changes them all with the
+   --m-dialog-* and --m-radius-dialog tokens. On a phone a dialog that turns
+   into a sheet keeps its top corners with --m-radius-sheet in its own file.
+   Differences say themselves with --own-dialog-radius, --own-dialog-shadow,
+   --own-dialog-fill or --own-dialog-line. New windows write class="m-dialog". */
+.m-dialog,
+.confirm-dialog,
+.model-sheet,
+.mobius-account__dialog,
+.sas__card,
+.project-new,
+.project-copy-dialog,
+.keyboard-shortcuts {
+  background: var(--m-dialog-fill, var(--own-dialog-fill, var(--surface)));
+  border: 1px solid var(--m-dialog-line, var(--own-dialog-line, var(--border)));
+  border-radius: var(--m-radius-dialog, var(--own-dialog-radius, 16px));
+  box-shadow: var(--m-dialog-shadow, var(--own-dialog-shadow, 0 30px 80px -24px rgba(0, 0, 0, .6)));
+}

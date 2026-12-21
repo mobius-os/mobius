@@ -6,8 +6,12 @@ import ReactDOM from 'react-dom/client'
 // kept it outside Tailwind's pipeline and the SDK tokens silently
 // resolved to empty (`--radius-full` returned "", so SDK Switch
 // thumbs rendered as squares instead of circles).
+// The shared Button's stylesheet loads before every component's own, so a
+// screen's placement class (width, margin, grid slot) always wins over it.
+import './components/ui/Button.css'
 import App from './App.jsx'
 import { installGlobalErrorHandlers } from './lib/errorLog.js'
+import { installFocusRings } from './lib/focusRings.js'
 import { SHELL_BUILD } from './lib/buildInfo.js'
 import {
   redeemInstalledShellSession,
@@ -20,6 +24,7 @@ import './index.css'
 // unhandled promise rejections) so no failure white-screens or vanishes
 // without a trace.
 installGlobalErrorHandlers()
+installFocusRings()
 
 // Surface the shell build marker once at startup. This also keeps
 // SHELL_BUILD referenced so the bundler can't tree-shake it away — its

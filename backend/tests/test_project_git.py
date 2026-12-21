@@ -299,6 +299,22 @@ def test_github_remote_flow_reviews_pushes_and_fast_forward_pulls(
   assert (root / "README.md").read_text() == "from GitHub\n"
 
 
+@pytest.mark.parametrize("branch", ["main", "heads/main"])
+def test_branch_identity_preserves_tracking_when_a_tag_has_the_same_name(tmp_path, branch):
+  _git(tmp_path, "init", "-b", branch)
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/release", "HEAD")
+  _git(tmp_path, "config", f"branch.{branch}.remote", "origin")
+  _git(tmp_path, "config", f"branch.{branch}.merge", "refs/heads/release")
+  _git(tmp_path, "tag", branch)
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["branch"] == project_git.project_status(tmp_path)["branch"] == branch
+  assert status["upstream"] == "origin/release"
+  assert status["push_branch"] == "release"
+
+
 def test_project_push_uses_the_branch_reviewed_in_remote_status(tmp_path, monkeypatch):
   _git(tmp_path, "init", "-b", "main")
   _git(tmp_path, "commit", "--allow-empty", "-m", "Remote base")
@@ -566,6 +582,24 @@ def test_review_commit_and_file_tree_reserve_the_same_root_artifacts_folder(clie
   assert not any(path.startswith('artifacts/') for path in reviewed | listed | staged)
 
 
+@pytest.mark.parametrize("line", ["Binary files a and b differ", "GIT binary patch"])
+def test_binary_markers_in_file_contents_are_not_diff_headers(tmp_path, line):
+  _git(tmp_path, "init", "-b", "main")
+  source = tmp_path / "guide.txt"
+  image = tmp_path / "image.bin"
+  source.write_text("before\n")
+  image.write_bytes(b"\0old")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  source.write_text(line + "\n")
+  image.write_bytes(b"\0new")
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert not diff["binary"]
+  assert diff["changed_lines"] == [1]
+  assert project_git.project_file_diff(tmp_path, image)["binary"]
+
+
 def test_status_line_counts_and_unified_patches_include_new_deleted_and_binary_files(tmp_path):
   root = tmp_path
   _git(root, 'init', '-b', 'main')
@@ -589,6 +623,26 @@ def test_status_line_counts_and_unified_patches_include_new_deleted_and_binary_f
   assert '+one\n+two\n' in new['patch']
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\r", "\v"])
+def test_git_line_counts_ignore_separators_inside_a_line(tmp_path, separator):
+  _git(tmp_path, "init", "-b", "main")
+  path = tmp_path / "text.txt"
+  path.write_text("before\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  content = f"start{separator}+still text\nend\n"
+  path.write_text(content)
+  new = tmp_path / "new.txt"
+  new.write_text(content)
+
+  for target in (path, new):
+    diff = project_git.project_file_diff(tmp_path, target)
+    assert diff["additions"] == 2
+    assert diff["changed_lines"] == [1, 2]
+    assert f"+start{separator}+still text\n+end\n" in diff["patch"]
+  assert project_git.project_status(tmp_path)["line_stats"]["additions"] == 4
+
+
 def test_deleted_project_file_has_a_diff_but_unknown_paths_remain_404(client, auth, db):
   project = client.post('/api/projects', headers=auth, json={'name': 'Diffs', 'template_id': 'blank'}).json()
   root = _project_root(db, project)
@@ -603,6 +657,38 @@ def test_deleted_project_file_has_a_diff_but_unknown_paths_remain_404(client, au
   assert client.get(f"/api/projects/{project['id']}/git/diff?path=missing.txt", headers=auth).status_code == 404
 
 
+def test_line_stats_are_partial_when_the_change_limit_omits_new_files(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  for name in ("a", "b"):
+    (tmp_path / name).write_text("one\ntwo\n")
+  monkeypatch.setattr(project_git, "_CHANGE_LIMIT", 1)
+
+  status = project_git.project_status(tmp_path)
+  assert status["counts"]["untracked"] == 2
+  assert status["line_stats"]["additions"] == 2
+  assert status["line_stats"]["truncated"]
+
+
+def test_line_stats_are_partial_when_status_stops_at_a_record_boundary(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  for name in ("a", "b"):
+    (tmp_path / name).write_text("new\n")
+  run_git = project_git._run_git
+
+  def bounded(cwd, *args, **kwargs):
+    if args[0] == "status":
+      kwargs["limit"] = len(b"?? a\0")
+    return run_git(cwd, *args, **kwargs)
+
+  monkeypatch.setattr(project_git, "_run_git", bounded)
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"]
+  assert status["line_stats"]["additions"] == 1
+  assert status["line_stats"]["truncated"]
+
+
 def test_new_file_stat_reads_are_bounded_and_report_partial_counts(tmp_path, monkeypatch):
   _git(tmp_path, 'init', '-b', 'main')
   (tmp_path / 'base').write_text('base')
@@ -611,6 +697,31 @@ def test_new_file_stat_reads_are_bounded_and_report_partial_counts(tmp_path, mon
   (tmp_path / 'large').write_text('a\n' * 100)
   monkeypatch.setattr(project_git, '_DIFF_OUTPUT_MAX', 10)
   assert project_git.project_status(tmp_path)['line_stats']['truncated'] is True
+
+
+def test_numstat_ignores_a_truncated_path_matching_another_file(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  for name in ("notes", "notes.md"):
+    (tmp_path / name).write_text("old\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Baseline")
+  (tmp_path / "notes").write_text("one\n")
+  (tmp_path / "notes.md").write_text("two\nthree\n")
+
+  run_git = project_git._run_git
+
+  def bounded(cwd, *args, **kwargs):
+    if "--numstat" in args:
+      kwargs["limit"] = len(b"1\t1\tnotes\0" b"2\t1\tnotes")
+    return run_git(cwd, *args, **kwargs)
+
+  monkeypatch.setattr(project_git, "_run_git", bounded)
+  status = project_git.project_status(tmp_path)
+  assert status["line_stats"]["truncated"]
+  assert status["line_stats"]["additions"] == 1
+  changes = {row["path"]: row for row in status["changes"]}
+  assert changes["notes"]["additions"] == 1
+  assert "additions" not in changes["notes.md"]
 
 
 def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, monkeypatch):

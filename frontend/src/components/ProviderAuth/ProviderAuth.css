@@ -57,56 +57,9 @@
   box-shadow: 0 0 0 3px var(--accent-dim);
 }
 
-.pa__btn {
-  align-self: inherit;
-  background: var(--btn-fill, var(--surface-2));
-  color: var(--text);
-  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
-  /* Unified primary-CTA radius with .settings__btn (8px). Compact
-     action chips like .provider-row__action stay pill-shaped
-     (999px); .pa__btn is a form CTA, not a chip, so it joins the
-     primary family. */
-  /* Match .settings__btn exactly (neutral fill, faint ink edge, 8px radius,
-     10px 18px, bold label) so the provider CTA and the settings Save button
-     read as one button family. */
-  border-radius: 8px;
-  padding: 10px 18px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-.pa__btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .pa__btn:hover:not(:disabled) {
-    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
-  }
-}
-
-.pa__btn:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.pa__btn--sm {
-  padding: 5px 12px;
-  font-size: 13px;
-  font-weight: 500;
-  background: transparent;
-  color: var(--text);
-  border: 1px solid var(--border);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .pa__btn--sm:hover:not(:disabled) {
-    background: var(--surface-2);
-  }
-}
+/* The provider buttons are ui/Button: lg soft for the form's call to action,
+   sm outline for the actions beside a code or a link. */
+.pa__btn { align-self: inherit; }
 
 .pa__label {
   font-size: 14px;
@@ -291,10 +244,6 @@
   opacity: 0.56;
 }
 
-.provider-row__action:disabled {
-  cursor: not-allowed;
-}
-
 /* Light mode: subtle elevation so the row reads as a distinct
    card surface against the light page bg; dark mode stays flat. */
 [data-theme="light"] .provider-row {
@@ -382,36 +331,11 @@
   min-width: 0;
 }
 
-/* Action button — solid surface fill so it reads as a tappable
-   pill against the surface-colored provider row. Earlier outline
-   + transparent background was too faint to scan. */
+/* The row's action is ui/Button (sm, outline): the same transparent button
+   as every other row action in Settings. The row only places it. */
 .provider-row__action {
-  background: var(--surface-2);
-  border: 1px solid var(--border-light);
-  color: var(--text);
-  min-height: 32px;
-  padding: 6px 13px;
-  border-radius: 999px;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
   grid-column: 2;
   grid-row: 1;
-  -webkit-tap-highlight-color: transparent;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .provider-row__action:hover {
-    background: color-mix(in srgb, var(--accent) 14%, var(--surface-2));
-    border-color: color-mix(in srgb, var(--accent) 60%, var(--border-light));
-    color: var(--text);
-  }
-}
-
-.provider-row__action:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
 }
 
 .provider-row__auth {
