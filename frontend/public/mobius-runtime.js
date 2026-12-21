@@ -4977,10 +4977,10 @@ function makeKeys() {
 		}
 		if (inViewport) {
 			const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true);
-			top += pad.top;
-			bottom -= pad.bottom;
-			left += pad.left;
-			right -= pad.right;
+			top = Math.max(top, pad.top);
+			bottom = Math.min(bottom, viewportHeight - pad.bottom);
+			left = Math.max(left, pad.left);
+			right = Math.min(right, viewportWidth - pad.right);
 		}
 		top = Math.round(top);
 		left = Math.round(left);

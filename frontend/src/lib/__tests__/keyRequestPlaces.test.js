@@ -153,6 +153,9 @@ test("a spot scrolled out of its container's sides keeps its place, so its card 
   assert.deepEqual(keySpotCardBox({ top: 100, left: 390, width: 326 }, 390, clip), { top: 100, left: 390, width: 326 })
   // Half scrolled out to the left: it moves with the page rather than jumping in.
   assert.deepEqual(keySpotCardBox({ top: 100, left: -150, width: 326 }, 390, clip), { top: 100, left: -150, width: 326 })
+  // A narrow spot wholly out to the left: its wider card grows further left,
+  // so none of it reaches back over the current step.
+  assert.deepEqual(keySpotCardBox({ top: 100, left: -120, width: 60 }, 390, clip), { top: 100, left: -340, width: 280 })
   // Back inside: pulled within the container's sides as before.
   assert.deepEqual(keySpotCardBox({ top: 100, left: 32, width: 326 }, 390, clip), { top: 100, left: 32, width: 326 })
 })

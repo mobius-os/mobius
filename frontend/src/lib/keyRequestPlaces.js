@@ -144,12 +144,18 @@ const KEY_SPOT_MARGIN = 8
  * container like the page around it. A spot wholly inside the clip's sides
  * keeps its card between them; a spot scrolled partly or wholly out of them
  * (the next step of a sideways setup) keeps its own place, so its card is cut
- * there too instead of being pulled over what the owner sees. Keyboard focus
+ * there too instead of being pulled over what the owner sees. A card wider
+ * than such a spot grows away from the clip (leftward for a spot out to the
+ * left), so its minimum width never reaches back into view. Keyboard focus
  * still reaches it, and scrolls it into view (KeySpotCard's reveal).
  */
 export function keySpotCardBox(rect, width, clip = null) {
   const inside = !clip || (rect.left >= clip.left - 1 && rect.left + rect.width <= clip.right + 1)
-  if (!inside) return { top: rect.top, left: rect.left, width: Math.max(rect.width, KEY_SPOT_MIN_WIDTH) }
+  if (!inside) {
+    const cardWidth = Math.max(rect.width, KEY_SPOT_MIN_WIDTH)
+    const left = rect.left < clip.left ? rect.left + rect.width - cardWidth : rect.left
+    return { top: rect.top, left, width: cardWidth }
+  }
   const low = Math.max(KEY_SPOT_MARGIN, clip ? clip.left : 0)
   const high = Math.min(width - KEY_SPOT_MARGIN, clip ? clip.right : width)
   const room = Math.max(0, high - low)

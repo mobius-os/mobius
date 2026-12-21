@@ -202,3 +202,18 @@ test("a header fixed over a scrolling page, declared on the root, is kept clear 
   keys.showRequestIn(element({ top: 30, left: 0, width: 300 }), 'a-key')
   assert.deepEqual(posted.at(-1).clip, { top: 56, left: 0, bottom: 800, right: 600 })
 })
+
+test("a page's own header padding is intersected with a scroller that already starts below it", () => {
+  // A 64 px fixed header declared on the root; the setup scroller starts at y 100.
+  globalThis.document.documentElement.style.scrollPaddingTop = '64px'
+  const body = globalThis.document.body
+  const region = {
+    parentElement: body, style: { overflowY: 'auto' },
+    clientTop: 0, clientLeft: 0, clientWidth: 600, clientHeight: 600,
+    getBoundingClientRect: () => ({ top: 100, left: 0, width: 600, height: 600 }),
+  }
+  const keys = makeKeys()
+  keys.showRequestIn(element({ top: 110, left: 0, width: 300 }, region), 'a-key')
+  // The scroller's own top, not 164: a control at y 117 stays visible.
+  assert.deepEqual(posted.at(-1).clip, { top: 100, left: 0, bottom: 700, right: 600 })
+})

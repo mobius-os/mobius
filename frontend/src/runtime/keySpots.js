@@ -93,12 +93,15 @@ export function makeKeys() {
       }
       if (style.position === 'fixed') { inViewport = false; break }
     }
+    // The viewport less its own scroll-padding, intersected with what the
+    // scroll containers leave: a scroller that starts below a fixed header
+    // is already clear of it.
     if (inViewport) {
       const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true)
-      top += pad.top
-      bottom -= pad.bottom
-      left += pad.left
-      right -= pad.right
+      top = Math.max(top, pad.top)
+      bottom = Math.min(bottom, viewportHeight - pad.bottom)
+      left = Math.max(left, pad.left)
+      right = Math.min(right, viewportWidth - pad.right)
     }
     top = Math.round(top)
     left = Math.round(left)
