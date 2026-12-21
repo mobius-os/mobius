@@ -761,21 +761,15 @@ def settle_charge(sent: str, pairing: str, *, refused: bool = False) -> None:
                (sent, pairing, refused))
 
 
-def _check_legacy_payment(credentials: dict, old_key: str) -> None:
-  """Only an explicit miss permits a new Pay under the installation key.
-
-  Old local charges used a reusable row number. A match cannot prove which
-  installation paid: never return its receipt or invite a second purchase.
-  """
+def _has_booking(credentials: dict, key: str) -> bool:
+  """Only an explicit miss rules out a competing or unattributable charge."""
   try:
-    _call("GET", f"{_BOOKED_CHARGE_PATH}{old_key}", credentials)
+    _call("GET", f"{_BOOKED_CHARGE_PATH}{key}", credentials)
   except CreditsUnavailable as error:
     if error.code == "charge_not_found":
-      return
+      return False
     raise _charge_outcome_unknown() from error
-  raise CreditsUnavailable(
-    "This payment cannot be attributed to this installation. Check the wallet before continuing.",
-    status=409, code="legacy_payment_unverified")
+  return True
 
 
 def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str, *,
@@ -788,19 +782,23 @@ def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str,
   A legacy row number can only block a purchase, not establish ownership.
   """
   credentials = _payment_credentials(pairing)
-  if pending_key is not None:
-    keys = (pending_key, *(key for key in keys if key != pending_key))
-  for key in keys:
+  for key in (pending_key,) if pending_key is not None else keys:
     booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
                            read_only=read_only)
-    if booked is not None:
-      if pending_key is not None and key != pending_key:
-        # A miss can precede a late commit. Another scope's receipt is
-        # neither proof this charge succeeded nor permission to send again.
+    if pending_key is not None:
+      # Before clearing the reference OR inviting a retry, rule out competing
+      # histories. Another key's refund or conflict says nothing about this
+      # dispatch. Two bookings could otherwise swap receipts on the next read.
+      if any(_has_booking(credentials, other) for other in keys if other != key):
         raise _charge_outcome_unknown()
-      settle_charge(key, credentials["pairing"])
+      if booked is not None:
+        settle_charge(key, credentials["pairing"])
+    if booked is not None:
       return booked, credentials["pairing"]
-  _check_legacy_payment(credentials, legacy_key)
+  if _has_booking(credentials, legacy_key):
+    raise CreditsUnavailable(
+      "This payment cannot be attributed to this installation. Check the wallet before continuing.",
+      status=409, code="legacy_payment_unverified")
   return None, credentials["pairing"]
 
 

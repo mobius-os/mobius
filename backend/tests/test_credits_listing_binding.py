@@ -1473,3 +1473,43 @@ def test_invalid_charge_response_does_not_confirm_payment(
   bound.answers[post] = (status, {"charge_id": identifier, "listing_id": LISTING, "replayed": False})
   result = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
   assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
+
+
+@pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("other", [_booking(status="reversed"), _booking(action="other")])
+def test_alternate_booking_cannot_report_a_refusal_for_a_pending_call(
+  client, auth, db, bound, monkeypatch, listing, other,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  app.package_id = "pkg-payer"
+  db.commit()
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{package}"] = other
+  bound.calls.clear()
+  result = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not _calls(bound, post) and not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("listing", [True, False])
+def test_dual_bookings_cannot_switch_the_receipt_on_a_later_retry(
+  client, auth, db, bound, monkeypatch, listing,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  app.package_id = "pkg-payer"
+  db.commit()
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{package}"] = _booking(charge_id=CY)
+  local = f"v2/charges/by-key/{_booked_key(app)}"
+  bound.answers[local] = _booking()
+  headers = _as(db, app, "private")
+  bound.calls.clear()
+  path = "/api/identity/credits/charges"
+  for _ in range(2):
+    retry = client.post(path, json=body, headers=headers)
+    assert retry.status_code == 503 and retry.json()["detail"]["code"] == "charge_outcome_unknown"
+    credits_confirmations.clear()
+  bound.answers[local] = _booking(status="reversed", reversed_micro=400_000)
+  refund = client.post(path, json=body, headers=headers)
+  assert refund.status_code == 409 and refund.json()["detail"]["code"] == "charge_reversed"
+  assert not _calls(bound, post) and not credits_confirmations.waiting(app.install_id)
