@@ -69,6 +69,11 @@ from app.config import get_settings
 log = logging.getLogger(__name__)
 
 WORKSPACES_DIRNAME = "agent-workspaces"
+# What a copy's scan can see. A copy recorded before version 2 was synced by a
+# scan that skipped every folder an ignore rule matched by its contents
+# (``assets/*`` beside ``!assets/logo.png``), so the files the agent left there
+# have no base; ``_hold_unbased`` sorts them out before they can publish.
+SCAN_VISIBILITY = 2
 BACKGROUND_PUBLISH_SECS = 3.0
 
 
@@ -389,7 +394,7 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
     def project_path(name: str) -> str:
       return name if relative == "." else f"{relative}/{name}"
     dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(current, name))
-               and _publishes(project_path(name) + "/x", rules)]
+               and project_scan.enters(project_path(name), rules)]
     for name in files:
       path = project_path(name)
       if not _publishes(path, rules):
@@ -462,7 +467,7 @@ def _seed(ws: Workspace) -> None:
   bases, executable = _agree_bases(ws)
   _write_bases(ws, bases)
   _write_executable(ws, executable, bases)
-  storage_io.atomic_write(_identity_path(ws), json.dumps({"project_id": ws.project_id}), mode=0o600)
+  _write_identity(ws)
 
 
 def _agree_bases(ws: Workspace) -> tuple[dict[str, str], set[str]]:
@@ -606,10 +611,13 @@ async def prepare(chat_id: str) -> Workspace | None:
     chat_id, project_id, root.resolve(), folder_for(chat_id), base / "meta", name,
     author_key=author_key,
   )
-  if not ws.folder.exists() or _recorded_project(ws) != project_id:
+  identity = _identity(ws)
+  if not ws.folder.exists() or identity.get("project_id") != project_id:
     # New, or left from something else under this id: start it afresh.
     await asyncio.to_thread(_reset, ws)
     await asyncio.to_thread(_seed, ws)
+  elif identity.get("visibility") != SCAN_VISIBILITY:
+    await asyncio.to_thread(_hold_unbased, ws)
   return ws
 
 
@@ -617,11 +625,97 @@ def _identity_path(ws: Workspace) -> Path:
   return ws.meta / "workspace.json"
 
 
-def _recorded_project(ws: Workspace) -> str | None:
+def _identity(ws: Workspace) -> dict:
   try:
-    return json.loads(_identity_path(ws).read_text()).get("project_id")
-  except (OSError, ValueError, AttributeError):
+    data = json.loads(_identity_path(ws).read_text())
+    return data if isinstance(data, dict) else {}
+  except (OSError, ValueError):
+    return {}
+
+
+def _write_identity(ws: Workspace) -> None:
+  storage_io.atomic_write(_identity_path(ws), json.dumps(
+    {"project_id": ws.project_id, "visibility": SCAN_VISIBILITY},
+  ), mode=0o600)
+
+
+def _hold_unbased(ws: Workspace) -> None:
+  """Sort out the files a copy from before ``SCAN_VISIBILITY`` holds with no
+  base, before its first step. Neither such a file nor the project's at the
+  same path was made on the other, so publishing it would replace the
+  project's file as if the agent had edited it (and taking in would replace
+  the agent's). One the project holds the same (bytes and mode) is agreed;
+  one the project lacks is the agent's new work and publishes as such; any
+  other is held (``unbased.json``): both copies stay as they are until the
+  agent edits its own (``_unbased``) or the project comes to match it."""
+  rules = project_scan.IgnoreRules.for_root(ws.root)
+  bases = _read_bases(ws)
+  agreed = _read_executable(ws, bases)
+  held = _meta_json(ws, "unbased.json")
+  seen = _scan_published(ws.folder, rules, ws.workspace_cache)
+  for path, revision in seen.files.items():
+    if path in bases:
+      continue
+    mine = (revision, path in seen.executable)
+    theirs = _project_state(ws.root, path)
+    if theirs is None:
+      continue
+    if theirs == mine:
+      try:
+        content, _executable = read_file(ws.folder, path)
+        if project_versions.revision_of(content) == revision:
+          project_versions.keep(ws.project_id, content)  # a base later merges can read
+          _agree(bases, agreed, path, mine)
+          continue
+      except (OSError, OverflowError, AgentChanged):
+        pass
+    held[path] = list(mine)
+  _write_bases(ws, bases)
+  _write_executable(ws, agreed, bases)
+  _write_meta_json(ws, "unbased.json", held)
+  _write_identity(ws)
+
+
+_ELSEWHERE = ("", False)  # not a plain file the copy could hold
+
+
+def _project_state(root: Path, path: str) -> tuple[str, bool] | None:
+  """(revision, executable) of the project's file at ``path``; None when
+  nothing is there, ``_ELSEWHERE`` for anything else (a link, a folder, or a
+  file that cannot be read)."""
+  if not os.path.lexists(root / path):
     return None
+  from app import workspace_files
+  try:
+    target = workspace_files.resolve_path(root, path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+    revision = workspace_files.file_revision(target)
+    executable = bool(os.lstat(target).st_mode & 0o111)
+  except (OSError, ValueError):
+    return _ELSEWHERE
+  return _ELSEWHERE if revision is None else (revision, executable)
+
+
+def _unbased(ws: Workspace, bases: dict[str, str], seen: project_scan.Scan) -> dict[str, tuple[str, bool]]:
+  """The files ``_hold_unbased`` still holds back: each one is released
+  once the agent changes it (content or mode) or removes it, or once it has
+  a base (the project came to match it)."""
+  held = _meta_json(ws, "unbased.json")
+  if not held:
+    return {}
+  kept: dict[str, tuple[str, bool]] = {}
+  for path, state in held.items():
+    if path in bases or not isinstance(state, list) or len(state) != 2:
+      continue
+    state = (str(state[0]), bool(state[1]))
+    if path in seen.files:
+      if (seen.files[path], path in seen.executable) != state:
+        continue
+    elif seen.gone(path):
+      continue
+    kept[path] = state
+  if len(kept) != len(held):
+    _write_meta_json(ws, "unbased.json", {path: list(state) for path, state in kept.items()})
+  return kept
 
 
 def _reset(ws: Workspace) -> None:
@@ -661,7 +755,8 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   rules = project_scan.IgnoreRules.for_root(ws.root)
   bases = await asyncio.to_thread(_read_bases, ws)
   seen = await asyncio.to_thread(_scan_published, ws.folder, rules, ws.workspace_cache)
-  local = seen.files
+  held = await asyncio.to_thread(_unbased, ws, bases, seen)
+  local = {path: revision for path, revision in seen.files.items() if path not in held}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
   ws.unread = _unread(seen, rules)
   ws.partial = not seen.complete
@@ -938,6 +1033,7 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
 
   project_seen, contents = project_writes.consistent(ws.project_id, read_project)
   local_seen = _scan_published(ws.folder, rules, ws.workspace_cache)
+  held = _unbased(ws, bases, local_seen)
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
   # A mode change is a change like an edit, in both directions.
@@ -952,6 +1048,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
     if mine == theirs:
       _agree(bases, agreed, path, theirs)
       continue
+    if path in held:
+      continue  # neither copy replaces the other (``_hold_unbased``)
     if mine != base:
       waiting.append(path)
       continue

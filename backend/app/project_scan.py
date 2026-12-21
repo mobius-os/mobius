@@ -95,7 +95,8 @@ class IgnoreRules:
         line = line[1:]
       line = line.replace("\\ ", " ")
       folder_only = line.endswith("/")
-      line = line.strip("/") if folder_only else line
+      # Only the trailing folder marker goes: a leading ``/`` still anchors.
+      line = line.rstrip("/") if folder_only else line
       anchored = line.startswith("/") or "/" in line
       line = line.lstrip("/")
       if not line:
@@ -166,6 +167,13 @@ def included(path: str, rules: IgnoreRules) -> bool:
   return eligible(path) and not rules.ignores(path)
 
 
+def enters(folder: str, rules: IgnoreRules) -> bool:
+  """Whether a project-relative folder may hold project files: one the rules
+  ignore as a folder is pruned whole, while one ignored only by its contents
+  (``assets/*`` beside ``!assets/logo.png``) is still entered."""
+  return eligible(folder + "/x") and not rules.ignores(folder, folder=True)
+
+
 class RevisionCache:
   """Remembers file revisions by (size, mtime) so a scan rereads only what
   changed. One per root; bounded by the tracked-file cap."""
@@ -229,7 +237,7 @@ def scan(root: Path, rules: IgnoreRules | None = None, cache: RevisionCache | No
         continue
       if is_folder:
         # Prune whole excluded folders (node_modules, .git, ignored builds).
-        if eligible(path + "/x") and not rules.ignores(path, folder=True):
+        if enters(path, rules):
           stack.append(Path(entry.path))
         continue
       if not is_file or not included(path, rules):

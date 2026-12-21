@@ -394,3 +394,21 @@ def test_a_direct_edit_reaches_the_owners_open_views_at_once(client, auth, db, s
   assert [(event["type"], event["change"]["path"]) for event in published] == [
     ("project_file_changed", "story.md"),
   ]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_a_leading_slash_keeps_a_folder_rule_at_the_root(tmp_path, preview):
+  from app import project_builders, project_scan
+  root = tmp_path / "src"
+  (root / "assets").mkdir(parents=True)
+  (root / "assets/logo.png").write_bytes(b"root")
+  (root / "packages/widget/assets").mkdir(parents=True)
+  (root / "packages/widget/assets/logo.png").write_bytes(b"nested")
+  (root / ".gitignore").write_text("/assets/\n")
+  if preview:
+    out = tmp_path / "out"
+    project_builders._copy_project_sources(root, out)
+    kept = {p.relative_to(out).as_posix() for p in out.rglob("*.png")}
+  else:
+    kept = {p for p in project_scan.scan(root).files if p.endswith(".png")}
+  assert kept == {"packages/widget/assets/logo.png"}

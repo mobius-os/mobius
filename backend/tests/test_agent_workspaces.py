@@ -1208,3 +1208,83 @@ def test_a_build_a_members_save_queued_waits_until_the_agents_turn_settles(clien
   finally:
     project_autobuild.reset_for_tests()
   assert rounds == [project]
+
+
+# -- files a copy held before the scan could see them --------------------------------
+
+_LOGO_RULES = "assets/*\n!assets/logo.png\n"
+
+
+def _logo_project(client, auth, db):
+  project, mo = _project(client, auth, files={".gitignore": _LOGO_RULES, "app.py": "x\n"})
+  root = _root(db, project)
+  (root / "assets").mkdir()
+  (root / "assets" / "logo.png").write_bytes(b"project logo\n")
+  (root / "assets" / "other.png").write_bytes(b"ignored\n")
+  return project, mo, root
+
+
+def _as_copied_before_the_upgrade(ws, logo: bytes) -> str:
+  """Make ``ws`` what a copy seeded and synced by the old scan looks like:
+  it never entered ``assets/``, so the agent's own logo there has no base,
+  and its metadata predates the scan seeing such files."""
+  (ws.folder / "assets").mkdir(exist_ok=True)
+  (ws.folder / "assets" / "logo.png").write_bytes(logo)
+  bases = agent_workspaces._read_bases(ws)
+  bases.pop("assets/logo.png", None)
+  agent_workspaces._write_bases(ws, bases)
+  agent_workspaces._identity_path(ws).write_text(json.dumps({"project_id": ws.project_id}))
+  return ws.chat_id
+
+
+def test_seeding_copies_a_file_included_inside_an_ignored_folder(client, auth, db):
+  project, _mo, _root_dir = _logo_project(client, auth, db)
+  ws = _ws(db, project, "agent-seed-logo")
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert not (ws.folder / "assets" / "other.png").exists()
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+
+
+def test_a_divergent_copy_the_old_scan_never_saw_survives_the_first_sync(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_before_the_upgrade(_ws(db, project, "agent-upgrade"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))  # reopened after the upgrade
+  report = _step(ws)
+  _step(ws, take_in=False, builds=True)
+  # Neither copy was an edit of the other: both stay, nothing is published or
+  # taken in, and the copy is not reclaimable while it holds the difference.
+  assert (root / "assets" / "logo.png").read_bytes() == b"project logo\n"
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"agent logo\n"
+  assert report.published == [] and report.incoming == [] and report.waiting == []
+  assert not [row for row in _rows(db, project) if row.path == "assets/logo.png"]
+  assert agent_workspaces._holds_unpublished(ws)
+  # A deliberate edit in the copy publishes as usual, combined with the project's.
+  (ws.folder / "assets" / "logo.png").write_bytes(b"agent logo, edited\n")
+  report = _step(ws)
+  assert [o.path for o in report.published] == ["assets/logo.png"]
+  assert "assets/logo.png" in agent_workspaces._read_bases(ws)
+  assert "assets/logo.png" not in agent_workspaces._meta_json(ws, "unbased.json")
+
+
+def test_a_matching_copy_the_old_scan_never_saw_is_agreed_without_publishing(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  chat_id = _as_copied_before_the_upgrade(_ws(db, project, "agent-upgrade-same"), b"project logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert report.published == [] and report.incoming == []
+  assert agent_workspaces._read_bases(ws)["assets/logo.png"] == _rev("project logo\n")
+  assert not agent_workspaces._holds_unpublished(ws)
+  # Agreed, so the project's next version reaches the copy.
+  (root / "assets" / "logo.png").write_bytes(b"project logo v2\n")
+  assert "assets/logo.png" in _step(ws).incoming
+  assert (ws.folder / "assets" / "logo.png").read_bytes() == b"project logo v2\n"
+
+
+def test_a_file_the_old_scan_never_saw_and_the_project_lacks_publishes(client, auth, db):
+  project, _mo, root = _logo_project(client, auth, db)
+  (root / "assets" / "logo.png").unlink()
+  chat_id = _as_copied_before_the_upgrade(_ws(db, project, "agent-upgrade-new"), b"agent logo\n")
+  ws = asyncio.run(agent_workspaces.prepare(chat_id))
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("assets/logo.png", pm.APPLIED)]
+  assert (root / "assets" / "logo.png").read_bytes() == b"agent logo\n"
