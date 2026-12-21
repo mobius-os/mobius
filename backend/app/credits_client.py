@@ -932,12 +932,16 @@ def _has_booking(credentials: dict, key: str) -> bool:
 
 def booked_charge(keys: tuple[str, ...], app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
-                  read_only: bool, reference: ChargeReference | None) -> tuple[dict | None, str]:
+                  read_only: bool, reference: ChargeReference | None,
+                  stable_key: str | None = None) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
 
   A pending dispatch identifies the one reference that can settle it.
   Otherwise prefer the package, then this installation, never another's.
-  Keys from before installation scoping are not consulted.
+
+  ``stable_key`` is the row-number key the stable release paid local apps
+  under. A booking there cannot be attributed to this installation, so it is
+  never a receipt, but it stops a new Pay until the owner checks the wallet.
 
   A recorded dispatch belongs to the wallet it was sent to, not to the key
   that reached it: after the owner reconnects with a replacement key, the
@@ -999,6 +1003,12 @@ def booked_charge(keys: tuple[str, ...], app: str, action: str, *,
       if booked is not None:
         remember(key)
         return booked, journal or credentials["pairing"]
+  # Only an explicit miss clears it: an unreadable answer is not proof.
+  if reference is None and stable_key and _has_booking(credentials, stable_key):
+    raise CreditsUnavailable(
+      "This call may already have been paid by an earlier Möbius version. Check your "
+      "wallet before paying again. Nothing was charged.",
+      status=409, code="legacy_payment_unverified")
   return None, credentials["pairing"]
 
 

@@ -206,9 +206,10 @@ def test_listing_mode_needs_a_listing_and_legacy_mode_refuses_one(
   refused = client.post("/api/identity/credits/charges", json=NO_LISTING,
                         headers=_as(db, stable_app, "private"))
   assert refused.status_code == 409 and refused.json()["detail"]["code"] == "listing_required"
-  # The lookup is read-only: nothing was put to the owner or charged.
+  # Both lookups are read-only: nothing was put to the owner or charged.
+  old = credits_client.app_scoped_key(f"app:{stable_app.id}", CHARGE["idempotency_key"])
   assert [(c["method"], c["url"].split("/api/billing/")[1]) for c in paired.calls] == [
-    ("GET", f"v2/charges/by-key/{key}")]
+    ("GET", f"v2/charges/by-key/{key}"), ("GET", f"v2/charges/by-key/{old}")]
   assert client.get(f"/api/apps/{stable_app.id}/credits-charges", headers=auth).json()["payments"] == []
 
 
@@ -266,23 +267,43 @@ def test_a_replacement_installation_starts_with_its_own_payment(client, auth, db
   assert not _calls(bound, "v2/charges")
 
 
-@pytest.mark.parametrize("listing", [True, False])
-def test_a_booking_from_before_installation_keys_is_not_consulted(
-  client, auth, db, bound, monkeypatch, listing,
+@pytest.mark.parametrize("listing, body", [(False, NO_LISTING), (True, CHARGE), (True, NO_LISTING)])
+def test_a_stable_release_booking_stops_a_second_pay_without_a_receipt(
+  client, auth, db, bound, monkeypatch, listing, body,
 ):
-  # Pre-upgrade payments were test payments: the owner chose to let them go
-  # rather than recover them. The old row-number key is never read, so a
-  # booking under it neither blocks nor settles this call.
+  # The stable release paid local apps under their row number. That booking
+  # can't be attributed to this installation, but it must never be bought
+  # again as a fresh Pay, nor hidden behind listing_required.
   app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
   monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
   bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
     {"action": "run", "price_micro": 400_000}]})
   old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
   bound.answers[f"v2/charges/by-key/{old}"] = _booking()
+  path = "/api/identity/credits/charges"
+  for _ in range(2):
+    result = client.post(path, json=body, headers=_as(db, app, "private"))
+    assert result.status_code == 409 and result.json()["detail"]["code"] == "legacy_payment_unverified"
+    assert CHARGE_ID not in result.text and "amount_micro" not in result.text
+    assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("answer", [httpx.ReadTimeout("no answer"), (503, {"detail": "busy"})])
+@pytest.mark.parametrize("listing", [True, False])
+def test_an_unreadable_stable_release_lookup_cannot_open_pay(
+  client, auth, db, bound, monkeypatch, answer, listing,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{old}"] = answer
   result = client.post("/api/identity/credits/charges", json=CHARGE if listing else NO_LISTING,
                        headers=_as(db, app, "private"))
-  assert result.status_code == 409 and result.json()["detail"]["code"] == "confirmation_required"
-  assert not _calls(bound, f"v2/charges/by-key/{old}")
+  assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
 
 
@@ -945,7 +966,7 @@ def test_the_manifest_refuses_a_malformed_creator_id(target):
 # --- With the setting off ------------------------------------------------------------
 
 
-def test_handle_checkout_only_uses_v2_to_check_the_installation_key(client, auth, db, paired):
+def test_handle_checkout_only_uses_v2_to_check_the_installation_and_stable_keys(client, auth, db, paired):
   assert get_settings().credits_listing_binding is False
   paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
     {"action": "run", "description": "Run", "price_micro": 400_000}]})
@@ -968,7 +989,8 @@ def test_handle_checkout_only_uses_v2_to_check_the_installation_key(client, auth
   assert client.post("/api/identity/credits/charges", json=legacy, headers=headers).status_code == 200
   [sent] = _calls(paired, "charges")
   assert sent["json"]["seller"] == "ana" and "listing_id" not in sent["json"]
-  lookup = [("GET", f"v2/charges/by-key/{_booked_key(app)}")]
+  old = credits_client.app_scoped_key(f"app:{app.id}", legacy["idempotency_key"])
+  lookup = [("GET", f"v2/charges/by-key/{key}") for key in (_booked_key(app), old)]
 
   def v2_calls():
     return [(c["method"], c["url"].split("/api/billing/")[1])

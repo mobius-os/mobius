@@ -162,10 +162,13 @@ with the wallet data: loss or rollback of the entire directory cannot be
 distinguished from first use or an older state. Reconcile with the wallet
 before retrying after data loss.
 A matching, still-paid call returns its receipt without another price
-quote or question. Payments made before installation-scoped keys, under
-the app's row number, are not looked up: they neither block a new Pay nor
-return a receipt, so a retry of such a call asks Pay again. In listing mode a
-handle retry with no booking under its own keys answers `listing_required`.
+quote or question. If neither key was used, the wallet must also rule out
+a booking under the app's row number, the key the stable release paid
+local apps under. Such a booking is never returned as a receipt: it answers
+409 `legacy_payment_unverified` before any question, missing-listing or
+changed-price refusal, and nothing is charged. Stop and check the wallet; do
+not rotate the key. In listing mode a handle retry with no booking under any
+of these keys answers `listing_required`.
 A lookup that cannot answer leaves the outcome unknown. A credits service
 released before booking lookup refuses every checkout, local or packaged, handle
 or listing, with 409 `credits_service_outdated` before any question, nothing
