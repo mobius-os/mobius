@@ -467,6 +467,49 @@ def test_activity_read_keeps_events_on_both_sides_of_damage(damaged):
   assert len(list(activity.read_events(now, now))) == 2
 
 
+@pytest.mark.parametrize("ending", [b"\r", b"\r\n", b"\n"])
+def test_activity_read_keeps_record_boundaries_for_every_line_ending(ending):
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  events = [
+    json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": slug}).encode()
+    for slug in ("a", "b")
+  ]
+  path.write_bytes(events[0] + ending + b"\xff" + ending + events[1] + b"\n")
+  assert [e["slug"] for e in activity.read_events(now, now)] == ["a", "b"]
+
+
+def test_activity_append_rotates_old_cr_only_file_without_losing_it():
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  old = datetime.now(timezone.utc) - timedelta(days=activity.ROTATION_DAYS + 1)
+  records = [
+    json.dumps({"ev": "app_open", "ts": old.isoformat(), "slug": slug})
+    for slug in ("a", "b")
+  ]
+  path.write_bytes("".join(r + "\r" for r in records).encode())
+
+  assert activity.log_event("app_open", slug="new")
+  assert [line["slug"] for line in _read_lines()] == ["new"]
+  events = activity.read_events(old, datetime.now(timezone.utc))
+  assert [e["slug"] for e in events] == ["a", "b", "new"]
+
+
+def test_activity_append_keeps_recent_cr_terminated_records():
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  record = json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": "a"})
+  path.write_bytes(record.encode() + b"\r" + b'{"ev":"app_op')
+
+  assert activity.log_event("app_open", slug="new")
+  assert path.read_bytes().startswith(record.encode() + b"\r{")
+  since = now - timedelta(minutes=1)
+  events = activity.read_events(since, datetime.now(timezone.utc))
+  assert [e["slug"] for e in events] == ["a", "new"]
+
+
 def test_read_events_skips_malformed_lines():
   """A corrupt JSON line in the middle must not block the rest from
   yielding."""

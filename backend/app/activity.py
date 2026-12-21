@@ -259,13 +259,14 @@ def log_events(
         size = f.tell()
         if size:
           f.seek(-1, os.SEEK_END)
-          if f.read(1) != b"\n":
+          if f.read(1) not in (b"\n", b"\r"):
             # Repair a partial tail left by a prior interrupted append so the
-            # retried first event starts on a parseable line.
+            # retried first event starts on a parseable line. A bare CR ends a
+            # record for the reader too, so it is a boundary to keep.
             f.seek(0)
             content = f.read()
-            last_newline = content.rfind(b"\n")
-            f.truncate(last_newline + 1 if last_newline >= 0 else 0)
+            last_boundary = max(content.rfind(b"\n"), content.rfind(b"\r"))
+            f.truncate(last_boundary + 1)
             f.seek(0, os.SEEK_END)
         f.write(encoded)
         f.flush()
@@ -520,18 +521,29 @@ def _event_source_snapshot(active: Path):
     stack.close()
 
 
+def _records(source):
+  """Yields non-blank records from a binary source.
+
+  Binary iteration splits only at LF, but the log has always been read with
+  universal newlines, so a bare CR or CRLF also ends a record. Keep those
+  boundaries; decoding stays per record so one invalid byte drops one record.
+  """
+  for chunk in source:
+    for record in chunk.splitlines():
+      record = record.strip()
+      if record:
+        yield record
+
+
 def _yield_events_from_source(path: Path, source):
   """Iterates parsed event dicts from one JSONL file. Malformed lines
   are skipped silently — the log is sidecar data, not a database, and
   a single bad line must not block the rest from reaching the consumer.
   Missing `ts` or non-string `ts` likewise drops the line."""
   try:
-    for line in source:
-      line = line.strip()
-      if not line:
-        continue
+    for record in _records(source):
       try:
-        ev = json.loads(line.decode("utf-8"))
+        ev = json.loads(record.decode("utf-8"))
       except ValueError:
         continue
       if not isinstance(ev, dict):
