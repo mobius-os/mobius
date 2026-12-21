@@ -368,6 +368,25 @@ def test_a_burst_over_the_cap_is_recorded_without_another_file_event(client, aut
   assert watch.behind is False
 
 
+@pytest.mark.parametrize("preview", [False, True])
+def test_a_folder_with_one_included_child_is_not_pruned(tmp_path, preview):
+  from app import project_builders, project_scan
+  root = tmp_path / "src"
+  (root / "assets").mkdir(parents=True)
+  (root / "assets/logo.png").write_bytes(b"keep")
+  (root / "assets/other.png").write_bytes(b"skip")
+  (root / ".gitignore").write_text("assets/*\n!assets/logo.png\n")
+  if preview:
+    out = tmp_path / "out"
+    project_builders._copy_project_sources(root, out)
+    assert (out / "assets/logo.png").read_bytes() == b"keep"
+    assert not (out / "assets/other.png").exists()
+  else:
+    seen = project_scan.scan(root)
+    assert "assets/logo.png" in seen.files
+    assert "assets/other.png" not in seen.files
+
+
 def test_files_the_gitignore_excludes_are_not_followed(client, auth, db, shared):
   root = _root(db, shared["project"])
   (root / "coverage").mkdir()
