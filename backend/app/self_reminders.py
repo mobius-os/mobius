@@ -68,11 +68,8 @@ MAX_NOTE_LEN = 2000
 # contents) is the signal; an empty file is enough to enable dispatch.
 _SENTINEL_NAME = "self-reminders.enabled"
 
-# Per-process write serialization, mirroring activity.py: hold the lock
-# across the append so two concurrent enqueue/mark/cancel calls from the
-# single uvicorn worker can't interleave half-lines. The cron dispatcher
-# reads in a separate process and tolerates a torn final line by skipping
-# it, so no cross-process lock is needed.
+# Serialize each state check and its append together in the single
+# worker. The dispatcher can still read without taking this lock.
 _write_lock = threading.Lock()
 
 
@@ -157,7 +154,7 @@ def _fold_latest(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def _append(record: dict[str, Any]) -> None:
-  """Appends one record as a JSONL line under the write lock.
+  """Appends one record as a JSONL line while the caller holds the write lock.
 
   Raises OSError on a write failure — unlike activity.py (sidecar
   telemetry that swallows errors), a self-reminder that silently fails
@@ -167,16 +164,15 @@ def _append(record: dict[str, Any]) -> None:
   """
   path = _store_path()
   line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-  with _write_lock:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as f:
-      # Preserve the tail, but never let a torn write consume the next record.
-      if f.tell():
-        f.seek(-1, 2)
-        if f.read(1) != b"\n":
-          line = "\n" + line
-      f.write((line + "\n").encode("utf-8"))
-      f.flush()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  with path.open("a+b") as f:
+    # Preserve the tail, but never let a torn write consume the next record.
+    if f.tell():
+      f.seek(-1, 2)
+      if f.read(1) != b"\n":
+        line = "\n" + line
+    f.write((line + "\n").encode("utf-8"))
+    f.flush()
 
 
 def _coerce_due_at(
@@ -261,12 +257,6 @@ def enqueue(
     raise ReminderError(f"note is too long (max {MAX_NOTE_LEN} chars).")
   resolved_due = _coerce_due_at(due_at, due_in_seconds, now)
 
-  if count_pending(chat_id) >= MAX_PENDING_PER_CHAT:
-    raise ReminderError(
-      f"this chat already has {MAX_PENDING_PER_CHAT} pending reminders "
-      "(the cap). Cancel one before adding another."
-    )
-
   record = {
     "id": uuid.uuid4().hex,
     "chat_id": chat_id,
@@ -275,7 +265,13 @@ def enqueue(
     "created_at": now,
     "status": "pending",
   }
-  _append(record)
+  with _write_lock:
+    if count_pending(chat_id) >= MAX_PENDING_PER_CHAT:
+      raise ReminderError(
+        f"this chat already has {MAX_PENDING_PER_CHAT} pending reminders "
+        "(the cap). Cancel one before adding another."
+      )
+    _append(record)
   return record
 
 
@@ -340,17 +336,18 @@ def _transition(reminder_id: str, new_status: str) -> dict[str, Any]:
   dispatcher idempotent — a reminder already marked done can't be
   re-dispatched.
   """
-  latest = _fold_latest(_read_all_records())
-  current = latest.get(reminder_id)
-  if current is None:
-    raise ReminderError(f"no reminder with id {reminder_id!r}.")
-  if current.get("status") != "pending":
-    raise ReminderError(
-      f"reminder {reminder_id!r} is already "
-      f"{current.get('status')!r}, not pending."
-    )
-  updated = dict(current)
-  updated["status"] = new_status
-  updated["resolved_at"] = int(time.time())
-  _append(updated)
-  return updated
+  with _write_lock:
+    latest = _fold_latest(_read_all_records())
+    current = latest.get(reminder_id)
+    if current is None:
+      raise ReminderError(f"no reminder with id {reminder_id!r}.")
+    if current.get("status") != "pending":
+      raise ReminderError(
+        f"reminder {reminder_id!r} is already "
+        f"{current.get('status')!r}, not pending."
+      )
+    updated = dict(current)
+    updated["status"] = new_status
+    updated["resolved_at"] = int(time.time())
+    _append(updated)
+    return updated

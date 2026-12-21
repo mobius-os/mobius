@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
-import { saveTypedText, takeInNewerText } from '../projectTextSave.js'
+import { saveStatus, saveTypedText, takeInNewerText } from '../projectTextSave.js'
 import { mergeText } from '../textMerge.js'
 
 const revisionOf = text => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -86,6 +86,24 @@ test('the version the typing started from is handed over when the server lacks i
   await saveTypedText(server.source, { path: 'a.txt', text: 'one!\n', base: opened, baseRevision: revisionOf(opened), typedFrom })
   assert.ok(server.versions.has(typedFrom.revision))
   assert.equal(server.files['a.txt'], 'one!\n')
+})
+
+test('a hand-over refused for room says why, not that a version was missing', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const message = 'This Möbius is low on disk space, so it is not taking new content from collaborators.'
+  server.source.keepVersion = async () => json({ detail: { code: 'storage_low', message } }, 413)
+  const typedFrom = { revision: revisionOf('zero\n'), text: 'zero\n' }
+  await assert.rejects(
+    saveTypedText(server.source, { path: 'a.txt', text: 'one!\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom }),
+    error => error.code === 'storage_low' && error.message === message,
+  )
+})
+
+test('a refused save shows as not saved, not as typing in progress', () => {
+  assert.equal(saveStatus({ saving: false, refused: true, typing: true }), 'Not saved')
+  assert.equal(saveStatus({ saving: true, refused: true, typing: true }), 'Saving…')
+  assert.equal(saveStatus({ saving: false, refused: false, typing: true }), 'Typing…')
+  assert.equal(saveStatus({ saving: false, refused: false, typing: false }), 'Saved')
 })
 
 test('a renamed file is reported with where it went', async () => {

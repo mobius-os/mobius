@@ -2005,6 +2005,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0138_app_source_reviews",
     "0137_bound_remote_project_access",
     "0140_bind_agent_relay_grants_to_invites",
+    "0139_retire_saved_copy_sessions",
   ]
   assert second == first
 

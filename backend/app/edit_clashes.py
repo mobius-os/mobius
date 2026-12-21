@@ -354,11 +354,26 @@ async def bring_back(project_id: str, root: Path, clash_id: str, actor: str, by:
       spec = project_writes.ClashSpec(older=older, base_revision=base_revision)
     else:
       spec = None
-    landed = await settled.run_settled(project_writes.land, project_writes.Write(
+    write = project_writes.Write(
       project_id=project_id, root=root, path=path, content=written, actor_key=actor,
       display_name=by, replaces=_revision(current), clash=spec, restores_clash_id=clash_id,
-    ))
+    )
+    landed = await settled.run_settled(_land_counted, write)
   return [change_id for change_id in (landed.move_change_id, landed.change_id) if change_id is not None]
+
+
+def _land_counted(write):
+  """Land a brought-back edit. A member's is held to the room members are
+  given, as any of their writes is (``project_member_storage.counted``).
+  Raises ``NoRoomToKeep`` when there is no room to keep the large file it
+  replaces."""
+  from app import project_member_storage, project_versions, project_writes
+  landing = project_writes.plan([write])
+  with project_member_storage.counted(write.project_id, write.root, write.actor_key, landing) as count:
+    [landed] = count.report(project_writes.land_many(landing))
+  if landed is None:
+    raise project_versions.NoRoomToKeep(f"no room to keep {write.path} before it is replaced")
+  return landed
 
 
 def _revision(content: bytes | None) -> str | None:
