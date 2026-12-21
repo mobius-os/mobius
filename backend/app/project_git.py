@@ -838,6 +838,20 @@ def _project_relative(
   return path
 
 
+def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tuple[str, ...]:
+  """Exclude hidden output from a Git read, so it never spends the read budget.
+
+  Mirrors ``SourceVisibility.hides`` for paths under ``context.scope``.
+  """
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  glob_prefix = re.sub(r"([*?\[\\])", r"\\\1", prefix)
+  specs = [f":(exclude,literal){prefix}{name}" for name in sorted(visibility.hidden_root_dirs)]
+  for name in sorted(visibility.hidden_dirs):
+    name = re.sub(r"([*?\[\\])", r"\\\1", name)
+    specs += [f":(exclude,glob){glob_prefix}**/{name}", f":(exclude,glob){glob_prefix}**/{name}/**"]
+  return tuple(specs)
+
+
 def _status_name(code: str) -> str:
   if "U" in code or code in {"AA", "DD"}:
     return "conflict"
@@ -882,7 +896,7 @@ def project_status(
   code, output, truncated = _run_git(
     context.repo,
     "status", "--porcelain=v1", "-z", "--untracked-files=all",
-    "--no-renames", "--", context.scope,
+    "--no-renames", "--", context.scope, *_hidden_pathspecs(context, visibility),
   )
   if code != 0:
     return {
@@ -1096,14 +1110,15 @@ def applied_source_status(
   context = _discover(root)
   if context is None or context.repo != context.root:
     return unknown
-  code, output, truncated = _run_git(
-    # A rename reports only its destination, which can be outside visible source.
-    root, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", accepted_commit, "--", ".",
+  # A yes/no answer over visible source only: listing paths could exceed the
+  # read budget. Without renames, a move out of visible source is a deletion.
+  code, _output, truncated = _run_git(
+    root, "diff", "--quiet", "--no-renames", "--no-ext-diff", accepted_commit,
+    "--", ".", *_hidden_pathspecs(context, visibility), limit=4096,
   )
-  if code != 0 or truncated:
+  if code not in (0, 1) or truncated:
     return unknown
-  changed = any(_project_relative(context, path.decode("utf-8", "replace"), visibility=visibility)
-                for path in output.split(b"\0") if path)
+  changed = code == 1
   # Git diff omits new, untracked source files. The existing bounded status read
   # already includes them and applies the Project's source visibility boundary.
   added = any(row["status"] == "untracked" for row in status.get("changes", []))

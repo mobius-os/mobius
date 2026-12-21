@@ -535,6 +535,81 @@ def test_applied_source_still_ignores_moves_within_artifacts(tmp_path):
   assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "current"}
 
 
+def _many_long_paths(folder: Path, count: int) -> None:
+  # Enough long names to exceed the 512 KiB Git read budget when listed.
+  folder.mkdir(parents=True)
+  for index in range(count):
+    (folder / f"{index:05d}-{'n' * 200}.js").write_text("x\n")
+
+
+@pytest.mark.parametrize("destination", ["moved", "artifacts/moved"])
+def test_applied_source_answers_large_committed_renames(tmp_path, destination):
+  _git(tmp_path, "init", "-b", "main")
+  _many_long_paths(tmp_path / "src", 1300)
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  (tmp_path / destination).parent.mkdir(parents=True, exist_ok=True)
+  _git(tmp_path, "mv", "src", destination)
+  _git(tmp_path, "commit", "-m", "Rename")
+
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"] is False and status["changes"] == []
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_applied_source_ignores_large_renames_within_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _many_long_paths(tmp_path / "artifacts/old", 1300)
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _git(tmp_path, "mv", "artifacts/old", "artifacts/new")
+  _git(tmp_path, "commit", "-m", "Rename build output")
+
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "current"}
+  (tmp_path / "index.js").write_text("export default 2\n")
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_status_is_not_truncated_by_untracked_root_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _many_long_paths(tmp_path / "artifacts", 2600)
+  (tmp_path / "index.js").write_text("export default 2\n")
+
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"] is False
+  assert [row["path"] for row in status["changes"]] == ["index.js"]
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_status_still_reports_nested_artifacts_and_any_depth_hidden_dirs(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "src/artifacts").mkdir(parents=True)
+  (tmp_path / "src/artifacts/a.js").write_text("nested source\n")
+  (tmp_path / "artifactsish.js").write_text("not the artifacts folder\n")
+  (tmp_path / "src/dist").mkdir()
+  (tmp_path / "src/dist/out.js").write_text("output\n")
+  (tmp_path / "dist").mkdir()
+  (tmp_path / "dist/out.js").write_text("output\n")
+
+  status = project_git.project_status(tmp_path)
+  assert [row["path"] for row in status["changes"]] == [
+    "artifactsish.js", "dist/out.js", "src/artifacts/a.js", "src/dist/out.js",
+  ]
+  hidden = project_git.SourceVisibility(hidden_dirs=frozenset({"dist"}))
+  status = project_git.project_status(tmp_path, visibility=hidden)
+  assert [row["path"] for row in status["changes"]] == ["artifactsish.js", "src/artifacts/a.js"]
+
+
 def test_nested_artifacts_folders_are_reviewable_source(client, auth, db):
   project = client.post('/api/projects', headers=auth, json={'name': 'Nested', 'template_id': 'blank'}).json()
   root = _project_root(db, project)
