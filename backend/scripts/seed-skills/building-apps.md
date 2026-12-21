@@ -625,6 +625,7 @@ window messages; read them with `subscribe` or a `message` listener that checks
   those fields. `"lines-v1"` means a row's `lines` below; without it put the
   change size in `meta` as text. `"ask-v1"` means `ask` below; it is listed
   only when the owner has also granted your app `chat.blocks.ask`.
+  `"tap-confirm-v1"` means `direct` in the confirmation contract below.
 - `{type:'moebius:app-block-refresh', sessionId, generation, reason}`, a hint
   to re-read your own state: `reason` is `turn` (a turn in this chat
   settled) or `visible` (the tab became visible again). It is sent only to a
@@ -657,7 +658,7 @@ any report with a missing, older or newer generation, acknowledgements
 included.
 
 - `actions`: up to 24 `{key, label?, disabled?, busy?, hidden?, open?,
-  confirming?, confirmation?, note?, tone?, status?, statusTone?, links?,
+  confirming?, confirmation?, direct?, note?, tone?, status?, statusTone?, links?,
   badges?}`, one per key from `actions` (a key you do not report stays
   "Loading…"; use `hidden: true` to remove its control). Unknown keys are
   dropped. Text is plain and bounded (`label` and `status` 40, `note` 500);
@@ -808,6 +809,18 @@ double-click on the action, a list swapped just before a click, or a list
 whose first row was never on screen never sends `confirm`. Treat
 `confirm` as a request: check it again in the app before acting, and report
 `busy` and then the result.
+
+**One-tap confirmation** (`tap-confirm-v1`). When the list you would show
+after `activate` is already known from your own data, report the action as
+`confirming: true` with that `confirmation` and `direct: true` from the start.
+The list is drawn as the block's rows, and the action is one button under its
+own `label` (no "Not now"; nothing is pending to cancel) that sends `confirm`.
+It arms exactly like Confirm above. Because no `activate` ran first, the
+`confirm` approves only the list that was on screen: re-check in the app, act
+only if what you would do is still exactly that list, and otherwise do nothing,
+report why, and show the current list for a new press. A host without the
+feature ignores `direct` and draws "Not now" and Confirm, so keep `activate`
+there.
 
 ---
 
