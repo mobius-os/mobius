@@ -6,6 +6,8 @@ import {
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
+import { chooseDialog } from '../../lib/confirmDialog.js'
+import { linkAccessQuestion } from '../../lib/projectMembership.js'
 import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
 import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { clearAppNavLocation } from '../../lib/appNavLocationStore.js'
@@ -4836,6 +4838,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     if (focusComposer) focusSelectedChatComposer(id)
   }
 
+  // A project some people joined by link asks whether they come back with it
+  // (a link is a pass anyone holding it can use). Dismissing the question
+  // recovers nothing: leaving them out deletes their private chats.
+  async function recoverProjectAsking(projectId, payload) {
+    try {
+      return await jsonOrThrow(await api.projects.recover(projectId, payload), 'Project recovery failed')
+    } catch (error) {
+      if (error?.code !== 'link_access_choice') throw error
+      const linkAccess = await chooseDialog(linkAccessQuestion(error.detail))
+      if (!linkAccess) return null
+      return jsonOrThrow(await api.projects.recover(projectId, payload, linkAccess), 'Project recovery failed')
+    }
+  }
+
   async function recoverNotificationAction(notificationId, action) {
     const payload = { notification_id: notificationId }
     if (action.resourceType === 'chat') {
@@ -4856,8 +4872,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
-      const response = await api.projects.recover(action.resourceId, payload)
-      const recovered = await jsonOrThrow(response, 'Project recovery failed')
+      const recovered = await recoverProjectAsking(action.resourceId, payload)
+      // The owner dismissed the question: nothing was recovered.
+      if (!recovered) return { cancelled: true }
       for (const chat of recovered?.chats || []) confirmChatRecovered(String(chat.id))
       void queryClient.invalidateQueries({
         queryKey: projectQueries.keys.chats(action.resourceId), exact: true,

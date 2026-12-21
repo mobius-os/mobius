@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { memberFileSource, roleAllows } from '../projectMembership.js'
+import { linkAccessQuestion, memberFileSource, roleAllows } from '../projectMembership.js'
 
 const WRITES = ['writeFile', 'writeBytes', 'createFolder', 'deleteFile', 'move']
 const COMMITS = ['initGit', 'commitGit']
@@ -26,4 +26,15 @@ test('an unknown role is treated as the least one', () => {
   assert.equal(roleAllows('editor', 'editor'), true)
   assert.equal(roleAllows('maintainer', 'editor'), true)
   assert.equal(memberFileSource('remote-1', 'stranger').readOnly, true)
+})
+
+test('recovering a project asks about link access in plain words, and dismissing it recovers nothing', () => {
+  const both = linkAccessQuestion({ link_members: 2, open_links: 1 })
+  assert.match(both.message, /2 people joined by link, and 1 invite link hasn’t been used yet\./)
+  assert.deepEqual(both.choices.map(choice => [choice.value, choice.label]), [
+    ['end', 'Recover without them'], ['keep', 'Bring them back'],
+  ])
+  assert.equal(both.cancelLabel, undefined)
+  assert.match(linkAccessQuestion({ link_members: 1 }).message, /1 person joined by link\./)
+  assert.match(linkAccessQuestion({ open_links: 3 }).message, /3 invite links haven’t been used yet\./)
 })

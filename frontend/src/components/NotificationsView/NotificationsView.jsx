@@ -111,6 +111,11 @@ export default function NotificationsView({
     setRecoveryState(current => ({ ...current, [notification.id]: 'working' }))
     try {
       const completed = await onRecoveryAction(notification.id, action)
+      if (completed?.cancelled) {
+        // The owner backed out of a question recovering asked: offer it again.
+        setRecoveryState(({ [notification.id]: _working, ...rest }) => rest)
+        return
+      }
       queryClient.setQueryData(notificationQueries.list.key, current => (
         completeNotificationRecovery(current, notification.id, completed.completedAt)
       ))

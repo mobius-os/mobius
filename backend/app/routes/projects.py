@@ -2040,28 +2040,66 @@ def revoke_project_invite(
   return Response(status_code=204)
 
 
-def _retire_member_chats(member_id: str, *, removed: bool) -> None:
-  """From a synchronous route: stop a member's running chats, whose agents
-  edit the project. A removed member's private chats are deleted (nobody
-  can reach them any more); the ones they shared stay readable."""
-  from anyio import from_thread
+async def _retire_member_chats_now(member_id: str, *, removed: bool) -> None:
+  """Stop a member's running chats, whose agents edit the project. A removed
+  member's private chats are deleted (nobody can reach them any more); the
+  ones they shared stay readable."""
   from app import project_guest_chats
   from app.database import SessionLocal
   from app.routes.chats import soft_delete_chat
 
-  async def retire() -> None:
-    with SessionLocal() as db:
-      owner = db.query(models.Owner).first()
-      for row in project_guest_chats.chats_of(db, member_id):
-        if removed and row.shared_at is None:
-          await soft_delete_chat(row.chat_id, owner, db)
-        elif is_chat_running(row.chat_id):
-          await stop_chat_for(row.chat_id)
+  with SessionLocal() as db:
+    owner = db.query(models.Owner).first()
+    for row in project_guest_chats.chats_of(db, member_id):
+      if removed and row.shared_at is None:
+        await soft_delete_chat(row.chat_id, owner, db)
+      elif is_chat_running(row.chat_id):
+        await stop_chat_for(row.chat_id)
+
+
+def _retire_member_chats(member_id: str, *, removed: bool) -> None:
+  """``_retire_member_chats_now`` from a synchronous route."""
+  from anyio import from_thread
 
   try:
-    from_thread.run(retire)
+    from_thread.run(lambda: _retire_member_chats_now(member_id, removed=removed))
   except Exception:
     log.exception("retiring member %s's chats failed", member_id)
+
+
+def _link_access(db: Session, project_id: str):
+  """The project's live link members and its unused invite links."""
+  members = db.query(models.ProjectMember).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+    models.ProjectMember.handle.is_(None),
+  ).all()
+  open_links = db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+    models.ProjectInvite.expires_at > now_naive_utc(),
+  ).count()
+  return members, open_links
+
+
+def _stage_end_link_access(db: Session, project_id: str) -> list[str]:
+  """Recover a deleted project without the access it gave by link (the
+  owner's choice, ``recover_project``): each link member is removed, as
+  ``end_project_membership`` would, and each unused invite link is revoked.
+  Staged in the caller's transaction, so no link session is valid again for
+  a moment. Returns the removed members' ids."""
+  ended_at = now_naive_utc()
+  members, _ = _link_access(db, project_id)
+  for member in members:
+    member.revoked_at = ended_at
+    member.token_epoch += 1
+  db.query(models.ProjectInvite).filter(
+    models.ProjectInvite.project_id == project_id,
+    models.ProjectInvite.consumed_at.is_(None),
+    models.ProjectInvite.revoked_at.is_(None),
+  ).update({models.ProjectInvite.revoked_at: ended_at}, synchronize_session=False)
+  return [str(member.id) for member in members]
 
 
 @router.delete(
@@ -2682,12 +2720,18 @@ async def delete_project(
 async def recover_project(
   project_id: str,
   body: schemas.RecoveryRequest | None = None,
+  # Whether the people who joined by link, and its unused invite links, come
+  # back with it. A project that had any is not recovered until the owner
+  # says (409 ``link_access_choice``): a link is a bearer pass, and bringing
+  # it back silently would hand the project to whoever holds it.
+  link_access: Literal["keep", "end"] | None = Query(default=None),
   owner: models.Owner = Depends(get_current_owner_for_full_access_control),
   db: Session = Depends(get_db),
 ):
   async with serialize_project_lifecycle(project_id):
     completed_at = None
     already_completed = False
+    ended_link_members: list[str] = []
     with PROJECT_LIFECYCLE_LOCK:
       with drawer_pins.serialized_write():
         db.rollback()
@@ -2715,6 +2759,15 @@ async def recover_project(
             raise HTTPException(410, "Recovery window has expired.")
           if not _project_root(project).is_dir():
             raise HTTPException(409, "Project files are unavailable.")
+          if link_access is None:
+            link_members, open_links = _link_access(db, str(project.id))
+            if link_members or open_links:
+              raise HTTPException(409, {
+                "code": "link_access_choice",
+                "message": "Choose whether the people who joined by link come back.",
+                "link_members": len(link_members),
+                "open_links": open_links,
+              })
           deleted_at = project.deleted_at
           from app.shared_app_retention import stage_project_shared_app_recovery
           stage_project_shared_app_recovery(db, str(project.id), deleted_at)
@@ -2725,6 +2778,8 @@ async def recover_project(
           project.deleted_at = None
           for chat in chats:
             chat.deleted_at = None
+          if link_access == "end":
+            ended_link_members = _stage_end_link_access(db, str(project.id))
           if body is not None:
             completed_at = complete_recovery_action(
               db,
@@ -2737,6 +2792,17 @@ async def recover_project(
               ),
             )
           db.commit()
+    if ended_link_members:
+      from app import project_feed
+      project_feed.touch(str(project.id), "members")
+      for member_id in ended_link_members:
+        try:
+          await _retire_member_chats_now(member_id, removed=True)
+        except Exception:
+          log.exception("retiring member %s's chats failed", member_id)
+      # Their private chats were deleted in their own sessions just now.
+      db.expire_all()
+      chats = [chat for chat in chats if chat.deleted_at is None]
     # Repeat these idempotent post-commit steps for a completed receipt. The
     # first request may have committed the database transaction and then lost
     # its response before the in-memory registry or live shell converged.

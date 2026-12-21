@@ -56,3 +56,22 @@ export function memberFileSource(projectId, role) {
     ]),
   }
 }
+
+// The question recovering a project asks when people joined it by link
+// (409 link_access_choice: { link_members, open_links }), for `chooseDialog`:
+// 'keep' or 'end' (the `link_access` recovering takes); Cancel, Escape or a
+// press outside recovers nothing.
+export function linkAccessQuestion({ link_members: people = 0, open_links: links = 0 } = {}) {
+  const who = [
+    people ? `${people} ${people === 1 ? 'person' : 'people'} joined by link` : '',
+    links ? `${links} invite ${links === 1 ? 'link hasn’t' : 'links haven’t'} been used yet` : '',
+  ].filter(Boolean).join(', and ')
+  return {
+    title: 'Bring back people who joined by link?',
+    message: `Before you deleted this project, ${who}. If you leave them out, they lose access, their private chats are deleted and the links stop working. People you invited by @handle come back either way.`,
+    choices: [
+      { value: 'end', label: 'Recover without them', tone: 'danger' },
+      { value: 'keep', label: 'Bring them back' },
+    ],
+  }
+}
