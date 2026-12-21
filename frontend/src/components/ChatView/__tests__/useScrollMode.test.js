@@ -43,6 +43,7 @@ import {
   readerInputDisclosureTarget,
   readerInputIsLayoutPress,
   modeAfterEntrySubmit,
+  entrySubmitInView,
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerScrollEscapeDirection,
@@ -2807,7 +2808,29 @@ test('submitting the block ends the hold on the entry worked in for a reader at 
     'a hold that replaced following follows again')
   assert.equal(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
     'a reader who scrolled up since keeps their hold')
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, submitInView: true }), { kind: 'FOLLOW_BOTTOM' },
+    'a reader a few pixels short of the bottom with Submit on screen follows the reply')
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3, submitInView: true }), { kind: 'FOLLOW_BOTTOM' },
+    'scrolling within the block, Submit still on screen, is not leaving it')
   assert.equal(modeAfterEntrySubmit({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
     'an ordinary reading hold is not an entry hold')
   assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
+})
+
+
+test('the block\'s Submit counts as on screen only above the composer foot', () => {
+  const rect = (top, bottom) => ({ top, bottom, height: bottom - top })
+  const transcript = (submitRect) => ({
+    getBoundingClientRect: () => rect(0, 900),
+    querySelector: selector => (selector === '.owner-requests-row .qcard__submit' && submitRect
+      ? { getBoundingClientRect: () => submitRect } : null),
+  })
+  const foot = { getBoundingClientRect: () => rect(800, 900) }
+  assert.equal(entrySubmitInView(transcript(rect(700, 740)), foot), true)
+  assert.equal(entrySubmitInView(transcript(rect(780, 820)), foot), true, 'half under the composer still shows')
+  assert.equal(entrySubmitInView(transcript(rect(810, 850)), foot), false, 'wholly behind the composer is out of view')
+  assert.equal(entrySubmitInView(transcript(rect(-60, -20)), foot), false, 'scrolled above the transcript')
+  assert.equal(entrySubmitInView(transcript(rect(700, 700)), foot), false, 'a collapsed button is not shown')
+  assert.equal(entrySubmitInView(transcript(null), foot), false, 'no open block')
+  assert.equal(entrySubmitInView(transcript(rect(850, 880)), null), true, 'no foot: the transcript bottom bounds it')
 })

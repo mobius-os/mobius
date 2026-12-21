@@ -106,6 +106,7 @@ import {
 import {
   followStickBand,
   composerTailIntentRequestsFollow,
+  entrySubmitInView,
   isNearPhysicalBottom,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
@@ -2815,10 +2816,11 @@ export default function useScrollMode({
       followedAt: entryFollowedAtRef.current,
       intentVersion: readerIntentVersionRef.current,
       atBottom: isNearPhysicalBottom(scrollRef.current),
+      submitInView: entrySubmitInView(scrollRef.current, footRef.current),
     })
     entryFollowedAtRef.current = null
     if (next) transitionMode(next, 'reader:answer-follows-reply')
-  }, [scrollRef, transitionMode])
+  }, [scrollRef, footRef, transitionMode])
 
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)

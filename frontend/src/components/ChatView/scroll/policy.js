@@ -120,6 +120,18 @@ export function isNearPhysicalBottom(
 }
 
 
+/** Whether some of the owner-requests block's Submit shows between the top
+ * of the transcript and the composer foot that overlays its bottom. */
+export function entrySubmitInView(scrollEl, footEl = null) {
+  const submit = scrollEl?.querySelector?.('.owner-requests-row .qcard__submit')
+  if (!submit) return false
+  const view = scrollEl.getBoundingClientRect()
+  const visibleBottom = Math.min(view.bottom, footEl?.getBoundingClientRect?.().top ?? Infinity)
+  const rect = submit.getBoundingClientRect()
+  return rect.height > 0 && rect.bottom > view.top && rect.top < visibleBottom
+}
+
+
 /** Advance an armed live pin to tail-follow exactly when its reserved reply
  * room is exhausted. Settled/restored pins omit `followWhenFilled`, so later
  * viewport or lazy-layout changes cannot manufacture follow intent. */
@@ -497,13 +509,19 @@ export function readerInputIsLayoutPress(type, target = null, { pointerType = 'm
 
 /** Submitting the owner-requests block ends the hold on the entry worked in
  * (entryHoldOnWork) instead of letting the fold carry it: a reader at the
- * physical bottom, or whose hold replaced following, follows again, as after
- * a send, so the answered block and the reply below stay in view. A reader
- * scrolled up keeps their hold. Null when nothing changes. */
-export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false }) {
+ * physical bottom, whose hold replaced following, or who can see the block's
+ * Submit above the composer follows again, as after a send, so the answered
+ * block and the reply below stay in view. The block is the conversation's
+ * tail, so a visible Submit means the reader is at it: a finger scroll that
+ * stops a few pixels short of the physical bottom is not reading history,
+ * and the entry its hold names is replaced by the answer's record, leaving
+ * nothing to hold. A reader scrolled away from the block (a keyboard submit
+ * with Submit out of view) keeps their hold. Null when nothing changes. */
+export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false, submitInView = false }) {
   if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
   if (!String(mode.targetKey || '').startsWith('request:')) return null
-  return (followedAt != null && followedAt === intentVersion) || atBottom ? { kind: 'FOLLOW_BOTTOM' } : null
+  const holdReplacedFollowing = followedAt != null && followedAt === intentVersion
+  return holdReplacedFollowing || atBottom || submitInView ? { kind: 'FOLLOW_BOTTOM' } : null
 }
 
 
