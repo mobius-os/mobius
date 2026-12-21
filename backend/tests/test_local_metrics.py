@@ -67,6 +67,21 @@ def test_cgroup_v1_with_the_whole_hierarchy_mounted_reads_the_nested_group(syste
   assert local_metrics._mem_current(groups) == 256 * 1024 ** 2
 
 
+@pytest.mark.parametrize("membership,mount", [
+  ("cpu,cpuacct", "cpuacct,cpu"),
+  ("cpuacct,cpu", "cpu,cpuacct"),
+])
+def test_combined_v1_cpu_mount_can_name_the_controllers_in_either_order(system, membership, mount):
+  proc, cgroup = system
+  _write(proc, "self/cgroup", f"4:{membership}:/container\n")
+  _write(cgroup, f"{mount}/container/cpuacct.usage", "45000000\n")
+  _write(cgroup, f"{mount}/cpu.cfs_quota_us", "75000\n")
+  _write(cgroup, f"{mount}/cpu.cfs_period_us", "100000\n")
+  groups = local_metrics._container_cgroups()
+  assert local_metrics._cpu_usage_usec(groups) == 45000
+  assert local_metrics._cpu_quota_cores(groups) == 0.75
+
+
 def test_nested_cgroup_v2_reads_the_container_not_its_ancestor(system):
   proc, cgroup = system
   _write(cgroup, "cgroup.controllers", "cpu memory\n")
@@ -262,3 +277,34 @@ def test_docker_cgroup_v1_reads_the_limit_inherited_from_a_hidden_parent(system,
 
   memory = local_metrics._memory_section(local_metrics._container_cgroups())
   assert memory == {"label": "512 MB", "limit_label": "1 GB", "percent": "50%"}
+
+
+@pytest.mark.parametrize("broken", [
+  "12 0", "7 0 0 0 0 0 0 0 unknown", "bad 0 0 0 0 0 0 0 9", "-1 0 0 0 0 0 0 0 9",
+])
+def test_partial_network_totals_cannot_become_a_rate_baseline(system, broken):
+  proc, _ = system
+  first = "eth0: 100 0 0 0 0 0 0 0 30 0 0 0 0 0 0 0\n"
+  _write(proc, "net/dev", first + f"eth1: {broken}\n")
+  previous = local_metrics._Sample(10, None, local_metrics._net_totals())
+  _write(proc, "net/dev", first + "eth1: 9100 0 0 0 0 0 0 0 800 0 0 0 0 0 0 0\n")
+  current = local_metrics._Sample(11, None, local_metrics._net_totals())
+  assert current.net == (9200, 830)
+  assert local_metrics._network_section(previous, current)["rx_label"] == ""
+  assert previous.net is None
+
+
+def test_empty_network_read_is_not_a_zero_counter(system):
+  proc, _ = system
+  _write(proc, "net/dev", "")
+  assert local_metrics._net_totals() is None
+
+
+def test_network_counters_ignore_loopback_and_allow_real_zeroes(system):
+  proc, _ = system
+  _write(proc, "net/dev", (
+    "Inter-| Receive | Transmit\n"
+    "lo: 512 0 0 0 0 0 0 0 512 0 0 0 0 0 0 0\n"
+    "eth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n"
+  ))
+  assert local_metrics._net_totals() == (0, 0)

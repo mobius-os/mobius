@@ -76,7 +76,12 @@ function takeQueuedIndex(queues, path, used) {
   return undefined
 }
 
-/** Build ordered rows, preserving summary counts and exact parsed-path bodies. */
+/**
+ * Build ordered rows, preserving summary counts and exact parsed-path bodies.
+ * A summary path is read as Git prints it (quoted when unusual) unless the
+ * summary is marked `literal`: a path taken from NUL-delimited output, whose
+ * name may itself begin and end with a quote or a space.
+ */
 export function buildFileRows(files, summaryOverrides) {
   const parsedFiles = Array.isArray(files) ? files : []
   if (!Array.isArray(summaryOverrides) || summaryOverrides.length === 0) {
@@ -92,7 +97,7 @@ export function buildFileRows(files, summaryOverrides) {
 
   const summaries = summaryOverrides.map((summary) => ({
     summary,
-    path: decodeGitPath(summary?.path) || 'Unknown file',
+    path: (summary?.literal ? summary.path : decodeGitPath(summary?.path)) || 'Unknown file',
   }))
   const exactQueues = new Map()
   parsedFiles.forEach((file, index) => {
