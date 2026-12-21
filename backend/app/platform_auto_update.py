@@ -59,6 +59,10 @@ OUTCOMES: dict[str, OutcomeText] = {
   "needs_help": OutcomeText(
     "warn", "Stopped: the update needs help. Open Settings to see what it needs.", "Update needs help",
   ),
+  "unconfirmed": OutcomeText(
+    "warn", "Not confirmed: the update's status could not be read. Open Settings to check it.",
+    "Update not confirmed",
+  ),
   "needs_review": OutcomeText(
     "warn", "Waiting for your review: it needs a new container. Choose Review update.",
     "Update waiting for your review",
@@ -79,10 +83,11 @@ OUTCOMES: dict[str, OutcomeText] = {
 
 # Outcomes where the run stopped on a release and left the update to the owner.
 # Settings' own controls (Finish update, Review update) or an update agent can
-# still finish it, so the runner watches for that release being installed. A
-# skipped run names no release, so it has nothing to watch for.
+# still finish it, so the runner watches for that release being installed (an
+# unconfirmed run may simply have finished unseen). A skipped run names no
+# release, so it has nothing to watch for.
 WAITS_FOR_OWNER = frozenset({
-  "stopped_overlap", "checks_failed", "needs_help", "needs_review",
+  "stopped_overlap", "checks_failed", "needs_help", "unconfirmed", "needs_review",
   "container_ready", "restart_postponed", "turned_off",
 })
 

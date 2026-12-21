@@ -50,6 +50,9 @@ class RunResult:
   chat_id: str | None = None
   detail: str | None = None
   pending: PendingStep | None = None
+  # The waiting step given up on because its status stayed unreadable past
+  # PENDING_LIMIT: it still decides the off switch and any restart owed.
+  unread: PendingStep | None = None
 
 
 # ── the minute tick ───────────────────────────────────────────────────────
@@ -65,8 +68,9 @@ async def tick(session_factory) -> None:
     result = await advance_pending(session_factory, state)
   else:
     slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
+    # A finished update is reported before a due run can overwrite its line.
+    await _catch_up_finished(session_factory, state)
     if slot is None:
-      await _catch_up_finished(state)
       return
     await asyncio.to_thread(claim_slot, slot)
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
@@ -82,14 +86,13 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
     res = result
-    if (res.pending and res.pending["stage"] in ("restart", "agent")
-        and not state["schedule"].enabled):
+    waiting = res.pending or res.unread
+    if waiting and waiting["stage"] in ("restart", "agent") and not state["schedule"].enabled:
       # The owner turned the schedule off during the run: hand the waiting
       # step back, so Settings' own Restart and Finish controls take over.
-      res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
+      res = RunResult("turned_off", waiting["target_sha"], waiting["chat_id"])
     state["pending"] = res.pending
-    # A postponed restart stays owed to its release until the next run retries it.
-    state["owed_restart"] = res.target_sha if res.outcome == "restart_postponed" else None
+    state["owed_restart"] = _owed_restart(res, state.get("owed_restart"))
     if res.outcome is not None:
       record_run(state, res.outcome, target_sha=res.target_sha,
                  chat_id=res.chat_id, detail=res.detail)
@@ -101,6 +104,20 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
     await _notify(session_factory, state["last_run"])
   if result.pending and result.pending["stage"] == "restarting" and not was_restarting:
     _start_restart()
+
+
+def _owed_restart(result: RunResult, owed: str | None) -> str | None:
+  """The release whose restart the schedule still owes; the next run that can
+  read status retries it if that release is still the installed one. Only a
+  restart never started is owed: a started restart or replacement is not."""
+  if result.outcome == "restart_postponed":
+    return result.target_sha
+  if result.unread and result.unread["stage"] == "restart":
+    return result.target_sha
+  if result.outcome == "failed":
+    # That run could not check, so whatever it owed is still owed.
+    return owed
+  return None
 
 
 async def _notify(session_factory, run: dict) -> None:
@@ -251,11 +268,12 @@ async def _hand_container(
   return RunResult(None, pending=pending_step("container", target, chat_id))
 
 
-async def _catch_up_finished(state: dict) -> None:
+async def _catch_up_finished(session_factory, state: dict) -> None:
   """A run that stopped for the owner is often finished another way: Finish
   update, Review update, or an update agent. Once that release is installed,
   Last run says Updated (at the run's own time) instead of asking for a step
-  that no longer exists."""
+  that no longer exists. A run left unconfirmed may have finished by itself:
+  that is reported as its own success, now, as a confirmed run would be."""
   last = state.get("last_run")
   if not last or last["outcome"] not in WAITS_FOR_OWNER:
     return
@@ -267,13 +285,21 @@ async def _catch_up_finished(state: dict) -> None:
   if not await asyncio.to_thread(_installed, status, last["target_sha"]):
     return
 
+  was_unconfirmed = last["outcome"] == "unconfirmed"
+  caught_up: dict = {}
+
   def mutate(fresh: dict) -> None:
     if fresh.get("pending") or fresh.get("last_run") != last:
       return
-    record_run(fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"])
-    fresh["last_run"]["at"] = last["at"]
+    caught_up["run"] = record_run(
+      fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"],
+    )
+    if not was_unconfirmed:
+      caught_up["run"]["at"] = last["at"]
 
   await asyncio.to_thread(update_state, mutate)
+  if was_unconfirmed and caught_up:
+    await _notify(session_factory, caught_up["run"])
 
 
 # ── steps that wait ───────────────────────────────────────────────────────
@@ -284,7 +310,10 @@ async def advance_pending(session_factory, state: dict) -> RunResult:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
-    return _until_limit(pending)
+    if now() - parse_time(pending["since"]) > PENDING_LIMIT:
+      # Unseen is not failed: the step may well have finished.
+      return RunResult("unconfirmed", pending["target_sha"], pending["chat_id"], unread=pending)
+    return RunResult(None, pending=pending)
   stage = pending["stage"]
   if stage == "restart":
     return await _await_quiet(session_factory, state["schedule"], pending, status)

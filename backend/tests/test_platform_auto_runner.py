@@ -195,20 +195,119 @@ def test_restart_is_judged_only_after_the_new_boot(world, monkeypatch):
   assert _advance(pending).outcome == "updated"
 
 
-@pytest.mark.parametrize("stage", ["agent", "container", "restarting"])
-def test_failed_status_reads_cannot_keep_a_step_pending_forever(world, monkeypatch, stage):
-  def unavailable():
-    raise OSError("status unavailable")
+def _unreadable(**_):
+  raise OSError("status unavailable")
 
-  monkeypatch.setattr(runner.platform_update, "platform_status", unavailable)
+
+def _overdue(stage: str) -> dict:
+  pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
+  pending["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
+  return pending
+
+
+def _notified(calls) -> list[str]:
+  return [call[1] for call in calls if call[0] == "notify"]
+
+
+@pytest.mark.parametrize("stage", ["restart", "agent", "container", "restarting"])
+def test_failed_status_reads_cannot_keep_a_step_pending_forever(world, monkeypatch, stage):
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
   pending = record.pending_step(stage, PLAN["target_sha"], "update-chat")
   assert _advance(pending).pending == pending
 
-  pending["since"] = record.iso(record.now() - runner.PENDING_LIMIT - timedelta(minutes=1))
-  result = _advance(pending)
-  assert result.outcome == "needs_help"
+  result = _advance(_overdue(stage))
+  # Unseen is not a confirmed need for help: the step may have finished.
+  assert result.outcome == "unconfirmed"
   assert result.pending is None
   assert result.target_sha == PLAN["target_sha"] and result.chat_id == "update-chat"
+
+
+def test_an_unconfirmed_restart_stays_owed_until_a_run_can_read_status(world, monkeypatch):
+  # A clean in-place Apply leaves only a restart owed: no unfinished update,
+  # nothing new to apply. Losing sight of it must not forget it.
+  state, calls = world
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue("restart")})
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "unconfirmed"
+  assert saved["owed_restart"] == PLAN["target_sha"]
+  assert _notified(calls) == ["unconfirmed"]
+
+  # The next scheduled check cannot read status either: the restart stays owed.
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", _unreadable)
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "failed"
+  assert saved["owed_restart"] == PLAN["target_sha"]
+
+  # Status reads again and still wants that restart: the run resumes it.
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", lambda **_: state["status"])
+  monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+  assert saved["pending"]["stage"] == "restart"
+  assert saved["pending"]["target_sha"] == PLAN["target_sha"]
+
+
+@pytest.mark.parametrize("stage", ["container", "restarting"])
+def test_a_started_step_left_unconfirmed_is_not_owed(world, monkeypatch, stage):
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue(stage)})
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["owed_restart"] is None
+
+
+@pytest.mark.parametrize("stage", ["restart", "agent"])
+def test_turning_off_during_an_unreadable_overdue_step_hands_it_back(world, monkeypatch, stage):
+  _, calls = world
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue(stage)})
+
+  def owner_turns_off_while_reading(**_):
+    record.save_schedule(AutoUpdateSchedule(enabled=False))
+    raise OSError("status unavailable")
+
+  monkeypatch.setattr(runner.platform_update, "platform_status", owner_turns_off_while_reading)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "turned_off"
+  assert saved.get("owed_restart") is None
+  assert _notified(calls) == []
+
+
+@pytest.mark.parametrize("stage", ["container", "restarting"])
+@pytest.mark.parametrize("slot_due", [False, True])
+def test_an_unconfirmed_update_that_finished_is_reported_as_updated(world, monkeypatch, stage, slot_due):
+  state, calls = world
+  monkeypatch.setattr(runner, "_PROCESS_STARTED", record.now() - timedelta(days=2))
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue(stage)})
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  asyncio.run(runner.tick(_Session))
+  unconfirmed = record.read_state()["last_run"]
+  assert unconfirmed["outcome"] == "unconfirmed"
+
+  # Status reads again and the target is installed: the owner hears it
+  # updated, even when the next scheduled run is already due.
+  monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+  state["preview"] = _preview(available=False)
+  if slot_due:
+    monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+
+  assert _notified(calls) == ["unconfirmed", "updated"]
+  assert record.read_state()["last_run"]["outcome"] == ("no_update" if slot_due else "updated")
 
 
 def test_agent_prepared_update_then_restarts_when_quiet(world):
