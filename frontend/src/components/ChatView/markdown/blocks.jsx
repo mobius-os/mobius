@@ -9,7 +9,8 @@ import { liveCodeHtml, settledCodeHtml, whenHighlighterReady } from './highlight
 import { createRenderCache } from './renderCache.js'
 import AppBlock from './AppBlock.jsx'
 import { appBlockFromToken } from './appBlock.js'
-import { parseVisual } from './nativeVisual.js'
+import { visualFromToken } from './nativeVisual.js'
+import { fencedCodeIsOpen } from './markdownParser.js'
 import { followTableScrollbarPointer, tableScrollbarThumb } from './tableScrollbar.js'
 
 /**
@@ -48,20 +49,9 @@ export function Heading({ token, onInternalNav, mediaDimensions }) {
 // through the shared cache, exactly as a saved block renders.
 export const LIVE_HIGHLIGHT_INTERVAL_MS = 250
 
-/** A fenced block whose closing fence has not arrived: text still being
- *  written. The closing rule is marked's: the opening fence, then any more
- *  fence characters, then spaces. */
-export function fencedCodeIsOpen(token) {
-  if (token.codeBlockStyle === 'indented') return false
-  const raw = token.raw || ''
-  const fence = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1]
-  if (!fence) return false
-  let end = raw.length
-  while (end > 0 && raw[end - 1] === '\n') end -= 1
-  const lastBreak = raw.lastIndexOf('\n', end - 1)
-  if (lastBreak < 0) return true
-  return !new RegExp(`^ {0,3}${fence}[~\`]* *$`).test(raw.slice(lastBreak + 1, end))
-}
+// A lexing rule: it lives with the parser so Copy, which loads no
+// components, reads a fence exactly as this renderer does.
+export { fencedCodeIsOpen }
 
 /** The sanitised highlighted HTML a code block shows. A finished block reads
  *  the shared cache during render; an open one is highlighted off the render
@@ -394,9 +384,7 @@ export function BlockToken({
     case 'code': {
       // Validate first: invalid data never waits on the renderer, and valid
       // data keeps its code readable until the renderer has loaded.
-      const visual = allowVisuals && token.lang === 'mobius-visual' && !fencedCodeIsOpen(token)
-        ? parseVisual(token.text)
-        : null
+      const visual = allowVisuals ? visualFromToken(token) : null
       if (visual) {
         return (
           <Suspense fallback={<CodeBlock token={token} />}>

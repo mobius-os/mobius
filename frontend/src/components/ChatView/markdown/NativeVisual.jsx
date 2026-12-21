@@ -1,6 +1,7 @@
 /* Explore loss samples or diagram stages directly in a reply. */
 
 import { useEffect, useId, useRef, useState } from 'react'
+import { visualPlainText } from './nativeVisual.js'
 import './NativeVisual.css'
 
 const plotHeight = 166
@@ -126,17 +127,9 @@ function Flow({ steps, initial, title }) {
   </>
 }
 
-// Reply Copy reads the rendered block (markdownClipboard.js), so the visual
-// names the readable text it stands for: its data, not its controls.
-function visualPlainText({ kind, title, caption, samples, steps }) {
-  const rows = kind === 'loss-curve'
-    ? ['Epoch\tTraining\tValidation', ...samples.map(([train, validation], i) => `${i + 1}\t${train}\t${validation}`)]
-    : steps.map(({ label, detail, marks }, i) => `${i + 1}. ${label}: ${detail}`
-      + (marks.length ? ` (${marks.map(mark => mark.join(' ')).join(', ')})` : ''))
-  return [title, caption, rows.join('\n')].filter(Boolean).join('\n\n')
-}
-
-/** `visual` is the fence's data as parseVisual validated it. */
+/** `visual` is the fence's data as parseVisual validated it. Reply Copy
+ *  reads the rendered block (markdownClipboard.js), so the visual names the
+ *  readable text it stands for (visualPlainText). */
 export default function NativeVisual({ token, visual }) {
   const titleId = useId()
   return (

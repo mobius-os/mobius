@@ -1,5 +1,7 @@
 /* Read native chart and diagram data from an explicit assistant reply block. */
 
+import { fencedCodeIsOpen } from './markdownParser.js'
+
 const plainText = (value, max) => typeof value === 'string' && value.trim() !== '' && value.length <= max
 const lossValue = value => Number.isFinite(value) && value >= 0
 const startAt = (value, count, fallback) => Number.isInteger(value) && value >= 0 && value < count
@@ -34,4 +36,23 @@ export function parseVisual(text) {
     return { kind, title, caption, steps: normalized, initial: startAt(data.initial, steps.length, 0) }
   }
   return null
+}
+
+/** The visual a top-level token of a settled assistant reply draws, or null:
+ *  only a closed `mobius-visual` fence whose data parseVisual accepts. The
+ *  renderer (blocks.jsx) and Copy of a reply that is not on screen
+ *  (messageCopy.js) both decide here, so they agree on every fence. */
+export function visualFromToken(token) {
+  return token?.type === 'code' && token.lang === 'mobius-visual' && !fencedCodeIsOpen(token)
+    ? parseVisual(token.text)
+    : null
+}
+
+/** What a visual copies as: its data, not its controls. */
+export function visualPlainText({ kind, title, caption, samples, steps }) {
+  const rows = kind === 'loss-curve'
+    ? ['Epoch\tTraining\tValidation', ...samples.map(([train, validation], i) => `${i + 1}\t${train}\t${validation}`)]
+    : steps.map(({ label, detail, marks }, i) => `${i + 1}. ${label}: ${detail}`
+      + (marks.length ? ` (${marks.map(mark => mark.join(' ')).join(', ')})` : ''))
+  return [title, caption, rows.join('\n')].filter(Boolean).join('\n\n')
 }

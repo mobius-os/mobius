@@ -404,6 +404,22 @@ function cloneRangeWithContext(range, block) {
   return selected
 }
 
+/** A visual's projection (plainTextProjection) is the text of all of it. The
+ * clone of one the selection only cuts through, or lies inside, keeps that
+ * attribute but not that content, so it drops the attribute and copies just
+ * the text selected, as any other block does. */
+function keepWholeProjections(clone, range, block) {
+  const whole = new Set(Array.from(block.querySelectorAll?.('[data-plain-text]') || [])
+    .filter(node => rangeIntersectsNode(range, node))
+    .map(node => node.textContent))
+  for (const copy of [clone, ...Array.from(clone.querySelectorAll?.('[data-plain-text]') || [])]) {
+    if (plainTextProjection(copy) != null && !whole.has(copy.textContent)) {
+      copy.removeAttribute('data-plain-text')
+    }
+  }
+  return clone
+}
+
 function selectedMarkdownPayload(root, selection, markdownForBlock) {
   if (!root || !selection || selection.rangeCount !== 1 || selection.isCollapsed) return null
   const range = selection.getRangeAt(0)
@@ -427,7 +443,7 @@ function selectedMarkdownPayload(root, selection, markdownForBlock) {
     const fullRange = block.ownerDocument.createRange()
     fullRange.selectNodeContents(block)
     const selectedAllRenderedText = overlap.toString() === fullRange.toString()
-    const clone = cloneRangeWithContext(overlap, block)
+    const clone = keepWholeProjections(cloneRangeWithContext(overlap, block), overlap, block)
     // Only a selection wholly inside one block is "just this item's text"; a
     // selection reaching another block keeps the list or table it cuts through.
     const fragment = overlaps.length === 1 && !selectedAllRenderedText
