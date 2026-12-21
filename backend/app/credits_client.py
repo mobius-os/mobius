@@ -1016,7 +1016,8 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
     for index, key in enumerate((reference.sent,) if reference else keys):
       try:
         booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
-                               read_only=read_only or replaced)
+                               read_only=read_only or replaced,
+                               claimed=reference.claimed if reference else None)
       except BookingRefusal as refusal:
         # A verified booking can rule out reuse without paying this call.
         remember(key)
@@ -1033,10 +1034,6 @@ def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str,
         raise
       if replaced and booked is None:
         # No proof this connection reaches the recorded payment's wallet.
-        raise _sent_elsewhere()
-      if reference and reference.claimed and booked is not None and booked["charge_id"] != reference.claimed:
-        # The old key on this wallet paid something else: not the payment the
-        # owner chose, so it is never returned as that payment's receipt.
         raise _sent_elsewhere()
       if reference:
         if reference.settled and booked is None:
@@ -1188,8 +1185,13 @@ class BookingRefusal(CreditsUnavailable):
 
 def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
                   listing_id: str | None, seller: str, replay_id: str | None = None,
-                  read_only: bool = False) -> dict | None:
-  """Validate the booking, including the exact charge when reconciling a POST replay."""
+                  read_only: bool = False, claimed: str | None = None) -> dict | None:
+  """Validate the booking, including the exact charge when reconciling a POST replay.
+
+  ``claimed`` is the charge the owner chose to use under an old key. Whose
+  payment the evidence is comes first: a booking for any other charge is
+  neither its receipt nor its refund, so it is not interpreted at all.
+  """
   try:
     booked = _call("GET", f"{_BOOKED_CHARGE_PATH}{scoped_key}", credentials)
   except CreditsUnavailable as error:
@@ -1201,6 +1203,8 @@ def _read_booking(credentials: dict, scoped_key: str, app: str, action: str, *,
         return None
       raise LookupUnavailable() from error
     raise
+  if claimed is not None and booked.get("charge_id") != claimed:
+    raise _sent_elsewhere()
   return _verified_booking(credentials, booked, app, action, listing_id=listing_id, seller=seller,
                            replay_id=replay_id)
 

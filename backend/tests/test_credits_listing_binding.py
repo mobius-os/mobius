@@ -3013,3 +3013,67 @@ def test_a_used_earlier_payment_survives_a_replacement_key_on_the_same_wallet(cl
   again = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert again.status_code == 200 and again.json()["charge_id"] == CHARGE_ID
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+def _claim_earlier(client, auth, db, bound, app, body):
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, body)
+  assert client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}",
+                     json={"pay": True}, headers=auth).status_code == 200
+  assert _charge_until_settled(client, headers, body).json()["charge_id"] == CHARGE_ID
+  return headers
+
+
+@pytest.mark.parametrize("other", [
+  {"status": "reversed", "reversed_micro": 400_000},
+  {"action": "other"},
+])
+@pytest.mark.parametrize("listing", [True, False])
+def test_another_charges_refund_or_conflict_is_never_reported_as_the_claimed_payment(
+  client, auth, db, bound, monkeypatch, listing, other,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  body = CHARGE if listing else NO_LISTING
+  headers = _claim_earlier(client, auth, db, bound, app, body)
+  credits_client.pair(SERVICE_URL + "/", "mbc_other_wallet_key")
+  old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{old}"] = _booking(charge_id=OTHER_CHARGE_ID, **other)
+  credits_confirmations.clear()
+  result = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert result.status_code == 409 and result.json()["detail"]["code"] == "pairing_changed", result.text
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+def test_a_refund_of_the_claimed_payment_itself_is_reported(client, auth, db, bound):
+  app = _payer(db, "payer")
+  headers = _claim_earlier(client, auth, db, bound, app, CHARGE)
+  old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{old}"] = _booking(status="reversed", reversed_micro=400_000)
+  credits_confirmations.clear()
+  result = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert result.status_code == 409 and result.json()["detail"]["code"] == "charge_reversed", result.text
+
+
+@pytest.mark.parametrize("use", [True, False])
+def test_a_handle_retry_after_the_listing_switch_can_still_claim_an_earlier_payment(
+  client, auth, db, bound, use,
+):
+  # Listing mode is on (bound); the local app retries its pre-upgrade handle call.
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, NO_LISTING)
+  assert question["earlier_payment"]["charge_id"] == CHARGE_ID
+  answered = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}",
+                         json={"pay": use}, headers=auth)
+  assert answered.status_code == 200
+  result = _charge_until_settled(client, headers, NO_LISTING)
+  if use:
+    assert result.status_code == 200 and result.json()["charge_id"] == CHARGE_ID
+  else:
+    # Disowned: still never a fresh handle Pay in listing mode.
+    assert result.status_code == 409 and result.json()["detail"]["code"] == "listing_required"
+    assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")

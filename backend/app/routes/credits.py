@@ -334,19 +334,31 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
 
   # A settled payment in either scope is always read-only.
   # A confirmed retry of an unresolved charge checks again at dispatch.
-  if read_only or (reconcile and decision.state != credits_confirmations.CONFIRMED) or (
-      reference and reference.settled):
-    booked, _ = lookup()
-    if booked is not None:
-      return booked
-    if reference and held and held.wallet_key != reference.sent:
-      # No receipt yet. A decision about a different key is not a refusal.
-      raise credits_confirmations.retry_same_key()
-  if read_only:
-    raise HTTPException(409, {
+  def listing_required() -> HTTPException:
+    return HTTPException(409, {
       "code": "listing_required",
       "message": "Choose a specific creator listing before Pay.",
     })
+
+  # An earlier payment the owner may claim is a question, not a new Pay: it
+  # stays reachable on the read-only path, before or after the listing switch.
+  earlier_question = False
+  if read_only or (reconcile and decision.state != credits_confirmations.CONFIRMED) or (
+      reference and reference.settled):
+    try:
+      booked, _ = lookup()
+    except credits_client.LegacyPayment as found:
+      if found.earlier is None:
+        raise
+      earlier_question = True
+    else:
+      if booked is not None:
+        return booked
+      if reference and held and held.wallet_key != reference.sent:
+        # No receipt yet. A decision about a different key is not a refusal.
+        raise credits_confirmations.retry_same_key()
+  if read_only and not earlier_question:
+    raise listing_required()
 
   def quote_or_receipt() -> credits_confirmations.Quote | dict | None:
     # Decide here, not from held(): the confirmation can expire before
@@ -364,6 +376,8 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       return quote if _current_payer(db, app) else None
     if booked is not None:
       return booked
+    if read_only:
+      raise listing_required()  # Never a fresh handle Pay.
     quote = _quote(body.seller, body.app, body.action, body.max_price_micro,
                    listing_id=body.listing_id, paying_app=app, pairing=wallet)
     return quote if _current_payer(db, app) else None
@@ -375,6 +389,8 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     local_call=None if package else body.idempotency_key)
   if isinstance(payment, dict):
     return payment
+  if read_only and not payment.earlier:
+    raise listing_required()  # Only an earlier payment's question is open here.
   refused = False
   try:
     if payment.earlier:
