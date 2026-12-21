@@ -60,10 +60,14 @@ const walkthroughCss = readFileSync(
 )
 
 test('the workspace menu avoids an oversized border-and-shadow card', () => {
+  // The shared Menu (ui/Menu.css) draws the 1px edge; the workspace menu only names its own small shadow.
   const rule = css.match(/\.workspace__menu\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.match(rule, /border:\s*1px/)
-  assert.match(rule, /box-shadow:\s*0 4px 8px/)
-  assert.doesNotMatch(rule, /box-shadow:[^;]*(?:1[6-9]|[2-9]\d)px/)
+  const menu = readFileSync(new URL('../../ui/Menu.css', import.meta.url), 'utf8')
+  const shared = menu.match(/\.m-menu,[\s\S]*?\{[\s\S]*?\}/)?.[0] || ''
+  assert.match(shared, /\.workspace__menu\b/)
+  assert.match(shared, /border:\s*1px/)
+  assert.match(rule, /--own-menu-shadow:\s*0 4px 8px/)
+  assert.doesNotMatch(rule, /(?:box-shadow|--own-menu-shadow):[^;]*(?:1[6-9]|[2-9]\d)px/)
 })
 
 test('the app catalog runs the bounded storage cutover before any app opens', () => {
