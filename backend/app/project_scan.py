@@ -101,6 +101,7 @@ class IgnoreRules:
 
   def __init__(self, text: str = "", *, git_star_runs: bool = True):
     compile_ = self._compile if git_star_runs else self._compile_before_git_star_runs
+    self.text = text  # as read, so a later reader can judge paths as these rules did
     self._rules: list[tuple[re.Pattern[str], bool, bool]] = []
     for raw in text.splitlines():
       line = raw.rstrip()
