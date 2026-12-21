@@ -6786,7 +6786,7 @@ export default function ChatView({
   ]).filter(([, asked]) => asked.length).map(([at, asked]) => {
     const root = assistantReplyRoot(displayedMessages[at])
     const rowKey = `${kind}:${root || messageKey(displayedMessages[at], offset + at)}`
-    return [at, <AsideTrace key={rowKey} rowKey={rowKey} asked={asked} />]
+    return [at, <AsideTrace key={rowKey} chatId={chatId} rowKey={rowKey} asked={asked} />]
   }))
   const ownerTraceRows = ownerTraceRowsOf('owner-trace', after => !after)
   const ownerTraceAfterRows = ownerTraceRowsOf('owner-trace-after', after => after)

@@ -1063,3 +1063,49 @@ def test_a_routine_app_activity_folds_into_the_compact_run_unless_it_failed():
   # So does an app activity that is not routine.
   plain = {key: value for key, value in capture.items() if key != "routine"}
   assert [block.get("tool_use_id") for block in project(plain)] == ["a", "save", "b"]
+
+
+def test_request_actions_counted_without_leaking_detail_and_expand_by_evidence(client, auth, db):
+  from app.tool_summaries import summarize_tool_input
+
+  args = {"op": "resolve", "key": "format", "answer": "Plain text with headings and line breaks, without any formatting codes.",
+          "source": "owner_message", "reason": "The owner's message."}
+  tool = {"type": "tool", "tool": "mcp__mobius_control__owner_input", "status": "done"}
+  resolve = {**tool, "input": json.dumps(args)}
+  failed = {**resolve, "observation": {"outcome": "failed"}}
+  refused = {**resolve, "output": json.dumps({"content": [{"text": '{"error":{"code":"refused"}}'}]})}
+  added = {**tool, "input": "op=add, key=test, kind=approval, prompt=Publish?"}
+  rejected = {**resolve, "output": '{"isError":true,"content":[{"text":"Invalid request"}]}'}
+  blocks = [failed, refused, resolve, added, added, added, rejected]
+  message = {"role": "assistant", "content": "Done", "blocks": blocks}
+  assert json.loads(summarize_tool_input(tool["tool"], args)) == args
+  created = client.post("/api/chats", headers=auth, json={"title": "Choices", "messages": [message]})
+  chat_id = created.json()["id"]
+
+  def record(prompt, reason):
+    db.add(models.OwnerInputRequest(
+      id=prompt, chat_id=chat_id, key="format", status="answered", answered_by="agent:owner_message",
+      answer_json={"text": args["answer"]}, spec_json={"prompt": prompt}, outcome_json={"reason": reason},
+    ))
+    db.commit()
+
+  record("Wrong prompt", "A different time")
+  record("Which format?", args["reason"])
+  path = f"/api/chats/{chat_id}"
+  compact = client.get(path + "?limit=20&compact=1", headers=auth).json()["messages"][0]["blocks"][0]
+  assert compact["tool_count"] == 7
+  assert [entry["item"]["request_summary"] for entry in compact["entries"]] == [
+    {"op": "resolve", "kind": "question", "count": 3, "failed": True},
+    {"op": "resolve", "kind": "question", "count": 1, "failed": False},
+    {"op": "add", "kind": "approval", "count": 3, "failed": False},
+  ]
+  assert all(s not in json.dumps(compact) for s in ["Plain text", "Which format?", "Publish?", "refused"])
+
+  def expanded():
+    detail = client.get(path + "/activity-detail?message_index=0&start=0&end=7", headers=auth)
+    return [entry["item"].get("resolution_prompt") for entry in detail.json()["entries"]]
+
+  assert expanded() == [None, None, "Which format?", None, None, None, None]
+  assert client.get(path, headers=auth).json()["messages"][0]["blocks"][2]["resolution_prompt"] == "Which format?"
+  record("Ambiguous", args["reason"])
+  assert expanded() == [None] * 7
