@@ -536,6 +536,20 @@ def test_a_proxy_edit_does_not_hide_a_postponed_restart_from_catch_up(world, mon
   assert calls == []
 
 
+def test_later_local_restart_and_proxy_edits_do_not_hold_back_a_finished_update(world):
+  # A container update finished elsewhere owes no restart; later local backend
+  # and proxy edits require one, but that restart is theirs, not the run's.
+  state, _ = world
+  stopped = _stopped_for_owner("container_ready")
+  state["status"] = _status(activation={
+    "required_actions": ["server_restart", "proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  last = record.read_state()["last_run"]
+  assert (last["outcome"], last["at"]) == ("updated", stopped["at"])
+
+
 def test_a_proxy_edit_alone_does_not_hold_back_a_finished_restart(world):
   state, _ = world
   target = PLAN["target_sha"]
