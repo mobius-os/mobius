@@ -6818,6 +6818,7 @@ export default function ChatView({
     // scrolls into an ordinary anchor.
     awayFromTail: awayFromLatest && !following && !pinning,
     questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
+    blockNudgeShown,
     resumeNudgeShown,
   })
   const offscreenControlsVisible = questionNudgeShown
@@ -7198,6 +7199,21 @@ export default function ChatView({
                 <div className="chat__offscreen-nudges">
                   {/* Touches use the keyboard-safe path; mouse and keyboard retain
                       the native click path. */}
+                  {/* When newer messages are not loaded, the jump still has
+                      a distinct destination. Keep it above the local cue. */}
+                  {jumpToLatestVisible && (
+                    <button
+                      type="button"
+                      className="chat__jump-latest"
+                      aria-label="Jump to the latest message"
+                      title="Jump to latest"
+                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
+                        activateOnTouchEnd: true,
+                      })}
+                    >
+                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
+                    </button>
+                  )}
                   {questionNudgeShown && (
                     <button
                       type="button"
@@ -7258,19 +7274,6 @@ export default function ChatView({
                           : pendingResumeBlock?.pause?.kind === 'provider_refusal'
                             ? 'Model declined — choose how to continue'
                             : 'Turn paused — tap to resume'}
-                    </button>
-                  )}
-                  {jumpToLatestVisible && (
-                    <button
-                      type="button"
-                      className="chat__jump-latest"
-                      aria-label="Jump to the latest message"
-                      title="Jump to latest"
-                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
-                        activateOnTouchEnd: true,
-                      })}
-                    >
-                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
                     </button>
                   )}
                 </div>

@@ -50,6 +50,10 @@ test('R5a: jump-to-latest shows only away from the physical tail and yields to a
     jumpToLatestShown({ awayFromTail: true, resumeNudgeShown: true }),
     false,
   )
+  assert.equal(
+    jumpToLatestShown({ awayFromTail: true, blockNudgeShown: true }),
+    false, 'a waiting app block already points to the latest message',
+  )
   // Fails closed on an empty call.
   assert.equal(jumpToLatestShown(), false)
 })
