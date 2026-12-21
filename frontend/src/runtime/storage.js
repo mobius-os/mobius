@@ -30,6 +30,10 @@ const MAX_PENDING_SIGNAL_BYTES = 2 * 1024 * 1024
 const MAX_GLOBAL_PENDING_SIGNALS = 2000
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8 * 1024 * 1024
 const SIGNAL_SEND_BATCH = 100
+// Subscription delivery origins (see notify()). Frozen so a listener cannot
+// relabel the shared object for the listeners after it.
+const CHANGE_DELIVERY = Object.freeze({ origin: 'change' })
+const READ_DELIVERY = Object.freeze({ origin: 'read' })
 
 // Per-blob ceiling for setBlob: rejected BEFORE any IDB/outbox/network write, so
 // neither the local mirror nor the offline outbox ever holds an over-cap binary
@@ -976,11 +980,16 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   // per runtime instance — not persisted (it's view wiring, not data).
   const subscribers = new Map()   // path -> Set<cb>
 
-  function notify(path, data) {
+  // Every delivery names its origin as cb(value, { origin }). 'change' is a
+  // local mutation or a reconciled drain: it is newer than any read already in
+  // flight. 'read' only reports what a read observed (the initial snapshot or a
+  // background revalidation). Reads on one path are ordered by its path lock, so
+  // a read-origin value must never supersede a read the caller already started.
+  function notify(path, data, info = CHANGE_DELIVERY) {
     const set = subscribers.get(path)
     if (!set) return
     for (const cb of [...set]) {
-      try { cb(data) } catch (e) { /* a listener throwing must not break others */ }
+      try { cb(data, info) } catch (e) { /* a listener throwing must not break others */ }
     }
   }
 
@@ -1742,7 +1751,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       await cachePut(
         path, data, kind, prev ? prev.contentType : null, nextVer(), version,
       )
-      notify(path, data)   // no pending op → effective value === server value
+      notify(path, data, READ_DELIVERY)   // no pending op → effective value === server value
     }).catch(() => {})
   }
 
@@ -2097,10 +2106,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     // `delivered` flips the moment notify() reaches this cb; the initial get()
     // then suppresses itself. notify() wins ties.
     let delivered = false
-    const wrapped = (v) => { delivered = true; cb(v) }
+    const wrapped = (v, info) => { delivered = true; cb(v, info) }
     set.add(wrapped)
     getter(path).then((v) => {
-      if (set.has(wrapped) && !delivered) { delivered = true; cb(v) }
+      if (set.has(wrapped) && !delivered) { delivered = true; cb(v, READ_DELIVERY) }
     }).catch(() => {})
     return () => {
       const s = subscribers.get(path)
@@ -2316,14 +2325,19 @@ export function createUseDocument(storage, reactProvider = null) {
       lastError: null,
     }))
 
-    const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
-      // A subscription or edit also supersedes any older read on this path.
-      owner.refreshSeq += 1
+    const showValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
       owner.value = value
       setState((previous) => previous.controller === owner
         ? { controller: owner, value, status, lastError }
         : previous)
     }, [])
+
+    const setValue = React.useCallback((owner, value, status = 'ready', lastError = null) => {
+      // An edit or a real change notification supersedes any older read on this
+      // path. A read-origin subscription value is shown without this (below).
+      owner.refreshSeq += 1
+      showValue(owner, value, status, lastError)
+    }, [showValue])
 
     const refresh = React.useCallback(async () => {
       if (!enabled) return controller.value
@@ -2364,18 +2378,22 @@ export function createUseDocument(storage, reactProvider = null) {
       ))
       if (!enabled) return undefined
       refresh().catch(() => {})
-      const unsub = storage.subscribe(path, (next) => {
+      const unsub = storage.subscribe(path, (next, info) => {
         if (!alive) return
         const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity)
         controller.base = value
-        setValue(controller, value, 'ready', null)
+        // The initial snapshot and background revalidation are reads ordered by
+        // the path lock before any refresh still pending here, so they must not
+        // cancel it. Untagged deliveries (older hosts) are treated as changes.
+        if (info && info.origin === 'read') showValue(controller, value, 'ready', null)
+        else setValue(controller, value, 'ready', null)
       })
       return () => {
         alive = false
         controller.refreshSeq += 1
         if (unsub) unsub()
       }
-    }, [path, initialValue, identity, controller, enabled, refresh, setValue])
+    }, [path, initialValue, identity, controller, enabled, refresh, setValue, showValue])
 
     const update = React.useCallback((fn) => {
       if (!enabled) {

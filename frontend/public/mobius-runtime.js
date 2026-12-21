@@ -96,6 +96,8 @@ const MAX_PENDING_SIGNAL_BYTES = 2097152;
 const MAX_GLOBAL_PENDING_SIGNALS = 2e3;
 const MAX_GLOBAL_PENDING_SIGNAL_BYTES = 8388608;
 const SIGNAL_SEND_BATCH = 100;
+const CHANGE_DELIVERY = Object.freeze({ origin: "change" });
+const READ_DELIVERY = Object.freeze({ origin: "read" });
 const MAX_BLOB_BYTES = 26214400;
 const encodePath = (path) => String(path ?? "").replace(/[#?]/g, encodeURIComponent);
 const SERVER_NAME_RE = /^[\p{L}\p{N}_.\-\/]+$/u;
@@ -947,11 +949,11 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 		return next;
 	}
 	const subscribers = /* @__PURE__ */ new Map();
-	function notify(path, data) {
+	function notify(path, data, info = CHANGE_DELIVERY) {
 		const set = subscribers.get(path);
 		if (!set) return;
 		for (const cb of [...set]) try {
-			cb(data);
+			cb(data, info);
 		} catch (e) {}
 	}
 	async function send(op) {
@@ -1433,7 +1435,7 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 				return;
 			}
 			await cachePut(path, data, kind, prev ? prev.contentType : null, nextVer(), version);
-			notify(path, data);
+			notify(path, data, READ_DELIVERY);
 		}).catch(() => {});
 	}
 	async function getInner(path, kind = "json") {
@@ -1727,15 +1729,15 @@ function makeStorage({ appId, appInstanceId = null, getToken, isOnline = null })
 			subscribers.set(path, set);
 		}
 		let delivered = false;
-		const wrapped = (v) => {
+		const wrapped = (v, info) => {
 			delivered = true;
-			cb(v);
+			cb(v, info);
 		};
 		set.add(wrapped);
 		getter(path).then((v) => {
 			if (set.has(wrapped) && !delivered) {
 				delivered = true;
-				cb(v);
+				cb(v, READ_DELIVERY);
 			}
 		}).catch(() => {});
 		return () => {
@@ -1936,8 +1938,7 @@ function createUseDocument(storage, reactProvider = null) {
 			status: enabled ? "loading" : "idle",
 			lastError: null
 		}));
-		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
-			owner.refreshSeq += 1;
+		const showValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
 			owner.value = value;
 			setState((previous) => previous.controller === owner ? {
 				controller: owner,
@@ -1946,6 +1947,10 @@ function createUseDocument(storage, reactProvider = null) {
 				lastError
 			} : previous);
 		}, []);
+		const setValue = React.useCallback((owner, value, status = "ready", lastError = null) => {
+			owner.refreshSeq += 1;
+			showValue(owner, value, status, lastError);
+		}, [showValue]);
 		const refresh = React.useCallback(async () => {
 			if (!enabled) return controller.value;
 			const seq = ++controller.refreshSeq;
@@ -1995,11 +2000,12 @@ function createUseDocument(storage, reactProvider = null) {
 			});
 			if (!enabled) return void 0;
 			refresh().catch(() => {});
-			const unsub = storage.subscribe(path, (next) => {
+			const unsub = storage.subscribe(path, (next, info) => {
 				if (!alive) return;
 				const value = next == null ? initialValue : reconcileIdentity(controller.value, next, identity);
 				controller.base = value;
-				setValue(controller, value, "ready", null);
+				if (info && info.origin === "read") showValue(controller, value, "ready", null);
+				else setValue(controller, value, "ready", null);
 			});
 			return () => {
 				alive = false;
@@ -2013,7 +2019,8 @@ function createUseDocument(storage, reactProvider = null) {
 			controller,
 			enabled,
 			refresh,
-			setValue
+			setValue,
+			showValue
 		]);
 		const update = React.useCallback((fn) => {
 			if (!enabled) return Promise.reject(/* @__PURE__ */ new Error("useDocument is idle; provide a document path before updating"));
