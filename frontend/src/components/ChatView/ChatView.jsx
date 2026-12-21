@@ -49,6 +49,8 @@ import useScrollMode from './useScrollMode.js'
 import { PIN_OFFSET } from './chatContract.js'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
+  historyFollowupDirection,
+  historyPageMayStart,
   olderPageIsCurrent,
 } from './usePaginationLifecycle.js'
 import {
@@ -259,6 +261,7 @@ import {
   shouldRecoverSettledRuntime,
   shouldRetireSettledRunMarker,
   shouldRetryStopAfterConfirm,
+  runtimeTranscriptReconcile,
   stopConfirmedIdle,
   stopRequestSucceeded,
   supersedeResumedPauseBlocks,
@@ -1944,15 +1947,22 @@ export default function ChatView({
       // A finalized reply can advance while this client holds an idle warm
       // cache with no stream left to reconcile it. Foreground runtime reads
       // already carry the durable version; when it disproves the cache, use
-      // the same authoritative detail path a full reload would use.
-      if (shouldRefetchTranscriptForRuntime(
-        queryClient.getQueryData(chatMessagesQueryKey(chatId)),
-        data,
-        localAuthoritative,
-      )) {
+      // the same authoritative detail path a full reload would use. A window
+      // detached from the latest message defers that read until it attaches,
+      // so this runtime read alone settles its controls below.
+      const transcriptReconcile = runtimeTranscriptReconcile({
+        transcriptStale: shouldRefetchTranscriptForRuntime(
+          queryClient.getQueryData(chatMessagesQueryKey(chatId)),
+          data,
+          localAuthoritative,
+        ),
+        detached: hasUnloadedNewerRef.current,
+      })
+      if (transcriptReconcile === 'refetch') {
         const refreshed = await fetchMessages({ force: true, authoritative: true })
         return { ...runtime, transcriptCurrent: refreshed != null }
       }
+      if (transcriptReconcile === 'defer') latestDeferredRef.current = true
       if (data.running) {
         setSending(true)
       } else if (serverPending.length === 0 && !localAuthoritative) {
@@ -2027,7 +2037,11 @@ export default function ChatView({
       // Reaching here idle and without a local owner means the retained
       // page matched its transcript version and lifecycle cards (otherwise it
       // was re-read above).
-      return { ...runtime, transcriptCurrent: !data.running && !localAuthoritative }
+      return {
+        ...runtime,
+        transcriptCurrent: transcriptReconcile === 'current'
+          && !data.running && !localAuthoritative,
+      }
     } catch { /* background reconciliation is best-effort */ }
     return null
   }, [
@@ -2035,6 +2049,7 @@ export default function ChatView({
     applyOwnerProjection,
     commitRuntimeSnapshot,
     fetchMessages,
+    hasUnloadedNewerRef,
     inspectRuntimeSnapshot,
     messagesRef,
     onRuntimeSettledIdle,
@@ -3437,7 +3452,11 @@ export default function ChatView({
     // A pending quiet retry owns the next attempt, so a failing page cannot
     // turn scroll or resize events into a request storm.
     if (olderHistoryRetryRef.current.timer) return
-    if (!el || loadingOlder.current || loadingNewer.current || loading || before <= 0) return
+    if (!el || loading || before <= 0 || !historyPageMayStart({
+      loadingOlder: loadingOlder.current,
+      loadingNewer: loadingNewer.current,
+      loadingLatest: loadingLatestRef.current,
+    })) return
     loadingOlder.current = true
     const page = { frame: 0, cancelled: false, committed: false }
     olderPageRef.current = page
@@ -3464,22 +3483,23 @@ export default function ChatView({
       // before-offset and duplicate rows already installed in the window.
       if (page.committed) {
         console.error('Older history render stopped after a partial page', error)
-        return
+      } else {
+        // No retry control: ask again quietly, with backoff, while the reader
+        // still waits at the top for this page.
+        const retry = olderHistoryRetryRef.current
+        retry.timer = setTimeout(() => {
+          retry.timer = 0
+          const scrollEl = scrollRef.current
+          if (paginationLifecycleRef.current === paginationLifecycle
+              && !chatIdStaleRef.current
+              && scrollEl
+              && olderHistoryShouldLoad(scrollEl, { userDriven: true })) {
+            loadOlderMessages(before, { readerDriven })
+          }
+        }, olderHistoryRetryDelayMs(retry.attempts))
+        retry.attempts += 1
       }
-      // No retry control: ask again quietly, with backoff, while the reader
-      // still waits at the top for this page.
-      const retry = olderHistoryRetryRef.current
-      retry.timer = setTimeout(() => {
-        retry.timer = 0
-        const scrollEl = scrollRef.current
-        if (paginationLifecycleRef.current === paginationLifecycle
-            && !chatIdStaleRef.current
-            && scrollEl
-            && olderHistoryShouldLoad(scrollEl, { userDriven: true })) {
-          loadOlderMessages(before, { readerDriven })
-        }
-      }, olderHistoryRetryDelayMs(retry.attempts))
-      retry.attempts += 1
+      loadHistoryFollowup('older', { failed: true, readerDriven })
     }
     apiFetch(
       `${chatPath(chatId)}?limit=20&before=${before}&compact=1`,
@@ -3510,17 +3530,11 @@ export default function ChatView({
             if (!requestIsCurrent()) return
             olderPageRef.current = null
             loadingOlder.current = false
-            const scrollEl = scrollRef.current
-            if (scrollEl && nextOffset > 0 && nextOffset < before
-                && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven })) {
-              loadOlderMessages(nextOffset, { readerDriven })
-            } else if (scrollEl && hasUnloadedNewerRef.current
-                && newerHistoryShouldLoad(scrollEl, { userDriven: readerDriven })) {
-              // The two directions never load at once, and a reader resting at
-              // a boundary emits no further scroll events. A newer page the
-              // gesture asked for while this one rendered is due now.
-              loadNewerMessages({ readerDriven })
-            }
+            // An unchanged cursor would only fetch this page again.
+            loadHistoryFollowup('older', {
+              readerDriven,
+              olderBefore: nextOffset < before ? nextOffset : 0,
+            })
           })
         }
         if (!batches.length) {
@@ -3556,6 +3570,29 @@ export default function ChatView({
         renderNext()
       })
       .catch(failPage)
+  }
+
+  // The two directions never load at once, so a page the opposite edge asked
+  // for while one was in flight was skipped; request whatever
+  // historyFollowupDirection says is due once that page lets go of the guard.
+  // `olderBefore` is the cursor an older page continues from.
+  function loadHistoryFollowup(released, {
+    failed = false,
+    readerDriven = false,
+    olderBefore = offsetRef.current,
+  } = {}) {
+    const scrollEl = scrollRef.current
+    if (!scrollEl) return
+    const next = historyFollowupDirection({
+      released,
+      failed,
+      olderDue: olderBefore > 0
+        && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
+      newerDue: hasUnloadedNewerRef.current
+        && newerHistoryShouldLoad(scrollEl, { userDriven: readerDriven }),
+    })
+    if (next === 'older') loadOlderMessages(olderBefore, { readerDriven })
+    else if (next === 'newer') loadNewerMessages({ readerDriven })
   }
 
   // Jump-to-latest visibility (contract R5a): a pure geometry READ — it never
@@ -3600,8 +3637,11 @@ export default function ChatView({
     // Activation marks the window detached just before it mounts the
     // window; only its settled rows may name the forward cursor.
     if (!el || !hasUnloadedNewerRef.current || !activationSettledRef.current
-        || loadingNewer.current || loadingOlder.current || loadingLatestRef.current
-        || loading) return
+        || loading || !historyPageMayStart({
+          loadingOlder: loadingOlder.current,
+          loadingNewer: loadingNewer.current,
+          loadingLatest: loadingLatestRef.current,
+        })) return
     const after = offsetRef.current + messagesRef.current.length
     loadingNewer.current = true
     const page = { frame: 0, cancelled: false, committed: false }
@@ -3624,20 +3664,21 @@ export default function ChatView({
       // page can never be duplicated; the next scroll continues from it.
       if (page.committed) {
         console.error('Newer history render stopped after a partial page', error)
-        return
+      } else {
+        const retry = newerHistoryRetryRef.current
+        retry.timer = setTimeout(() => {
+          retry.timer = 0
+          const scrollEl = scrollRef.current
+          if (newerPaginationLifecycleRef.current === paginationLifecycle
+              && !chatIdStaleRef.current
+              && scrollEl
+              && newerHistoryShouldLoad(scrollEl, { userDriven: true })) {
+            loadNewerMessages({ readerDriven })
+          }
+        }, olderHistoryRetryDelayMs(retry.attempts))
+        retry.attempts += 1
       }
-      const retry = newerHistoryRetryRef.current
-      retry.timer = setTimeout(() => {
-        retry.timer = 0
-        const scrollEl = scrollRef.current
-        if (newerPaginationLifecycleRef.current === paginationLifecycle
-            && !chatIdStaleRef.current
-            && scrollEl
-            && newerHistoryShouldLoad(scrollEl, { userDriven: true })) {
-          loadNewerMessages({ readerDriven })
-        }
-      }, olderHistoryRetryDelayMs(retry.attempts))
-      retry.attempts += 1
+      loadHistoryFollowup('newer', { failed: true, readerDriven })
     }
     apiFetch(
       `${chatPath(chatId)}?limit=20&after=${after}&compact=1`,
@@ -3685,16 +3726,7 @@ export default function ChatView({
             newerPageFollowupRafRef.current = 0
             if (!requestIsCurrent()) return
             releasePage()
-            const scrollEl = scrollRef.current
-            if (scrollEl && hasUnloadedNewerRef.current
-                && newerHistoryShouldLoad(scrollEl, { userDriven: readerDriven })) {
-              loadNewerMessages({ readerDriven })
-            } else if (scrollEl && offsetRef.current > 0
-                && olderHistoryShouldLoad(scrollEl, { userDriven: readerDriven })) {
-              // Mirror of the older-page follow-up: an older page skipped
-              // while this one rendered is due now.
-              loadOlderMessages(offsetRef.current, { readerDriven })
-            }
+            loadHistoryFollowup('newer', { readerDriven })
           })
         }
         if (!batches.length) {

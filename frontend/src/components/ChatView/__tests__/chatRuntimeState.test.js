@@ -17,6 +17,7 @@ import {
   jumpToLatestShown,
   RUNTIME_STREAM_FRESH_MS,
   runtimeStreamDelivering,
+  runtimeTranscriptReconcile,
   runtimeSnapshotTransition,
   shouldRepairRuntimeStream,
   serverSnapshotBehindLocal,
@@ -980,4 +981,14 @@ test('only a stream with a read inside one keepalive counts as delivering', () =
   assert.equal(runtimeStreamDelivering({ ...stream, connectionError: 'retrying', lastReadAt: now - 5_000 }), false)
   assert.equal(runtimeStreamDelivering({ ...stream, isStreaming: false, lastReadAt: now - 5_000 }), false)
   assert.ok(RUNTIME_STREAM_FRESH_MS > 30_000, 'longer than the server keepalive interval')
+})
+
+test('a detached window applies a runtime read that proves its transcript stale', () => {
+  // Attached: the detail page re-reads the transcript and carries the runtime.
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: true, detached: false }), 'refetch')
+  // Detached: the transcript waits for the attach, so the runtime read itself
+  // must settle Stop, the queue and the question state.
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: true, detached: true }), 'defer')
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: false, detached: true }), 'current')
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: false, detached: false }), 'current')
 })

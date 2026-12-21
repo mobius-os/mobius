@@ -647,6 +647,19 @@ export function shouldRecoverSettledRuntime({
 }
 
 /**
+ * How a runtime read reconciles a cached transcript it proved stale. An
+ * attached window re-reads the detail page, which applies the runtime state
+ * with it. A window detached from the latest message cannot take that page
+ * under the reader, so it defers the transcript until it attaches and applies
+ * the runtime read itself: a run that finished unseen still clears Stop and
+ * publishes the queue and question state.
+ */
+export function runtimeTranscriptReconcile({ transcriptStale = false, detached = false } = {}) {
+  if (!transcriptStale) return 'current'
+  return detached ? 'defer' : 'refetch'
+}
+
+/**
  * Do not let an idle response captured before a local start/stop/stream
  * transition retire that transition's assistant owner. A running response has
  * crossed StartTurn's atomic boundary and is safe to adopt; an explicit

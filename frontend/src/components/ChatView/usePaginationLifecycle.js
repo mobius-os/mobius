@@ -23,6 +23,29 @@ export function olderPageIsCurrent({ page, pageRef, lifecycle, lifecycleRef, cha
     && !chatStale
 }
 
+/** One history page loads at a time, in either direction. None starts while
+ * the latest page replaces a detached window: Jump to latest cancels the
+ * pages in flight before it awaits that response, and a page requested in
+ * the meantime would land its rows from the abandoned window in the latest
+ * one. */
+export function historyPageMayStart({ loadingOlder, loadingNewer, loadingLatest }) {
+  return !loadingOlder && !loadingNewer && !loadingLatest
+}
+
+/** The page to request once a page in the `released` direction lets go of the
+ * one-page guard. A reader resting at an edge sends no further scroll events,
+ * so a page that edge asked for while the guard was held is due now, whether
+ * the released page finished or failed. A finished page continues its own
+ * direction first; a failed one leaves its own direction to its quiet retry,
+ * which keeps its backoff. `olderDue`/`newerDue` say whether that edge wants a
+ * page now. */
+export function historyFollowupDirection({ released, failed = false, olderDue, newerDue }) {
+  const other = released === 'older' ? 'newer' : 'older'
+  const due = { older: !!olderDue, newer: !!newerDue }
+  if (!failed && due[released]) return released
+  return due[other] ? other : null
+}
+
 
 /**
  * Fence asynchronous history work at the commit boundary that replaces its
