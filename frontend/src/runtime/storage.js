@@ -2261,6 +2261,24 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
   return reconcileIdentity(mine, merged, identity)
 }
 
+// onError observes a failure; it never changes it. The caller's promise always
+// rejects with the original error, so a throwing or rejecting observer is
+// logged on its own instead of replacing that error or going unhandled.
+function reportDocumentError(onError, error, info) {
+  if (typeof onError !== 'function') return
+  const logObserverFailure = (failure) => {
+    console.error('mobius: useDocument onError callback failed', failure)
+  }
+  try {
+    const result = onError(error, info)
+    if (result && typeof result.then === 'function') {
+      Promise.resolve(result).catch(logObserverFailure)
+    }
+  } catch (failure) {
+    logObserverFailure(failure)
+  }
+}
+
 export function createUseDocument(storage, reactProvider = null) {
   return function useDocument(path, opts = {}) {
     const React = reactProvider || (typeof window !== 'undefined' ? window.React : null)
@@ -2338,9 +2356,7 @@ export function createUseDocument(storage, reactProvider = null) {
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
-        if (typeof onError === 'function') {
-          onError(e, { path, phase: 'refresh' })
-        }
+        reportDocumentError(onError, e, { path, phase: 'refresh' })
         throw e
       }
     }, [path, initialValue, identity, controller, enabled, onError, setValue])
@@ -2420,9 +2436,7 @@ export function createUseDocument(storage, reactProvider = null) {
         setState((previous) => previous.controller === controller
           ? { controller, value: controller.value, status: 'error', lastError: e }
           : previous)
-        if (typeof onError === 'function') {
-          onError(e, { path, phase: 'update' })
-        }
+        reportDocumentError(onError, e, { path, phase: 'update' })
         throw e
       })
       controller.chain = next.then(() => {}, () => {})
