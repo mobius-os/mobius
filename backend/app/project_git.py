@@ -27,7 +27,6 @@ process outside a room reads those settings:
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import contextvars
 import functools
@@ -933,6 +932,30 @@ def project_status(
   }
 
 
+def _decode_utf8_prefix(content: bytes, limit: int) -> str | None:
+  """Decode at most ``limit`` bytes of UTF-8, or return None when it is not text.
+
+  The limit may end inside a character. That character is left out only when the
+  bytes after the limit complete it validly; any other bad sequence means binary.
+  """
+  head = content[:limit]
+  try:
+    return head.decode("utf-8")
+  except UnicodeDecodeError as error:
+    start = error.start
+  if len(content) <= limit:
+    return None
+  lead = content[start]
+  size = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+  if start + size <= limit:
+    return None
+  try:
+    content[start:start + size].decode("utf-8")
+  except UnicodeDecodeError:
+    return None
+  return head[:start].decode("utf-8")
+
+
 def _untracked_diff(
   target: Path, status: str, *, limit: int | None = None,
 ) -> dict:
@@ -941,20 +964,17 @@ def _untracked_diff(
   read_failed = False
   try:
     if target.is_symlink():
-      content = os.readlink(target).encode()
+      content = os.fsencode(os.readlink(target))
     else:
       with target.open("rb") as stream:
-        content = stream.read(limit + 1)
+        # Three bytes past the limit are enough to validate a character that crosses it.
+        content = stream.read(limit + 3)
   except OSError:
     content = b""
     read_failed = True
   truncated = read_failed or len(content) > limit
+  text = _decode_utf8_prefix(content, limit)
   content = content[:limit]
-  try:
-    # A byte budget may end mid-character. Only defer an incomplete suffix.
-    text, _ = codecs.utf_8_decode(content, "strict", not truncated)
-  except UnicodeDecodeError:
-    text = None
   if text is None or b"\0" in content:
     return {
       "status": status,
