@@ -1424,13 +1424,52 @@ def test_contradictory_refund_cannot_prove_payment(client, auth, db, bound, monk
     credits_confirmations.clear()
 
 
-def test_an_unreadable_journal_never_dispatches_a_charge(client, auth, db, bound):
+@pytest.mark.parametrize("damage", ["missing", "empty", "corrupt"])
+def test_an_unreadable_journal_never_dispatches_a_charge(client, auth, db, bound, damage):
   app = _payer(db, "payer")
   headers = _as(db, app, "private")
   _ask_and_pay(client, auth, app, headers)
 
-  journal = credits_client._credentials_path().with_suffix(".payments.sqlite3")
-  journal.write_bytes(b"not a database" * 100)
+  journal = credits_client._credentials_path().with_suffix(".payments") / "pending.sqlite3"
+  if damage == "missing":
+    journal.unlink()
+  else:
+    journal.write_bytes(b"" if damage == "empty" else b"not a database" * 100)
   result = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
   assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"
   assert not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("restart", [True, False])
+@pytest.mark.parametrize("refunded", [True, False])
+def test_package_history_cannot_settle_an_unresolved_local_charge(
+  client, auth, db, bound, monkeypatch, listing, restart, refunded,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  app.package_id = "pkg-payer"
+  db.commit()
+  if restart:
+    credits_confirmations.clear()
+  package = credits_client.app_scoped_key("package:pkg-payer", body["idempotency_key"])
+  bound.answers[f"v2/charges/by-key/{package}"] = _booking(charge_id=CY)
+  local = f"v2/charges/by-key/{_booked_key(app)}"
+  if refunded:
+    bound.answers[local] = _booking(status="reversed", reversed_micro=400_000)
+  bound.calls.clear()
+  result = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert result.status_code == (409 if refunded else 503)
+  assert result.json()["detail"]["code"] == ("charge_reversed" if refunded else "charge_outcome_unknown")
+  assert _calls(bound, local) and not _calls(bound, post)
+  assert not credits_confirmations.waiting(app.install_id)
+
+
+@pytest.mark.parametrize("listing", [True, False])
+@pytest.mark.parametrize("status, identifier", [(302, CHARGE_ID), (200, "   "), (200, "a\nb")])
+def test_invalid_charge_response_does_not_confirm_payment(
+  client, auth, db, bound, monkeypatch, listing, status, identifier,
+):
+  app, body, post = _unresolved_payment(client, auth, db, bound, monkeypatch, listing)
+  bound.answers[post] = (status, {"charge_id": identifier, "listing_id": LISTING, "replayed": False})
+  result = client.post("/api/identity/credits/charges", json=body, headers=_as(db, app, "private"))
+  assert result.status_code == 503 and result.json()["detail"]["code"] == "charge_outcome_unknown"

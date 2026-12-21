@@ -257,7 +257,8 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest) -> dict:
       _check_creator_grant(app, held)
     return credits_client.booked_charge(
       keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
-      seller=body.seller, pairing=wallet, read_only=read_only)
+      seller=body.seller, pairing=wallet, read_only=read_only,
+      pending_key=send_key if pending else None)
 
   if read_only:
     booked, _ = lookup(pairing)

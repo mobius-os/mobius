@@ -266,10 +266,10 @@ def _call(method: str, path: str, credentials: dict, payload: dict | None = None
     body = response.json()
   except ValueError:
     body = None
-  if _charge_outcome_at_stake(path) and response.status_code >= 500:
+  if _charge_outcome_at_stake(path) and not (response.is_success or response.is_client_error):
     raise _charge_outcome_unknown()
   lookup = path.startswith(_BOOKED_CHARGE_PATH)
-  if response.status_code >= 400 or (lookup and not response.is_success):
+  if response.status_code >= 400:
     # The service refuses with {"detail": {"code", "message", ...}}.
     detail = body.get("detail") if isinstance(body, dict) else None
     fields = detail if isinstance(detail, dict) else {}
@@ -687,17 +687,27 @@ def _payment_credentials(pairing: str | None) -> dict:
 @contextmanager
 def _pending_charges():
   """Short transactions only. A missing or unreadable journal cannot authorize a POST."""
-  path = _credentials_path().with_suffix(".payments.sqlite3")
+  directory = _credentials_path().with_suffix(".payments")
+  path = directory / "pending.sqlite3"
   try:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as db, db:
+    # Only the creator of this side's directory may initialize the journal.
+    # A missing file, empty schema or interrupted setup is not a clean slate.
+    directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+      directory.mkdir(mode=0o700)
+      create = True
+    except FileExistsError:
+      create = False
+    mode = "rwc" if create else "rw"
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True)) as db, db:
       for statement in connection_pragmas():
         db.execute(statement)
       db.execute("BEGIN IMMEDIATE")
-      db.execute("""CREATE TABLE IF NOT EXISTS pending (
-        installation TEXT PRIMARY KEY, package TEXT UNIQUE,
-        sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL
-      )""")
+      if create:
+        db.execute("""CREATE TABLE pending (
+          installation TEXT PRIMARY KEY, package TEXT UNIQUE,
+          sent TEXT UNIQUE NOT NULL, pairing TEXT NOT NULL, retried INTEGER NOT NULL
+        )""")
       yield db
   except (OSError, sqlite3.Error) as error:
     raise _charge_outcome_unknown() from error
@@ -770,18 +780,24 @@ def _check_legacy_payment(credentials: dict, old_key: str) -> None:
 
 def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
-                  read_only: bool) -> tuple[dict | None, str]:
+                  read_only: bool, pending_key: str | None) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
 
-  A package can be assigned to an existing installation. Try the package
-  first, then that installation, never a different installation's key.
+  A pending dispatch identifies the one reference that can settle it.
+  Otherwise prefer the package, then this installation, never another's.
   A legacy row number can only block a purchase, not establish ownership.
   """
   credentials = _payment_credentials(pairing)
+  if pending_key is not None:
+    keys = (pending_key, *(key for key in keys if key != pending_key))
   for key in keys:
     booked = _read_booking(credentials, key, app, action, listing_id=listing_id, seller=seller,
                            read_only=read_only)
     if booked is not None:
+      if pending_key is not None and key != pending_key:
+        # A miss can precede a late commit. Another scope's receipt is
+        # neither proof this charge succeeded nor permission to send again.
+        raise _charge_outcome_unknown()
       settle_charge(key, credentials["pairing"])
       return booked, credentials["pairing"]
   _check_legacy_payment(credentials, legacy_key)
@@ -862,7 +878,7 @@ def _checked_charge(result: dict, credentials: dict, scoped_key: str, app: str, 
   charge_id = result.get("charge_id")
   if ((listing_id is not None and result.get("listing_id") != listing_id)
       or not isinstance(result.get("replayed"), bool)
-      or not isinstance(charge_id, str) or not charge_id
+      or not isinstance(charge_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", charge_id)
       or (listing_id is not None and not _UUID.fullmatch(charge_id))):
     raise _charge_outcome_unknown()
   if result["replayed"]:

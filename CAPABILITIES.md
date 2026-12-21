@@ -133,6 +133,12 @@ booking on the same wallet. A full or partial refund returns 409
 
 Before a new Pay in either mode, even after restart, Möbius first looks
 for the package's booking (if packaged) and then the installation's.
+An unresolved dispatch takes precedence: only its original reference
+can establish payment. If its local journal is damaged or missing from
+the initialized payment directory, checkout stops. Preserve that directory
+with the wallet data: loss or rollback of the entire directory cannot be
+distinguished from first use or an older state. Reconcile with the wallet
+before retrying after data loss.
 A matching, still-paid call returns its receipt without another price
 quote or question. If neither key was used, the wallet's by-key lookup
 must also rule out a charge under the old numeric scope. This
