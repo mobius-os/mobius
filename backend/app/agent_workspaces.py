@@ -791,12 +791,16 @@ def _kept_as_base(ws: Workspace, path: str, revision: str) -> bool:
   return project_versions.revision_of(content) == revision and project_versions.keep(ws.project_id, content) == revision
 
 
-def _still_private(ws: Workspace, seen: project_scan.Scan) -> dict[str, str]:
+def _still_private(ws: Workspace, seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> dict[str, str]:
   """The files kept private from an earlier sharing rule that the agent has
-  neither changed nor removed since (path -> revision)."""
+  neither changed nor removed since (path -> revision). One the rules now
+  exclude is out of the scan, not gone: it stays held until it is visible
+  again and can be compared, so an ignore rule added and later dropped never
+  turns it into a new file to publish."""
   held = _meta_json(ws, "kept-private.json")
   still = {path: revision for path, revision in held.items()
-           if seen.files.get(path) == revision or (path not in seen.files and not seen.gone(path))}
+           if seen.files.get(path) == revision
+           or (path not in seen.files and (not seen.gone(path) or not _publishes(path, rules)))}
   if still != held:
     _write_meta_json(ws, "kept-private.json", still)
   return still
@@ -841,7 +845,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   if _recorded(ws).get("sharing_rule", 1) != SHARING_RULE:
     await asyncio.to_thread(_keep_earlier_private_files, ws, seen)
   bases = await asyncio.to_thread(_read_bases, ws)
-  private = await asyncio.to_thread(_still_private, ws, seen)
+  private = await asyncio.to_thread(_still_private, ws, seen, rules)
   ws.kept_private = sorted(private)
   local = {path: revision for path, revision in seen.files.items() if path not in private}
   ws.too_large = sorted(path for path in seen.oversized if path in bases)
