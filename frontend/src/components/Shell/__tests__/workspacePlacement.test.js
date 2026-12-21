@@ -854,17 +854,9 @@ test('opening a project or its result never switches the owner into Builder', ()
   assert.doesNotMatch(shellSource, /enterProject|projectEntryFile/)
 })
 
-test('leaving a project in Standard settles its typing, and a chat request opens the project once', () => {
+test('a chat request opens the project once', () => {
   const shellSource = readFileSync(new URL('../Shell.jsx', import.meta.url), 'utf8')
   const workspaceSource = readFileSync(new URL('../../Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
-  // Standard drops the project's screen on any route change (All projects,
-  // browser Back); the editor keeps what it still holds until it saves
-  // (projectTextSave keepTypingUntilSaved). All projects waits for a pending
-  // save and asks before leaving typing that can't save, unless another
-  // navigation overtook it (lettingGoOfTyping; both tested there).
-  assert.match(workspaceSource, /onAllProjects=\{onBack \? leaveProject : null\}/)
-  // A tab closed without saving lets its edit go before the Finder closes.
-  assert.match(workspaceSource, /\(filesIn \|\| activeFile \|\| filePaths\.length > 0 \|\| unsavedFiles\.size > 0\) && \(/)
   // The project reports a requested tab shown; the shell then drops that
   // request (settleTabRequest), so a later plain entry returns to the
   // project's own place, not to that chat.

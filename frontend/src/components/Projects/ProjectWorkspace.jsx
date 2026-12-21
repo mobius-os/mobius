@@ -12,7 +12,6 @@ import { NewChatNavIcon, SettingsNavIcon } from '../navigationIcons.js'
 import { artifactTypeName, buildProjectFileArtifact, projectMainArtifact } from '../../lib/projectArtifacts.js'
 import { hostRebuildsResults, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifactViews.js'
 import { listedProjectChats, projectChatActionsFor } from '../../lib/projectChats.js'
-import { lettingGoOfTyping } from '../../lib/projectTextSave.js'
 import { guestChatsQuery, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
@@ -328,58 +327,22 @@ export default function ProjectWorkspace({
     setDrawerOpen(false)
     openTab(id)
   }
-  // Typing saves itself a moment after each pause, so letting go of files
-  // mid-edit (closing one's tab, leaving the project) waits briefly for that
-  // save; only typing that still can't save asks (`ask` words the question
-  // for the files left).
-  function lettingGoOfFiles(paths, ask, stillWanted) {
-    return lettingGoOfTyping({
-      paths,
-      unsaved: () => unsavedRef.current,
-      stillWanted,
-      confirm: left => confirmDialog({
-        title: left.length === 1
-          ? `“${left[0].split('/').pop()}” hasn’t saved its last edit`
-          : `${left.length} files haven’t saved their last edits`,
-        ...ask(left), tone: 'danger',
-      }),
-    })
-  }
-
+  // Typing saves itself a moment after each pause, so a file closed mid-edit
+  // waits briefly for that save; only one that still can't save asks.
   async function closeTab(id) {
     const path = id.startsWith('file:') ? id.slice(5) : null
-    if (path && !(await lettingGoOfFiles([path], () => ({
-      message: 'Close it anyway? That last edit will be lost.',
-      confirmLabel: 'Close without saving',
-    })))) return
+    if (path && unsavedRef.current.has(path)) {
+      for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
+        await new Promise(resolve => setTimeout(resolve, 150))
+      }
+      if (unsavedRef.current.has(path) && !(await confirmDialog({
+        title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
+        message: 'Close it anyway? That last edit will be lost.',
+        confirmLabel: 'Close without saving', tone: 'danger',
+      }))) return
+    }
     removeTab(id)
   }
-
-  // All projects closes the project (Standard shows one screen), so it lets
-  // go of its files as closing their tabs does. Typing left unsaved stays
-  // with the open editor (Builder) or, once the editor closes, is kept and
-  // retried until it saves (ProjectFinder, `keepTypingUntilSaved`); either
-  // way it lives only in this page, so closing or reloading the page asks
-  // first. A leave that another navigation overtook while it waited (Back,
-  // another screen) is dropped: it neither asks nor goes to All projects.
-  const leaveAttemptRef = useRef(0)
-  useEffect(() => () => { leaveAttemptRef.current += 1 }, [inFront, visible])
-  async function leaveProject() {
-    const attempt = ++leaveAttemptRef.current
-    if (await lettingGoOfFiles([...unsavedRef.current], left => ({
-      message: left.length === 1
-        ? 'Leave anyway? It’s kept while Möbius stays open and comes back when you open the file. Closing or reloading Möbius asks first.'
-        : 'Leave anyway? They’re kept while Möbius stays open and come back when you open the files. Closing or reloading Möbius asks first.',
-      confirmLabel: 'Leave',
-    }), () => leaveAttemptRef.current === attempt)) onBack?.()
-  }
-  const holdingTyping = unsavedFiles.size > 0
-  useEffect(() => {
-    if (!holdingTyping) return undefined
-    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => window.removeEventListener('beforeunload', onBeforeUnload)
-  }, [holdingTyping])
 
   function removeTab(id) {
     setTabs(current => {
@@ -657,7 +620,7 @@ export default function ProjectWorkspace({
     <ProjectNav
       project={project}
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
-      onAllProjects={onBack ? leaveProject : null}
+      onAllProjects={onBack || null}
       allProjectsLabel={backLabel}
       // Settings sits where the Möbius sidebar keeps it: the bottom row. It
       // opens over a phone's drawer, so closing it returns there.
@@ -768,10 +731,8 @@ export default function ProjectWorkspace({
               </div>
             )}
             {/* The open file tabs share one Finder; its tree is in the
-                sidebar while Files is stepped in. It stays while it holds
-                unsaved typing, so a last tab closed without saving lets its
-                edit go before the Finder closes (closing saves what it holds). */}
-            {(filesIn || activeFile || filePaths.length > 0 || unsavedFiles.size > 0) && (
+                sidebar while Files is stepped in. */}
+            {(filesIn || activeFile || filePaths.length > 0) && (
               <div className="project-workspace__view" hidden={!activeFile}>
                 <div className="project-workspace__files">
                   <ProjectFinder
