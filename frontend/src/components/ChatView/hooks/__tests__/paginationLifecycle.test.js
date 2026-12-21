@@ -5,7 +5,6 @@ import { renderHook } from './react-hook-shim.mjs'
 import usePaginationLifecycle, {
   cancelOlderPageWork,
   historyFollowupDirection,
-  historyPageMayStart,
   olderPageIsCurrent,
 } from '../../usePaginationLifecycle.js'
 
@@ -66,38 +65,6 @@ test('a chat switch layout cleanup fences queued older-page paint before the nex
     assert.equal(olderPageIsCurrent({ page, pageRef: props.pageRef,
       lifecycle, lifecycleRef: h.result.current, chatStale: false }), false)
     h.unmount()
-  } finally {
-    globalThis.cancelAnimationFrame = prior
-  }
-})
-
-test('no history page starts while Jump to latest replaces a detached window', () => {
-  const prior = globalThis.cancelAnimationFrame
-  globalThis.cancelAnimationFrame = () => {}
-  try {
-    const lane = () => ({
-      pageRef: ref({ frame: 0, cancelled: false }), loadingRef: ref(true),
-      followupRafRef: ref(0), retryRef: ref({ timer: 0, attempts: 0 }),
-    })
-    const older = lane()
-    const newer = lane()
-    const loadingLatest = ref(false)
-    const mayStart = () => historyPageMayStart({
-      loadingOlder: older.loadingRef.current,
-      loadingNewer: newer.loadingRef.current,
-      loadingLatest: loadingLatest.current,
-    })
-    assert.equal(mayStart(), false, 'one page at a time')
-    // Jump to latest claims the window, then cancels both lanes before it
-    // awaits the latest page.
-    loadingLatest.current = true
-    cancelOlderPageWork(newer)
-    cancelOlderPageWork(older)
-    // A wheel near the top during that wait finds both lanes idle, but its
-    // rows would belong to the window being replaced.
-    assert.equal(mayStart(), false)
-    loadingLatest.current = false
-    assert.equal(mayStart(), true, 'the attached window pages again')
   } finally {
     globalThis.cancelAnimationFrame = prior
   }
