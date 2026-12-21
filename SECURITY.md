@@ -127,16 +127,31 @@ Full agent root is the default normal-instance capability. The root-owned baked
 entrypoint creates an unrestricted sudo rule unless an operator sets
 `MOBIUS_AGENT_SUDO=0`; changing that boundary requires recreating the container.
 
-With `MOBIUS_AGENT_SUDO=0`, nothing root starts may come from a path the agent can
-write. At boot root runs the identity broker and the service-token refresh from
-the root-owned image copy, not from `/data/platform`, and the agent helper links
-in `/usr/local/bin` (on root's PATH) point at the image's `/app/scripts`. The
+With `MOBIUS_AGENT_SUDO=0`, root no longer runs the following from a path the
+agent can write. At boot root runs the identity broker and the service-token
+refresh from the root-owned image copy, not from `/data/platform`, and the agent
+helper links the entrypoint's helper loop creates in `/usr/local/bin` (on root's
+PATH) point at the image's `/app/scripts`. The
 host helper and `deploy-prod.sh` drain chats with the baked
 `prepare-container-cutover.py` as the `mobius` user. The cost: a change to the
 broker, or a new agent helper script, reaches such an instance only with a new
-image. Root still changes owners and modes inside `/data` (it never executes
-anything there), and an agent that already reached root some other way is out of
-scope: changing the switch requires recreating the container.
+image; Settings and the version diagnostics report it as needing one.
+
+Not covered: `pm-commit` is installed separately (a link to `/data/.pm-commit`,
+which the app later points at an agent-owned launcher), and the helper loop skips
+links that already exist, so this change gives no guarantee about it. Root also
+still changes owners and modes inside `/data` (it never executes anything there),
+and an agent that already reached root some other way is out of scope: changing
+the switch requires recreating the container.
+
+Existing sudo-disabled hosts: the first protected cutover depends on the helper
+already installed on the host. That installed worker drains the running container
+before it can adopt this change's worker revision from the target image, and
+`deploy-prod.sh` delegates to the same active worker, so a new image alone does
+not protect that handoff. Before the first cutover, run
+`sudo scripts/install-rebuild-helper.sh` from the current trusted host checkout
+(see `scripts/CONTAINER-REBUILD.md`) to install or refresh the helper; its root
+status (`worker_revision`, `helper_protocol`) shows what the host runs.
 
 ### Keys: the agent may read them, apps only borrow them
 

@@ -276,3 +276,19 @@ def test_sudo_off_accepts_matching_epochs(tmp_path, monkeypatch):
   _trust_owner(monkeypatch)
 
   assert launcher.main(["launcher.py", "--check", "identity_broker"]) == 0
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "1", "00", " 0", "true"])
+def test_activation_and_provenance_read_the_kill_switch_like_the_launcher(
+  monkeypatch, value,
+):
+  """The updater's answers (activation level, served-module provenance) must
+  follow the same source choice as boot. The frozen launcher cannot import app
+  code, so this pins the app's copy of the one-line switch reading to it."""
+  from app import platform_activation
+
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+  if value is not None:
+    monkeypatch.setenv("MOBIUS_AGENT_SUDO", value)
+
+  assert platform_activation.agent_root_disabled() == launcher.agent_root_disabled()

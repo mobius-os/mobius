@@ -9,6 +9,12 @@ import pytest
 from app import platform_activation as activation
 
 
+@pytest.fixture(autouse=True)
+def _agent_sudo_on_by_default(monkeypatch):
+  """The suite's default is the unset kill switch; sudo-off tests opt in."""
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+
+
 _BAKED_BOOT_INPUTS = (
   "backend/app/__init__.py",
   "backend/app/memory_observability.py",
@@ -168,6 +174,55 @@ def test_served_runtime_module_restarts_instead_of_rebuilding_the_image():
     assert activation.classify_activation(
       [path], deployment="self_hosted",
     )["level"] == "image_rebuild", path
+
+
+_BROKER = "backend/runtime/identity_broker.py"
+
+
+@pytest.fixture
+def agent_sudo_off(monkeypatch):
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+
+
+def test_served_runtime_module_needs_an_image_when_agent_root_is_off(agent_sudo_off):
+  # The launcher then runs the image broker: a same-epoch edit is ignored on
+  # restart and a newer-epoch edit makes boot fall back to the baked platform,
+  # so no edit to this path is ever loaded by a restart.
+  impact = activation.classify_activation([_BROKER], deployment="self_hosted")
+
+  assert impact["level"] == "image_rebuild"
+  assert [reason["code"] for reason in impact["reasons"]] == ["image_run_runtime_module"]
+  assert activation.runtime_module_is_image_owned("identity_broker.py") is True
+  # Other runtime modules are unchanged by the switch.
+  assert activation.runtime_module_is_image_owned("restart_ledger.py") is True
+
+
+def test_served_runtime_module_still_restarts_when_agent_root_is_on(monkeypatch):
+  for value in (None, "1"):
+    monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+    if value is not None:
+      monkeypatch.setenv("MOBIUS_AGENT_SUDO", value)
+    impact = activation.classify_activation([_BROKER], deployment="self_hosted")
+    assert impact["level"] == "server_restart", value
+    assert activation.runtime_module_is_image_owned("identity_broker.py") is False
+
+
+def test_agent_root_switch_does_not_change_the_image_input_record(
+  tmp_path, monkeypatch,
+):
+  """The image's recorded input hashes are built without the switch, so the
+  path set must not depend on it or a sudo-off host would report permanent
+  drift for an unedited broker."""
+  runtime = tmp_path / "backend" / "runtime"
+  runtime.mkdir(parents=True)
+  (runtime / "identity_broker.py").write_text("BROKER_ROUTE_EPOCH = 1\n")
+  (runtime / "restart_ledger.py").write_text("x = 1\n")
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
+  on = activation.image_input_paths(tmp_path)
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+
+  assert activation.image_input_paths(tmp_path) == on
+  assert activation.path_is_image_owned(_BROKER) is False
 
 
 def test_runtime_module_ownership_agrees_with_the_classifier():

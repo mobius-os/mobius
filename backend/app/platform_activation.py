@@ -113,6 +113,30 @@ IMAGE_PLATFORM_BOOT_MODULES = (
 # it holds needs the host installer run again (see deployment_control).
 HOST_HELPER_REQUIREMENT_PATH = "deployment/self-hosted-helper.required"
 
+# A protected-runtime module the frozen launcher starts from the served
+# checkout is ordinary source: the served bytes are what run, so an ordinary
+# restart reloads them. Every other file under ``backend/runtime`` stays
+# image-owned (see the broad ``baked_runtime`` rule below), so a newly added
+# module there still defaults to needing a new image. Keep this allowlist in
+# sync with ``SERVED_MODULES`` in ``backend/runtime/served_runtime_launcher.py``.
+_SERVED_RUNTIME_MODULE_RULE = _Rule(
+  "served_runtime_module",
+  ActivationLevel.SERVER_RESTART,
+  "This protected-runtime module runs from the served checkout; restart "
+  "Möbius to reload it.",
+  exact=("backend/runtime/identity_broker.py",),
+)
+
+# What the same paths mean once the launcher runs the image copy (agent root
+# disabled): a served edit is never loaded, so only a new image changes them.
+_IMAGE_RUN_RUNTIME_MODULE_RULE = _Rule(
+  "image_run_runtime_module",
+  ActivationLevel.IMAGE_REBUILD,
+  "Agent root is disabled, so this protected-runtime module runs from the "
+  "image, not the served checkout; a restart does not load an edit to it.",
+  exact=_SERVED_RUNTIME_MODULE_RULE.exact,
+)
+
 # Ordered first-match rules.  Narrow baked/deployment inputs precede the broad
 # backend runtime rule.  A path may require only one owning activation boundary;
 # mixed updates still report every distinct rule they touch.
@@ -197,19 +221,9 @@ _RULES = (
     prefixes=("backend/legacy_runtime/",),
     dependency_fingerprint=True,
   ),
-  # A protected-runtime module the frozen launcher starts from the served
-  # checkout is ordinary source: the served bytes are what run, so an ordinary
-  # restart reloads them. Every other file under ``backend/runtime`` stays
-  # image-owned (see the broad ``baked_runtime`` rule below), so a newly added
-  # module there still defaults to needing a new image. Keep this allowlist in
-  # sync with ``SERVED_MODULES`` in ``backend/runtime/served_runtime_launcher.py``.
-  _Rule(
-    "served_runtime_module",
-    ActivationLevel.SERVER_RESTART,
-    "This protected-runtime module runs from the served checkout; restart "
-    "Möbius to reload it.",
-    exact=("backend/runtime/identity_broker.py",),
-  ),
+  # Protected-runtime modules the frozen launcher starts from the served
+  # checkout: ordinary source, defined above.
+  _SERVED_RUNTIME_MODULE_RULE,
   _Rule(
     "baked_runtime",
     ActivationLevel.IMAGE_REBUILD,
@@ -303,19 +317,45 @@ def deployment_kind(environ: dict[str, str] | None = None) -> DeploymentKind:
   return "railway" if on_railway else "self_hosted"
 
 
+def agent_root_disabled() -> bool:
+  """Whether the operator turned the agent's root off (``MOBIUS_AGENT_SUDO=0``).
+
+  The frozen launcher cannot import app code, so it keeps its own copy of this
+  one-line reading; ``test_served_runtime_launcher`` pins the two together.
+  """
+  return os.environ.get("MOBIUS_AGENT_SUDO") == "0"
+
+
 def _rule_for_path(path: str) -> _Rule | None:
   normalized = _normalize_path(path)
   return next((rule for rule in _RULES if rule.matches(normalized)), None)
+
+
+def _rule_for_activation(path: str) -> _Rule | None:
+  """The rule that says what activates a change to ``path`` on this host.
+
+  Differs from ``_rule_for_path`` only for the served protected-runtime module
+  when agent root is disabled: the launcher then runs the image copy, so the
+  served edit is not what runs. ``path_is_image_owned`` deliberately keeps
+  using ``_rule_for_path``: the image's recorded input hashes are built
+  without this switch and must keep the same path set.
+  """
+  rule = _rule_for_path(path)
+  if rule is _SERVED_RUNTIME_MODULE_RULE and agent_root_disabled():
+    return _IMAGE_RUN_RUNTIME_MODULE_RULE
+  return rule
 
 
 def runtime_module_is_image_owned(relative_name: str) -> bool:
   """Whether a protected-runtime module must still come verbatim from the image.
 
   Modules the frozen launcher starts from the served checkout are ordinary
-  source, so a served/image difference there is expected rather than a fault.
+  source, so a served/image difference there is expected rather than a fault
+  (unless agent root is disabled: the launcher then runs the image copy).
   Everything else under ``backend/runtime`` stays image-owned.
   """
-  return path_is_image_owned(f"backend/runtime/{relative_name}")
+  rule = _rule_for_activation(f"backend/runtime/{relative_name}")
+  return bool(rule and rule.level is ActivationLevel.IMAGE_REBUILD)
 
 
 def backend_import_probe_required(paths: Iterable[str]) -> bool:
@@ -402,7 +442,7 @@ def classify_activation(
     path = _normalize_path(raw_path)
     if not path:
       continue
-    rule = _rule_for_path(path)
+    rule = _rule_for_activation(path)
     key = rule.code if rule else "live_source"
     if key not in grouped:
       grouped[key] = (rule, [])

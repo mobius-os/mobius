@@ -10,7 +10,8 @@ deployment cutover checks.
 Only image-owned modules are compared.  A module the frozen launcher starts
 from the served checkout is authoritative there, so its served and image copies
 are allowed to differ; treating that as a mismatch would report a permanent,
-meaningless "stale".
+meaningless "stale".  With ``MOBIUS_AGENT_SUDO=0`` the launcher starts the image
+copy instead, so that module is image-owned and compared like the rest.
 """
 
 from __future__ import annotations
@@ -184,8 +185,10 @@ def served_runtime_status(
   Unlike ``protected_runtime_status`` (which excludes these launcher-started
   modules because their bytes may legitimately differ), this compares only the
   declared route epoch, so a served broker that predates a route the running app
-  needs surfaces as ``behind`` instead of a misleading ``current``. ``image_epoch``
-  missing means there is nothing to prove against — ``unavailable``.
+  needs surfaces as ``behind`` instead of a misleading ``current``. With agent
+  root disabled the launcher never runs a newer served broker either, so an
+  epoch ahead of the image is ``behind`` too. ``image_epoch`` missing means
+  there is nothing to prove against — ``unavailable``.
   """
   image_root = deployed_root if deployed_root is not None else deployed_runtime_root()
   results: list[ServedRuntimeModule] = []
@@ -195,6 +198,10 @@ def served_runtime_status(
     if image_epoch is None:
       state: ServedRuntimeState = "unavailable"
     elif served_epoch is None or served_epoch < image_epoch:
+      state = "behind"
+    elif served_epoch > image_epoch and platform_activation.agent_root_disabled():
+      # The launcher refuses a newer served broker in this mode and boots the
+      # image copy, so the broker that runs is behind the served backend.
       state = "behind"
     else:
       state = "current"

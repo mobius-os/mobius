@@ -208,6 +208,9 @@ platform whose `BROKER_ROUTE_EPOCH` is ahead of the image's, because the image
 broker cannot serve those routes: that boot uses the baked platform. The first
 rule already refuses a served epoch behind the image, so with the switch on the
 two epochs must match.
+Activation and provenance follow the same choice: with the switch on, an edit to
+the broker is classified as needing a new image (not a restart), and runtime
+parity compares the broker like any other image-owned module.
 
 The same rule covers the rest of boot: the root-run service-token refresh
 imports `app` from `/app/platform-baked/backend` and the `/usr/local/bin` helper

@@ -3,6 +3,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 from app import runtime_provenance as provenance
 
 
@@ -19,6 +21,12 @@ def _launcher():
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   return module
+
+
+@pytest.fixture(autouse=True)
+def _agent_sudo_on_by_default(monkeypatch):
+  """The suite's default is the unset kill switch; sudo-off tests opt in."""
+  monkeypatch.delenv("MOBIUS_AGENT_SUDO", raising=False)
 
 
 def _write(root: Path, relative: str, content: bytes = b"same") -> None:
@@ -195,3 +203,60 @@ def test_image_owned_runtime_mismatch_still_reports_stale(tmp_path):
   assert provenance.activation_paths(status) == [
     "backend/runtime/restart_ledger.py",
   ]
+
+
+def _edited_broker_trees(tmp_path, *, served_epoch: int, image_epoch: int):
+  source = tmp_path / "source"
+  deployed = tmp_path / "deployed"
+  _write(source, "identity_broker.py", _broker(served_epoch) + b"# agent edit\n")
+  _write(deployed, "identity_broker.py", _broker(image_epoch))
+  return source, deployed
+
+
+@pytest.mark.parametrize(("served_epoch", "image_epoch"), [(2, 2), (3, 2)])
+def test_sudo_on_edited_served_broker_stays_current(
+  tmp_path, served_epoch, image_epoch,
+):
+  """Agent root on: the launcher runs the served copy, so an edit (same or
+  newer epoch) is what a restart loads and nothing is stale."""
+  source, deployed = _edited_broker_trees(
+    tmp_path, served_epoch=served_epoch, image_epoch=image_epoch,
+  )
+
+  assert provenance.protected_runtime_status(source, deployed)["state"] == "current"
+  assert provenance.served_runtime_status(source, deployed)[0]["state"] == "current"
+
+
+@pytest.mark.parametrize(("served_epoch", "image_epoch"), [(2, 2), (3, 2)])
+def test_sudo_off_edited_served_broker_is_not_reported_current(
+  tmp_path, monkeypatch, served_epoch, image_epoch,
+):
+  """Agent root off: the launcher runs the image copy, so the edit is not what
+  runs and the activation path asks for a new image rather than a restart."""
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  source, deployed = _edited_broker_trees(
+    tmp_path, served_epoch=served_epoch, image_epoch=image_epoch,
+  )
+
+  parity = provenance.protected_runtime_status(source, deployed)
+
+  assert parity["state"] == "stale"
+  assert parity["mismatched_paths"] == ["identity_broker.py"]
+  assert provenance.activation_paths(parity) == [
+    "backend/runtime/identity_broker.py",
+  ]
+  served = provenance.served_runtime_status(source, deployed)[0]
+  # Same epoch: the image broker has every route the served backend needs.
+  # Newer epoch: the launcher falls back to the image, which is behind.
+  assert served["state"] == ("behind" if served_epoch > image_epoch else "current")
+
+
+def test_sudo_off_unedited_served_broker_is_current(tmp_path, monkeypatch):
+  monkeypatch.setenv("MOBIUS_AGENT_SUDO", "0")
+  source = tmp_path / "source"
+  deployed = tmp_path / "deployed"
+  _write(source, "identity_broker.py", _broker(2))
+  _write(deployed, "identity_broker.py", _broker(2))
+
+  assert provenance.protected_runtime_status(source, deployed)["state"] == "current"
+  assert provenance.served_runtime_status(source, deployed)[0]["state"] == "current"
