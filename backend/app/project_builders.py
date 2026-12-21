@@ -335,7 +335,8 @@ def source_fingerprint(root: Path) -> str | None:
   is out of date. It covers the whole tree, not one entry file, because a
   build also reads styles, images, and included files. The reserved
   ``artifacts/`` area and Git metadata are not source. ``None`` means the
-  tree could not be fingerprinted cheaply, and callers then report nothing.
+  tree could not be fingerprinted completely and cheaply (too many files, or
+  a folder or file that could not be read): its freshness is unknown.
   """
   digest = hashlib.sha256()
   count = 0
@@ -345,18 +346,23 @@ def source_fingerprint(root: Path) -> str | None:
     nonlocal complete
     complete = False
 
+  def excluded(base: Path, name: str) -> bool:
+    return name in workspace_files.GIT_METADATA_NAMES or (
+      base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs
+    )
+
   for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
     base = Path(dirpath)
-    dirnames[:] = sorted(
-      name for name in dirnames
-      if name not in workspace_files.GIT_METADATA_NAMES
-      and not (base == root and name in project_git.PROJECT_VISIBILITY.hidden_root_dirs)
-    )
+    dirnames[:] = sorted(name for name in dirnames if not excluded(base, name))
     for name in sorted(filenames):
       path = base / name
       try:
         info = path.lstat()
       except OSError:
+        return None
+      if stat.S_ISDIR(info.st_mode) and not excluded(base, name):
+        # os.walk lists a folder it could not classify as a file, without
+        # calling onerror; skipping it would leave out its whole subtree.
         return None
       if not stat.S_ISREG(info.st_mode):
         continue
@@ -375,6 +381,25 @@ def is_out_of_date(entry: dict[str, Any], current: str | None) -> bool:
   """Whether a built result predates the current source tree."""
   built = entry.get("built_fingerprint")
   return isinstance(built, str) and current is not None and built != current
+
+
+def freshness_unknown(
+  entry: dict[str, Any], current: str | None, *, scanned: bool,
+) -> bool:
+  """Whether a built result's freshness cannot be told.
+
+  ``current`` is this scan of the tree (``None`` when it was incomplete), and
+  ``scanned`` says whether the tree was scanned at all. A build that could not
+  fingerprint the tree it read records an explicit ``None``: no later scan can
+  say what it read. A known build fingerprint cannot be compared with an
+  incomplete scan. A result built before fingerprints (no field at all) is
+  reported as built, as it always was.
+  """
+  if "built_fingerprint" not in entry:
+    return False
+  if not isinstance(entry["built_fingerprint"], str):
+    return True
+  return scanned and current is None
 
 
 def read_artifacts(project) -> list[dict[str, Any]]:
@@ -490,11 +515,9 @@ def _write_status(
         if duration_ms is not None:
           entry["duration_ms"] = duration_ms
         if status == "ok":
-          # Only a successful build says what its output was made from.
-          if built_fingerprint is None:
-            entry.pop("built_fingerprint", None)
-          else:
-            entry["built_fingerprint"] = built_fingerprint
+          # Only a successful build says what its output was made from;
+          # ``None`` records that it read a tree it could not fingerprint.
+          entry["built_fingerprint"] = built_fingerprint
         changed = True
         break
     if not changed:

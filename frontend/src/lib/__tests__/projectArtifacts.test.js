@@ -4,6 +4,7 @@ import {
   artifactEntryPath,
   artifactPreviewKind,
   artifactPreviewRevision,
+  artifactRowStatus,
   artifactStatus,
   artifactStatusPill,
   artifactVisualKind,
@@ -59,6 +60,17 @@ test('artifactStatus and pill map the four states, unknown reads as idle', () =>
   assert.deepEqual(artifactStatusPill({ status: 'ok', out_of_date: true }, { justBuilt: true }), { label: 'Out of date', variant: 'stale' })
   assert.equal(isBuilding({ status: 'building' }), true)
   assert.equal(isBuilding({ status: 'ok' }), false)
+})
+
+test('a built result whose freshness could not be verified says it may be out of date', () => {
+  const unverified = { status: 'ok', has_output: true, freshness_unknown: true, updated_at: '2026-01-01T00:00:00Z' }
+  assert.deepEqual(artifactStatusPill(unverified), { label: 'May be out of date', variant: 'stale' })
+  assert.deepEqual(artifactRowStatus(unverified), { tone: '', text: 'May be out of date' })
+  // A known change outranks an unknown one; a build this view watched finish is ready.
+  assert.equal(artifactStatusPill({ ...unverified, out_of_date: true }).label, 'Out of date')
+  assert.equal(artifactRowStatus({ ...unverified, out_of_date: true }).text, 'Out of date')
+  assert.equal(artifactStatusPill({ ...unverified, type_name: 'PDF' }, { justBuilt: true }).label, 'PDF ready · Open')
+  assert.equal(artifactStatusPill({ ...unverified, freshness_unknown: false }).label, 'Built')
 })
 
 test('artifactEntryPath reads only a concrete declared output', () => {

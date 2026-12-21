@@ -15,7 +15,10 @@ A look taken while a tool runs is no baseline: the files may already hold
 that tool's edit. So no look is taken at a tool's start, and the first look
 at a project (nothing to compare with yet) records a change anyway: the first
 edit of a turn is always seen, at the cost of at most one refresh-only row
-per project after a restart. Cheap and bounded: nothing for chats outside a project, one pending
+per project after a restart. A look that cannot fingerprint the whole tree
+(too many files, or one it cannot read) cannot rule out an edit either: it
+records a change and keeps the last complete fingerprint as the baseline,
+so the next complete look compares with that. Cheap and bounded: nothing for chats outside a project, one pending
 look per project, the projects of recently active chats, and only the last
 fingerprint per project in memory.
 """
@@ -92,9 +95,9 @@ async def _look(project_id: str, chat_id: str) -> None:
 
 def look(project_id: str, chat_id: str) -> bool:
   """Compare the project's files with the last look; record one change when
-  they moved, or when there is no earlier look: every look follows a tool
-  step, whose edit may already be in the files. True when a change was
-  recorded."""
+  they moved, when there is no earlier look, or when this look could not
+  fingerprint them: every look follows a tool step, whose edit may already be
+  in the files. True when a change was recorded."""
   from app import models
   from app.database import SessionLocal
   from app.project_activity import append_project_change
@@ -106,12 +109,11 @@ def look(project_id: str, chat_id: str) -> bool:
       _fingerprints.pop(project_id, None)
       return False
     current = project_builders.source_fingerprint(_project_root(project))
-    if current is None:
-      return False
-    before = _fingerprints.get(project_id)
-    _fingerprints[project_id] = current
-    if before == current:
-      return False
+    if current is not None:
+      before = _fingerprints.get(project_id)
+      _fingerprints[project_id] = current
+      if before == current:
+        return False
     chat = db.get(models.Chat, chat_id)
     row = append_project_change(
       db, project_id=project_id, kind="agent_edited", path=None,
