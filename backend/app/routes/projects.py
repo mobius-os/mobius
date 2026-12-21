@@ -1771,13 +1771,15 @@ def redeem_project_invite(
     member_id=member_id,
     member_epoch=0,
   )
-  return {
+  joined = {
     "access_token": token,
     "token_type": "bearer",
     "project": _project_response(project, []),
     "role": member.role,
     "member_id": member.id,
   }
+  notify_member_change(db, owner, project, member, joined=True)
+  return joined
 
 
 @router.get("/{project_id}/collaboration")
@@ -2084,6 +2086,36 @@ def revoke_project_member(
     raise HTTPException(404, "Project member not found.")
   end_project_membership(db, project_id, member)
   return Response(status_code=204)
+
+
+def _quoted(text: str, limit: int = 80) -> str:
+  text = " ".join(str(text or "").split())
+  return f"“{text if len(text) <= limit else text[:limit - 1] + '…'}”"
+
+
+def notify_member_change(
+  db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember, *, joined: bool,
+) -> None:
+  """Tell the owner someone joined her project by link, or left it: nothing
+  else tells her while she is elsewhere. A link member names themselves, so
+  the name is quoted as theirs. A failed notice never undoes the change."""
+  name, project_name = _quoted(member.display_name), _quoted(project.name)
+  from app.push import notify_owner
+  try:
+    notify_owner(
+      db, owner.id,
+      title=f"Someone joined {project_name} by link as {name}" if joined else f"{name} left {project_name}",
+      body=(
+        "They can edit its files and use its chats. See or remove people in the project’s Settings › People."
+        if joined else "They no longer have access. Their shared chats stay in the project."
+      ),
+      source_type="system", source_id=str(member.id),
+      target=f"/shell/?project={project.id}",
+      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}",
+    )
+  except Exception:
+    db.rollback()
+    log.exception("telling the owner about member %s failed", member.id)
 
 
 def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> None:
