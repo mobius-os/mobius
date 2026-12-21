@@ -46,7 +46,7 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet, InvalidToken
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import Column, String, event, inspect, select
+from sqlalchemy import Column, Integer, String, event, inspect, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -707,6 +707,32 @@ def _remember_adoption(mapper, connection, app):
     ).on_conflict_do_nothing(index_elements=["package_id", "install_id"]))
 
 
+class CreditsLegacyScope(Base):
+  """Row numbers once used by this package. Never proof of ownership."""
+
+  __tablename__ = "credits_legacy_scopes"
+  package_id = Column(String(128), primary_key=True)
+  app_id = Column(Integer, primary_key=True)
+
+
+@event.listens_for(models.App, "before_delete")
+def _remember_legacy_scope(mapper, connection, app):
+  # Until purge the live row provides this number. Save it in the same
+  # transaction that frees it, even for packages assigned before upgrade.
+  if app.package_id:
+    connection.execute(sqlite_insert(CreditsLegacyScope).values(
+      package_id=app.package_id, app_id=app.id,
+    ).on_conflict_do_nothing(index_elements=["package_id", "app_id"]))
+
+
+def legacy_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
+  rows = [app.id]
+  if app.package_id:
+    rows.extend(db.scalars(select(CreditsLegacyScope.app_id).where(
+      CreditsLegacyScope.package_id == app.package_id, CreditsLegacyScope.app_id != app.id)))
+  return tuple(app_scoped_key(f"app:{row}", call) for row in rows)
+
+
 def previous_local_keys(db: Session, app: models.App, call: str) -> tuple[str, ...]:
   if not app.package_id:
     return ()
@@ -830,7 +856,7 @@ def _has_booking(credentials: dict, key: str) -> bool:
   return True
 
 
-def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str, *,
+def booked_charge(keys: tuple[str, ...], legacy_keys: tuple[str, ...], app: str, action: str, *,
                   listing_id: str | None, seller: str, pairing: str | None,
                   read_only: bool, reference: ChargeReference | None) -> tuple[dict | None, str]:
   """Recover an attributable booking or clear a new quote on this same wallet.
@@ -859,7 +885,7 @@ def booked_charge(keys: tuple[str, ...], legacy_key: str, app: str, action: str,
         elif reference:
           settle_charge(key, credentials["pairing"])
       return booked, credentials["pairing"]
-  if _has_booking(credentials, legacy_key):
+  if any(_has_booking(credentials, old) for old in legacy_keys):
     raise CreditsUnavailable(
       "This payment cannot be attributed to this installation. Check the wallet before continuing.",
       status=409, code="legacy_payment_unverified")

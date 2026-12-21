@@ -149,8 +149,11 @@ distinguished from first use or an older state. Reconcile with the wallet
 before retrying after data loss.
 A matching, still-paid call returns its receipt without another price
 quote or question. If neither key was used, the wallet's by-key lookup
-must also rule out a charge under the old numeric scope. This
-check precedes a missing-listing or changed-price refusal. A numeric match returns
+must also rule out a charge under the current row number and each distinct
+previous row number retained for the package. Purge saves the number with
+the package in the same transaction, even without an intervening payment.
+Numbers lost to a purge before this upgrade cannot be reconstructed.
+This check precedes a missing-listing or changed-price refusal. A numeric match returns
 409 `legacy_payment_unverified`, gives no receipt and starts no second payment:
 stop and check the wallet, do not rotate the key. If the lookup is unavailable
 (including an older service without it), the outcome remains unknown. Missing

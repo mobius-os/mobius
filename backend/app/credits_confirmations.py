@@ -140,8 +140,23 @@ def _retry() -> HTTPException:
   })
 
 
+@dataclass(frozen=True)
+class Decision:
+  """Version the decision before reading dispatch history, not after it."""
+
+  payment: Payment
+  state: str
+  attempts: int
+  in_flight: bool
+
+  def overtaken(self) -> bool:
+    # Even a POST that finishes during the journal read can change which
+    # wallet/key must be checked and whether Cancel means a decline.
+    return self.in_flight or self.payment.attempts != self.attempts or self.payment.state != self.state
+
+
 def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key: str,
-            expected: Payment | None, seller: str, priced_app: str,
+            expected: Decision | None, seller: str, priced_app: str,
             action: str, max_price_micro: int, describe: Callable[[], Quote | dict],
             listing_id: str | None = None, retrying: bool = False) -> Payment | dict:
   """Return a confirmed payment or an existing receipt, never both.
@@ -154,7 +169,9 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
   with _lock:
     _expire()
     original = _find(install_id, key)
-    if original and (original is not expected or original.in_flight):
+    if expected and expected.overtaken():
+      raise _retry()
+    if original and (not expected or original is not expected.payment):
       raise _retry()
     needs_quote = original is None or not original.matches(
       seller=seller, priced_app=priced_app, action=action, max_price_micro=max_price_micro,
@@ -164,7 +181,6 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
       original.attempts += 1
       original.in_flight = True
       return original
-    snapshot = (original.state, original.attempts) if original else None
   if needs_quote:
     quote = describe()
     if isinstance(quote, dict):
@@ -173,7 +189,7 @@ def require(*, app_id: int, install_id: str, app_name: str, key: str, wallet_key
       payment = _find(install_id, key)
       # A POST can start and finish while a quote is in transit, leaving
       # state CONFIRMED both times. Never replace that Pay with a stale quote.
-      if payment is not original or (payment and (payment.state, payment.attempts) != snapshot):
+      if payment is not original or (expected and expected.overtaken()):
         if not payment or payment.state != WAITING:
           raise _retry()
         # Another quote won. Reuse its question without notifying twice.
@@ -208,11 +224,12 @@ def _confirmation_required() -> HTTPException:
   })
 
 
-def held(install_id: str, key: str) -> Payment | None:
+def held(install_id: str, key: str) -> Decision | None:
   """A cancelled retry may still need to read back an earlier dispatch."""
   with _lock:
     _expire()
-    return _find(install_id, key, for_lookup=True)
+    payment = _find(install_id, key, for_lookup=True)
+    return Decision(payment, payment.state, payment.attempts, payment.in_flight) if payment else None
 
 
 def resolved(payment: Payment) -> None:

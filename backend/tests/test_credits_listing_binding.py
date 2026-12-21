@@ -1117,7 +1117,7 @@ def test_wallet_change_during_lookup_does_not_replace_the_original_pay(client, a
   headers = _as(db, app, "private")
   _lose_the_answer(client, auth, app, headers, bound)
   key = _booked_key(app)
-  original = credits_confirmations.held(app.install_id, key)
+  original = credits_confirmations.held(app.install_id, key).payment
 
   def change_wallet_after_lookup(method, url, **kwargs):
     response = bound(method, url, **kwargs)
@@ -1129,7 +1129,7 @@ def test_wallet_change_during_lookup_does_not_replace_the_original_pay(client, a
   retry = client.post("/api/identity/credits/charges", headers=headers,
                       json={**CHARGE, "max_price_micro": 499_999})
   assert retry.status_code == 409 and retry.json()["detail"]["code"] == "pairing_changed"
-  assert credits_confirmations.held(app.install_id, key) is original
+  assert credits_confirmations.held(app.install_id, key).payment is original
   assert original.state == credits_confirmations.CONFIRMED
   assert not credits_confirmations.waiting(app.install_id)
   assert all("/by-key/" in c["url"] for c in bound.calls)
@@ -1171,7 +1171,7 @@ def test_confirmation_expiring_mid_retry_recovers_the_booking(
          if packaged else _booked_key(app))
   lookup = f"v2/charges/by-key/{key}"
   bound.answers[lookup] = _booking()
-  held = credits_confirmations.held(app.install_id, _booked_key(app))
+  held = credits_confirmations.held(app.install_id, _booked_key(app)).payment
   expiry = held.at + credits_confirmations.CONFIRM_SECONDS
   # Live when selecting the wallet, expired when deciding whether to quote.
   clock = iter([expiry - 0.001])
@@ -1317,7 +1317,7 @@ def test_payment_crossing_expiry_and_package_assignment_cannot_charge_twice(
 
   def assign_package_during_post(method, url, **kwargs):
     if method == "POST":
-      held = credits_confirmations.held(app.install_id, _booked_key(app))
+      held = credits_confirmations.held(app.install_id, _booked_key(app)).payment
       held.at -= credits_confirmations.CONFIRM_SECONDS + 1
       app.package_id = "pkg-payer"
       db.commit()
@@ -1599,3 +1599,117 @@ def test_retry_question_cannot_hide_a_late_booking(client, auth, db, bound, monk
     assert not credits_confirmations.waiting(app.install_id)
     assert credits_confirmations.answer(app.install_id, question["id"], True) == "gone"
   assert not _calls(bound, post)
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("checked_before_purge", [False, True])
+def test_pre_upgrade_purchase_blocks_new_row_after_package_reinstall(
+  client, auth, db, bound, monkeypatch, listing, checked_before_purge,
+):
+  grants = (GRANT,) if listing else ("ana/prompts",)
+  app = _payer(db, "payer", grants=grants)
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  path = "/api/identity/credits/charges"
+  row = app.id
+  old_key = credits_client.app_scoped_key(f"app:{row}", body["idempotency_key"])
+  lookup = f"v2/charges/by-key/{old_key}"
+  bound.answers[lookup] = _booking()
+  app.package_id = "pkg-payer"
+  db.commit()
+  if checked_before_purge:
+    blocked = client.post(path, json=body, headers=_as(db, app, "private"))
+    assert blocked.json()["detail"]["code"] == "legacy_payment_unverified"
+  for new_id in (row + 1, row + 2):
+    db.delete(app)
+    db.commit()
+    credits_confirmations.clear()
+    app = _payer(db, "payer", grants=grants, row_id=new_id)
+    app.package_id = "pkg-payer"
+    db.commit()
+  headers = _as(db, app, "private")
+  bound.calls.clear()
+  result = client.post(path, json=body, headers=headers)
+  assert result.status_code == 409 and result.json()["detail"]["code"] == "legacy_payment_unverified"
+  assert CHARGE_ID not in result.text and "amount_micro" not in result.text
+  assert not credits_confirmations.waiting(app.install_id)
+  assert len(_calls(bound, lookup)) == 1 and all("/by-key/" in c["url"] for c in bound.calls)
+  bound.answers[lookup] = httpx.ReadTimeout("no response")
+  assert client.post(path, json=body, headers=headers).status_code == 503
+  assert not credits_confirmations.waiting(app.install_id)
+  fresh = client.post(path, json={**body, "idempotency_key": "run-00000002"}, headers=headers)
+  assert fresh.json()["detail"]["code"] == "confirmation_required"
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("packaged", [False, True])
+def test_changed_limit_cannot_use_dispatch_history_from_before_a_timeout(
+  client, auth, db, bound, monkeypatch, listing, packaged,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  if packaged:
+    app.package_id = "pkg-payer"
+    db.commit()
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  bound.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  body = CHARGE if listing else NO_LISTING
+  post = "v2/charges" if listing else "charges"
+  path = "/api/identity/credits/charges"
+  headers = _as(db, app, "private")
+  _ask_and_pay(client, auth, app, headers, body)
+  bound.answers[post] = httpx.ReadTimeout("no response")
+  read = credits_client.charge_reference
+
+  def send_after_read(*args, **kwargs):
+    reference = read(*args, **kwargs)
+    assert reference is None
+    monkeypatch.setattr(credits_client, "charge_reference", read)
+    assert client.post(path, json=body, headers=headers).status_code == 503
+    return reference
+
+  monkeypatch.setattr(credits_client, "charge_reference", send_after_read)
+  changed = {**body, "max_price_micro": 499_999}
+  stale = client.post(path, json=changed, headers=headers)
+  assert stale.status_code == 503 and stale.json()["detail"]["code"] == "charge_outcome_unknown"
+  assert not credits_confirmations.waiting(app.install_id)
+  retry = client.post(path, json=changed, headers=headers)
+  assert retry.json()["detail"]["code"] == "confirmation_required"
+  [question] = credits_confirmations.waiting(app.install_id)
+  assert question["retrying"]
+  assert credits_confirmations.answer(app.install_id, question["id"], False) == "answered"
+  [sent] = _calls(bound, post)
+  bound.answers[f"v2/charges/by-key/{sent['json']['idempotency_key']}"] = _booking()
+  paid = client.post(path, json=changed, headers=headers)
+  assert paid.status_code == 200 and paid.json()["charge_id"] == CHARGE_ID
+  assert len(_calls(bound, post)) == 1
+
+
+def test_legacy_scope_tracks_committed_purges_only(db, bound):
+  app = _payer(db, "payer")
+  app.package_id = "pkg-payer"
+  db.commit()
+  row = app.id
+  db.delete(app)
+  db.flush()
+  db.rollback()
+  assert not db.query(credits_client.CreditsLegacyScope).count()
+  db.delete(app)
+  db.commit()
+  for number in (row, row + 1):
+    app = _payer(db, "payer", row_id=number)
+    app.package_id = "pkg-payer"
+    db.commit()
+    call = CHARGE["idempotency_key"]
+    expected = {credits_client.app_scoped_key(f"app:{i}", call) for i in (row, number)}
+    keys = credits_client.legacy_keys(db, app, call)
+    assert len(keys) == len(expected) and set(keys) == expected
+    db.delete(app)
+    db.commit()
+  other = _payer(db, "other", row_id=row + 2)
+  other.package_id = "other-package"
+  db.commit()
+  assert credits_client.legacy_keys(db, other, call) == (
+    credits_client.app_scoped_key(f"app:{other.id}", call),)

@@ -212,14 +212,13 @@ def charge_credits_for_call(
   # Apply the same payer view to lookup, quote and charge, including refusals.
   manages = app_manages_credits(app)
   try:
-    previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
-    charged = _pay_or_recover(app, body, previous)
+    charged = _pay_or_recover(db, app, body)
   except credits_client.CreditsUnavailable as error:
     raise credits_client.as_http(error if manages else credits_client.payer_refusal_view(error)) from error
   return charged if manages else credits_client.payer_charge_view(charged)
 
 
-def _pay_or_recover(app: models.App, body: _ChargeRequest, previous: tuple[str, ...]) -> dict:
+def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
   # A package survives reinstallation. A local app's slug and row number
   # can both be reused after purge. Neither identifies a payment.
   if not app.install_id:
@@ -245,8 +244,10 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest, previous: tuple[str, 
         "permission does not list it."
       ),
     })
-  legacy_key = credits_client.app_scoped_key(f"app:{app.id}", body.idempotency_key)
-  held = credits_confirmations.held(app.install_id, key)
+  previous = credits_client.previous_local_keys(db, app, body.idempotency_key)
+  legacy = credits_client.legacy_keys(db, app, body.idempotency_key)
+  decision = credits_confirmations.held(app.install_id, key)
+  held = decision.payment if decision else None
   keys = (wallet_key, key) if app.package_id else (key,)
   package = wallet_key if app.package_id else None
   reference = credits_client.charge_reference(key, package, previous)
@@ -258,14 +259,14 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest, previous: tuple[str, 
 
   # A retry question can outlive the original POST. Check that dispatch
   # even if the question is unanswered or cancelled.
-  retrying = held and held.retrying and not held.in_flight
+  retrying = decision and held.retrying and not decision.in_flight
 
   def lookup(wallet: str | None):
-    if stable and held and held.state == credits_confirmations.CONFIRMED:
+    if stable and decision and decision.state == credits_confirmations.CONFIRMED:
       _check_creator_grant(app, held)
     try:
       booked, connection = credits_client.booked_charge(
-        keys, legacy_key, body.app, body.action, listing_id=body.listing_id,
+        keys, legacy, body.app, body.action, listing_id=body.listing_id,
         seller=body.seller, pairing=wallet, read_only=read_only, reference=reference)
     except credits_client.CreditsUnavailable as error:
       if retrying and error.code == "charge_reversed":
@@ -277,7 +278,7 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest, previous: tuple[str, 
 
   # A settled transitional reference is read-only. Never turn it into a
   # new package purchase. A confirmed retry checks again at dispatch.
-  if read_only or (retrying and held.state != credits_confirmations.CONFIRMED) or (
+  if read_only or (retrying and decision.state != credits_confirmations.CONFIRMED) or (
       package and reference and reference.settled):
     booked, _ = lookup(pairing)
     if booked is not None:
@@ -299,7 +300,7 @@ def _pay_or_recover(app: models.App, body: _ChargeRequest, previous: tuple[str, 
 
   payment = credits_confirmations.require(
     app_id=app.id, install_id=app.install_id, app_name=app.name, key=key, **terms,
-    wallet_key=send_key, expected=held, describe=quote_or_receipt, retrying=reference is not None)
+    wallet_key=send_key, expected=decision, describe=quote_or_receipt, retrying=reference is not None)
   if isinstance(payment, dict):
     return payment
   refused = False
