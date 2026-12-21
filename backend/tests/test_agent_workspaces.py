@@ -498,6 +498,38 @@ def test_a_rename_into_a_name_taken_after_its_file_was_removed_waits_and_says_so
   assert _clashes(db, project) == []
 
 
+def test_every_rename_of_a_held_batch_keeps_its_names_until_it_publishes(client, auth, db):
+  """Two unedited renames, both files removed by the owner and both new names
+  taken. Publishing names one taken name at a time; renaming just that one
+  to a free name leaves the batch held on the other, never sent as a new
+  file replacing hers, until it too has a free name."""
+  project, _mo = _project(client, auth, files={"a.txt": "a\n", "c.txt": "c\n"})
+  root = _root(db, project)
+  claude = _ws(db, project, "claude")
+  (claude.folder / "a.txt").rename(claude.folder / "b.txt")
+  (claude.folder / "c.txt").rename(claude.folder / "d.txt")
+  _owner(db, project, pm.Change("a.txt", None, _rev("a\n")), pm.Change("c.txt", None, _rev("c\n")),
+         pm.Change("b.txt", b"bee\n", None), pm.Change("d.txt", b"dee\n", None))
+  freed = {"b.txt": "b2.txt", "d.txt": "d2.txt"}
+  report = _step(claude)
+  assert report.published == [] and len(report.held_moves) == 1
+  first = report.held_moves[0]
+  assert _step(claude).held_moves == [first]  # taking in kept both renames
+  (claude.folder / first).rename(claude.folder / freed[first])
+  report = _step(claude)
+  second = next(name for name in freed if name != first)
+  assert report.published == [] and report.held_moves == [second]
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert not (root / freed[first]).exists()
+  (claude.folder / second).rename(claude.folder / freed[second])
+  report = _step(claude)
+  assert report.held_moves == []
+  assert (root / "b2.txt").read_text() == "a\n" and (root / "d2.txt").read_text() == "c\n"
+  assert (root / "b.txt").read_text() == "bee\n" and (root / "d.txt").read_text() == "dee\n"
+  assert (claude.folder / "b.txt").read_text() == "bee\n" and (claude.folder / "d.txt").read_text() == "dee\n"
+  assert _clashes(db, project) == []
+
+
 def test_a_held_rename_is_not_undone_by_another_renames_taken_name_in_the_batch(client, auth, db):
   """A rename to a name taken while its file is still there publishes apart
   (the old file goes, the new one combines with the one there); that must not

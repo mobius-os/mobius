@@ -119,10 +119,12 @@ class Workspace:
   shadowing: list = field(default_factory=list)  # of those, where the project has its own file (last take-in)
   large_behind: list = field(default_factory=list)  # files over the size limit on a side, maybe not current here (last take-in)
   told: set = field(default_factory=set)  # (kind, path) already said in this run's notes (``step_note``)
-  # {old name: new name} of a rename the last publish held back, its whole
-  # batch with it: the file was removed from the project meanwhile and
-  # another file took the new name (``publish``).
+  # {old name: new name} of every rename in a batch the last publish held
+  # back whole: one of them moves a file removed from the project meanwhile
+  # to a name another file took (``held_by``). Taking in leaves all their
+  # names alone (``_take_in``), so each is still a rename next time.
   held_moves: dict = field(default_factory=dict)
+  held_by: str | None = None  # that taken name (``publish``)
 
   @property
   def actor_key(self) -> str:
@@ -157,7 +159,7 @@ class StepReport:
   # Project files that this copy may not hold as they are, because one side
   # is over the size limit: never brought in (``_large_behind``).
   large_behind: list[str] = field(default_factory=list)
-  # New names of renames held back with everything else (``Workspace.held_moves``).
+  # The taken new name a rename's batch is held back for (``Workspace.held_by``).
   held_moves: list[str] = field(default_factory=list)
 
   def note(self) -> str | None:
@@ -862,7 +864,8 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   new = {path: revision for path, revision in local.items() if path not in bases}
   renames = dict(await asyncio.to_thread(_rename_pairs, ws, gone, new)) if gone and new else {}
   modes = (await asyncio.to_thread(_read_executable, ws, bases), seen.executable)
-  ws.held_moves = {}
+  ws.held_moves, ws.held_by = {}, None
+  batch_renames = dict(renames)
   while True:
     try:
       return await _publish_changes(ws, pm, bases, local, gone, stale, renames, modes, builds)
@@ -871,10 +874,10 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
         # The renamed file was removed in the project meanwhile and another
         # file took the new name: there is nothing to move, and publishing
         # the new name as a new file would replace that other file. The
-        # batch waits, its two names kept from taking in (``_take_in``),
-        # until the agent picks another name.
-        source = next((old for old, dest in renames.items() if dest == taken.path), taken.path)
-        ws.held_moves = {source: taken.path}
+        # batch waits, every rename's two names kept from taking in
+        # (``_take_in``): another of its renames may be the same case, its
+        # base needed to tell so once this one has a free name.
+        ws.held_moves, ws.held_by = batch_renames, taken.path
         return []
       # That new name is taken in the project meanwhile: its old file goes
       # and its new one comes as separate changes (combined with the one
@@ -1142,8 +1145,8 @@ def _take_in(ws: Workspace) -> tuple[list[str], list[str], list[str]]:
   copied = _meta_json(ws, "as-copied.json")
   ws.shadowing = sorted(path for path in private if path in project_seen.files)
   ws.large_behind = _large_behind(ws, project_seen, copied)
-  # A held rename's two names stay as they are on both sides, so the rename
-  # is still there to publish (``publish``).
+  # A held batch's renames keep both names as they are on both sides, so
+  # each is still a rename to publish (``publish``).
   held = set(ws.held_moves) | set(ws.held_moves.values())
   incoming, waiting, blocked = [], [], []
   # Each side's state of a file: (revision, executable), or None when absent.
@@ -1262,7 +1265,7 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
                     list(ws.too_large), partial, blocked, unread=list(ws.unread),
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
-                    held_moves=sorted(ws.held_moves.values()))
+                    held_moves=[ws.held_by] if ws.held_by else [])
 
 
 async def step_note(chat_id: str) -> str | None:
