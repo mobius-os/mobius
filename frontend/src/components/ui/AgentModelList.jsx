@@ -170,8 +170,9 @@ function isSelectedRow(registry, pid, m, selection) {
  *   providerSetup  `(providerId, label) => link | null`, the setup link a
  *                  row's logo opens (see providerSetupLink); none keeps the
  *                  logos plain, as where the host cannot navigate.
- *   selectedFooter replaces the effort stepper under the selected row (the
- *                  Brain's provider-switch confirmation).
+ *   selectedFooter replaces the effort stepper under the selection's row,
+ *                  matched by provider and model (the Brain's
+ *                  provider-switch confirmation).
  *   notice         caller copy shown above the rows once data is ready.
  *
  * Renders a fragment, so the caller's column lays out the rows directly.
@@ -241,6 +242,11 @@ export default function AgentModelList({
         const { locked = false, title } = providerRow?.(pid) || {}
         const rowEfforts = modelEfforts(info.efforts, m)
         const selected = showSelection && isSelectedRow(registry, pid, m, selection)
+        // The footer follows the chosen model even where the row is not
+        // marked selected (an app model without a known installation), so a
+        // pending switch can always be confirmed or cancelled.
+        const footerHere = !!selectedFooter && selection?.provider === pid
+          && selectedCatalogModel(registry, pid, selection?.model) === m.id
         return (
             <div key={`${pid}-${m.id}`}>
               <ModelPickerRow
@@ -275,7 +281,7 @@ export default function AgentModelList({
                   />
                 </div>
               )}
-              {selected && selectedFooter}
+              {footerHere && selectedFooter}
             </div>
         )
       })}

@@ -21,6 +21,7 @@ import { catalogProviders, selectedCatalogModel } from '../../lib/modelCatalog.j
 import { providerInfoFor } from '../ChatView/providerRegistry.jsx'
 import { PROVIDER_AVAILABILITY_PHASE } from '../../lib/providerAvailability.js'
 import AgentModelList, { useAgentModelCatalog } from './AgentModelList.jsx'
+import Button from './Button.jsx'
 import { modelEfforts, validEffort } from './modelEfforts.js'
 import './AgentChooserDialog.css'
 
@@ -127,7 +128,7 @@ export default function AgentChooserDialog({
       }}
     >
       <section
-        className="agent-chooser__panel"
+        className="agent-chooser__panel m-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -152,19 +153,18 @@ export default function AgentChooserDialog({
           />
         </div>
         <footer className="agent-chooser__actions">
-          <button ref={cancelRef} type="button" className="agent-chooser__btn" onClick={onCancel}>
+          <Button ref={cancelRef} variant="outline" className="agent-chooser__action" onClick={onCancel}>
             Cancel
-          </button>
-          <button
-            type="button"
-            className="agent-chooser__btn agent-chooser__btn--primary"
+          </Button>
+          <Button
+            className="agent-chooser__action"
             disabled={!choice.confirmable}
             onClick={() => {
               if (choice.confirmable) onChoose(choice.agent)
             }}
           >
             {confirmLabel}
-          </button>
+          </Button>
         </footer>
       </section>
     </div>,

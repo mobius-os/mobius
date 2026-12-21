@@ -46,6 +46,8 @@ const registry = {
     claude: [{ id: 'claude-test', label: 'Claude Test', effort_levels: ['medium'] }],
     mobius: [{ id: 'offline-model', label: 'Offline' }],
   },
+  // Legacy replacement metadata must never swap out the saved choice.
+  replacements: { codex: { retired: 'codex-test' } },
 }
 const statuses = {
   codex: { configured: true }, claude: { configured: true }, mobius: { configured: true, available: false },

@@ -25,8 +25,7 @@
   border-radius: 6px;
   font-size: 9px;
 }
-.model-sheet__group-icon .csp__app-logo,
-.model-trigger__icon .csp__app-logo {
+.model-sheet__group-icon .csp__app-logo {
   width: 15px;
   height: 15px;
   border-radius: 4px;
