@@ -84,6 +84,12 @@ let startedAt = 0
 // as the server's Stop leaves it for a runner that was still working.
 let stopping = false
 window.stopCalls = 0
+// `window.holdFinalStopRead = true` holds back the response of the last of
+// Stop's confirmation reads (they start over about five seconds; the last
+// one starts after four) until `window.releaseFinalStopRead()`, as a slow
+// network does: the response says what the runtime read when it was made.
+let stoppedAt = 0
+const FINAL_STOP_READ_AFTER_MS = 4000
 
 const nativeFetch = window.fetch.bind(window)
 const system = systemStream()
@@ -98,6 +104,10 @@ const runStream = () => eventStream(controller => {
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
 })
 
+// `?goal=1`: the chat carries an active Goal, as a Goal chat does through its turns.
+const goal = { id: 'goal-notes', revision: 1, objective: 'Publish the release notes', status: 'active',
+  resumable: false, handoff: { kind: 'automatic', reason: 'helpers' }, plan: null }
+
 // While a stopped run's row is still open, a read returns its reply as saved
 // so far, as the server persists it.
 const shownMessages = () => (stopping
@@ -108,7 +118,7 @@ const detail = () => ({
   offset: 0, total: shownMessages().length,
   run_id: running ? runId : null, run_status: running ? 'running' : null,
   runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
-  active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
 })
@@ -182,10 +192,11 @@ window.turn = {
     changed()
   },
   // The stopped run's close: its partial reply saved, the block site moved
-  // to it (a bump), then the run's end on the system stream.
-  stopped() {
+  // to it (a bump), then the run's end on the system stream. `saved` is the
+  // reply the close persists, when it differs from what the stream showed.
+  stopped(saved = reply) {
     messages.push({ role: 'assistant', id: runId, ts: Math.max(Date.now() - 1000, startedAt), run_ended_ts: Date.now(),
-      blocks: reply ? [{ type: 'text', content: reply }] : [] })
+      blocks: saved ? [{ type: 'text', content: saved }] : [] })
     blockRunId = runId
     requestsVersion += 1
     running = false
@@ -283,7 +294,7 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
@@ -323,6 +334,7 @@ async function serve(path, options) {
     window.stopCalls += 1
     if (running) {
       stopping = true
+      stoppedAt = Date.now()
       live?.enqueue(encode({ assistant_message_id: runId, type: 'done', cost_usd: 0 }))
       live?.close()
       live = null
@@ -337,7 +349,15 @@ async function serve(path, options) {
   if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
     owner_requests: [], owner_requests_version: 0, running: false })
   if (path === `/api/chats/${CHAT}`) return json(detail())
-  if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
+  if (path === `/api/chats/${CHAT}/runtime`) {
+    const answer = json(runtime())
+    if (window.holdFinalStopRead && stopping && Date.now() - stoppedAt > FINAL_STOP_READ_AFTER_MS) {
+      window.holdFinalStopRead = false
+      window.finalStopReadHeld = true
+      await new Promise(release => { window.releaseFinalStopRead = release })
+    }
+    return answer
+  }
   if (path === `/api/chats/${CHAT}/stream`) return running && !stopping ? runStream() : new Response(null, { status: 204 })
   return shellRead(path) || json({})
 }
