@@ -58,7 +58,7 @@ function element(box, parentElement = globalThis.document.body) {
   return { isConnected: true, style: { height: '' }, box, parentElement, getBoundingClientRect() { return this.box } }
 }
 
-const VIEWPORT = { top: 0, left: 0, bottom: 800, right: 600 }
+const VIEWPORT = { top: 0, left: 0, bottom: 800, right: 600, room: 800 }
 
 function nextFrame() {
   const pending = frames
@@ -134,7 +134,7 @@ test("a spot in a scroll container reports the part of the page it shows in, as 
   const keys = makeKeys()
   const spot = element({ top: 300, left: 40, width: 400 }, region)
   keys.showRequestIn(spot, 'slack-app-token')
-  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 20, bottom: 756, right: 580 })
+  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 20, bottom: 756, right: 580, room: 700 })
 
   // Scrolled up past the header: the place moves, the clip stays, and the
   // shell cuts the card at the region's top edge instead of over the header.
@@ -147,6 +147,7 @@ test("a spot in a scroll container reports the part of the page it shows in, as 
   region.clientHeight = 300
   nextFrame()
   assert.equal(posted.at(-1).clip.bottom, 356)
+  assert.equal(posted.at(-1).clip.room, 300)
 
   // A fixed-position ancestor is out of its own ancestors' overflow.
   const fixed = { parentElement: region, style: { position: 'fixed' }, getBoundingClientRect: () => ({}) }
@@ -187,20 +188,20 @@ test("a sticky or fixed header the app declares with scroll-padding is kept clea
   }
   const keys = makeKeys()
   keys.showRequestIn(element({ top: 300, left: 40, width: 400 }, region), 'a-key')
-  assert.deepEqual(posted.at(-1).clip, { top: 148, left: 0, bottom: 730, right: 600 })
+  assert.deepEqual(posted.at(-1).clip, { top: 148, left: 0, bottom: 730, right: 600, room: 582 })
 
   // overflow: clip is no scroll container, so its scroll-padding means nothing.
   const clipped = { ...region, style: { overflowY: 'clip', scrollPaddingTop: '48px' } }
   keys.showRequestIn(element({ top: 300, left: 40, width: 400 }, clipped), 'b-key')
   nextFrame()
-  assert.deepEqual(posted.find(message => message.key === 'b-key').clip, { top: 100, left: 0, bottom: 800, right: 600 })
+  assert.deepEqual(posted.find(message => message.key === 'b-key').clip, { top: 100, left: 0, bottom: 800, right: 600, room: 700 })
 })
 
 test("a header fixed over a scrolling page, declared on the root, is kept clear too", () => {
   globalThis.document.documentElement.style.scrollPaddingTop = '56px'
   const keys = makeKeys()
   keys.showRequestIn(element({ top: 30, left: 0, width: 300 }), 'a-key')
-  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 0, bottom: 800, right: 600 })
+  assert.deepEqual(posted.at(-1).clip, { top: 56, left: 0, bottom: 800, right: 600, room: 744 })
 })
 
 test("a page's own header padding is intersected with a scroller that already starts below it", () => {
@@ -215,7 +216,7 @@ test("a page's own header padding is intersected with a scroller that already st
   const keys = makeKeys()
   keys.showRequestIn(element({ top: 110, left: 0, width: 300 }, region), 'a-key')
   // The scroller's own top, not 164: a control at y 117 stays visible.
-  assert.deepEqual(posted.at(-1).clip, { top: 100, left: 0, bottom: 700, right: 600 })
+  assert.deepEqual(posted.at(-1).clip, { top: 100, left: 0, bottom: 700, right: 600, room: 600 })
 })
 
 test('a header padding the browser keeps unresolved (calc, max) is resolved against the scroller, once', () => {
@@ -250,7 +251,7 @@ test('a header padding the browser keeps unresolved (calc, max) is resolved agai
   const keys = makeKeys()
   keys.showRequestIn(element({ top: 220, left: 0, width: 300 }, region), 'a-key')
   // 10% of 250 + 24 = 49 below the scroller's top, max(25, 30) = 30 above its bottom.
-  assert.deepEqual(posted.at(-1).clip, { top: 249, left: 0, bottom: 420, right: 600 })
+  assert.deepEqual(posted.at(-1).clip, { top: 249, left: 0, bottom: 420, right: 600, room: 171 })
   assert.equal(attached.size, 0)
   const made = probes
   nextFrame()

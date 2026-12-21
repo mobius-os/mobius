@@ -10,13 +10,15 @@
 //
 // Wire contract (AppCanvas.jsx, lib/keyRequestPlaces.js):
 //   frame → parent {type: 'moebius:key-spot', id, key, rect: {top, left, width} | null,
-//                   clip: {top, left, bottom, right} | null}
+//                   clip: {top, left, bottom, right, room} | null}
 //     The spot's place in the frame's viewport, in CSS pixels, sent whenever
 //     it changes (checked every animation frame while any spot is marked, so
 //     scrolling, layout shifts and resizes all follow). null withdraws it.
 //     ``clip`` is the part of the viewport the spot's scroll containers let
 //     show (clipOf): the card is cut, for painting and taps, to that box, so a
-//     form scrolled under the app's own header never covers it.
+//     form scrolled under the app's own header never covers it. ``room`` is
+//     how tall that part is while fully in view, however it is scrolled: an
+//     area too short to answer in has the request asked in the dialog.
 //   parent → frame {type: 'moebius:key-spot-size', id, height}
 //     How tall the card drawn there is (0 when there is nothing to ask), so the
 //     element reserves exactly that much room and the page flows around it.
@@ -68,6 +70,9 @@ export function makeKeys() {
     const viewportWidth = root.clientWidth || window.innerWidth
     let bottom = viewportHeight
     let right = viewportWidth
+    // How tall that part is while fully in view: the shortest clipping box
+    // (and the viewport), less its scroll-padding, wherever it is scrolled.
+    let room = Infinity
     const rootStyle = getComputedStyle(root)
     const bodyIsViewport = rootStyle.overflowX === 'visible' && rootStyle.overflowY === 'visible'
     let inViewport = true
@@ -84,6 +89,7 @@ export function makeKeys() {
           if (clipsY) {
             top = Math.max(top, innerTop + pad.top)
             bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom)
+            room = Math.min(room, node.clientHeight - pad.top - pad.bottom)
           }
           if (clipsX) {
             left = Math.max(left, innerLeft + pad.left)
@@ -100,12 +106,14 @@ export function makeKeys() {
       const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true)
       top = Math.max(top, pad.top)
       bottom = Math.min(bottom, viewportHeight - pad.bottom)
+      room = Math.min(room, viewportHeight - pad.top - pad.bottom)
       left = Math.max(left, pad.left)
       right = Math.min(right, viewportWidth - pad.right)
     }
     top = Math.round(top)
     left = Math.round(left)
-    return { top, left, bottom: Math.max(top, Math.round(bottom)), right: Math.max(left, Math.round(right)) }
+    room = Math.max(0, Math.round(Number.isFinite(room) ? room : viewportHeight))
+    return { top, left, bottom: Math.max(top, Math.round(bottom)), right: Math.max(left, Math.round(right)), room }
   }
 
   // A scroll container's scroll-padding in pixels (``auto`` is none). Only a
@@ -170,7 +178,7 @@ export function makeKeys() {
     for (const [id, spot] of spots) {
       const rect = placeOf(spot.element)
       const clip = rect ? clipOf(spot.element) : null
-      if (!sameBox(rect, spot.rect, ['top', 'left', 'width']) || !sameBox(clip, spot.clip, ['top', 'left', 'bottom', 'right'])) {
+      if (!sameBox(rect, spot.rect, ['top', 'left', 'width']) || !sameBox(clip, spot.clip, ['top', 'left', 'bottom', 'right', 'room'])) {
         spot.rect = rect
         spot.clip = clip
         post({ type: 'moebius:key-spot', id, key: spot.key, rect, clip })

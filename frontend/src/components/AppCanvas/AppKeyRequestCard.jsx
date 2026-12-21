@@ -74,11 +74,17 @@ export default function AppKeyRequestCard({ appId, covered = false, spots = [], 
     const timer = setTimeout(() => setSettled(true), dialogGraceMs)
     return () => clearTimeout(timer)
   }, [inView, dialogGraceMs])
-  if (!inView) return null
-  const requests = appKeyRequestsToShow(keysQuery.data, appId)
-  if (requests.length === 0) return null
+  // Requests moved to the dialog because their spot's area was too short to
+  // answer in: they stay there until answered (placeAppKeyRequests).
+  const [inDialog, setInDialog] = useState(() => new Set())
+  const requests = inView ? appKeyRequestsToShow(keysQuery.data, appId) : []
+  const { dialog: request, more, inSpots, moved } = placeAppKeyRequests(requests, spots, { holdDialog: !settled, inDialog })
+  const newlyMoved = moved.filter(id => !inDialog.has(id)).join('\n')
+  useEffect(() => {
+    if (newlyMoved) setInDialog(current => new Set([...current, ...newlyMoved.split('\n')]))
+  }, [newlyMoved])
+  if (!inView || requests.length === 0) return null
   const lockSet = Boolean(keysQuery.data?.lock?.password_set)
-  const { dialog: request, more, inSpots } = placeAppKeyRequests(requests, spots, { holdDialog: !settled })
   if (!request) {
     return (
       <KeySpotLayer>

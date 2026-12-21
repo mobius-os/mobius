@@ -65,6 +65,8 @@ test("a frame's spot is read only when every field is a spot's", () => {
   // The part of the page the spot shows in, below the app's own header.
   const clip = { top: 56, left: 0, bottom: 800, right: 390 }
   assert.deepEqual(keySpotFromMessage(spotMessage({ clip })).clip, clip)
+  // How tall that part is while fully in view, when the frame says.
+  assert.deepEqual(keySpotFromMessage(spotMessage({ clip: { ...clip, room: 744 } })).clip, { ...clip, room: 744 })
   // Scrolled wholly out of its container: an empty clip still counts.
   assert.deepEqual(keySpotFromMessage(spotMessage({ clip: { ...clip, bottom: 56 } })).clip, { ...clip, bottom: 56 })
   // A spot above the view (scrolled past) still counts: its card scrolls with the page.
@@ -76,6 +78,7 @@ test("a frame's spot is read only when every field is a spot's", () => {
     { rect: { top: 1e9, left: 0, width: 10 } }, { rect: undefined },
     { clip: { top: 0, left: 0, bottom: 'a', right: 10 } }, { clip: { top: 50, left: 0, bottom: 10, right: 10 } },
     { clip: { top: 0, left: 0, bottom: 10 } },
+    { clip: { top: 0, left: 0, bottom: 10, right: 10, room: -1 } }, { clip: { top: 0, left: 0, bottom: 10, right: 10, room: 'tall' } },
   ]) assert.equal(keySpotFromMessage(spotMessage(bad)), null, JSON.stringify(bad))
 })
 
@@ -83,24 +86,24 @@ test('a request whose key has a spot is drawn there; any other keeps the dialog,
   const spot = { id: 'spot-1', key: 'slack-app-token', rect: { top: 0, left: 0, width: 400 } }
   const app = appAsk(30, 'slack-app-token')
   const config = appAsk(30, 'slack-config-token')
-  assert.deepEqual(placeAppKeyRequests([app], [spot]), { dialog: null, more: 0, inSpots: [{ request: app, spot }] })
+  assert.deepEqual(placeAppKeyRequests([app], [spot]), { dialog: null, more: 0, inSpots: [{ request: app, spot }], moved: [] })
   // No spot ever marked for its key: the dialog as before.
-  assert.deepEqual(placeAppKeyRequests([config], [spot]), { dialog: config, more: 0, inSpots: [] })
+  assert.deepEqual(placeAppKeyRequests([config], [spot]), { dialog: config, more: 0, inSpots: [], moved: [] })
   // A spot the page withdrew (the owner went to another page) still claims its
   // key: the request waits for a spot to come back instead of following the
   // owner as a dialog, while other requests are asked as usual.
   const gone = { ...spot, rect: null }
-  assert.deepEqual(placeAppKeyRequests([app], [gone]), { dialog: null, more: 0, inSpots: [] })
-  assert.deepEqual(placeAppKeyRequests([app, config], [gone]), { dialog: config, more: 0, inSpots: [] })
+  assert.deepEqual(placeAppKeyRequests([app], [gone]), { dialog: null, more: 0, inSpots: [], moved: [] })
+  assert.deepEqual(placeAppKeyRequests([app, config], [gone]), { dialog: config, more: 0, inSpots: [], moved: [] })
   // Marked again (a new spot for the same key): drawn there.
   const back = { ...spot, id: 'spot-2' }
-  assert.deepEqual(placeAppKeyRequests([app], [gone, back]), { dialog: null, more: 0, inSpots: [{ request: app, spot: back }] })
+  assert.deepEqual(placeAppKeyRequests([app], [gone, back]), { dialog: null, more: 0, inSpots: [{ request: app, spot: back }], moved: [] })
   // The modal dialog is the only question while it shows.
-  assert.deepEqual(placeAppKeyRequests([app, config], [spot]), { dialog: config, more: 0, inSpots: [] })
-  assert.deepEqual(placeAppKeyRequests([], [spot]), { dialog: null, more: 0, inSpots: [] })
+  assert.deepEqual(placeAppKeyRequests([app, config], [spot]), { dialog: config, more: 0, inSpots: [], moved: [] })
+  assert.deepEqual(placeAppKeyRequests([], [spot]), { dialog: null, more: 0, inSpots: [], moved: [] })
   // An app just come into view: the unspotted one waits, the spotted one shows.
-  assert.deepEqual(placeAppKeyRequests([app, config], [spot], { holdDialog: true }), { dialog: null, more: 0, inSpots: [{ request: app, spot }] })
-  assert.deepEqual(placeAppKeyRequests([config], [spot], { holdDialog: true }), { dialog: null, more: 0, inSpots: [] })
+  assert.deepEqual(placeAppKeyRequests([app, config], [spot], { holdDialog: true }), { dialog: null, more: 0, inSpots: [{ request: app, spot }], moved: [] })
+  assert.deepEqual(placeAppKeyRequests([config], [spot], { holdDialog: true }), { dialog: null, more: 0, inSpots: [], moved: [] })
 })
 
 test("a spot's card keeps the spot's place but never gets too narrow or leaves the canvas", () => {
@@ -170,8 +173,31 @@ test("a spot's card never runs past the bottom of the part of the page it shows 
   assert.equal(keySpotCardMaxHeight(at(60), clip), 460)
   // Its top under the app's header: as far as the bottom still.
   assert.equal(keySpotCardMaxHeight(at(20), clip), 500)
-  // A spot near the bottom keeps a usable window; the rest comes with the page.
-  assert.equal(keySpotCardMaxHeight(at(480), clip), 120)
+  // A spot near the bottom is a short window, never one reaching below the
+  // screen: swiping on it still reaches its answers, and the page, swiped
+  // above it, brings the rest up.
+  assert.equal(keySpotCardMaxHeight(at(480), clip), 40)
+  // Scrolled below the view: nothing of it shows.
+  assert.equal(keySpotCardMaxHeight(at(560), clip), 0)
   // An older frame reports no clip: the canvas's height.
   assert.equal(keySpotCardMaxHeight(at(150), null), '100%')
+})
+
+test('a spot in an area too short to answer in has its request asked in the dialog, until answered', () => {
+  const app = appAsk(30, 'slack-app-token')
+  const spot = room => ({ id: 'spot-1', key: 'slack-app-token', rect: { top: 20, left: 0, width: 300 }, clip: { top: 0, left: 0, bottom: room, right: 390, room } })
+  // An 85 px inset scroller: the card would fill it with nowhere to swipe beside it.
+  assert.deepEqual(placeAppKeyRequests([app], [spot(85)]), { dialog: app, more: 0, inSpots: [], moved: ['30-slack-app-token:t-slack-app-token'] })
+  // Room enough: in the page, as before; an older frame that reports no room too.
+  assert.deepEqual(placeAppKeyRequests([app], [spot(200)]), { dialog: null, more: 0, inSpots: [{ request: app, spot: spot(200) }], moved: [] })
+  const older = { ...spot(85), clip: { top: 0, left: 0, bottom: 85, right: 390 } }
+  assert.deepEqual(placeAppKeyRequests([app], [older]).inSpots.length, 1)
+  // Once moved, it stays in the dialog even when the area grows again.
+  const inDialog = new Set(['30-slack-app-token:t-slack-app-token'])
+  assert.deepEqual(placeAppKeyRequests([app], [spot(600)], { inDialog }), { dialog: app, more: 0, inSpots: [], moved: [] })
+  // A new ask of the same key (a new ticket) is placed afresh.
+  const again = appAsk(30, 'slack-app-token', { ticket: 't-2' })
+  assert.equal(placeAppKeyRequests([again], [spot(600)], { inDialog }).inSpots.length, 1)
+  // While an app has just come into view the dialog still waits.
+  assert.deepEqual(placeAppKeyRequests([app], [spot(85)], { holdDialog: true }).dialog, null)
 })

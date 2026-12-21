@@ -4947,6 +4947,7 @@ function makeKeys() {
 		const viewportWidth = root.clientWidth || window.innerWidth;
 		let bottom = viewportHeight;
 		let right = viewportWidth;
+		let room = Infinity;
 		const rootStyle = getComputedStyle(root);
 		const bodyIsViewport = rootStyle.overflowX === "visible" && rootStyle.overflowY === "visible";
 		let inViewport = true;
@@ -4963,6 +4964,7 @@ function makeKeys() {
 					if (clipsY) {
 						top = Math.max(top, innerTop + pad.top);
 						bottom = Math.min(bottom, innerTop + node.clientHeight - pad.bottom);
+						room = Math.min(room, node.clientHeight - pad.top - pad.bottom);
 					}
 					if (clipsX) {
 						left = Math.max(left, innerLeft + pad.left);
@@ -4979,16 +4981,19 @@ function makeKeys() {
 			const pad = scrollPadding(rootStyle, viewportWidth, viewportHeight, true);
 			top = Math.max(top, pad.top);
 			bottom = Math.min(bottom, viewportHeight - pad.bottom);
+			room = Math.min(room, viewportHeight - pad.top - pad.bottom);
 			left = Math.max(left, pad.left);
 			right = Math.min(right, viewportWidth - pad.right);
 		}
 		top = Math.round(top);
 		left = Math.round(left);
+		room = Math.max(0, Math.round(Number.isFinite(room) ? room : viewportHeight));
 		return {
 			top,
 			left,
 			bottom: Math.max(top, Math.round(bottom)),
-			right: Math.max(left, Math.round(right))
+			right: Math.max(left, Math.round(right)),
+			room
 		};
 	}
 	function scrollPadding(style, width, height, viewport = false) {
@@ -5049,7 +5054,8 @@ function makeKeys() {
 				"top",
 				"left",
 				"bottom",
-				"right"
+				"right",
+				"room"
 			])) {
 				spot.rect = rect;
 				spot.clip = clip;

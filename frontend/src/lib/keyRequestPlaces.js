@@ -44,7 +44,9 @@ const SPOT_MAX_PX = 100000
 /**
  * A live frame's ``moebius:key-spot`` message (runtime/keySpots.js) as
  * ``{id, key, rect, clip}`` (``rect`` null withdraws the spot; ``clip`` is the
- * box of the frame's viewport the spot can show in, or null for all of it),
+ * box of the frame's viewport the spot can show in, or null for all of it,
+ * with ``room``, how tall that box is while fully in view, when the frame
+ * says),
  * or null when it is not one. The frame's own words, so every field is checked.
  */
 export function keySpotFromMessage(message) {
@@ -60,6 +62,10 @@ export function keySpotFromMessage(message) {
     if (![clip.top, clip.left, clip.bottom, clip.right].every(number)) return null
     if (clip.bottom < clip.top || clip.right < clip.left) return null
     box = { top: clip.top, left: clip.left, bottom: clip.bottom, right: clip.right }
+    if (clip.room != null) {
+      if (!number(clip.room) || clip.room < 0) return null
+      box.room = clip.room
+    }
   }
   return { id, key, rect: { top: rect.top, left: rect.left, width: rect.width }, clip: box }
 }
@@ -116,17 +122,40 @@ export function liveKeySpots(byVersion, liveVersion) {
  * ``holdDialog``: the app has only just come into view and may not have marked
  * its spots yet, so a request without one waits rather than flashing up as
  * the dialog before moving into its spot; spotted ones show meanwhile.
+ * A spot whose area is too short to answer in, even fully in view (its
+ * ``clip.room`` under KEY_SPOT_MIN_ROOM: a small inset scroller), can't show
+ * the card's answers by touch, so its request is asked in the dialog instead.
+ * ``moved`` names those requests (keySpotRequestId); passed back as
+ * ``inDialog``, they stay in the dialog until answered, so a request never
+ * jumps back and forth as the page changes size.
  */
-export function placeAppKeyRequests(requests, spots, { holdDialog = false } = {}) {
+export function placeAppKeyRequests(requests, spots, { holdDialog = false, inDialog = null } = {}) {
   const inSpots = []
   const elsewhere = []
+  const moved = []
   for (const request of requests) {
+    const id = keySpotRequestId(request)
     const spot = spots.find(candidate => candidate.key === request.key && candidate.rect)
-    if (spot) inSpots.push({ request, spot })
+    if (inDialog?.has(id)) elsewhere.push(request)
+    else if (spot && tooShort(spot)) { elsewhere.push(request); moved.push(id) }
+    else if (spot) inSpots.push({ request, spot })
     else if (!spots.some(candidate => candidate.key === request.key)) elsewhere.push(request)
   }
-  if (elsewhere.length > 0 && !holdDialog) return { dialog: elsewhere[0], more: elsewhere.length - 1, inSpots: [] }
-  return { dialog: null, more: 0, inSpots }
+  if (elsewhere.length > 0 && !holdDialog) return { dialog: elsewhere[0], more: elsewhere.length - 1, inSpots: [], moved }
+  return { dialog: null, more: 0, inSpots, moved }
+}
+
+// Below this an area can't show the card's answers with room to read and
+// tap them, so the request is asked in the dialog.
+export const KEY_SPOT_MIN_ROOM = 200
+
+function tooShort(spot) {
+  return Number.isFinite(spot.clip?.room) && spot.clip.room < KEY_SPOT_MIN_ROOM
+}
+
+/** One ask of one request: a new ticket is a new ask, placed afresh. */
+export function keySpotRequestId(request) {
+  return `${request.id}:${request.ticket}`
 }
 
 // A card narrower than this can't show its sites and answers readably.
@@ -164,19 +193,17 @@ export function keySpotCardBox(rect, width, clip = null) {
   return { top: rect.top, left, width: cardWidth }
 }
 
-// Below this a capped card is too small a window onto its form.
-export const KEY_SPOT_MIN_HEIGHT = 120
-
 /**
  * The tallest a spot's card at ``rect`` may be: from its top to the bottom of
  * the part of the page it shows in (``clip``), so a card cut off below can
  * always be scrolled by swiping on it, like the dialog's card (a swipe that
  * starts on the shell's card can't scroll the app's page). It changes as the
  * page scrolls, but the page reserves the card's whole height (KeySpotCard
- * reports that, not the capped box), so nothing reflows. The floor keeps a
- * spot near the bottom a usable window; the rest scrolls into view with the
- * page. With no clip (an older frame), the canvas's height.
+ * reports that, not the capped box), so nothing reflows. Never more than
+ * the part that shows, so every answer can be reached by swiping on the card:
+ * a card near the bottom is a short window until the page, swiped above it,
+ * brings it up. With no clip (an older frame), the canvas's height.
  */
 export function keySpotCardMaxHeight(rect, clip) {
-  return clip ? Math.max(clip.bottom - rect.top, KEY_SPOT_MIN_HEIGHT) : '100%'
+  return clip ? Math.max(clip.bottom - rect.top, 0) : '100%'
 }

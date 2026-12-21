@@ -137,6 +137,9 @@ test('a request whose key the app marked a spot for leaves the dialog for that s
   // request out of the dialog until the page marks a spot again.
   const away = render({ appId: 7, spots: [{ ...spot, rect: null }] }, [appAsk(7, 'maps')])
   assert.doesNotMatch(away, /role="dialog"|app-key-request__card/)
+  // A spot in an area too short to answer in (an 85 px inset scroller): the dialog instead.
+  const short = { ...spot, clip: { top: 100, left: 0, bottom: 185, right: 390, room: 85 } }
+  assert.match(render({ appId: 7, spots: [short] }, [appAsk(7, 'maps')]), /role="dialog" aria-modal="false"/)
 })
 
 test('an app just come into view gets time to mark its spots before a request opens the dialog', () => {
