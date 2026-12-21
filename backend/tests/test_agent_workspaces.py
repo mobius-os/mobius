@@ -125,6 +125,17 @@ def test_a_change_whose_base_is_not_held_asks_for_it(client, auth, db):
     )
 
 
+def test_a_save_over_a_folder_is_refused_with_its_reason_and_changes_nothing(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  (root / "site").mkdir()
+  (root / "site/index.html").write_text("<p/>\n")
+  response = client.put(f"/api/projects/{project}/file?path=site&force=true", headers=auth,
+                        json={"content": "a file\n"})
+  assert response.status_code == 409 and response.json()["detail"]["code"] == "path_blocked"
+  assert (root / "site/index.html").read_text() == "<p/>\n"
+
+
 def test_a_multi_file_publication_that_fails_part_way_changes_nothing(client, auth, db, monkeypatch):
   project, _mo = _project(client, auth)
   root = _root(db, project)
@@ -628,6 +639,26 @@ def test_a_partial_scan_never_publishes_a_removal_or_removes_from_the_copy(clien
   assert all((ws.folder / name).exists() for name in files)
 
 
+def test_a_members_assistant_refused_for_room_keeps_its_changes_and_is_told(client, auth, db, monkeypatch):
+  from app import project_member_storage
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  member = db.query(models.ProjectMember).filter_by(project_id=project).one()
+  db.rollback()
+  ws = _ws(db, project, "member-agent")
+  ws.author_key = f"member:{member.id}"
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: False)
+  (ws.folder / "notes.md").write_text("new\n")
+  report = _step(ws)
+  assert not (root / "notes.md").exists()
+  assert (ws.folder / "notes.md").read_text() == "new\n"
+  assert "low on disk space" in report.note() and "stay in your copy" in report.note()
+  # Once there is room, the next step publishes them.
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: True)
+  assert _step(ws).no_room is None
+  assert (root / "notes.md").read_text() == "new\n"
+
+
 def test_a_file_grown_past_the_size_limit_is_neither_published_nor_removed(client, auth, db, monkeypatch):
   from app import project_scan
   project, _mo = _project(client, auth, files={"data.csv": "a,b\n", "app.py": "x\n"})
@@ -697,13 +728,60 @@ def test_a_copy_holds_only_what_publishes(client, auth, db):
   root = _root(db, project)
   (root / "node_modules" / "pkg").mkdir(parents=True)
   (root / "node_modules" / "pkg" / "index.js").write_text("big\n")
-  (root / "dist").mkdir()
-  (root / "dist" / "bundle.js").write_text("built\n")
+  (root / ".venv" / "lib").mkdir(parents=True)
+  (root / ".venv" / "lib" / "site.py").write_text("installed\n")
   (root / "linked.txt").symlink_to(root / "README.md")
   ws = _ws(db, project, "agent-lean")
   assert (ws.folder / "app.py").exists() and (ws.folder / "README.md").exists()
-  assert not (ws.folder / "node_modules").exists() and not (ws.folder / "dist").exists()
+  assert not (ws.folder / "node_modules").exists() and not (ws.folder / ".venv").exists()
   assert not os.path.lexists(ws.folder / "linked.txt")
+
+
+# Folders a stranger's copy leaves out (Share a copy) are ordinary files to the
+# people working on the project: inviting someone must not hide them from agents.
+_USER_FOLDERS = {
+  "data/survey.csv": "a,b\n1,2\n", "analysis/data/raw.json": "{}\n", "build/main.pdf": "%PDF\n",
+  "dist/index.html": "<p>hi</p>\n", "uploads/photo.txt": "photo\n", "storage/notes.txt": "notes\n",
+  "chats/log.md": "# Log\n", "results.db": "rows\n", "src/artifacts/chart.svg": "<svg/>\n",
+}
+_NEVER_SHARED = {
+  ".env": "SECRET=1\n", ".env.local": "SECRET=2\n", "deploy/server.pem": "KEY\n", "deploy/id_rsa": "KEY\n",
+  ".ssh/config": "Host x\n", ".aws/config": "[default]\n", "cli-auth/token.json": "{}\n",
+  ".vault/item": "secret\n", "node_modules/pkg/index.js": "dep\n", "__pycache__/a.pyc": "x\n",
+  "artifacts/page/output/index.html": "<p>built by the server</p>\n",
+}
+
+
+def test_a_copy_starts_with_the_projects_data_and_build_folders_but_no_credentials(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  for path, text in {**_USER_FOLDERS, **_NEVER_SHARED}.items():
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text(text)
+  ws = _ws(db, project, "agent-folders")
+  assert {path: (ws.folder / path).read_text() for path in _USER_FOLDERS} == _USER_FOLDERS
+  assert [path for path in _NEVER_SHARED if os.path.lexists(ws.folder / path)] == []
+
+
+def test_an_agents_work_in_data_and_build_folders_publishes_and_counts_as_unpublished_until_then(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/survey.csv": "a,b\n1,2\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-data")
+  assert (ws.folder / "data/survey.csv").read_text() == "a,b\n1,2\n"
+  (ws.folder / "data/survey.csv").write_text("a,b\n1,2\n3,4\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/report.txt").write_text("built\n")
+  (ws.folder / ".env").write_text("SECRET=1\n")
+  # Until it publishes, the copy holds work the project does not have.
+  assert agent_workspaces._holds_unpublished(ws)
+  report = _step(ws)
+  published = {o.path for o in report.published if o.result == pm.APPLIED}
+  assert published == {"data/survey.csv", "build/report.txt"}
+  assert (root / "data/survey.csv").read_text() == "a,b\n1,2\n3,4\n"
+  assert (root / "build/report.txt").read_text() == "built\n"
+  assert not (root / ".env").exists()
+  # The credential file stays private to the copy and never pins it.
+  assert not agent_workspaces._holds_unpublished(ws)
 
 
 def test_a_copy_that_would_leave_the_disk_low_waits_for_storage(client, auth, db, monkeypatch):
@@ -726,7 +804,8 @@ def test_idle_copies_are_reclaimed_and_one_in_use_never_is(client, auth, db):
   idle, busy = _ws(db, project, "agent-idle"), _ws(db, project, "agent-busy")
   past = time.time() - 3600
   for ws in (idle, busy):
-    (ws.meta / "clean").touch()  # their last runs ended with everything published
+    # Their last runs ended with everything published, judged under this rule.
+    (ws.meta / "clean").write_text(str(agent_workspaces.SHARING_RULE))
     os.utime(ws.meta / "workspace.json", (past, past))
   agent_workspaces._in_use[busy.chat_id] = 1
   try:
@@ -757,6 +836,299 @@ def test_a_copy_holding_unpublished_work_is_never_reclaimed(client, auth, db, mo
   os.utime(ws.meta / "workspace.json", (past, past))
   asyncio.run(agent_workspaces.reclaim_idle(60))
   assert (ws.folder / "app.py").read_text() == "y\n" * 100
+
+
+def test_a_large_project_file_the_agent_never_touched_does_not_pin_its_copy(client, auth, db, monkeypatch):
+  # Data files over the size limit are copied so the agent can read them, but
+  # one it left as copied holds nothing the project lacks.
+  from app import project_scan
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": "a,b\n" + "1,2\n" * 40})
+  chat_id = f"agent-bigdata-{project[:8]}"
+  _agent_chat(db, project, chat_id, "Agent")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+
+  async def run():
+    async with agent_workspaces.session(chat_id) as ws:
+      assert (ws.folder / "data/big.csv").read_text().startswith("a,b\n")
+      (ws.folder / "app.py").write_text("edited\n")
+    return ws
+
+  ws = asyncio.run(run())
+  assert (ws.meta / "clean").exists() and not agent_workspaces._holds_unpublished(ws)
+  # Once the agent changes it, the copy holds work that cannot publish.
+  (ws.folder / "data/big.csv").write_text("a,b\n" + "3,4\n" * 40)
+  assert agent_workspaces._holds_unpublished(ws)
+
+
+def test_a_large_file_changed_without_a_new_size_or_time_still_pins_its_copy(client, auth, db, monkeypatch):
+  # Neither a mode change nor a same-length rewrite that keeps the old time
+  # shows in size and modification time; the file's change time shows both.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigmeta")
+  copy = ws.folder / "data/big.csv"
+  assert not agent_workspaces._holds_unpublished(ws)
+  copy.chmod(0o755)
+  assert agent_workspaces._holds_unpublished(ws)
+  copy.chmod(0o644)
+  assert agent_workspaces._holds_unpublished(ws)  # back to the same mode, still not provably untouched
+  ws = _ws(db, project, "agent-bigsame")
+  copy = ws.folder / "data/big.csv"
+  before = copy.stat()
+  copy.write_text("a,b\n" + "9,9\n" * 40)
+  os.utime(copy, ns=(before.st_atime_ns, before.st_mtime_ns))
+  assert (copy.stat().st_size, copy.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+  assert agent_workspaces._holds_unpublished(ws)
+
+
+def test_an_agent_filtering_a_large_csv_in_place_replaces_it_and_keeps_the_original(client, auth, db, monkeypatch):
+  # A file too large for a version is kept whole before the agent's smaller
+  # version replaces it; with no room for that backup, nothing is replaced
+  # and the agent's version waits in its copy.
+  from app import project_scan, resource_pressure
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  ws = _ws(db, project, "agent-filter")
+  (ws.folder / "data/big.csv").write_text("a,b\n1,2\n")
+
+  real_status, real_link = resource_pressure.disk_status, os.link
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": 10}, "pressure": {"state": "constrained", "constrained_below_bytes": 100},
+  })
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.NO_ROOM)]
+  assert "data/big.csv" in report.note() and "more free space" in report.note()
+  assert (root / "data/big.csv").read_text() == big
+  assert (ws.folder / "data/big.csv").read_text() == "a,b\n1,2\n"
+  assert agent_workspaces._holds_unpublished(ws)
+
+  # Room again: the file is linked into the store, then replaced.
+  monkeypatch.setattr(resource_pressure, "disk_status", real_status)
+  monkeypatch.setattr(os, "link", real_link)
+  report = _step(ws)
+  assert [(o.path, o.result) for o in report.published] == [("data/big.csv", pm.APPLIED)]
+  assert (root / "data/big.csv").read_text() == "a,b\n1,2\n"
+  row = db.query(models.ProjectChange).filter_by(project_id=ws.project_id, path="data/big.csv").order_by(
+    models.ProjectChange.id.desc()).first()
+  db.rollback()
+  original = project_versions.original_for(ws.project_id, txn_id=row.txn_id, path=row.path,
+                                          revision=row.base_revision)
+  assert original is not None and original.read_text() == big
+  project_versions.restore_original(ws.project_id, original, root / "data/big.csv")
+  assert (root / "data/big.csv").read_text() == big
+
+
+def test_a_file_where_the_project_has_a_folder_is_reported_and_the_rest_still_publishes(client, auth, db):
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-shape")
+  (root / "build/out").mkdir(parents=True)
+  (root / "build/out/page.html").write_text("<p>theirs</p>\n")
+  (root / "notes.txt").write_text("theirs\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/out").write_text("mine\n")
+  (ws.folder / "notes.txt/a.md").parent.mkdir()
+  (ws.folder / "notes.txt/a.md").write_text("mine\n")
+  (ws.folder / "app.py").write_text("edited\n")
+  for _ in range(2):  # every later step goes on too: the conflict never blocks a turn
+    report = _step(ws)
+    results = {o.path: o.result for o in report.published}
+    assert results["build/out"] == pm.BLOCKED and results["notes.txt/a.md"] == pm.BLOCKED
+    assert "a folder where the file goes" in report.note()
+  assert (root / "app.py").read_text() == "edited\n"
+  assert (root / "build/out/page.html").read_text() == "<p>theirs</p>\n"
+  assert (root / "notes.txt").read_text() == "theirs\n"
+  assert (ws.folder / "build/out").read_text() == "mine\n"
+
+
+def _made_under_the_earlier_rule(ws) -> None:
+  (ws.meta / "workspace.json").write_text(json.dumps({"project_id": ws.project_id}))
+
+
+def test_a_copy_from_before_data_folders_were_shared_keeps_their_files_private_until_changed(client, auth, db):
+  # Its data and build files were private to the chat: the upgrade must not
+  # publish them, least of all over a different file of the project's.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/same.csv": "1\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy")
+  (ws.folder / "data/mine.csv").write_text("private\n")
+  (ws.folder / "build").mkdir()
+  (ws.folder / "build/out.txt").write_text("mine\n")
+  (root / "build").mkdir()
+  (root / "build/out.txt").write_text("theirs\n")
+  (ws.folder / "notes.md").write_text("shared before too\n")  # the earlier rule published this
+  _made_under_the_earlier_rule(ws)
+  ws = asyncio.run(agent_workspaces.prepare(ws.chat_id))
+  report = _step(ws)
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+  assert {o.path for o in report.published} == {"notes.md"}
+  assert not (root / "data/mine.csv").exists() and (root / "build/out.txt").read_text() == "theirs\n"
+  assert (ws.folder / "build/out.txt").read_text() == "mine\n"  # the project's is not taken over it
+  assert report.kept_private == ["build/out.txt", "data/mine.csv"] and report.shadowing == ["build/out.txt"]
+  assert "Kept in your copy only" in report.note() and "different file of its own" in report.note()
+  assert agent_workspaces._holds_unpublished(ws)
+  # A new change publishes one; removing the other lets it go.
+  (ws.folder / "data/mine.csv").write_text("private, now shared\n")
+  (ws.folder / "build/out.txt").unlink()
+  report = _step(ws)
+  assert {o.path for o in report.published} == {"data/mine.csv"} and report.kept_private == []
+  assert (root / "data/mine.csv").read_text() == "private, now shared\n"
+  assert (root / "build/out.txt").read_text() == "theirs\n"
+
+
+def test_an_idle_copy_judged_clean_under_the_earlier_sharing_rule_is_not_reclaimed(client, auth, db):
+  # Its last run counted its private data files as nothing to publish.
+  project, _mo = _project(client, auth)
+  ws = _ws(db, project, "agent-oldclean")
+  (ws.folder / "data").mkdir()
+  (ws.folder / "data/only-here.csv").write_text("work\n")
+  _made_under_the_earlier_rule(ws)
+  (ws.meta / "clean").touch()  # as the earlier rule's run left it
+  past = time.time() - 3600
+  os.utime(ws.meta / "workspace.json", (past, past))
+  asyncio.run(agent_workspaces.reclaim_idle(60))
+  assert (ws.folder / "data/only-here.csv").read_text() == "work\n"
+
+
+def test_a_large_project_file_a_copy_lacks_is_reported_rather_than_silently_missing(client, auth, db, monkeypatch):
+  from app import project_scan
+  project, _mo = _project(client, auth)
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-bignew")
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  (root / "data").mkdir()
+  (root / "data/new.csv").write_text("a,b\n" + "1,2\n" * 40)
+  report = _step(ws)
+  assert report.large_behind == ["data/new.csv"]
+  assert "not brought into your copy" in report.note()
+
+
+def test_a_large_project_file_replaced_with_the_same_size_and_time_is_reported_as_possibly_stale(
+  client, auth, db, monkeypatch,
+):
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigstale")
+  assert _step(ws).large_behind == []  # copied and untouched on both sides: current
+  before = (root / "data/big.csv").stat()
+  (root / "data/big.csv").write_text("a,b\n" + "7,7\n" * 40)
+  os.utime(root / "data/big.csv", ns=(before.st_atime_ns, before.st_mtime_ns))
+  report = _step(ws)
+  assert report.large_behind == ["data/big.csv"]
+  assert (ws.folder / "data/big.csv").read_text() == big
+
+
+def test_a_large_file_the_project_shrinks_below_the_limit_never_replaces_the_copys_version(
+  client, auth, db, monkeypatch,
+):
+  # Whether or not the agent touched its larger version, the smaller one is
+  # not written over it: the agent is told, and a new chat starts with it.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/read.csv": big, "data/mine.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigshrink")
+  (ws.folder / "data/mine.csv").write_text(big + "9,9\n")
+  (root / "data/read.csv").write_text("a,b\n1,2\n")
+  (root / "data/mine.csv").write_text("a,b\n3,4\n")
+  report = _step(ws)
+  assert report.incoming == [] and report.large_behind == ["data/mine.csv", "data/read.csv"]
+  assert "new chat" in report.note()
+  assert (ws.folder / "data/read.csv").read_text() == big
+  assert (ws.folder / "data/mine.csv").read_text() == big + "9,9\n"
+  assert (root / "data/read.csv").read_text() == "a,b\n1,2\n"
+  assert (root / "data/mine.csv").read_text() == "a,b\n3,4\n"
+
+
+def test_an_edit_landing_during_a_step_on_a_large_file_the_project_shrank_is_kept(
+  client, auth, db, monkeypatch,
+):
+  # A running tool can finish its write after any check that the copy's
+  # large version is untouched, just before the step would write over it.
+  from app import project_scan
+  big = "a,b\n" + "1,2\n" * 40
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/big.csv": big})
+  root = _root(db, project)
+  monkeypatch.setattr(project_scan, "MAX_FILE_BYTES", 64)
+  ws = _ws(db, project, "agent-bigshrink-race")
+  (root / "data/big.csv").write_text("a,b\n1,2\n")
+  real_write = agent_workspaces.write_file
+
+  def edited_just_before(folder, path, content, **kwargs):
+    if path == "data/big.csv":
+      (folder / path).write_text(big + "9,9\n")
+    return real_write(folder, path, content, **kwargs)
+
+  monkeypatch.setattr(agent_workspaces, "write_file", edited_just_before)
+  report = _step(ws)
+  assert report.large_behind == ["data/big.csv"] and "data/big.csv" not in report.incoming
+  assert (ws.folder / "data/big.csv").read_text() != "a,b\n1,2\n"
+  assert (root / "data/big.csv").read_text() == "a,b\n1,2\n"
+
+
+def test_a_rename_onto_a_folder_in_the_project_is_reported_and_keeps_its_old_name(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "notes.md": "one\ntwo\nthree\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-moveblocked")
+  (root / "docs").mkdir()
+  (root / "docs/index.md").write_text("theirs\n")
+  (ws.folder / "notes.md").rename(ws.folder / "docs")
+  (ws.folder / "app.py").write_text("edited\n")
+  report = _step(ws, take_in=False)
+  results = {o.path: o.result for o in report.published}
+  assert results == {"docs": pm.BLOCKED, "app.py": pm.APPLIED}
+  assert (root / "notes.md").read_text() == "one\ntwo\nthree\n"
+  assert (root / "docs/index.md").read_text() == "theirs\n" and (root / "app.py").read_text() == "edited\n"
+
+
+def test_an_earlier_private_file_that_could_not_be_read_stays_private_once_readable(client, auth, db):
+  project, _mo = _project(client, auth, files={"app.py": "x\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy-unread")
+  (ws.folder / "data").mkdir()
+  (ws.folder / "data/mine.csv").write_text("private\n")
+  (ws.folder / "data/mine.csv").chmod(0)
+  _made_under_the_earlier_rule(ws)
+  try:
+    assert _step(ws).published == []
+    assert json.loads((ws.meta / "workspace.json").read_text()).get("sharing_rule") is None
+  finally:
+    (ws.folder / "data/mine.csv").chmod(0o644)
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == ["data/mine.csv"]
+  assert not (root / "data/mine.csv").exists()
+  assert json.loads((ws.meta / "workspace.json").read_text())["sharing_rule"] == agent_workspaces.SHARING_RULE
+
+
+def test_an_earlier_private_file_the_project_holds_as_it_is_takes_in_the_projects_later_edits(client, auth, db):
+  # Untouched since, it is not the agent's work: the project's edit wins,
+  # and it is never published back over it.
+  project, _mo = _project(client, auth, files={"app.py": "x\n", "data/same.csv": "1\n"})
+  root = _root(db, project)
+  ws = _ws(db, project, "agent-legacy-same")
+  _made_under_the_earlier_rule(ws)
+  (ws.meta / "bases.json").write_text(json.dumps({"app.py": _rev("x\n")}))  # the earlier rule based no data
+  report = _step(ws)
+  assert report.published == [] and report.kept_private == []
+  (root / "data/same.csv").write_text("1\n2\n")
+  report = _step(ws)
+  assert report.published == [] and report.incoming == ["data/same.csv"]
+  assert (ws.folder / "data/same.csv").read_text() == "1\n2\n"
+  assert (root / "data/same.csv").read_text() == "1\n2\n"
 
 
 def test_a_run_that_ends_with_everything_published_leaves_its_copy_reclaimable(client, auth, db):
