@@ -467,7 +467,7 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
 
 def _revision_count(context: _GitContext, revision: str) -> int:
   code, output, _truncated = _run_git(
-    context.repo, "rev-list", "--count", revision, limit=128,
+    context.repo, "rev-list", "--count", revision, "--", limit=128,
   )
   if code != 0:
     return 0
@@ -516,7 +516,7 @@ def _remote_status(root: Path) -> tuple[dict, str | None]:
   if tracking_ref:
     code, counts, _truncated = _run_git(
       context.repo, "rev-list", "--left-right", "--count",
-      f"HEAD...{tracking_ref}", limit=128,
+      f"HEAD...{tracking_ref}", "--", limit=128,
     )
     if code == 0:
       try:
@@ -529,7 +529,7 @@ def _remote_status(root: Path) -> tuple[dict, str | None]:
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range,
+      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range, "--",
       limit=32 * 1024,
     )
     if code == 0:

@@ -368,6 +368,59 @@ def test_pull_fast_forwards_to_the_tracking_ref_not_a_local_namesake(tmp_path, m
   assert status["behind"] == 0
 
 
+def _track_paths_named_like_the_comparison_ranges(root: Path) -> None:
+  for name in ("HEAD...refs/remotes/origin/main", "refs/remotes/origin/main..HEAD"):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("collision\n")
+  _git(root, "add", "-A")
+
+
+def test_remote_status_counts_outgoing_commits_when_a_path_matches_the_range(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _track_paths_named_like_the_comparison_ranges(tmp_path)
+  _git(tmp_path, "commit", "-m", "Base")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "config", "branch.main.remote", "origin")
+  _git(tmp_path, "config", "branch.main.merge", "refs/heads/main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Unpublished")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert (status["ahead"], status["behind"]) == (1, 0)
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
+def test_pull_fast_forwards_when_a_path_matches_the_range(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _track_paths_named_like_the_comparison_ranges(tmp_path)
+  _git(tmp_path, "commit", "-m", "Base")
+  _git(tmp_path, "checkout", "-b", "incoming")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Remote change")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "checkout", "main")
+  monkeypatch.setattr(project_git, "_fetch_origin", lambda context: None)
+
+  assert project_git.project_remote_status(tmp_path)["behind"] == 1
+  status = project_git.pull_project(tmp_path)
+  assert _git(tmp_path, "rev-parse", "HEAD") == _git(tmp_path, "rev-parse", "incoming")
+  assert status["behind"] == 0
+
+
+def test_remote_status_without_upstream_counts_commits_beside_a_path_named_head(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  (tmp_path / "HEAD").write_text("collision\n")
+  _git(tmp_path, "add", "HEAD")
+  _git(tmp_path, "commit", "-m", "Unpublished")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["upstream"] is None
+  assert status["ahead"] == 1
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
 def _project_with_bare_origin(tmp_path: Path) -> tuple[Path, Path]:
   root = tmp_path / "project"
   bare = tmp_path / "remote.git"
