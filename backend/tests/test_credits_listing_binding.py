@@ -2785,38 +2785,12 @@ def _without_booking_lookup(monkeypatch, service):
   monkeypatch.setattr(credits_client.httpx, "request", older)
 
 
-def test_a_package_pays_by_handle_on_a_wallet_without_booking_lookup(
-  client, auth, db, paired, monkeypatch,
-):
-  app = _payer(db, "payer", grants=("ana/prompts",))
-  app.package_id = "pkg-payer"
-  db.commit()
-  paired.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
-    {"action": "run", "price_micro": 400_000}]})
-  _without_booking_lookup(monkeypatch, paired)
-  headers = _as(db, app, "private")
-  package_key = credits_client.app_scoped_key("package:pkg-payer", NO_LISTING["idempotency_key"])
-  # The key every earlier Möbius sent: the wallet replays it rather than charge twice.
-  _ask_and_pay(client, auth, app, headers, NO_LISTING)
-  paired.answers["charges"] = httpx.ReadTimeout("no answer")
-  lost = client.post("/api/identity/credits/charges", json=NO_LISTING, headers=headers)
-  assert lost.status_code == 503 and lost.json()["detail"]["code"] == "charge_outcome_unknown"
-  # After a restart the owner is asked again, and only that key is resent.
-  credits_confirmations.clear()
-  question = _ask_and_pay(client, auth, app, headers, NO_LISTING)
-  assert question["retrying"] is True
-  paired.answers["charges"] = (200, {"charge_id": CHARGE_ID, "amount_micro": 400_000, "replayed": False})
-  paid = client.post("/api/identity/credits/charges", json=NO_LISTING, headers=headers)
-  assert paid.status_code == 200 and paid.json()["charge_id"] == CHARGE_ID
-  assert [c["json"]["idempotency_key"] for c in _calls(paired, "charges")] == [package_key] * 2
-
-
-@pytest.mark.parametrize("listing, packaged", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("listing, packaged", [(False, False), (False, True), (True, False), (True, True)])
 def test_a_wallet_without_booking_lookup_refuses_a_key_it_cannot_check(
   client, auth, db, bound, monkeypatch, listing, packaged,
 ):
-  # A local app's key changed in this release, and listing Pay needs the new
-  # service: an older booking can't be ruled out, so nothing is asked or charged.
+  # Without booking lookup no receipt can be read back, not even a package's
+  # replayed handle charge: every checkout refuses before any question or charge.
   app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
   if packaged:
     app.package_id = "pkg-payer"
@@ -2975,3 +2949,67 @@ def test_an_earlier_payment_answer_holds_only_on_the_connection_that_showed_it(
   credits_confirmations.clear()
   again = _offered(client, auth, app, headers, CHARGE)
   assert again["earlier_payment"]["charge_id"] == CHARGE_ID
+
+
+OTHER_CHARGE_ID = "87654321-4321-4765-8a9b-cba987654321"
+
+
+def _another_wallet_with_its_own_earlier_payment(service, app, key="mbc_other_wallet_key"):
+  """Reconnect the same service with another key whose account holds a
+  different standing booking under the same old row-number key."""
+  credits_client.pair(SERVICE_URL + "/", key)
+  old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+  service.answers[f"v2/charges/by-key/{old}"] = _booking(charge_id=OTHER_CHARGE_ID)
+  service.answers[f"charges/{OTHER_CHARGE_ID}"] = (200, {"charge_id": OTHER_CHARGE_ID, "created_at": PAID_AT})
+
+
+def test_disowning_one_earlier_payment_never_hides_another_wallets(client, auth, db, bound):
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, CHARGE)
+  no = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}", json={"pay": False}, headers=auth)
+  assert no.status_code == 200
+  _another_wallet_with_its_own_earlier_payment(bound, app)
+  credits_confirmations.clear()
+  # Wallet B's payment is its own question, never cleared for an ordinary Pay.
+  again = _offered(client, auth, app, headers, CHARGE)
+  assert again["earlier_payment"]["charge_id"] == OTHER_CHARGE_ID
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("listing", [True, False])
+def test_a_used_earlier_payment_is_never_swapped_for_another(
+  client, auth, db, bound, monkeypatch, listing,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  _earlier(bound, app)
+  headers, body = _as(db, app, "private"), CHARGE if listing else NO_LISTING
+  question = _offered(client, auth, app, headers, body)
+  used = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}", json={"pay": True}, headers=auth)
+  assert used.status_code == 200
+  assert _charge_until_settled(client, headers, body).json()["charge_id"] == CHARGE_ID
+  _another_wallet_with_its_own_earlier_payment(bound, app)
+  credits_confirmations.clear()
+  swapped = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert swapped.status_code == 409, swapped.text
+  assert swapped.json()["detail"]["code"] == "pairing_changed"
+  assert OTHER_CHARGE_ID not in swapped.text
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+def test_a_used_earlier_payment_survives_a_replacement_key_on_the_same_wallet(client, auth, db, bound):
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, CHARGE)
+  assert client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}",
+                     json={"pay": True}, headers=auth).status_code == 200
+  assert _charge_until_settled(client, headers, CHARGE).json()["charge_id"] == CHARGE_ID
+  # Same wallet, new key: the same booking is still under the old key.
+  credits_client.pair(SERVICE_URL + "/", "mbc_replacement_key")
+  credits_confirmations.clear()
+  again = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert again.status_code == 200 and again.json()["charge_id"] == CHARGE_ID
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")

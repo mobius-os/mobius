@@ -304,9 +304,6 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       raise credits_confirmations.retry_same_key()
     send_key, pairing = reference.sent, reference.pairing
   read_only = stable and body.listing_id is None
-  # A package's handle checkout sends the key Möbius always sent, so a wallet
-  # without booking lookup still replays it. A local app's key is new.
-  replayable = not stable and bool(app.package_id)
 
   # A local question may predate discovery of a package purchase.
   # Like a retry question, neither waiting nor Cancel settles that purchase.
@@ -327,8 +324,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     try:
       booked, connection = credits_client.booked_charge(
         keys, legacy, body.app, body.action, listing_id=body.listing_id,
-        seller=body.seller, pairing=pairing, read_only=read_only, reference=reference,
-        replayable=replayable)
+        seller=body.seller, pairing=pairing, read_only=read_only, reference=reference)
     except credits_client.BookingRefusal as error:
       resolved(error.pairing)
       raise
