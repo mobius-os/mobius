@@ -36,7 +36,7 @@ SNAPSHOT_NAME = re.compile(r"^viewed-[0-9a-f]{64}\.(?:png|jpg|gif|webp)$")
 _DATA_URL = re.compile(r"^data:(image/[a-z]+);base64,")
 # Skip prompts, reasoning and prose. Code mode records the view and the
 # model-bound image on different events inside the enclosing exec call.
-_VIEW_RECORD = re.compile(rb'"(?:function_call_output|custom_tool_call(?:_output)?|item_completed)"')
+_VIEW_RECORD = re.compile(rb'"(?:(?:function_call|custom_tool_call)(?:_output)?|item_completed)"')
 
 
 def image_type(data: bytes) -> str | None:
@@ -210,19 +210,20 @@ def _view_outputs(mark: TurnMark, turn_id: str | None) -> Iterable[tuple[str, ob
     if not isinstance(call_id, str) or not call_id:
       enclosing = None
       continue
-    if kind == "function_call_output":
-      yield call_id, payload.get("output")
-      continue
     metadata = payload.get("internal_chat_message_metadata_passthrough")
     same_turn = bool(turn_id) and isinstance(metadata, dict) and metadata.get("turn_id") == turn_id
-    if kind == "custom_tool_call":
-      eligible = not active and same_turn and payload.get("name") == "exec"
+    if kind in ("function_call", "custom_tool_call"):
+      eligible = (
+        not active and same_turn and kind == "custom_tool_call" and payload.get("name") == "exec"
+      )
       active.add(call_id)
       enclosing = call_id if eligible else None
       view = None
-    elif kind == "custom_tool_call_output":
+    elif kind in ("function_call_output", "custom_tool_call_output"):
       active.discard(call_id)
-      if call_id == enclosing and same_turn and view:
+      if kind == "function_call_output":
+        yield call_id, payload.get("output")
+      elif call_id == enclosing and same_turn and view:
         yield view, payload.get("output")
       enclosing = None
 

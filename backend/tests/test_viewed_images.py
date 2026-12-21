@@ -86,6 +86,24 @@ def test_nested_and_native_views_bind_only_their_own_returned_images(tmp_path):
   ) == {"exec-view": (PNG, "image/png"), "native": (OTHER_PNG, "image/png")}
 
 
+def test_an_overlapping_native_view_never_adopts_an_exec_result(tmp_path):
+  rollout = _rollout(tmp_path)
+  start, item, end = _exec_records(view="native")
+  direct = {"type": "response_item", "payload": {
+    "type": "function_call", "name": "view_image", "call_id": "native",
+  }}
+  failed = _output("native", "view failed")
+  success = _image_output("native", OTHER_PNG)
+  for records, expected in (
+    ((start, direct, item, failed, end), {}),
+    ((direct, start, item, end, failed), {}),
+    ((direct, start, item, end, success), {"native": (OTHER_PNG, "image/png")}),
+  ):
+    mark = viewed_images.TurnMark.capture(tmp_path, THREAD)
+    _append(rollout, *records)
+    assert viewed_images.recorded_view_images(mark, ["native"], turn_id="turn-1") == expected
+
+
 def test_exec_requires_the_right_turn_thread_call_and_a_single_view_and_result(tmp_path):
   rollout = _rollout(tmp_path)
   start, item, end = _exec_records()
