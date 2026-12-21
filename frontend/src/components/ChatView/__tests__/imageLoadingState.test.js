@@ -1,5 +1,4 @@
 /* Pending chat images must explain their reserved space without shifting it. */
-import { readFileSync } from 'node:fs'
 import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -63,7 +62,7 @@ test('a keyboard resize and repaint leave portrait and square previews at their 
   await page.addStyleTag({ path: new URL('../markdown.css', import.meta.url).pathname })
   await page.addScriptTag({
     type: 'module',
-    content: readFileSync(new URL('../../../lib/softKeyboard.js', import.meta.url), 'utf8'),
+    path: new URL('../../../lib/softKeyboard.js', import.meta.url).pathname,
   })
   const sizes = () => page.locator('.md-image-frame').evaluateAll(nodes =>
     nodes.map(node => [node.offsetWidth, node.offsetHeight]))
