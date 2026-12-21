@@ -344,8 +344,13 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
       )
       if stranded:
         log.error("a failed changeset in %s could not put back %s; what it holds stays in %s",
-                  project_id, ", ".join(stranded.values()), attempt.where())
-        raise RollbackIncomplete(list(stranded.values())) from None
+                  project_id, ", ".join(path for path, _ in stranded.values()), attempt.where())
+        taken_over = [path for path, by_later_edit in stranded.values() if by_later_edit]
+        if taken_over:
+          raise RollbackIncomplete(taken_over) from None
+        # Nothing took a path's place: the failure itself is the answer (a
+        # full disk, say), and what could not go back stays kept.
+        raise
       attempt.discard()
       raise
   attempt.discard()
@@ -390,8 +395,11 @@ def _undo(
 ) -> dict[int, str]:
   """Undo what a failed attempt changed, newest first, never replacing
   anything that took a path's place meanwhile. Returns the writes (by
-  their place) whose original could not be put back, with its path."""
-  stranded: dict[int, str] = {}
+  their place) whose original could not be put back: its path, and
+  whether that is because something took the path's place meanwhile
+  (rather than the put back failing, for room say, or no copy of the
+  original being left)."""
+  stranded: dict[int, tuple[str, bool]] = {}
   for mutation in reversed(landed):
     write = writes[mutation.index]
     try:
@@ -404,9 +412,10 @@ def _undo(
         )
     except OSError:
       log.exception("could not put back %s in %s", write.path, write.project_id)
-      restored = False
+      restored = None
     if not restored:
-      stranded[mutation.index] = write.moves_from if mutation.taken is not None and write.moves_from else write.path
+      path = write.moves_from if mutation.taken is not None and write.moves_from else write.path
+      stranded[mutation.index] = (path, restored is False)
   return stranded
 
 
@@ -419,11 +428,20 @@ def _unwrite(
   holding the bytes it wrote, never one edited in place since) and put back
   what it replaced. Anything else there now (a direct edit since) goes
   back and stands. True only when the path is as it was before the attempt:
-  its original back, or none to put back. False when the original could not
-  go back (something else holds the path, or no copy of it is left); it
-  then stays kept, in the store or among the large originals
-  (``original``, which goes back itself), and the caller keeps it
-  (``RollbackIncomplete``)."""
+  its original back, or none to put back. False when something else holds
+  the path, so the original cannot go back over it; None when no copy of
+  the original is left. The original is made ready before the published
+  file is touched, so when it cannot be (none left, or no room for it:
+  ``OSError``) the published file stays where it is rather than leaving
+  the path empty. An original not put back stays kept, in the store or
+  among the large originals (``original``, which goes back itself), and the
+  caller keeps it."""
+  replaced = None if write.moves_from else write.replaces
+  if replaced is not None and original is None:
+    content = project_versions.read(write.project_id, replaced)
+    if content is None:
+      return None
+    original = attempt.write(content, mode, target)
   here = attempt.take(target)
   if here is not None:
     found = os.lstat(here)
@@ -434,14 +452,8 @@ def _unwrite(
       back = attempt.put_back(here, target)
       return back and (write.moves_from is not None or write.replaces is None)
     attempt.drop(here)  # the file this attempt published: kept as a version
-  replaced = None if write.moves_from else write.replaces
   if replaced is None:
     return True
-  if original is None:
-    content = project_versions.read(write.project_id, replaced)
-    if content is None:
-      return False
-    original = attempt.write(content, mode, target)
   return attempt.put_back(original, target)
 
 

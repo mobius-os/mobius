@@ -2030,15 +2030,17 @@ def test_a_full_database_answers_as_a_full_disk_and_promises_nothing_it_cannot_c
   assert refused.json()["detail"]["code"] == "disk_full"
   assert "nothing was saved" not in refused.json()["detail"]["message"]
   assert (root / "notes.txt").read_text() == "one\n"
-  # Put back cannot allocate either: still the same honest answer, not a 500.
-  monkeypatch.setattr(project_writes.storage_io, "atomic_write", no_room_to_put_back)
-  monkeypatch.setattr(project_writes, "_expose", lambda write, target, source: target.write_bytes(write.content))
+  # Put back cannot allocate either (the original is written out again
+  # before it goes back): still the same honest answer, not a 500, and the
+  # file keeps what was written rather than being left empty.
+  monkeypatch.setattr(project_writes.project_versions.Attempt, "write", no_room_to_put_back)
   refused = client.put(
     f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
     json={"content": "two\n", "expected_revision": _rev("one\n")},
   )
   assert refused.status_code == 507, refused.text
   assert "could not be saved" in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "two\n"
 
 
 def test_a_changeset_cannot_wipe_what_members_added_by_rewriting_a_file_within_it(client, auth, db, monkeypatch):
