@@ -308,6 +308,13 @@ def link_invite(client, auth, project, invitee_name=None):
   return response.json()
 
 
+def handle_invite(db, project, handle):
+  """An invitation addressed to ``@handle``, as sending one makes it, without
+  looking the handle up."""
+  from app.routes.projects import _issue_project_invite
+  return _issue_project_invite(db, db.get(models.Project, project["id"]), f"@{handle}")
+
+
 def deliver(client, url, sender="ana"):
   return client.post("/api/project-invites/inbox", json={
     "format": "mobius-project-invite-v1", "from_handle": sender, "invite_url": url,
@@ -336,8 +343,9 @@ def test_only_an_invitation_made_for_this_person_reaches_their_inbox(client, aut
   project = make_project(client, auth)
   # A private link, or an invitation meant for someone else, may be held by
   # anyone; pushing it into this inbox must not read as "@ana invited you".
-  for name in (None, "@bob"):
-    response = deliver(client, link_invite(client, auth, project, name)["join_url"])
+  # (A link's label never starts with @, so it can't pose as one either.)
+  for invite in (link_invite(client, auth, project), link_invite(client, auth, project, "@ana"), handle_invite(db, project, "bob")):
+    response = deliver(client, invite["join_url"])
     assert response.status_code == 403, response.text
   assert db.query(models.ReceivedProjectInvite).count() == 0
   assert db.query(models.Notification).count() == 0
@@ -345,7 +353,7 @@ def test_only_an_invitation_made_for_this_person_reaches_their_inbox(client, aut
 
 def test_repeated_delivery_stores_and_notifies_once(client, auth, db, peers):
   project = make_project(client, auth)
-  url = link_invite(client, auth, project, "@ana")["join_url"]
+  url = handle_invite(db, project, "ana")["join_url"]
   assert deliver(client, url).status_code == 200
   assert deliver(client, url).status_code == 200
   assert db.query(models.ReceivedProjectInvite).count() == 1
@@ -354,7 +362,7 @@ def test_repeated_delivery_stores_and_notifies_once(client, auth, db, peers):
 
 def test_an_invitation_about_to_expire_is_refused(client, auth, db, peers):
   project = make_project(client, auth)
-  invite = link_invite(client, auth, project, "@ana")
+  invite = handle_invite(db, project, "ana")
   db.get(models.ProjectInvite, invite["id"]).expires_at = now_naive_utc() + timedelta(minutes=5)
   db.commit()
   response = deliver(client, invite["join_url"])
@@ -364,7 +372,7 @@ def test_an_invitation_about_to_expire_is_refused(client, auth, db, peers):
 
 def test_check_describes_only_a_live_invitation_and_is_never_cached(client, auth, db, peers):
   project = make_project(client, auth)
-  invite = link_invite(client, auth, project, "@ana")
+  invite = handle_invite(db, project, "ana")
   secret = invite["join_url"].split("#", 1)[1]
   checked = client.post("/api/project-invites/check", json={"invite": secret})
   assert checked.status_code == 200

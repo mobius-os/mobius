@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.routes.project_handle_invites import _seal
 
 
-def _member(client, auth, db, *, handle: str | None = "sam", project=None):
+def _member(client, auth, db, *, handle: str | None = "sam", project=None, name="Sam"):
   if project is None:
     project = client.post(
       "/api/projects", headers=auth, json={"name": "Shared", "template_id": "blank"},
@@ -26,7 +26,7 @@ def _member(client, auth, db, *, handle: str | None = "sam", project=None):
     f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "Sam"},
   ).json()
   body = client.post("/api/projects/invites/redeem", json={
-    "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
+    "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
   }).json()
   if handle:
     member = db.get(models.ProjectMember, body["member_id"])
@@ -161,7 +161,8 @@ def test_a_reader_never_condenses_or_switches(client, auth, db):
   project, link = _member(client, auth, db, handle=None)
 
   # Someone else's shared chat, even one its author pays for, only reads.
-  _project, sam = _member(client, auth, db, project=project)
+  # (Two people in one project can't share a name.)
+  _project, sam = _member(client, auth, db, project=project, name="Sam B")
   shared = _start(client, project, sam)
   assert client.patch(f"/api/projects/{project}/guest-chats/{shared}", headers=sam, json={"shared": True}).status_code == 200
   reader, reader_headers = _open(client, project, shared, link, instance="reader-instance-0001")

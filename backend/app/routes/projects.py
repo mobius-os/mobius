@@ -14,6 +14,7 @@ import secrets
 import shutil
 import sqlite3
 import time
+import unicodedata
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -303,7 +304,9 @@ class ProjectInviteCreate(BaseModel):
   @field_validator("invitee_name")
   @classmethod
   def clean_invitee_name(cls, value: str | None) -> str | None:
-    value = value.strip() if value is not None else None
+    # A leading @ marks an invitation addressed to a Möbius handle
+    # (``project_handle_invites``); a link's label never has one.
+    value = value.strip().lstrip("@").strip() if value is not None else None
     return value or None
 
 
@@ -316,10 +319,54 @@ class ProjectInviteRedeem(BaseModel):
   @field_validator("display_name")
   @classmethod
   def clean_display_name(cls, value: str) -> str:
-    value = value.strip()
+    value = _clean_member_name(value)
     if not value:
       raise ValueError("display name must not be blank")
     return value
+
+
+def _clean_member_name(value: str) -> str:
+  """A name as typed, without the invisible characters that make one name
+  look like another (zero-width and direction marks, control characters),
+  with its spaces collapsed."""
+  value = unicodedata.normalize("NFKC", value)
+  value = "".join(ch for ch in value if unicodedata.category(ch) not in {"Cc", "Cf"})
+  return " ".join(value.split())
+
+
+# Words that would make a link member's name read as someone else's role:
+# "Sam (owner)", "Möbius", "Project agent".
+_RESERVED_NAME_WORDS = {"owner", "mobius", "möbius", "admin", "administrator", "system", "assistant", "agent"}
+
+
+def _member_name_refusal(db: Session, project_id: str, name: str, owner: models.Owner | None) -> str | None:
+  """Why a link member may not use ``name``, or None. The name is all others
+  see of them beside their edits, chats and presence, so it may not pose as
+  the owner, as someone invited by @handle, as Möbius, or as another member."""
+  if name.startswith("@"):
+    return "Names can’t start with @. That marks people invited by their Möbius handle."
+  words = set(re.findall(r"\w+", name.casefold()))
+  if words & _RESERVED_NAME_WORDS or name.casefold() in {"you", "collaborator"}:
+    return "That name could be mistaken for the project’s owner or for Möbius. Please use your own name."
+  folded = name.casefold()
+  # The owner as members see them: their @handle once it has been looked up
+  # (``_owner_label``), and their username.
+  owner_names = set()
+  if owner is not None:
+    owner_names.add((owner.username or "").casefold())
+    cached = _owner_labels.get(owner.id)
+    if cached:
+      owner_names.add(cached[1].lstrip("@").casefold())
+  if folded in owner_names - {""}:
+    return "That’s the project owner’s name. Please use your own name."
+  taken = db.query(models.ProjectMember.display_name).filter(
+    models.ProjectMember.project_id == project_id,
+    models.ProjectMember.revoked_at.is_(None),
+  ).all()
+  # People invited by handle are shown as @handle.
+  if any((row[0] or "").lstrip("@").casefold() == folded for row in taken):
+    return "Someone in this project already uses that name. Please add something to tell you apart."
+  return None
 
 
 OPENED_REVISION_HEADER = "X-Mobius-Opened-Revision"
@@ -1726,9 +1773,14 @@ def redeem_project_invite(
     models.ProjectInvite.consumed_at.is_(None),
     models.ProjectInvite.expires_at > now,
   ).first()
-  if invite is None:
+  # An invitation addressed to an @handle is spent only by that person's own
+  # Möbius (``project_handle_invites.redeem_handle_invite``), as them.
+  if invite is None or (invite.invitee_name or "").startswith("@"):
     raise HTTPException(410, "This project invitation is invalid or has expired.")
   project = _live_project(db, str(invite.project_id))
+  refusal = _member_name_refusal(db, str(project.id), body.display_name, db.query(models.Owner).first())
+  if refusal:
+    raise HTTPException(422, refusal)
   member_id = str(uuid.uuid4())
   member = models.ProjectMember(
     id=member_id,
