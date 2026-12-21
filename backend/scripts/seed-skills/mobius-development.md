@@ -59,7 +59,7 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
 - **Owner-typed provenance.** A message counts as the owner's own words
   (citable as their approval of a guarded GitHub action) only through the
   `_owner_typed` stamp the chat writer puts on the stored row when the send
-  passed `deps.is_owner_typed_principal`: an HMAC over the chat, the cid, the
+  passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
   owner and the exact words (`owner_typed_messages.py`). Only the writer
   stamps; it strips any stamp a caller supplies, and a whole-transcript
   replacement keeps only stamps already stored. Never infer it otherwise.

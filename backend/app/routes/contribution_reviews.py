@@ -1890,8 +1890,10 @@ CITED_CONDITIONED = ("merge", "ready")
 
 def _all_clear_receipt(item: dict, target: dict) -> dict:
   """The run's independent all-clear receipt for the exact head and base, still its reviewer's latest."""
+  # A private receipt (a review-only revision's) is never action evidence.
   receipts = item.get("independent_reviews", [])
-  receipt = next((r for r in receipts if r.get("id") == item.get("independent_receipt_id")), None)
+  receipt = next((r for r in receipts if r.get("id") == item.get("independent_receipt_id")
+                  and not reviews.is_private_review(r)), None)
   latest = next((r for r in reversed(receipts)
                  if receipt and r.get("delegation_id") == receipt.get("delegation_id")), None)
   if (item.get("state") != "all_clear" or item.get("head_sha") != target["head_sha"]

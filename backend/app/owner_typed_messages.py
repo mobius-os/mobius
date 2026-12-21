@@ -22,6 +22,7 @@ words; any other edit drops the stamp.
 from __future__ import annotations
 
 import hashlib
+import json
 import hmac
 
 from fastapi import HTTPException
@@ -77,12 +78,11 @@ def _plain_owner_text(body) -> str | None:
 
 
 def _mac(chat_id: str, cid: str, owner_id: int, typed_at: str, digest: str) -> str:
+  """The stamp's MAC over a canonical JSON array, so no two field tuples share an input."""
   from app.config import get_settings
-  return hmac.new(
-    get_settings().secret_key.encode(),
-    f"mobius-owner-typed:v1:{chat_id}:{cid}:{owner_id}:{typed_at}:{digest}".encode(),
-    hashlib.sha256,
-  ).hexdigest()
+  signed = json.dumps(["mobius-owner-typed", 2, chat_id, cid, owner_id, typed_at, digest],
+                      separators=(",", ":"), ensure_ascii=True)
+  return hmac.new(get_settings().secret_key.encode(), signed.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def stamp(chat_id: str, message: dict, owner_id: int | None) -> None:

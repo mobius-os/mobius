@@ -319,6 +319,14 @@ def test_a_helper_cannot_cite_the_owner(proposed):
   assert pushes == []
 
 
+
+def test_the_stamp_mac_does_not_confuse_fields_that_contain_its_separators():
+  """Shifting text across a field boundary changes the MAC (no delimiter-joined input)."""
+  mac = owner_typed_messages._mac
+  assert mac("chat:a", "b", 1, "t", "d") != mac("chat", "a:b", 1, "t", "d")
+  assert mac("c", "x", 1, "t:1", "d") != mac("c", "x:1", 1, "t", "d")
+  assert mac("c", "x", 1, "t", "d") == mac("c", "x", 1, "t", "d")
+
 def test_a_citation_names_exactly_one_message():
   with pytest.raises(ValueError):
     owner_typed_messages.OwnerMessageCitation(chat_id="c")
@@ -388,6 +396,24 @@ def test_in_a_review_run_a_cited_merge_needs_the_independent_all_clear_on_the_li
   facts["base_sha"] = BASE
   assert ask(db, principal, merge_intent())["state"] == "approved_by_owner_message"
 
+
+
+def test_a_private_review_receipt_never_clears_a_cited_merge(merging):
+  """A review-only revision's private receipt is not action evidence, even on the exact head and base."""
+  db, row, principal, _facts = merging
+  all_clear(db, row)
+  item = row.outcomes_json[reviews.key(ITEM)]
+  private = {**item["independent_reviews"][0], "purpose": reviews.PRIVATE_REVIEW}
+  row.outcomes_json = {**row.outcomes_json, reviews.key(ITEM): {**item, "independent_reviews": [private]}}
+  db.commit()
+  with pytest.raises(HTTPException) as caught:
+    ask(db, principal, merge_intent())
+  assert caught.value.status_code == 403 and caught.value.detail == routes.CITED_NOT_REVIEWED
+  target = {"head_sha": SHA, "base_sha": BASE}
+  action = {**private, "id": "action-receipt", "delegation_id": "action-reviewer"}
+  action.pop("purpose")
+  cleared = {**item, "independent_receipt_id": "action-receipt", "independent_reviews": [action, private]}
+  assert routes._all_clear_receipt(cleared, target)["id"] == "action-receipt"
 
 def test_a_cited_opening_for_review_needs_the_own_pr_but_not_checks(merging):
   db, row, principal, facts = merging
