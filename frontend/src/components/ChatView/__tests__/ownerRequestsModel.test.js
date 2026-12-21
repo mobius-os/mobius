@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
-  isRestartPress, restartPressOutcome, answeredBlockView, recordedRestartIds,
+  isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
+  closedAwaitingRecord, traceRequests, withoutRecorded,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -58,46 +59,26 @@ for (const [name, requests, actions, id, expected] of table) {
   })
 }
 
-test('submit, accept and the end of the turn it started: sending, sent, then gone', () => {
+test('submit and accept: sending in place, then gone from the block at once, its record standing for it', () => {
   let local = run([{ type: 'type', request: tone, text: 'Casual' }])
   local = reduce(local, submitting(all, local))
   assert.equal(stateOf(all, local, tone.id), 'sending')
   assert.equal(view(all, local).submit.label, 'Submitting…')
-  // The server's list drops the answered request before the 202 arrives.
+  assert.equal(entryOf(all, local, tone.id).index, 0, 'it keeps its place while in flight')
+  // The response's projection no longer lists it: the record the same
+  // response commits is drawn where it was, so the block draws it no longer.
   const rest = all.filter(request => request !== tone)
-  assert.equal(stateOf(rest, local, tone.id), 'sending', 'it keeps its place while in flight')
+  assert.equal(stateOf(rest, local, tone.id), undefined, 'never drawn beside its record')
   local = reduce(local, { type: 'submit_ok' })
-  assert.equal(stateOf(rest, local, tone.id), 'sent')
-  assert.equal(entryOf(rest, local, tone.id).index, 0, 'it stays where it was')
+  assert.equal(stateOf(rest, local, tone.id), undefined)
   assert.equal(local.drafts[tone.id], undefined, 'its draft is done with')
-  local = reduce(local, { type: 'turn', active: true })
-  assert.equal(stateOf(rest, local, tone.id), 'sent')
-  local = reduce(local, { type: 'turn', active: false })
-  assert.equal(stateOf(rest, local, tone.id), undefined, 'once that turn ends only the history row shows it')
+  assert.deepEqual(local.held, {}, 'nothing of it is held for a turn')
 })
 
-test('a turn that ends before the answer was seen running does not take the answer away', () => {
+test('an answer accepted while the list still lists it is not held either', () => {
   let local = run([{ type: 'type', request: tone, text: 'Casual' }])
   local = reduce(reduce(local, submitting(all, local)), { type: 'submit_ok' })
-  local = reduce(local, { type: 'turn', active: false })
-  assert.equal(stateOf([], local, tone.id), 'sent')
-})
-
-test('an answer sent while a turn already runs leaves when that turn ends', () => {
-  let local = run([{ type: 'turn', active: true }, { type: 'type', request: tone, text: 'Casual' }])
-  local = reduce(reduce(local, submitting(all, local)), { type: 'submit_ok' })
-  assert.equal(stateOf([], local, tone.id), 'sent')
-  local = reduce(local, { type: 'turn', active: false })
-  assert.equal(stateOf([], local, tone.id), undefined)
-})
-
-test('an answer whose turn ended while it was in flight leaves when it is accepted', () => {
-  let local = run([{ type: 'turn', active: true }, { type: 'type', request: tone, text: 'Casual' }])
-  local = reduce(local, submitting(all, local))
-  local = reduce(local, { type: 'turn', active: false })
-  assert.equal(stateOf([], local, tone.id), 'sending', 'still in flight')
-  local = reduce(local, { type: 'submit_ok' })
-  assert.equal(stateOf([], local, tone.id), undefined)
+  assert.equal(stateOf([tone], local, tone.id), 'offered', 'only a later list can say it is still open')
 })
 
 test('a file alone answers a question at the wording it was attached to', () => {
@@ -110,29 +91,26 @@ test('a file alone answers a question at the wording it was attached to', () => 
   assert.equal(stateOf(all, uploading, tone.id), 'offered', 'an upload in flight answers nothing yet')
 })
 
-test('a restart requested stays after a turn ends', () => {
-  const local = run([
-    { type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id },
-    { type: 'turn', active: true }, { type: 'turn', active: false },
-  ])
-  assert.equal(stateOf([], local, restart.id), 'restart_requested')
-})
-
-test('a requested restart leaves the block once an answer record shows its press, and only then', () => {
+test('a requested restart or entered secret leaves the block once an answer record shows it, and only then', () => {
   const pressed = run([
     { type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id },
   ])
+  const shown = (local, recorded) => view([], local, new Set(recorded)).entries.find(entry => entry.id === restart.id)?.state
   // A record of other answers says nothing about the press.
-  assert.equal(reduce(pressed, { type: 'recorded', ids: [] }), pressed)
-  assert.equal(stateOf([], reduce(pressed, { type: 'recorded', ids: [tone.id] }), restart.id), 'restart_requested')
-  // Shown in a record (requested or restarted), it is drawn there, not here.
-  assert.equal(entryOf([], reduce(pressed, { type: 'recorded', ids: [restart.id] }), restart.id), undefined)
+  assert.equal(shown(pressed, []), 'restart_requested')
+  assert.equal(shown(pressed, [tone.id]), 'restart_requested')
+  // Shown in a record (requested or restarted), it is drawn there, not here,
+  // in the same render the record is: never twice, never a frame apart.
+  assert.equal(shown(pressed, [restart.id]), undefined)
   // A press still on its way stays: nothing records it yet.
   const pressing = run([{ type: 'press', entry: { id: restart.id, request: restart, index: 0 } }])
-  assert.equal(stateOf([], reduce(pressing, { type: 'recorded', ids: [restart.id] }), restart.id), 'restart_pressing')
+  assert.equal(shown(pressing, [restart.id]), 'restart_pressing')
+  const entered = run([{ type: 'secret_done', entry: { id: secret.id, request: secret, index: 0 }, status: 'filled' }])
+  assert.equal(view([], entered).entries[0]?.state, 'secret_done')
+  assert.equal(view([], entered, new Set([secret.id])).entries.length, 0)
 })
 
-test('a record shows a pressed restart answered, as it stands, and names it among recorded presses', () => {
+test('a record shows a pressed restart answered, as it stands, and names it among recorded settlements', () => {
   const asked = { id: restart.id, kind: 'restart', prompt: restart.prompt, options: [] }
   const record = {
     hidden: true, cid: 'answer-1',
@@ -145,8 +123,11 @@ test('a record shows a pressed restart answered, as it stands, and names it amon
   const shown = entries.find(entry => entry.id === restart.id)
   assert.equal(shown.restartStatus, 'activated')
   assert.deepEqual(shown.answer.selected, ['restart'], 'Restart now is the pick')
-  assert.deepEqual(recordedRestartIds([record, { hidden: true, owner_answers: [record.owner_answers[0]] }, { role: 'user' }]),
-    [restart.id])
+  const settled = { hidden: true, owner_answers: [{ key: 'mail', kind: 'secret', text: 'filled', asked: { id: secret.id, kind: 'secret', prompt: 'Mail key' } }] }
+  assert.deepEqual(recordedSettlementIds([record, settled, { hidden: true, owner_answers: [record.owner_answers[0]] }, { role: 'user' }]),
+    [restart.id, secret.id, tone.id].sort())
+  // A press the record has not reported yet settles nothing.
+  assert.deepEqual(recordedSettlementIds([{ hidden: true, owner_answers: [{ ...record.owner_answers[1], restart: undefined }] }]), [])
 })
 
 test('a refusal as changed keeps every draft and marks the named entries', () => {
@@ -172,6 +153,17 @@ test('a submission that got no verdict keeps its cid, so a retry is the same ans
   assert.equal(reduce(local, { type: 'type', request: tone, text: 'Formal' }).cid, null, 'edited answers are not')
 })
 
+test('a lost submission is held back from rescue only while its outcome is unknown', () => {
+  let local = run([{ type: 'type', request: tone, text: 'Casual' }])
+  local = reduce(local, submitting(all, local))
+  const unknown = reduce(local, { type: 'submit_refused', code: 'failed' })
+  assert.deepEqual(Object.keys(unknown.unsent), [tone.id], 'unknown: most likely landed, not rescued unchanged')
+  const notSaved = reduce(local, { type: 'submit_refused', code: 'failed', notRecorded: true })
+  assert.deepEqual(notSaved.unsent, {}, 'read as not saved: a closed request\'s draft is rescued as any')
+  assert.equal(notSaved.cid, 'cid-1', 'a retry is still the same answers')
+  assert.equal(notSaved.drafts[tone.id].text, 'Casual')
+})
+
 test('Submit counts what it sends against every open answerable entry', () => {
   const cases = [
     [[], 'Submit', false],
@@ -190,10 +182,12 @@ test('Submit counts what it sends against every open answerable entry', () => {
   assert.equal(onlySecret.visible, false, 'a secret acts on its own controls')
 })
 
-test('after everything was sent Submit stays in place, as Submitted', () => {
-  let local = run([{ type: 'type', request: tone, text: 'a' }])
-  local = reduce(reduce(local, submitting([tone], local)), { type: 'submit_ok' })
+test('after a pressed Restart now alone, Submit stays in place, as Submitted', () => {
+  const local = run([{ type: 'press', entry: { id: restart.id, request: restart, index: 0 } }, { type: 'press_ok', id: restart.id }])
   assert.deepEqual(view([], local).submit, { visible: true, ready: false, count: 0, total: 0, label: 'Submitted' })
+  let answered = run([{ type: 'type', request: tone, text: 'a' }])
+  answered = reduce(reduce(answered, submitting([tone], answered)), { type: 'submit_ok' })
+  assert.equal(view([], answered).submit.visible, false, 'accepted answers leave no foot: their record has its own')
 })
 
 test('answer items carry option ids and typed text, never labels, and a restart only text', () => {
@@ -332,4 +326,57 @@ test('a reworded one-choice entry drops its pick, so its reply is the answer aga
   const entry = entryOf([{ ...publish, revision: 2 }], local, publish.id)
   assert.equal(entry.state, 'updated')
   assert.equal(entry.replyAside, false)
+})
+
+test('an answer on its way stays drawn while the chat lists it as sending, whatever the list says', () => {
+  let local = run([{ type: 'type', request: tone, text: 'Casual' }])
+  local = reduce(local, submitting(all, local))
+  const rest = all.filter(request => request !== tone)
+  // The server publishes the new list before the answer's response.
+  assert.equal(view(rest, local, new Set(), new Set([tone.id])).entries.find(entry => entry.id === tone.id)?.state, 'sending')
+  assert.equal(view(rest, local, new Set(), new Set([tone.id])).entries[0].id, tone.id, 'in its place')
+  // The chat stops listing it in the commit that draws its record.
+  assert.equal(stateOf(rest, local, tone.id), undefined)
+})
+
+// The answers' commit publishes before its 202, so a read can bring their
+// record while the response is still on its way: the record then stands for
+// the answer, never the answer and its record together.
+test('an answer on its way is drawn by its record alone once a read brings it before the response', () => {
+  let local = run([{ type: 'type', request: tone, text: 'Casual' }])
+  local = reduce(local, submitting(all, local))
+  const record = { hidden: true, cid: local.cid, owner_answers: [{ key: 'tone', kind: 'question', text: 'Casual',
+    asked: { id: tone.id, kind: 'question', prompt: tone.prompt, options: [] } }] }
+  const recorded = new Set(recordedSettlementIds([record]))
+  const rest = all.filter(request => request !== tone)
+  assert.equal(view(rest, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined)
+  assert.equal(view(all, local, recorded, new Set([tone.id])).entries.find(entry => entry.id === tone.id), undefined,
+    'nor again as open, on a list that has not caught up with the record')
+})
+
+// A projection without messages (a runtime read, the stream's event) can close
+// a shown request before the record its commit wrote arrives; its trace keeps
+// a source until then.
+test('a closed request stays a trace source until its record lands', () => {
+  const shown = { requests: [tone, publish], hidden: false, version: 3 }
+  const closed = closedAwaitingRecord(new Map(), shown, { requests: [tone], hidden: false, version: 4 })
+  assert.deepEqual([...closed.keys()], ['r-publish'])
+  assert.deepEqual(traceRequests([tone], closed, []).map(request => request.id), ['r-tone', 'r-publish'])
+  const answered = { role: 'user', hidden: true, kind: 'continuation', owner_answers: [{ key: 'publish', asked: { id: 'r-publish' } }] }
+  assert.deepEqual(traceRequests([tone], closed, [answered]).map(request => request.id), ['r-tone'], 'the record draws it now')
+  assert.equal(withoutRecorded(closed, [answered]).size, 0, 'and it is forgotten')
+  const withdrawn = { role: 'user', hidden: true, kind: 'continuation', owner_answers: [], owner_unanswered: [{ id: 'r-publish' }] }
+  assert.equal(withoutRecorded(closed, [withdrawn]).size, 0, 'a closure record lands it too')
+  assert.equal(withoutRecorded(closed, []), closed, 'unchanged while no record has landed')
+})
+
+test('a request listed again is open, and a hidden list closes nothing', () => {
+  const shown = { requests: [tone, publish], hidden: false, version: 3 }
+  const closed = closedAwaitingRecord(new Map(), shown, { requests: [tone], hidden: false, version: 4 })
+  assert.equal(closedAwaitingRecord(closed, { requests: [tone] }, { requests: [tone, publish], hidden: false, version: 5 }).size, 0)
+  const hidden = closedAwaitingRecord(new Map(), shown, { requests: [], hidden: true, version: 4 })
+  assert.equal(hidden.size, 0, 'a barring card hides the list; it closes nothing')
+  const kept = new Map()
+  assert.equal(closedAwaitingRecord(kept, shown, { ...shown, version: 4 }), kept, 'nothing closed: the same map')
+  assert.equal(traceRequests([tone], kept, []).length, 1)
 })

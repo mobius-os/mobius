@@ -10,8 +10,11 @@ and merge it with local edits, or record a conflict),
 ``POST /overlay-finish`` (the backend-owned finish of a staged resolution),
 ``POST /conflict-resolver-chat`` (owner-clicked resolver chat), and
 ``POST /restart`` (owner-confirmed self-restart through the same drained,
-supervisor-handled path as the normal Settings restart), and
-``GET``/``PUT /auto-update`` (the owner's automatic update schedule). Read failures are
+supervisor-handled path as the normal Settings restart),
+``GET``/``PUT /auto-update`` (the owner's automatic update schedule), and
+``GET``/``PUT /channel`` (the release channel this instance follows), and
+``GET /version`` with ``GET /version/diff`` (what the instance follows, the
+code it runs and its local changes, for Settings' Version rows). Read failures are
 explicit so Settings cannot mistake an unavailable update source for an
 up-to-date installation. Conflict resolution
 is a separate owner-clicked endpoint so applying an update never silently starts an agent turn.
@@ -24,7 +27,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -32,7 +35,7 @@ from starlette.background import BackgroundTask
 
 from app import (
   auth, deployment_control, launcher_side, models, platform_activation,
-  platform_auto_update, platform_update,
+  platform_auto_update, platform_update, platform_version,
 )
 from app.platform_auto_schedule import AutoUpdateSchedule
 from app.config import get_settings
@@ -66,6 +69,7 @@ _PLAN_ERROR_MESSAGES = {
   "finish_update_first": (
     "Another update is not finished yet. Finish it in Settings before starting a new one."
   ),
+  **platform_update.SOURCE_REFUSAL_MESSAGES,
   "update_plan_stale": (
     "Möbius changed since this preview. Refresh and review the update again."
   ),
@@ -99,6 +103,22 @@ _PLAN_ERROR_MESSAGES = {
   ),
   "platform_update_in_progress": (
     "Möbius is finishing another update task. Wait a moment, then review again."
+  ),
+  "channel_switch_update_in_progress": (
+    "An update is in progress. Finish or cancel it before changing the release channel."
+  ),
+  "channel_switch_replacement_in_progress": (
+    "A container replacement is queued or running. Wait for it to end before "
+    "changing the release channel."
+  ),
+  "release_record_failed": (
+    "The release this check found could not be recorded. Try the check again."
+  ),
+  "channel_switch_busy": (
+    "Möbius is busy with an update task. Wait a moment, then choose the channel again."
+  ),
+  "stable_channel_not_hosted": (
+    "Stable releases are not available on hosted Möbius yet."
   ),
 }
 
@@ -528,6 +548,84 @@ async def save_automatic_updates(
   it needs the same access as Apply."""
   await asyncio.to_thread(platform_auto_update.save_schedule, schedule)
   return await asyncio.to_thread(platform_auto_update.view)
+
+
+class ReleaseChannelChoice(BaseModel):
+  channel: Literal["main", "stable"]
+
+
+class ReleaseChannelOut(BaseModel):
+  # None: the saved choice cannot be read. Nothing is offered until the owner
+  # chooses again, which rewrites it.
+  channel: Literal["main", "stable"] | None
+
+
+@router.get("/channel")
+async def get_release_channel(
+  _: models.Owner = Depends(get_current_owner),
+) -> ReleaseChannelOut:
+  """The release channel this instance follows; Main unless the owner chose."""
+  return ReleaseChannelOut(
+    channel=await asyncio.to_thread(platform_update.followed_channel),
+  )
+
+
+@router.put("/channel", dependencies=[Depends(reject_cross_site)])
+async def choose_release_channel(
+  choice: ReleaseChannelChoice,
+  _: models.Owner = Depends(get_current_owner_for_full_access_control),
+) -> ReleaseChannelChoice:
+  """Record the channel. It decides which releases Möbius may install, so it
+  needs the same access as Apply. Nothing is installed or checked here: the
+  owner's next check, or the next scheduled run, follows the new channel."""
+  try:
+    await asyncio.to_thread(platform_update.set_release_channel, choice.channel)
+  except PlatformUpdateError as exc:
+    raise HTTPException(status_code=409, detail=_plan_error_detail(exc)) from exc
+  return choice
+
+
+@router.get("/version")
+async def get_platform_version(
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionView:
+  """The channel, the running version and the size of the local changes.
+  Fetch-free: it compares with the release the last check recorded."""
+  try:
+    return await asyncio.to_thread(platform_version.version_view)
+  except Exception as exc:
+    log.warning("platform version failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not read the running version. Try again.",
+    }) from exc
+
+
+@router.get("/version/diff")
+async def get_platform_version_diff(
+  head: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  comparison: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  tree: str = Query(pattern=r"^[0-9a-f]{40}$"),
+  _: str = Depends(authorize_current_owner_detached),
+) -> platform_version.VersionDiff:
+  """The local changes ``GET /version`` summarized, as a file list and one
+  bounded unified diff. Refused when the code moved since that summary,
+  uncommitted files included."""
+  try:
+    return await asyncio.to_thread(
+      platform_version.version_diff, head=head, comparison=comparison, tree=tree,
+    )
+  except platform_version.VersionSnapshotChanged as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "version_changed",
+      "message": "Möbius changed since these changes were read.",
+    }) from exc
+  except Exception as exc:
+    log.warning("platform version diff failed: %r", exc)
+    raise HTTPException(status_code=503, detail={
+      "code": "platform_version_unavailable",
+      "message": "Could not show the local changes. Try again.",
+    }) from exc
 
 
 class LauncherSideOut(BaseModel):

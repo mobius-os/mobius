@@ -20,6 +20,8 @@
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/variables-components.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/tailwind-utilities.css";
 @import "../node_modules/@openai/apps-sdk-ui/dist/es/styles/globals.css";
+@import "./components/ui/Menu.css";
+@import "./components/ui/Dialog.css";
 
 /* Tailwind v4 custom variant: lets us write `light:` utility
    prefixes that compile to `[data-theme="light"]` scoped rules.
@@ -98,6 +100,37 @@ body,
   :where(:root) {
     --font: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
     --mono: 'JetBrains Mono', 'JetBrains Mono Fallback', ui-monospace, 'SF Mono', Menlo, Consolas, 'Roboto Mono', 'Liberation Mono', monospace;
+  }
+}
+
+/* Shape and spacing tokens: the shared numbers a screen reads instead of
+   typing its own. They sit in the same weakest layer as the font, so a theme
+   or a project's own look changes them without a stronger selector.
+   Every reader also carries today's value as its fallback, so the shell looks
+   the same before and after a component starts reading one.
+
+   --m-radius-control  corner of a button, field or row action (8px)
+   --m-radius-card     corner of a card or panel (12px)
+   --m-control-h       height of a main control and a phone tap target (44px)
+   --m-pad-page        a page's edge padding (16px)
+   --m-gap             space between controls in a row (8px)
+   --m-icon            an icon in a control (20px)
+
+   Menus and dialogs have their own, read in ui/Menu.css and ui/Dialog.css:
+   --m-radius-menu, --m-radius-menu-row, --m-menu-fill, --m-menu-line,
+   --m-menu-shadow, --m-menu-blur, --m-radius-dialog, --m-radius-sheet,
+   --m-dialog-fill, --m-dialog-line, --m-dialog-shadow. A surface that differs
+   on purpose says so with --own-menu-* / --own-dialog-*, never by restyling.
+   (Plain --menu-* / --dialog-* / --radius-* / --spacing names belong to the
+   SDK and Tailwind, so ours always start with --m- or --own-.) */
+@layer mobius-defaults {
+  :where(:root) {
+    --m-radius-control: 8px;
+    --m-radius-card: 12px;
+    --m-control-h: 44px;
+    --m-pad-page: 16px;
+    --m-gap: 8px;
+    --m-icon: 20px;
   }
 }
 
@@ -345,17 +378,31 @@ input, textarea {
   font-size: inherit;
 }
 
-/* Accessibility: keyboard-only focus ring on text inputs. Forms across
-   the app (Setup, Login, Settings) remove the native
-   outline and only swap border-color — fine for mouse/touch focus,
-   but invisible to keyboard users on themes where the border color
-   is close to the background. :focus-visible only fires for keyboard
-   navigation (or screen-reader / programmatic focus), so the click
-   path stays unchanged. */
+/* Keep the original focus indication on typing surfaces. Unlike buttons,
+   text inputs can match :focus-visible even on a pointer press. */
 input:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* focusRings.js marks only focus that arrived without a ring. Override
+   component outlines (including ones painted on a wrapper or glyph), not
+   selection, press feedback or the browser's high-contrast indicators. */
+@media (forced-colors: none) {
+  [data-quiet-focus]:focus-visible,
+  .workspace__strip:has(.shell__tab-open[data-quiet-focus]:focus-visible),
+  .qcard__opt:has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
+  label:has(> input[data-quiet-focus]:focus-visible),
+  .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop {
+    outline-style: none !important;
+  }
+
+  /* Only these controls use a shadow instead of an outline for the ring. */
+  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back,
+      .queued__in-composer, .queued__action)[data-quiet-focus]:focus-visible {
+    box-shadow: none;
+  }
 }
 
 /* ── Visual refinements ──
@@ -365,6 +412,12 @@ textarea:focus-visible {
 
 :root {
   --ease-out-soft: cubic-bezier(0.16, 1, 0.3, 1);
+  /* Motion durations: micro for a press, hover, toggle or icon swap; ui for a
+     sheet, dialog, tab or expand; reveal for a first screen, once. New motion
+     reads these instead of typing a number. */
+  --m-dur-micro: 160ms;
+  --m-dur-ui: 320ms;
+  --m-dur-reveal: 700ms;
 }
 
 /* A card's action button, sized like the question block's Submit: drawn
@@ -456,11 +509,16 @@ textarea:focus-visible {
   --surface-rim-light: color-mix(in srgb, var(--text) 9%, transparent);
   --lift-edge: inset 0 1px 0 var(--surface-rim-light), inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.45);
+  /* The pigment of a lifted surface's soft exterior shadow. A shadow is
+     darker than the page: on a dark page a light pigment reads as a
+     white-grey glow, so dark mode casts black, like --lift above. */
+  --lift-shadow-tone: rgb(0 0 0);
 }
 [data-theme="light"] {
   --surface-rim: var(--surface-rim-light);
   --lift-edge: inset 0 0 0 1px var(--surface-rim);
   --lift: var(--lift-edge), 0 1px 2px rgb(0 0 0 / 0.08);
+  --lift-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
 }
 
 /* Your own message bubble: a raised --surface-2 bubble with --text, clearly

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { ExpandableImage, refreshedImageSrc } from './InlineContent.jsx'
 import ImageLightbox from './ImageLightbox.jsx'
-import ChatPanePortal from '../ChatPanePortal.jsx'
+import PanePortal from '../../ui/PanePortal.jsx'
 import { projectResolvedGalleryItems } from './imageGallery.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
@@ -247,7 +247,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
         <ChevronRight width={18} height={18} aria-hidden="true" />
       </button>
 
-      {viewerItem?.src && <ChatPanePortal anchorRef={railRef}>
+      {viewerItem?.src && <PanePortal>
         <ImageLightbox
           src={viewerItem.src}
           alt={viewerItem.alt}
@@ -256,7 +256,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
           onNavigate={showViewerItem}
           onClose={historyDismiss.close}
         />
-      </ChatPanePortal>}
+      </PanePortal>}
     </section>
   )
 }

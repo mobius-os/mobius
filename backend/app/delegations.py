@@ -28,6 +28,7 @@ from app import chat_writer
 from app import transcript_rows
 from app import auth, models, prompt_blocks
 from app.settled import run_settled
+from app.silent_chat_note import FIELD_RULES as NOTE_FIELD_RULES
 from app.silent_chat_note import INSTRUCTION as NOTE_INSTRUCTION
 from app.browser_access import BrowserLineage, require_live
 from app.continuations import (
@@ -186,11 +187,8 @@ class RunPolicy:
   def system_prompt(self) -> str:
     """The task framing plus how to keep this child chat's note."""
     return (
-      f"{self.task_prompt} Keep this child chat's note current, with one "
-      "concise save of what changed per substantive turn, so the work can be "
-      "picked up after an interruption: decisions, verified results and open "
-      "work in a few plain sentences, without commands, logs, counts or ids a "
-      f"successor does not need. {NOTE_INSTRUCTION}"
+      f"{self.task_prompt} Keep this child chat's note useful to whoever "
+      f"reads it later. {NOTE_INSTRUCTION} {NOTE_FIELD_RULES}"
     )
 
 

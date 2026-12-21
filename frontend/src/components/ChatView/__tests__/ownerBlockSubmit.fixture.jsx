@@ -9,12 +9,17 @@
 // (a running command), `longtool` (one whose label wraps), `compact` (a
 // compaction notice) and `text` (the reply's first words), so the turn's
 // first rows before its text can be read frame by frame.
-// `?provider=codex` opens a Codex chat. All content is invented.
-const json = (value, status = 200) => new Response(JSON.stringify(value), {
-  status, headers: { 'Content-Type': 'application/json' },
-})
+// `?provider=codex` opens a Codex chat. The answer's commit and the turn's end
+// publish in the server's recorded order (ownerFakeServer.js), and while the
+// turn runs a read returns its reply as saved so far, as the server persists
+// it. All content is invented.
+import { json, encode, eventStream, respond, respondStream, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
+
 const params = new URLSearchParams(location.search)
 const answerDelay = Number(params.get('delay') || 150)
+// `fail=1`: the first answers request fails (503) after its delay, so
+// nothing is sent and the block shows the answers again.
+let failNext = params.get('fail') === '1'
 const startDelay = Number(params.get('start') || 0)
 const script = (params.get('script') || '').split(',').filter(Boolean).map(step => {
   const [kind, at] = step.split('@')
@@ -63,12 +68,22 @@ let open = params.get('one') === '1' ? [publish]
 let running = false
 let finished = false
 let requestsVersion = 1
+// The server's block site: the latest finished reply.
+let blockRunId = 'a-ask'
 
+// The running reply as the server has saved it so far: its text once some
+// has streamed, never its end.
+const PARTIAL = 'Publishing the notes now with the title you chose. '
+const saved = () => (running && firstTextSent
+  ? [...messages, { role: 'assistant', id: 'a-answer', ts: answeredAt, blocks: [{ type: 'text', content: PARTIAL }] }]
+  : messages)
 const detail = () => ({
-  ...chats[0], messages, offset: 0, total: messages.length,
-  run_id: running ? 'a-answer' : null, run_status: running ? 'running' : null, runtime_revision: running ? 5 : finished ? 6 : 3,
+  ...chats[0], messages: saved(), offset: 0, total: saved().length,
+  // As the server reports it, an ended run keeps its id with its final status.
+  run_id: running || finished ? 'a-answer' : null, run_status: running ? 'running' : finished ? 'completed' : null,
+  runtime_revision: running ? 5 : finished ? 6 : 3,
   active_assistant_message_id: running ? 'a-answer' : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: 'a-ask',
+  waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion, running,
 })
 const runtime = () => {
@@ -77,7 +92,6 @@ const runtime = () => {
 }
 
 const nativeFetch = window.fetch.bind(window)
-const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
 // The started turn's stream as the server opens it: an empty snapshot of the
 // new reply, the end of catch-up, then the scripted events (by default
 // nothing: the agent is still starting).
@@ -95,48 +109,56 @@ const scriptEvents = {
 }
 const streamOpens = []
 let live = null
-let system = null
+const system = systemStream()
 let firstTextSent = false
+let answeredAt = 0
 window.compactReads = 0
-window.staleCompactReads = 0
-window.partialCompactReads = 0
-const quietStream = () => new Response(new ReadableStream({ start(controller) {
+// A reconnect catches up on what the turn has sent, as the server's
+// snapshot does; the script's later events go to whichever stream is open.
+const sent = []
+const quietStream = () => eventStream(controller => {
   live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: [], assistant_message_id: 'a-answer' }))
+  for (const event of sent) controller.enqueue(encode(event))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
-  // Once per turn: a reconnect does not replay the script.
+  // Once per turn: a reconnect does not restart the script.
   if (streamOpens.length) return
   streamOpens.push(Date.now())
   for (const { kind, at } of script) {
     setTimeout(() => {
       if (kind === 'text') firstTextSent = true
-      for (const event of scriptEvents[kind]()) controller.enqueue(encode(event))
+      for (const event of scriptEvents[kind]()) {
+        sent.push(event)
+        live?.enqueue(encode(event))
+      }
     }, at)
   }
-} }), { headers: { 'Content-Type': 'text/event-stream' } })
+})
 
+// The turn ends, in the server's order: its close saves the reply (the
+// streamed words, or `?canonicalWording=1` a corrected final wording) and
+// moves the block site to it, then done.
 window.endTurn = () => {
-  running = false
-  finished = true
-  chats[0].running = false
-  // One run end, as the backend projects it onto both the saved row and done.
   const endedAt = Date.now()
-  const saved = { role: 'assistant', id: 'a-answer', ts: endedAt - 1000,
-    run_ended_ts: endedAt, blocks: firstTextSent
-      ? [{ type: 'text', content: params.get('canonicalWording') === '1'
-        ? 'The canonical reply uses corrected wording.' : 'Publishing the notes now with the title you chose. ' }] : [] }
-  const persistDelay = Number(params.get('persistDelay') || 0)
-  if (persistDelay && params.get('stalePartial') === '1') {
-    const at = messages.length
-    messages.push({ role: 'assistant', id: 'a-answer', ts: saved.ts,
-      blocks: [{ type: 'text', content: 'Publishing' }] })
-    setTimeout(() => { messages[at] = saved }, persistDelay)
-  } else if (persistDelay) setTimeout(() => messages.push(saved), persistDelay)
-  else messages.push(saved)
-  live?.enqueue(encode({ type: 'done', run_ended_ts: endedAt }))
-  live?.close()
+  const final = { role: 'assistant', id: 'a-answer', ts: endedAt - 1000, run_ended_ts: endedAt, blocks: firstTextSent
+    ? [{ type: 'text', content: params.get('canonicalWording') === '1' ? 'The canonical reply uses corrected wording.' : PARTIAL }] : [] }
+  const stream = live
   live = null
-  setTimeout(() => system?.enqueue(encode({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: 'a-answer' })), 50)
+  return replayTurnEnd({
+    chatId: CHAT, runId: 'a-answer', endedAt, shows: false, show() {},
+    finish() {
+      messages.push(final)
+      blockRunId = 'a-answer'
+      requestsVersion += 1
+      running = false
+      finished = true
+      chats[0].running = false
+    },
+    projection: () => ({ requests: open, hidden: false, block_run_id: blockRunId, requests_version: requestsVersion }),
+    chat: event => stream?.enqueue(encode(event)),
+    system: system.send,
+    closeStream: () => stream?.close(),
+  })
 }
 
 window.fetch = async (input, options = {}) => {
@@ -145,67 +167,61 @@ window.fetch = async (input, options = {}) => {
   const method = (options.method || input?.method || 'GET').toUpperCase()
   const path = parsed.pathname
   if (path === `/api/chats/${CHAT}/input-requests/answers` && method === 'POST') {
-    const body = JSON.parse(options.body)
-    await new Promise(resolve => setTimeout(resolve, answerDelay))
-    const ids = new Set(body.answers.map(item => item.request_id))
-    const answers = body.answers.map(item => {
-      const request = open.find(entry => entry.id === item.request_id)
-      const labels = (item.selected || []).map(id => request.options.find(option => option.id === id)?.label)
-      return {
-        key: request.key, kind: request.kind, prompt: request.prompt,
-        ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, asking_run_id: request.asking_run_id,
-          options: request.options, ...(request.multiple ? { multiple: true } : {}) },
-      }
-    })
-    const unanswered = open.filter(entry => !ids.has(entry.id))
-      .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, asking_run_id: entry.asking_run_id,
-        options: entry.options, ...(entry.multiple ? { multiple: true } : {}) }))
-    const row = {
-      role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
-      ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: body.answer_site_run_id || 'a-ask',
-      ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
+    if (failNext) {
+      failNext = false
+      return respond(() => json({ detail: 'Möbius could not save those answers.' }, 503), answerDelay)
     }
-    messages.push(row)
-    open = open.filter(entry => !ids.has(entry.id))
-    requestsVersion += 1
-    running = true
-    return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
-      block_run_id: 'a-ask', requests_version: requestsVersion }, 202)
+    return respond(() => answer(JSON.parse(options.body)), answerDelay)
   }
-  // Every other response takes a little time, as it does over a real network.
-  await new Promise(resolve => setTimeout(resolve, 20))
-  if (running && path.startsWith(`/api/chats/${CHAT}`)) await new Promise(resolve => setTimeout(resolve, startDelay))
-  if (path === '/api/events/system') {
-    return new Response(new ReadableStream({ start(controller) {
-      system = controller
-      controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
-    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  // Every other response takes a little time, as it does over a real network;
+  // the started turn's own reads `?start` more.
+  const latency = 20 + (running && path.startsWith(`/api/chats/${CHAT}`) ? startDelay : 0)
+  if (path === `/api/chats/${CHAT}/stream`) return respondStream(() => (running ? quietStream() : new Response(null, { status: 204 })), latency)
+  return respond(() => serve(path, parsed), latency)
+}
+
+// The answers' commit: the saved row, the turn it starts, and what the server
+// publishes before its 202.
+async function answer(body) {
+  const ids = new Set(body.answers.map(item => item.request_id))
+  const answers = body.answers.map(item => {
+    const request = open.find(entry => entry.id === item.request_id)
+    const labels = (item.selected || []).map(id => request.options.find(option => option.id === id)?.label)
+    return {
+      key: request.key, kind: request.kind, prompt: request.prompt,
+      ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
+      asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, asking_run_id: request.asking_run_id,
+        options: request.options, ...(request.multiple ? { multiple: true } : {}) },
+    }
+  })
+  const unanswered = open.filter(entry => !ids.has(entry.id))
+    .map(entry => ({ id: entry.id, kind: entry.kind, prompt: entry.prompt, context: entry.context, asking_run_id: entry.asking_run_id,
+      options: entry.options, ...(entry.multiple ? { multiple: true } : {}) }))
+  const row = {
+    role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
+    ts: Date.now(), cid: body.cid, owner_answers: answers, owner_block_run_id: body.answer_site_run_id || blockRunId,
+    ...(unanswered.length ? { owner_unanswered: unanswered } : {}),
   }
+  messages.push(row)
+  open = open.filter(entry => !ids.has(entry.id))
+  requestsVersion += 1
+  running = true
+  answeredAt = Date.now()
+  await replayAnswerCommit({ chatId: CHAT, runId: 'a-answer', system: system.send,
+    projection: () => ({ requests: open }) })
+  return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
+    block_run_id: blockRunId, requests_version: requestsVersion }, 202)
+}
+
+function serve(path, parsed) {
+  if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, running })))
   if (path === `/api/chats/${CHAT}`) {
-    if (parsed.searchParams.get('compact') === '1') {
-      window.compactReads += 1
-      if (!messages.some(message => message.id === 'a-answer')) window.staleCompactReads += 1
-      if (messages.some(message => message.id === 'a-answer' && !message.run_ended_ts)) window.partialCompactReads += 1
-    }
+    if (parsed.searchParams.get('compact') === '1') window.compactReads += 1
     return json(detail())
   }
   if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
-  if (path === `/api/chats/${CHAT}/stream`) {
-    return running ? quietStream() : new Response(null, { status: 204 })
-  }
-  if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
-  if (/\/compact-progress$/.test(path)) return json({ progress: null })
-  if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
-  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
-  if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
-  if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
-  if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
-  if (path === '/api/owner/walkthrough') return json({ completed: true })
-  if (path === '/api/auth/providers/status') return json({ providers: [] })
-  if (path === '/api/models') return json({ providers: [], models: [] })
-  return json({})
+  return shellRead(path) || json({})
 }
 
 localStorage.setItem('token', 'fixture-token')
@@ -258,8 +274,30 @@ window.blockFrames = {
         streamText: document.body.textContent.includes('Publishing the notes now'),
         textSent: firstTextSent,
         sent: submit?.textContent?.trim() === 'Submitted',
-        heldCard: !!list?.querySelector('.owner-requests--held'),
+        // The block's card, or the record's that replaces it.
+        cardHeight: (liveCard || list?.querySelector('.owner-requests-record > .owner-requests'))
+          ? Math.round((liveCard || list.querySelector('.owner-requests-record > .owner-requests')).getBoundingClientRect().height) : null,
+        toneMarkDocTop: toneMark && scroller ? Math.round(toneMark.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop) : null,
+        toneMarkCount: [...document.querySelectorAll('.owner-requests-row--aside')]
+          .filter(node => node.textContent.includes('How formal should the release notes read?')).length,
+        arrow: !!document.querySelector('.chat__jump-latest'),
+        bottomGap: scroller ? Math.round(scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop) : null,
         toneVisible: !!document.querySelector('.owner-requests-row [data-request-id="r-tone"]'),
+        record: !!document.querySelector('.owner-requests-record [data-request-id="r-publish"]'),
+        publishState: document.querySelector('.owner-requests-row [data-request-id="r-publish"]')?.dataset.state || null,
+        publishOpacity: (() => {
+          const node = list?.querySelector(':is(.owner-requests-row, .owner-requests-record) [data-request-id="r-publish"]')
+          return node ? getComputedStyle(node).opacity : null
+        })(),
+        titleVisible: !!document.querySelector('.owner-requests-row [data-request-id="r-title"]'),
+        titleOnScreen: (() => {
+          const node = document.querySelector('.owner-requests-row [data-request-id="r-title"] textarea')
+          const box = node?.getBoundingClientRect()
+          const view = scroller?.getBoundingClientRect()
+          return !!box && !!view && box.top >= view.top && box.bottom <= view.bottom
+        })(),
+        titleFocused: !!document.activeElement?.closest?.('.owner-requests-row [data-request-id="r-title"]'),
+        error: list?.querySelector('.owner-requests-row .owner-requests__error')?.textContent || '',
         toneMark: [...document.querySelectorAll('.owner-requests-row--aside')]
           .some(node => node.textContent.includes('How formal should the release notes read?')),
         toneMarkAfterAnswer: !!toneMark && !!answered

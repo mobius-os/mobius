@@ -7,13 +7,13 @@ const finished = { role: 'assistant', id: 'reply', ts: 10, run_ended_ts: 20,
   blocks: [{ type: 'text', content: 'The complete answer.' }], content: 'The complete answer.' }
 const partial = { role: 'assistant', id: 'reply', ts: 10, blocks: [{ type: 'text', content: 'The' }] }
 const saved = { ...finished, ts: 11 }
-const handoff = () => beginFinishedReplyHandoff('chat', 'reply', [prior, finished], 'run-1')
+const handoff = () => beginFinishedReplyHandoff('reply', [prior, finished], 'run-1')
 const reconcile = (owner, serverMessages, mergedMessages = serverMessages, serverRunId = null) =>
-  reconcileFinishedReplyHandoff(owner, { chatId: 'chat', serverMessages, mergedMessages, serverRunId })
+  reconcileFinishedReplyHandoff(owner, { serverMessages, mergedMessages, serverRunId })
 
 test('only an explicitly promoted terminal reply begins a scoped handoff', () => {
-  assert.equal(beginFinishedReplyHandoff('chat', 'missing', [prior]), null)
-  assert.equal(beginFinishedReplyHandoff('chat', 'reply', [partial]), null)
+  assert.equal(beginFinishedReplyHandoff('missing', [prior]), null)
+  assert.equal(beginFinishedReplyHandoff('reply', [partial]), null)
   assert.equal(reconcile(null, [prior]).handoff, null)
   assert.equal(handoff().replyId, 'reply')
 })
@@ -59,9 +59,8 @@ test('a same-run terminal correction wins over different streamed wording on the
   assert.equal(earlier.messages[1].content, finished.content)
 })
 
-test('the handoff does not leak to a different chat or physical run', () => {
-  assert.deepEqual(reconcileFinishedReplyHandoff(handoff(), {
-    chatId: 'other', serverMessages: [], mergedMessages: [prior],
-  }).messages, [prior])
+// A handoff lives in one chat's view (ChatView is mounted per chat), so only
+// another physical run ends it.
+test('the handoff does not leak to a different physical run', () => {
   assert.deepEqual(reconcile(handoff(), [prior], [prior], 'run-2').messages, [prior])
 })

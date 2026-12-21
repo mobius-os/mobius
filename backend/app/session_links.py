@@ -20,6 +20,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
+from sqlalchemy import or_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
 from app import models
@@ -144,3 +146,57 @@ def record_session_link(
       if existing.last_seen_at is None or existing.last_seen_at < now:
         existing.last_seen_at = now
       db.commit()
+
+
+def forget_provider_history(db, chat: models.Chat) -> None:
+  """``chat``'s next turn inherits no provider history: it starts fresh,
+  reseeded from its own transcript.
+
+  This covers every way a top-level turn takes over provider history, so a
+  new way must be added here too:
+
+  * resuming the chat's current session (``Chat.session_id``);
+  * forking an earlier reply's session, for a branch made from this chat
+    later (``chat_branches.reply_fork``);
+  * an unstarted branch's deferred fork of its source chat's session
+    (``Chat.branch_origin["fork"]``, read by ``chat_branches.first_turn_fork``).
+
+  The chat's own sessions, those its links, its run records and its current
+  pointer name, are retired. Recording a link is best-effort, so a session
+  known only from a run or the pointer gets a link added already retired; a
+  concurrent sighting of the same session folds into it. A deferred fork
+  names another chat's session, so it is dropped from this chat instead of
+  retired for both; the branch keeps its copied transcript and its origin.
+  Runs in the caller's transaction.
+  """
+  origin = chat.branch_origin
+  if isinstance(origin, dict) and origin.get("fork"):
+    chat.branch_origin = {**origin, "fork": None}
+  now = now_naive_utc()
+  sessions: dict[str, str | None] = {}
+  if chat.session_id:
+    sessions[chat.session_id] = chat.provider
+  for session_id, provider in db.query(
+    models.ChatRun.provider_session_id, models.ChatRun.provider,
+  ).filter(
+    models.ChatRun.chat_id == chat.id, models.ChatRun.provider_session_id.isnot(None),
+  ):
+    sessions.setdefault(session_id, provider or chat.provider)
+  links = db.query(models.ChatSessionLink).filter(or_(
+    models.ChatSessionLink.chat_id == chat.id,
+    models.ChatSessionLink.session_id.in_(list(sessions)),
+  )).all()
+  for link in links:
+    if link.resume_retired_at is None:
+      link.resume_retired_at = now
+  linked = {link.session_id for link in links}
+  for session_id, provider in sessions.items():
+    if session_id in linked or not provider:
+      continue
+    db.execute(sqlite_insert(models.ChatSessionLink).values(
+      provider=provider, session_id=session_id, chat_id=chat.id,
+      first_seen_at=now, last_seen_at=now, resume_retired_at=now,
+    ).on_conflict_do_update(
+      index_elements=[models.ChatSessionLink.provider, models.ChatSessionLink.session_id],
+      set_={"resume_retired_at": now},
+    ))

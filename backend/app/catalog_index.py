@@ -57,6 +57,7 @@ CATALOG_SOURCES: list[dict] = [
 _MAX_SOURCES = 12
 _MAX_SKILLS_PER_SOURCE = 500
 _FETCH_CONCURRENCY = 8
+_refresh_lock = asyncio.Lock()
 _DESC_MAX_CHARS = 160
 
 # Same field shapes the installer accepts (routes/skills.py).
@@ -231,20 +232,27 @@ async def _scan_source(client: httpx.AsyncClient, source: dict) -> dict:
     log.warning("catalog-index: scanning %s failed: %s", repo, exc)
     return {"source": source, "skills": [], "error": _one_line(str(exc))}
 
-  dirs = sorted(
-    e["path"][: -len("/SKILL.md")]
-    for e in tree
-    if isinstance(e, dict)
-    and isinstance(e.get("path"), str)
-    and e["path"].endswith("/SKILL.md")
-  )[:_MAX_SKILLS_PER_SOURCE]
+  # Match the installer: a directory needs one unambiguous entry file.
+  # Preserve its spelling for the case-sensitive raw download.
+  entries: dict[str, str] = {}
+  for item in tree:
+    if not isinstance(item, dict) or item.get("type") != "blob":
+      continue
+    rel = item.get("path")
+    if not isinstance(rel, str):
+      continue
+    directory, _, filename = rel.rpartition("/")
+    if directory and filename.upper() == "SKILL.MD":
+      entries[directory] = "" if directory in entries else filename
+  dirs = sorted(d for d, filename in entries.items() if filename)[:_MAX_SKILLS_PER_SOURCE]
 
   sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
 
   async def one(rel_dir: str) -> dict:
     full_dir = f"{path}/{rel_dir}" if path else rel_dir
     name = rel_dir.rsplit("/", 1)[-1]
-    url = f"https://raw.githubusercontent.com/{repo}/{ref}/{full_dir}/SKILL.md"
+    raw_path = quote(f"{full_dir}/{entries[rel_dir]}", safe="/")
+    url = f"https://raw.githubusercontent.com/{repo}/{ref}/{raw_path}"
     try:
       async with sem:
         md = await install._http_get(client, url, max_bytes=SKILL_MAX_BYTES)
@@ -271,6 +279,13 @@ async def refresh(force: bool = False, sources: list[dict] | None = None) -> dic
   the freshness gate skipped the scan.
   """
   src_list = normalize_sources(sources) or normalize_sources(CATALOG_SOURCES)
+  # All source lists share one output file. Check freshness inside the lock
+  # so simultaneous opens share a scan and later source changes win.
+  async with _refresh_lock:
+    return await _refresh_index(src_list, force)
+
+
+async def _refresh_index(src_list: list[dict], force: bool) -> dict:
   fingerprint = source_fingerprint(src_list)
   target = index_path()
   if not force and is_fresh(target, fingerprint):

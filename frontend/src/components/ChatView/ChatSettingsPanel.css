@@ -146,22 +146,6 @@
   flex-shrink: 0;
 }
 
-/* Möbius shows its own colour logo wherever provider marks appear, as Claude
-   shows its brand orange; only OpenAI's mark is monochrome by brand. */
-.csp__mobius-logo {
-  display: block;
-  width: 23px;
-  height: 23px;
-  background: url('/moebius.png') center / contain no-repeat;
-}
-/* The model sheet's small icon boxes are sized for 15px glyphs; the logo takes
-   the same size there instead of overflowing them. */
-.model-sheet__group-icon .csp__mobius-logo,
-.model-trigger__icon .csp__mobius-logo {
-  width: 15px;
-  height: 15px;
-}
-
 /* Claude's own mark color (matches the composer's usage-gauge icon, which
    uses the same orange for Claude's hemisphere) instead of the theme-text
    tint; OpenAI's mark keeps the text colour and Möbius shows its colour logo. */
@@ -333,8 +317,9 @@
 }
 
 @media (max-width: 480px) {
+  /* Same 10px inset as the group labels below (Recently used). */
   .csp__heading {
-    padding: 2px 8px 4px;
+    padding: 2px 10px 4px;
   }
 
   .csp__usage-key {

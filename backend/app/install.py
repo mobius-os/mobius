@@ -62,7 +62,7 @@ from app import (
   private_shares,
   settled,
 )
-from app import app_consent, app_cron
+from app import app_consent, app_cron, cron_activation
 from app.build_admission import BuildLeaseUnavailable
 from app.app_capabilities import contract_and_digest, earlier_review_covers
 from app.app_compile_contract import RolldownStalled
@@ -3465,6 +3465,10 @@ def _sync_manifest_cron(
     _drop_app_cron(app_data_dir)
     (app_cron.schedule_state_dir(app.id) / "init-cron.sh").unlink(missing_ok=True)
     app_cron.clear_schedule_choice(app.id)
+    if not has_cron:
+      # A schedule registered again below keeps its activation when unchanged;
+      # only one that is really gone starts afresh if it returns.
+      cron_activation.clear_activation(app_cron.schedule_state_dir(app.id))
   active_cron_scaffold = app_cron.cron_scaffold(CRON_SCAFFOLD)
   if has_cron and active_cron_scaffold.exists():
     default = schedule["default"]

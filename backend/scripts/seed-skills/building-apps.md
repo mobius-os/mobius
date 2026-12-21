@@ -389,6 +389,16 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **A model provider (models in the picker for every chat and agent).**
+  `"model_provider"` declares one HTTPS provider, its vault key and its models;
+  the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
+  `"runtime_models": true` when the app learns of models while running (a
+  fine-tune that finished, a model the owner types in): it then adds or removes
+  them with `PATCH /api/auth/providers/app-<id>/runtime-models`
+  (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
+  (`{"models": [rows]}`), using its own token, without an update. Rows follow
+  the same rules as the manifest's `models`; the endpoint, key and
+  `default_model` stay the declared ones.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
@@ -1526,6 +1536,9 @@ useEffect(() => {
   app-defined group. Pair it with a scope-specific `persist` key when the app
   wants one remembered chat per domain object, such as one chat per workout
   session.
+- `picker: false` hides the normal model and effort controls. If the server
+  requires a fresh app model choice, the embedded chat offers only that
+  provider's models. The draft stays editable until the user sends it again.
 - **A chat's provider is create-only.** The helper's resume PATCH deliberately
   omits provider changes. Give each provider its own persist key (for example,
   `chat_codex.json` and `chat_claude.json`) and remount on selection rather than
@@ -1554,8 +1567,12 @@ useEffect(() => {
   same-app cron-attributed daily chat resolved from a `meta.json`), pass an explicit
   `chatId` and no `persist` — the helper just mounts it read-through.
   `GET /api/app-chats` lists this app's chats; each entry's `running` says a
-  turn is live and `awaiting_owner` says a question card is waiting, so a list
-  can show status without reading transcripts.
+  turn is live and `awaiting_owner` says the chat waits on its owner (a question
+  is open for them, including one the owner set aside with "Not now"), so a
+  list can show status without reading transcripts and a job can keep a chat
+  alive while it is asked. `needs_owner` says the owner is being asked right
+  now: false once they set the question aside. Show a "needs you" badge from
+  `needs_owner`; decide a chat's lifecycle from `awaiting_owner`.
 - Keep the chat as the interaction surface; it gives the user a persistent
   transcript, normal agent tooling, and follow-up questions in one place.
 
@@ -1869,8 +1886,18 @@ const reply = await fetch(`/api/apps/${appId}/badge`, {
   headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ count: unreadTotal, revision }),
 })
-// -> { count, revision, applied }: the stored badge and whether this report won
+// -> { count, revision, kind, applied }: the stored badge and whether this report won
 ```
+
+**Kind.** A count that is not unread items, such as updates waiting to be
+installed, sends `kind: 'updates'` with every report (a report without it is
+an unread count). The sidebar then announces it as "3 updates available"
+instead of "3 unread" and keeps the new-activity dot beside the pill, since
+the count says nothing about other new activity. The default `kind` is
+`'unread'`; any other value is refused with 422. A Möbius from before kinds
+ignores the field and shows the count as unread, and its answer has no
+`kind`, so an app can send `kind` without checking the version. A report's
+kind applies with its count: a stale report changes neither.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not

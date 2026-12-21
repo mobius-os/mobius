@@ -186,8 +186,13 @@ test('model and effort choices stay interactive while saves remain ordered', asy
   // Even a same-provider pick carries discovery's ownership. A cold server
   // catalog or stale picker must not turn a newer model into a split pair.
   expect(startedProviders.slice(0, 2)).toEqual([provider, provider])
-  expect(startedSettings[2].model).toBeUndefined()
+  // The effort save also commits the drafted model with its provider, so an
+  // earlier model pick whose PATCH failed is saved by a later effort pick.
+  // It must carry the newest pick, never the older model held in flight.
+  expect(startedProviders[2]).toBe(provider)
+  expect(startedSettings[2].model).toBe(modelIds[1])
   expect(startedSettings[2].effort).toBeTruthy()
+  expect(startedSettings[2].effort_by_provider?.[provider]).toBe(startedSettings[2].effort)
   await expect(second).toHaveAttribute('aria-pressed', 'true')
   await expect(alternateEffort).toHaveAttribute('aria-checked', 'true')
 })

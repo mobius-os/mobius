@@ -5,13 +5,15 @@
 // with no message of the owner's, announced on the system stream as the
 // server does), `text`, `ask` (the run adds a second request), `revise` (it
 // rewords the open one), `withdraw` (it withdraws it) and `end` (its reply is
-// saved, then done). `?running=1` opens the chat with such a turn already
+// saved, then done), `stopped()` (after the owner's Stop: the run's close,
+// which the dying runner writes some time after the stop answered).
+// `?running=1` opens the chat with such a turn already
 // writing (a reload mid-turn), `?ended=<n>` after n of them. `window.blockFrames` records, every frame, the
 // live block (which DOM node, its top, what it draws) and any folded line.
-// All content is invented.
-const json = (value, status = 200) => new Response(JSON.stringify(value), {
-  status, headers: { 'Content-Type': 'application/json' },
-})
+// Turn ends and answers publish in the server's recorded order
+// (ownerFakeServer.js). All content is invented.
+import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd, replayAnswerCommit } from './ownerFakeServer.js'
+
 const params = new URLSearchParams(location.search)
 const CHAT = 'quiet'
 const mixed = params.get('mixed') === '1'
@@ -77,33 +79,54 @@ let reply = ''
 let tools = []
 let turns = 0
 let startedAt = 0
+// Stop answered: the runner is gone from memory, but its run row stays
+// open until the runner's own teardown closes it (`window.turn.stopped()`),
+// as the server's Stop leaves it for a runner that was still working.
+let stopping = false
+window.stopCalls = 0
+// `window.holdFinalStopRead = true` holds back the response of the last of
+// Stop's confirmation reads (they start over about five seconds; the last
+// one starts after four) until `window.releaseFinalStopRead()`, as a slow
+// network does: the response says what the runtime read when it was made.
+let stoppedAt = 0
+const FINAL_STOP_READ_AFTER_MS = 4000
 
 const nativeFetch = window.fetch.bind(window)
-const encode = event => new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
-let system = null
-const announce = event => system?.enqueue(encode(event))
+const system = systemStream()
+const announce = system.send
 let live = null
 const send = event => live?.enqueue(encode({ assistant_message_id: runId, ...event }))
 const items = () => [...(reply ? [{ type: 'text', content: reply, text_item_id: `t-${runId}` }] : []),
   ...tools.map(tool => ({ ...tool, input: JSON.parse(tool.input) }))]
-const runStream = () => new Response(new ReadableStream({ start(controller) {
+const runStream = () => eventStream(controller => {
   live = controller
   controller.enqueue(encode({ type: 'stream_snapshot', items: items(), assistant_message_id: runId }))
   controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
-} }), { headers: { 'Content-Type': 'text/event-stream' } })
+})
 
+// `?goal=1`: the chat carries an active Goal, as a Goal chat does through its turns.
+const goal = { id: 'goal-notes', revision: 1, objective: 'Publish the release notes', status: 'active',
+  resumable: false, handoff: { kind: 'automatic', reason: 'helpers' }, plan: null }
+
+// While a stopped run's row is still open, a read returns its reply as saved
+// so far, as the server persists it.
+const shownMessages = () => (stopping
+  ? [...messages, { role: 'assistant', id: runId, ts: startedAt, blocks: reply ? [{ type: 'text', content: reply }] : [] }]
+  : messages)
 const detail = () => ({
-  ...chats[0], running, messages: params.get('detached') === '1' ? messages.slice(0, 10) : messages,
-  offset: 0, total: messages.length,
+  ...chats[0], running, messages: params.get('detached') === '1' ? messages.slice(0, 10) : shownMessages(),
+  offset: 0, total: shownMessages().length,
   run_id: running ? runId : null, run_status: running ? 'running' : null,
   runtime_revision: 10 + turns * 2 + (running ? 0 : 1),
-  active_assistant_message_id: running ? runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+  active_assistant_message_id: running ? runId : null, goal: params.get('goal') === '1' ? goal : null, handoff: null, pending_messages: [], pending_question_id: null,
   waits: [], background_helpers: [], owner_requests: open, owner_block_run_id: blockRunId,
   owner_requests_version: requestsVersion,
 })
+// The runtime read's `running` is the runner in memory; `run_status` is the
+// run row's (the chat detail's `running` counts the open row too).
 const runtime = () => {
   const { messages: _messages, offset: _offset, total: _total, ...rest } = detail()
-  return rest
+  return { ...rest, running: running && !stopping }
 }
 // `?owner=1`: the drawer row carries the owner signal, as the server derives
 // it: an open request shown and not muted, while no turn runs.
@@ -168,41 +191,52 @@ window.turn = {
     tool({ op: 'withdraw', key: 'tone', reason: 'The helper found the house style.' }, 'withdrawn')
     changed()
   },
-  // The run ends: its reply is saved, then the stream says done and closes.
-  // `finishedFirst`: the system stream's run-finished signal reaches this tab
-  // before the chat stream's done, as it can over two connections; `doneAfter`
-  // (ms) lets this tab's detail read finish before done arrives.
-  end({ finishedFirst = false, doneAfter = 0 } = {}) {
-    const endedAt = Date.now()
-    const savedReply = { role: 'assistant', id: runId, ts: Math.max(endedAt - 1000, startedAt), run_ended_ts: endedAt, blocks: [
-      ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] }
-    if (params.get('delayedEnd') === '1') setTimeout(() => messages.push(savedReply), 1000)
-    else messages.push(savedReply)
-    if (pendingOpen) {
-      open = pendingOpen
-      pendingOpen = null
-      blockRunId = runId
-      requestsVersion += 1
-      changed()
-    }
+  // The stopped run's close: its partial reply saved, the block site moved
+  // to it (a bump), then the run's end on the system stream. `saved` is the
+  // reply the close persists, when it differs from what the stream showed.
+  stopped(saved = reply) {
+    messages.push({ role: 'assistant', id: runId, ts: Math.max(Date.now() - 1000, startedAt), run_ended_ts: Date.now(),
+      blocks: saved ? [{ type: 'text', content: saved }] : [] })
+    blockRunId = runId
+    requestsVersion += 1
     running = false
-    announceOwner()
+    stopping = false
     chats[0].running = false
     chats[0].updated_at = new Date().toISOString()
-    const endedRun = runId
-    const finished = () => announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: endedRun })
-    if (finishedFirst) finished()
+    announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: runId })
+  },
+  // The run ends, in the server's order: the show step publishes what is
+  // new, then the run's close saves its reply and moves the block site to
+  // it, then done; the stream's last text comes first.
+  end() {
+    const endedAt = Date.now()
+    const ended = runId
+    const savedReply = { role: 'assistant', id: ended, ts: Math.max(endedAt - 1000, startedAt), run_ended_ts: endedAt, blocks: [
+      ...(reply ? [{ type: 'text', content: reply }] : []), ...tools] }
     const stream = live
-    const done = () => {
-      const emit = event => stream?.enqueue(encode({ assistant_message_id: savedReply.id, ...event }))
-      if (savedReply.blocks[0]?.type === 'text') emit({ type: 'text_final', content: savedReply.blocks[0].content, text_item_id: `t-${savedReply.id}` })
-      emit({ type: 'done', run_ended_ts: endedAt })
-      stream?.close()
-      if (!finishedFirst) finished()
-    }
     live = null
-    if (doneAfter) setTimeout(done, doneAfter)
-    else done()
+    const emit = event => stream?.enqueue(encode({ assistant_message_id: ended, ...event }))
+    if (reply) emit({ type: 'text_final', content: reply, text_item_id: `t-${ended}` })
+    return replayTurnEnd({
+      chatId: CHAT, runId: ended, endedAt, shows: !!pendingOpen,
+      show() {
+        open = pendingOpen
+        pendingOpen = null
+        requestsVersion += 1
+      },
+      finish() {
+        messages.push(savedReply)
+        blockRunId = ended
+        requestsVersion += 1
+        running = false
+        chats[0].running = false
+        chats[0].updated_at = new Date().toISOString()
+      },
+      projection: () => ({ requests: open, hidden: false, block_run_id: blockRunId, requests_version: requestsVersion }),
+      chat: emit,
+      system: event => (event.type === 'chat_owner_input_changed' && !ownerSignal ? null : announce(event)),
+      closeStream: () => stream?.close(),
+    })
   },
 }
 // `?ended=<n>`: n such turns already ran (a reload, or another tab, after them).
@@ -210,6 +244,21 @@ for (let i = 0; i < Number(params.get('ended') || 0); i += 1) {
   turns += 1
   messages.push({ role: 'assistant', id: `helper-activity-${turns}`, ts: now - 300000 + i * 1000, run_ended_ts: now - 299000 + i * 1000,
     blocks: [{ type: 'text', content: `Helper ${turns} reported: every link resolves.` }] })
+  blockRunId = `helper-activity-${turns}`
+}
+// `?parked=1`: a later run parked on a limit after saving part of its reply.
+// A parked reply never grows (a resume is a new run), so the park moved the
+// server's block site to it.
+if (params.get('parked') === '1') {
+  messages.push({ role: 'user', id: 'u-parked', cid: 'c-parked', ts: now - 200000, content: 'Check the screenshots too.' },
+    { role: 'assistant', id: 'run-parked', ts: now - 199000, blocks: [{ type: 'text', content: 'Parked partway through the screenshots.' }] })
+  blockRunId = 'run-parked'
+}
+// `?failedStart=1`: the owner's next message started a run that failed before
+// it saved any reply; its close is the block site all the same.
+if (params.get('failedStart') === '1') {
+  messages.push({ role: 'user', id: 'u-failed', cid: 'c-failed', ts: now - 200000, content: 'Also add the migration notes.' })
+  blockRunId = 'run-failed'
 }
 if (params.get('persist') === '1') {
   const saved = JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')
@@ -230,9 +279,11 @@ if (params.get('running') === '1') {
 window.fetch = async (input, options = {}) => {
   const parsed = new URL(String(input?.url || input), location.href)
   if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
-  const path = parsed.pathname
   // Every response takes a little time, as it does over a real network.
-  await new Promise(resolve => setTimeout(resolve, 20))
+  return respond(() => serve(parsed.pathname, options))
+}
+
+async function serve(path, options) {
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)
@@ -243,7 +294,7 @@ window.fetch = async (input, options = {}) => {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',
@@ -259,6 +310,8 @@ window.fetch = async (input, options = {}) => {
     turns += 1
     chats[0].running = true
     if (params.get('persist') === '1') localStorage.setItem('quiet-fixture-state', JSON.stringify({ messages, open, requestsVersion, blockRunId, turns }))
+    await replayAnswerCommit({ chatId: CHAT, runId, projection: () => ({ requests: open }),
+      system: event => (event.type === 'chat_owner_input_changed' && !ownerSignal ? null : announce(event)) })
     return json({ status: 'started', answer_turn: 'new', message: row, requests: open,
       block_run_id: blockRunId, requests_version: requestsVersion }, 202)
   }
@@ -274,31 +327,39 @@ window.fetch = async (input, options = {}) => {
     announceOwner()
     return json({ requests: open, block_run_id: blockRunId, requests_version: requestsVersion })
   }
-  if (path === '/api/events/system') {
-    return new Response(new ReadableStream({ start(controller) {
-      system = controller
-      controller.enqueue(encode({ type: 'system_stream_open', subscriptionId: 'sub-1' }))
-    } }), { headers: { 'Content-Type': 'text/event-stream' } })
+  if (path === '/api/chat/stop' && (options.method || '').toUpperCase() === 'POST') {
+    // The runner stops; Stop ends its stream and announces the run's end
+    // at once (the server's _finalize_broadcast_if_running), though the run
+    // row closes later.
+    window.stopCalls += 1
+    if (running) {
+      stopping = true
+      stoppedAt = Date.now()
+      live?.enqueue(encode({ assistant_message_id: runId, type: 'done', cost_usd: 0 }))
+      live?.close()
+      live = null
+      announce({ type: 'chat_run_finished', chatId: CHAT, chat_id: CHAT, run_id: runId })
+    }
+    return json({ stopped: true })
   }
+  if (path === '/api/events/system') return system.open()
   if (path === '/api/chats') return json(chats.map(chat => ({ ...chat, ...(ownerSignal && chat.id === CHAT ? { owner_input_kind: ownerKind() } : {}) })))
   if (path === '/api/chats/other') return json({ ...chats[1], messages: [], offset: 0, total: 0,
     pending_messages: [], owner_requests: [], owner_requests_version: 0, running: false })
   if (path === '/api/chats/other/runtime') return json({ ...chats[1], pending_messages: [],
     owner_requests: [], owner_requests_version: 0, running: false })
   if (path === `/api/chats/${CHAT}`) return json(detail())
-  if (path === `/api/chats/${CHAT}/runtime`) return json(runtime())
-  if (path === `/api/chats/${CHAT}/stream`) return running ? runStream() : new Response(null, { status: 204 })
-  if (/\/activity$/.test(path)) return json({ events: [], next_before: null })
-  if (/\/compact-progress$/.test(path)) return json({ progress: null })
-  if (path.startsWith('/api/apps/chat-artifacts/')) return json([])
-  if (['/api/apps/', '/api/projects', '/api/projects/templates', '/api/shared-apps'].includes(path)) return json([])
-  if (path === '/api/notifications/unread-count' || path === '/api/notifications/new-count') return json({ count: 0 })
-  if (path === '/api/version') return json({ version: 'test', serving_source: 'platform', frontend_source: 'platform' })
-  if (path === '/api/ready') return json({ ready: true, boot_id: 'boot-1' })
-  if (path === '/api/owner/walkthrough') return json({ completed: true })
-  if (path === '/api/auth/providers/status') return json({ providers: [] })
-  if (path === '/api/models') return json({ providers: [], models: [] })
-  return json({})
+  if (path === `/api/chats/${CHAT}/runtime`) {
+    const answer = json(runtime())
+    if (window.holdFinalStopRead && stopping && Date.now() - stoppedAt > FINAL_STOP_READ_AFTER_MS) {
+      window.holdFinalStopRead = false
+      window.finalStopReadHeld = true
+      await new Promise(release => { window.releaseFinalStopRead = release })
+    }
+    return answer
+  }
+  if (path === `/api/chats/${CHAT}/stream`) return running && !stopping ? runStream() : new Response(null, { status: 204 })
+  return shellRead(path) || json({})
 }
 
 localStorage.setItem('token', 'fixture-token')

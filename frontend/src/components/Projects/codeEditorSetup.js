@@ -69,8 +69,13 @@ const theme = EditorView.theme({
  * `languageFor(ext)` resolves a file extension's language support
  * (codeEditorLanguages.js).
  */
-export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange, onSave, onUpdate, languageFor, lineBreak = 'lf' }) {
+export function createCodeEditor({ parent, doc, ext, label, spellCheck, wrap = false, onChange, onSave, onUpdate, languageFor, lineBreak = 'lf' }) {
   const language = new Compartment()
+  // Long lines wrap (CodeEditor.jsx decides when); the choice outlives a
+  // fresh start from new text, which builds a new state.
+  const wrapping = new Compartment()
+  let wrapped = wrap
+  const wrapExtension = () => wrapping.of(wrapped ? EditorView.lineWrapping : [])
   // Co-editing adds CodeMirror's collaboration extension here (liveDocument.js).
   const live = new Compartment()
   let applyingOutside = false
@@ -98,7 +103,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
     live.of([]),
     peerCursors,
   ]
-  const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, separator()], ...more })
+  const stateFor = (text, more = {}) => EditorState.create({ doc: toEditorText(text, style), extensions: [...extensions, wrapExtension(), separator()], ...more })
   const view = new EditorView({ parent, state: stateFor(doc) })
   const setLanguage = async nextExt => {
     currentExt = nextExt
@@ -110,6 +115,11 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
   return {
     view,
     setLanguage,
+    setWrap(next) {
+      if (next === wrapped) return
+      wrapped = next
+      view.dispatch({ effects: wrapping.reconfigure(next ? EditorView.lineWrapping : []) })
+    },
     // Replace the text when it changed outside the editor (reload, merge,
     // another tab), without echoing the change back as an edit.
     setDoc(next) {
@@ -153,7 +163,7 @@ export function createCodeEditor({ parent, doc, ext, label, spellCheck, onChange
       replace(text, extension, nextStyle) {
         if (nextStyle) style = nextStyle
         const anchor = Math.min(view.state.selection.main.head, text.length)
-        view.setState(EditorState.create({ doc: text, extensions: [...extensions, separator()], selection: { anchor } }))
+        view.setState(EditorState.create({ doc: text, extensions: [...extensions, wrapExtension(), separator()], selection: { anchor } }))
         emit(text)
         view.dispatch({ effects: live.reconfigure(extension) })
         void setLanguage(currentExt)

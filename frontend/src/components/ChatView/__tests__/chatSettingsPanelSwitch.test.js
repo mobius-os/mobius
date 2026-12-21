@@ -31,10 +31,13 @@ const request = {
   switchId: 'switch-1',
 }
 
-function render(providerSwitchState, { prefs = { hidden_ids: [] }, prefsReadFailed = false } = {}) {
+function render(providerSwitchState, {
+  prefs = { hidden_ids: [] }, prefsReadFailed = false, provider = 'claude',
+  effective = { model: 'claude-x', effort: 'high' }, catalog = registry,
+} = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   try {
-    client.setQueryData(modelQueries.registry.key, registry)
+    client.setQueryData(modelQueries.registry.key, catalog)
     if (prefs) client.setQueryData(modelQueries.prefs.key, prefs)
     if (prefsReadFailed) {
       // The latest read failed: React Query keeps any last-known list beside
@@ -47,8 +50,8 @@ function render(providerSwitchState, { prefs = { hidden_ids: [] }, prefsReadFail
     return renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(ChatSettingsPanel, {
         chatId: 'chat-1',
-        provider: 'claude',
-        effective: { model: 'claude-x', effort: 'high' },
+        provider,
+        effective,
         hasAssistantTurns: true,
         settingsSaveTailRef: { current: Promise.resolve() },
         providerSwitchState,
@@ -58,9 +61,9 @@ function render(providerSwitchState, { prefs = { hidden_ids: [] }, prefsReadFail
   }
 }
 
-test('confirming a provider switch says the chat continues from its digest and recent messages', () => {
+test('confirming a provider switch says the chat continues from its recent messages and journal', () => {
   const html = render({ status: 'confirming', request, error: '', result: null })
-  assert.match(html, /OpenAI Codex continues from this chat&#x27;s saved digest and recent messages\./)
+  assert.match(html, /OpenAI Codex continues from this chat&#x27;s recent messages and saved journal\./)
   assert.match(html, /title="Switch this chat to this provider"/)
   assert.match(html, />Switch provider</)
   assert.doesNotMatch(html, /prepare|Prepar|running summary/)
@@ -89,4 +92,18 @@ test('a preference set never read still offers every model when the read fails',
   const html = render(null, { prefs: null, prefsReadFailed: true })
   assert.match(html, /Claude X/)
   assert.match(html, /GPT-X/)
+})
+
+test('the picker only marks a saved app model selected on its own installation', () => {
+  const provider = 'app-7'
+  const catalog = { providers: { [provider]: [
+    { id: 'base', label: 'Base', model_installation: 'current' },
+  ] } }
+  for (const installation of ['original', undefined, 'current']) {
+    const html = render(null, {
+      provider, catalog, effective: { model: 'base', model_installation: installation },
+    })
+    assert.match(html, />Base</)
+    assert.equal(html.includes('aria-pressed="true"'), installation === 'current')
+  }
 })

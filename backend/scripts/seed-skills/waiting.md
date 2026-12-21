@@ -140,8 +140,10 @@ through stdout: the silent-unmet/error contract below remains unchanged.
   It runs from `/data` as the backend
   user with the same `gh` auth you have, but it does not inherit the live
   turn's short-lived `AGENT_TOKEN`, `API_BASE_URL`, or other process-local
-  environment. Do not query the live application database directly; use the
-  stable owning interface or a purpose-built read-only API instead.
+  environment, so `mapi` and any other authenticated Möbius API call fail
+  inside a check. Check with `gh`, `git`, a public URL or a read-only local
+  file instead, or use a timer and inspect with `mapi` when the chat wakes.
+  Do not query the live application database directly.
 - `interval_secs` / `--interval` (default 300, min 60): match it to how fast
   the state actually changes; something that takes ten minutes does not need
   a check every minute.
