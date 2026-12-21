@@ -323,8 +323,9 @@ def _build_app_context(
         "with others' edits when needed, and their changes are brought into files "
         "you have not changed; a note after the tool call says what moved. "
         "Your copy starts with only the files the project shares: install "
-        "dependencies and build what you need there. Dependencies, build output, "
-        ".env and other files the project does not share stay in your copy only. "
+        "dependencies and build what you need there. Dependencies, .env, files the "
+        "project's .gitignore leaves out and other files the project does not "
+        "share stay in your copy only. "
         "Every agent on this project, whoever's it is, is in your agent "
         "coordination list (each with whose it is): before larger changes, "
         "check who is working on what and leave a short note to avoid "
@@ -338,7 +339,7 @@ def _build_app_context(
     # owner's personal-Memory rules.
     from app import project_guest_chats, project_knowledge
     knowledge_block = project_knowledge.agent_block(
-      project_knowledge.read(data_root, project.id, project.project_type, project_root),
+      project_knowledge.read(data_root, project, project_root),
       root=canonical_root,
       for_owner=project_guest_chats.member_of(db, chat.id) is None,
     )

@@ -68,7 +68,8 @@ async def tick(session_factory) -> None:
     if slot is None:
       await _catch_up_finished(state)
       return
-    await asyncio.to_thread(claim_slot, slot)
+    if not await asyncio.to_thread(claim_slot, slot, state):
+      return  # A save or another tick won the race. Re-evaluate next minute.
     result = await run_update(session_factory, state["schedule"], state.get("owed_restart"))
   await _settle(session_factory, state, result)
 
@@ -82,8 +83,9 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
     res = result
-    if (res.pending and res.pending["stage"] in ("restart", "agent")
-        and not state["schedule"].enabled):
+    if (res.pending and not state["schedule"].enabled
+        and (res.pending["stage"] in ("restart", "agent")
+             or (res.pending["stage"] == "restarting" and not was_restarting))):
       # The owner turned the schedule off during the run: hand the waiting
       # step back, so Settings' own Restart and Finish controls take over.
       res = RunResult("turned_off", res.pending["target_sha"], res.pending["chat_id"])
@@ -198,18 +200,26 @@ def _owes_restart(status: dict, owed_restart: str | None) -> bool:
 
 
 async def _finish_prepared(
-  session_factory, schedule: AutoUpdateSchedule, unfinished: dict, chat_id: str | None = None,
+  session_factory, schedule: AutoUpdateSchedule, unfinished: dict, pending: PendingStep | None = None,
 ) -> RunResult:
   """An update already prepared (by an update agent, or before a postponed
   restart) is finished instead of skipped: its restart when quiet, or its
   container replacement."""
   target = unfinished["target_sha"]
+  chat_id = pending["chat_id"] if pending else None
   if unfinished["action"] == "restart":
     return RunResult(None, pending=pending_step("restart", target, chat_id))
-  release, digest = await _release_target()
-  preview = await asyncio.to_thread(
-    platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
-  )
+  try:
+    release, digest = await _release_target()
+    preview = await asyncio.to_thread(
+      platform_update.platform_update_preview, target_sha=release or target, image_digest=digest,
+    )
+  except (platform_update.PlatformUpdateError, deployment_control.DeploymentControlError) as exc:
+    if pending is None:
+      raise  # A fresh run reports the failure through run_update.
+    # Retry only these reads, never a rebuild request with an uncertain result.
+    log.warning("automatic update could not review the prepared release: %s", exc)
+    return _until_limit(pending)
   if preview["target_sha"] != target or "image_rebuild" not in preview["activation"]["required_actions"]:
     return RunResult("container_ready", target, chat_id)
   return await _hand_container(session_factory, schedule, _plan(preview), chat_id)
@@ -241,6 +251,10 @@ async def _hand_overlap(session_factory, schedule, plan: dict, *, park: bool) ->
       db, agent=None, automatic=True,
     )
   chat_id = chat["chat_id"]
+  # Returning a bound chat starts no new turn. Only a fresh chat needs
+  # confirmation that its first turn actually started.
+  if chat["created"] and not chat["started"]:
+    return RunResult("needs_help", target, chat_id)
   return RunResult("agent_fixing", target, chat_id, pending=pending_step("agent", target, chat_id))
 
 
@@ -328,7 +342,12 @@ def _ended(pending: PendingStep, status: dict) -> RunResult:
 
 async def _await_quiet(session_factory, schedule, pending: PendingStep, status: dict) -> RunResult:
   target, chat_id = pending["target_sha"], pending["chat_id"]
-  if not status["needs_restart"] and status["unfinished_update"] is None:
+  unfinished = status["unfinished_update"]
+  if unfinished is not None:
+    if (unfinished["stage"] != "finish" or unfinished["action"] != "restart"
+        or unfinished["target_sha"] != target):
+      return RunResult("needs_help", target, chat_id)
+  elif not status["needs_restart"] or status["installed_release_sha"] != target:
     return _ended(pending, status)
   with session_factory() as db:
     busy = bool(running_chat_ids(db))
@@ -349,7 +368,9 @@ async def _await_agent(session_factory, schedule, pending: PendingStep, status: 
   target, chat_id = pending["target_sha"], pending["chat_id"]
   unfinished = status["unfinished_update"]
   if unfinished and unfinished["stage"] == "finish":
-    return await _finish_prepared(session_factory, schedule, unfinished, chat_id)
+    if unfinished["target_sha"] != target:
+      return RunResult("needs_help", target, chat_id)
+    return await _finish_prepared(session_factory, schedule, unfinished, pending)
   if unfinished or status["state"] == "conflict":
     return _until_limit(pending)
   if status["needs_restart"] and status["installed_release_sha"] == target:

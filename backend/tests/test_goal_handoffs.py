@@ -2,6 +2,9 @@
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from app import models
 from app.chat_handoffs import goal_handoffs
@@ -145,3 +148,44 @@ def test_owed_claim_result_remains_a_handoff_until_receipt(db, chat, monkeypatch
   assert _goal_handoff(db, run, goal) == {"kind": "automatic", "reason": "dependency"}
   row["delivery_pending"] = False
   assert not goal_handoffs(db, goal).prevents_settlement
+
+
+_DEPENDENCY = {
+  "id": "follow-closed", "target_kind": "claim_acquisition", "condition": "Host repair",
+  "source_chat_id": "source-chat", "source_chat_title": "Watch platform update",
+  "automatic": True, "delivery_pending": False, "resume_blocker": None, "outcome": None,
+}
+
+
+@pytest.mark.parametrize("status,hold", [
+  ("open", None), ("completed", None), ("cancelled", None), ("cannot_complete", None),
+  ("dismissed", None), ("stopped", {"cause": "stop", "actor": "owner"}),
+  ("stopped", {"cause": "stop", "actor": "agent"}),
+  ("stopped", {"cause": "deferred", "actor": "agent", "reason": "Later"}),
+])
+def test_only_an_open_goal_reads_native_handoffs_and_presentation_is_unchanged(
+  db, chat, monkeypatch, status, hold,
+):
+  """A closed or held Goal presents only its dependencies, never native progress."""
+  from app import chat_handoffs, goal_dependencies
+  from app.goal_plans import serialize_goal
+  run, goal = _run(db, chat, f"presented-{status}", f"presented-goal-{status}")
+  goal.status = status
+  if hold is not None:
+    goal.hold_json = {"source_id": "stop", "run_id": run.id, "actor_id": None,
+      "at": datetime.now(UTC).isoformat(), **hold}
+  # Native progress this Goal owns: a saved card on its own latest attempt.
+  db.get(models.Chat, chat.id).pending_question_id = "card"
+  db.commit()
+  monkeypatch.setattr(goal_dependencies, "goal_dependency_handoffs",
+    lambda _db, _goal, *, include_foreign_context: [dict(_DEPENDENCY)])
+  full = goal_handoffs(db, goal)
+  expected_handoff = _goal_handoff(db, run, goal, native=full)
+  native = Mock(wraps=chat_handoffs.native_goal_handoffs)
+  monkeypatch.setattr(chat_handoffs, "native_goal_handoffs", native)
+
+  presentation = serialize_goal(db, run, goal)
+
+  assert native.call_count == (1 if status == "open" else 0)
+  assert presentation["handoff"] == expected_handoff
+  assert presentation["dependencies"] == [item.view() for item in full.dependencies]

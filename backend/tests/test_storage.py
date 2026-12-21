@@ -579,6 +579,28 @@ def test_list_skips_symlinks_and_unsafe_names(client, auth, owner_token):
   assert names == {"ok.json"}
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_list_directory_io_failure_is_not_an_empty_snapshot(
+  client, auth, owner_token, monkeypatch, shared,
+):
+  app_id = _make_app(client, owner_token)
+  scope = "shared" if shared else f"apps/{app_id}"
+  listing = "shared-list" if shared else f"apps-list/{app_id}"
+  path = f"/api/storage/{listing}/reports"
+  client.put(f"/api/storage/{scope}/reports/doc.json", json={"n": 1}, headers=auth)
+  assert client.get(path, headers=auth).json()["entries"][0]["name"] == "doc.json"
+
+  scandir = storage_routes.os.scandir
+
+  def fail_scan(directory):
+    if isinstance(directory, Path) and directory.name == "reports":
+      raise OSError("directory read failed")
+    return scandir(directory)
+
+  monkeypatch.setattr(storage_routes.os, "scandir", fail_scan)
+  assert client.get(path, headers=auth).status_code == 503
+
+
 def test_list_missing_dir_returns_empty(client, auth, owner_token):
   """Listing a not-yet-created directory is empty, NOT a 404."""
   app_id = _make_app(client, owner_token)

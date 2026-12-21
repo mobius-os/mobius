@@ -2179,10 +2179,12 @@ export default function ChatView({
         const endingGoal = goalPresentationRef.current
         // Goal status and pending rows both belong to durable server truth at
         // this boundary, so either condition earns one terminal reconcile.
-        // A Stop reads the held queue itself once the run is confirmed idle;
-        // a refetch now could overwrite the partial it is about to promote.
-        if (endingGoal || (pendingQueue.pendingMessagesRef.current.length > 0
-          && !handlingStopRef.current)) {
+        // A Stop reads the held queue and the Goal itself once the run is
+        // confirmed idle (it pauses the Goal); a refetch now could overwrite
+        // the partial it is about to promote, and would show the stopped run
+        // still open, bringing the turn, and Stop, back until the run closes.
+        if (!handlingStopRef.current
+          && (endingGoal || pendingQueue.pendingMessagesRef.current.length > 0)) {
           fetchMessages({ force: true, authoritative: true })
         }
         setPinnedSettleSeq(seq => seq + 1)
@@ -2422,6 +2424,10 @@ export default function ChatView({
   const processedExternalSignalRef = useRef(effectiveRunSignal)
   const externalReconcileInFlightRef = useRef(false)
   const externalClaimedRunRef = useRef(false)
+  // A run's end signal drained while a Stop was in flight: the Stop read only
+  // the runtime for it, so handleStop reads the saved transcript once it has
+  // given up ownership and the run is seen closed (settleRunEndedDuringStop).
+  const runEndedDuringStopRef = useRef(false)
   const reconcileExternalActivity = useCallback(async () => {
     // A retained surface from the other workspace world is layout state, not a
     // second chat runtime. Its visible twin owns fetch/stream reconciliation.
@@ -2441,6 +2447,14 @@ export default function ChatView({
         const target = externalSignalRef.current
         processedExternalSignalRef.current = target
         const delta = chatRunSignalDelta(previous, target)
+        // A Stop in flight ends this turn itself (handleStop). Until it
+        // settles, a detail read would still show the stopped run open (its
+        // runner closes it later) and bring the turn, and Stop, back.
+        if (handlingStopRef.current) {
+          if (delta.finished) runEndedDuringStopRef.current = true
+          await reconcileRuntimeState()
+          continue
+        }
         const locallyActive = (
           sendingRef.current
           || isStreamingRef.current
@@ -5061,6 +5075,8 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    runEndedDuringStopRef.current = false
+    let stopConfirmed = false
     const stoppedTurnOwner = streamTurnOwnerRef.current
     setStopInFlight(true)
     try {
@@ -5168,6 +5184,9 @@ export default function ChatView({
       promoteStreamToMessages()
       setSending(false)
       setServerRunningLocalState(false)
+      // Stop ended the run, whoever started it. Its end signal, if it came
+      // while the Stop ran, was left to this (reconcileExternalActivity).
+      externalClaimedRunRef.current = false
       retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
@@ -5192,10 +5211,29 @@ export default function ChatView({
       // the next render mirrors the state.
       sendingRef.current = false
       onStreamEnd?.({ continues: false })
+      stopConfirmed = true
     } finally {
       handlingStopRef.current = false
       setStopInFlight(false)
     }
+    if (stopConfirmed && runEndedDuringStopRef.current) await settleRunEndedDuringStop()
+  }
+
+  // A run's end signal came while a Stop ran, and the Stop read only the
+  // runtime for it. With the Stop's ownership given up (later signals take the
+  // normal path), read the run's state afresh, not from the Stop's last
+  // confirmation, which the close may have crossed: once the run is closed,
+  // take its saved reply. A run still closing announces its end again.
+  async function settleRunEndedDuringStop() {
+    runEndedDuringStopRef.current = false
+    try {
+      const res = await apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: 5000 })
+      if (!res.ok || chatIdStaleRef.current) return
+      const runtime = await res.json()
+      if (runtime?.running === false && runtime?.run_status !== 'running') {
+        await fetchMessages({ force: true, authoritative: true })
+      }
+    } catch { /* the run's own close signal refreshes the transcript */ }
   }
 
   // Send with an empty composer while a Stop holds the queue: start the next
@@ -6343,11 +6381,16 @@ export default function ChatView({
   })
   const progressGoal = currentProgressGoal(goalPresentation, { turnActive })
   const ownedHelpers = trayHelpers(backgroundHelpers, progressGoal)
-  // A resource or provider park is the idle chat's own hold; a running turn
-  // has already moved past it.
+  // A resource or model-capacity park is the idle chat's own hold; a running
+  // turn has already moved past it. A provider-limit park is not repeated
+  // here: its card in the transcript is the one place it lives (with the next
+  // retry time and its actions), and the off-screen nudge points back to it.
   const footResourcePause = turnActive
     ? null
-    : resourcePause || (modelCapacityPause || pendingLimitPark ? pendingResumeBlock : null)
+    : resourcePause || (modelCapacityPause ? pendingResumeBlock : null)
+  // While that card holds the chat, the waits it is blocking fold into one
+  // line under it instead of stacking their own bars above the composer.
+  const footFoldWaits = !turnActive && pendingLimitPark
   const buildPhaseRail = buildPhaseRailViewModel(buildPhases)
   // Goal ownership comes from authoritative runtime reconciliation, never
   // message text or a momentary browser transport signal.
@@ -7254,6 +7297,7 @@ export default function ChatView({
             helpers={ownedHelpers.rows}
             unlistedHelpers={ownedHelpers.unlistedHelpers}
             resourcePause={footResourcePause}
+            foldWaits={footFoldWaits}
             handoff={turnActive ? null : serverHandoff}
             chatId={chatId}
             onCancel={handleCancelWait}

@@ -208,11 +208,26 @@ class RuntimeUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not declare its matching CLI"):
             self.propose()
 
-    def test_workflow_is_upstream_only_review_gated_and_dispatches_real_suite(self):
+    def test_workflow_is_upstream_only_opens_for_review_and_dispatches_real_suite(self):
         workflow = (ROOT / ".github/workflows/agent-runtime-updates.yml").read_text()
         self.assertIn("github.repository == 'mobius-os/mobius'", workflow)
-        self.assertIn("draft: always-true", workflow)
-        self.assertIn("gh workflow run test.yml --ref automation/agent-runtimes", workflow)
+        self.assertIn("draft: false", workflow)
+        self.assertNotIn("draft: always-true", workflow)
+        # Readiness and review requests come after the dispatch, so neither can
+        # hold back the full suite, and the action itself requests no one.
+        dispatch = workflow.index("gh workflow run test.yml --ref automation/agent-runtimes")
+        ready = workflow.index('gh pr ready "$PR_NUMBER"')
+        request = workflow.index("pulls/$PR_NUMBER/requested_reviewers")
+        self.assertLess(dispatch, ready)
+        self.assertLess(ready, request)
+        self.assertNotIn("reviewers: |", workflow)
+        # Review is requested only when there is something new, and a failed
+        # request (a reviewer who lost access) is a warning, not a failure.
+        self.assertIn("created|updated) request_review=true", workflow)
+        self.assertRegex(
+            workflow[request:],
+            r"^[^\n]*requested_reviewers[^\n]*\\\n\s*\|\| echo \"::warning::",
+        )
         self.assertNotIn("gh pr merge", workflow)
         self.assertNotIn("enable-pull-request-automerge", workflow)
         self.assertNotIn("/data/", workflow)

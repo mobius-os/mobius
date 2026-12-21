@@ -5,6 +5,7 @@
 // the ArtifactWorkspace preview, and the build-status live update.
 
 import { formatProjectDate, formatRelativeTime } from './relativeTime.js'
+import { hasProjectPlace } from './projectOpenTabs.js'
 
 // Lenient read: the backend may return a bare array OR an envelope, and an
 // agent may hand-edit `artifacts_json` into something malformed. Never throw —
@@ -99,8 +100,11 @@ export function resultDisplayName(project, artifact) {
 // What a freshly opened project shows first: its main result when one has been
 // built, otherwise that result's source file. The main result is the first
 // declared preview that is registered, in declaration order, else the first
-// result. A project with no results opens on its overview.
-export function projectEntryTarget(project) {
+// result. A project with no results opens on its overview. A project this
+// browser tab already has a saved place in (projectOpenTabs) reopens there
+// instead: the saved place comes before any default.
+export function projectEntryTarget(project, { place = null } = {}) {
+  if (place && hasProjectPlace(place)) return null
   const artifacts = Array.isArray(project?.artifacts) ? project.artifacts : []
   if (!artifacts.length) return null
   const byId = new Map(artifacts.map(row => [row?.id, row]))
