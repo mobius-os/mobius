@@ -22,7 +22,8 @@ PLAN = {"plan_id": "a" * 64, "current_sha": "1" * 40, "target_sha": "2" * 40, "i
 def _status(**fields) -> dict:
   return {"state": "up_to_date", "needs_restart": False, "unfinished_update": None,
           "checked_target_sha": "2" * 40, "installed_release_sha": "2" * 40,
-          "rollback_error": None, **fields}
+          "rollback_error": None,
+          "activation": {"required_actions": [], "level": "live"}, **fields}
 
 
 def _preview(**fields) -> dict:
@@ -507,6 +508,45 @@ def test_finished_postponed_restart_does_not_restart_later_local_edits(world, mo
   asyncio.run(runner.tick(_Session))
   assert record.read_state()["pending"] is None
   assert calls == []
+  assert saved["owed_restart"] is None
+
+
+def test_a_proxy_edit_does_not_hide_a_postponed_restart_from_catch_up(world, monkeypatch):
+  # A local proxy edit outranks the server restart, so ``needs_restart`` is
+  # False while ``server_restart`` is still required: the restart is not done.
+  state, calls = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["status"] = _status(activation={
+    "required_actions": ["server_restart", "proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "restart_postponed"
+  assert saved["owed_restart"] == target
+  # With the proxy edit reverted, the next scheduled run retries the restart.
+  state["status"] = _status(needs_restart=True, activation={
+    "required_actions": ["server_restart"], "level": "server_restart"})
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["pending"]["stage"] == "restart"
+  assert calls == []
+
+
+def test_a_proxy_edit_alone_does_not_hold_back_a_finished_restart(world):
+  state, _ = world
+  target = PLAN["target_sha"]
+  _stopped_for_owner("restart_postponed")
+  record.update_state(lambda saved: saved.update(owed_restart=target))
+  state["status"] = _status(activation={"required_actions": ["proxy_reload"], "level": "proxy_reload"})
+
+  asyncio.run(runner.tick(_Session))
+
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated"
   assert saved["owed_restart"] is None
 
 

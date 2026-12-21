@@ -279,6 +279,11 @@ async def _catch_up_finished(state: dict) -> None:
     return
   if not await asyncio.to_thread(_installed, status, last["target_sha"]):
     return
+  # ``needs_restart`` reports only the highest activation level, so a local
+  # proxy edit can hide a server restart that is still required. That restart
+  # is not done, and a postponed one stays owed until it is.
+  if platform_activation.ActivationLevel.SERVER_RESTART.value in status["activation"]["required_actions"]:
+    return
 
   def mutate(fresh: dict) -> None:
     if fresh.get("pending") or fresh.get("last_run") != last:
