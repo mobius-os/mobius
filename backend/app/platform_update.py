@@ -1430,7 +1430,9 @@ def _preserve_checkout_state(
   Callers removing a whole worktree include every ignored path they displace.
   """
   ignored = sorted(set(_ignored_checkout_obstructions(repo, restoring)) | set(force_paths or []))
-  working = _working_tree_oid(repo, current, force_paths=ignored)
+  working = _working_tree_oid(
+    repo, current, force_paths=ignored, undisplaced_by=(current, restoring),
+  )
   work_ref = None
   if working != _commit_tree_oid(repo, current):
     snapshot = app_git._run(repo, "commit-tree", working, "-p", current,
@@ -3420,12 +3422,50 @@ def _carry_working_edits(repo: Path, local: str) -> _Carried:
   return _Carried(served=served, pre=pre, working=pre if pre != served else None)
 
 
-def _working_tree_oid(repo: Path, base: str, *, force_paths: list[str] | None = None) -> str:
-  """Snapshot tracked and unignored files without changing the shared index."""
+def _nested_left_in_place(repo: Path, index: Path, revs: tuple[str, ...]) -> list[str]:
+  """Untracked nested Git checkouts with no commit yet (Git cannot stage
+  one) that no checkout of ``revs`` writes into, so they stay where they
+  are; the preview leaves the same ones out (``source_status``)."""
+  listed = app_git._run_with_index(
+    repo, index, "ls-files", "--others", "--exclude-standard", "-z", "--",
+  ).stdout.split("\0")
+  nested = [
+    path for path in listed if path.endswith("/") and _git(
+      "rev-parse", "--verify", "--quiet", "HEAD^{commit}", repo=repo / path, check=False,
+    ).returncode
+  ]
+  tracked = {
+    path for rev in revs
+    for path in _git("ls-tree", "-r", "--name-only", "-z", rev, repo=repo).stdout.split("\0")
+  }
+  if any(path.startswith(tuple(nested)) or f"{path}/" in nested for path in tracked if path):
+    return []  # a checkout would write into one: it cannot be left out
+  return nested
+
+
+def _working_tree_oid(
+  repo: Path, base: str, *, force_paths: list[str] | None = None,
+  undisplaced_by: tuple[str, ...] = (),
+) -> str:
+  """Snapshot tracked and unignored files without changing the shared index.
+
+  With ``undisplaced_by``, a nested checkout with no commit that no checkout
+  of those revisions touches is left out rather than failing the snapshot
+  (``_nested_left_in_place``): nothing displaces it, so it needs no copy.
+  """
   with tempfile.TemporaryDirectory(prefix="mobius-platform-index-") as tmp:
     index = Path(tmp) / "index"
     app_git._run_with_index(repo, index, "-c", "core.sparseCheckout=false", "read-tree", base)
-    app_git._run_with_index(repo, index, "-c", "core.sparseCheckout=false", "add", "-A", ".")
+    added = app_git._run_with_index(
+      repo, index, "-c", "core.sparseCheckout=false", "add", "-A", ".", check=False,
+    )
+    if added.returncode:
+      left = _nested_left_in_place(repo, index, undisplaced_by) if undisplaced_by else []
+      # Without any to leave out, this fails as the first did.
+      app_git._run_with_index(
+        repo, index, "-c", "core.sparseCheckout=false", "add", "-A", "--", ".",
+        *(f":(exclude,literal){path}" for path in left),
+      )
     if force_paths:
       app_git._run_with_index(
         repo, index, "-c", "core.sparseCheckout=false", "add", "-f",
@@ -6411,11 +6451,16 @@ def _index_path(repo: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _index_lock(repo: Path) -> Iterator[Callable[[bytes], None]]:
+def _index_lock(repo: Path) -> Iterator[Callable[[bytes, int | None], None]]:
   """Hold Git's own ``index.lock``, so no Git command writes the shared index
   meanwhile. The yielded call replaces the index with the given bytes the way
-  Git does (write the lock file, rename it over the index); without it the
-  lock is dropped and the index stays as it was."""
+  Git does (write the lock file, rename it over the index), stamped with the
+  given modification time when there is one; without it the lock is dropped
+  and the index stays as it was.
+
+  Never hold it across a branch move or a journal write: a process that dies
+  holding it leaves a lock no later Git command, boot recovery included, can
+  take, and no one else can tell it was ours."""
   index = _index_path(repo)
   lock = index.with_name(f"{index.name}.lock")
   try:
@@ -6424,12 +6469,14 @@ def _index_lock(repo: Path) -> Iterator[Callable[[bytes], None]]:
     raise PlatformUpdateError("local_changes_busy") from exc
   replaced = False
 
-  def replace_index(data: bytes) -> None:
+  def replace_index(data: bytes, mtime_ns: int | None = None) -> None:
     nonlocal replaced
     handle.write(data)
     handle.flush()
     os.fsync(handle.fileno())
     handle.close()
+    if mtime_ns is not None:
+      os.utime(lock, ns=(mtime_ns, mtime_ns))
     os.replace(lock, index)
     replaced = True
 
@@ -6439,6 +6486,36 @@ def _index_lock(repo: Path) -> Iterator[Callable[[bytes], None]]:
     if not replaced:
       handle.close()
       lock.unlink(missing_ok=True)
+
+
+def _index_file(repo: Path) -> tuple[bytes, int] | None:
+  """The shared index file's bytes and modification time, or None."""
+  index = _index_path(repo)
+  try:
+    with open(index, "rb") as handle:
+      return handle.read(), os.fstat(handle.fileno()).st_mtime_ns
+  except FileNotFoundError:
+    return None
+
+
+def _swap_index(repo: Path, expected: bytes | None, data: bytes, mtime_ns: int) -> bool:
+  """Replace the shared index with ``data`` stamped ``mtime_ns``, only while
+  it still holds exactly ``expected``; False changes nothing. Git's lock is
+  held for the replacement alone."""
+  with _index_lock(repo) as replace_index:
+    if (_index_file(repo) or (None,))[0] != expected:
+      return False
+    replace_index(data, mtime_ns)
+    return True
+
+
+def _sequencer_in_progress(repo: Path) -> bool:
+  """Whether Git itself owns the checkout: a cherry-pick, revert, merge or
+  rebase that stopped and was not finished or aborted, even once every
+  conflict in it is resolved and staged."""
+  names = ("CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_HEAD", "sequencer", "rebase-merge", "rebase-apply")
+  located = _git("rev-parse", *(arg for name in names for arg in ("--git-path", name)), repo=repo)
+  return any((repo / path).exists() for path in located.stdout.splitlines())
 
 
 def _tree_entries(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
@@ -6471,20 +6548,31 @@ def _index_entries(repo: Path) -> tuple[dict[str, tuple[str, str]], list[str]]:
   return entries, other
 
 
-def _staged_outside(repo: Path, head: str, tree: str) -> list[str]:
-  """Paths whose shared index entry ``tree`` would not keep: a staged version
-  that is neither the committed one nor the file on disk, or an entry that is
-  not plain (``_index_entries``). An intent-to-add entry holds no version of
-  its own."""
-  entries, other = _index_entries(repo)
+def _staged_outside(repo: Path, head: str, tree: str, index: bytes | None) -> list[str]:
+  """Paths whose staged version ``tree`` would not keep: one that is neither
+  the committed version nor the file on disk, a staged deletion included, or
+  an entry that is not plain (``_index_entries``).
+
+  The staged versions are the tree Git writes from ``index`` (the shared
+  index's bytes), which leaves out exactly the intent-to-add entries
+  (``git add -N``): they hold no version of their own.
+  """
+  _entries, other = _index_entries(repo)
+  if other:
+    return sorted(other)
+  with tempfile.TemporaryDirectory(prefix="mobius-staged-") as tmp:
+    copy = Path(tmp, "index")
+    if index is not None:
+      copy.write_bytes(index)
+    staged = app_git._run_with_index(
+      repo, copy, "-c", "core.splitIndex=false", "write-tree",
+    ).stdout.strip()
+  staged_entries = _tree_entries(repo, staged)
   committed, kept = _tree_entries(repo, head), _tree_entries(repo, tree)
-  empty = _git("hash-object", "-t", "blob", "--stdin", repo=repo, stdin="").stdout.strip()
-  outside = [
-    path for path, entry in entries.items()
-    if entry not in (committed.get(path), kept.get(path))
-    and not (entry[1] == empty and path not in committed)
-  ]
-  return sorted({*other, *outside})
+  return sorted(
+    path for path in {*staged_entries, *committed}
+    if staged_entries.get(path) not in (committed.get(path), kept.get(path))
+  )
 
 
 @dataclass(frozen=True)
@@ -6493,30 +6581,35 @@ class _Capture:
   index file as it was, which ``_give_back`` puts back byte for byte."""
 
   carried: _Carried
-  index: bytes | None
+  # The index file's bytes and modification time (``_index_file``).
+  index: tuple[bytes, int] | None
 
 
 def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) -> _Capture:
   """Carry the working tree onto ``local`` as exactly the tree the preview
   read, or refuse before anything moves.
 
+  Refused while Git itself owns the checkout (``_sequencer_in_progress``).
   The tree is ``source_status.working_tree_snapshot``'s, with its rules:
   ignored files and nested checkouts it leaves out stay where they are.
   ``tree``, when given, is the one the owner read; any other is
   ``version_changed``. A staged version that tree would not keep is refused
-  too (``_staged_outside``). Only then does ``local`` move, compare-and-swap,
-  to the transient ``working-tree`` commit ``_restore_working_edits`` and
-  boot recovery unwind, and the snapshot's own index replace the shared one
-  under Git's index lock: ``git add`` never runs on the shared index, and the
-  file the owner had is kept for ``_give_back``.
+  too (``_staged_outside``). All of that is read under Git's index lock.
+  Only then, with the lock released, are the checkout journal written and
+  ``local`` moved, compare-and-swap, to the transient ``working-tree`` commit
+  ``_restore_working_edits`` and boot recovery unwind; the snapshot's own
+  index then replaces the shared one if that still holds exactly what was
+  read (``_swap_index``). ``git add`` never runs on the shared index, and the
+  file the owner had, with its time, is kept for ``_give_back``.
   """
   from app import source_status  # not a boot module, unlike this one
 
+  if _sequencer_in_progress(repo):
+    raise PlatformUpdateError("local_changes_unfinished_merge")
   served = _rev(repo, local)
   objects = Path(_git("rev-parse", "--git-path", "objects", repo=repo).stdout.strip())
-  with _index_lock(repo) as replace_index:
-    index = _index_path(repo)
-    original = index.read_bytes() if index.is_file() else None
+  with _index_lock(repo):
+    original = _index_file(repo)
     with source_status.working_tree_snapshot(
       repo, objects_into=objects if objects.is_absolute() else repo / objects,
     ) as snapshot:
@@ -6524,11 +6617,11 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
         raise PlatformUpdateError("local_changes_unreadable")
       if tree is not None and snapshot.tree != tree:
         raise PlatformUpdateError("version_changed")
-      if _staged_outside(repo, served, snapshot.tree):
+      if _staged_outside(repo, served, snapshot.tree, original and original[0]):
         raise PlatformUpdateError("local_changes_staged_version")
       if snapshot.tree == _commit_tree_oid(repo, served):
         return _Capture(_Carried(served=served, pre=served, working=None), original)
-      captured = snapshot.index.read_bytes()
+      captured = (snapshot.index.read_bytes(), snapshot.index.stat().st_mtime_ns)
       pre = app_git._run(
         repo, "commit-tree", snapshot.tree, "-p", served, "-m",
         app_git.overlay_message(
@@ -6536,45 +6629,53 @@ def _capture_working_tree(repo: Path, local: str, *, tree: str | None = None) ->
           unit=app_git.OVERLAY_WORKING_UNIT, disposition="wip",
         ),
       ).stdout.strip()
-    _write_reconcile_pre(pre)
-    try:
-      _git("update-ref", f"refs/heads/{local}", pre, served, repo=repo)
-      replace_index(captured)
-    except BaseException:
-      if _rev(repo, local) == pre:
-        _git("update-ref", f"refs/heads/{local}", served, pre, repo=repo, check=False)
-      _clear_reconcile_pre()
-      raise
+  _write_reconcile_pre(pre)
+  try:
+    _git("update-ref", f"refs/heads/{local}", pre, served, repo=repo)
+    if not _swap_index(repo, original and original[0], *captured):
+      raise PlatformUpdateError("local_changes_busy")  # staged meanwhile
+  except BaseException:
+    if _rev(repo, local) == pre:
+      _git("update-ref", f"refs/heads/{local}", served, pre, repo=repo, check=False)
+    _clear_reconcile_pre()
+    raise
   return _Capture(_Carried(served=served, pre=pre, working=pre), original)
 
 
 def _give_back(repo: Path, local: str, capture: _Capture) -> None:
   """Put the checkout back as ``_capture_working_tree`` found it once nothing
   was installed: ``local`` at the served tip and the very index file the
-  owner had, staging and all.
+  owner had, staging and all, with its own modification time: Git trusts
+  an entry recorded before the index's time, so a newer time would hide a
+  rewrite made in the old index's tick from the next read.
 
   Only while ``local`` is still at the carried commit, no journal of a moved
   checkout is open, and the index holds exactly that commit's tree; anything
   else is newer work, around which the carried commit is unwound instead
-  (``_restore_working_edits``), keeping every file.
+  (``_restore_working_edits``), keeping every file. The branch moves back
+  first, compare-and-swap and without Git's index lock; the index file is
+  then swapped only if it is still the one just checked.
   """
   carried = capture.carried
   if carried.working is None:
     return
   if _read_reconcile_pre() == (carried.pre, None):
     _clear_reconcile_pre()  # the capture's own: no checkout moved
-  exact = False
-  with contextlib.suppress(PlatformUpdateError), _index_lock(repo) as replace_index:
-    if (
-      capture.index is not None and not RECONCILE_PRE_FLAG.exists()
-      and _rev(repo, local) == carried.pre and not _head_detached(repo)
-      and _index_entries(repo) == (_tree_entries(repo, carried.pre), [])
-    ):
-      _git("update-ref", f"refs/heads/{local}", carried.served, carried.pre, repo=repo)
-      replace_index(capture.index)
-      exact = True
-  if not exact:
-    _restore_working_edits(repo, local)
+  shared = _index_file(repo)
+  if (
+    capture.index is not None and shared is not None and not RECONCILE_PRE_FLAG.exists()
+    and _rev(repo, local) == carried.pre and not _head_detached(repo)
+    and _index_entries(repo) == (_tree_entries(repo, carried.pre), [])
+    and _git(
+      "update-ref", f"refs/heads/{local}", carried.served, carried.pre,
+      repo=repo, check=False,
+    ).returncode == 0
+  ):
+    # Staged meanwhile, the newer index stays: it holds every carried file.
+    with contextlib.suppress(PlatformUpdateError):
+      _swap_index(repo, shared[0], *capture.index)
+    return
+  _restore_working_edits(repo, local)
 
 
 def _activation_after(
@@ -6973,8 +7074,10 @@ def _finish_parked_restore(
   """
   if RECONCILE_PRE_FLAG.exists():
     raise PlatformUpdateError("local_changes_recovery_owed")
+  # Main never moves to a commit the owner did not put on it, and the answer
+  # lands on main only, never on a work branch checked out since it parked.
+  require_update_branch(repo)
   if _head_detached(repo):
-    # Main never moves to a commit the owner did not put on it.
     raise PlatformUpdateError("platform_source_off_main")
   local = _local_branch(repo)
   live = str(parked.get("live") or parked.get("served") or "")

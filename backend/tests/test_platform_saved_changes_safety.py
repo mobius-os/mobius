@@ -950,3 +950,194 @@ def test_the_restore_preview_counts_uncommitted_edits_as_restore_does(clone_env,
   assert result["state"] == "conflict"
   assert result["conflict_paths"] == listed["conflict_paths"]
   assert (platform / "backend/app/main.py").read_text() == _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LIVE'")
+
+
+# ── Boot recovery finishes whatever Return left ───────────────────────────
+
+def test_boot_recovers_an_interrupted_return_beside_a_nested_checkout(clone_env, published, monkeypatch):
+  """The nested checkout the preview leaves out stays out of recovery too,
+  so the restart Return asks for can put the previous checkout back."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  nested = _nested_checkout(platform)
+  served = _head(platform)
+  work = _files(platform)
+  with monkeypatch.context() as mp:
+    mp.setattr(pu, "_import_probe", _raise)
+    with pytest.raises(pu.PlatformUpdateError, match="^return_incomplete$"):
+      _return(platform)
+  [(name, commit)] = pu._saved_refs(platform)
+  assert pu.RECONCILE_PRE_FLAG.exists()
+
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert not pu.RECONCILE_PRE_FLAG.exists()
+  assert _head(platform) == served and _files(platform) == work
+  assert _nested_files(platform) == nested
+  assert _saved(platform) == {name: commit}
+
+
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_boot_recovers_a_return_that_died_right_after_moving_the_branch(clone_env, published, monkeypatch):
+  """A real process death, not an exception: no cleanup runs. Nothing the
+  dead Return held may stop the next boot from putting the checkout back."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  served = _head(platform)
+  work = _files(platform)
+  real = pu._git
+
+  def git(*args, **kwargs):
+    done = real(*args, **kwargs)
+    if args[:2] == ("update-ref", "refs/heads/main") and args[3:4] == (served,):
+      os._exit(17)  # dies the moment the branch moved
+    return done
+
+  view = platform_version.version_view(platform)
+  child = os.fork()
+  if child == 0:
+    try:
+      monkeypatch.setattr(pu, "_git", git)
+      _return(platform, view)
+    finally:
+      os._exit(1)
+  deadline = time.monotonic() + 120
+  while not (ended := os.waitpid(child, os.WNOHANG))[0]:
+    if time.monotonic() > deadline:
+      os.kill(child, 9)
+      os.waitpid(child, 0)
+      pytest.fail("the Return process neither died nor finished")
+    time.sleep(0.05)
+  assert os.waitstatus_to_exitcode(ended[1]) == 17
+  assert pu.RECONCILE_PRE_FLAG.exists() and _head(platform) != served
+
+  pu.boot_guard_clean_served_tree(platform)
+
+  assert not pu.RECONCILE_PRE_FLAG.exists()
+  assert not (platform / ".git/index.lock").exists()
+  assert _head(platform) == served and _files(platform) == work
+
+
+# ── What the index stages is kept or refused, never flattened ─────────────
+
+@pytest.mark.parametrize("case", [
+  "intent to add only", "staged empty file changed on disk",
+  "staged empty executable made plain", "staged deletion of a file on disk",
+])
+def test_only_intent_to_add_is_exempt_from_the_staged_version_check(clone_env, published, case):
+  """``git add -N`` stages no version, so Return saves the file. A staged
+  empty file is a real version, and so is a staged deletion: when the file
+  on disk differs, no saved set could hold it, and Return refuses."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  (platform / "intended.txt").write_text("only intended\n")
+  _git(platform, "add", "-N", "intended.txt")
+  tool = platform / "tool.sh"
+  if case.startswith("staged empty"):
+    tool.write_bytes(b"")
+    os.chmod(tool, 0o755)
+    _git(platform, "add", "tool.sh")
+    if case == "staged empty file changed on disk":
+      tool.write_text("#!/bin/sh\necho changed\n")
+    else:
+      os.chmod(tool, 0o644)
+  elif case == "staged deletion of a file on disk":
+    _git(platform, "rm", "-q", "--cached", "backend/app/main.py")
+  exact = _exact(platform)
+
+  if case == "intent to add only":
+    name = _return(platform)["saved"]
+    assert _git(platform, "show", f"{_saved(platform)[name]}:intended.txt").stdout == "only intended\n"
+    return
+  with pytest.raises(pu.PlatformUpdateError, match="^local_changes_staged_version$"):
+    _return(platform)
+  assert _exact(platform) == exact
+
+
+# ── A cherry-pick, revert or rebase owns the checkout until it ends ───────
+
+def _cherry_pick_resolved(platform) -> None:
+  """A cherry-pick stopped at a conflict, resolved and staged: no unmerged
+  entry is left, but Git still owns the checkout (``CHERRY_PICK_HEAD``)."""
+  _git(platform, "branch", "side")
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'MAIN'"),
+  }, msg="on main")
+  _git(platform, "checkout", "-q", "side")
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'SIDE'"),
+  }, msg="on side")
+  side = _head(platform)
+  _git(platform, "checkout", "-q", "main")
+  assert _git(platform, "cherry-pick", side, check=False).returncode != 0
+  (platform / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(platform, "add", "backend/app/main.py")
+  assert (platform / ".git/CHERRY_PICK_HEAD").exists()
+
+
+@pytest.mark.parametrize("action", ["return", "restore", "finish"])
+def test_a_cherry_pick_in_progress_is_left_alone(clone_env, published, action):
+  origin, platform = clone_env
+  if action == "finish":
+    _parked(origin, platform)
+    worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+    (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+    _git(worktree, "add", "backend/app/main.py")
+  elif action == "restore":
+    _local_commit(platform, edits={"saved.txt": "saved\n"}, msg="saved work")
+    name = _return(platform)["saved"]
+  _cherry_pick_resolved(platform)
+  exact = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="local_changes_unfinished_merge"):
+    if action == "return":
+      _return(platform)
+    elif action == "restore":
+      pu.restore_saved_changes(name, platform)
+    else:
+      pu.continue_platform_overlay_update(platform)
+
+  assert _exact(platform) == exact
+  assert _git(platform, "show", ":backend/app/main.py").stdout == _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'")
+  if action == "finish":
+    assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
+
+
+# ── Putting the index back puts back its timestamp ────────────────────────
+
+def test_a_return_that_changes_nothing_leaves_the_next_preview_reading_the_disk(clone_env, published, monkeypatch):
+  """Git trusts an index entry recorded before the index's own time. The
+  index put back after a refusal keeps its old time, so a rewrite made in
+  that tick is still read from disk by the next preview."""
+  _origin, platform = clone_env
+  _owner_work(platform)
+  _rewrite_in_the_index_tick(platform, "backend/app/foo.py", "VALUE = 'NEW'\n")
+  view = platform_version.version_view(platform)
+  assert view["local"]["tree_sha"] == _true_tree(platform)
+  exact = _exact(platform)
+
+  with monkeypatch.context() as mp:
+    _saved_tree_differs(mp)
+    with pytest.raises(pu.PlatformUpdateError, match="^version_changed$"):
+      _return(platform, view)
+
+  assert _exact(platform) == exact
+  assert platform_version.version_view(platform)["local"]["tree_sha"] == _true_tree(platform)
+
+
+# ── Finishing a parked restore happens on main only ───────────────────────
+
+def test_finishing_a_parked_restore_on_another_branch_changes_nothing(clone_env, published):
+  origin, platform = clone_env
+  _parked(origin, platform)
+  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  _git(platform, "checkout", "-q", "-b", "work")
+  before = _exact(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.continue_platform_overlay_update(platform)
+
+  assert _exact(platform) == before
+  assert pu.CONFLICT_FLAG.exists()  # still parked, to finish or cancel later
