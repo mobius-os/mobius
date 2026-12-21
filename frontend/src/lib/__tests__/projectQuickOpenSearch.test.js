@@ -8,7 +8,13 @@ import { QueryClient } from '@tanstack/react-query'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 import { HOOK_SHIM, QUERY_SHIM, elementsOf, flush, shimHooksFor, withRefs } from './componentHooksHarness.mjs'
 
-const hooks = shimHooksFor({ '/components/Projects/ProjectSearch.jsx?hooks': {} })
+const hooks = shimHooksFor({
+  '/components/Projects/ProjectSearch.jsx?hooks': {
+    // The finder portals into its window host, which resolves to the page body
+    // (PaneHost.jsx); here that is the fake body the test installs below.
+    '../ui/PaneHost.jsx': 'export const useOverlayHost = () => ({ host: globalThis.document && globalThis.document.body })',
+  },
+})
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { ProjectQuickOpen } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx?hooks')
 const { textHitsFor, quickOpenRows } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx')

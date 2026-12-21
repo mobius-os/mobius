@@ -179,23 +179,24 @@ def test_rejected_owner_send_keeps_an_archived_chat_archived(client, auth, chat,
   assert chat.pending_messages == []
 
 
-def test_rejected_restart_choice_keeps_an_archived_chat_archived(
+def test_refused_legacy_restart_answer_keeps_an_archived_chat_archived(
   client, auth, chat, db, monkeypatch,
 ):
   monkeypatch.setattr(
-    "app.platform_restart.restart_action_block",
-    lambda _chat, _qid: {"type": "question", "question_id": "restart-card"},
+    "app.questions.saved_question",
+    lambda _chat, _qid: {"type": "question", "question_id": "restart-card",
+                         "platform_action": {"type": "restart", "version": 2}},
   )
   client.post(f"/api/chats/{chat.id}/archive", headers=auth)
 
   response = client.post(
     f"/api/chats/{chat.id}/messages",
     json={"content": "", "hidden": True, "question_id": "restart-card",
-          "selected_options": {"restart": []}},
+          "selected_options": {"restart": ["restart-id"]}},
     headers=auth,
   )
 
-  assert response.status_code == 409, response.text
+  assert response.status_code == 410, response.text
   db.refresh(chat)
   assert chat.archived_at is not None
 

@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from '@openai/apps-sdk-ui/components/Icon'
 import { ExpandableImage, refreshedImageSrc } from './InlineContent.jsx'
 import ImageLightbox from './ImageLightbox.jsx'
-import ChatPanePortal from '../ChatPanePortal.jsx'
+import PanePortal from '../../ui/PanePortal.jsx'
+import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
 import { projectResolvedGalleryItems } from './imageGallery.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
@@ -31,10 +32,12 @@ export default function ImageGallery({ images, mediaDimensions }) {
   const [canNext, setCanNext] = useState(false)
   const [viewerKey, setViewerKey] = useState(null)
   const viewerRequestRef = useRef(0)
+  const claimViewer = usePaneViewerTurn()
   const historyDismiss = useHistoryDismiss(() => {
     viewerRequestRef.current += 1
     setViewerKey(null)
   })
+  const closeViewer = historyDismiss.close
   const [resolvedSources, setResolvedSources] = useState(() => new Map())
   const resolvedItems = useMemo(
     () => projectResolvedGalleryItems(images, resolvedSources),
@@ -99,17 +102,23 @@ export default function ImageGallery({ images, mediaDimensions }) {
   // Each rail image registered the URL it resolved at mount, whose media token
   // expires. The viewer re-resolves whichever image it is about to show, so
   // opening or swiping to an image after expiry does not load a dead token.
-  // Only the latest open or swipe lands; closing first drops it.
+  // Only the latest open or swipe lands; closing first drops it. Another
+  // viewer opened in this pane meanwhile supersedes it, retiring its Back entry.
   const showViewerItem = useCallback((index, src = resolvedItems[index]?.src) => {
     const item = resolvedItems[index]
     if (!item) return
     const request = ++viewerRequestRef.current
+    const isCurrent = claimViewer()
     refreshedImageSrc(item.href, src).then(freshSrc => {
       if (request !== viewerRequestRef.current) return
+      if (!isCurrent()) {
+        closeViewer()
+        return
+      }
       registerResolved(index, { href: item.href, src: freshSrc })
       setViewerKey(item.key)
     })
-  }, [registerResolved, resolvedItems])
+  }, [claimViewer, closeViewer, registerResolved, resolvedItems])
 
   const openViewer = useCallback((index, item) => {
     historyDismiss.open()
@@ -247,7 +256,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
         <ChevronRight width={18} height={18} aria-hidden="true" />
       </button>
 
-      {viewerItem?.src && <ChatPanePortal anchorRef={railRef}>
+      {viewerItem?.src && <PanePortal>
         <ImageLightbox
           src={viewerItem.src}
           alt={viewerItem.alt}
@@ -256,7 +265,7 @@ export default function ImageGallery({ images, mediaDimensions }) {
           onNavigate={showViewerItem}
           onClose={historyDismiss.close}
         />
-      </ChatPanePortal>}
+      </PanePortal>}
     </section>
   )
 }

@@ -1,77 +1,22 @@
 // Mounted shell contract for open owner requests across running and finished replies.
 // The real App runs in Chromium against the in-page fake backend fixture.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants, mkdir } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const FIXTURE = '/src/components/ChatView/__tests__/ownerBlockQuiet.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-// As the mounted Shell test: CI installs Playwright's Chromium and must run
-// this; elsewhere CHROME_BIN or an installed Playwright Chromium is used, and
-// without one the test is skipped (not failed).
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted ChatView tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted quiet-turn block test.'
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'owner-block-quiet-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'), configLoader: 'runner',
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
-
+const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted quiet-turn block test')
+const { skip } = shell
 
 const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 const ASKED = 'The notes are drafted.'
-const shot = async (page, name) => {
-  if (!process.env.QA_SHOTS_DIR) return
-  await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
-  await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, name) })
-}
 
 async function withPage(viewport, mobile, query, run, preload = null) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
+  const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
   try {
     const page = await context.newPage()
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
     if (preload) await page.addInitScript(preload)
-    await page.goto(`${origin}/shell/?chat=quiet${query}`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet${query}`)
     await page.waitForSelector('.owner-requests-row [data-request-id], .owner-requests-row--aside', { timeout: 60000 })
     return await run(page)
   } finally { await context.close() }
@@ -87,20 +32,31 @@ const precedingReply = page => page.evaluate(() => {
   while (previous && !previous.querySelector('.chat__text')) previous = previous.previousElementSibling
   return previous?.querySelector('.chat__text')?.textContent || null
 })
-const askedHeaders = page => page.evaluate(() => [...document.querySelectorAll('.chat__list')]
-  .filter(list => list.checkVisibility({ checkVisibilityCSS: true }))
-  .reduce((count, list) => count + (list.textContent.match(/Asked a question/g) || []).length, 0))
+// The block hears a blur on a zero-delay timer and only then arms its grace.
+// Under the installed clock, run that timer before any jump: a jump that ran
+// it would arm the grace from the jump's far side, so it would never expire.
+const blurBlock = async page => {
+  await page.evaluate(() => document.activeElement.blur())
+  await page.clock.runFor(1)
+}
+// The labels on the question trace lines: every trace carries its own
+// "Asked …" header with the question icon, even at a reply whose own ask
+// step line already shows (bare lines read as stray text), and one question leaves one trace, so one label.
+const traceHeaders = page => page.evaluate(() => [...document.querySelectorAll('.owner-requests-row--aside .chat__tool-header')]
+  .filter(header => header.checkVisibility({ checkVisibilityCSS: true })
+    && /^Asked (a question|\d+ questions)$/.test(header.textContent.trim())
+    && header.querySelector('.chat__tool-icon')).length)
 
 for (const [device, viewport, mobile] of SIZES) {
-  test(`a blurred draft returns after a finished reply without blanking its text during delayed persistence (${device})`, { skip }, async () => {
-    await withPage(viewport, mobile, '&delayedEnd=1', async page => {
+  test(`a blurred draft returns after a finished reply without blanking its text through the turn end's reads (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
       await page.clock.install()
       const textarea = page.locator('.owner-requests-row textarea')
       await textarea.fill('Deep blue')
       await page.evaluate(() => window.turn.start())
       await page.evaluate(() => window.turn.text('The long check completed. '))
       await page.waitForFunction(() => document.body.textContent.includes('The long check completed.'))
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(30001)
       await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)'))
       await page.evaluate(() => {
@@ -129,22 +85,43 @@ for (const [device, viewport, mobile] of SIZES) {
     })
   })
 
-  test(`a pinned partial answer gives its hidden same-origin approval a mark after first text (${device})`, { skip }, async () => {
+  test(`a partial answer folds its unanswered same-origin approval into its mark at once (${device})`, { skip }, async () => {
     await withPage(viewport, mobile, '&mixed=1&persist=1', async page => {
       const row = page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible')
       await row.locator('[data-request-id="r-tone"] textarea').fill('Plain')
       await row.locator('[data-request-id="r-tone"] textarea').evaluate(el => el.blur())
+      // Every frame from the press: the approval is drawn in the block, or
+      // its mark is, never neither and never both.
+      await page.evaluate(() => {
+        window.foldFrames = []
+        const sample = () => {
+          if (!window.foldFrames) return
+          window.foldFrames.push({
+            approval: !!document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id="r-publish"]'),
+            mark: [...document.querySelectorAll('.owner-requests-row--aside')].some(node => node.textContent.includes('Publish')),
+            record: !!document.querySelector('.owner-requests-record [data-request-id="r-tone"]'),
+          })
+          requestAnimationFrame(sample)
+        }
+        requestAnimationFrame(sample)
+      })
       await row.locator('.qcard__submit').click()
+      // The press folds the approval into its saved-origin mark at once; the
+      // record the accepting response commits later changes nothing about it.
+      await page.waitForFunction(() => document.querySelector('.owner-requests-record [data-request-id="r-tone"]'))
+      await settled(page)
+      const frames = await page.evaluate(() => { const list = window.foldFrames; window.foldFrames = null; return list })
+      assert.ok(frames.every(frame => frame.approval !== frame.mark), `one of the approval or its mark in every frame: ${JSON.stringify(frames)}`)
+      const foldAt = frames.findIndex(frame => frame.mark)
+      assert.ok(foldAt > 0 && !frames[foldAt].record, 'the approval folds on the press, before the answer\'s record')
+      assert.ok(frames.slice(foldAt).every(frame => frame.mark), 'and stays folded through the record')
+      assert.ok((await trace(page).allTextContents()).some(text => text.includes('Publish')),
+        'the unanswered approval leaves its saved-origin prompt mark')
       await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 1)
-      assert.equal(await row.locator('[data-request-id="r-publish"]').count(), 0)
-      assert.ok((await trace(page).allTextContents()).every(text => !text.includes('Publish')),
-        'the invisible slot does not insert a new row before first text')
       await page.evaluate(() => window.turn.text('Answer accepted. '))
       await page.waitForFunction(() => document.body.textContent.includes('Answer accepted.'))
-      await page.waitForFunction(() => [...document.querySelectorAll('.owner-requests__trace-list')]
-        .some(node => node.textContent.includes('Publish')))
-      assert.ok((await trace(page).allTextContents()).some(text => text.includes('Publish')),
-        'the hidden approval gains its saved-origin prompt mark after first text')
+      assert.equal((await trace(page).allTextContents()).filter(text => text.includes('Publish')).length, 1,
+        'first text adds no second mark')
     })
   })
 }
@@ -161,11 +138,11 @@ for (const [device, viewport, mobile] of SIZES) {
       await shot(page, `running-hidden-${device}.png`)
       assert.equal(await trace(page).locator('button').count(), 0, 'history has no disclosure arrow')
       assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
-      assert.equal(await askedHeaders(page), 1, 'the saved activity header and prompt detail make one mark, not two')
+      assert.equal(await traceHeaders(page), 1, 'one labelled mark, its own header beside the reply’s ask step line, not two marks')
       await page.evaluate(() => { window.turn.text('The helper checked the links. '); window.turn.end() })
       await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
       assert.equal(await trace(page).count(), 1, 'the asking reply retains its one saved-origin mark')
-      assert.equal(await askedHeaders(page), 1, 'the next reply adds no second mark for the same question')
+      assert.equal(await traceHeaders(page), 1, 'the next reply adds no second mark for the same question')
       assert.match(await precedingReply(page), /^The helper checked the links/)
     })
   })
@@ -186,14 +163,14 @@ for (const [device, viewport, mobile] of SIZES) {
       assert.deepEqual(await textarea.evaluate(el => [el.selectionStart, el.selectionEnd]), [5, 5], 'the caret is untouched')
       assert.equal(await page.evaluate(el => el.isConnected, row), true)
       await shot(page, `running-pinned-${device}.png`)
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(29000)
       assert.equal(await live(page).count(), 1, 'grace keeps panel available')
       await textarea.focus()
       await page.clock.fastForward(2000)
       assert.equal(await live(page).count(), 1, 'refocus cancels expiry')
       assert.equal(await textarea.inputValue(), 'Plain and friendly')
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(30001)
       await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
       assert.equal(await live(page).count(), 0, 'expired grace hides panel until finish')
@@ -236,10 +213,30 @@ for (const [device, viewport, mobile] of SIZES) {
       await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
       await page.evaluate(() => { window.turn.withdraw(); window.turn.end() })
       await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)'))
+      await settled(page)
       assert.equal(await page.locator('.owner-requests-record').count(), 0, 'unanswered closure has no answer card')
       assert.equal(await trace(page).count(), 1, 'one historical mark remains')
       assert.match(await trace(page).textContent(), /How formal should the release notes read\?/)
       assert.equal(await trace(page).locator('button').count(), 0, 'no disclosure arrow')
+    })
+  })
+
+  // The withdrawal's projection drops the request before any read brings its
+  // closure record; the view keeps the closed request as the mark's source
+  // until that record lands (closedAwaitingRecord), so the mark never blinks.
+  test(`a question withdrawn mid-run keeps its mark in every frame (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
+      await page.evaluate(() => window.turn.start())
+      await page.waitForFunction(() => document.querySelector('.owner-requests-row--aside'))
+      await page.evaluate(() => {
+        window.markFrames = []
+        const tick = () => { if (window.markFrames) { window.markFrames.push(document.querySelectorAll('.owner-requests-row--aside').length); requestAnimationFrame(tick) } }
+        tick()
+        window.turn.withdraw()
+      })
+      await settled(page)
+      const frames = await page.evaluate(() => { const list = window.markFrames; window.markFrames = null; return list })
+      assert.deepEqual([...new Set(frames)], [1], `marks per frame: ${frames.join(' ')}`)
     })
   })
 }
@@ -249,7 +246,7 @@ for (const [device, viewport, mobile] of SIZES) {
     await withPage(viewport, mobile, '&ended=1', async page => {
       await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Keep after reload')
       await page.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Keep after reload'))
-      await page.goto(`${origin}/shell/?chat=quiet&ended=1`)
+      await page.goto(`${shell.origin}/shell/?chat=quiet&ended=1`)
       await page.waitForFunction(() => {
         const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
           .find(node => node.checkVisibility({ checkVisibilityCSS: true }))
@@ -266,7 +263,7 @@ for (const [device, viewport, mobile] of SIZES) {
       await textarea.fill('Keep through run reload')
       await page.evaluate(() => document.activeElement.blur())
       await page.evaluate(() => window.turn.start())
-      await page.goto(`${origin}/shell/?chat=quiet&running=1`)
+      await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
       await trace(page).first().waitFor()
       assert.equal(await live(page).count(), 0, 'reload has no engagement pin')
       await page.evaluate(() => window.turn.end())
@@ -283,10 +280,10 @@ for (const [device, viewport, mobile] of SIZES) {
       await textarea.fill('Keep through grace reload')
       await page.evaluate(() => window.turn.start())
       assert.equal(await live(page).count(), 1)
-      await page.evaluate(() => document.activeElement.blur())
+      await blurBlock(page)
       await page.clock.fastForward(10000)
       assert.equal(await live(page).count(), 1, 'grace had not expired before reload')
-      await page.goto(`${origin}/shell/?chat=quiet&running=1`)
+      await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
       await trace(page).first().waitFor()
       assert.equal(await live(page).count(), 0, 'reload does not restore a tab-local grace pin')
       await page.evaluate(() => window.turn.end())
@@ -338,15 +335,15 @@ const assertObservedEnd = (frames, label) => {
 }
 
 for (const [device, viewport, mobile] of SIZES) {
-  for (const [order, end] of [['done first', {}], ['run-finished read before done', { finishedFirst: true, doneAfter: 150 }]]) {
-    test(`a turn another tab started keeps its observed reply through its end, ${order} (${device})`, { skip }, async () => {
+  {
+    test(`a turn another tab started keeps its observed reply through its end (${device})`, { skip }, async () => {
       await withPage(viewport, mobile, '', async page => {
         // An earlier observed turn already promoted a reply in this tab.
         await page.evaluate(() => { window.turn.start('observed-1', 'From my phone: check the links.'); window.turn.text('Every link resolves. ') })
         await page.waitForFunction(() => document.body.textContent.includes('Every link resolves.'))
         await page.evaluate(() => window.turn.end())
         await page.waitForFunction(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
-        await page.waitForTimeout(400)
+        await settled(page)
         const owner = 'From my laptop: which font fits the notes?'
         const prose = 'Inter is a solid choice for the notes.'
         await page.evaluate(text => window.turn.start('observed-2', text), owner)
@@ -357,18 +354,18 @@ for (const [device, viewport, mobile] of SIZES) {
         const box = await page.locator('.chat__scroll:visible').boundingBox()
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
         await page.mouse.wheel(0, -200)
-        await page.waitForTimeout(300)
+        await settled(page)
         await page.mouse.wheel(0, 5000)
-        await page.waitForTimeout(600)
+        await settled(page)
         assert.equal(await page.evaluate(() => {
           const scroller = [...document.querySelectorAll('.chat__scroll')].find(node => node.checkVisibility({ checkVisibilityCSS: true }))
           return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 2
         }), true, 'the view is pinned at the bottom before the turn ends')
         await recordObservedEnd(page, owner, prose)
-        await page.evaluate(options => window.turn.end(options), end)
-        await page.waitForTimeout(1500)
+        await page.evaluate(() => window.turn.end())
+        await settled(page)
         const frames = await page.evaluate(() => { window.observedFramesOn = false; return window.observedFrames })
-        assertObservedEnd(frames, `${order}, ${device}`)
+        assertObservedEnd(frames, device)
         const last = frames.at(-1)
         assert.ok(last.blockAt > last.replyAt && last.replyAt > last.userAt, 'the reopened block ends up after the observed reply')
       })
@@ -383,10 +380,10 @@ test('switching chats and back releases the old pin but keeps that chat’s answ
     await textarea.fill('Keep after chat switch')
     await page.evaluate(() => window.turn.start())
     assert.equal(await live(page).count(), 1, 'focused block survives the start')
-    await page.goto(`${origin}/shell/?chat=other`)
+    await page.goto(`${shell.origin}/shell/?chat=other`)
     await page.waitForURL(/chat=other/)
     await page.waitForFunction(() => !document.querySelector('.owner-requests-row'))
-    await page.goto(`${origin}/shell/?chat=quiet&running=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&running=1`)
     await trace(page).waitFor()
     assert.equal(await live(page).count(), 0, 'the previous chat’s pin is gone')
     await page.evaluate(() => window.turn.end())
@@ -399,14 +396,14 @@ test('a question closed while another chat is open rescues its draft on return (
   await withPage(SIZES[1][1], false, '', async page => {
     await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Use this as a message')
     await page.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Use this as a message'))
-    await page.goto(`${origin}/shell/?chat=other`)
+    await page.goto(`${shell.origin}/shell/?chat=other`)
     await page.waitForURL(/chat=other/)
     await page.waitForFunction(() => !document.querySelector('.owner-requests-row'))
     const key = 'qa-draft:quiet:owner-requests'
     const saved = JSON.parse(await page.evaluate(name => localStorage.getItem(name), key))
     saved.files = [{ name: 'closed-brief.pdf', size: 5, mime_type: 'application/pdf', group: 'r-tone', status: 'done' }]
     await page.addInitScript(({ name, value }) => localStorage.setItem(name, value), { name: key, value: JSON.stringify(saved) })
-    await page.goto(`${origin}/shell/?chat=quiet&onlyPublish=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&onlyPublish=1`)
     await page.locator('.chat__list:visible').first().waitFor()
     await page.waitForFunction(() => [...document.querySelectorAll('[role="textbox"]')]
       .some(el => el.textContent.includes('Use this as a message')))
@@ -415,21 +412,41 @@ test('a question closed while another chat is open rescues its draft on return (
   })
 })
 
+test('a parked reply takes the block, which stays at the bottom (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '&ended=1&parked=1', async page => {
+    assert.equal(await live(page).count(), 1)
+    assert.match(await precedingReply(page), /^Parked partway/)
+  })
+})
+
+test('after a run failed before replying the block ends the conversation, below the owner\'s message (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '&ended=1&failedStart=1', async page => {
+    assert.equal(await live(page).count(), 1)
+    assert.equal(await page.evaluate(() => {
+      const block = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+        .find(node => node.checkVisibility({ checkVisibilityCSS: true }))
+      const owner = [...document.querySelectorAll('.chat__msg--user')]
+        .find(node => node.textContent.includes('Also add the migration notes.'))
+      return Boolean(block && owner && (owner.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING))
+    }), true)
+  })
+})
+
 test('a second tab derives the same latest block and one original mark (desktop)', { skip }, async () => {
-  const context = await browser.newContext({ viewport: SIZES[1][1] })
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const first = await context.newPage()
-    await first.goto(`${origin}/shell/?chat=quiet&ended=2`)
+    await first.goto(`${shell.origin}/shell/?chat=quiet&ended=2`)
     await live(first).first().waitFor()
     await first.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Shared draft')
     await first.waitForFunction(() => localStorage.getItem('qa-draft:quiet:owner-requests')?.includes('Shared draft'))
     const second = await context.newPage()
-    await second.goto(`${origin}/shell/?chat=quiet&ended=2`)
+    await second.goto(`${shell.origin}/shell/?chat=quiet&ended=2`)
     await live(second).first().waitFor()
     assert.match(await precedingReply(first), /^Helper 2 reported/)
     assert.match(await precedingReply(second), /^Helper 2 reported/)
-    assert.equal(await askedHeaders(first), 1)
-    assert.equal(await askedHeaders(second), 1)
+    assert.equal(await traceHeaders(first), 1)
+    assert.equal(await traceHeaders(second), 1)
     assert.equal(await second.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').inputValue(), 'Shared draft')
   } finally { await context.close() }
 })
@@ -447,7 +464,7 @@ test('picks, typed text and completed answer files survive a run and reload (des
     assert.equal(await saved().count(), 0)
     await page.evaluate(() => window.turn.end())
     await saved().first().waitFor()
-    await page.goto(`${origin}/shell/?chat=quiet&mixed=1&ended=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&mixed=1&ended=1`)
     await saved().first().waitFor()
     assert.equal(await saved().locator('[data-request-id="r-tone"] [role="radio"][aria-checked="true"]').count(), 1)
     assert.equal(await saved().locator('[data-request-id="r-publish"] textarea').inputValue(), 'Keep this text')
@@ -478,7 +495,7 @@ test('a later question joins a pinned block, then grace moves both to the latest
     assert.equal(await original.evaluate(el => el.isConnected && el.contains(document.activeElement)), true)
     assert.match(await precedingReply(page), /^The notes are drafted/)
     assert.equal(await textarea.inputValue(), 'Keep this draft')
-    await page.evaluate(() => document.activeElement.blur())
+    await blurBlock(page)
     await page.clock.fastForward(30001)
     await page.waitForFunction(() => [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
       .some(row => row.previousElementSibling?.textContent?.includes('Helper finished.')))
@@ -512,29 +529,35 @@ const recordReply = page => page.evaluate(() => {
 })
 
 test('answer at latest reply B stays at B after reload and in a second tab (desktop)', { skip }, async () => {
-  const context = await browser.newContext({ viewport: SIZES[1][1] })
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const first = await context.newPage()
-    await first.goto(`${origin}/shell/?chat=quiet&ended=1&persist=1`)
+    await first.goto(`${shell.origin}/shell/?chat=quiet&ended=1&persist=1`)
     await live(first).first().waitFor()
     await first.locator('.owner-requests-row:not(.owner-requests-row--aside):visible textarea').fill('Plain')
     await first.locator('.owner-requests-row:not(.owner-requests-row--aside):visible .qcard__submit').click()
     await first.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 0)
     assert.equal(await first.evaluate(() => JSON.parse(localStorage.getItem('quiet-fixture-state')).messages.at(-1).owner_block_run_id), 'helper-activity-1')
-    await first.goto(`${origin}/shell/?chat=quiet&ended=1&persist=1`)
+    await first.goto(`${shell.origin}/shell/?chat=quiet&ended=1&persist=1`)
     await first.locator('.owner-requests-record:visible').waitFor()
     assert.match(await recordReply(first), /^Helper 1 reported/)
     const second = await context.newPage()
-    await second.goto(`${origin}/shell/?chat=quiet&ended=1&persist=1`)
+    await second.goto(`${shell.origin}/shell/?chat=quiet&ended=1&persist=1`)
     await second.locator('.owner-requests-record:visible').waitFor()
     assert.match(await recordReply(second), /^Helper 1 reported/)
   } finally { await context.close() }
 })
 
+// The answer's commit publishes before its 202, as the server does, and the
+// shell's runtime read it prompts carries the new list without the record.
+// The answered question stays the origin mark's source until its record
+// lands (closedAwaitingRecord); without it the mark had neither source for a
+// frame and returned lower as the view moved by as much.
 test('the answered question’s origin mark stays fixed from Submit at B through first text (desktop)', { skip }, async () => {
   await withPage(SIZES[1][1], false, '&ended=1&persist=1', async page => {
+    // The chat's scroller, whether the block or the record that replaces it is drawn.
     const positions = () => page.evaluate(() => {
-      const scroller = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')?.closest('.chat__scroll')
+      const scroller = document.querySelector('.owner-requests-row--aside')?.closest('.chat__scroll')
       const mark = document.querySelector('.owner-requests-row--aside')
       return { count: document.querySelectorAll('.owner-requests-row--aside').length,
         markTop: mark && scroller ? Math.round(mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
@@ -549,7 +572,7 @@ test('the answered question’s origin mark stays fixed from Submit at B through
       window.heldOriginSampling = true
       const sample = () => {
         if (!window.heldOriginSampling) return
-        const scroller = document.querySelector('.owner-requests-row:not(.owner-requests-row--aside)')?.closest('.chat__scroll')
+        const scroller = document.querySelector('.owner-requests-row--aside')?.closest('.chat__scroll')
         const mark = document.querySelector('.owner-requests-row--aside')
         window.heldOriginFrames.push({ count: document.querySelectorAll('.owner-requests-row--aside').length,
           markTop: mark && scroller ? Math.round(mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : null,
@@ -570,7 +593,7 @@ test('the answered question’s origin mark stays fixed from Submit at B through
     assert.ok(frames.some(frame => frame.firstText), 'the sampler reached first text')
     assert.ok(frames.filter(frame => !frame.firstText).every(frame => frame.count === before.count
       && frame.markTop === before.markTop && frame.scrollTop === before.scrollTop),
-    'the mark and reader stay still in every frame before first text')
+    `the mark and reader stay still in every frame before first text: ${frames.map(frame => `${frame.count}/${frame.markTop}/${frame.scrollTop}${frame.firstText ? 'X' : ''}`).join(' ')}`)
     assert.equal((await positions()).count, 1, 'first text still retains the original mark')
   })
 })
@@ -585,7 +608,7 @@ test('answer while pinned at A stays at A after a later reply finishes (desktop)
     await page.locator('.owner-requests-row:not(.owner-requests-row--aside):visible .qcard__submit').click()
     await page.waitForFunction(() => JSON.parse(localStorage.getItem('quiet-fixture-state') || 'null')?.open?.length === 0)
     assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('quiet-fixture-state')).messages.at(-1).owner_block_run_id), 'a-ask')
-    await page.goto(`${origin}/shell/?chat=quiet&persist=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&persist=1`)
     await page.locator('.owner-requests-record:visible').waitFor()
     assert.match(await recordReply(page), /^The notes are drafted/)
   })
@@ -641,10 +664,10 @@ test('open file chooser owns the pin through a later reply and thirty seconds (d
 })
 
 test('an older detached window does not show the open block at its false tail (desktop)', { skip }, async () => {
-  const context = await browser.newContext({ viewport: SIZES[1][1] })
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const page = await context.newPage()
-    await page.goto(`${origin}/shell/?chat=quiet&detached=1&running=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&detached=1&running=1`)
     await page.locator('.chat__list:visible').first().waitFor()
     assert.equal(await live(page).count(), 0)
     assert.equal(await trace(page).count(), 0, 'the asking reply is outside this loaded window')
@@ -652,10 +675,10 @@ test('an older detached window does not show the open block at its false tail (d
 })
 
 test('an idle older history window never offers the active block at its false tail (desktop)', { skip }, async () => {
-  const context = await browser.newContext({ viewport: SIZES[1][1] })
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const page = await context.newPage()
-    await page.goto(`${origin}/shell/?chat=quiet&detached=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&detached=1`)
     await page.locator('.chat__list:visible').first().waitFor()
     assert.equal(await live(page).count(), 0)
     await shot(page, 'detached-idle-desktop.png')
@@ -663,15 +686,172 @@ test('an idle older history window never offers the active block at its false ta
 })
 
 test('a running detached window reentered after the run ends has no false-tail block (desktop)', { skip }, async () => {
-  const context = await browser.newContext({ viewport: SIZES[1][1] })
+  const context = await shell.browser.newContext({ viewport: SIZES[1][1] })
   try {
     const page = await context.newPage()
-    await page.goto(`${origin}/shell/?chat=quiet&detached=1&running=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&detached=1&running=1`)
     await page.getByRole('button', { name: 'Stop' }).waitFor()
     assert.equal(await live(page).count(), 0)
     await page.evaluate(() => window.turn.end())
-    await page.goto(`${origin}/shell/?chat=quiet&detached=1&ended=1`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&detached=1&ended=1`)
     await page.locator('.chat__list:visible').first().waitFor()
     assert.equal(await live(page).count(), 0)
   } finally { await context.close() }
+})
+
+// After Stop the block used to appear at the
+// previous reply, above the stopped one, for about a second. Stop answers
+// once the runner is gone, but the run row (and with it the block's site)
+// closes only when the runner's teardown does; until then the chat detail
+// still reads the turn as running.
+for (const [device, viewport, mobile] of SIZES) {
+  test(`after Stop the block returns only at the stopped reply, never at the previous one meanwhile (${device})`, { skip }, async () => {
+    await withPage(viewport, mobile, '', async page => {
+      await page.evaluate(() => { window.turn.start('run-stopped'); window.turn.text('Checking every link in the notes. ') })
+      await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
+      await page.getByRole('button', { name: 'Stop' }).waitFor()
+      await page.waitForFunction(() => !document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) [data-request-id]'))
+      await page.evaluate(() => {
+        window.stopFrames = []
+        const tick = () => {
+          if (!window.stopFrames) return
+          const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+            .find(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]'))
+          let before = row?.previousElementSibling
+          while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
+          window.stopFrames.push({ block: !!row, follows: before?.querySelector('.chat__text')?.textContent.slice(0, 24) ?? null })
+          requestAnimationFrame(tick)
+        }
+        requestAnimationFrame(tick)
+      })
+      await page.getByRole('button', { name: 'Stop' }).click()
+      await page.waitForFunction(() => window.stopCalls > 0)
+      // The runner's teardown takes a while to close the run.
+      await page.waitForTimeout(1200)
+      await page.evaluate(() => window.turn.stopped())
+      await page.waitForFunction(() => window.stopFrames.some(frame => frame.block && frame.follows?.startsWith('Checking every link')), null, { timeout: 10000 }).catch(() => {})
+      await settled(page)
+      const frames = await page.evaluate(() => { const list = window.stopFrames; window.stopFrames = null; return list })
+      const runs = frames.map(frame => (frame.block ? frame.follows : '-'))
+        .reduce((list, item) => (list.at(-1)?.[0] === item ? (list.at(-1)[1] += 1, list) : [...list, [item, 1]]), [])
+        .map(([item, count]) => `${item}x${count}`).join(' ')
+      assert.ok(frames.filter(frame => frame.block).every(frame => frame.follows?.startsWith('Checking every link')),
+        `the block is drawn only after the stopped reply: ${runs}`)
+      assert.ok(frames.at(-1).block, `the block is back at the end: ${runs}`)
+    })
+  })
+}
+
+// After a press on the block the whole chat (transcript and composer) could
+// sit 32px to the left, its left edge cut off. The scroller is 32px
+// wider than the chat to keep its scrollbar out of view, and the chat clipped
+// it with `overflow: hidden`, which still scrolls by script: an element
+// scrolled into view centred (the test browser's click retry did it here,
+// for a Submit under the composer) scrolled the chat sideways, and nothing
+// scrolled it back.
+test('the chat never scrolls sideways, even when something in it is scrolled into view centred (phone)', { skip }, async () => {
+  await withPage({ width: 412, height: 915 }, true, '', async page => {
+    const lefts = () => page.evaluate(() => ({
+      chat: [...document.querySelectorAll('.chat')].map(node => node.scrollLeft),
+      composer: Math.round([...document.querySelectorAll('.chat__foot')].find(node => node.checkVisibility()).getBoundingClientRect().left),
+    }))
+    const before = await lefts()
+    await page.evaluate(() => document.querySelector('.owner-requests-row:not(.owner-requests-row--aside) .qcard__submit')
+      .scrollIntoView({ block: 'center', inline: 'center' }))
+    await settled(page)
+    const after = await lefts()
+    assert.ok(after.chat.every(left => left === 0), `no chat scrolled sideways: ${JSON.stringify({ before, after })}`)
+    assert.equal(after.composer, before.composer, 'the message box keeps its left edge')
+  })
+})
+
+// Every frame from the press: whether Stop is drawn, as changes only.
+const watchStop = page => page.evaluate(() => {
+  window.stopShown = []
+  const tick = () => {
+    if (!window.stopShown) return
+    const shown = !!document.querySelector('.chat__stop')
+    if (window.stopShown.at(-1) !== shown) window.stopShown.push(shown)
+    requestAnimationFrame(tick)
+  }
+  tick()
+})
+const stopFrames = page => page.evaluate(() => { const list = window.stopShown; window.stopShown = null; return list })
+const followsPartial = page => page.waitForFunction(() => {
+  const row = [...document.querySelectorAll('.owner-requests-row:not(.owner-requests-row--aside)')]
+    .find(node => node.checkVisibility({ checkVisibilityCSS: true }) && node.querySelector('[data-request-id]'))
+  let before = row?.previousElementSibling
+  while (before && !before.querySelector('.chat__text')) before = before.previousElementSibling
+  return before?.textContent.includes('Checking every link')
+}, null, { timeout: 10000 })
+const SAVED_TAIL = 'The close saved this last sentence.'
+
+// A teardown slower than Stop's confirmation reads must not leave
+// the turn stuck as running. Past those reads the stop counts as done (the
+// server already said the run ended); only the block's new site is not taken
+// from them, so the block may sit at the previous reply until the close. The
+// close's own end signal then brings the saved reply, with or without a Goal
+// (a Goal's stream end reads the detail too, and must not bring Stop back).
+for (const [label, query] of [['', ''], [' in a Goal chat', '&goal=1']]) {
+  test(`a run that closes after Stop has stopped reading still ends the turn, and the block follows the close${label} (desktop)`, { skip }, async () => {
+    await withPage(SIZES[1][1], false, query, async page => {
+      await page.evaluate(() => { window.turn.start('run-slow'); window.turn.text('Checking every link in the notes. ') })
+      await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
+      const stop = page.getByRole('button', { name: 'Stop' })
+      await stop.waitFor()
+      await watchStop(page)
+      await stop.click()
+      await page.waitForFunction(() => window.stopCalls > 0)
+      // Stop has made every confirmation read (STOP_CLOSE_READS_MS) and the
+      // run is still closing: the stop counts as done, the turn is not running,
+      // and the block is back (at the previous reply, until the close).
+      await live(page).waitFor({ timeout: 20000 })
+      assert.equal(await page.locator('.chat__stop').count(), 0, 'the turn is not left running while the run closes')
+      await page.evaluate(tail => window.turn.stopped(`Checking every link in the notes. ${tail}`), SAVED_TAIL)
+      await followsPartial(page)
+      await page.waitForFunction(tail => document.body.textContent.includes(tail), SAVED_TAIL, { timeout: 10000 })
+      assert.deepEqual(await stopFrames(page), [true, false], 'Stop, once gone, never returns while the stopped run closes')
+    })
+  })
+}
+
+// The run closes after Stop's last confirmation read was answered "runner
+// gone, run still open", but before that answer reaches Stop: both end signals
+// arrive meanwhile, and the answer is older than the close. Stop must not
+// settle on it: once it lets go, the run is read afresh and the saved reply comes.
+test('a run that closes while Stop\'s last confirmation answer is in flight still brings its saved reply (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '', async page => {
+    await page.evaluate(() => { window.turn.start('run-late'); window.turn.text('Checking every link in the notes. ') })
+    await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
+    const stop = page.getByRole('button', { name: 'Stop' })
+    await stop.waitFor()
+    await watchStop(page)
+    await page.evaluate(() => { window.holdFinalStopRead = true })
+    await stop.click()
+    await page.waitForFunction(() => window.finalStopReadHeld, null, { timeout: 20000 })
+    await page.evaluate(tail => window.turn.stopped(`Checking every link in the notes. ${tail}`), SAVED_TAIL)
+    await page.evaluate(() => window.releaseFinalStopRead())
+    await page.waitForFunction(tail => document.body.textContent.includes(tail), SAVED_TAIL, { timeout: 10000 })
+    await followsPartial(page)
+    assert.deepEqual(await stopFrames(page), [true, false], 'Stop, once gone, never returns')
+  })
+})
+
+// The run closes while Stop is still confirming, so both end signals arrive
+// in that window. Stop reads only the runtime for them; the saved reply, which
+// differs from what streamed, is then read once the stop is confirmed.
+test('a run that closes while Stop is confirming still brings its saved reply (desktop)', { skip }, async () => {
+  await withPage(SIZES[1][1], false, '', async page => {
+    await page.evaluate(() => { window.turn.start('run-fast'); window.turn.text('Checking every link in the notes. ') })
+    await page.waitForFunction(() => document.body.textContent.includes('Checking every link'))
+    const stop = page.getByRole('button', { name: 'Stop' })
+    await stop.waitFor()
+    await watchStop(page)
+    await stop.click()
+    await page.waitForFunction(() => window.stopCalls > 0)
+    await page.evaluate(tail => window.turn.stopped(`Checking every link in the notes. ${tail}`), SAVED_TAIL)
+    await page.waitForFunction(tail => document.body.textContent.includes(tail), SAVED_TAIL, { timeout: 10000 })
+    await followsPartial(page)
+    assert.deepEqual(await stopFrames(page), [true, false], 'Stop, once gone, never returns')
+  })
 })

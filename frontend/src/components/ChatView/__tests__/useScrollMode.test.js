@@ -41,6 +41,8 @@ import {
   readerInputClaimsPhysicalTail,
   readerInputEscapeDirection,
   readerInputDisclosureTarget,
+  readerInputIsLayoutPress,
+  modeAfterEntrySubmit,
   readerInputMayScroll,
   readerInputNeedsFrameRelease,
   readerScrollEscapeDirection,
@@ -2780,4 +2782,32 @@ test('a same-chat mode capture hands over only rows the server can reopen', () =
   assert.equal(captureChatModePosition(scrollEl, 34).key, 'peer-1')
   scrollEl.dataset.scrollMode = 'INITIAL'
   assert.equal(captureChatModePosition(scrollEl, 34), null, 'a view still entering keeps its saved position')
+})
+
+test('a press on the owner block\'s Submit is layout, never a reader gesture', () => {
+  const submit = { closest: selector => (selector === '.owner-requests-row .qcard__submit' ? {} : null) }
+  const elsewhere = { closest: () => null }
+  assert.equal(readerInputIsLayoutPress('click', submit), true)
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'mouse', button: 0 }), true)
+  for (const key of ['Enter', ' ']) assert.equal(readerInputIsLayoutPress('keydown', submit, { key }), true, key)
+  for (const key of ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End']) {
+    assert.equal(readerInputIsLayoutPress('keydown', submit, { key }), false, `${key} still scrolls`)
+  }
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'mouse', button: 1 }), false, 'a middle press autoscrolls')
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'touch', button: 0 }), false, 'a touch press may pan, until its click')
+  assert.equal(readerInputIsLayoutPress('pointerdown', submit, { pointerType: 'pen', button: 0 }), false)
+  assert.equal(readerInputIsLayoutPress('wheel', submit), false, 'a wheel over Submit still scrolls')
+  assert.equal(readerInputIsLayoutPress('click', elsewhere), false)
+})
+
+test('submitting the block ends the hold on the entry worked in for a reader at the bottom', () => {
+  const entryHold = { kind: 'ANCHOR_AT', key: 'owner-requests', targetKey: 'request:r-title', offset: 400 }
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, intentVersion: 3, atBottom: true }), { kind: 'FOLLOW_BOTTOM' })
+  assert.deepEqual(modeAfterEntrySubmit({ mode: entryHold, followedAt: 3, intentVersion: 3 }), { kind: 'FOLLOW_BOTTOM' },
+    'a hold that replaced following follows again')
+  assert.equal(modeAfterEntrySubmit({ mode: entryHold, followedAt: 2, intentVersion: 3 }), null,
+    'a reader who scrolled up since keeps their hold')
+  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'ANCHOR_AT', key: 'm1', offset: 0 }, intentVersion: 1, atBottom: true }), null,
+    'an ordinary reading hold is not an entry hold')
+  assert.equal(modeAfterEntrySubmit({ mode: { kind: 'FOLLOW_BOTTOM' }, intentVersion: 1, atBottom: true }), null)
 })

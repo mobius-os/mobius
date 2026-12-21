@@ -92,13 +92,21 @@ def test_a_failed_write_is_reported_not_raised(tmp_path):
 
 
 def test_the_last_recorded_state_is_the_newest_line_or_nothing(tmp_path):
-  assert last_recorded_state(tmp_path) is None
+  now = utc(2026, 12, 8, 2)
+  assert last_recorded_state(tmp_path, now) is None
 
   record_transition(tmp_path, line(utc(2026, 12, 8, 1), True, False))
   record_transition(tmp_path, line(utc(2026, 12, 8, 2), False, True))
 
-  assert last_recorded_state(tmp_path) == (False, True)
+  assert last_recorded_state(tmp_path, now) == (False, True)
   assert transitions_path(tmp_path).name == "sleep-transitions.jsonl"
+
+
+def test_restart_matches_record_precision_and_keeps_last_tie(tmp_path):
+  now = utc(2026, 12, 8, 2).replace(microsecond=89000)
+  record_transition(tmp_path, transition_record(verdict(True, True), now))
+  record_transition(tmp_path, transition_record(verdict(False, False), now))
+  assert last_recorded_state(tmp_path, now) == (False, False)
 
 
 # --- the summary ---
@@ -199,3 +207,27 @@ def test_garbled_lines_are_ignored_and_no_record_means_no_summary():
 
   assert summarize([], utc(2026, 12, 8), UTC, days=7)["days"] == []
   assert summarize(records, utc(2026, 12, 8, 1, 0), UTC, days=7)["transitions"] == 1
+
+
+def test_a_future_transition_cannot_close_a_current_stretch():
+  now = utc(2026, 12, 8, 12)
+  records = [line(now - timedelta(hours=1), True), line(now + timedelta(hours=1), False)]
+  current = summarize(records, now, UTC, days=1)
+  assert current["longest_stretches"]["could_sleep"][0]["ongoing"] is True
+  assert current["transitions"] == 1
+  later = summarize(records, now + timedelta(hours=1), UTC, days=1)
+  assert later["transitions"] == 2
+  assert later["longest_stretches"]["could_sleep"][0]["ongoing"] is False
+
+
+def test_future_only_history_has_not_started():
+  now = utc(2026, 12, 8, 12)
+  assert summarize([line(now + timedelta(hours=1), True)], now, UTC, days=1) == (
+    summarize([], now, UTC, days=1)
+  )
+
+
+def test_transition_written_in_the_current_tenth_is_not_future():
+  now = utc(2026, 12, 8, 12).replace(microsecond=89000)
+  record = transition_record(verdict(True, True), now)
+  assert summarize([record], now, UTC, days=1)["transitions"] == 1

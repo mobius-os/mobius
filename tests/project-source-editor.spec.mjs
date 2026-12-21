@@ -1,10 +1,12 @@
-/** The artifact shortcut edits source in the file's tab without discarding another file's draft. */
+/** The artifact shortcut edits source in the file's tab, which saves itself.
+ * Since #2522 a project file has no Save or Cancel: typing is written shortly
+ * after each pause, the file's tab keeps its text, and Done leaves the editor. */
 import { expect, test } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
-test('artifact source opens in Code, preserves drafts, and supports Save and Cancel', async ({ page, request }) => {
+test('artifact source opens in Code, keeps each file in its own tab, and saves itself until Done', async ({ page, request }) => {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const token = await page.evaluate(() => localStorage.getItem('token'))
   expect(token).toBeTruthy()
@@ -15,6 +17,7 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
   expect(created.ok()).toBeTruthy()
   const project = await created.json()
   const url = `${BASE}/api/projects/${project.id}`
+  const savedContent = async path => (await (await request.get(`${url}/file?path=${path}`, { headers })).json()).content
   try {
     for (const [path, content] of [['index.html', '<h1>Original</h1>'], ['other.md', '# Other']]) {
       const seeded = await request.put(`${url}/file?path=${path}`, { headers, data: { content, expected_revision: null } })
@@ -31,38 +34,42 @@ test('artifact source opens in Code, preserves drafts, and supports Save and Can
     })
     await page.route(`**/api/projects/${project.id}/artifacts/*/build`, route => route.fulfill({ json: {} }))
     await page.goto(`${BASE}/shell/?project=${project.id}`)
-    // Past three results the sidebar folds them into See all: the Results page.
-    await page.getByRole('button', { name: 'See all', exact: true }).click()
+    // The project sidebar's Artifacts header opens every result as a page tab.
+    await page.getByRole('button', { name: 'Artifacts, 4. Open all artifacts', exact: true }).click()
     await page.getByRole('button', { name: 'Edit source of First' }).click()
-    const editor = page.getByRole('textbox', { name: 'Edit index.html' })
-    await expect(editor).toHaveValue('<h1>Original</h1>')
+    const editor = page.getByRole('textbox', { name: 'Edit index.html', exact: true })
+    await expect(editor).toHaveText('<h1>Original</h1>')
     await expect(page.getByRole('button', { name: 'Code', exact: true })).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByText('Editing · no changes', { exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled()
+    const state = page.locator('.project-source-editor__state')
+    await expect(state).toHaveText('Saved')
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0)
+
+    // Typing saves itself after a pause, without any Save action.
     await editor.fill('<h1>Draft</h1>')
-    await expect(page.getByText('Editing · unsaved changes', { exact: true })).toBeVisible()
+    await expect.poll(() => savedContent('index.html'), { timeout: 10000 }).toBe('<h1>Draft</h1>')
+    await expect(state).toHaveText('Saved')
 
-    // Another file opens in a tab of its own; the draft waits in its tab.
-    await page.getByRole('tab', { name: /^Results/ }).click()
+    // Another file opens in a tab of its own; the first file's tab keeps its text.
+    await page.getByRole('tab', { name: /^Artifacts/ }).click()
     await page.getByRole('button', { name: 'Edit source of Second' }).click()
-    await expect(page.getByRole('textbox', { name: 'Edit other.md' })).toHaveValue('# Other')
-    await page.getByRole('tab', { name: /^index\.html •/ }).click()
-    await expect(editor).toHaveValue('<h1>Draft</h1>')
-    page.once('dialog', dialog => dialog.dismiss())
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(editor).toHaveValue('<h1>Draft</h1>')
-    page.once('dialog', dialog => dialog.accept())
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Original</h1>')
+    await expect(page.getByRole('textbox', { name: 'Edit other.md', exact: true })).toHaveText('# Other')
+    // A file left with nothing unsaved comes back read, not in the editor.
+    await page.getByRole('tab', { name: /^index\.html/ }).click()
+    await expect(editor).toHaveCount(0)
+    await page.getByRole('button', { name: 'Code', exact: true }).click()
+    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Draft</h1>')
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(editor).toHaveText('<h1>Draft</h1>')
 
-    await page.getByRole('tab', { name: /^Results/ }).click()
-    await page.getByRole('button', { name: 'Edit source of First' }).click()
+    // Done leaves the editor and shows the saved file.
     await editor.fill('<h1>Saved</h1>')
-    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await page.getByRole('button', { name: 'Done', exact: true }).click()
     await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    const saved = await request.get(`${url}/file?path=index.html`, { headers })
-    expect((await saved.json()).content).toBe('<h1>Saved</h1>')
+    await expect(editor).toHaveCount(0)
+    await expect(page.locator('.project-finder__surface')).toContainText('<h1>Saved</h1>')
+    await expect.poll(() => savedContent('index.html'), { timeout: 10000 }).toBe('<h1>Saved</h1>')
+    expect(await savedContent('other.md')).toBe('# Other')
   } finally {
     const removed = await request.delete(url, { headers })
     expect(removed.status()).toBe(204)

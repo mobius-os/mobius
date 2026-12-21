@@ -2985,7 +2985,8 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       "push_pending": {"push", "advance_successor_branch"},
       "push_ambiguous": {"push", "advance_successor_branch"},
       "branch_published": {"push", "advance_successor_branch"},
-      "pr_ambiguous": {"retarget_successor_pr", "reconcile_pr", "advance_successor", "update_pr"},
+      "pr_ambiguous": {"retarget_successor_pr", "reconcile_pr", "advance_successor", "update_pr",
+                       "native_attach_pr"},
       "complete": {"reconcile_pr", "retarget_successor_pr", "advance_successor", "update_pr"},
     },
   }
@@ -3059,7 +3060,8 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     )
   except ContributionSubmitError:
     return changed("The exact reviewed PR text witness is incomplete.")
-  if body is None:
+  # A native attachment edit's witness is the live body itself (read below).
+  if body is None and effect != "native_attach_pr":
     return unavailable("The signed screenshot publication witness is incomplete.")
   if action == "pr_update" and effect == "update_pr" and (
     (title, body) != old_text
@@ -3146,6 +3148,18 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
       or remote_repo.get("full_name") != head_repo or head.get("ref") != branch
       or head.get("sha") != head_sha or base_repo.get("full_name") != repo_name):
     return changed("The public PR identity differs from the signed review.")
+  native_witness = None
+  if effect == "native_attach_pr" and live.get("title") == title and isinstance(live.get("body"), str):
+    try:
+      urls = contribution_screenshots.native_urls(
+        _exact_reviewed_pr_text(candidate)[1], live["body"],
+        contribution_screenshots.plan_entries(plan),
+      )
+    except ContributionSubmitError:
+      urls = None
+    if urls:
+      body = live["body"]
+      native_witness = {"repo": repo_name, "native": True, "urls": urls}
   if (live.get("title"), live.get("body")) != (title, body):
     # The old text means the edit has not landed; sending it again is safe.
     if (live.get("title"), live.get("body")) == old_text:
@@ -3203,6 +3217,7 @@ def observe_publication_effect(record: dict, attempt: dict) -> dict:
     # Whether the PR targets the repository's default branch; None when GitHub did not say.
     "base_is_default": base == default_branch if isinstance(default_branch, str) and default_branch else None,
     **labels,
+    **({"last_submit_screenshots": native_witness} if native_witness else {}),
   })
 
 
@@ -3248,6 +3263,16 @@ def _published_pr_body(plan: dict, body: str, patch: dict, branch: str) -> str |
   witness = patch.get("last_submit_screenshots")
   if not isinstance(witness, dict):
     return None
+  if witness.get("native") is True:
+    # Native attachments exist only on an update to an already-open PR.
+    urls = witness.get("urls")
+    if (plan.get("action") != "pr_update" or witness.get("repo") != plan.get("repo")
+        or not isinstance(urls, dict)):
+      return None
+    try:
+      return contribution_screenshots.native_body(body, entries, urls)
+    except ContributionSubmitError:
+      return None
   commit = str(witness.get("commit") or "")
   if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
     return None
@@ -3299,20 +3324,175 @@ def _assert_reviewed_existing_pr_metadata(
   )
 
 
+def _assert_native_attachments_allowed(
+  repo: Path, upstream_repo: str, state: dict, token: str,
+) -> None:
+  """Refuse, before anything is sent, a native upload GitHub would reject.
+
+  GitHub accepts description attachments only from a user token (OAuth or a
+  classic personal-access token) with write access to the repository.
+  """
+  if state.get("token_source") != "device" and not (
+    state.get("token_source") == "pat" and token.startswith("ghp_")
+  ):
+    raise ContributionSubmitError(
+      "Native GitHub attachments require the connected owner's OAuth "
+      "or classic personal-access token. Nothing was sent.",
+      code="screenshot_upload_failed",
+    )
+  if not _git_ops._has_upstream_push_permission(repo, upstream_repo):
+    raise ContributionSubmitError(
+      f"GitHub accepts screenshots on {upstream_repo} only from accounts "
+      "with write access to it. Nothing was sent; send the update "
+      "without screenshots instead.",
+      code="screenshot_upload_failed",
+    )
+
+
+def _landed_native_edit(
+  repo: Path, upstream_repo: str, number: int, title: str, desired_body: str,
+  screenshots: list[dict],
+) -> tuple[str, dict[str, str]] | None:
+  """The live body and its image URLs when the PR shows exactly the reviewed
+  title and body with gh's native substitution of every ``./NAME``, else None.
+
+  gh rewrites a reference only to the asset it uploaded for that file, so this
+  body is the witness that the reviewed images are attached.
+  """
+  try:
+    reply = _git_ops._gh(repo, "api", f"repos/{upstream_repo}/pulls/{number}", check=False)
+    live = json.loads(reply.stdout or "null") if reply.returncode == 0 else None
+  except (OSError, subprocess.TimeoutExpired, ValueError):
+    return None
+  live_body = live.get("body") if isinstance(live, dict) else None
+  if not isinstance(live_body, str) or live.get("title") != title:
+    return None
+  urls = contribution_screenshots.native_urls(desired_body, live_body, screenshots)
+  return (live_body, urls) if urls else None
+
+
+def _publish_native_attachment_edit(
+  repo: Path, *, upstream_repo: str, number: int, head_repository: str,
+  head_sha: str, branch: str, base_branch: str, base_sha: str | None,
+  url: str, old: tuple[str, str | None], title: str, desired_body: str,
+  record_patch: dict, attempt_event: Callable[[str, dict, dict | None], None] | None,
+  native_screenshots: tuple[Path, list[dict]],
+) -> None:
+  """One ``gh pr edit --attach`` of the reviewed text and images.
+
+  gh uploads each image before it edits the body, so the signed ambiguous
+  receipt is written first. A retry first reads the PR: an edit that already
+  landed is recorded without uploading again, and the upload runs again only
+  while GitHub still shows the exact old text (an earlier partial upload left
+  only unreferenced assets). Any other text stops for a fresh review.
+  """
+  if attempt_event is None:
+    raise ContributionSubmitError(
+      "Native attachments need a durable publication receipt before upload.",
+      code="screenshot_upload_failed", record_patch=record_patch,
+    )
+  record_path, screenshots = native_screenshots
+  identity = dict(
+    expected_head_repository=head_repository, expected_head_sha=head_sha,
+    branch=branch, base_branch=base_branch, expected_base_sha=base_sha,
+  )
+  pending = {
+    "action": "native_attach_pr", "repo": upstream_repo, "number": number,
+    "url": url, "head_repository": head_repository, "branch": branch,
+    "head_sha": head_sha, "base_branch": base_branch,
+  }
+  landed = _landed_native_edit(repo, upstream_repo, number, title, desired_body, screenshots)
+  if landed is None:
+    if _confirm_existing_pr_update(
+      repo, upstream_repo, number, **identity,
+      expected_title=old[0], expected_body=old[1],
+    ) is None:
+      raise ContributionSubmitError(
+        "The PR changed after its branch was published. Its description was "
+        "not edited; refresh and review it again.",
+        code="review_refresh_needed", record_patch=record_patch,
+      )
+    contribution_screenshots.verify(record_path, screenshots)
+    attempt_event("pr_ambiguous", pending, record_patch)
+    try:
+      with tempfile.TemporaryDirectory(
+        prefix="native-pr-shots-", dir=_git_ops.scratch_root(),
+      ) as folder:
+        root = Path(folder)
+        attachments = []
+        for entry in screenshots:
+          (root / entry["name"]).write_bytes(
+            contribution_screenshots.approved_bytes(record_path, entry),
+          )
+          # The same ./NAME the body references, resolved in gh's folder.
+          attachments.extend(("--attach", f"./{entry['name']}"))
+        (root / "body.md").write_text(
+          contribution_screenshots.native_body(desired_body, screenshots),
+          encoding="utf-8",
+        )
+        edited = _git_ops._gh(
+          repo, "pr", "edit", str(number), "-R", upstream_repo,
+          "--title", title, "--body-file", "body.md", *attachments,
+          check=False, workdir=root,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+      raise ContributionSubmitError(
+        "The screenshot upload outcome is unknown. Check the outcome or "
+        "send the update again; a landed edit is never uploaded twice.",
+        status_code=503, code="update_unconfirmed", record_patch=record_patch,
+      ) from exc
+    landed = _landed_native_edit(repo, upstream_repo, number, title, desired_body, screenshots)
+    if landed is None:
+      raise ContributionSubmitError(
+        "GitHub did not confirm the PR edit with its screenshots. Check the "
+        "outcome or send the update again; a landed edit is never uploaded twice.",
+        status_code=503, code="update_unconfirmed",
+        detail=readable_output(edited.stderr or "")[:400] if edited.returncode else None,
+        record_patch=record_patch,
+      )
+  live_body, urls = landed
+  record_patch["last_submit_screenshots"] = {
+    "repo": upstream_repo, "native": True, "urls": urls,
+  }
+  attempt_event("pr_ambiguous", {
+    **pending, "action": "update_pr", "title": title, "body": live_body,
+  }, record_patch)
+  if _confirm_existing_pr_update(
+    repo, upstream_repo, number, **identity,
+    expected_title=title, expected_body=live_body,
+  ) is None:
+    raise ContributionSubmitError(
+      "The screenshot edit landed, but the exact PR is not confirmed. "
+      "Check the outcome before sending again.", status_code=503,
+      code="update_unconfirmed", record_patch=record_patch,
+    )
+
+
 def _publish_reviewed_existing_pr_text(
   record: dict, repo: Path, *, upstream_repo: str, number: int,
   head_repository: str, head_sha: str, branch: str, base_branch: str,
   base_sha: str | None, url: str, desired_body: str, record_patch: dict,
   attempt_event: Callable[[str, dict, dict | None], None] | None,
+  native_screenshots: tuple[Path, list[dict]] | None = None,
 ) -> None:
   """Send the reviewed title/body edit while GitHub shows the old or new text.
 
   The caller owns branch/base settlement. The PATCH is idempotent, so a retry
   after a lost response is as safe as the first attempt, and a no-op once the
-  reviewed text already shows. Any other text is refused.
+  reviewed text already shows. Any other text is refused. Screenshots attached
+  natively take their own path (``_publish_native_attachment_edit``).
   """
   old = _reviewed_existing_pr_metadata(record)
   title, _draft = _exact_reviewed_pr_text(record)
+  if native_screenshots is not None:
+    _publish_native_attachment_edit(
+      repo, upstream_repo=upstream_repo, number=number,
+      head_repository=head_repository, head_sha=head_sha, branch=branch,
+      base_branch=base_branch, base_sha=base_sha, url=url, old=old, title=title,
+      desired_body=desired_body, record_patch=record_patch,
+      attempt_event=attempt_event, native_screenshots=native_screenshots,
+    )
+    return
   if (title, desired_body) == old:
     return
   confirmed_old = _confirm_existing_pr_update(
@@ -4136,6 +4316,7 @@ def _publish_reviewed_screenshots(
   branch: str,
   author: tuple[str, str],
   record_patch: dict,
+  attempt_event: Callable[[str, dict, dict | None], None] | None = None,
 ) -> tuple[str, dict, str]:
   """Upload a PR's approved screenshots and pin its description to them.
 
@@ -4171,6 +4352,15 @@ def _publish_reviewed_screenshots(
         code="screenshot_upload_failed",
       )
     if private and not owns_target:
+      # This is the last read-only boundary before fork/upload. Only a fresh
+      # signed armed execution may retain this zero-write fact; an earlier
+      # normalization, replay, or partial upload cannot manufacture it.
+      if attempt_event is not None:
+        attempt_event("preupload_refused", {
+          "action": "screenshot_private_fork",
+          "repo": upstream_repo,
+          "branch": branch,
+        }, {})
       raise ContributionSubmitError(
         f"{upstream_repo} is private, so its screenshots would be hosted in "
         "your private fork, and GitHub shows a private fork's images only to "
@@ -4683,14 +4873,29 @@ def _submit_prepared_pr(
         raise _git_ops._merge_error_patch(exc, record_patch) from exc
 
     screenshot_repo = None
+    native_screenshots = None
     screenshots = contribution_screenshots.plan_entries(plan)
     if screenshots:
-      body, record_patch, screenshot_repo = _publish_reviewed_screenshots(
-        record, diff_path, repo, screenshots, body,
-        upstream_repo=upstream_repo, login=login, branch=branch,
-        author=(author_name, author_email),
-        record_patch=record_patch,
-      )
+      private = _git_ops.repository_private(repo, upstream_repo)
+      owns_target = upstream_repo.split("/", 1)[0].casefold() == login.casefold()
+      if private is True and not owns_target and expected_existing_pr_number is not None:
+        # A private fork's branch assets are not visible to every PR reader,
+        # so an open PR's images are attached natively to its base repository.
+        _assert_native_attachments_allowed(repo, upstream_repo, state, token)
+        contribution_screenshots.verify(diff_path.with_suffix(".json"), screenshots)
+        _check_screenshot_body(
+          body, screenshots, upstream_repo=upstream_repo, login=login,
+          branch=branch, record_patch=record_patch,
+        )
+        native_screenshots = (diff_path.with_suffix(".json"), screenshots)
+      else:
+        body, record_patch, screenshot_repo = _publish_reviewed_screenshots(
+          record, diff_path, repo, screenshots, body,
+          upstream_repo=upstream_repo, login=login, branch=branch,
+          author=(author_name, author_email),
+          record_patch=record_patch,
+          attempt_event=attempt_event,
+        )
 
     if same_repo_submission:
       push_remote = f"https://github.com/{upstream_repo}.git"
@@ -4985,7 +5190,10 @@ def _submit_prepared_pr(
         branch=branch, base_branch=submit_base, base_sha=existing_base_sha,
         url=existing_url, desired_body=body, record_patch=pushed_patch,
         attempt_event=attempt_event,
+        native_screenshots=native_screenshots,
       )
+      if native_screenshots is not None:
+        body = _published_pr_body(plan, body, pushed_patch, branch) or body
       completed_patch = _git_ops._record_patch_with(
         pushed_patch, {"publication_stage": existing_stage},
       )

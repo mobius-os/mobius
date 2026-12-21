@@ -76,6 +76,7 @@ import { consumeProjectCopyRequest, clearProjectCopyRequest } from '../../lib/pr
 import { waitingPaymentNotice } from '../../lib/creditsPayment.js'
 import { defaultProjectName } from '../Projects/ProjectTypeIcon.jsx'
 import { buildEventProjectId, isArtifactBuildEvent, projectEntryTarget, resultDisplayName } from '../../lib/projectArtifacts.js'
+import { projectOpenTabsKey, readProjectOpenTabs, settleTabRequest } from '../../lib/projectOpenTabs.js'
 import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
@@ -256,6 +257,7 @@ import { appsWaitingForKeys } from '../../lib/keyRequestPlaces.js'
 import { hostEdgeSwipeBack } from '../../utils/installPlatform.js'
 import { DESKTOP_DENSITY_CLASS } from '../../lib/desktopDensity.js'
 import AppChatPreview, { useAppChatPreviews } from './AppChatPreview.jsx'
+import { PaneHostProvider, usePaneHostRefs } from '../ui/PaneHost.jsx'
 
 const EMPTY_LIST = Object.freeze([])
 // Reconnect list reads order durable state ahead of buffered system events, so
@@ -926,7 +928,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // Settings; this token lets that live instance re-read authoritative status
   // even when a multi-pane workspace deliberately defers the full-page reload.
   const [settingsRefreshToken, setSettingsRefreshToken] = useState(0)
-  const settingsPaneRef = useRef(null)
   const notifyShell = useCallback((message, options) => {
     notificationCenterActionsRef.current?.addNotice(message, options)
   }, [])
@@ -1489,6 +1490,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   useEffect(() => { visibleChatIdsRef.current = visibleChatIds }, [visibleChatIds])
   const visibleAppIdsRef = useRef(visibleAppIds)
   useEffect(() => { visibleAppIdsRef.current = visibleAppIds }, [visibleAppIds])
+  // Every pane's element hosts the overlays opened inside it (PaneHost.jsx).
+  const paneHostRef = usePaneHostRefs()
   const appChatPreviews = useAppChatPreviews(visibleAppIds)
   const { show: showAppChatPreview } = appChatPreviews
   // Retained chat surfaces for BOTH layout worlds. A chat selected in Standard's
@@ -1741,6 +1744,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // { projectId, tab, key }: the shell asking a project to show one of its
   // own tabs ('chat:<id>' or 'artifact:<id>').
   const [projectTabRequest, setProjectTabRequest] = useState(null)
+  // A request is met once: its project shows it and lets it go, so closing
+  // what it opened and reopening the project returns to the saved place.
+  const handledProjectTabRequest = useCallback(request => {
+    setProjectTabRequest(current => settleTabRequest(current, request))
+  }, [])
   const projectChatLookup = useMemo(() => {
     const next = { ...projectChatMeta }
     for (const project of projects) {
@@ -1846,7 +1854,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
   // An ordinary entry (the list, Recents, a launcher, a new project) that opens
   // a project's tab fresh shows its main result, or else its main file, rather
   // than an empty pane. Re-entering an open tab, Back to project, chips, and
-  // restored tabs keep whatever the project already shows.
+  // restored tabs keep whatever the project already shows, and so does a
+  // project this browser tab has a saved place in: that place comes first.
   function enterProject(project) {
     if (!project?.id) return
     const projectId = String(project.id)
@@ -1854,7 +1863,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openProject(project)
     const row = projectById.get(projectId) || project
     if (alreadyOpen || linkedProjectAppId(row) || sourceAppByWorkspaceId.has(projectId)) return
-    const target = projectEntryTarget(row)
+    const target = projectEntryTarget(row, { place: readProjectOpenTabs(projectOpenTabsKey(projectId)) })
     if (target?.kind === 'result') setProjectTabRequest({ projectId, tab: `artifact:${target.artifactId}`, key: Date.now() })
     else if (target?.kind === 'file') setProjectEntryFile({ projectId, path: target.path, key: Date.now() })
   }
@@ -5636,11 +5645,11 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           } : null
           const app = apps.find(a => String(a.id) === String(id))
           const previewChatId = appRuntimeVisible ? appChatPreviews.previews[String(id)] : null
-          const appHostRef = appChatPreviews.hostRef(id)
+          const appHostRef = paneHostRef('app', id)
           return (
           <div
             key={id}
-            ref={appHostRef.attach}
+            ref={appHostRef}
             data-app-frame-owner=""
             id={paned ? panePanelDomId(paned.paneId, tabKey) : undefined}
             role={paned ? 'tabpanel' : undefined}
@@ -5660,6 +5669,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             onPointerDownCapture={paned && !modeBeatActive
               ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId }) : undefined}
           >
+            <PaneHostProvider hostRef={appHostRef}>
             <LazySurface
               key={`ab-${id}`}
               label="app"
@@ -5720,6 +5730,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
             </LazySurface>
             {previewChatId && <AppChatPreview key={previewChatId} appId={id} chatId={previewChatId}
               hostRef={appHostRef} onOpenChat={openChatFromAppPreview} onClose={appChatPreviews.close} />}
+            </PaneHostProvider>
           </div>
           )
         })}
@@ -5781,6 +5792,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
             <div
               key={surfaceKey}
+              ref={paneHostRef('chat', surfaceKey)}
               id={tabPanel ? panePanelDomId(paneId, tabKey) : undefined}
               role={tabPanel ? 'tabpanel' : undefined}
               aria-labelledby={tabPanel ? paneTabDomId(paneId, tabKey) : undefined}
@@ -5821,6 +5833,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 }
                 : undefined}
             >
+              <PaneHostProvider hostRef={paneHostRef('chat', surfaceKey)}>
               <PaneChatView
                 chatId={chatId}
                 paneId={paneId}
@@ -5873,6 +5886,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   ? null
                   : handlePaneChatDisplayReady}
               />
+              </PaneHostProvider>
             </div>
           )
         })}
@@ -5931,6 +5945,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
             <div
               key="projects"
+              ref={paneHostRef('projects', 'projects')}
               id={projectsPaned ? panePanelDomId(projectsPaned.paneId, PROJECTS_KEY) : undefined}
               role={projectsPaned ? 'tabpanel' : undefined}
               aria-labelledby={projectsPaned ? paneTabDomId(projectsPaned.paneId, PROJECTS_KEY) : undefined}
@@ -5946,6 +5961,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? () => dispatchWorkspace({ type: 'FOCUS', paneId: projectsPaned.paneId })
                 : undefined}
             >
+              <PaneHostProvider hostRef={paneHostRef('projects', 'projects')}>
               {projectsDirectoryShown && (
                 <LazySurface
                   label="projects-directory"
@@ -5973,6 +5989,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   />
                 </LazySurface>
               )}
+              </PaneHostProvider>
             </div>
           )
         })()}
@@ -6003,6 +6020,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
             <div
               key={key}
+              ref={paneHostRef('project', key)}
               id={paned ? panePanelDomId(paned.paneId, key) : undefined}
               role={paned ? 'tabpanel' : undefined}
               aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
@@ -6018,6 +6036,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId })
                 : undefined}
             >
+              <PaneHostProvider hostRef={paneHostRef('project', key)}>
               <LazySurface
                 label="project-workspace"
                 recoveryKey={key}
@@ -6038,6 +6057,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     inFront={covering}
                     onBack={backToProjects}
                     entryFile={projectEntryFile?.projectId === projectId ? projectEntryFile : null}
+                    onTabRequestHandled={handledProjectTabRequest}
                     onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === projectId ? null : current))}
                   />
                 ) : (
@@ -6065,6 +6085,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                     inFront={covering}
                     onBack={backToProjects}
                     entryFile={projectEntryFile?.projectId === String(project.id) ? projectEntryFile : null}
+                    onTabRequestHandled={handledProjectTabRequest}
                     onEntryFileHandled={() => setProjectEntryFile(current => (current?.projectId === String(project.id) ? null : current))}
                     startRenaming={String(projectRenameId) === String(project.id)}
                     onRename={name => renameProject(project, name)}
@@ -6073,6 +6094,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   />
                 )}
               </LazySurface>
+              </PaneHostProvider>
             </div>
           )
         })}
@@ -6131,6 +6153,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
             <div
               key={key}
+              ref={paneHostRef('project', key)}
               id={paned ? panePanelDomId(paned.paneId, key) : undefined}
               role={paned ? 'tabpanel' : undefined}
               aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
@@ -6146,6 +6169,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId })
                 : undefined}
             >
+              <PaneHostProvider hostRef={paneHostRef('project', key)}>
               <LazySurface
                 label="artifact-workspace"
                 recoveryKey={key}
@@ -6176,6 +6200,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   />
                 )}
               </LazySurface>
+              </PaneHostProvider>
             </div>
           )
         })}
@@ -6200,6 +6225,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
             <div
               key={key}
+              ref={paneHostRef('remote-chat', key)}
               id={paned ? panePanelDomId(paned.paneId, key) : undefined}
               role={paned ? 'tabpanel' : undefined}
               aria-labelledby={paned ? paneTabDomId(paned.paneId, key) : undefined}
@@ -6215,6 +6241,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                 ? () => dispatchWorkspace({ type: 'FOCUS', paneId: paned.paneId })
                 : undefined}
             >
+              <PaneHostProvider hostRef={paneHostRef('remote-chat', key)}>
               <LazySurface
                 label="remote-project-chat"
                 recoveryKey={key}
@@ -6227,6 +6254,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
                   onClose={() => closeRemoteChat(parsed.projectId, parsed.chatId)}
                 />
               </LazySurface>
+              </PaneHostProvider>
             </div>
           )
         })}
@@ -6251,7 +6279,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
           return (
           <div
             key="settings"
-            ref={settingsPaneRef}
+            ref={paneHostRef('settings', 'settings')}
             id={settingsTabPanel
               ? panePanelDomId(settingsPaned.paneId, SETTINGS_KEY)
               : undefined}
@@ -6271,18 +6299,19 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               ? () => dispatchWorkspace({ type: 'FOCUS', paneId: settingsPaned.paneId })
               : undefined}
           >
+            <PaneHostProvider hostRef={paneHostRef('settings', 'settings')}>
             <Suspense fallback={<SurfaceLoading label="Loading settings" />}>
               <SettingsView
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
                 focusTarget={settingsFocusTarget}
-                previewHostRef={settingsPaneRef}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}
                 onLeaveSharedAccess={sharedBrowserAccess?.onLeave || null}
                 onStatusBarThemeReload={reloadShell}
               />
             </Suspense>
+            </PaneHostProvider>
           </div>
           )
         })()}
@@ -6291,12 +6320,15 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
         {fullBleedKey === EMPTY_SINGLE_SURFACE_KEY && (
           <div
             key="home-new-chat"
+            ref={paneHostRef('chat', 'home-new-chat')}
             className="shell__view shell__chat-view shell__view--active"
           >
+            <PaneHostProvider hostRef={paneHostRef('chat', 'home-new-chat')}>
             <NewChatLanding
               failure={newChatLandingFailure}
               onRetry={requestEmptySingleNewChat}
             />
+            </PaneHostProvider>
           </div>
         )}
         {/* Chrome layer — sibling AFTER the content wrappers, over the whole

@@ -716,19 +716,38 @@ def test_agent_settings_override_rejects_unknown_keys():
   raise AssertionError("Expected ValidationError for unknown key")
 
 
-def test_agent_settings_override_accepts_codex_catalog_ultra_effort():
-  """Sol/Terra advertise `ultra`; the picker payload must round-trip."""
+@pytest.mark.parametrize(("model", "effort"), [
+  ("gpt-5.6-sol", "ultra"),
+  ("gpt-6.3-astra", "persistent"),
+])
+def test_agent_settings_override_accepts_codex_catalog_extended_efforts(model, effort):
+  """Codex catalogs advertise `ultra` and `persistent`; the picker payload
+  must round-trip."""
   settings = AgentSettingsOverride(
-    model="gpt-5.6-sol",
-    effort="ultra",
-    effort_by_provider={"codex": "ultra"},
+    model=model,
+    effort=effort,
+    effort_by_provider={"codex": effort},
   )
 
   assert settings.model_dump(exclude_unset=True) == {
-    "model": "gpt-5.6-sol",
-    "effort": "ultra",
-    "effort_by_provider": {"codex": "ultra"},
+    "model": model,
+    "effort": effort,
+    "effort_by_provider": {"codex": effort},
   }
+
+
+def test_provider_switch_to_codex_accepts_persistent_effort():
+  """A switch into Codex keeps the long-running `persistent` level that
+  GPT-6.3 Astra advertises instead of refusing it at the switch boundary."""
+  from app.schemas import ChatProviderSwitch
+
+  switch = ChatProviderSwitch(
+    provider="codex",
+    switch_id="switch-1",
+    agent_settings_json={"model": "gpt-6.3-astra", "effort": "persistent"},
+  )
+
+  assert switch.agent_settings_json.effort == "persistent"
 
 
 def test_patch_chat_provider_and_model_in_same_request(

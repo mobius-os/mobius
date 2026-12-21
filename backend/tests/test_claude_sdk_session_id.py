@@ -268,36 +268,35 @@ def test_resumed_context_none_when_empty(db):
   assert _build_resumed_context(None, history_rows=0) is None
 
 
-def test_resumed_context_carries_the_saved_digest_and_only_later_messages(db):
-  """A lost session restarts from the chat's digest, not only its last turns.
+def test_resumed_context_carries_the_recent_transcript_and_the_journal(db):
+  """A lost session restarts from its newest messages, summary and journal.
 
-  The digest stands in for the messages it verifiably covers, exactly as in a
-  provider switch, so work older than the recent tail is not forgotten.
+  The transcript is the continuity source: every message that fits is shown
+  word for word, and the journal adds what the agent chose to keep.
   """
   from app.chat_context import _build_resumed_context
-  from app.chat_continuity import apply_checkpoint, checkpoint_coverage, note_path
+  from app.chat_continuity import apply_checkpoint, note_path
   from app.config import get_settings
 
-  covered = [
-    {"role": "user", "content": "COVERED opening request"},
-    {"role": "assistant", "content": "COVERED first answer"},
+  history = [
+    {"role": "user", "content": "OPENING request"},
+    {"role": "assistant", "content": "FIRST answer"},
+    {"role": "user", "content": "TAIL follow-up"},
   ]
-  row = _chat_row(db, covered + [{"role": "user", "content": "TAIL follow-up"}])
+  row = _chat_row(db, history)
   path = note_path(get_settings().data_dir, row.id)
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text(apply_checkpoint(
     None, name="chat", summary="Building the notes app.",
     digest="Decision: tags are stored per note.",
-    coverage=checkpoint_coverage(covered, "no-live-run"),
   ), encoding="utf-8")
 
   block = _build_resumed_context(row, history_rows=3)
 
   assert "Decision: tags are stored per note." in block
   assert "Building the notes app." in block
-  assert "TAIL follow-up" in block
-  assert "COVERED first answer" not in block
-  # What the digest stands in for stays readable from the originals.
+  assert "TAIL follow-up" in block and "FIRST answer" in block
+  # Older history stays readable from the originals.
   assert f"/api/chats/{row.id}?limit=100&before=3" in block
 
 

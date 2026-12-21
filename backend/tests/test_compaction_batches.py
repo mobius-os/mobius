@@ -167,14 +167,48 @@ async def test_existing_auto_handoff_still_rejects_oversized_source(fake_auth, m
     )
 
 
-def test_source_builder_preserves_digest_and_transcript_markers():
+def test_source_builder_puts_the_note_as_guidance_before_the_whole_transcript():
   source = compaction.build_synthesis_source(
-    [{"role": "user", "content": "hello"}], " digest ",
+    [{"role": "user", "content": "hello"}],
+    "## Summary\n summary \n\n## Digest\n journal \n",
   )
   assert source == (
-    "--- FULL CHAT DIGEST ---\ndigest\n\n"
-    "--- CURRENT CHAT TRANSCRIPT ---\nUSER: hello"
+    "--- CHAT SUMMARY (GUIDANCE) ---\nsummary\n\n"
+    "--- CHAT JOURNAL (GUIDANCE: decisions and findings recorded when they "
+    "happened, not a full record) ---\njournal\n\n"
+    "--- CHAT TRANSCRIPT ---\nUSER: hello"
   )
   assert compaction.build_synthesis_source(
     [{"role": "user", "content": "hello"}]
-  ) == "--- LEGACY CHAT TRANSCRIPT ---\nUSER: hello"
+  ) == "--- CHAT TRANSCRIPT ---\nUSER: hello"
+
+
+def test_synthesis_starts_from_the_newest_briefing_and_reads_only_later_messages():
+  messages = [
+    {"role": "user", "content": "BEFORE the first compaction"},
+    {"role": "assistant", "kind": "compaction", "content": "OLDER briefing"},
+    {"role": "user", "content": "BETWEEN briefings"},
+    {"role": "assistant", "kind": "compaction", "content": "NEWEST briefing"},
+    {"role": "user", "content": "AFTER the newest briefing"},
+    {"role": "assistant", "kind": "compaction", "handover": "direct",
+     "content": "a provider-switch handover copy"},
+  ]
+
+  source = compaction.build_synthesis_source(messages)
+
+  assert "NEWEST briefing" in source and "AFTER the newest briefing" in source
+  for absent in ("BEFORE the first", "OLDER briefing", "BETWEEN briefings",
+                 "provider-switch handover copy"):
+    assert absent not in source
+  assert source.index("--- EARLIER BRIEFING OF THIS CHAT") < source.index(
+    "--- CHAT TRANSCRIPT SINCE THAT BRIEFING ---"
+  )
+
+
+def test_a_chat_with_nothing_after_its_briefing_has_nothing_new_to_compact():
+  with pytest.raises(compaction.CompactionError, match="Nothing new to compact"):
+    compaction.build_synthesis_source([
+      {"role": "user", "content": "old"},
+      {"role": "assistant", "kind": "compaction", "content": "briefing"},
+    ])
+

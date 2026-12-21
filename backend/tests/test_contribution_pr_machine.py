@@ -39,9 +39,17 @@ SPACE = {
 }
 
 
-def sweep():
-  for values in itertools.product(*SPACE.values()):
-    facts = {"head": "h2", "openThreads": 0, **dict(zip(SPACE, values))}
+# The sweep is checked in slices fixed by these leading facts, so parallel workers share it; together the
+# slices are exactly the whole product. reviewRequested stays SPACE's last fact: the sweep yields each request
+# right after the same facts without one, whose decision the request invariant then reuses.
+SLICED_BY = ("role", "lifecycle", "checks")
+SLICES = list(itertools.product(*(SPACE[fact] for fact in SLICED_BY)))
+
+
+def sweep(fixed=None):
+  space = {**SPACE, **{fact: [value] for fact, value in (fixed or {}).items()}}
+  for values in itertools.product(*space.values()):
+    facts = {"head": "h2", "openThreads": 0, **dict(zip(space, values))}
     # The fact reader sets a review request only on someone else's PR, so an author with one is not swept: half the cost.
     if facts["role"] == "author" and facts["reviewRequested"]:
       continue
@@ -58,8 +66,14 @@ def action(decision, action_id):
 
 # Ready to merge words the standing and the highlighted step, and it is all the agent's unattended merge
 # asks; the owner's own Merge is never switched off by it.
+# Three invariants ask it of the same facts in turn, so the last answer is kept while those facts are alive.
+_LAST_READY = [None, False]
+
+
 def ready_to_merge(facts):
-  return machine.not_ready_to_merge(facts) == ""
+  if _LAST_READY[0] is not facts:
+    _LAST_READY[:] = [facts, machine.not_ready_to_merge(facts) == ""]
+  return _LAST_READY[1]
 
 
 # What changes the PR or starts an agent on it, and what a quiet readable PR always offers its author or reviewer.
@@ -77,16 +91,17 @@ def other_approved_this_version(facts):
              and not review.get("bot") and review["by"] != facts["author"] for review in facts["reviews"])
 
 
+# Each condition is tested before readiness, which costs a fresh reading of the facts: the same rule, in the
+# order that skips that reading whenever the condition already holds.
 def ready_needs_approval_green_and_no_conflicts(decision, facts):
-  return not ready_to_merge(facts) or (
-    other_approved_this_version(facts) and facts["checks"] in ("pass", "none")
-    and facts["mergeable"] == "yes" and facts["lifecycle"] == "open")
+  return (other_approved_this_version(facts) and facts["checks"] in ("pass", "none")
+          and facts["mergeable"] == "yes" and facts["lifecycle"] == "open") or not ready_to_merge(facts)
 
 
 def not_ready_while_anyone_asks_for_changes(decision, facts):
-  return not ready_to_merge(facts) or not any(
+  return not any(
     review["state"] == "CHANGES_REQUESTED" and not review.get("bot") and review["by"] != facts["author"]
-    for review in facts["reviews"])
+    for review in facts["reviews"]) or not ready_to_merge(facts)
 
 
 def no_second_agent_job(decision, facts):
@@ -149,7 +164,17 @@ def a_review_request_changes_the_words_and_the_turn_only(decision, facts):
   if facts.get("reviewRequested") is not True:
     return True
   rows = lambda made: [(item["id"], item["enabled"], item["reason"]) for item in made["actions"]]
-  return rows(machine.decide({**facts, "reviewRequested": None})) == rows(decision)
+  return rows(decided_without_request(facts)) == rows(decision)
+
+
+# The sweep's last decision without a review request; decide is pure, so equal facts reuse it.
+_LAST_WITHOUT_REQUEST = [None, None]
+
+
+def decided_without_request(facts):
+  plain = {**facts, "reviewRequested": None}
+  seen, decision = _LAST_WITHOUT_REQUEST
+  return decision if seen == plain else machine.decide(plain)
 
 
 INVARIANTS = {
@@ -204,19 +229,28 @@ def test_every_invariant_holds_for_every_shared_case(name):
     assert holds(machine.decide(case["facts"]), case["facts"]), f"{name}: {case['name']}"
 
 
-def test_every_invariant_holds_across_the_whole_sweep_and_every_state_is_reachable():
-  # One pass: each sweep decision is checked against every invariant at once.
+@pytest.mark.parametrize("fixed", SLICES, ids=["-".join(values) for values in SLICES])
+def test_every_invariant_holds_across_the_whole_sweep(fixed):
+  # One pass per slice: each sweep decision is checked against every invariant at once.
   broken = {}
-  reached = {machine.decide(case["facts"])["state"] for case in CASES}
-  for facts in sweep():
+  for facts in sweep(dict(zip(SLICED_BY, fixed))):
     decision = machine.decide(facts)
-    reached.add(decision["state"])
+    if facts["reviewRequested"] is None:
+      _LAST_WITHOUT_REQUEST[:] = [facts, decision]
     for name, holds in INVARIANTS.items():
       if name not in broken and not holds(decision, facts):
         broken[name] = facts
   assert broken == {}
-  assert {"author.looked_again", "author.approved"} <= reached
+
+
+def test_every_state_is_reachable_from_the_shared_cases_or_the_sweep():
   never_reached_here = {"merged", "closed", "needs_answer", "sending", "author.approved_no_rights"}
+  wanted = (set(machine.STATES) - never_reached_here) | {"author.looked_again", "author.approved"}
+  reached = {machine.decide(case["facts"])["state"] for case in CASES}
+  # The sweep is walked only until every wanted state is reached, so a state lost from both still fails.
+  for facts in itertools.takewhile(lambda _: not wanted <= reached, sweep()):
+    reached.add(machine.decide(facts)["state"])
+  assert {"author.looked_again", "author.approved"} <= reached
   assert set(machine.STATES) - reached <= never_reached_here
   action_ids = {item.id for item in machine.ACTIONS}
   assert all(state["next"] in action_ids for state in machine.STATES.values() if state["next"])

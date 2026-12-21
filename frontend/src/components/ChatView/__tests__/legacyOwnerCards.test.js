@@ -1,8 +1,9 @@
-// Approval, Restart and Secure input cards saved by earlier releases still
-// render as decisions the owner can make, and settle through the same
-// handlers with the payload their routes accept (the backend side:
+// Approval and Secure input cards saved by earlier releases still render as
+// decisions the owner can make, and settle through the same handlers with the
+// payload their routes accept (the backend side:
 // test_owner_input_sensitive_requests.py, a barring card saved by an earlier
-// release).
+// release). A Restart card saved by an earlier release is history only:
+// migration 0134 closed every open one, and it renders read-only.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createElement } from 'react'
@@ -61,22 +62,14 @@ test('an answered legacy approval shows its decision and accepts no other', () =
   assert.match(html, /<button[^>]*disabled=""[^>]*>Submitted<\/button>/)
 })
 
-test('a legacy restart card offers only Restart now, and Continue sends that one option', async () => {
-  let posted
-  const card = renderHook(QuestionCard, {
+test('a legacy restart card saved open renders with nothing to press or write', () => {
+  // As the transcript renders it: never answerable, so disabled with no handler.
+  const html = renderToStaticMarkup(createElement(StaticQuestionCard, {
     chatId: 'c', questionId: 'q-restart', questions: restartQuestions, platformAction: restartV2,
-    onAnswer: (...args) => { posted = args; return true },
-  })
-  try {
-    const radios = elements(card.result.current).filter(node => node.props?.role === 'radio')
-    assert.equal(radios.length, 1, 'no Not now: a reply is written instead')
-    click(option(card.result.current, 'Restart now'))
-    assert.equal(submit(card.result.current).props.children, 'Continue')
-    click(submit(card.result.current))
-    await tick()
-    assert.equal(posted[2], 'q-restart')
-    assert.deepEqual(posted[3].selected_options, { restart: ['opt-r'] })
-  } finally { card.unmount() }
+    disabled: true,
+  }))
+  assert.match(html, /Restart Möbius now\?/)
+  assert.doesNotMatch(html, /tabindex="0"|tabIndex="0"|<textarea|>Continue<|>Submit</)
 })
 
 test('a settled legacy restart card says what happened and offers no controls', () => {

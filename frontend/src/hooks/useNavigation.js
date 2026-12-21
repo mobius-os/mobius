@@ -404,6 +404,11 @@ export default function useNavigation({
   // was issued for instead of treating the next dismissible traversal as the
   // currently mounted surface's Back gesture.
   const pendingHistoryDismissTraversalsRef = useRef([])
+  // One-way entries closed while another entry sat above them, by entry id,
+  // with their return state. History cannot remove an entry from beneath
+  // another, so the Back that later lands on one steps over it at once
+  // (handleBack) instead of leaving a Back that changes nothing.
+  const retiredHistoryDismissalsRef = useRef(new Map())
   // Legacy app-local levels are destructive: Back tells the iframe to close
   // them, and Forward cannot recreate them. Remember those physical entries so
   // revisiting one can safely degrade to the app base. Reversible entries use
@@ -606,6 +611,23 @@ export default function useNavigation({
     return entryId
   }, [pushShellEntry, snapshotRoute])
 
+  // Traverse off the current dismissible entry as bookkeeping, correlated with
+  // that entry (settleDismissibleTraversal) rather than read as a Back gesture.
+  const consumeHistoryDismissEntry = useCallback((entryId, returnState) => {
+    const pending = { entryId, returnState }
+    pendingHistoryDismissTraversalsRef.current.push(pending)
+    try {
+      history.back()
+    } catch (error) {
+      // Do not swallow an unobserved History failure. Remove only the request
+      // that was never issued, then preserve the browser's error; a dismissal
+      // has already completed synchronously before this.
+      const index = pendingHistoryDismissTraversalsRef.current.indexOf(pending)
+      if (index >= 0) pendingHistoryDismissTraversalsRef.current.splice(index, 1)
+      throw error
+    }
+  }, [])
+
   // An explicit close DISMISSES SYNCHRONOUSLY and only then consumes its
   // sentinel; the traversal is bookkeeping, never the thing that closes the
   // surface. Waiting on that traversal made the close button unreliable on a
@@ -625,21 +647,12 @@ export default function useNavigation({
     dismissal.active = false
     dismissal.onDismiss()
     if (current?.kind === 'dismissible' && navEntryId(current) === entryId) {
-      const pending = { entryId, returnState: dismissal.returnState }
-      pendingHistoryDismissTraversalsRef.current.push(pending)
-      try {
-        history.back()
-      } catch (error) {
-        // Do not swallow an unobserved History failure. Remove only the request
-        // that was never issued, then preserve the browser's error; dismissal
-        // itself has already completed synchronously above.
-        const index = pendingHistoryDismissTraversalsRef.current.indexOf(pending)
-        if (index >= 0) pendingHistoryDismissTraversalsRef.current.splice(index, 1)
-        throw error
-      }
+      consumeHistoryDismissEntry(entryId, dismissal.returnState)
+    } else if (!dismissal.onRestore) {
+      retiredHistoryDismissalsRef.current.set(entryId, dismissal.returnState)
     }
     return true
-  }, [])
+  }, [consumeHistoryDismissEntry])
 
   const unregisterHistoryDismiss = useCallback((entryId) => {
     historyDismissalsRef.current.delete(entryId)
@@ -1865,7 +1878,25 @@ export default function useNavigation({
       return true
     }
 
+    // A Back that lands on a retired entry steps over it once this traversal
+    // has settled, while the cursor is still on that entry: never another.
+    function stepOverRetiredDismissal(destination) {
+      const entryId = destination?.kind === 'dismissible' ? navEntryId(destination) : null
+      const retired = retiredHistoryDismissalsRef.current
+      if (!entryId || !retired.has(entryId)) return
+      const returnState = retired.get(entryId)
+      retired.delete(entryId)
+      setTimeout(() => {
+        if (navEntryId(currentNavStateRef.current) !== entryId) {
+          retired.set(entryId, returnState)
+          return
+        }
+        consumeHistoryDismissEntry(entryId, returnState)
+      }, 0)
+    }
+
     function handleBack(destination, source) {
+      stepOverRetiredDismissal(destination)
       // Android can synthesize a delayed logo click after a PHYSICAL Back
       // gesture. closeDrawer also traverses history, but that traversal is our
       // own bookkeeping: arming the same guard there made a quick post-swipe

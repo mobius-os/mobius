@@ -37,12 +37,14 @@ export function numberMark({ number, role = 'radio', active = false }) {
  * a pointer began with: a tap that ends a text selection never picks.
  * `number`, when given, replaces the radio or checkbox glyph with a numbered
  * mark in the same shape (numberMark; the owner-requests list), and `tag` is
- * a quiet note after the label.
+ * a quiet note after the label. `rowClass` names the row and its `--on`,
+ * `--dim` and `--static` states: `qcard__opt`, a card's chip, unless a list
+ * styles its rows as its own (the owner-requests block's `owner-requests__opt`).
  */
 export function optionRow({
   rowKey, label, description, descriptionId, role = 'radio', active = false,
   dimmed = false, inactive = false, selectionRef, onPick, onInternalNav,
-  number, tag,
+  number, tag, rowClass = 'qcard__opt',
 }) {
   const pick = (event) => {
     const selectionBeforePointer = selectionRef.current
@@ -56,7 +58,7 @@ export function optionRow({
   return (
     <div
       key={rowKey}
-      className={`qcard__opt${active ? ' qcard__opt--on' : ''}${dimmed ? ' qcard__opt--dim' : ''}${inactive ? ' qcard__opt--static' : ''}`}
+      className={`${rowClass}${active ? ` ${rowClass}--on` : ''}${dimmed ? ` ${rowClass}--dim` : ''}${inactive ? ` ${rowClass}--static` : ''}`}
       onPointerDown={inactive ? undefined : () => {
         selectionRef.current = textSelectionSnapshot()
       }}

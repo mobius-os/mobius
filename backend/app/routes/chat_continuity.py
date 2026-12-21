@@ -5,10 +5,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from app import transcript_rows
 from app import chat_queue, models, settled
 from app.broadcast import get_system_broadcast
-from app.chat_continuity import apply_checkpoint, checkpoint_coverage, note_path, write_note
+from app.chat_continuity import apply_checkpoint, note_path, write_note
 from app.chat_titles import renamed_event
 from app.chat_writer import AuthorizeCheckpoint, await_ack, get_writer
 from app.config import get_settings
@@ -40,7 +39,7 @@ class CheckpointBody(BaseModel):
   digest_entry: str | None = None
 
 
-def _save_note(data_dir: str, chat_id: str, body: CheckpointBody, run_token: str) -> dict | None:
+def _save_note(data_dir: str, chat_id: str, body: CheckpointBody) -> dict | None:
   with SessionLocal() as db:
     chat = db.get(models.Chat, chat_id)
     if chat is None:
@@ -54,7 +53,6 @@ def _save_note(data_dir: str, chat_id: str, body: CheckpointBody, run_token: str
       existing, name=chat.title or "",
       summary=(body.chat_summary or "").strip() or None,
       digest=(body.digest_entry or "").strip() or None,
-      coverage=checkpoint_coverage(list(transcript_rows.history(chat)), run_token),
     ))
     return renamed_event(chat)
 
@@ -82,7 +80,7 @@ async def save_checkpoint(chat_id: str, run_token: str, body: CheckpointBody) ->
       reason = _STALE_RUN_REASONS.get(result.get("reason"), "it is not the chat's live run")
       raise CheckpointRefused(f"This run can no longer save this chat: {reason}.")
     renamed = await settled.run_settled(
-      _save_note, get_settings().data_dir, chat_id, body, run_token,
+      _save_note, get_settings().data_dir, chat_id, body,
     )
   if renamed is not None and result.get("title_applied"):
     get_system_broadcast().publish(renamed)

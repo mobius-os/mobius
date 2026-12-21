@@ -1,7 +1,8 @@
 /* Shared trigger for the chat's zoomable image lightbox. */
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import ImageLightbox from './markdown/ImageLightbox.jsx'
-import ChatPanePortal from './ChatPanePortal.jsx'
+import PanePortal from '../ui/PanePortal.jsx'
+import { usePaneViewerTurn } from '../ui/PaneHost.jsx'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 
 export default function ImagePreviewButton({
@@ -17,20 +18,22 @@ export default function ImagePreviewButton({
   onError,
 }) {
   const [open, setOpen] = useState(false)
-  const buttonRef = useRef(null)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
+  // Opening at once still claims the pane's viewer, so an open that was
+  // waiting for a token elsewhere in the pane cannot land on top of this one.
+  const claimViewer = usePaneViewerTurn()
 
   if (!src) return null
 
   return (
     <>
       <button
-        ref={buttonRef}
         type="button"
         className={buttonClassName}
         aria-label={`Open ${alt || 'image'} preview`}
         onPointerDown={onPointerDown}
         onClick={() => {
+          claimViewer()
           historyDismiss.open()
           setOpen(true)
         }}
@@ -47,9 +50,9 @@ export default function ImagePreviewButton({
           onError={onError}
         />
       </button>
-      {open && <ChatPanePortal anchorRef={buttonRef}>
+      {open && <PanePortal>
         <ImageLightbox src={src} alt={alt} onClose={historyDismiss.close} />
-      </ChatPanePortal>}
+      </PanePortal>}
     </>
   )
 }

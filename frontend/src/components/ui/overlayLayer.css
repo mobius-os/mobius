@@ -1,0 +1,6 @@
+/* The positioning half of every overlay root (see PaneHost.jsx). A pane
+   overlay covers its pane host, which every pane keeps positioned; a window
+   overlay covers the viewport. This is the one window-scoped `position:
+   fixed` that overlays share; scripts/check-pane-overlays.mjs allowlists it. */
+.overlay-layer { position: absolute; inset: 0; }
+.overlay-layer--window { position: fixed; }

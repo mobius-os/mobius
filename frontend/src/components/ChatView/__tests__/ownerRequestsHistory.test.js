@@ -48,8 +48,8 @@ test('an answer leaves the block read-only with no duplicate unanswered trace', 
   // Every option is still there, the picked ones marked, like the block drew them.
   assert.equal((html.match(/role="checkbox"/g) || []).length, 3)
   assert.equal((html.match(/aria-checked="true"/g) || []).length, 3, 'EU, US and Not now')
-  assert.match(html, /qcard__opt--on[^"]*"[\s\S]*EU/)
-  assert.match(html, /qcard__opt--dim[^"]*"[\s\S]*APAC/)
+  assert.match(html, /owner-requests__opt--on[^"]*"[\s\S]*EU/)
+  assert.match(html, /owner-requests__opt--dim[^"]*"[\s\S]*APAC/)
   assert.match(html, /<textarea[^>]*readOnly=""[^>]*>and APAC soon<\/textarea>|<textarea[^>]*readonly=""[^>]*>and APAC soon<\/textarea>/i)
   assert.match(html, />Approval</)
   // Unanswered prompts are represented by their one saved-origin trace, not duplicated in this answer card.

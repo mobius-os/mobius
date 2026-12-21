@@ -389,6 +389,16 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **A model provider (models in the picker for every chat and agent).**
+  `"model_provider"` declares one HTTPS provider, its vault key and its models;
+  the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
+  `"runtime_models": true` when the app learns of models while running (a
+  fine-tune that finished, a model the owner types in): it then adds or removes
+  them with `PATCH /api/auth/providers/app-<id>/runtime-models`
+  (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
+  (`{"models": [rows]}`), using its own token, without an update. Rows follow
+  the same rules as the manifest's `models`; the endpoint, key and
+  `default_model` stay the declared ones.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
@@ -1304,15 +1314,37 @@ or a charge: the ledger's currency could not be read, so nothing was asked or
 charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 (the credits service refused the key; the owner needs to pair again).
 The key is scoped to your app, so another app's identical key never replays
-your charge.
+your charge. For an unpackaged app the scope is one installation. Keep
+the same key after a package ID is assigned: Möbius checks for a payment
+made by that installation before it became a package. After reinstall, a
+prior installation's use of that key can block payment without returning a
+receipt. Stop and check the wallet rather than starting over. Completed
+package purchases also keep a local duplicate-payment record after removal.
+Use the original credits connection for retries, even after reinstall.
+A later refusal does not establish that the first charge failed. Never
+replace the key. Even after a restart,
+a matching paid call can return its receipt without a new Pay prompt,
+including when you pay by handle. If the call was paid by the stable
+release (`legacy_payment_unverified`), nothing is charged and no receipt is
+returned: stop and tell the owner to check the wallet. Do not retry under a
+new key or deliver paid work. A credits
+service too old to look up bookings answers 409 `credits_service_outdated` for
+every checkout (nothing was asked or charged). After the owner reconnects their wallet, keep
+retrying the same key: a recorded payment returns its receipt, and 409
+`pairing_changed` means it is not in the connected wallet. An overlapping
+retry may also answer 503 `charge_outcome_unknown`: keep the same key.
+For both handle and listing payments, a replay of a fully or partly
+refunded charge answers 409 `charge_reversed`. Do not deliver paid work.
 
 Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and
 the price. Pay authorizes at most that quote and only on the credits connection
 that supplied it. Retry the same charge with the same key every few seconds. It
-answers 200 once they press Pay, or 403 `payment_declined` if they cancel.
-A cancel holds: every retry with that key keeps answering `payment_declined`,
-so stop retrying it; a new purchase in your app takes a new key. Payments come
+answers 200 on verified payment. If they cancel before dispatch, stop on
+403 `payment_declined`. Cancel on a retry stops another dispatch but can't
+undo an earlier one. Check again with the same key: a late charge can still
+return 200, a refund 409 `charge_reversed`, and an uncertain outcome 503
+`charge_outcome_unknown`. Never treat that uncertainty as a decline. Payments come
 from credits only; a `method` other than `"credits"` answers 422
 `payment_method_unsupported`. At most five of your app's payments wait at
 once; another answers 429 `too_many_payments_waiting`. The `*` in a
@@ -1323,6 +1355,24 @@ A 200 answer tells your app only about its own charge — the
 earlier identical call — never the owner's balance. A refusal keeps only its
 `code`, `message` and the figures about your call (`required_micro`,
 `price_micro`, `max_price_micro`), never the owner's balance or spend cap.
+
+When the owner's Möbius has listing-bound Pay on (`credits_listing_binding`),
+send the `listing_id` from the price you showed along with the charge, and
+name each creator in `spend_credits` as
+`"seller:<authority>.<seller_ref>/<app>"` (or keep `"*/<app>"`): a handle
+alone no longer pays. `seller_ref` is the creator's credits account id and
+`<authority>` the first 32 hex digits of the SHA-256 of the credits service
+address (lowercase scheme and host, no default port, no trailing slash). A
+charge without `listing_id` then answers only a charge already booked under
+its key, so a retry whose answer was lost still learns it was paid, and
+otherwise 409 `listing_required`; outside that mode a `listing_id` answers 409
+`stable_listing_unavailable`. A retry with `listing_id` after Möbius restarted
+likewise answers the charge already booked for that listing under its key,
+even once the listing is withdrawn, without asking the owner again. A booking
+the service has since reversed answers 409 `charge_reversed`: do not unlock,
+and buy again only with a new key. If that lookup cannot tell, the charge
+answers 503 `charge_outcome_unknown` as above: keep the checkout pending and
+retry with the same key.
 
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:
@@ -1526,6 +1576,9 @@ useEffect(() => {
   app-defined group. Pair it with a scope-specific `persist` key when the app
   wants one remembered chat per domain object, such as one chat per workout
   session.
+- `picker: false` hides the normal model and effort controls. If the server
+  requires a fresh app model choice, the embedded chat offers only that
+  provider's models. The draft stays editable until the user sends it again.
 - **A chat's provider is create-only.** The helper's resume PATCH deliberately
   omits provider changes. Give each provider its own persist key (for example,
   `chat_codex.json` and `chat_claude.json`) and remount on selection rather than
@@ -1554,8 +1607,12 @@ useEffect(() => {
   same-app cron-attributed daily chat resolved from a `meta.json`), pass an explicit
   `chatId` and no `persist` — the helper just mounts it read-through.
   `GET /api/app-chats` lists this app's chats; each entry's `running` says a
-  turn is live and `awaiting_owner` says a question card is waiting, so a list
-  can show status without reading transcripts.
+  turn is live and `awaiting_owner` says the chat waits on its owner (a question
+  is open for them, including one the owner set aside with "Not now"), so a
+  list can show status without reading transcripts and a job can keep a chat
+  alive while it is asked. `needs_owner` says the owner is being asked right
+  now: false once they set the question aside. Show a "needs you" badge from
+  `needs_owner`; decide a chat's lifecycle from `awaiting_owner`.
 - Keep the chat as the interaction surface; it gives the user a persistent
   transcript, normal agent tooling, and follow-up questions in one place.
 
@@ -1869,8 +1926,18 @@ const reply = await fetch(`/api/apps/${appId}/badge`, {
   headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ count: unreadTotal, revision }),
 })
-// -> { count, revision, applied }: the stored badge and whether this report won
+// -> { count, revision, kind, applied }: the stored badge and whether this report won
 ```
+
+**Kind.** A count that is not unread items, such as updates waiting to be
+installed, sends `kind: 'updates'` with every report (a report without it is
+an unread count). The sidebar then announces it as "3 updates available"
+instead of "3 unread" and keeps the new-activity dot beside the pill, since
+the count says nothing about other new activity. The default `kind` is
+`'unread'`; any other value is refused with 422. A Möbius from before kinds
+ignores the field and shows the count as unread, and its answer has no
+`kind`, so an app can send `kind` without checking the version. A report's
+kind applies with its count: a stale report changes neither.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not

@@ -14,6 +14,7 @@ import {
 } from './uninstalledAppActions.js'
 import { removedLabel } from './uninstalledApps.js'
 import './UninstalledApps.css'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 function iconItem(row) {
   return {
@@ -27,6 +28,8 @@ function iconItem(row) {
 
 // What can be done with an uninstalled app, anchored under its tile.
 function UninstalledPopover({ row, countdown, anchorRef, focusFirst, working, error, onRun, onClose }) {
+  // Window-scoped by design (PaneHost.jsx): a popover placed beside its drawer tile.
+  const windowHost = useOverlayHost('window').host
   const popoverRef = useRef(null)
   const [position, setPosition] = useState(null)
 
@@ -136,7 +139,7 @@ function UninstalledPopover({ row, countdown, anchorRef, focusFirst, working, er
         </p>
       </div>
     </div>,
-    document.body,
+    windowHost,
   )
 }
 

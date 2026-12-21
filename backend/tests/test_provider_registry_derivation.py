@@ -51,7 +51,7 @@ def test_existing_providers_remain_valid(provider):
 
 @pytest.mark.parametrize("provider,allowed", [
   ("claude", {"low", "medium", "high", "xhigh", "max", "ultracode"}),
-  ("codex", {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}),
+  ("codex", {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}),
   ("mobius", {"minimal", "low", "medium", "high", "max"}),
 ])
 def test_existing_switch_effort_contract_is_unchanged(provider, allowed):

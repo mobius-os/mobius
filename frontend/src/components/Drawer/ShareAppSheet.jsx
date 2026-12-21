@@ -7,6 +7,7 @@ import {
   appNativeSharePayload,
   appShareState,
 } from './appShareState.js'
+import Button from '../ui/Button.jsx'
 import './ShareAppSheet.css'
 
 async function copyText(value) {
@@ -164,22 +165,20 @@ export default function ShareAppSheet({
             <div className="sas__confirm" role="group" aria-label="Confirm stopping public access">
               <p>Existing public sessions will stop working immediately.</p>
               <div className="sas__actions">
-                <button
-                  type="button"
-                  className="sas__btn sas__btn--secondary"
+                <Button
+                  size="lg" variant="outline" className="sas__btn"
                   onClick={() => setConfirmStop(false)}
                   disabled={busy}
                 >
                   Keep public
-                </button>
-                <button
-                  type="button"
-                  className="sas__btn sas__btn--danger"
+                </Button>
+                <Button
+                  size="lg" variant="outline" color="danger" className="sas__btn"
                   onClick={stopHosted}
                   disabled={busy}
                 >
                   {busy ? 'Stopping…' : 'Stop public access'}
-                </button>
+                </Button>
               </div>
             </div>
           ) : (
@@ -187,52 +186,47 @@ export default function ShareAppSheet({
               {publication ? (
                 <>
                   {hasUnpublishedChanges && (
-                    <button
+                    <Button
                       ref={primaryFocusRef}
-                      type="button"
-                      className="sas__btn sas__btn--primary"
+                      size="lg" className="sas__btn"
                       onClick={publishHosted}
                       disabled={busy}
                     >
                       {busy ? 'Publishing…' : 'Publish update'}
-                    </button>
+                    </Button>
                   )}
                   {canNativeShare && (
-                    <button
+                    <Button
                       ref={hasUnpublishedChanges ? undefined : primaryFocusRef}
-                      type="button"
-                      className="sas__btn sas__btn--primary"
+                      size="lg" className="sas__btn"
                       onClick={sharePublicLink}
                     >
                       Share link
-                    </button>
+                    </Button>
                   )}
-                  <button
+                  <Button
                     ref={canNativeShare || hasUnpublishedChanges ? undefined : primaryFocusRef}
-                    type="button"
-                    className={`sas__btn ${canNativeShare ? 'sas__btn--secondary' : 'sas__btn--primary'}`}
+                    size="lg" variant={canNativeShare ? 'outline' : 'filled'} className="sas__btn"
                     onClick={copyPublicLink}
                   >
                     Copy link
-                  </button>
-                  <button
-                    type="button"
-                    className="sas__btn sas__btn--quiet"
+                  </Button>
+                  <Button
+                    size="lg" variant="ghost" className="sas__btn sas__btn--quiet"
                     onClick={() => setConfirmStop(true)}
                   >
                     Stop
-                  </button>
+                  </Button>
                 </>
               ) : (
-                <button
+                <Button
                   ref={primaryFocusRef}
-                  type="button"
-                  className="sas__btn sas__btn--primary"
+                  size="lg" className="sas__btn"
                   onClick={publishHosted}
                   disabled={busy}
                 >
                   {busy ? 'Making public…' : 'Make public'}
-                </button>
+                </Button>
               )}
             </div>
           )}
@@ -249,21 +243,19 @@ export default function ShareAppSheet({
             <div className="sas__url" tabIndex={0}>{state.installUrl}</div>
             <div className="sas__actions">
               {canNativeShare && (
-                <button
-                  type="button"
-                  className="sas__btn sas__btn--primary"
+                <Button
+                  size="lg" className="sas__btn"
                   onClick={shareInstallLink}
                 >
                   Share install link
-                </button>
+                </Button>
               )}
-              <button
-                type="button"
-                className={`sas__btn ${canNativeShare ? 'sas__btn--secondary' : 'sas__btn--primary'}`}
+              <Button
+                size="lg" variant={canNativeShare ? 'outline' : 'filled'} className="sas__btn"
                 onClick={copyInstallLink}
               >
                 Copy install link
-              </button>
+              </Button>
             </div>
           </>
         ) : (
@@ -284,21 +276,19 @@ export default function ShareAppSheet({
             </div>
             <div className="sas__actions">
               {hasTarget ? (
-                <button
-                  type="button"
-                  className="sas__btn sas__btn--primary"
+                <Button
+                  size="lg" className="sas__btn"
                   onClick={openTarget}
                 >
                   {targetIsContribute ? 'Open Contribute' : 'Open App Store'}
-                </button>
+                </Button>
               ) : (
-                <button
-                  type="button"
-                  className="sas__btn sas__btn--secondary"
+                <Button
+                  size="lg" variant="outline" className="sas__btn"
                   onClick={() => onClose?.()}
                 >
                   Close
-                </button>
+                </Button>
               )}
             </div>
           </>

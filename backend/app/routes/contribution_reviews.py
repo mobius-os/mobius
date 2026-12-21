@@ -33,6 +33,7 @@ from app.contribution_review_public import EVIDENCE_MAX_CHARS
 from app.contribution_errors import ContributionSubmitError
 from app import contribution_direct_merge as direct_merge
 from app import contribution_pr_facts as pr_facts
+from app import contribution_pr_machine as pr_machine
 from app import contribution_pull_status as pull_status
 from app import contribution_review_merge_actions as merge_actions
 from app import contribution_review_verdicts as verdicts
@@ -52,7 +53,7 @@ from app.github_connection import _github_connection_transaction
 router = APIRouter(tags=["contribution-reviews"])
 _log = logging.getLogger(__name__)
 APP_PREFIX = "/api/github/contributions"
-SCOPE = {"correctness", "maintainability", "simplicity", "tests", "security_privacy", "technical_debt"}
+SCOPE = set(reviews.REVIEW_SCOPE)
 # request_review_now: Contribute's Request review button. Retire the key once the Store's minimum Möbius includes
 # the release that added it, because the app then no longer needs to ask whether this platform has the route.
 # owner_confirm: the shell can confirm an action for an app (window.mobius.ownerGrant). The older owner_grant
@@ -167,6 +168,51 @@ class ReviewOutcome(PullIdentity):
     if self.blocked and (self.state != "needs_you" or self.publish):
       raise ValueError("blocked names why a review could not finish: send it as needs_you without publish.")
     return self
+
+
+class IndependentReviewOutcome(ReviewOutcome):
+  """A reviewer child's evidence: a wrong shape is named, never silently dropped.
+
+  Extras are kept so the route can refuse them once it knows the target (see
+  ``independent_unknown_keys``): echoing that target's own fields stays valid.
+  """
+  model_config = ConfigDict(extra="allow")
+
+  @field_validator("scope", mode="before")
+  @classmethod
+  def scope_is_the_six_names(cls, value):
+    expected = json.dumps(list(reviews.REVIEW_SCOPE))
+    if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
+      raise ValueError(f"scope must be a flat list of review-area names, not {type(value).__name__}: {expected}.")
+    unknown = [name for name in value if name not in SCOPE]
+    if unknown:
+      raise ValueError(f"scope has unknown names {unknown}; use only {expected}.")
+    return value
+
+
+def independent_unknown_keys(body, target) -> list[str]:
+  """Keys that are neither evidence fields nor an exact echo of the target.
+
+  An echoed target field must carry the target's own value: a different
+  base_ref or base_sha would otherwise pass unread beside the checked fields.
+  """
+  extra = body.model_extra or {}
+  return sorted(name for name, value in extra.items() if name not in target or target[name] != value)
+
+
+def independent_all_clear_gaps(body) -> list[str]:
+  """Why this all_clear is not full-diff, tested evidence; empty when it is."""
+  expected = json.dumps(list(reviews.REVIEW_SCOPE))
+  gaps = []
+  if not body.scope:
+    gaps.append(f"scope is empty; an all_clear lists all six areas: {expected}")
+  elif set(body.scope) != SCOPE:
+    gaps.append(f"scope is missing {sorted(SCOPE - set(body.scope))}; an all_clear lists all six: {expected}")
+  if body.tests_passed is not True:
+    gaps.append("tests_passed must be the JSON boolean true (failed or unclear tests mean needs_you)")
+  if not body.tests.strip():
+    gaps.append("tests must be one non-empty string naming the checks run and their evidence")
+  return gaps
 
 
 def _row(db, app_id, run_id, principal):
@@ -1118,6 +1164,11 @@ def _run_view(db, row, *, context_app_id=None, settle=False, handoff_for=None):
   vectors = _settled_vectors(db, row, chat, last, settle, has_next_move,
                              confirm_next_move if handoff_for is not None else None)
   value = reviews.view(row)
+  for item in value["items"]:
+    # The private reviewer reports to this chat as a self-resuming helper. With
+    # nothing left to move the chat, that reviewer died and holds the PR no more.
+    if (item.get("private_review") or {}).get("state") == "reviewing" and (chat is None or not has_next_move()):
+      item["private_review"] = {**item["private_review"], "state": "stalled"}
   _decorate_items(row, value, vectors)
   if (row.outcomes_json or {}).get(TAKEOVER_NOTICE_KEY):
     value["takeover_notice"] = row.outcomes_json[TAKEOVER_NOTICE_KEY]
@@ -1167,15 +1218,20 @@ def _job_on_pull(view, repo, number) -> dict | None:
   """The PR machine's job fact one run holds on a PR: running, needs_answer, stalled, or none."""
   item = next((i for i in view["items"]
                if i["repo"].lower() == repo.lower() and i["number"] == number), None)
-  if item is None or item.get("state") in _SETTLED_ITEMS:
+  # A private reviewer of a review-only revision is a job of its own, whatever
+  # the selected item's verdict says; it ends when that reviewer reports or dies.
+  private = (item.get("private_review") or {}).get("state") if item else None
+  if item is None or (item.get("state") in _SETTLED_ITEMS and private is None):
     return None
   execution = view.get("execution_state")
   if execution == "awaiting_owner":
     return {"state": "needs_answer", "run_id": view["id"]}
   if execution in _HALTED_RUNS:
     return {"state": "stalled", "run_id": view["id"]}
-  if item.get("state") in _OWNER_ITEMS | _SENDING_ITEMS:
-    return None
+  if private == "reviewing":
+    return {"state": "running", "run_id": view["id"]}
+  if item.get("state") in _SETTLED_ITEMS | _OWNER_ITEMS | _SENDING_ITEMS:
+    return {"state": "stalled", "run_id": view["id"]} if private == "stalled" else None
   return {"state": "running", "run_id": view["id"]}
 
 
@@ -1296,7 +1352,7 @@ def _listed_chat_handoffs(db, chat_ids):
   from app.chat_waits import outstanding_wait_chat_ids
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import waiting_chat_ids
+  from app.owner_input_requests import owner_waiting_chat_ids
 
   parked = db.query(models.ChatRun.chat_id).filter(
     models.ChatRun.chat_id.in_(chat_ids),
@@ -1307,7 +1363,7 @@ def _listed_chat_handoffs(db, chat_ids):
   candidates = (
     secure_inputs.pending_chat_ids()
     | outstanding_wait_chat_ids(db) | background_helper_chat_ids(db, chat_ids)
-    | {r.chat_id for r in parked} | waiting_chat_ids(db, list(chat_ids), include_muted=True)
+    | {r.chat_id for r in parked} | owner_waiting_chat_ids(db, list(chat_ids))
     | set(presented_deferred_goals(db, chat_ids))
     | set(presented_dependency_goals(db, chat_ids))
   ) & chat_ids
@@ -1329,7 +1385,7 @@ def _chat_handoff(db, chat) -> dict:
   from app.chat_waits import outstanding_waits_for_chat, serialize_wait
   from app.delegations import background_helper_chat_ids
   from app.goal_plans import presented_deferred_goals, presented_dependency_goals
-  from app.owner_input_requests import shows_owner_requests
+  from app.owner_input_requests import owner_waiting as shown_requests_wait
   from app.questions import owner_waiting
   if chat is None:
     return {"kind": "none", "reason": None}
@@ -1337,7 +1393,7 @@ def _chat_handoff(db, chat) -> dict:
   running = is_chat_running(chat.id)
   live = project_handoff(
     owner_input=owner_waiting(
-      chat.pending_question_id, shows_owner_requests(db, chat.id), running=running,
+      chat.pending_question_id, shown_requests_wait(db, chat.id), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=[serialize_wait(wait, db=db) for wait in outstanding_waits_for_chat(db, chat.id)],
@@ -1810,8 +1866,14 @@ async def _chat_action_sheet(db, principal, action, body) -> dict:
   return await sheets._describe_status(ask, action, chat_approval=True)
 
 
-async def _apply_chat_action(db, principal, approval_id, action, body, identity, authorize) -> dict:
-  """Spend an approved card through the guarded path the owner's own button uses."""
+async def _apply_chat_action(db, principal, approval, action, body, identity, authorize,
+                             *, expected_base_sha=None) -> dict:
+  """Spend an approval through the guarded path the owner's own button uses.
+
+  `approval` is what the saved receipt names: an answered card, or a use of the
+  owner's standing grant (standing_pull_grants.py). `expected_base_sha` makes a
+  merge refuse when the target branch is no longer the tip that was reviewed.
+  """
   cwd = Path(get_settings().data_dir) / "platform"
   if action in ("repair-push", "repair-scope"):
     row = _chat_run(db, principal, body.run_id)
@@ -1820,7 +1882,6 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
       authorize()
       _parent(db, row, principal)
 
-    approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
     if action == "repair-scope":
       if scope_identity(row) != identity:
         raise HTTPException(409, "The review run or its GitHub account changed. Nothing was recorded.")
@@ -1836,7 +1897,8 @@ async def _apply_chat_action(db, principal, approval_id, action, body, identity,
   pr_job = partial(_chat_status_job, db, principal.owner.id, body.repo, body.number)
   if action == "merge":
     return await direct_merge.merge_exact_pull(_gh, cwd, body, authorize, db, principal.owner.id,
-                                               pr_job=pr_job, expected_identity=identity)
+                                               pr_job=pr_job, expected_identity=identity,
+                                               expected_base_sha=expected_base_sha)
   return await pull_status.change_pull_status(_gh, cwd, action, body, authorize,
                                               expected_identity=identity, pr_job=pr_job)
 
@@ -1935,7 +1997,8 @@ async def apply_chat_status_approval(approval_id: str, intent: ChatStatusIntent,
   db.commit()
   if burned != 1:
     raise HTTPException(409, "This approval was already spent; never repeat an uncertain effect.")
-  return await _apply_chat_action(db, principal, approval_id, intent.action, body,
+  approval = {"source": "chat", "chat_id": principal.chat_id, "approval_id": approval_id}
+  return await _apply_chat_action(db, principal, approval, intent.action, body,
                                   row.spec_json["github_identity"], authorize)
 
 
@@ -2084,6 +2147,83 @@ def _target(row, body):
   return target
 
 
+def _private_review_target(row, body):
+  """The action target, or the exact revision taken up for private review only."""
+  original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+  private = reviews.review_only_target(row, original) if original else None
+  if private is not None and private["head_sha"] == body.head_sha:
+    return private
+  return _target(row, body)
+
+
+@router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/review-only-revision",
+             dependencies=[Depends(reject_cross_site)])
+async def take_up_review_only_revision(app_id: int | None, run_id: str, body: SelectedPR,
+                                       db: Session = Depends(get_db),
+                                       principal: Principal = Depends(get_agent_run_principal)):
+  """Let the owning chat take up one changed PR version for private review only.
+
+  This does not amend the selected target, create a repair successor, or grant
+  any public action. Old findings and receipts stay attached to their heads.
+  """
+  row = _row(db, app_id, run_id, principal)
+  _parent(db, row, principal)
+  async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
+    await _take_up_revision(db, row, principal, body)
+    return {"run": _run_view(db, row)}
+
+
+async def _take_up_revision(db, row, principal, body: SelectedPR) -> None:
+  """Pin the exact current revision for private review; the caller holds the review-outcome lock."""
+
+  def current_item():
+    """The selected item and its outcome, refused while a public attempt is unresolved."""
+    if row.mode != "review_fix_merge":
+      raise HTTPException(403, "Only a scoped review (Review, fix & merge) may take up a changed revision.")
+    original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+    if original is None or original["base_ref"] != body.base_ref:
+      raise HTTPException(409, "Only one selected PR and its selected target branch may be refreshed.")
+    previous = (row.outcomes_json or {}).get(reviews.key(original), {})
+    if (reviews.private_admission_fenced(previous) or reviews.ready_pending(previous)
+        or (previous.get("public_review") or {}).get("state") in {"posting", "unknown"}
+        or (previous.get("verdict_proposal") or {}).get("state") in {"posting", "unknown"}
+        or any(a.get("state") in {"pushing", "push_unknown"}
+               for a in previous.get("repair_attempts", []))):
+      raise HTTPException(409, "Reconcile this item's public attempt before taking up another revision.")
+    if body.head_sha == reviews.effective_target(row, original)["head_sha"]:
+      raise HTTPException(409, "This is already the selected or receipted successor head.")
+    return original, previous
+
+  db.refresh(row)
+  original, _ = current_item()
+  # GitHub reads stay outside the conversation lock, which Stop also takes.
+  cwd = Path(get_settings().data_dir) / "platform"
+  _, pull = await asyncio.to_thread(reviews.moved_pull, _gh, cwd, original)  # unsettled: read-only (GitHub observation; no mutation)
+  live_base = await asyncio.to_thread(reviews.base_head, _gh, cwd, original["repo"], original["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+  if pull.get("head", {}).get("sha") != body.head_sha or live_base != body.base_sha:
+    raise HTTPException(409, "The requested head and base are not the current PR revision. Refresh them.")
+  async with chat_queue.get_transition_lock(row.chat_id):
+    db.refresh(row)
+    _parent(db, row, principal)
+    original, previous = current_item()
+    revision = {"head_sha": body.head_sha, "base_sha": body.base_sha}
+    if previous.get("review_only_revision") == revision:
+      return
+    history = list(previous.get("review_only_history", []))
+    if previous.get("review_only_revision"):
+      history.append(previous["review_only_revision"])
+    reviews.save_outcome(db, row, reviews.key(original), {**previous, "review_only_revision": revision,
+      "review_only_history": history[-reviews.REVIEW_ONLY_HISTORY_MAX:]}, expected=previous)
+
+
+@router.post("/api/github/review-runs/{run_id}/review-only-revision",
+             dependencies=[Depends(reject_cross_site)])
+async def core_take_up_review_only_revision(run_id: str, body: SelectedPR,
+                                            db: Session = Depends(get_db),
+                                            principal: Principal = Depends(get_agent_run_principal)):
+  return await take_up_review_only_revision(None, run_id, body, db, principal)
+
+
 def _assert_independent_reviewer(row, child, target):
   # Trusted execution is the current delegation contract. Read-only is this
   # server-created task's instruction, not a retired execution permission mode.
@@ -2096,13 +2236,22 @@ def _assert_independent_reviewer(row, child, target):
     if s.get("delegation_id") == child.id and s.get("head_sha") == target["head_sha"]
     and s.get("base_sha") == target["base_sha"]), None)
   if step is None:
+    earlier = next((s for s in previous.get("reviewer_steps", [])
+      if s.get("delegation_id") == child.id and s.get("head_sha") == target["head_sha"]), None)
+    if earlier is not None and earlier.get("base_sha") != target["base_sha"]:
+      # The base advanced after this reviewer started, and only a fresh
+      # reviewer may judge the new base; say so instead of a bare refusal.
+      raise HTTPException(403, f"The target branch moved to {target['base_sha']} after this reviewer started "
+        f"on base {earlier.get('base_sha')}, so this reviewer can no longer record evidence. Do not retry or "
+        "rename the base: return your findings to the owning parent conversation, which calls /reviewers "
+        "again to start a fresh reviewer for the new base.")
     raise HTTPException(403, "Only the server-registered independent reviewer for this exact head and base may record evidence.")
   frozen = row.options_json or {}
-  expected_prompt = hashlib.sha256(reviews.independent_brief(row, target).encode("utf-8")).hexdigest()
-  if (child.prompt_sha256 != expected_prompt or child.provider != frozen.get("provider")
+  if (child.prompt_sha256 not in reviews.independent_brief_digests(row, target) or child.provider != frozen.get("provider")
       or child.model != frozen.get("model") or child.effort != frozen.get("reasoning_effort")
       or any(step.get(k) != getattr(child, k) for k in ("prompt_sha256", "provider", "model", "effort"))):
     raise HTTPException(409, "This child does not match the run-frozen independent review prompt and model.")
+  return step
 
 
 def _reviewer_root_allows_evidence(db, child):
@@ -2135,7 +2284,7 @@ def _reviewer_root_allows_evidence(db, child):
 
 @router.post(APP_PREFIX + "/{app_id}/review-runs/{run_id}/independent-reviews",
              dependencies=[Depends(reject_cross_site)])
-async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcome,
+async def independent_review(app_id: int | None, run_id: str, body: IndependentReviewOutcome,
                              db: Session = Depends(get_db),
                              principal: Principal = Depends(get_agent_run_principal)):
   row = _row(db, app_id, run_id, principal)
@@ -2147,15 +2296,30 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
     db.refresh(row)
     if _review_stop_requested(row):
       raise HTTPException(409, "This review was stopped. No new evidence admitted.")
-    target = _target(row, body)
+    target = _private_review_target(row, body)
     _assert_independent_reviewer(row, child, target)
+    unknown = independent_unknown_keys(body, target)
+    if unknown:
+      raise HTTPException(422, f"Unknown keys {unknown} (or echoed target fields with another value). "
+        f"Send only {list(reviews.INDEPENDENT_REPORT_KEYS)}, "
+        f"as in your brief; the six review areas go in scope as a flat list: {json.dumps(list(reviews.REVIEW_SCOPE))}.")
     if body.reviewed_base_sha != target["base_sha"]:
-      raise HTTPException(409, "Review evidence must name the exact target base.")
-    if body.state == "all_clear" and (set(body.scope) != SCOPE or body.tests_passed is not True or not body.tests.strip()):
-      raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence.")
+      raise HTTPException(409, f"Review evidence must name the exact target base: send reviewed_base_sha "
+        f"{target['base_sha']}, the base in your brief, and test against that base.")
+    gaps = independent_all_clear_gaps(body) if body.state == "all_clear" else []
+    if gaps:
+      raise HTTPException(422, "Independent all-clear requires full-diff scope and passing test evidence: "
+        + "; ".join(gaps) + ".")
     cwd = Path(get_settings().data_dir) / "platform"
     await asyncio.to_thread(reviews.current_pull, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
-    await asyncio.to_thread(reviews.assert_current_base, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
+    # A receipt is evidence about the exact (head, base) its reviewer was given,
+    # so a target branch that moved meanwhile does not refuse it: refusing left
+    # no base this reviewer could ever name, because only the owning review may
+    # adopt the new one. It cannot authorize a merge of the new base: the
+    # all-clear and merge paths still prove the live tip equals the receipt's
+    # base, and an observed advance requires a fresh reviewer (given this
+    # verdict as context) before any merge.
+    moved_to = await asyncio.to_thread(reviews.moved_base_tip, _gh, cwd, target)  # unsettled: read-only (GitHub observation; no mutation)
     # Serialize the final admission with Stop, not the remote preflight. A
     # reviewer can finish after a successful parent turn, but not after Stop.
     async with chat_queue.get_transition_lock(row.chat_id):
@@ -2168,7 +2332,7 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       db.refresh(row)
       if _review_stop_requested(row):
         raise HTTPException(409, "This review was stopped during preflight. No new evidence admitted.")
-      _assert_independent_reviewer(row, child, _target(row, body))
+      step = _assert_independent_reviewer(row, child, _private_review_target(row, body))
       active = db.query(models.ChatRun.id).filter_by(id=principal.run_id,
         chat_id=principal.chat_id, status="running").first()
       if not active or not _reviewer_root_allows_evidence(db, child):
@@ -2181,11 +2345,18 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
         "base_sha": body.reviewed_base_sha, "state": body.state, "summary": body.summary,
         "scope": body.scope, "tests": body.tests, "tests_passed": body.tests_passed,
         "review_chat_id": principal.chat_id, "review_run_id": principal.run_id,
-        "delegation_id": child.id}
+        "delegation_id": child.id,
+        # The purpose the server gave this reviewer at registration, never the caller's.
+        **({"purpose": reviews.PRIVATE_REVIEW} if reviews.is_private_review(step) else {})}
+      moved = {} if moved_to is None else {"base_moved": (
+        f"Recorded for head {target['head_sha']} against base {target['base_sha']} only. The target branch "
+        f"has since moved to {moved_to}, so this verdict cannot authorize a merge of the new base; that "
+        "needs a fresh independent review against it, which the owning conversation starts by calling "
+        "/reviewers again for this head.")}
       if existing:
         if any(existing[k] != receipt[k] for k in receipt if k != "id"):
           raise HTTPException(409, "This independent review execution already recorded different evidence.")
-        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row)}
+        return {"independent_receipt_id": existing["id"], "run": _run_view(db, row), **moved}
       if any(r.get("delegation_id") == child.id and r.get("head_sha") == body.head_sha
              and r.get("base_sha") == body.reviewed_base_sha for r in receipts):
         raise HTTPException(409, "This reviewer delegation already reported on this head and base. "
@@ -2195,7 +2366,7 @@ async def independent_review(app_id: int | None, run_id: str, body: ReviewOutcom
       receipts.append(receipt)
       reviews.save_outcome(db, row, reviews.key(target), {**previous,
         "state": previous.get("state", "reviewing"), "independent_reviews": receipts})
-      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row)}
+      return {"independent_receipt_id": receipt["id"], "run": _run_view(db, row), **moved}
 
 
 class RepairCheckout(PullIdentity):
@@ -2593,7 +2764,7 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
       raise HTTPException(409, "The repair or its target branch changed since it was proposed. Nothing was pushed. "
                                "Discard it, or ask the agent to rebuild it on the current base: "
                                "its new proposal replaces this one.")
-    decided = {"pushed_by": "chat", "chat_approval": approval} if approval else {"pushed_by": "owner"}
+    decided = {"pushed_by": approval["source"], "chat_approval": approval} if approval else {"pushed_by": "owner"}
     receipt = {**attempt, **validation, "state": "pushing", **decided, "decided_at": reviews.utc_now_iso()}
     return await repair_actions.publish_attempt(db, row, target, validation, receipt, owner,
       gh=_gh, cwd=cwd, authorize=owner.authorize)
@@ -2602,9 +2773,10 @@ async def _push_repair_once(db, row, target, attempt, cwd, *, authority=None, ap
 def _repair_resume_note(target, attempt) -> str:
   pr = f"{target['repo']}#{target['number']}"
   return {
-    "pushed": (f"The owner pushed your repair of {pr}; its head is now {attempt['head_sha'][:12]}. Start a fresh "
-               "independent review of that exact head through /reviewers before reporting. Never merge or mark it "
-               "ready for review without the owner's own tap or their approval card for that exact action."),
+    "pushed": (f"Your repair of {pr} was pushed with the owner's approval; its head is now "
+               f"{attempt['head_sha'][:12]}. Start a fresh independent review of that exact head through "
+               "/reviewers before reporting. Never merge or mark it ready for review without the owner's own tap, "
+               "their approval card for that exact action, or their standing approval where it covers it."),
     "push_unknown": (f"The owner pushed your repair of {pr}, but GitHub did not confirm it. Do not push again: "
                      "POST /observe to reconcile it read-only, and continue only from a confirmed head."),
     "discarded": (f"The owner discarded your proposed repair of {pr} at {attempt['from_sha'][:12]}. Do not push "
@@ -2662,7 +2834,7 @@ async def core_decide_repair(run_id: str, body: RepairDecision, db: Session = De
 
 
 @router.post("/api/github/review-runs/{run_id}/independent-reviews", dependencies=[Depends(reject_cross_site)])
-async def core_independent_review(run_id: str, body: ReviewOutcome, db: Session = Depends(get_db), principal: Principal = Depends(get_agent_run_principal)):
+async def core_independent_review(run_id: str, body: IndependentReviewOutcome, db: Session = Depends(get_db), principal: Principal = Depends(get_agent_run_principal)):
   return await independent_review(None, run_id, body, db, principal)
 
 
@@ -2681,13 +2853,19 @@ async def core_publish_repair(run_id: str, body: RepairPublish, db: Session = De
 MAX_REVIEWER_ATTEMPTS = 3
 
 
-def _reviewer_task_key(row, target, attempt):
-  """The first reviewer keeps the original key; a replacement adds its attempt."""
+def _reviewer_task_key(row, target, attempt, purpose=None):
+  """The first reviewer keeps the original key; a replacement adds its attempt.
+
+  A private reviewer's key also names its purpose, so it is never the action
+  reviewer of the same head and base.
+  """
   seed = f"{row.id}:{reviews.key(target)}:{target['head_sha']}:{target['base_sha']}"
+  if purpose:
+    seed = f"{seed}:{purpose}"
   return "review-" + hashlib.sha256((f"{seed}:{attempt}" if attempt else seed).encode()).hexdigest()
 
 
-def _reviewer_failed_unreported(db, reviewer, previous, target) -> bool:
+def _reviewer_failed_unreported(db, reviewer, previous, target, purpose=None) -> bool:
   """Whether a registered reviewer ended in error and recorded no evidence.
 
   Only that reviewer may be replaced. One that is live, armed, paused, stopped,
@@ -2697,7 +2875,7 @@ def _reviewer_failed_unreported(db, reviewer, previous, target) -> bool:
   from app.chat import is_chat_busy
   from app.delegations import delegation_statuses
   if any(r.get("head_sha") == target["head_sha"] and r.get("base_sha") == target["base_sha"]
-         for r in previous.get("independent_reviews", [])):
+         and r.get("purpose") == purpose for r in previous.get("independent_reviews", [])):
     return False
   child = db.get(models.Chat, reviewer.child_chat_id)
   return (child is not None and not is_chat_busy(db, child)
@@ -2717,44 +2895,65 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
   async with chat_queue.get_transition_lock(f"review-outcome:{run_id}"):
     db.refresh(row)
     original = next((t for t in row.targets_json if reviews.key(t) == reviews.key(body.model_dump())), None)
+    cwd = Path(get_settings().data_dir) / "platform"
     if (original is not None and row.mode == "review_fix_merge"
         and reviews.effective_target(row, original)["head_sha"] == body.head_sha):
-      cwd = Path(get_settings().data_dir) / "platform"
       await _record_base_advance(db, row, original,
         (row.outcomes_json or {}).get(reviews.key(original), {}), principal, cwd)
+    private = reviews.review_only_target(row, original) if original is not None else None
+    if private is not None and private["head_sha"] == body.head_sha:
+      # The private counterpart of an observed advance: repin the review-only
+      # revision to the live tip, with the same checks as taking it up.
+      live = await asyncio.to_thread(reviews.base_head, _gh, cwd, original["repo"], original["base_ref"])  # unsettled: read-only (GitHub observation; no mutation)
+      if live != private["base_sha"]:
+        await _take_up_revision(db, row, principal, SelectedPR(**{**private, "base_sha": live}))
     async with AsyncExitStack() as admission:
       if app_id is not None:
         await admission.enter_async_context(chat_queue.get_transition_lock(f"app-lifecycle:{app_id}"))
       await admission.enter_async_context(chat_queue.get_transition_lock(row.chat_id))
       db.refresh(row)
       _parent(db, row, principal)
-      target = _target(row, body)
+      target = _private_review_target(row, body)
+      # A review-only revision records evidence beside the item; its state and head stay.
+      review_only = target["head_sha"] != reviews.effective_target(row, original)["head_sha"]
+      purpose = reviews.PRIVATE_REVIEW if review_only else None
       previous = row.outcomes_json.get(reviews.key(target), {})
       frozen = row.options_json or {}
       if not frozen.get("model"):
         raise HTTPException(409, "A fresh selection with run-frozen prompt/model is required.")
       prompt = reviews.independent_brief(row, target)
       attempts = sum(s.get("head_sha") == target["head_sha"] and s.get("base_sha") == target["base_sha"]
-                     for s in previous.get("reviewer_steps", []))
-      task_key = _reviewer_task_key(row, target, max(attempts - 1, 0))
+                     and s.get("purpose") == purpose for s in previous.get("reviewer_steps", []))
+      task_key = _reviewer_task_key(row, target, max(attempts - 1, 0), purpose)
       existing = db.query(models.Delegation).filter_by(parent_chat_id=row.chat_id, task_key=task_key).first()
       superseded = None
       if existing:
         # Never revive a stopped child when observing a saved step, even across
         # parent turns with a fresh logical root id.
         _assert_independent_reviewer(row, existing, target)
-        if attempts < MAX_REVIEWER_ATTEMPTS and _reviewer_failed_unreported(db, existing, previous, target):
-          superseded, task_key = existing, _reviewer_task_key(row, target, attempts)
+        if attempts < MAX_REVIEWER_ATTEMPTS and _reviewer_failed_unreported(db, existing, previous, target, purpose):
+          superseded, task_key = existing, _reviewer_task_key(row, target, attempts, purpose)
         else:
           if not db.query(models.ChatRun.id).filter_by(chat_id=existing.child_chat_id).first():
             await ensure_delegation_started(db, existing, start_turn=start_programmatic_chat_turn)
             _parent(db, row, principal)
           return {"delegation": serialize_delegation(db, existing), "run": _run_view(db, row)}
       # Registration resets the item to reviewing. That would hide a live merge
-      # from /observe and the cross-grant fence, or mask an unclear push.
-      if _merge_attempted(previous) or any(a.get("state") in {"pushing", "push_unknown"}
-                                           for a in previous.get("repair_attempts", [])):
+      # from /observe and the cross-grant fence, or mask an unclear push. A
+      # private reviewer leaves the item as it is, so a proved queue exit of
+      # the attempted head is enough for it.
+      merge_fenced = reviews.private_admission_fenced(previous) if review_only else _merge_attempted(previous)
+      if merge_fenced or any(a.get("state") in {"pushing", "push_unknown"}
+                             for a in previous.get("repair_attempts", [])):
         raise HTTPException(409, "An earlier merge or push for this item must be reconciled before a new reviewer starts.")
+      if review_only:
+        # The selected item's verdict may hold nothing, so ask the one-job-per-PR
+        # boundary directly before this run starts another job on the PR. Like the
+        # repair push, this reads without the owner's admission lock; a run admitted
+        # in the same instant is the accepted, narrow race.
+        job = _pr_job(db, row.owner_id, target["repo"], target["number"], exclude_run_id=row.id, app_id=row.app_id)
+        if job and job["state"] != "stalled":
+          raise HTTPException(409, pr_machine.JOB_BUSY)
       root_id = parent_root_run_id(db, row.chat_id, require_active=True)
       if not root_id:
         raise HTTPException(409, "The owning review stopped before reviewer admission.")
@@ -2769,11 +2968,11 @@ async def start_independent_reviewer(app_id: int | None, run_id: str, body: Pull
           # Committed with the replacement, so the old reviewer can never report late.
           latch_cancelled(db, superseded)
         reviews.write_outcome(db, row, reviews.key(target), {**previous,
-          "state": "reviewing", "head_sha": target["head_sha"],
+          **({} if review_only else {"state": "reviewing", "head_sha": target["head_sha"]}),
           "reviewer_steps": [*previous.get("reviewer_steps", []), {
             "delegation_id": admitted.id, "head_sha": target["head_sha"], "base_sha": target["base_sha"],
             "prompt_sha256": admitted.prompt_sha256, "provider": admitted.provider, "model": admitted.model,
-            "effort": admitted.effort}]})
+            "effort": admitted.effort, **({"purpose": purpose} if purpose else {})}]})
       child, _ = create_or_attach_delegation(db, intent, admit_child=register_reviewer)
       if superseded:
         mark_cancelled(db, superseded)  # the cancelled lifecycle event; the latch above already committed

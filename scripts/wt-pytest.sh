@@ -197,6 +197,35 @@ done
 
 if [ -x "$VENV" ]; then
   PYTHON="$VENV"
+  # The shared venv is built once and is never refreshed by a lockfile bump,
+  # so an SDK upgrade would otherwise be tested against the old SDK. Name
+  # every pinned package that differs (openai-codex is pinned in the
+  # Dockerfile, outside the lock) and how to sync it.
+  venv_drift="$("$PYTHON" -I - "$ROOT/backend/requirements.lock" "$ROOT/Dockerfile" <<'PY' 2>/dev/null || true
+import re, sys
+from importlib import metadata
+want = {}
+for line in open(sys.argv[1]):
+  pin = re.match(r"([A-Za-z0-9_.-]+)==([^\s\\;]+)", line)
+  if pin:
+    want[pin.group(1)] = pin.group(2)
+codex = re.search(r"^ARG CODEX_SDK_VERSION=(\S+)", open(sys.argv[2]).read(), re.M)
+if codex:
+  want["openai-codex"] = codex.group(1)
+norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+have = {norm(dist.metadata["Name"]): dist.version for dist in metadata.distributions()}
+for name, version in sorted(want.items()):
+  if have.get(norm(name)) != version:
+    print(f"  {name} {have.get(norm(name)) or 'missing'} (checkout locks {version})")
+PY
+)"
+  if [ -n "$venv_drift" ]; then
+    echo "wt-pytest: WARNING — the shared venv differs from this checkout's pins:" >&2
+    printf '%s\n' "$venv_drift" >&2
+    echo "wt-pytest: results are not dependency-authoritative; sync with" >&2
+    echo "    \"$MAIN/backend/.venv/bin/pip\" install --require-hashes -r \"$ROOT/backend/requirements.lock\"" >&2
+    echo "  and install the Dockerfile's openai-codex pin with --no-deps" >&2
+  fi
 elif [ "${GITHUB_ACTIONS:-}" = "true" ] \
     && python3 -c 'import pytest' >/dev/null 2>&1; then
   # Hosted CI installs this checkout's locked dependencies before running

@@ -478,6 +478,35 @@ export function readerInputDisclosureTarget(
 }
 
 
+/** A press on the owner-requests block's Submit. It cannot scroll the
+ * transcript, but it folds the block's unanswered entries away at once, and
+ * the browser clamps the scroll position to that shrink: layout, not the
+ * reader moving. So it opens no reader gesture, and the reader's mode
+ * (following the bottom, or a hold) stays the reader's. A touch or pen
+ * press may still begin a pan, so it keeps its gesture until its click
+ * (which a pan never produces) proves it was a press. */
+export function readerInputIsLayoutPress(type, target = null, { pointerType = 'mouse', button = 0, key = '' } = {}) {
+  const press = type === 'click'
+    // A primary mouse button only: a middle press starts autoscroll.
+    || (type === 'pointerdown' && pointerType === 'mouse' && button === 0)
+    // The keys that press a button; the scroll keys stay the reader's.
+    || (type === 'keydown' && ['Enter', ' ', 'Spacebar'].includes(key))
+  return press && !!target?.closest?.('.owner-requests-row .qcard__submit')
+}
+
+
+/** Submitting the owner-requests block ends the hold on the entry worked in
+ * (entryHoldOnWork) instead of letting the fold carry it: a reader at the
+ * physical bottom, or whose hold replaced following, follows again, as after
+ * a send, so the answered block and the reply below stay in view. A reader
+ * scrolled up keeps their hold. Null when nothing changes. */
+export function modeAfterEntrySubmit({ mode, followedAt = null, intentVersion, atBottom = false }) {
+  if (mode?.kind !== 'ANCHOR_AT' || isQuestionSubmissionMode(mode)) return null
+  if (!String(mode.targetKey || '').startsWith('request:')) return null
+  return (followedAt != null && followedAt === intentVersion) || atBottom ? { kind: 'FOLLOW_BOTTOM' } : null
+}
+
+
 /** Wheel and keyboard input have no pointer/touch release event. They get a
  * next-frame no-scroll release only when their requested direction is exactly
  * clamped at the corresponding edge (or cannot move this vertical scroller).
