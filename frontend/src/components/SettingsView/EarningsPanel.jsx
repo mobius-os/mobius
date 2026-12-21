@@ -268,7 +268,7 @@ export default function EarningsPanel({
           <div className="settings-item settings-item--block" role="group" aria-label="Confirm withdrawal">
             <p className="settings-item-panel__text">
               {quote
-                ? 'Nothing is sent until you confirm. This money is set aside until you confirm or cancel. If the exchange rate runs out first, you’ll see the new amounts to check.'
+                ? 'Nothing is sent until you confirm. This money is set aside for 30 minutes, then goes back to your earnings. If the exchange rate changes first, you’ll see the new amounts to check.'
                 : 'This money is set aside, but Stripe’s fee could not be loaded. Nothing was sent. Try again, or cancel to put it back in your earnings.'}
             </p>
             <div className="settings-actions">
