@@ -9,6 +9,8 @@ waits for quiet chats when asked, and "no update" never notifies.
 
 import asyncio
 from datetime import timedelta
+import subprocess
+import threading
 
 import pytest
 
@@ -205,6 +207,58 @@ def test_a_pending_step_without_a_usable_clock_reports_a_confirmed_install(world
   assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
   assert saved["last_run"]["chat_id"] == "update-chat"
   assert calls == [("notify", "updated")]
+
+
+NEWER = "3" * 40
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+def test_a_damaged_clock_confirms_a_newer_install_off_the_event_loop(world, monkeypatch, stage):
+  # A newer installed release needs a Git ancestry check: it must not block
+  # the server's event loop, and a carried target still counts as Updated.
+  state, calls = world
+  state["status"] = _status(installed_release_sha=NEWER)
+  loop_thread = threading.get_ident()
+  checked_on: list[int] = []
+
+  def contains(ancestor, descendant, **_):
+    checked_on.append(threading.get_ident())
+    return (ancestor, descendant) == (PLAN["target_sha"], NEWER)
+
+  monkeypatch.setattr(runner.platform_update, "release_contains", contains)
+
+  saved = _tick_with_a_damaged_clock(stage, "invalid")
+
+  assert checked_on and loop_thread not in checked_on
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "updated"
+  assert calls == [("notify", "updated")]
+
+
+@pytest.mark.parametrize("stage", ["restart", "restarting", "agent", "container"])
+@pytest.mark.parametrize("failure", [
+  subprocess.TimeoutExpired(["git", "merge-base"], 120),
+  FileNotFoundError("git"),
+])
+def test_a_damaged_clock_hands_back_when_the_install_cannot_be_confirmed(
+  world, monkeypatch, stage, failure,
+):
+  # Git failing to answer is an unconfirmed install: the step is still cleared
+  # and handed back once, with nothing dispatched.
+  state, calls = world
+  state["status"] = _status(installed_release_sha=NEWER)
+
+  def contains(*_, **__):
+    raise failure
+
+  monkeypatch.setattr(runner.platform_update, "release_contains", contains)
+
+  saved = _tick_with_a_damaged_clock(stage, None)
+
+  assert saved["pending"] is None
+  assert saved["last_run"]["outcome"] == "needs_help"
+  assert saved["last_run"]["chat_id"] == "update-chat"
+  assert calls == [("notify", "needs_help")]
 
 
 def test_restart_waits_while_a_chat_is_working(world):
