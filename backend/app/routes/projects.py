@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 import subprocess
 import uuid
@@ -23,7 +24,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, defer, object_session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -31,7 +32,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -711,6 +712,31 @@ def _require_save_precondition(
     raise workspace_files.revision_required(path)
 
 
+# It promises nothing about what the files now hold: putting back what a
+# failed write had written can itself need room (``project_writes._put_back``).
+DISK_FULL = "This Möbius is out of disk space, so this could not be saved. Once some space is free, try again."
+
+
+@contextlib.contextmanager
+def _storage_refusals():
+  """A write refused for room says why: a member's write past the room
+  members are given (413, ``project_member_storage.StorageRefused``), or any write
+  the full data volume refused, its files or the database (507), rather than
+  an opaque server error."""
+  try:
+    yield
+  except project_member_storage.StorageRefused as exc:
+    raise HTTPException(413, {"code": exc.code, "message": exc.message}) from None
+  except OSError as exc:
+    if exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+      raise
+    raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+  except OperationalError as exc:
+    if getattr(exc.orig, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+      raise
+    raise HTTPException(507, {"code": "disk_full", "message": DISK_FULL}) from None
+
+
 async def _save_project_file(
   db: Session,
   project: models.Project,
@@ -738,10 +764,11 @@ async def _save_project_file(
       expected_revision=expected_revision, check_expected=not force,
     )
     try:
-      _txn, [outcome] = await settled.run_settled(
-        project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-        actor_key=actor, display_name=author or by, txn_id=txn_id,
-      )
+      with _storage_refusals():
+        _txn, [outcome] = await settled.run_settled(
+          project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
+          actor_key=actor, display_name=author or by, txn_id=txn_id,
+        )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
         "code": "file_revision_conflict",
@@ -2820,7 +2847,7 @@ def read_project_file(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "viewer")
-  _root, target = _resolve_project_path(project, path)
+  root, target = _resolve_project_path(project, path)
   try:
     payload, media_type = workspace_files.read_file(target, path)
   except FileNotFoundError as exc:
@@ -2828,6 +2855,10 @@ def read_project_file(
   except OverflowError as exc:
     raise HTTPException(413, "File is too large to open in Projects.")
   if not download and payload is not None:
+    from app import text_sessions
+    # Whether the file's co-editing session holds typing it could not write
+    # yet: an editor keeps its own typing on top unsaved until it is not.
+    payload["held"] = text_sessions.held_now(project_id, target.relative_to(root).as_posix())
     return payload
   revision = workspace_files.file_revision(target)
   return FileResponse(
@@ -3319,10 +3350,11 @@ async def apply_project_changeset(
     ))
   actor, by = _change_actor(principal)
   try:
-    txn_id, outcomes = await project_mutations.apply_changeset(
-      project_id=str(project.id), root=root, changes=changes, actor_key=actor,
-      display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
-    )
+    with _storage_refusals():
+      txn_id, outcomes = await project_mutations.apply_changeset(
+        project_id=str(project.id), root=root, changes=changes, actor_key=actor,
+        display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+      )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
       "code": "opened_revision_unavailable",
@@ -3363,7 +3395,11 @@ async def keep_project_version(
   content = await workspace_files.read_write_body(request)
   if project_versions.revision_of(content) != revision:
     raise HTTPException(400, "The body is not that version.")
-  await settled.run_settled(project_versions.keep, str(project.id), content)
+  # Kept outside the folder: held to the free-space reserve, not counted.
+  with _storage_refusals(), project_member_storage.reserved(
+    _change_actor(principal)[0], project_versions.keeping_bytes(str(project.id), {revision: len(content)}),
+  ):
+    await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
 
 
@@ -3394,14 +3430,15 @@ async def delete_project_file(
       # One file goes through the write path: kept as a version, recorded.
       actor, by = _change_actor(principal)
       try:
-        _txn, outcomes = await settled.run_settled(
-          project_mutations.apply_changes, project_id=str(project.id), root=root,
-          changes=[project_mutations.Change(
-            path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
-            expected_revision=expected, check_expected=expected is not None,
-          )],
-          actor_key=actor, display_name=by,
-        )
+        with _storage_refusals():
+          _txn, outcomes = await settled.run_settled(
+            project_mutations.apply_changes, project_id=str(project.id), root=root,
+            changes=[project_mutations.Change(
+              path=path, content=None, base_revision=expected or workspace_files.file_revision(target),
+              expected_revision=expected, check_expected=expected is not None,
+            )],
+            actor_key=actor, display_name=by,
+          )
       except project_mutations.ExpectedRevisionChanged as exc:
         raise HTTPException(status_code=409, detail={
           "code": "file_revision_conflict",
@@ -3418,7 +3455,10 @@ async def delete_project_file(
     # A folder is removed whole, as before: nothing reads kept versions of
     # files that no longer exist, and a dependency tree would only cost time
     # under the lock and disk.
-    shutil.rmtree(target)
+    try:
+      shutil.rmtree(target)
+    finally:
+      project_member_storage.removed(str(project.id), root, path)
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded.
     project.updated_at = now_naive_utc()
@@ -3461,28 +3501,33 @@ async def move_project_path(
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
-    if body.create_parents:
-      make_parent_folders(dest)
-    else:
-      require_existing_parent_folder(dest, source=source)
-    try:
-      os.replace(source, dest)
-    except OSError as exc:
-      raise HTTPException(409, "Could not move the path.") from exc
-    try:
-      revision = workspace_files.file_revision(dest)
-    except OSError:
-      revision = None  # moved, but unreadable: recorded with no known revision
-    # Recorded under the lock, so the direct-edit watcher
-    # (``project_direct_edits``) never sees the move unrecorded.
-    project.updated_at = now_naive_utc()
-    change = _record_project_change(
-      db, project, principal, kind="path_moved",
-      path=dest.relative_to(root).as_posix(),
-      prior_path=source.relative_to(root).as_posix(),
-      revision=revision,
-    )
-    db.commit()
+    with _storage_refusals(), project_member_storage.moving(
+      str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
+    ):
+      if body.create_parents:
+        make_parent_folders(dest)
+      else:
+        require_existing_parent_folder(dest, source=source)
+      try:
+        os.replace(source, dest)
+      except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+          raise  # a full disk says so (``_storage_refusals``)
+        raise HTTPException(409, "Could not move the path.") from exc
+      try:
+        revision = workspace_files.file_revision(dest)
+      except OSError:
+        revision = None  # moved, but unreadable: recorded with no known revision
+      # Recorded under the lock, so the direct-edit watcher
+      # (``project_direct_edits``) never sees the move unrecorded.
+      project.updated_at = now_naive_utc()
+      change = _record_project_change(
+        db, project, principal, kind="path_moved",
+        path=dest.relative_to(root).as_posix(),
+        prior_path=source.relative_to(root).as_posix(),
+        revision=revision,
+      )
+      db.commit()
   _publish_project_change(project.id, change)
   return {
     "ok": True,
@@ -3627,6 +3672,12 @@ async def create_project_artifact(
       suffix_number += 1
   elif artifact_id in by_id:
     raise HTTPException(409, "An artifact with that id already exists.")
+  if not principal.is_owner and len(entries) >= project_builders.MEMBER_RESULTS_MAX:
+    raise HTTPException(409, {
+      "code": "results_limit",
+      "message": f"This project already has {len(entries)} results, the most collaborators can add. "
+                 "Delete one you no longer need, or ask the project owner.",
+    })
   _refuse_artifact_symlink(root, artifact_id, "output")
   entry = project_builders.new_artifact_entry(
     artifact_id, body.name, body.builder, source_rel, artifact_type,
