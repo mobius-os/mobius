@@ -366,6 +366,139 @@ def test_an_unconfirmed_update_that_finished_is_reported_as_updated(world, monke
   assert record.read_state()["last_run"]["outcome"] == ("no_update" if slot_due else "updated")
 
 
+@pytest.mark.parametrize("stage", ["container", "restarting"])
+@pytest.mark.parametrize("next_run", ["failed", "no_update"])
+def test_an_unconfirmed_update_stays_watched_through_a_run_that_cannot_confirm_it(
+  world, monkeypatch, stage, next_run,
+):
+  state, calls = world
+  monkeypatch.setattr(runner, "_PROCESS_STARTED", record.now() - timedelta(days=2))
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue(stage)})
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  asyncio.run(runner.tick(_Session))
+
+  # A scheduled run is due while status still cannot be read: it runs, and its
+  # own result replaces Last run.
+  state["preview"] = _preview(available=False)
+  readable_check = runner.platform_update.check_for_updates
+  if next_run == "failed":
+    monkeypatch.setattr(runner.platform_update, "check_for_updates", _unreadable)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["last_run"]["outcome"] == next_run
+
+  # Status reads again and shows the earlier target installed.
+  monkeypatch.setattr(runner, "due_slot", lambda *_: None)
+  monkeypatch.setattr(runner.platform_update, "check_for_updates", readable_check)
+  monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert _notified(calls)[0] == "unconfirmed" and _notified(calls)[-1] == "updated"
+  assert saved["last_run"]["outcome"] == "updated"
+  assert saved["last_run"]["target_sha"] == PLAN["target_sha"]
+  assert saved["unconfirmed"] is None
+
+  # Reported once: a later tick has nothing left to confirm.
+  asyncio.run(runner.tick(_Session))
+  assert _notified(calls).count("updated") == 1
+
+
+def test_a_later_run_on_a_release_supersedes_an_unconfirmed_update(world, monkeypatch):
+  state, calls = world
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue("container")})
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  asyncio.run(runner.tick(_Session))
+
+  # The catch-up cannot read status, but the due run applies a release: that
+  # run reports its own outcome, so the earlier one is not reported later.
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["pending"]["stage"] == "restart" and saved["unconfirmed"] is None
+
+
+def _in_place_restart_done_by_the_owner(world, monkeypatch) -> None:
+  """An in-place restart left unconfirmed, then done by the owner by hand."""
+  state, _ = world
+  monkeypatch.setattr(runner.platform_update, "platform_status", _unreadable)
+  record.write_state({"schedule": _schedule(), "last_handled": record.iso(record.now()),
+                      "pending": _overdue("restart")})
+  asyncio.run(runner.tick(_Session))
+  assert record.read_state()["owed_restart"] == PLAN["target_sha"]
+  monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+
+
+def test_a_confirmed_restart_is_no_longer_owed(world, monkeypatch):
+  state, calls = world
+  _in_place_restart_done_by_the_owner(world, monkeypatch)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+  assert saved["last_run"]["outcome"] == "updated" and saved["owed_restart"] is None
+  assert _notified(calls) == ["unconfirmed", "updated"]
+
+  # A later local commit needs a restart on the same release: that restart
+  # keeps its own card, and the schedule does not take it up as its debt.
+  state["status"] = _status(state="restart_needed", needs_restart=True)
+  state["preview"] = _preview(available=False)
+  monkeypatch.setattr(runner, "due_slot", lambda *_: record.now())
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["pending"] is None and saved["last_run"]["outcome"] == "no_update"
+  assert ("restart",) not in calls
+
+
+@pytest.mark.parametrize("owed", [PLAN["target_sha"], "3" * 40])
+def test_a_postponed_restart_finished_elsewhere_settles_only_its_own_debt(world, owed):
+  saved = {"schedule": _schedule(), "last_handled": record.iso(record.now()), "pending": None,
+           "owed_restart": owed}
+  record.record_run(saved, "restart_postponed", target_sha=PLAN["target_sha"])
+  record.write_state(saved)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["last_run"]["outcome"] == "updated"
+  assert saved["owed_restart"] == (None if owed == PLAN["target_sha"] else owed)
+
+
+@pytest.mark.parametrize("change", ["disable", "reschedule"])
+def test_a_schedule_saved_during_the_catch_up_read_is_honored(world, monkeypatch, change):
+  # The run waiting for review was finished elsewhere, so the catch-up writes
+  # the record; the owner saves a new schedule while it reads status.
+  state, calls = world
+  current = record.now()
+  old = _schedule(frequency="daily", time=(current - timedelta(minutes=1)).strftime("%H:%M"))
+  saved = {"schedule": old, "last_handled": record.iso(current - timedelta(days=1)), "pending": None}
+  record.record_run(saved, "needs_review", target_sha=PLAN["target_sha"])
+  record.write_state(saved)
+  assert runner.due_slot(old, current, current - timedelta(days=1)) is not None
+  state["preview"] = _preview(available=True)
+
+  def owner_saves_while_reading(**_):
+    if change == "disable":
+      record.save_schedule(old.model_copy(update={"enabled": False}))
+    else:
+      later = (current + timedelta(hours=2)).strftime("%H:%M")
+      record.save_schedule(old.model_copy(update={"time": later}))
+    monkeypatch.setattr(runner.platform_update, "platform_status", lambda **_: state["status"])
+    return state["status"]
+
+  monkeypatch.setattr(runner.platform_update, "platform_status", owner_saves_while_reading)
+
+  asyncio.run(runner.tick(_Session))
+  saved = record.read_state()
+
+  assert saved["last_run"]["outcome"] == "updated"
+  assert not any(call[0] == "apply" for call in calls)
+  assert saved.get("pending") is None
+
+
 def test_agent_prepared_update_then_restarts_when_quiet(world):
   state, _ = world
   state["status"] = _status(unfinished_update={"stage": "finish", "action": "restart", "target_sha": "2" * 40})

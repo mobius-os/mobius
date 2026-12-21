@@ -67,10 +67,11 @@ async def tick(session_factory) -> None:
   elif pending:
     result = await advance_pending(session_factory, state)
   else:
-    slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
-    # A finished update is reported before a due run can overwrite its line;
-    # the run then claims its time against the record as caught up.
+    # A finished update is reported before a due run can overwrite its line.
+    # The due time is then judged from, and claimed against, the same record,
+    # so a schedule the owner saves during the catch-up's read is honored.
     state = await _catch_up_finished(session_factory, state) or state
+    slot = due_slot(state["schedule"], now(), parse_time(state.get("last_handled")))
     if slot is None:
       return
     if not await asyncio.to_thread(claim_slot, slot, state):
@@ -97,6 +98,13 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
       res = RunResult("turned_off", waiting["target_sha"], waiting["chat_id"])
     state["pending"] = res.pending
     state["owed_restart"] = _owed_restart(res, state.get("owed_restart"))
+    if res.outcome == "unconfirmed":
+      # Kept apart from Last run, so a later run that cannot check (failed,
+      # no update) does not drop it: once status shows it installed, it is
+      # reported as updated. A later run that takes up a release supersedes it.
+      state["unconfirmed"] = {"target_sha": res.target_sha, "chat_id": res.chat_id}
+    elif res.pending or res.target_sha:
+      state["unconfirmed"] = None
     if res.outcome is not None:
       record_run(state, res.outcome, target_sha=res.target_sha,
                  chat_id=res.chat_id, detail=res.detail)
@@ -301,37 +309,47 @@ async def _catch_up_finished(session_factory, state: dict) -> dict | None:
   """A run that stopped for the owner is often finished another way: Finish
   update, Review update, or an update agent. Once that release is installed,
   Last run says Updated (at the run's own time) instead of asking for a step
-  that no longer exists. A run left unconfirmed may have finished by itself:
-  that is reported as its own success, now, as a confirmed run would be.
-  Returns the record when it changed."""
+  that no longer exists. An update left unconfirmed may have finished by
+  itself: that is reported as its own success, now, as a confirmed run would
+  be, even after later runs that could not check. Either way the restart owed
+  for that release is settled too. Returns the record it wrote, if any."""
   last = state.get("last_run")
-  if not last or last["outcome"] not in WAITS_FOR_OWNER:
+  watched = last if last and last["outcome"] in WAITS_FOR_OWNER else None
+  unseen = state.get("unconfirmed")
+  if not watched and not unseen:
     return None
   try:
     status = await asyncio.to_thread(platform_update.platform_status)
   except Exception as exc:
     log.warning("automatic update could not read status: %r", exc)
     return None
-  if not await asyncio.to_thread(_installed, status, last["target_sha"]):
+  unseen_done = bool(unseen) and await asyncio.to_thread(_installed, status, unseen["target_sha"])
+  watched_done = bool(watched) and await asyncio.to_thread(_installed, status, watched["target_sha"])
+  if not unseen_done and not watched_done:
     return None
+  confirmed: dict = {}
 
-  was_unconfirmed = last["outcome"] == "unconfirmed"
-  caught_up: dict = {}
+  def finished(fresh: dict, target: str | None) -> None:
+    if fresh.get("owed_restart") == target:
+      fresh["owed_restart"] = None
 
   def mutate(fresh: dict) -> None:
-    if fresh.get("pending") or fresh.get("last_run") != last:
+    if fresh.get("pending"):
       return
-    caught_up["run"] = record_run(
-      fresh, "updated", target_sha=last["target_sha"], chat_id=last["chat_id"],
-    )
-    if not was_unconfirmed:
-      caught_up["run"]["at"] = last["at"]
+    if unseen_done and fresh.get("unconfirmed") == unseen:
+      fresh["unconfirmed"] = None
+      confirmed["run"] = record_run(
+        fresh, "updated", target_sha=unseen["target_sha"], chat_id=unseen["chat_id"],
+      )
+      finished(fresh, unseen["target_sha"])
+    elif watched_done and fresh.get("last_run") == watched:
+      record_run(fresh, "updated", target_sha=watched["target_sha"], chat_id=watched["chat_id"])
+      fresh["last_run"]["at"] = watched["at"]
+      finished(fresh, watched["target_sha"])
 
   fresh = await asyncio.to_thread(update_state, mutate)
-  if not caught_up:
-    return None
-  if was_unconfirmed:
-    await _notify(session_factory, caught_up["run"])
+  if confirmed:
+    await _notify(session_factory, confirmed["run"])
   return fresh
 
 
