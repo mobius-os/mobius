@@ -438,7 +438,14 @@ export default function ProjectFinder({
   // Text a member who can no longer edit copied (Copy shows "Copied" for it).
   const [copiedText, setCopiedText] = useState(null)
   useEffect(() => { setExistsError('') }, [selected])
-  const dirty = fileKind === 'text' && editing && content !== baseline
+  // The file whose text the editor holds: just after a switch, `selected`
+  // already names the next one while the text is still the last one's.
+  const loadedFileRef = useRef(null)
+  // Whether the text shown is the selected file's. Until the next file loads,
+  // the editor still holds the last one's text (a restored draft, say), so
+  // nothing edits, saves or co-edits it under the new name.
+  const loaded = !!selected && loadedFileRef.current === selected
+  const dirty = fileKind === 'text' && editing && loaded && content !== baseline
   // The changed-elsewhere card whose typing saves only once a choice is made:
   // a reopened draft (a save would combine it unasked), or text whose file
   // was replaced by one that is not text. It goes with the typing to another
@@ -447,9 +454,6 @@ export default function ProjectFinder({
   const waiting = choiceWaits ? remoteChange : null
   const saveWaits = choiceWaits
   liveFileRef.current = { selected, dirty, editing, revision, content, baseline, waiting }
-  // The file whose text the editor holds: just after a switch, `selected`
-  // already names the next one while the text is still the last one's.
-  const loadedFileRef = useRef(null)
   // Typing not saved yet, by file, kept outside the screen until it saves
   // (hooks/useKeptFileDrafts.js). Until a new file source has reset this
   // editor (firstSourceRef), what it shows still belongs to the previous one.
@@ -575,7 +579,7 @@ export default function ProjectFinder({
   }, [saveDraftInBackground, setDrafts])
   // Typing waiting for a choice is not co-edited: the session would combine
   // it unasked.
-  const liveDocument = !readOnly && !saveWaits && source.documentUrl && selected && !liveOffRef.current.has(selected)
+  const liveDocument = !readOnly && !saveWaits && source.documentUrl && loaded && !liveOffRef.current.has(selected)
     ? {
         url: source.documentUrl,
         token: projectDocumentToken,
@@ -1223,6 +1227,8 @@ export default function ProjectFinder({
     if (fileKind !== 'text' || readOnly || saveWaits || savingRef.current) return
     // The text a copy holds is never written to the original (`settledRef`).
     if (settledRef.current?.path === selected) return
+    // Never the last file's text under the next one's name (`loaded`).
+    if (loadedFileRef.current !== selected) return
     if (!dirty) { if (finish) setEditing(false); return }
     const path = selected
     const text = content
@@ -1681,7 +1687,7 @@ export default function ProjectFinder({
                   {['image', 'pdf', 'binary'].includes(fileKind) && (
                     <button type="button" onClick={() => downloadFile()}>Download</button>
                   )}
-                  {!readOnly && fileKind === 'text' && !windowed && !editing && (
+                  {!readOnly && fileKind === 'text' && !windowed && !editing && loaded && (
                     <button type="button" onClick={() => { setEditing(true); selectView('code') }}><Pencil size={14} aria-hidden="true" /> Edit</button>
                   )}
                   {fileKind === 'text' && editing && (

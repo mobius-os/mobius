@@ -704,3 +704,42 @@ test('a copy finishing after another file took its place settles only the file i
     assert.equal(keptFileDraft('project-1', 'other.txt', { storage: globalThis.localStorage })?.content, 'other\nyours\n')
   } finally { finder.view.unmount() }
 })
+
+test('until the next tab\u2019s file loads, nothing edits or saves the restored draft under its name', async () => {
+  keepEarlierTyping('one\ntwo\nmine\n')
+  // Same contents as notes.txt, so a save at notes.txt's revision would pass
+  // the server's check: revisions name contents, not paths.
+  server.files['other.txt'] = { content: 'one\ntwo\n', revision: 'r1' }
+  const source = fileSource()
+  const readFile = source.readFile
+  let release = null
+  source.readFile = path => (path === 'other.txt' && !release
+    ? new Promise(resolve => { release = () => resolve(readFile(path)) })
+    : readFile(path))
+  const finder = openFinder(source)
+  try {
+    finder.rerender({ openFiles: ['notes.txt', 'other.txt'] })
+    await settle()
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    finder.rerender({ openFiles: ['notes.txt', 'other.txt'], file: 'other.txt' })
+    await settle()
+    assert.ok(release, 'other.txt is still loading')
+    assert.equal(finder.button(' Edit'), undefined, 'no Edit on text that is not this file\u2019s')
+    finder.editor()?.props.onSave()
+    finder.button('Done')?.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes, [])
+
+    release()
+    await settle()
+    finder.button(' Edit').props.onClick()
+    await settle()
+    assert.equal(finder.all().find(element => element.props.label === 'Edit other.txt')?.props.value, 'one\ntwo\n')
+    finder.all().find(element => element.props.label === 'Edit other.txt').props.onChange('one\ntwo\nother\n')
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+    assert.deepEqual(server.writes.map(({ path, content }) => [path, content]), [['other.txt', 'one\ntwo\nother\n']])
+    assert.equal(server.files['notes.txt'].content, 'one\ntwo\n')
+  } finally { finder.view.unmount() }
+})
