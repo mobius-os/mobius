@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
-  closedAwaitingRecord, traceRequests, withoutRecorded,
+  closedAwaitingRecord, traceRequests, withoutRecorded, rescuedDrafts,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -157,11 +157,27 @@ test('a lost submission is held back from rescue only while its outcome is unkno
   let local = run([{ type: 'type', request: tone, text: 'Casual' }])
   local = reduce(local, submitting(all, local))
   const unknown = reduce(local, { type: 'submit_refused', code: 'failed' })
-  assert.deepEqual(Object.keys(unknown.unsent), [tone.id], 'unknown: most likely landed, not rescued unchanged')
+  assert.deepEqual(rescuedDrafts([tone.id], unknown.drafts, []).ids, [], 'unknown: most likely landed, not rescued unchanged')
+  const edited = reduce(unknown, { type: 'type', request: tone, text: 'Formal' })
+  assert.deepEqual(rescuedDrafts([tone.id], edited.drafts, []).ids, [tone.id], 'edited after: a new answer, rescued')
   const notSaved = reduce(local, { type: 'submit_refused', code: 'failed', notRecorded: true })
-  assert.deepEqual(notSaved.unsent, {}, 'read as not saved: a closed request\'s draft is rescued as any')
+  assert.deepEqual(rescuedDrafts([tone.id], notSaved.drafts, []).ids, [tone.id], 'read as not saved: a closed request\'s draft is rescued as any')
   assert.equal(notSaved.cid, 'cid-1', 'a retry is still the same answers')
   assert.equal(notSaved.drafts[tone.id].text, 'Casual')
+})
+
+test('a submitted answer saved before its response is never rescued by a panel mounted again', () => {
+  // The chat opened again (or its copy in the other workspace world mounted)
+  // while the answer was on its way: the new panel starts from the saved
+  // drafts alone, with no record of the send, and the request has closed
+  // because it was answered.
+  let local = run([{ type: 'type', request: tone, text: 'Formal' }])
+  local = reduce(local, submitting(all, local))
+  const remounted = initialOwnerRequestsLocal(JSON.parse(JSON.stringify(local.drafts)))
+  assert.deepEqual(rescuedDrafts([tone.id], remounted.drafts, []), { ids: [], text: '', files: [], waiting: [] })
+  // Typing it again in that panel is a new answer, rescued if it then closes.
+  const retyped = reduce(remounted, { type: 'type', request: tone, text: 'Still missing' })
+  assert.equal(rescuedDrafts([tone.id], retyped.drafts, []).text, 'Still missing')
 })
 
 test('Submit counts what it sends against every open answerable entry', () => {

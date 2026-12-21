@@ -250,7 +250,7 @@ export default function OwnerRequestsPanel({
   // use the same rescue-before-delete path. Choices alone are discarded.
   const rescueClosed = ids => {
     if (!ids.length) return
-    const rescue = rescuedDrafts(ids.filter(id => !(local.unsent[id] && local.unsent[id] === local.drafts[id])), local.drafts, filesRef.current)
+    const rescue = rescuedDrafts(ids, local.drafts, filesRef.current)
     if (rescue.ids.length) {
       const active = typeof document === 'undefined' ? null : document.activeElement
       const focus = rescue.ids.includes(focusedEntryRef.current) && (!active || active === document.body)
