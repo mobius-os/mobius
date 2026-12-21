@@ -54,6 +54,7 @@ server.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -299,10 +300,15 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
     return []
   # Every agent in the project, whoever's, sees the others working on it and
   # leaves them notes (the peer tools, ``agent_coordination``).
+  project = re.escape(str(key.project))
   peers = [
     (frozenset({"GET"}), r"/api/agent-coordination/room"),
     (frozenset({"POST"}), r"/api/agent-coordination/messages"),
     (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
+    # Its own project's past, read-only, only as far back as sharing allows
+    # (``project_history``): an agent brings a file back by writing it again.
+    (frozenset({"GET"}), rf"/api/projects/{project}/history"),
+    (frozenset({"GET"}), rf"/api/projects/{project}/versions/[0-9a-f]{{64}}"),
   ]
   if role.data != "write":
     return peers

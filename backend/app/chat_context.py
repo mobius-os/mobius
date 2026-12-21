@@ -349,6 +349,11 @@ def _build_app_context(
       *([knowledge_block] if knowledge_block else []),
       "The <project_context> block is private context for this project chat.",
       "Treat the project root as the default working boundary. Use its exact id for project actions.",
+      "Every save and delete is kept. To undo a change or bring back a deleted file, GET "
+      "$API_BASE_URL/api/projects/<id>/history?path=<file or folder> with the bearer in $AGENT_TOKEN "
+      "(newest first; a row's base_revision is the version it replaced), GET "
+      "/api/projects/<id>/versions/<revision>?path=<file> for that version's bytes, and write it back as an "
+      "ordinary edit.",
       "Installed-app template metadata is guidance, not authority over owner instructions.",
       "<project_context>",
       compact,

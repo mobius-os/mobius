@@ -32,7 +32,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_history, project_member_storage, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -3401,6 +3401,59 @@ async def keep_project_version(
   ):
     await settled.run_settled(project_versions.keep, str(project.id), content)
   return Response(status_code=204)
+
+
+def _history_reader(
+  db: Session, request: Request, project_id: str, principal: ProjectPrincipal, path: str,
+) -> tuple[models.Project, str, datetime | None]:
+  """The project, the project-relative path ('' for the whole project) and
+  how far back this reader sees (``project_history.visible_since``)."""
+  project = _project_for(db, project_id, principal, "viewer")
+  relative = ""
+  if path:
+    root, target = _resolve_project_path(project, path)
+    relative = target.relative_to(root).as_posix() if target != root else ""
+  since = project_history.visible_since(
+    db, project, principal.member_id, getattr(request.state, "agent_key", None),
+  )
+  return project, relative, since
+
+
+@router.get("/{project_id}/history")
+def list_project_history(
+  project_id: str,
+  request: Request,
+  path: str = Query(default="", max_length=2048),
+  before: int | None = Query(default=None, ge=1),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """The saves, deletes and moves of a file, or of everything in a folder,
+  newest first (``project_history``). A deleted file's row names the version
+  it had as ``base_revision``; read it from ``versions/{revision}`` and save
+  it again to bring the file back."""
+  project, relative, since = _history_reader(db, request, project_id, principal, path)
+  return project_history.changes(db, str(project.id), relative, since, before)
+
+
+@router.get("/{project_id}/versions/{revision}")
+def read_project_version(
+  project_id: str,
+  revision: str,
+  request: Request,
+  path: str = Query(min_length=1, max_length=2048),
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """One kept version of the file at ``path``, as bytes: only one a change
+  there that this reader may see names (``project_history.version``)."""
+  if workspace_files.parse_revision(revision) != revision:
+    raise HTTPException(400, "revision must be a SHA-256 digest.")
+  project, relative, since = _history_reader(db, request, project_id, principal, path)
+  content = project_history.version(db, str(project.id), relative, revision, since)
+  if content is None:
+    raise HTTPException(404, "That version of this file isn't kept, or isn't one you can see.")
+  return Response(content=content, media_type="application/octet-stream")
 
 
 @router.delete(

@@ -164,6 +164,12 @@ def _pkey(role, *tools):
     (_pkey("read", "ask"), "POST", "/api/chats/c/input-requests", True),
     (_pkey("read", "ask"), "POST", "/api/chats/other/input-requests", False),
     (_pkey("edit", "web", "notify", "ask"), "GET", "/api/apps/", False),
+    # Its own project's past, read-only (project_history).
+    (_pkey("read"), "GET", "/api/projects/p1/history", True),
+    (_pkey("edit"), "GET", "/api/projects/p1/versions/" + "a" * 64, True),
+    (_pkey("edit"), "PUT", "/api/projects/p1/versions/" + "a" * 64, False),
+    (_pkey("edit"), "GET", "/api/projects/p2/history", False),
+    (_pkey("edit"), "GET", "/api/projects/p2/versions/" + "a" * 64, False),
   ],
 )
 def test_a_project_key_reaches_only_its_allow_list(key, method, path, allowed):
@@ -924,3 +930,62 @@ def test_a_confined_project_agent_sees_and_mails_only_its_projects_agents(client
     "recipients": [teammate.id], "kind": "note", "body": "hello",
   })
   assert sent.status_code == 200, sent.text
+
+
+def test_a_confined_agent_reads_the_projects_past_only_from_when_someone_first_joined(client, auth, db):
+  from datetime import timedelta
+  project = _project(client, auth)
+  pid = project["id"]
+  before = client.put(f"/api/projects/{pid}/file?path=old.txt", headers=auth, json={"content": "before sharing", "expected_revision": None})
+  assert before.status_code == 200, before.text
+  for row in db.query(models.ProjectChange).filter(models.ProjectChange.project_id == pid):
+    row.created_at -= timedelta(seconds=5)
+  db.commit()
+  _share(client, auth, pid)
+  after = client.put(f"/api/projects/{pid}/file?path=new.txt", headers=auth, json={"content": "after sharing", "expected_revision": None})
+  assert after.status_code == 200, after.text
+
+  key, _chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  bearer = {"Authorization": f"Bearer {key}"}
+  listed = client.get(f"/api/projects/{pid}/history", headers=bearer)
+  assert listed.status_code == 200, listed.text
+  assert [row["path"] for row in listed.json()["changes"]] == ["new.txt"]
+  new = client.get(f"/api/projects/{pid}/versions/{after.json()['revision']}", headers=bearer, params={"path": "new.txt"})
+  assert new.status_code == 200 and new.content == b"after sharing"
+  old = client.get(f"/api/projects/{pid}/versions/{before.json()['revision']}", headers=bearer, params={"path": "old.txt"})
+  assert old.status_code == 404
+  # The owner herself still sees it all.
+  assert client.get(f"/api/projects/{pid}/versions/{before.json()['revision']}", headers=auth, params={"path": "old.txt"}).status_code == 200
+
+
+def test_the_agent_in_a_members_own_chat_sees_only_what_that_member_can(client, auth, db):
+  from datetime import timedelta
+  project = _project(client, auth)
+  pid = project["id"]
+  _share(client, auth, pid)
+  first = client.put(f"/api/projects/{pid}/file?path=early.txt", headers=auth, json={"content": "before Kim", "expected_revision": None})
+  assert first.status_code == 200, first.text
+  # Sam joined first, then early.txt, then Kim: early.txt is after the first
+  # join but before Kim's.
+  for row in db.query(models.ProjectChange).filter(models.ProjectChange.project_id == pid):
+    row.created_at -= timedelta(seconds=5)
+  for member in db.query(models.ProjectMember).filter(models.ProjectMember.project_id == pid):
+    member.joined_at -= timedelta(seconds=10)
+  db.commit()
+  invite = client.post(f"/api/projects/{pid}/invites", headers=auth, json={"invitee_name": "Kim"})
+  joined = client.post("/api/projects/invites/redeem", json={"invite": urlsplit(invite.json()["join_url"]).fragment, "display_name": "Kim"})
+  kim = {"Authorization": f"Bearer {joined.json()['access_token']}"}
+  chat = client.post(f"/api/projects/{pid}/guest-chats", headers=kim)
+  assert chat.status_code == 201, chat.text
+  run = models.ChatRun(id=str(uuid.uuid4()), root_run_id="r", chat_id=chat.json()["id"], status="running", provider="claude")
+  run.root_run_id = run.id
+  db.add(run)
+  db.commit()
+  owner = db.query(models.Owner).first()
+  key = tokens.create_agent_token(
+    chat.json()["id"], owner.username, owner.token_epoch, run_id=run.id,
+    grant=AgentKey.claims_for(AgentRole(SHARED_ROLE.role, SHARED_ROLE.tools, ""), "claude", project=pid),
+  )
+  listed = client.get(f"/api/projects/{pid}/history", headers={"Authorization": f"Bearer {key}"})
+  assert listed.status_code == 200, listed.text
+  assert "early.txt" not in [row["path"] for row in listed.json()["changes"]]
