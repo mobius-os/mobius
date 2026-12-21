@@ -322,7 +322,7 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
       credits_confirmations.resolved(current, replacement_key, wallet)
 
   def lookup():
-    if stable and held and decision.state == credits_confirmations.CONFIRMED:
+    if stable and held and decision.state == credits_confirmations.CONFIRMED and not held.earlier:
       _check_creator_grant(app, held)
     try:
       booked, connection = credits_client.booked_charge(
@@ -355,7 +355,17 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
   def quote_or_receipt() -> credits_confirmations.Quote | dict | None:
     # Decide here, not from held(): the confirmation can expire before
     # require() decides a quote is needed. Never open Pay for a booked key.
-    booked, wallet = lookup()
+    try:
+      booked, wallet = lookup()
+    except credits_client.LegacyPayment as found:
+      if found.earlier is None:
+        raise
+      # Only the owner can say whether an older payment was this app's.
+      earlier = found.earlier
+      quote = credits_confirmations.Quote(
+        description=body.action, price_micro=earlier.amount_micro, currency=earlier.currency,
+        pairing=earlier.pairing, earlier=earlier)
+      return quote if _current_payer(db, app) else None
     if booked is not None:
       return booked
     quote = _quote(body.seller, body.app, body.action, body.max_price_micro,
@@ -371,6 +381,9 @@ def _pay_or_recover(db: Session, app: models.App, body: _ChargeRequest) -> dict:
     return payment
   refused = False
   try:
+    if payment.earlier:
+      # A claimed earlier payment is read back above; it is never charged.
+      raise credits_confirmations.retry_same_key()
     if stable:
       _check_creator_grant(app, payment)
     # After package assignment, check both scopes but send only the key

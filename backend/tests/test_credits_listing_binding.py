@@ -1649,7 +1649,9 @@ def test_pre_upgrade_purchase_blocks_new_row_after_package_reinstall(
   assert result.status_code == 409 and result.json()["detail"]["code"] == "legacy_payment_unverified"
   assert CHARGE_ID not in result.text and "amount_micro" not in result.text
   assert not credits_confirmations.waiting(app.install_id)
-  assert len(_calls(bound, lookup)) == 1 and all("/by-key/" in c["url"] for c in bound.calls)
+  # Read once; a booking whose receipt can't be read is never offered to the owner.
+  assert len(_calls(bound, lookup)) == 1
+  assert all(c["method"] == "GET" for c in bound.calls) and not _calls(bound, "v2/charges")
   bound.answers[lookup] = httpx.ReadTimeout("no response")
   assert client.post(path, json=body, headers=headers).status_code == 503
   assert not credits_confirmations.waiting(app.install_id)
@@ -2830,3 +2832,146 @@ def test_a_wallet_without_booking_lookup_refuses_a_key_it_cannot_check(
   assert refused.json()["detail"]["code"] == "credits_service_outdated"
   assert not credits_confirmations.waiting(app.install_id)
   assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+# --- An earlier payment the owner may claim ------------------------------------
+
+
+PAID_AT = "2026-12-01T10:00:00+00:00"
+
+
+def _earlier(service, app, **booking):
+  """A standing pre-upgrade booking for this exact call, with its receipt."""
+  old = credits_client.app_scoped_key(f"app:{app.id}", CHARGE["idempotency_key"])
+  service.answers[f"v2/charges/by-key/{old}"] = _booking(**booking)
+  service.answers[f"charges/{CHARGE_ID}"] = (200, {"charge_id": CHARGE_ID, "created_at": PAID_AT})
+  service.answers["balance"] = (200, {"balance_micro": 9, "currency": "gbp"})
+  service.answers["prices/ana?app_slug=prompts"] = (200, {"prices": [
+    {"action": "run", "price_micro": 400_000}]})
+  return old
+
+
+def _offered(client, auth, app, headers, body):
+  held = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required", held.text
+  [question] = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"]
+  return question
+
+
+def _charge_until_settled(client, headers, body):
+  # A claimed earlier payment answers the next retry (or the one after) with its receipt.
+  for _ in range(3):
+    result = client.post("/api/identity/credits/charges", json=body, headers=headers)
+    if result.status_code == 200:
+      return result
+  return result
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("listing", [True, False])
+def test_the_owner_can_use_an_earlier_payment_without_paying_again(
+  client, auth, db, bound, monkeypatch, listing, restart,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  _earlier(bound, app)
+  headers, body = _as(db, app, "private"), CHARGE if listing else NO_LISTING
+  question = _offered(client, auth, app, headers, body)
+  assert question["earlier_payment"] == {"charge_id": CHARGE_ID, "paid_at": PAID_AT}
+  assert question["price_micro"] == 400_000 and question["seller"] == "ana"
+  used = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}", json={"pay": True}, headers=auth)
+  assert used.status_code == 200 and used.json()["state"] == "confirmed"
+  if restart:
+    credits_confirmations.clear()
+  result = _charge_until_settled(client, headers, body)
+  assert result.status_code == 200, result.text
+  assert result.json()["charge_id"] == CHARGE_ID
+  # Read back again, never charged: no charge was ever sent.
+  again = client.post("/api/identity/credits/charges", json=body, headers=headers)
+  assert again.status_code == 200 and again.json()["charge_id"] == CHARGE_ID
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("listing", [True, False])
+def test_not_this_apps_lets_the_owner_pay_normally(
+  client, auth, db, bound, monkeypatch, listing, restart,
+):
+  app = _payer(db, "payer", grants=(GRANT,) if listing else ("ana/prompts",))
+  monkeypatch.setattr(get_settings(), "credits_listing_binding", listing)
+  _earlier(bound, app)
+  headers, body = _as(db, app, "private"), CHARGE if listing else NO_LISTING
+  question = _offered(client, auth, app, headers, body)
+  no = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}", json={"pay": False}, headers=auth)
+  assert no.status_code == 200 and no.json()["state"] == "declined"
+  if restart:
+    credits_confirmations.clear()
+  # The decline is durable: the next attempt is an ordinary Pay question.
+  fresh = _offered(client, auth, app, headers, body)
+  assert fresh["id"] != question["id"] and "earlier_payment" not in fresh
+  assert fresh["price_micro"] == 400_000
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("booking", [
+  {"action": "other"},
+  {"status": "reversed", "reversed_micro": 400_000},
+  {"status": "partially_reversed", "reversed_micro": 1},
+])
+def test_an_earlier_payment_for_another_call_or_refunded_is_never_offered(
+  client, auth, db, bound, booking,
+):
+  app = _payer(db, "payer")
+  _earlier(bound, app, **booking)
+  result = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert result.status_code == 409 and result.json()["detail"]["code"] == "legacy_payment_unverified"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+def test_an_earlier_payment_with_an_unreadable_receipt_is_never_offered(client, auth, db, bound):
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  bound.answers[f"charges/{CHARGE_ID}"] = httpx.ReadTimeout("no answer")
+  result = client.post("/api/identity/credits/charges", json=CHARGE, headers=_as(db, app, "private"))
+  assert result.status_code == 409 and result.json()["detail"]["code"] == "legacy_payment_unverified"
+  assert client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"] == []
+
+
+def test_the_app_cannot_answer_for_the_owner_about_an_earlier_payment(client, auth, db, bound):
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, CHARGE)
+  for pay in (True, False):
+    refused = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}",
+                          json={"pay": pay}, headers=headers)
+    assert refused.status_code in (401, 403), refused.text
+  [still] = client.get(f"/api/apps/{app.id}/credits-charges", headers=auth).json()["payments"]
+  assert still["id"] == question["id"]
+  held = client.post("/api/identity/credits/charges", json=CHARGE, headers=headers)
+  assert held.status_code == 409 and held.json()["detail"]["code"] == "confirmation_required"
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+
+
+@pytest.mark.parametrize("pay", [True, False])
+def test_an_earlier_payment_answer_holds_only_on_the_connection_that_showed_it(
+  client, auth, db, bound, pay,
+):
+  app = _payer(db, "payer")
+  _earlier(bound, app)
+  headers = _as(db, app, "private")
+  question = _offered(client, auth, app, headers, CHARGE)
+  credits_client.pair(SERVICE_URL + "/", "mbc_replacement_key")
+  answered = client.post(f"/api/apps/{app.id}/credits-charges/{question['id']}",
+                         json={"pay": pay}, headers=auth)
+  assert answered.status_code >= 400, answered.text
+  # Nothing was recorded: the old booking still blocks or asks again.
+  assert not _calls(bound, "charges") and not _calls(bound, "v2/charges")
+  # Back on the original connection, the same earlier payment is asked again:
+  # neither a use nor a decline was recorded.
+  credits_client.pair(SERVICE_URL + "/", "mbc_example_key")
+  credits_confirmations.clear()
+  again = _offered(client, auth, app, headers, CHARGE)
+  assert again["earlier_payment"]["charge_id"] == CHARGE_ID
