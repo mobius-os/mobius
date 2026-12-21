@@ -1,19 +1,22 @@
 /* The project's finder (Ctrl+P): file names first, then lines of text inside
-   files, from one recursive file index. */
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+   files. The server searches every file the project shares and answers a page
+   at a time (backend project_search.py); "Show more results" asks for the
+   next page, so no match is ever out of reach. */
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
-import { entryIcon, extensionOf } from './ProjectFileTree.jsx'
+import { entryIcon } from './ProjectFileTree.jsx'
 import './ProjectSearch.css'
 
-// Text search reads files one by one; keep it bounded so a large project
-// cannot turn one query into hundreds of requests or megabytes of text.
-export const TEXT_EXTS = new Set(['html', 'htm', 'css', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'json', 'jsonl', 'ndjson', 'ipynb', 'py', 'sh', 'bash', 'yml', 'yaml', 'toml', 'sql', 'rs', 'go', 'java', 'c', 'cpp', 'h', 'xml', 'svg', 'md', 'markdown', 'txt', 'csv', 'tsv', 'tex', 'gitignore'])
-const MAX_SEARCHED_FILES = 150
-const MAX_FILE_BYTES = 256 * 1024
-const MAX_RESULTS = 300
+// Rows asked for at a time. A page the server cut short to answer promptly
+// continues by itself, so each step shows this many rows unless the search
+// has reached the end.
+const PAGE_ROWS = 100
+// Names listed from the file index while nothing is typed, or while the search
+// for what is typed is still on its way.
+const INDEX_ROWS = 50
 
 // Every file in the project (one recursive listing, bounded by the server):
 // { files, truncated }. The tree's filter and the finder share it.
@@ -45,87 +48,101 @@ function Highlighted({ text, needle }) {
   return parts.map((part, index) => (part.toLowerCase() === needle.toLowerCase() ? <mark key={index}>{part}</mark> : part))
 }
 
-const IDLE = { status: 'idle', results: [], searched: 0, limited: false, query: '', source: null }
+const IDLE = { status: 'idle', query: '', source: null, names: [], lines: [], next: null, more: false, error: '' }
 
-// Searches every file name and the text of up to MAX_SEARCHED_FILES text
-// files for `query`. Each state names the query and source it was computed
-// for (`query`, `source`), so a reader can tell a finished search for what is
-// typed now from one still standing for an earlier query.
-export function useProjectTextSearch(source, query, enabled = true) {
+function searchError(cause) {
+  return `Couldn’t search inside files. ${cause?.message || ''}`.trim()
+}
+
+// Pages from `cursor` on until PAGE_ROWS rows are in hand or nothing is left.
+async function collect(source, needle, cursor, signal) {
+  const names = []
+  const lines = []
+  let next = cursor
+  do {
+    const page = await jsonOrThrow(await source.search(needle, next, { signal }), 'Search failed:')
+    names.push(...(page?.names || []))
+    lines.push(...(page?.lines || []))
+    next = page?.next || null
+  } while (next && names.length + lines.length < PAGE_ROWS)
+  return { names, lines, next }
+}
+
+// Searches the project for `query`. Each state names the query and source it
+// was computed for (`query`, `source`), so a reader can tell a finished search
+// for what is typed now from one still standing for an earlier query.
+// `showMore` adds the next rows; `next` is null once every file was searched.
+export function useProjectSearch(source, query, enabled = true) {
   const [state, setState] = useState(IDLE)
-  const index = useProjectFileIndex(source, enabled && !!source)
+  const controllerRef = useRef(null)
   const needle = query.trim()
 
   useEffect(() => {
-    const indexed = index.data?.files
-    if (!enabled || !needle || !indexed) { setState(IDLE); return undefined }
+    if (!enabled || !needle || !source) { setState(IDLE); return undefined }
     const controller = new AbortController()
-    const lower = needle.toLowerCase()
+    controllerRef.current = controller
+    setState({ ...IDLE, status: 'searching', query: needle, source })
     const timer = window.setTimeout(async () => {
-      setState({ ...IDLE, status: 'searching', query: needle, source })
-      const results = []
-      const candidates = indexed.filter(entry => TEXT_EXTS.has(extensionOf(entry.name)) && !(entry.size > MAX_FILE_BYTES))
-      const files = candidates.slice(0, MAX_SEARCHED_FILES)
-      for (const entry of indexed) {
-        if (entry.path.toLowerCase().includes(lower)) results.push({ path: entry.path, entry, nameMatch: true, lines: [] })
-      }
-      for (const entry of files) {
-        if (controller.signal.aborted || results.reduce((sum, row) => sum + row.lines.length, 0) >= MAX_RESULTS) break
-        try {
-          const res = await source.readFile(entry.path, { signal: controller.signal })
-          // Some text formats (a notebook) are served as plain bytes.
-          const text = (res.headers?.get?.('content-type') || '').includes('application/json')
-            ? (await jsonOrThrow(res, 'Read failed:'))?.content
-            : res.ok ? await res.text() : ''
-          const lines = String(text || '').split('\n')
-            .map((text, line) => ({ text, line }))
-            .filter(row => row.text.toLowerCase().includes(lower))
-            .slice(0, 50)
-          if (!lines.length) continue
-          const existing = results.find(row => row.path === entry.path)
-          if (existing) existing.lines = lines
-          else results.push({ path: entry.path, entry, nameMatch: false, lines })
-        } catch (cause) {
-          if (cause?.name === 'AbortError') return
-        }
-      }
-      if (!controller.signal.aborted) {
-        setState({ status: 'done', results, searched: files.length, limited: candidates.length > files.length, query: needle, source })
+      try {
+        const found = await collect(source, needle, null, controller.signal)
+        if (!controller.signal.aborted) setState({ ...IDLE, ...found, status: 'done', query: needle, source })
+      } catch (cause) {
+        if (cause?.name === 'AbortError' || controller.signal.aborted) return
+        setState({ ...IDLE, status: 'error', query: needle, source, error: searchError(cause) })
       }
     }, 250)
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [enabled, index.data, needle, source])
+  }, [enabled, needle, source])
 
-  return { ...state, index }
+  const showMore = useCallback(async () => {
+    const controller = controllerRef.current
+    if (state.status !== 'done' || !state.next || state.more || !controller) return
+    const { query: asked, source: from, next } = state
+    const current = value => value.query === asked && value.source === from && !controller.signal.aborted
+    setState(value => (current(value) ? { ...value, more: true, error: '' } : value))
+    try {
+      const found = await collect(from, asked, next, controller.signal)
+      setState(value => (current(value)
+        ? { ...value, names: [...value.names, ...found.names], lines: [...value.lines, ...found.lines], next: found.next, more: false }
+        : value))
+    } catch (cause) {
+      if (cause?.name === 'AbortError') return
+      setState(value => (current(value) ? { ...value, more: false, error: searchError(cause) } : value))
+    }
+  }, [state])
+
+  return { ...state, showMore }
 }
 
-const NO_HITS = []
+// The search to show for `needle` in `source`: the one that was run for exactly
+// that query in that source, once it has answered. While a newer search is
+// pending, an earlier query's results are not shown and cannot be opened.
+// null until the search for `needle` has answered.
+export function searchFor(search, needle, source) {
+  if (!needle) return null
+  return search?.status === 'done' && search.query === needle && search.source === source ? search : null
+}
 
-// The text hits to show for `needle` in `source`: the results of the search
-// that was run for exactly that query in that source, once it has finished.
-// While a newer search is pending, an earlier query's hits are not shown and
-// cannot be opened. null until the search for `needle` has settled.
-export function textHitsFor(text, needle, source) {
-  if (!needle) return NO_HITS
-  return text?.status === 'done' && text.query === needle && text.source === source ? text.results : null
+function fileRow(path, name) {
+  return { key: path, entry: { name, path, type: 'file' }, path, line: null }
 }
 
 // The finder's rows for `needle`: file names that match, best first, then the
-// lines of text inside files from `hits` (textHitsFor; null while pending).
-export function quickOpenRows(files, needle, hits) {
+// lines of text inside files. Until the search for `needle` has answered
+// (`found` null), names come from the file index.
+export function quickOpenRows(files, needle, found) {
+  if (found) {
+    return [
+      ...found.names.map(row => fileRow(row.path, row.name)),
+      ...found.lines.map(hit => ({ ...fileRow(hit.path, hit.name), key: `${hit.path}:${hit.line}`, line: hit.line, text: hit.text.trim() })),
+    ]
+  }
   const lower = needle.toLowerCase()
   const named = lower
     ? (files || []).filter(entry => entry.path.toLowerCase().includes(lower))
       .sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)) || a.path.length - b.path.length)
     : files || []
-  const rows = named.slice(0, 50).map(entry => ({ key: entry.path, entry, path: entry.path, line: null }))
-  for (const result of hits || NO_HITS) {
-    for (const hit of result.lines) {
-      if (rows.length >= 150) break
-      rows.push({ key: `${result.path}:${hit.line}`, entry: result.entry, path: result.path, line: hit.line + 1, text: hit.text.trim().slice(0, 200) })
-    }
-  }
-  return rows
+  return named.slice(0, INDEX_ROWS).map(entry => ({ ...fileRow(entry.path, entry.name), entry }))
 }
 
 // The finder (Ctrl+P): type part of a file name or some text; arrows move,
@@ -137,14 +154,15 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState(0)
   const index = useProjectFileIndex(source, true)
-  const text = useProjectTextSearch(source, query)
+  const search = useProjectSearch(source, query)
   const inputRef = useRef(null)
   const needle = query.trim()
-  // Only hits computed for what is typed now: Enter never opens a line found
+  // Only results found for what is typed now: Enter never opens a line found
   // for an earlier query while the search for this one is still running.
-  const hits = textHitsFor(text, needle, source)
-  const matches = useMemo(() => quickOpenRows(index.data?.files, needle, hits), [index.data, needle, hits])
-  const searchingText = hits === null
+  const found = searchFor(search, needle, source)
+  const matches = useMemo(() => quickOpenRows(index.data?.files, needle, found), [index.data, needle, found])
+  const searching = !!needle && !found && search.status !== 'error'
+  const failed = needle && search.status === 'error' && search.query === needle ? search.error : ''
   const firstLine = matches.findIndex(row => row.line != null)
   const open = row => { onOpen(row.path, true, row.line); onClose() }
   useEffect(() => { inputRef.current?.focus() }, [])
@@ -166,7 +184,7 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
           }}
         />
         <div className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
-          {index.isLoading ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && !searchingText ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
+          {index.isLoading && !needle ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && found && !found.next ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
             <Fragment key={row.key}>
               {position === firstLine && <p className="project-quick-open__heading">In files</p>}
               <button type="button" role="option" aria-selected={position === cursor} className={`${position === cursor ? 'is-active' : ''}${row.line != null ? ' project-quick-open__hit' : ''}`} onMouseEnter={() => setCursor(position)} onClick={() => open(row)} title={row.path}>
@@ -177,7 +195,13 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
               </button>
             </Fragment>
           ))}
-          {searchingText && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
+          {searching && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
+          {found?.next && (
+            <button type="button" className="project-quick-open__more" disabled={found.more} onClick={found.showMore}>
+              {found.more ? 'Searching inside files…' : 'Show more results'}
+            </button>
+          )}
+          {(failed || found?.error) && <p className="project-quick-open__hint" role="alert">{failed || found.error}</p>}
         </div>
       </div>
     </div>,

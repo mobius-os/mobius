@@ -34,6 +34,7 @@ export function memberFileSource(projectId, role) {
       commitGit: payload => api.projects.commitGit(projectId, payload),
     } : {}),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
+    search: (query, cursor, options) => api.projects.search(projectId, query, cursor, options),
     changes: (after, options) => api.projects.changes(projectId, after, options),
     claimWork: payload => api.projects.claimWork(projectId, payload),
     releaseWork: () => api.projects.releaseWork(projectId),

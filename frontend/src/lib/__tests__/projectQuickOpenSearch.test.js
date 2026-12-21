@@ -1,7 +1,9 @@
-// The project finder (Ctrl+P, ProjectSearch.jsx): lines found inside files
-// belong to the query that found them. After the query changes, an earlier
-// query's text hits are neither shown nor opened by Enter while the search for
-// the new query is still running.
+// The project finder (Ctrl+P, ProjectSearch.jsx). Results belong to the query
+// that found them: after the query changes, an earlier query's results are
+// neither shown nor opened by Enter while the search for the new query is
+// still running. The server searches every file and answers in pages; "Show
+// more results" reaches every match, and a page the server cut short to
+// answer promptly continues by itself.
 import test, { after, afterEach, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient } from '@tanstack/react-query'
@@ -17,7 +19,7 @@ const hooks = shimHooksFor({
 })
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { ProjectQuickOpen } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx?hooks')
-const { textHitsFor, quickOpenRows } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx')
+const { searchFor, quickOpenRows } = await vite.ssrLoadModule('/src/components/Projects/ProjectSearch.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
@@ -56,19 +58,43 @@ async function runTimers() {
   for (let turn = 0; turn < 10; turn += 1) await flush()
 }
 
-function openFinder({ holdReads = false } = {}) {
-  const reads = []
+// A stand-in for the server's search (backend project_search.py): names that
+// contain the query, then matching lines, `pageSize` rows per answer. The
+// first `slowPages` answers come back empty with a cursor, as a page the
+// server cut short does.
+function fakeServer(text, { pageSize = 100, slowPages = 0 } = {}) {
+  let slow = slowPages
+  return (query, cursor) => {
+    const lower = query.toLowerCase()
+    if (slow > 0) { slow -= 1; return { names: [], lines: [], next: cursor || 'slow' } }
+    const rows = [
+      ...Object.keys(text).filter(path => path.toLowerCase().includes(lower)).map(path => ({ kind: 'names', path, name: path.split('/').pop() })),
+      ...Object.entries(text).flatMap(([path, body]) => body.split('\n').flatMap((value, line) => (
+        value.toLowerCase().includes(lower) ? [{ kind: 'lines', path, name: path.split('/').pop(), line: line + 1, text: value }] : []
+      ))),
+    ]
+    const offset = cursor && cursor !== 'slow' ? Number(cursor) : 0
+    const page = rows.slice(offset, offset + pageSize)
+    const pick = kind => page.filter(row => row.kind === kind).map(({ kind: _, ...row }) => row)
+    return { names: pick('names'), lines: pick('lines'), next: offset + pageSize < rows.length ? String(offset + pageSize) : null }
+  }
+}
+
+function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = fakeServer(text), fail = null } = {}) {
+  const asked = []
   const source = {
     filesKey: path => ['projects', 'files', 'p', path],
     files: async () => { throw new Error('the index is seeded') },
-    readFile: path => new Promise(resolve => {
-      const answer = () => resolve({ ok: true, headers: { get: () => 'text/plain' }, text: async () => TEXT[path] || '' })
-      if (holdReads) reads.push(answer)
+    search: (query, cursor) => new Promise(resolve => {
+      const answer = () => resolve(fail
+        ? { ok: false, status: 404, json: async () => ({ detail: fail }) }
+        : { ok: true, status: 200, json: async () => server(query, cursor) })
+      if (holdSearch) asked.push(answer)
       else answer()
     }),
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData([...source.filesKey(''), 'recursive'], { files: FILES, truncated: false })
+  client.setQueryData([...source.filesKey(''), 'recursive'], { files, truncated: false })
   setShimQueryClient(client)
   const opened = []
   let closed = 0
@@ -79,22 +105,28 @@ function openFinder({ holdReads = false } = {}) {
   ))
   const elements = () => elementsOf(view.result.current)
   const input = () => elements().find(element => element.type === 'input')
+  const more = () => elements().find(element => element.props.className === 'project-quick-open__more')
   return {
     source,
     opened,
-    reads,
+    asked,
     get closed() { return closed },
-    // Files are read one after another: answer each as it is asked for.
-    answerReads: async () => {
+    answerSearch: async () => {
       for (let turn = 0; turn < 10; turn += 1) {
-        for (const answer of reads.splice(0)) answer()
+        for (const answer of asked.splice(0)) answer()
         await flush()
       }
     },
     type: value => input().props.onChange({ target: { value } }),
     enter: () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }),
     rows: () => elements().filter(element => element.props.role === 'option').map(element => element.props.title + (element.props.className.includes('hit') ? ' (text)' : '')),
-    searching: () => elements().some(element => element.props.role === 'status'),
+    searching: () => elements().some(element => element.props.role === 'status' && element.props.children === 'Searching inside files…'),
+    more,
+    showMore: async () => {
+      more().props.onClick()
+      for (let turn = 0; turn < 10; turn += 1) await flush()
+    },
+    alert: () => elements().find(element => element.props.role === 'alert')?.props.children,
   }
 }
 
@@ -123,38 +155,73 @@ test('after the query changes, Enter opens the name match for the new query, nev
   assert.deepEqual(finder.opened, [['docs/alpha.md', true, null]])
 })
 
-test('while the new search is reading files, nothing from the previous query can be opened', async () => {
-  const finder = openFinder({ holdReads: true })
+test('while the new search is on its way, nothing from the previous query can be opened', async () => {
+  const finder = openFinder({ holdSearch: true })
   finder.type('gamma')
   await runTimers()
-  await finder.answerReads()
+  await finder.answerSearch()
   assert.deepEqual(finder.rows(), ['notes.md (text)'])
 
-  // "zeta" matches no name; its search has started but not finished reading.
+  // "zeta" matches no name; its search has been asked but not answered.
   finder.type('zeta')
   await runTimers()
-  assert.equal(finder.reads.length > 0, true)
+  assert.equal(finder.asked.length > 0, true)
   assert.deepEqual(finder.rows(), [])
   assert.equal(finder.searching(), true)
   finder.enter()
   assert.deepEqual(finder.opened, [])
   assert.equal(finder.closed, 0)
 
-  await finder.answerReads()
+  await finder.answerSearch()
   assert.deepEqual(finder.rows(), [])
   assert.equal(finder.searching(), false)
 })
 
-test('text hits are shown only for the query and source they were computed for', () => {
+test('every match is reachable: Show more adds the next rows until the search has seen every file', async () => {
+  const text = { 'log.txt': Array.from({ length: 250 }, (_, line) => `hit ${line}`).join('\n') }
+  const finder = openFinder({ files: [{ name: 'log.txt', path: 'log.txt', type: 'file' }], text })
+  finder.type('hit')
+  await runTimers()
+  assert.equal(finder.rows().length, 100)
+  assert.equal(finder.more().props.children, 'Show more results')
+
+  await finder.showMore()
+  assert.equal(finder.rows().length, 200)
+  await finder.showMore()
+  assert.equal(finder.rows().length, 250)
+  assert.equal(finder.more(), undefined)
+  // The last line of the file is there, at its own line number.
+  assert.equal(finder.rows().at(-1), 'log.txt (text)')
+})
+
+test('a page the server cut short continues by itself instead of reading as "No matches"', async () => {
+  const finder = openFinder({ server: fakeServer(TEXT, { slowPages: 3 }) })
+  finder.type('gamma')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['notes.md (text)'])
+  assert.equal(finder.more(), undefined)
+})
+
+test('a failed search says so and still offers the files whose names match', async () => {
+  const finder = openFinder({ fail: 'Not Found' })
+  finder.type('alpha')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['docs/alpha.md'])
+  assert.equal(finder.alert(), 'Couldn’t search inside files. Not Found')
+  assert.equal(finder.searching(), false)
+})
+
+test('results are shown only for the query and source they were found for', () => {
   const source = {}
-  const results = [{ path: 'notes.md', entry: FILES[0], nameMatch: false, lines: [{ text: 'the gamma ray', line: 2 }] }]
-  const done = { status: 'done', results, query: 'gamma', source }
-  assert.equal(textHitsFor(done, 'gamma', source), results)
-  assert.equal(textHitsFor(done, 'gamm', source), null)
-  assert.equal(textHitsFor(done, 'gamma', {}), null)
-  assert.equal(textHitsFor({ ...done, status: 'searching' }, 'gamma', source), null)
-  assert.deepEqual(textHitsFor(done, '', source), [])
+  const done = { status: 'done', query: 'gamma', source, names: [], lines: [{ path: 'notes.md', name: 'notes.md', line: 3, text: 'the gamma ray' }], next: null }
+  assert.equal(searchFor(done, 'gamma', source), done)
+  assert.equal(searchFor(done, 'gamm', source), null)
+  assert.equal(searchFor(done, 'gamma', {}), null)
+  assert.equal(searchFor({ ...done, status: 'searching' }, 'gamma', source), null)
+  assert.equal(searchFor(done, '', source), null)
 
   assert.deepEqual(quickOpenRows(FILES, 'gamma', null), [])
-  assert.deepEqual(quickOpenRows(FILES, 'gamma', textHitsFor(done, 'gamma', source)).map(row => [row.path, row.line]), [['notes.md', 3]])
+  assert.deepEqual(quickOpenRows(FILES, 'gamma', searchFor(done, 'gamma', source)).map(row => [row.path, row.line]), [['notes.md', 3]])
+  // Until the search answers, names come from the file index.
+  assert.deepEqual(quickOpenRows(FILES, 'alpha', null).map(row => row.path), ['docs/alpha.md'])
 })

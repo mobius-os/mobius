@@ -196,6 +196,7 @@ export default function ProjectWorkspace({
     filesKey: nextPath => ['projects', 'files', project.id, nextPath],
     files: (nextPath, options) => api.projects.files(project.id, nextPath, options),
     readFile: (nextPath, options) => api.projects.readFile(project.id, nextPath, options),
+    search: (query, cursor, options) => api.projects.search(project.id, query, cursor, options),
   }, [fileSource, project.id])
   // Ctrl+P (⌘P) opens the finder of the project in front: of two projects
   // side by side, only the focused one's (each keeps its Search button).

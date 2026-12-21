@@ -14,3 +14,7 @@
 .project-quick-open__hint { margin: 0; padding: 6px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 /* A text hit's folder and line number, shortened when the folder is long. */
 .project-quick-open__list button.project-quick-open__hit small { flex: 0 1 auto; max-width: 34%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Asks for the next page of results; the search keeps every match reachable. */
+.project-quick-open__list button.project-quick-open__more { justify-content: center; margin-top: 2px; color: var(--accent); font-weight: 600; }
+.project-quick-open__list button.project-quick-open__more:hover:not(:disabled) { background: var(--surface-2); }
+.project-quick-open__list button.project-quick-open__more:disabled { color: var(--muted); cursor: default; }
