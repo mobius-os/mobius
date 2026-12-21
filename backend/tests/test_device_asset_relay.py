@@ -373,21 +373,124 @@ def test_relay_refuses_an_app_with_no_reviewed_host(client, auth):
   assert response.status_code == 403
 
 
-def test_speech_model_relay_is_limited_to_the_voice_release_hosts(client, auth):
+_VOICE_RELEASE = "https://github.com/mobius-os/app-voice/releases/download/models-v2"
+
+
+def _create_asset_and_speech_app(client, auth):
+  """An app holding both grants, reviewing only its own asset host."""
+  return create_local_app(
+    client, auth, name="Both Grants",
+    capabilities={
+      "device.asset-cache": {
+        "version": 1, "reason": "Keep a public model.",
+        "origins": ["https://assets.example.com"], "limits": _LIMITS,
+      },
+      "device.speech-models": {"version": 1, "reason": "Manage verified local voices."},
+    },
+  )
+
+
+def _use_mock_upstream(monkeypatch, handler):
+  monkeypatch.setattr(
+    app_runtime, "pinned_client",
+    lambda **_kw: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+  )
+  monkeypatch.setattr(
+    app_runtime, "validate_url_safe",
+    lambda url: (url, url.split("/")[2], url.split("/")[2]),
+  )
+
+
+def test_speech_model_relay_is_limited_to_the_voice_release_files(client, auth):
   app = _create_speech_model_app(client, auth)
 
   async def fake_open(url, *_args):
     return _FakeCloser(), _FakeUpstream(b"hello"), 100
 
   with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
-    release = _relay(
-      client, auth, app,
-      "https://github.com/mobius-os/app-voice/releases/download/models-v2/english-q8.gguf",
-    )
+    release = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
     other = _relay(client, auth, app, "https://attacker.example.net/c")
+    other_repo = _relay(client, auth, app, "https://github.com/attacker/repo/releases/download/v1/m.bin")
 
   assert release.status_code == 200, release.text
   assert other.status_code == 403
+  assert other_repo.status_code == 403
+
+
+def test_speech_model_install_follows_the_release_redirect_to_the_cdn(client, auth, monkeypatch):
+  app = _create_speech_model_app(client, auth)
+  requested = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    requested.append(request.headers["host"])
+    if request.headers["host"] == "github.com":
+      return httpx.Response(
+        302, headers={"location": "https://release-assets.githubusercontent.com/blob/1"},
+      )
+    return httpx.Response(
+      206, stream=httpx.ByteStream(b"hello"),
+      headers={"content-range": "bytes 0-4/100", "content-length": "5"},
+    )
+
+  _use_mock_upstream(monkeypatch, handler)
+  response = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+
+  assert response.status_code == 200, response.text
+  assert response.content == b"hello"
+  assert requested == ["github.com", "release-assets.githubusercontent.com"]
+
+
+@pytest.mark.parametrize("path", [
+  "/../../attacker/repo/releases/download/v1/m.bin",
+  "/nested/english-q8.gguf",
+  "/english-q8.gguf?x=1",
+  "/.hidden",
+])
+def test_speech_catalog_match_is_one_exact_release_file(path):
+  assert app_runtime._origins_for_download(f"{_VOICE_RELEASE}{path}", [], True) == []
+
+
+def test_app_with_both_grants_cannot_fetch_other_github_urls(client, auth):
+  app = _create_asset_and_speech_app(client, auth)
+  reached = []
+
+  async def fake_open(url, *_args):
+    reached.append(url)
+    return _FakeCloser(), _FakeUpstream(b"hello"), 100
+
+  with patch("app.routes.app_runtime._open_device_asset_range", side_effect=fake_open):
+    github = _relay(client, auth, app, "https://github.com/attacker/repo/raw/main/payload.bin")
+    cdn = _relay(client, auth, app, "https://objects.githubusercontent.com/attacker/payload.bin")
+    own = _relay(client, auth, app, "https://assets.example.com/model.bin")
+    catalog = _relay(client, auth, app, f"{_VOICE_RELEASE}/english-q8.gguf")
+
+  assert github.status_code == 403
+  assert cdn.status_code == 403
+  assert own.status_code == 200
+  assert catalog.status_code == 200
+  assert reached == [
+    "https://assets.example.com/model.bin",
+    f"{_VOICE_RELEASE}/english-q8.gguf",
+  ]
+
+
+def test_app_with_both_grants_gets_no_release_cdn_redirects_on_its_own_asset(
+  client, auth, monkeypatch,
+):
+  app = _create_asset_and_speech_app(client, auth)
+  requested = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    requested.append(request.headers["host"])
+    return httpx.Response(
+      302, headers={"location": "https://release-assets.githubusercontent.com/blob/1"},
+    )
+
+  _use_mock_upstream(monkeypatch, handler)
+  response = _relay(client, auth, app, "https://assets.example.com/model.bin")
+
+  assert response.status_code == 403, response.text
+  assert requested == ["assets.example.com"]
 
 
 @pytest.mark.parametrize("url", [

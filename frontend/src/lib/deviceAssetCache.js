@@ -45,16 +45,20 @@ function reviewedLimits(declaration) {
   }
 }
 
-// The server fetches each file for the shell, so an app may only name hosts its
-// reviewed `origins` list. A contract stored before the list existed carries
-// none; the relay applies its own rule to that app (its reviewed
-// `network.direct` sites), so this early check defers to it.
-function assertReviewedOrigin(source, declaration, id) {
+// The server fetches each file for the shell, so a download may only come from
+// the hosts the app's reviewed `origins` list names. Only the fetch path asks:
+// status, read and remove never contact the host, so a package that is already
+// verified on this device stays usable and removable after the grant changes.
+// A contract stored before the list existed carries none; the relay applies its
+// own rule to that app (its reviewed `network.direct` sites), so this early
+// check defers to it.
+function assertReviewedOrigin(asset, declaration) {
   const origins = declaration?.origins
-  if (!Array.isArray(origins) || origins.includes(source.origin)) return
+  const { origin } = new URL(asset.url)
+  if (!Array.isArray(origins) || origins.includes(origin)) return
   throw capabilityError(
     'invalid_request',
-    `Asset \`${id}\` comes from ${source.origin}, which this app's reviewed origins do not name.`,
+    `Asset \`${asset.id}\` comes from ${origin}, which this app's reviewed origins do not name.`,
     'TypeError',
   )
 }
@@ -98,7 +102,6 @@ export function normalizeDeviceAssetPackage(input, declaration) {
         'TypeError',
       )
     }
-    assertReviewedOrigin(source, declaration, id)
     const bytes = assertInteger(asset.bytes, `Asset \`${id}\` size`, {
       min: 1,
       max: limits.maxAssetBytes,
@@ -491,6 +494,7 @@ export function createDeviceAssetCacheProvider({
             if (controller.signal.aborted) throw controller.signal.reason
             const url = chunkUrl(origin, ownerPartitionId, pkg, fingerprint, asset, chunk)
             if (await chunkIsCached(cache, url, chunk)) continue
+            assertReviewedOrigin(asset, declaration)
             const response = await fetchRange({
               appId: ownerAppId,
               url: asset.url,

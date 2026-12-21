@@ -29,12 +29,19 @@ _DEVICE_ASSET_CAPABILITY = "device.asset-cache"
 _SPEECH_MODEL_CAPABILITY = "device.speech-models"
 _DEVICE_ASSET_USER_AGENT = "Mobius/1.0 (device asset relay)"
 # The shell, not the app, picks the speech-model URLs: the public Voice release
-# on GitHub, which answers with a redirect to GitHub's release-asset CDN. An
-# app that only manages speech models reviews no hosts of its own.
+# on GitHub, which answers with a redirect to GitHub's release-asset CDN. These
+# hosts are the redirect policy for those catalog URLs only; they are never
+# merged into an app's own reviewed asset origins.
 _SPEECH_MODEL_ORIGINS = (
   "https://github.com",
   "https://release-assets.githubusercontent.com",
   "https://objects.githubusercontent.com",
+)
+# One file of the shell's speech catalog (`speechModelAssets.js`): a single
+# path segment under the versioned release, with no query or fragment.
+_SPEECH_MODEL_URL = re.compile(
+  r"https://github\.com/mobius-os/app-voice/releases/download/models-v2/"
+  r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 )
 
 
@@ -42,8 +49,9 @@ def _declared_v1(value: object) -> dict | None:
   return value if isinstance(value, dict) and value.get("version") == 1 else None
 
 
-def _device_asset_grant(app: models.App) -> tuple[dict, list[str]]:
-  """The app's reviewed asset declaration and the origins it may fetch from."""
+def _device_asset_grant(app: models.App) -> tuple[dict, list[str], bool]:
+  """The app's reviewed asset declaration, the origins its own asset requests
+  may fetch from, and whether it may also download shell-owned speech models."""
   contract = app.capability_contract
   runtime = contract.get("runtime") if isinstance(contract, dict) else None
   runtime = runtime if isinstance(runtime, dict) else {}
@@ -56,9 +64,19 @@ def _device_asset_grant(app: models.App) -> tuple[dict, list[str]]:
       detail="This app has not declared device asset storage or speech-model management.",
     )
   origins = device_asset_origins(contract) if cache else []
-  if speech:
-    origins = [*origins, *_SPEECH_MODEL_ORIGINS]
-  return declaration, origins
+  return declaration, origins, speech is not None
+
+
+def _origins_for_download(url: str, app_origins: list[str], speech_models: bool) -> list[str]:
+  """The origins ``url`` and its redirects may use.
+
+  A speech-model manager gets the release-CDN policy only for the exact
+  catalog files the shell downloads; every other request, including one from
+  an app that also holds speech access, stays on the app's reviewed origins.
+  """
+  if speech_models and _SPEECH_MODEL_URL.fullmatch(url):
+    return list(_SPEECH_MODEL_ORIGINS)
+  return app_origins
 
 
 def _origin_of(url: str) -> str:
@@ -208,7 +226,7 @@ async def relay_device_asset_range(
   before retaining each chunk in browser Cache Storage.
   """
   app = live_app_or_404(db, app_id)
-  declaration, allowed_origins = _device_asset_grant(app)
+  declaration, app_origins, speech_models = _device_asset_grant(app)
   limits = declaration.get("limits") or {}
   max_asset_bytes = int(limits.get("max_asset_bytes") or 0)
   max_chunk_bytes = int(limits.get("max_chunk_bytes") or 0)
@@ -216,6 +234,7 @@ async def relay_device_asset_range(
     raise HTTPException(413, "Requested device asset range exceeds its reviewed limit.")
   if not _is_https_device_asset_url(url):
     raise HTTPException(400, "Device assets require a public HTTPS URL.")
+  allowed_origins = _origins_for_download(url, app_origins, speech_models)
   if not _origin_allowed(url, allowed_origins):
     raise HTTPException(403, "This asset host was not reviewed for this app.")
   db.close()

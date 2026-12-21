@@ -62,12 +62,12 @@ class MemoryCacheStorage {
   async delete(name) { return this.values.delete(name) }
 }
 
-function runProvider(provider, input, { events = [], ready = [] } = {}) {
+function runProvider(provider, input, { events = [], ready = [], declaration = DECLARATION } = {}) {
   return new Promise((resolve, reject) => {
     let control
     control = provider.open({
       input,
-      declaration: DECLARATION,
+      declaration,
       channel: {
         ready(value) { ready.push(value) },
         event(name, value, transfer) {
@@ -101,9 +101,23 @@ test('device package validation applies reviewed package and chunk limits', () =
   )
 })
 
-test('device package urls must come from the reviewed origins', () => {
+function offlineProvider(cacheStorage, fetchRange) {
+  return createDeviceAssetCacheProvider({
+    appId: 61,
+    cacheStorage,
+    cryptoImpl: webcrypto,
+    origin: 'https://mobius.test',
+    fetchRange,
+  })
+}
+
+test('downloads may only come from the reviewed origins', async () => {
   const reviewed = { ...DECLARATION, origins: ['https://assets.example', 'https://cdn.example:8443'] }
-  assert.doesNotThrow(() => normalizeDeviceAssetPackage(packageInput(), reviewed))
+  const fetched = []
+  const fetchRange = async ({ url, offset }) => {
+    fetched.push(url)
+    return new Response(offset === 0 ? 'hello' : ' world')
+  }
 
   for (const url of [
     'https://attacker.example/c?d=secret',
@@ -113,23 +127,69 @@ test('device package urls must come from the reviewed origins', () => {
   ]) {
     const input = packageInput()
     input.package.assets[0].url = url
-    assert.throws(
-      () => normalizeDeviceAssetPackage(input, reviewed),
+    await assert.rejects(
+      runProvider(offlineProvider(new MemoryCacheStorage(), fetchRange), input, { declaration: reviewed }),
       (error) => error.code === 'invalid_request' && /reviewed origins/.test(error.message),
       url,
     )
   }
+  assert.deepEqual(fetched, [], 'nothing was requested from an unreviewed host')
 
   const nonDefaultPort = packageInput()
   nonDefaultPort.package.assets[0].url = 'https://CDN.example:8443/model.bin'
-  assert.doesNotThrow(() => normalizeDeviceAssetPackage(nonDefaultPort, reviewed))
+  const installed = await runProvider(
+    offlineProvider(new MemoryCacheStorage(), fetchRange),
+    nonDefaultPort,
+    { declaration: reviewed },
+  )
+  assert.equal(installed.state, 'ready')
 })
 
-test('an app with an empty reviewed origin list can download nothing', () => {
-  assert.throws(
-    () => normalizeDeviceAssetPackage(packageInput(), { ...DECLARATION, origins: [] }),
+test('an app with an empty reviewed origin list can download nothing', async () => {
+  await assert.rejects(
+    runProvider(
+      offlineProvider(new MemoryCacheStorage(), async () => new Response('hello')),
+      packageInput(),
+      { declaration: { ...DECLARATION, origins: [] } },
+    ),
     (error) => error.code === 'invalid_request',
   )
+})
+
+test('a verified package stays usable and removable after its host leaves the grant', async () => {
+  const cacheStorage = new MemoryCacheStorage()
+  const chunks = [Buffer.from('hello'), Buffer.from(' world')]
+  const input = packageInput(chunks)
+  const granted = { ...DECLARATION, origins: ['https://assets.example'] }
+  const removed = { ...DECLARATION, origins: ['https://elsewhere.example'] }
+  const fetched = []
+  const fetchRange = async ({ offset }) => {
+    fetched.push(offset)
+    return new Response(chunks[offset === 0 ? 0 : 1])
+  }
+  const provider = offlineProvider(cacheStorage, fetchRange)
+  await runProvider(provider, input, { declaration: granted })
+  assert.equal(fetched.length, 2)
+
+  assert.equal((await runProvider(provider, { ...input, operation: 'status' }, { declaration: removed })).state, 'ready')
+  const readEvents = []
+  const read = await runProvider(
+    provider,
+    { ...input, operation: 'read' },
+    { declaration: removed, events: readEvents },
+  )
+  assert.equal(read.state, 'ready')
+  assert.deepEqual(readEvents.map(({ value }) => Buffer.from(value.bytes).toString()), ['hello', ' world'])
+
+  const cleared = await runProvider(provider, { ...input, operation: 'remove' }, { declaration: removed })
+  assert.equal(cleared.state, 'missing')
+  assert.equal(fetched.length, 2, 'status, read and remove never fetched')
+
+  await assert.rejects(
+    runProvider(provider, input, { declaration: removed }),
+    (error) => error.code === 'invalid_request' && /reviewed origins/.test(error.message),
+  )
+  assert.equal(fetched.length, 2, 'a missing chunk is not fetched from a removed host')
 })
 
 test('status does not create browser storage before an explicit install', async () => {
