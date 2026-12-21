@@ -1162,6 +1162,20 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   background: var(--surface);
   font-size: 11px;
 }
+.project-finder__kept {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.project-finder__kept button {
+  min-height: 32px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
 .project-finder__placeholder {
   flex: 1;
   display: grid;

@@ -154,6 +154,8 @@ export default function ProjectWorkspace({
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const unsavedRef = useRef(unsavedFiles)
   unsavedRef.current = unsavedFiles
+  // The file editor's handle for forgetting one file's typing (closeTab).
+  const discardFileRef = useRef(null)
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
   useProjectBackSteps({
@@ -340,6 +342,7 @@ export default function ProjectWorkspace({
         message: 'Close it anyway? That last edit will be lost.',
         confirmLabel: 'Close without saving', tone: 'danger',
       }))) return
+      if (unsavedRef.current.has(path)) discardFileRef.current?.(path)
     }
     removeTab(id)
   }
@@ -756,6 +759,7 @@ export default function ProjectWorkspace({
                     onFilesMoved={moveFileTabs}
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
+                    discardRef={discardFileRef}
                     onSearch={openQuickOpen}
                     explorerView={filesView}
                   />

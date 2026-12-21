@@ -288,6 +288,14 @@ test('an Edit source request is handled once', async () => {
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
 })
 
+test('a file tab closed without saving discards its kept typing before the tab, and the editor with it, goes', async () => {
+  const { readFileSync } = await import('node:fs')
+  const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
+  const close = workspace.slice(workspace.indexOf('async function closeTab(id)'), workspace.indexOf('function removeTab(id)'))
+  assert.match(close, /confirmLabel: 'Close without saving'[^]*?discardFileRef\.current\?\.\(path\)[^]*?removeTab\(id\)/)
+  assert.match(workspace, /<ProjectFinder[^]*?discardRef=\{discardFileRef\}/)
+})
+
 test('Files shows only the project files, and the sidebar has no Project section (Share and Activity live in Settings)', () => {
   const files = renderFinder({})
   assert.doesNotMatch(files, /theme reference/i)

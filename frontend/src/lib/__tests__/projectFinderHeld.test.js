@@ -16,6 +16,7 @@ const hooks = shimHooksFor({
     './ProjectSearch.jsx': 'export function useProjectFileIndex() { return { data: null, isError: false } }',
     '../../hooks/useHistoryDismiss.jsx': 'export function useHistoryDismiss() { return { open() {}, close() {} } }',
   },
+  '/hooks/useKeptFileDrafts.js': {},
 })
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })

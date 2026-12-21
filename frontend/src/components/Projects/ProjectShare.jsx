@@ -9,7 +9,10 @@ import {
   adoptRenewedToken, enterGuestSession, forgetGuestSession, guestSession, inviteDigest, openGuestSession,
   projectForInvite, RENEW_CHECK_MS, renewalDue,
 } from '../../lib/projectGuestSession.js'
-import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
+import {
+  endGuestFileDrafts, forgetGuestFileDrafts, guestDraftSession, guestFileTextToCopy,
+} from '../../lib/projectFileDrafts.js'
+import { unsavedTextSnapshot } from '../../lib/unsavedText.js'
 import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
@@ -81,6 +84,12 @@ async function leaveOutcome(pass) {
 function holdPass(pass, projectId, token, renewedAt = 0) {
   pass.current = { projectId, token, renewedAt, triedAt: 0 }
   setEphemeralAuthSession(token, null)
+  // Which session this tab holds, written as it starts, while the tab's
+  // storage has room: its end screen still knows it after a reload, however
+  // full the tab is by the time it ends (`endSession`).
+  try {
+    sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session: guestDraftSession(token), open: [] }))
+  } catch { /* no room even now: a reload of its end screen offers nothing */ }
 }
 
 // The session is over (ended, or left): an answer still on its way for the
@@ -100,6 +109,73 @@ async function renewHeldPass(pass) {
   return !!outcome.ended
 }
 
+// The text a guest still has unsaved as their session ends: what the open
+// editors held (`open`), and file typing that session kept in this tab
+// (lib/projectFileDrafts.js) that none held, such as a file not reopened
+// since a reload. A kept copy is left out only when it is an earlier copy of
+// an open editor's text: that editor wrote it for the same path, or reopened
+// it. A path alone never says so: a draft kept for a file moved elsewhere
+// can name the path another file is open at now, and is offered on its own.
+const supersedes = (open, kept) => (open.writer && open.writer === kept.writer && open.path === kept.path)
+  || (open.adopted && open.adopted === kept.key)
+function unsavedTextToCopy(open, kept) {
+  return [...open, ...kept.filter(entry => !open.some(held => supersedes(held, entry)))]
+}
+// Tells entries apart on the end screen: a kept copy by its record, open
+// text by its label (an Instructions draft and a file's typing can be for
+// the same file) and path.
+const unsavedKeyOf = entry => entry.key ?? `${entry.label}\u0000${entry.path}`
+
+// The guest session of this tab (`holdPass`), so a reload of its end screen
+// lists exactly its text: its identity, and once it ended, the open editors'
+// text as it was then, newer than what was last kept and gone from memory on
+// a reload.
+function endedKey(projectId) {
+  return `mobius:project-ended:${projectId}`
+}
+
+// The guest's session (its pass `token`, '' when unknown) ended: the text
+// to copy. Written here, once, rather than by the editors, which stop
+// writing as their access ends. A renewed pass is the same session.
+function endSession(projectId, token) {
+  const open = unsavedTextSnapshot()
+  if (!projectId) return open
+  const session = token ? guestDraftSession(token) : sessionHeld(projectId)
+  try {
+    sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open }))
+  } catch {
+    // Too large for this tab's storage: at least which session ended, so a
+    // reload lists its kept typing, as last written. The ending may have
+    // freed room for that (its pass is gone); if not, the session as it
+    // started stays (`holdPass`).
+    try { sessionStorage.setItem(endedKey(projectId), JSON.stringify({ session, open: [] })) } catch { /* ignore */ }
+  }
+  return unsavedTextToCopy(open, session ? endGuestFileDrafts(projectId, session) : [])
+}
+
+// Done with the end screen: the project's guest text in this tab goes.
+function forgetEndedSession(projectId) {
+  forgetGuestFileDrafts(projectId)
+  try { sessionStorage.removeItem(endedKey(projectId)) } catch { /* ignore */ }
+}
+
+function readEnded(projectId) {
+  try { return JSON.parse(sessionStorage.getItem(endedKey(projectId)) || 'null') } catch { return null }
+}
+
+// The session this tab held, as written when it started (`holdPass`).
+function sessionHeld(projectId) {
+  return readEnded(projectId)?.session || null
+}
+
+// The end screen reloaded: the ended session's text, and nothing when it is
+// not known which session ended.
+function endedSessionText(projectId) {
+  const ended = readEnded(projectId)
+  if (!Array.isArray(ended?.open)) return []
+  return unsavedTextToCopy(ended.open, ended.session ? guestFileTextToCopy(ended.session) : [])
+}
+
 function releaseSplash() {
   const splash = document.getElementById('splash')
   if (!splash) return
@@ -113,17 +189,17 @@ function releaseSplash() {
 export function UnsavedTextToCopy({ drafts, onDone }) {
   const [copied, setCopied] = useState('')
   async function copy(entry) {
-    try { await navigator.clipboard.writeText(entry.text); setCopied(entry.path) } catch { setCopied('') }
+    try { await navigator.clipboard.writeText(entry.text); setCopied(unsavedKeyOf(entry)) } catch { setCopied('') }
   }
   return (
     <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
       <h2 id="project-share-unsaved-title">Your unsaved text</h2>
       <p>This wasn’t saved before your access ended. Copy anything you want to keep: it’s gone once you leave this page.</p>
-      {drafts.map(entry => (
-        <div key={entry.path} className="project-share__unsaved-item">
-          <label htmlFor={`unsaved-${entry.path}`}>{entry.label} <code>{entry.path}</code></label>
-          <textarea id={`unsaved-${entry.path}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
-          <button type="button" onClick={() => void copy(entry)}>{copied === entry.path ? 'Copied' : 'Copy'}</button>
+      {drafts.map((entry, index) => (
+        <div key={unsavedKeyOf(entry)} className="project-share__unsaved-item">
+          <label htmlFor={`unsaved-${index}`}>{entry.label} <code>{entry.path}</code></label>
+          <textarea id={`unsaved-${index}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
+          <button type="button" onClick={() => void copy(entry)}>{copied === unsavedKeyOf(entry) ? 'Copied' : 'Copy'}</button>
         </div>
       ))}
       <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
@@ -140,9 +216,13 @@ export default function ProjectShare() {
   const [displayName, setDisplayName] = useState('')
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
-  // Unsaved Knowledge text the guest had typed when their session ended:
-  // the end screen shows it to copy, with no project data or access.
+  // Unsaved text the guest had typed when their session ended: the end
+  // screen shows it to copy, with no project data or access.
   const [leftBehind, setLeftBehind] = useState([])
+  // Whether that text was taken: once, before the project's screen goes,
+  // while its editors still hold it. Every request that meets the ended
+  // session reports it, and a later report comes after the screen is gone.
+  const tookLeftBehind = useRef(false)
   // The pass this tab works with (`holdPass`).
   const pass = useRef({ projectId: '', token: '', renewedAt: 0, triedAt: 0 })
   const leaving = useRef(false)
@@ -166,7 +246,12 @@ export default function ProjectShare() {
         chosen = guestSession(id)?.token || ''
       }
       const token = openGuestSession(id, chosen)
-      if (!token) { setPhase('expired'); return }
+      if (!token) {
+        // The ended session's text outlives a reload of the end screen.
+        setLeftBehind(endedSessionText(id))
+        setPhase('expired')
+        return
+      }
       holdPass(pass, id, token)
       if (await renewHeldPass(pass) || cancelled) return
       setPhase('workspace')
@@ -195,19 +280,23 @@ export default function ProjectShare() {
 
   useEffect(() => {
     const expired = () => {
-      forgetGuestSession(pass.current.projectId, pass.current.token)
+      const { projectId: id, token } = pass.current
+      forgetGuestSession(id, token)
       endPass(pass)
       // A Leave still asking has nothing left to ask about.
       if (leaving.current) cancelConfirmDialog()
-      // Taken before the project's screen goes, while its drafts still exist,
-      // and only once: every request that meets the ended session reports it,
-      // and a later report comes after the screen (and its drafts) are gone.
-      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
+      takeLeftBehind(id, token)
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
   }, [])
+
+  function takeLeftBehind(id, token) {
+    if (tookLeftBehind.current) return
+    tookLeftBehind.current = true
+    setLeftBehind(endSession(id, token))
+  }
 
   // The unsaved text lives only in this tab now: closing or reloading it asks.
   const holdingText = leftBehind.length > 0
@@ -266,8 +355,10 @@ export default function ProjectShare() {
         })) || !pass.current.token) return
       }
       // The pass held now: a renewal may have replaced it while leaving.
-      forgetGuestSession(id, pass.current.token)
+      const token = pass.current.token
+      forgetGuestSession(id, token)
       endPass(pass)
+      takeLeftBehind(id, token)
       clearEphemeralAuthSession()
       setPhase('left')
     } finally {
@@ -299,7 +390,7 @@ export default function ProjectShare() {
         <p>Project access</p><h1>{phase === 'left' ? 'You left this project' : 'This session has ended'}</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
-      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => setLeftBehind([])} />}
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => { forgetEndedSession(projectId); setLeftBehind([]) }} />}
     </main>
   )
 
