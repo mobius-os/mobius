@@ -3,6 +3,7 @@
 import json
 import os
 import time
+import tracemalloc
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -508,6 +509,25 @@ def test_activity_append_keeps_recent_cr_terminated_records():
   since = now - timedelta(minutes=1)
   events = activity.read_events(since, datetime.now(timezone.utc))
   assert [e["slug"] for e in events] == ["a", "new"]
+
+
+def test_activity_start_lookup_streams_a_long_cr_only_file():
+  # Every append reads the start ts under the write lock; with no LF in the
+  # file, it must still stop at the first record instead of the whole file.
+  path = _activity_path()
+  path.parent.mkdir(parents=True, exist_ok=True)
+  now = datetime.now(timezone.utc)
+  record = json.dumps({"ev": "app_open", "ts": now.isoformat(), "slug": "a" * 200})
+  path.write_bytes((record + "\r").encode() * 20_000)
+  assert path.stat().st_size > 4 * 1024 * 1024
+
+  tracemalloc.start()
+  try:
+    assert activity._active_file_started(path) == now
+    _, peak = tracemalloc.get_traced_memory()
+  finally:
+    tracemalloc.stop()
+  assert peak < 1024 * 1024
 
 
 def test_read_events_skips_malformed_lines():

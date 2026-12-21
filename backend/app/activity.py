@@ -80,6 +80,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -157,7 +158,7 @@ def _active_file_started(path: Path) -> datetime | None:
   across writes. Returns None if the file is empty/unreadable/header-less,
   in which case the caller skips rotation (nothing to rotate yet)."""
   try:
-    with path.open("rb") as source:
+    with _open_source(path) as source:
       for _, timestamp in _yield_events_from_source(path, source):
         return timestamp
   except OSError:
@@ -511,7 +512,7 @@ def _event_source_snapshot(active: Path):
     with _write_lock:
       for path in _candidate_files(active):
         try:
-          source = stack.enter_context(path.open("rb"))
+          source = stack.enter_context(_open_source(path))
         except OSError as exc:
           log.warning("activity log snapshot open failed for %s: %s", path, exc)
           continue
@@ -521,18 +522,27 @@ def _event_source_snapshot(active: Path):
     stack.close()
 
 
-def _records(source):
-  """Yields non-blank records from a binary source.
+def _open_source(path: Path):
+  """Opens one log file for streaming records.
 
-  Binary iteration splits only at LF, but the log has always been read with
-  universal newlines, so a bare CR or CRLF also ends a record. Keep those
-  boundaries; decoding stays per record so one invalid byte drops one record.
+  Universal newlines keep the boundaries the log has always had (LF, CR and
+  CRLF) and read one record at a time, so a long CR-delimited prefix is never
+  held whole. Invalid UTF-8 decodes to surrogate escapes instead of raising,
+  so one bad byte cannot end the stream; `_records` drops that record.
   """
-  for chunk in source:
-    for record in chunk.splitlines():
-      record = record.strip()
-      if record:
-        yield record
+  return path.open("r", encoding="utf-8", errors="surrogateescape")
+
+
+_SURROGATE_ESCAPE = re.compile("[\udc80-\udcff]")
+
+
+def _records(source):
+  """Yields non-blank records from a source opened by `_open_source`,
+  skipping any record that held invalid UTF-8."""
+  for line in source:
+    record = line.strip()
+    if record and not _SURROGATE_ESCAPE.search(record):
+      yield record
 
 
 def _yield_events_from_source(path: Path, source):
@@ -543,7 +553,7 @@ def _yield_events_from_source(path: Path, source):
   try:
     for record in _records(source):
       try:
-        ev = json.loads(record.decode("utf-8"))
+        ev = json.loads(record)
       except ValueError:
         continue
       if not isinstance(ev, dict):
