@@ -6741,6 +6741,7 @@ export default function ChatView({
       requests={ownerRequestsNow}
       authoritative={ownerProjectionFresh}
       hidden={ownerRequestsHidden}
+      offscreen={hidden}
       placementHidden={ownerPlacement.detached}
       onSubmitAnswers={submitOwnerAnswers}
       onPressRestart={pressOwnerRestart}

@@ -814,6 +814,61 @@ test('an answer whose response was lost is not moved to the message box when its
   } finally { view.panel.unmount() }
 })
 
+// The workspace keeps a copy of a chat mounted in each world; the saved
+// drafts and the message box are the chat's, owned by the copy on screen.
+// The harness runs one panel at a time, so the copy on screen in the other
+// world acts here through the saved drafts it owns.
+const SAVED = 'qa-draft:panel-chat:owner-requests'
+const saveDrafts = drafts => localStorage.setItem(SAVED, JSON.stringify({ version: 1, drafts, files: [] }))
+const savedDrafts = () => JSON.parse(localStorage.getItem(SAVED) || '{"drafts":{}}').drafts
+
+test('an offscreen copy holding typing the other copy then sent never rescues it', () => {
+  saveDrafts({ 'r-tone': { revision: 1, text: 'Casual', selected: [] } })
+  const view = mount([tone, regions])
+  view.show({ offscreen: true, authoritative: true })
+  try {
+    // The copy on screen sends it: its saved draft is marked sent.
+    saveDrafts({ 'r-tone': { revision: 1, text: 'Casual', selected: [], sent: true } })
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [], 'an offscreen copy moves nothing to the message box')
+    assert.equal(savedDrafts()['r-tone'].sent, true, 'nor saves its stale copy over the other\'s')
+    // On screen, it takes the saved drafts: the answer was sent.
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(entryNode(view, 'r-tone'), undefined)
+    assert.equal(savedDrafts()['r-tone'], undefined, 'the closed request\'s draft goes')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('typing left on a request closed while off screen is rescued once, on coming on screen', () => {
+  const view = mount([tone, regions])
+  view.show({ authoritative: true })
+  type(view, 'How formal?', 'Casual')
+  view.show({ offscreen: true })
+  try {
+    view.show({ requests: [regions] })
+    assert.deepEqual(view.rescued, [])
+    assert.equal(savedDrafts()['r-tone'].text, 'Casual', 'kept for the copy that comes on screen')
+    view.show({ offscreen: false })
+    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    assert.equal(savedDrafts()['r-tone'], undefined)
+    view.show({ offscreen: true })
+    view.show({ offscreen: false })
+    assert.equal(view.rescued.length, 1, 'once')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
+test('a copy coming on screen shows the typing done in the other copy', () => {
+  const view = mount([tone])
+  view.show({ offscreen: true })
+  try {
+    saveDrafts({ 'r-tone': { revision: 1, text: 'Formal', selected: [] } })
+    view.show({ requests: [tone] })
+    view.show({ offscreen: false })
+    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Formal')
+  } finally { view.panel.unmount(); localStorage.removeItem(SAVED) }
+})
+
 test('an agent’s "(Recommended)" shows as a tag beside the label; the answer sent keeps the option as asked', async () => {
   const pick = {
     id: 'r-pick', key: 'pick', kind: 'question', revision: 1, prompt: 'Which path?',
