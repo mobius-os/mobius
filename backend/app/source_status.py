@@ -742,17 +742,24 @@ class _KeptComparison:
 
 
 # The last committed comparison of each repository. Working-tree edits are never
-# in it, so it is reused exactly while no ref, HEAD or remote moved.
+# in it, so it is reused exactly while no ref it reads, HEAD or remote moved.
 _kept_comparisons: dict[Path, _KeptComparison] = {}
-# What the position cannot see (a comparison Git gave up on under load, edited
-# attributes) is asked again after this long.
-_KEEP_SECONDS = 300
+# What the position cannot see (edited attributes) is asked again after this long.
+_KEEP_SECONDS = 86_400
+# The refs a comparison reads. Other local branches are left out: agents create
+# them all day, and none of them changes the answer.
+_COMPARED_REFS = (
+  "refs/heads/main", "refs/heads/upstream", "refs/remotes", "refs/mobius",
+)
 
 
 def _position(repo: Path) -> tuple[str, ...] | None:
   """Everything a comparison of commits depends on, or None when Git cannot say."""
   answers = [
-    _git(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)"),
+    _git(
+      repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+      *_COMPARED_REFS,
+    ),
     _git(repo, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"),
     _git(repo, "config", "--local", "--list"),
   ]
@@ -774,13 +781,17 @@ def _committed_status(
     and time.monotonic() - kept.kept_at < _KEEP_SECONDS
   ):
     return kept.facts
+  started = time.monotonic()
   facts = _compare_commits(
     repo, kind=kind, manifest_url=manifest_url, known=known,
   )
-  # An answer Git could not complete is not kept: the next read asks again.
-  whole = (facts.get("tree") or {}).get("available") and (
-    facts.get("reconciliation") or {}
-  ).get("available")
+  # An answer Git could not complete is not kept: the next read asks again. One
+  # that took as long as a single command may take could hide one Git gave up on.
+  whole = (
+    time.monotonic() - started < _GIT_TIMEOUT
+    and (facts.get("tree") or {}).get("available")
+    and (facts.get("reconciliation") or {}).get("available")
+  )
   if position and whole:
     _kept_comparisons[repo] = _KeptComparison(position, time.monotonic(), facts)
   return facts
@@ -836,9 +847,13 @@ def _compare_commits(
     else base_ref
   )
   comparison_sha = _rev(repo, comparison_ref)
-  tree, managed_paths = _diff_inventory(
-    repo, comparison_ref, "HEAD", classify_install=(kind == "app"),
-  )
+  if kind == "platform" and origin["ref"] == comparison_ref and origin["local_tree"]:
+    # The remote topology has just made this same comparison.
+    tree, managed_paths = origin["local_tree"], set()
+  else:
+    tree, managed_paths = _diff_inventory(
+      repo, comparison_ref, "HEAD", classify_install=(kind == "app"),
+    )
   reconciliation = _reconciliation_summary(
     repo,
     "HEAD",

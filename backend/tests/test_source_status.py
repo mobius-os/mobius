@@ -709,7 +709,25 @@ def test_an_unmoved_repository_is_not_compared_again_but_its_edits_are_read(monk
   (repo / "index.jsx").write_text("export default 2\n", encoding="utf-8")
   edited = source_status.build_app_status(_app(repo))
   assert (edited["state"], edited["working"]["files"]) == ("working", 1)
+  _git(repo, "branch", "another-chats-work")
+  source_status.build_app_status(_app(repo))
   assert len(compared) == 1
+
+
+def _untimed_git(repo, *args, stdin=None, env=None):
+  return subprocess.run(
+    ["git", "-C", str(repo), *args], input=stdin, capture_output=True, text=True,
+    env=source_status._git_env(repo, env),
+  )
+
+
+def test_a_comparison_slow_enough_to_hide_a_git_timeout_is_not_kept(monkeypatch):
+  repo = _repo()
+  source_status._kept_comparisons.clear()
+  monkeypatch.setattr(source_status, "_GIT_TIMEOUT", 0)
+  monkeypatch.setattr(source_status, "_git", _untimed_git)
+  source_status.build_app_status(_app(repo))
+  assert repo not in source_status._kept_comparisons
 
 
 @pytest.mark.parametrize("move", [
