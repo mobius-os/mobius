@@ -7,9 +7,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { creditsMoney } from '../creditsMoney.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
-  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
+  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
   earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsCreditsRow, termsFor,
   walletGlance,
 } from '../creditsWallet.js'

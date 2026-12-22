@@ -16,7 +16,8 @@
 
 import { useEffect, useState } from 'react'
 import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
-import { creditsMoney, earningsMoney, money, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
+import { creditsMoney, money } from '../../lib/creditsMoney.js'
+import { earningsMoney, receivedMoney, sentence, typedMinor, withdrawalLabel } from '../../lib/creditsWallet.js'
 
 const MICRO_PER_MINOR = 10_000
 const SHOWN_WITHDRAWALS = 3
