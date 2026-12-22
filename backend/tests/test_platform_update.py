@@ -5528,6 +5528,25 @@ def test_file_diff_reads_at_most_the_cap_from_git(clone_env, monkeypatch):
   assert reads == [1_001], "one bounded read, never the whole diff"
 
 
+def test_file_diff_ends_a_git_that_stops_answering(clone_env, monkeypatch):
+  _origin, platform = clone_env
+  head = pu._git("rev-parse", "HEAD", repo=platform).stdout.strip()
+  real_popen = pu.subprocess.Popen
+
+  class StuckPopen(real_popen):
+    def __init__(self, args, **kwargs):
+      if any(str(arg).startswith(":(literal)") for arg in args):
+        args = ["sleep", "60"]
+      super().__init__(args, **kwargs)
+
+  monkeypatch.setattr(pu.subprocess, "Popen", StuckPopen)
+  monkeypatch.setattr(pu, "_GIT_TIMEOUT", 0.2)
+  started = time.monotonic()
+  with pytest.raises(RuntimeError):
+    pu.preview_file_diff(platform, base=head, target=head, path="README.md")
+  assert time.monotonic() - started < 30
+
+
 def test_file_diff_refuses_revisions_the_clone_does_not_hold(clone_env):
   _origin, platform = clone_env
   with pytest.raises(pu.PlatformUpdateError):

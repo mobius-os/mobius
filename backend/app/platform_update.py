@@ -7271,12 +7271,18 @@ def preview_file_diff(
     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
     env=_scrubbed_git_env(repo),
   ) as proc:
-    text = proc.stdout.read(MAX_PREVIEW_DIFF_CHARS + 1)
-    truncated = len(text) > MAX_PREVIEW_DIFF_CHARS
-    if truncated:
-      proc.kill()
-    proc.stdout.close()
-    returncode = proc.wait(timeout=_GIT_TIMEOUT)
+    # The read has no timeout of its own; a stuck Git ends it by being killed.
+    watchdog = threading.Timer(_GIT_TIMEOUT, proc.kill)
+    watchdog.start()
+    try:
+      text = proc.stdout.read(MAX_PREVIEW_DIFF_CHARS + 1)
+      truncated = len(text) > MAX_PREVIEW_DIFF_CHARS
+      if truncated:
+        proc.kill()
+      proc.stdout.close()
+      returncode = proc.wait()
+    finally:
+      watchdog.cancel()
   if truncated:
     return PlatformFileDiff(diff=text[:MAX_PREVIEW_DIFF_CHARS], truncated=True)
   if returncode != 0:
