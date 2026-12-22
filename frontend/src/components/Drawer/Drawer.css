@@ -1058,7 +1058,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* "The agent will resume itself when a durable condition is met." Waiting is
@@ -1093,6 +1095,10 @@
   margin-right: 2px;
   color: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+/* Light: the marker amber (--m-dot-warning, index.css), dark enough for a
+   6px diamond on a normal and a selected row, without the brown of the
+   darkened warning *text* role. */
+[data-theme="light"] .drawer__owner-input-dot { color: var(--m-dot-warning); }
 
 /* "The latest background run FINISHED while you were elsewhere" — a
    different row state from the streaming dot above, and it has to stay
@@ -1110,8 +1116,10 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  color: var(--m-dot-green, var(--green));
   background: transparent;
-  border: 1.5px solid var(--green);
+  border: 1.5px solid currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* A genuine terminal failure stays visible until its chat is opened. It is a
@@ -1126,7 +1134,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--danger);
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* An execution needing recovery is not a failed Goal or a saved question. */
@@ -1163,13 +1173,12 @@
   flex-shrink: 0;
   width: 8px;
   height: 8px;
-  margin-left: 6px;
+  margin-left: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  /* Faint outer ring so the dot reads as deliberate UI rather than
-     a stray pixel — uses accent-dim which is already tuned for
-     accent halos elsewhere (composer focus, --pwa-btn--install). */
-  box-shadow: 0 0 0 2px var(--accent-dim);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The shared status-dot ring (--m-dot-ring in index.css). */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* ── Recents / Archived tabs ──────────────────────── */
@@ -1256,8 +1265,11 @@
   height: 7px;
   border-radius: 50%;
 }
-.drawer__apps-card-dot--building::after { background: var(--accent); }
-.drawer__apps-card-dot--new::after { border: 1.5px solid var(--green); }
+/* The status-dot ring fills the 13px badge, mixed into its --bg fill. */
+.drawer__apps-card-dot--building::after,
+.drawer__apps-card-dot--new::after { box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--bg)); }
+.drawer__apps-card-dot--building::after { color: var(--m-dot-accent, var(--accent)); background: currentColor; }
+.drawer__apps-card-dot--new::after { color: var(--m-dot-green, var(--green)); border: 1.5px solid currentColor; }
 .drawer__apps-card-dot--needs::after {
   width: 6.5px;
   height: 6.5px;
@@ -1265,6 +1277,7 @@
   transform: rotate(45deg);
   background: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+[data-theme="light"] .drawer__apps-card-dot--needs::after { background: var(--m-dot-warning); }
 
 .drawer__apps-card-rename {
   display: flex;
@@ -1320,4 +1333,14 @@
   .drawer__item--new { min-height: 44px; }
   .drawer__row { height: 44px; }
   .drawer__label.drawer__date-label { height: 44px; }
+}
+
+/* Settings → Customization "Compact": Recents rows (headings, chats, pinned)
+   at 34px with a fine pointer. Touch keeps its 44px targets above. The
+   windowing spacers mirror it (drawerRowHeight in drawerRowWindow.js). */
+@media (pointer: fine) {
+  html[data-m-density="compact"] .drawer__item,
+  html[data-m-density="compact"] .drawer__item--new { min-height: 34px; padding-top: 2px; padding-bottom: 2px; }
+  html[data-m-density="compact"] .drawer__row { height: 34px; }
+  html[data-m-density="compact"] .drawer__label.drawer__date-label { height: 34px; }
 }

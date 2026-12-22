@@ -42,7 +42,10 @@ export default function AccountCredits({ wallet }) {
             pairing: summary.pairing ?? null,
             payoutsUrl: summary.payouts_url || '',
             serviceHost: summary.service_host || '',
-            onWithdraw: wallet.withdraw,
+            onQuote: wallet.quoteWithdrawal,
+            onRetryQuote: wallet.retryQuote,
+            onConfirm: wallet.confirmWithdrawal,
+            onCancel: wallet.cancelWithdrawal,
             onCheck: wallet.checkWithdrawal,
             onKeep: wallet.keepAsCredits,
           }}

@@ -6,13 +6,22 @@ tool call's arguments. Keeping the summary logic in one place means a
 future tool addition or format tweak only needs to land here.
 """
 
+import json
 from typing import Any
+
+
+OWNER_INPUT_TOOLS = ("mobius_control:owner_input", "mcp__mobius_control__owner_input")
 
 
 def summarize_tool_input(tool: str, inp: dict[str, Any]) -> str:
   """Returns a short human-readable summary of a tool's input."""
   if not isinstance(inp, dict):
     return str(inp)[:200] if inp else ""
+  if tool in OWNER_INPUT_TOOLS and inp.get("op") == "resolve":
+    # The generic 60-character clips lose the answer and its attribution.
+    limits = {"op": 10, "key": 80, "source": 16, "answer": 2000, "reason": 500}
+    return json.dumps({k: _clip(inp[k], limit) for k, limit in limits.items()
+                       if isinstance(inp.get(k), str)}, ensure_ascii=False)
   helper_tool = _mobius_helper_tool(tool)
   if helper_tool == "spawn_agent":
     return str(inp.get("name") or "")[:120]

@@ -23,6 +23,9 @@ export default function OwnerInputActivity({ t, asked, chatId, compact = false, 
   const iconKind = toolActivityIcon(effectiveToolName(t))
   // Only an approval's kind adds meaning; the op name and key never show.
   const facts = asked.kind === 'approval' ? 'Approval' : ''
+  const source = asked.source === 'owner_message' ? 'From your message'
+    : asked.source === 'found' ? 'Found by the agent' : 'Answer'
+  const resolution = asked.op === 'resolve'
   return (
     <div className={`chat__tool chat__tool--${t.status === 'running' ? 'running' : 'done'}${compact ? ' chat__tool--compact' : ''}`}>
       <button
@@ -59,6 +62,17 @@ export default function OwnerInputActivity({ t, asked, chatId, compact = false, 
               <div className="chat__asked-prompt">
                 <StandardMarkdown text={asked.prompt} literalTags onInternalNav={onInternalNav} />
               </div>
+            )}
+            {asked.failed ? (
+              <div className="chat__asked-prompt">{asked.error || 'This request did not go through.'}</div>
+            ) : resolution && (
+              <>
+                <span className="chat__tool-section-label">{source}</span>
+                <div className="chat__asked-prompt">{asked.answer || 'Answer text unavailable.'}</div>
+              </>
+            )}
+            {!asked.failed && asked.reason && (!resolution || asked.source !== 'owner_message') && (
+              <div className="chat__asked-context">{asked.reason}</div>
             )}
             {asked.context && <div className="chat__asked-context">{asked.context}</div>}
             {asked.options.length > 0 && (

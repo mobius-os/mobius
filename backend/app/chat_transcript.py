@@ -13,6 +13,7 @@ from app.memory_recall import (
   settle_recall,
 )
 from app.owner_card_receipts import owner_card_receipt_id
+from app.owner_input_activity import request_action
 from app.peer_message import bounded_peer_message
 from app.screenshot_steps import SAVED_IMAGE_FIELD, saved_screenshot_file
 from app.tool_sources import normalize_tool_sources
@@ -453,9 +454,10 @@ def _distinctive_activity(block: dict, binding: RecallBinding) -> bool:
   # omitted from a compact chat read.
   if bounded_peer_message(block.get("peer_message")) is not None:
     return True
-  # A generated picture is shown right after the step that made it, so that
-  # step keeps its id and prompt instead of folding into "ran commands".
-  if block.get("tool") == "ImageGen":
+  # A generation anchors its picture. A native view owns its snapshot, path
+  # and digest, just as an image Read below owns its path. Keep each intact
+  # even in a run of commands: an activity summary samples repeated steps.
+  if block.get("tool") in ("ImageGen", "ViewImage"):
     return True
   if block.get("tool") != "Read":
     return False
@@ -509,8 +511,7 @@ def _compact_activity_item(block: dict, binding: RecallBinding) -> dict:
       )
       for task_id, helper in block["subagent"].items()
     }
-  # Read's path is the only input that affects the collapsed presentation:
-  # image reads are intentionally a distinctive beat. Keep it bounded; full
+  # Image reads are intentionally a distinctive beat. Keep the path bounded; full
   # tool input remains in the on-demand activity detail.
   if block.get("tool") == "Read" and isinstance(block.get("input"), str):
     tool["input"] = block["input"][:2048]
@@ -538,12 +539,13 @@ def _compact_activity_entries(
   Repeated shell/edit loops are the pathological transcripts this projection
   exists for. The collapsed label needs first-seen activity order and whether
   an activity occurred once or repeatedly, so two entries per tool name are
-  sufficient. Keep every helper-bearing or failed entry because those facts
-  remain visible while collapsed. Thinking contributes one entry with the
-  run's total measured duration.
+  sufficient except for request actions, which carry exact counts. Keep
+  other helper-bearing or failed entries visible while collapsed. Thinking
+  contributes one entry with the run's total measured duration.
   """
   entries: list[dict] = []
   tool_counts: dict[str, int] = {}
+  request_counts = {}
   first_thinking_entry: dict | None = None
   thinking_duration = 0.0
   has_thinking_duration = False
@@ -563,6 +565,17 @@ def _compact_activity_entries(
       continue
 
     tool_name = block.get("tool") or "Tool"
+    if group := request_action(block):
+      # Request labels need exact counts, not just singular vs plural.
+      if group in request_counts:
+        request_counts[group]["count"] += 1
+      else:
+        op, kind, failed = group
+        summary = {"op": op, "kind": kind, "failed": failed, "count": 1}
+        request_counts[group] = summary
+        item = _compact_activity_item(block, binding)
+        entries.append({"item": {**item, "request_summary": summary}, "idx": raw_index})
+      continue
     occurrence = tool_counts.get(tool_name, 0) + 1
     tool_counts[tool_name] = occurrence
     has_helpers = isinstance(block.get("subagent"), dict) and block["subagent"]

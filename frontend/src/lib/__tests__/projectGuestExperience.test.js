@@ -60,6 +60,7 @@ const hooks = shimHooksFor({
 const vite = await createSsrRenderServer({ plugins: [stubs, hooks] })
 const { default: MemberProject } = await vite.ssrLoadModule('/src/components/Projects/MemberProject.jsx')
 const { GuestChatList } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx')
+const { default: ProjectChatList } = await vite.ssrLoadModule('/src/components/Projects/ProjectChatList.jsx')
 const { isProjectChatInstance, PROJECT_CHAT_EMBED_ID } = await vite.ssrLoadModule('/src/lib/chatEmbed.js')
 const { DESKTOP_DENSITY_CLASS } = await vite.ssrLoadModule('/src/lib/desktopDensity.js')
 const { GuestChatPane } = await vite.ssrLoadModule('/src/components/Projects/GuestChats.jsx?hooks')
@@ -178,6 +179,20 @@ test('untouched blanks stay off a member’s list, except the one open now', () 
       projectId: 'project-9', chats: [chats[1]], onOpenChat() {}, empty: React.createElement('p', null, 'Nothing yet'),
     }),
   )), /Nothing yet/)
+})
+
+test('a member’s chat row is the owner’s project chat row, without the status column', () => {
+  const chat = { id: 'c1', title: '', mine: true, shared: true, has_messages: true }
+  const inClient = element => renderToStaticMarkup(React.createElement(QueryClientProvider, { client: new QueryClient() }, element))
+  const member = inClient(React.createElement(GuestChatList, { projectId: 'project-9', chats: [chat], activeChatId: 'c1', onOpenChat() {} }))
+  const owner = inClient(React.createElement(ProjectChatList, {
+    chats: [chat], pinnedChatIds: new Set(), chatActions: {}, activeChatId: 'c1', onOpenChat() {},
+  }))
+  const row = markup => markup.match(/<button[^]*?<\/button>/)[0]
+  // Same row, same untitled fallback and status word; only the owner's list
+  // carries the sidebar's marker column.
+  assert.equal(row(member), row(owner).replace(/<span class="drawer__status-slot">[^]*?<\/span><\/button>$/, '</button>'))
+  assert.match(row(member), /class="drawer__item project-chat-row drawer__item--active" aria-current="page"><span class="drawer__item-text">New chat<\/span><small class="project-chat-row__status">Shared<\/small><\/button>/)
 })
 
 test('a project’s chat opens as a project’s, so its frame greets and reads at the owner’s size; an app’s stays bare', async () => {
