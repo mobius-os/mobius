@@ -1153,7 +1153,7 @@
   .drawer-overlay { transition: none; }
   .drawer-close-shield { animation: none; }
   .drawer__item-action-menu { animation: none; }
-  .drawer__item,
+  .drawer__item { transition: none; }
   .drawer__date-chevron { transition: none; }
 }
 
