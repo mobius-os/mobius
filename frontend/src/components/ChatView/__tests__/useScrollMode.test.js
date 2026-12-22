@@ -2864,3 +2864,21 @@ test('the open block counts as the tail only with its Submit above the composer 
     'a folded-aside trace below does not count')
   assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__spacer'])]), foot), true, 'layout filler is not a row')
 })
+
+test('only an exact keyboard resize at the original pin qualifies for a follow-up Send', () => {
+  const row = { offsetTop: 304 }
+  const scrollEl = {
+    clientWidth: 426, clientHeight: 488, scrollTop: 300, scrollHeight: 1114,
+    querySelector: selector => selector.includes('"sent"') ? row : null,
+  }
+  const mode = { kind: 'PIN_USER_MSG', cid: 'sent' }
+  const viewport = { element: scrollEl, width: 426, pinHeight: 814 }
+  const pin = keyboardPinViewport => shouldPinSend({ scrollEl, mode, keyboardPinViewport })
+  assert.equal(pin(viewport), true)
+  assert.equal(pin(null), false, 'no direct composer intent')
+  assert.equal(pin({ ...viewport, width: 425 }), false, 'reflow')
+  assert.equal(pin({ ...viewport, element: {} }), false, 'different scroller')
+  assert.equal(pin({ ...viewport, pinHeight: 800 }), false, 'unrelated gap')
+  scrollEl.scrollTop -= 1
+  assert.equal(pin(viewport), false, 'reader movement before gesture settlement')
+})

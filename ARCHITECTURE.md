@@ -715,7 +715,7 @@ installing Möbius.
 
 ## Chat scroll + steer contract
 
-**Owner-authoritative contract — v1.26 (2026-09-12).** This section is the
+**Owner-authoritative contract — v1.28 (2026-12-21).** This section is the
 canonical source of truth for how a chat scrolls and steers. When implementation,
 comments, and this contract disagree, the implementation/comments are the bug:
 fix behavior to match this contract. If a real case is unspecified or the desired
@@ -733,7 +733,8 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
   (`PIN_USER_MSG` or `ANCHOR_AT`, staying at a pinned prompt or frozen reading
   position). Auto-scroll engages only through (a) the gesture-gated reader path
   after the user manually reaches or explicitly swipes toward the physical bottom,
-  (b) a composer press or edit that begins at that physical bottom, or (c) the
+  (b) a composer press or edit that begins at that physical bottom **unless a
+  sent prompt is pinned with reply room remaining**, or (c) the
   live-send pin handoff when the streaming reply has consumed its exact reserved
   room, or (d) restoration of the exact pre-submit `FOLLOW_BOTTOM` once both
   an accepted same-turn question answer and its first renderable post-answer
@@ -785,7 +786,11 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical
-  tail. Reserved reply spacer remains part of that distance: once the reader moves
+  tail. A direct composer Send from an untouched pin may measure that tail
+  at its same-width pre-keyboard height while the soft keyboard is up.
+  The original prompt must still be at the exact pin target, without newer
+  reader movement. Queue and steer do not get this exception.
+  Reserved reply spacer remains part of that distance: once the reader moves
   upward through it—even while the latest user message remains visible—the chat is
   in hold and the next send must leave the viewport untouched. Subtracting spacer
   from the send decision creates a false second bottom and is forbidden. Physical
@@ -1074,9 +1079,11 @@ path means routing it through the same entries rather than inventing another rul
 |---|---|---|---|
 | First direct/queued/steered user row becomes visible | any | `PIN_USER_MSG` | New row to top |
 | Later send submitted at the physical autoscroll tail (mode may be one frame stale; a follower still where `FOLLOW_BOTTOM` last wrote counts before layout follows newly committed output) | any | `PIN_USER_MSG` | New row to top |
+| Direct composer Send with keyboard open, still at the original pin and same-width pre-keyboard tail, no reader movement | pin hold | `PIN_USER_MSG` | New row to top |
 | Later send submitted anywhere else | hold or stale follow | `ANCHOR_AT`/existing hold | None |
 | Reader reaches or explicitly swipes toward physical bottom | any | `FOLLOW_BOTTOM` | User-owned; follow the one physical tail, including remaining reservation |
-| Composer press or edit begins at physical bottom | any hold | `FOLLOW_BOTTOM` | No immediate write; the next owned layout follows the existing physical tail |
+| Composer press or edit while a sent prompt has reserved reply room | live or settled pin | same pin | Keep the prompt at the top even if the keyboard covers some of the reply; an explicit scroll to the tail still follows |
+| Composer press or edit begins at physical bottom | other hold | `FOLLOW_BOTTOM` | No immediate write; the next owned layout follows the existing physical tail |
 | Current assistant disclosure expands at the physical tail | `FOLLOW_BOTTOM` | same follow | Defer layout through the press, then follow the expanded live tail |
 | Any other disclosure expands | any | `ANCHOR_AT` | From follow, freeze the tapped header; from an existing hold, preserve its visible anchor. The R1 reservation stays formula-owned. Collapse keeps the existing mode |
 | Reader scrolls manually away from bottom | any | `ANCHOR_AT` | User-owned |
