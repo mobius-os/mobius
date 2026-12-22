@@ -225,8 +225,10 @@ def _record(
   revision it was accounted at), for the caller to remember once this
   returns. The caller holds the project's source lock."""
   from app.project_activity import append_project_change
+  from app.timeutil import now_naive_utc
   clashes: list[dict] = []
   handled: dict[str, str | None] = {}
+  seen_at = now_naive_utc()  # before each file is read again below
   with SessionLocal() as db:
     rows = []
     for path, revision in sorted(changes.items()):
@@ -245,7 +247,7 @@ def _record(
         db, project_id=watch.project_id,
         kind="path_deleted" if revision is None else "file_saved", path=path,
         revision=revision, base_revision=watch.known.get(path),
-        actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
+        actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME, seen_at=seen_at,
       )
       rows.append(row)
       clash = _replaced_edit(db, watch, path, previous, revision) if revision is not None else None

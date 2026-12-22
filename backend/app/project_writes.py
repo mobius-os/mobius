@@ -219,6 +219,7 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
   nothing changes. ``builds=False``: an agent's step mid-turn, which refreshes
   screens but leaves rebuilding results to the turn's end
   (``append_project_change``)."""
+  seen_at = now_naive_utc()  # before any original is read (``append_project_change``)
   writes, replaced = list(landing.writes), list(landing.replaced)
   txn_id = txn_id or str(uuid.uuid4())
   slots: list[int] = []  # the writes that go ahead, by their place in ``writes``
@@ -249,7 +250,7 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
   except BaseException:
     _discard_originals([writes[index] for index in slots], kept)
     raise
-  landed = _land_kept([writes[index] for index in slots], kept, txn_id, builds)
+  landed = _land_kept([writes[index] for index in slots], kept, txn_id, seen_at, builds)
   result: list[Landed | None] = [None] * len(writes)
   for index, done in zip(slots, landed):
     result[index] = done
@@ -257,7 +258,7 @@ def land_many(landing: Landing, txn_id: str | None = None, *, builds: bool = Tru
 
 
 def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], txn_id: str,
-               builds: bool) -> list[Landed]:
+               seen_at: datetime, builds: bool) -> list[Landed]:
   """Steps 2 and 3 for writes whose originals are kept (``kept``, in order)."""
   if not writes:
     return []
@@ -273,7 +274,7 @@ def _land_kept(writes: list[Write], kept: list[project_versions.Kept | None], tx
         _expose(write, target, source)
         written += 1
       with SessionLocal() as db:
-        recorded = [_record(db, write, before, txn_id, at, builds) for write, before in zip(writes, replaced)]
+        recorded = [_record(db, write, before, txn_id, seen_at, at, builds) for write, before in zip(writes, replaced)]
         db.commit()
     except BaseException:
       _put_back(writes[:written], targets, sources, kept)
@@ -320,7 +321,8 @@ def _put_back(writes: list[Write], targets: list[Path], sources: list[Path],
       log.exception("could not put back %s in %s", write.path, write.project_id)
 
 
-def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, builds: bool) -> Landed:
+def _record(db, write: Write, before: str | None, txn_id: str, seen_at: datetime, at: datetime,
+            builds: bool) -> Landed:
   """The change row(s), any clash, and any settled note for one write (the
   caller commits)."""
   from app import edit_clashes
@@ -333,14 +335,14 @@ def _record(db, write: Write, before: str | None, txn_id: str, at: datetime, bui
     change = move_change = append_project_change(
       db, project_id=write.project_id, kind="path_moved", path=write.path, prior_path=write.moves_from,
       revision=before, txn_id=txn_id, actor_key=write.actor_key, display_name=write.display_name,
-      builds=builds, with_member_edits=write.with_member_edits,
+      builds=builds, with_member_edits=write.with_member_edits, seen_at=seen_at,
     )
   if not write.moves_from or new_revision != before:
     change = append_project_change(
       db, project_id=write.project_id, kind="path_deleted" if write.deletes else "file_saved", path=write.path,
       revision=new_revision, base_revision=before, opened_revision=write.opened_revision, txn_id=txn_id,
       actor_key=write.actor_key, display_name=write.display_name, builds=builds,
-      with_member_edits=write.with_member_edits,
+      with_member_edits=write.with_member_edits, seen_at=seen_at,
     )
   clash_id = None
   if write.clash is not None:

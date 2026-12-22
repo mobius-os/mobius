@@ -305,8 +305,8 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
     (frozenset({"GET"}), r"/api/agent-coordination/room"),
     (frozenset({"POST"}), r"/api/agent-coordination/messages"),
     (frozenset({"GET"}), r"/api/agent-coordination/messages/[^/]+"),
-    # Its own project's past, read-only, only as far back as sharing allows
-    # (``project_history``): an agent brings a file back by writing it again.
+    # Its own project's past, read-only: its own files, and only as far back
+    # as sharing allows (``project_history``).
     (frozenset({"GET"}), rf"/api/projects/{project}/history"),
     (frozenset({"GET"}), rf"/api/projects/{project}/versions/[0-9a-f]{{64}}"),
   ]
@@ -314,6 +314,8 @@ def room_routes(key: Any, chat: str) -> list[tuple[frozenset[str], str]]:
     return peers
   return [
     *peers,
+    # Bring a version of a file back, checked against what the file held.
+    (frozenset({"POST"}), rf"/api/projects/{project}/restore"),
     (frozenset({"GET"}), rf"/api/project-agent/{chat}/notes"),
     (frozenset({"POST"}), rf"/api/chats/{chat}/deletion-confirmation(/[^/]+/settle)?"),
   ]

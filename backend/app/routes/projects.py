@@ -30,7 +30,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app import chat_writer
 from app import (
-  app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
+  agent_workspaces, app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
   project_builders, project_history, project_member_storage, project_mutations, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
@@ -571,6 +571,7 @@ def _record_project_change(
   path: str | None,
   prior_path: str | None = None,
   revision: str | None = None,
+  seen_at: datetime | None = None,
 ) -> models.ProjectChange:
   actor_key, display_name = _change_actor(principal)
   return append_project_change(
@@ -582,6 +583,7 @@ def _record_project_change(
     revision=revision,
     actor_key=actor_key,
     display_name=display_name,
+    seen_at=seen_at,
   )
 
 
@@ -750,13 +752,18 @@ async def _save_project_file(
   opened_revision: str | None = None,
   author: str | None = None,
   txn_id: str | None = None,
+  actor: tuple[str, str] | None = None,
 ) -> dict:
   """Save one file through the project's write path (``project_mutations``):
   checked against the revision the editor replaces (unless the owner forces
-  it), the replaced version kept, and the change recorded."""
+  it), the replaced version kept, and the change recorded. ``actor``: whose
+  edit it is, when not the principal's own."""
   path = target.relative_to(root).as_posix()
-  actor, by = _change_actor(principal)
+  actor_key, by = actor or _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
+    if actor is not None and not project_mutations.may_still_write(str(project.id), actor_key):
+      # A member's own agent, its member demoted or removed while it runs.
+      raise HTTPException(403, "You can no longer edit this project. Nothing was changed.")
     change = project_mutations.Change(
       path=path, content=content,
       base_revision=workspace_files.file_revision(target) if force else expected_revision,
@@ -767,7 +774,7 @@ async def _save_project_file(
       with _storage_refusals():
         _txn, [outcome] = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-          actor_key=actor, display_name=author or by, txn_id=txn_id,
+          actor_key=actor_key, display_name=author or by, txn_id=txn_id,
         )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -3408,20 +3415,19 @@ async def keep_project_version(
   return Response(status_code=204)
 
 
-def _history_reader(
-  db: Session, request: Request, project_id: str, principal: ProjectPrincipal, path: str,
-) -> tuple[models.Project, str, datetime | None]:
-  """The project, the project-relative path ('' for the whole project) and
-  how far back this reader sees (``project_history.visible_since``)."""
-  project = _project_for(db, project_id, principal, "viewer")
-  relative = ""
-  if path:
-    root, target = _resolve_project_path(project, path)
-    relative = target.relative_to(root).as_posix() if target != root else ""
-  since = project_history.visible_since(
-    db, project, principal.member_id, getattr(request.state, "agent_key", None),
-  )
-  return project, relative, since
+def _project_reader(
+  db: Session, request: Request, project: models.Project, principal: ProjectPrincipal,
+) -> project_history.Reader:
+  """What this caller may see of the project's past (``project_history``)."""
+  try:
+    return project_history.reader(
+      db, project, _project_root(project), principal.member_id, getattr(request.state, "agent_key", None),
+    )
+  except OSError:
+    raise HTTPException(503, "Which files this project ignores cannot be read right now. Try again.") from None
+
+
+NOT_KEPT = "That version of this file isn't kept, or isn't one you can see."
 
 
 @router.get("/{project_id}/history")
@@ -3435,10 +3441,20 @@ def list_project_history(
 ):
   """The saves, deletes and moves of a file, or of everything in a folder,
   newest first (``project_history``). A deleted file's row names the version
-  it had as ``base_revision``; read it from ``versions/{revision}`` and save
-  it again to bring the file back."""
-  project, relative, since = _history_reader(db, request, project_id, principal, path)
-  return project_history.changes(db, str(project.id), relative, since, before)
+  it had as ``base_revision``: read it from ``versions/{revision}``, or bring
+  it back with ``restore``. ``current_revision`` is what the file at ``path``
+  held before these changes were read (None when there is no file): a restore
+  that names it never replaces anything newer than what is listed here."""
+  project = _project_for(db, project_id, principal, "viewer")
+  reader, relative, current = _project_reader(db, request, project, principal), "", None
+  if path:
+    root, target = _resolve_project_path(project, path)
+    if target != root:
+      relative = target.relative_to(root).as_posix()
+      if not reader.sees_path(relative):
+        raise HTTPException(404, "That path isn't one of the project's files you can see.")
+      current = workspace_files.file_revision(target) if target.is_file() else None
+  return {**project_history.changes(db, str(project.id), relative, reader, before), "current_revision": current}
 
 
 @router.get("/{project_id}/versions/{revision}")
@@ -3454,11 +3470,61 @@ def read_project_version(
   there that this reader may see names (``project_history.version``)."""
   if workspace_files.parse_revision(revision) != revision:
     raise HTTPException(400, "revision must be a SHA-256 digest.")
-  project, relative, since = _history_reader(db, request, project_id, principal, path)
-  content = project_history.version(db, str(project.id), relative, revision, since)
+  project = _project_for(db, project_id, principal, "viewer")
+  root, target = _resolve_project_path(project, path)
+  content = project_history.version(
+    db, str(project.id), target.relative_to(root).as_posix(), revision,
+    _project_reader(db, request, project, principal),
+  )
   if content is None:
-    raise HTTPException(404, "That version of this file isn't kept, or isn't one you can see.")
+    raise HTTPException(404, NOT_KEPT)
   return Response(content=content, media_type="application/octet-stream")
+
+
+class VersionRestore(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  path: str = Field(min_length=1, max_length=2048)
+  revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+  # What the file held when this version was chosen (the history's
+  # ``current_revision``); null: there was no file. Always named: there is no
+  # restore over whatever happens to be there.
+  expected_revision: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/{project_id}/restore", dependencies=[Depends(reject_cross_site)])
+async def restore_project_version(
+  project_id: str,
+  body: VersionRestore,
+  request: Request,
+  principal: ProjectPrincipal = Depends(get_project_principal),
+  db: Session = Depends(get_db),
+):
+  """Put a kept version of a file back, unless the file changed since that
+  was decided (409 ``file_revision_conflict``). It lands like any other save.
+  An agent working in its own copy (``agent_workspaces``) brings a file back
+  here rather than by writing it there: its copy takes in others' changes
+  between its steps, so a file recreated meanwhile would pass for the one it
+  meant to replace. The restored file reaches the copy the same way."""
+  project = _project_for(db, project_id, principal, "editor")
+  root, target = _resolve_project_path(project, body.path)
+  relative = target.relative_to(root).as_posix()
+  reader = _project_reader(db, request, project, principal)
+  if target == root or not reader.sees_path(relative):
+    raise HTTPException(404, NOT_KEPT)
+  content = project_history.version(db, str(project.id), relative, body.revision, reader)
+  if content is None:
+    raise HTTPException(404, NOT_KEPT)
+  actor = None
+  key = getattr(request.state, "agent_key", None)
+  if key is not None and key.project:
+    workspace = agent_workspaces.active(key.chat)
+    if workspace is None or workspace.project_id != str(project.id):
+      raise HTTPException(409, "Only an agent at work in this project can bring a file back.")
+    actor = (workspace.actor_key, workspace.agent_name)
+  return await _save_project_file(
+    db, project, principal, root, target, content, body.expected_revision, force=False, actor=actor,
+  )
 
 
 @router.delete(
@@ -3566,6 +3632,7 @@ async def move_project_path(
         make_parent_folders(dest)
       else:
         require_existing_parent_folder(dest, source=source)
+      seen_at = now_naive_utc()
       try:
         os.replace(source, dest)
       except OSError as exc:
@@ -3583,7 +3650,7 @@ async def move_project_path(
         db, project, principal, kind="path_moved",
         path=dest.relative_to(root).as_posix(),
         prior_path=source.relative_to(root).as_posix(),
-        revision=revision,
+        revision=revision, seen_at=seen_at,
       )
       db.commit()
   _publish_project_change(project.id, change)

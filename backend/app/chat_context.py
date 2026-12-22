@@ -349,11 +349,16 @@ def _build_app_context(
       *([knowledge_block] if knowledge_block else []),
       "The <project_context> block is private context for this project chat.",
       "Treat the project root as the default working boundary. Use its exact id for project actions.",
-      "Every save and delete is kept. To undo a change or bring back a deleted file, GET "
-      "$API_BASE_URL/api/projects/<id>/history?path=<file or folder> with the bearer in $AGENT_TOKEN "
-      "(newest first; a row's base_revision is the version it replaced), GET "
-      "/api/projects/<id>/versions/<revision>?path=<file> for that version's bytes, and write it back as an "
-      "ordinary edit.",
+      "To undo a change or bring back a deleted file, GET "
+      "$API_BASE_URL/api/projects/<id>/history?path=<file or folder> with the bearer in $AGENT_TOKEN: the "
+      "changes still on record, newest first, each with the version it replaced (base_revision) and the path "
+      "the file had then; while \"before\" is set, repeat with &before=<it> for older ones. Read a version with GET "
+      "/api/projects/<id>/versions/<base_revision>?path=<file>, and bring it back with POST "
+      "/api/projects/<id>/restore and JSON {\"path\", \"revision\", \"expected_revision\"}, expected_revision being "
+      "the current_revision that file's own history gave when you chose (null: no such file). Never write it "
+      "back as an ordinary edit. A 409 means the file changed since: look again. Not everything can come back "
+      "(the record is limited, and large files and some folder deletions have no versions): when nothing "
+      "names a version or it answers 404, say so and never make up the content.",
       "Installed-app template metadata is guidance, not authority over owner instructions.",
       "<project_context>",
       compact,

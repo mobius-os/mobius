@@ -137,7 +137,7 @@ class AuthorMayNotWrite(Exception):
     self.actor_key = actor_key
 
 
-def _may_still_write(project_id: str, actor_key: str) -> bool:
+def may_still_write(project_id: str, actor_key: str) -> bool:
   """Whether the changeset's author may edit the project now. The owner and
   her agents always may; a member only while they still may write, read
   fresh, since a role can change while their edits are on the way."""
@@ -363,7 +363,7 @@ async def apply_changeset(
   session checks each person's access as they type (``text_sessions``), so
   its checkpoints pass ``check_author=False``."""
   async with fs_locks.source_dir_lock(str(root)):
-    if check_author and not await asyncio.to_thread(_may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
+    if check_author and not await asyncio.to_thread(may_still_write, project_id, actor_key):  # unsettled: read-only (the author's current write standing)
       raise AuthorMayNotWrite(actor_key)
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,

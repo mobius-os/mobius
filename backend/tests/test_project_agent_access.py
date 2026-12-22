@@ -164,10 +164,13 @@ def _pkey(role, *tools):
     (_pkey("read", "ask"), "POST", "/api/chats/c/input-requests", True),
     (_pkey("read", "ask"), "POST", "/api/chats/other/input-requests", False),
     (_pkey("edit", "web", "notify", "ask"), "GET", "/api/apps/", False),
-    # Its own project's past, read-only (project_history).
+    # Its own project's past (project_history); an Edit agent brings a version back.
     (_pkey("read"), "GET", "/api/projects/p1/history", True),
     (_pkey("edit"), "GET", "/api/projects/p1/versions/" + "a" * 64, True),
     (_pkey("edit"), "PUT", "/api/projects/p1/versions/" + "a" * 64, False),
+    (_pkey("edit"), "POST", "/api/projects/p1/restore", True),
+    (_pkey("read"), "POST", "/api/projects/p1/restore", False),
+    (_pkey("edit"), "POST", "/api/projects/p2/restore", False),
     (_pkey("edit"), "GET", "/api/projects/p2/history", False),
     (_pkey("edit"), "GET", "/api/projects/p2/versions/" + "a" * 64, False),
   ],
@@ -989,3 +992,106 @@ def test_the_agent_in_a_members_own_chat_sees_only_what_that_member_can(client, 
   listed = client.get(f"/api/projects/{pid}/history", headers={"Authorization": f"Bearer {key}"})
   assert listed.status_code == 200, listed.text
   assert "early.txt" not in [row["path"] for row in listed.json()["changes"]]
+
+
+def _save(client, headers, pid, path, content, expected=None):
+  saved = client.put(f"/api/projects/{pid}/file?path={path}", headers=headers, json={"content": content, "expected_revision": expected})
+  assert saved.status_code == 200, saved.text
+  return saved.json()["revision"]
+
+
+def test_a_confined_agents_past_holds_only_the_files_its_copy_would(client, auth, db):
+  """Credentials and ignored files never enter the agent's copy, so neither
+  their changes nor their versions reach it through the past, on either side
+  of a move."""
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, ".gitignore", "private/\n*.log\n")
+  hidden = {
+    path: _save(client, auth, pid, path, f"secret in {path}")
+    for path in ("server.pem", "private/plan.txt", "run.log", "exposed.pem")
+  }
+  shown = _save(client, auth, pid, "notes.txt", "for everyone")
+  for source, dest in (("exposed.pem", "exposed.txt"), ("private", "public")):
+    moved = client.post(f"/api/projects/{pid}/move", headers=auth, json={"from_path": source, "to_path": dest})
+    assert moved.status_code == 200, moved.text
+  # One changeset that moves a file out and edits it: the edit's row is at a
+  # name the copy has, what it replaced was not.
+  changed = client.post(f"/api/projects/{pid}/changeset", headers=auth, json={"txn_id": "move-and-edit", "changes": [{
+    "path": "run.txt", "from_path": "run.log", "content": "bm93IHB1YmxpYw==", "base_revision": hidden["run.log"],
+  }]})
+  assert changed.status_code == 200, changed.text
+
+  key, _chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  bearer = {"Authorization": f"Bearer {key}"}
+  listed = client.get(f"/api/projects/{pid}/history", headers=bearer).json()
+  assert {row["path"] for row in listed["changes"]} == {".gitignore", "notes.txt", "run.txt"}
+  assert not any(revision in str(listed) for revision in hidden.values())
+  for path in (*hidden, "run.txt", "exposed.txt", "public/plan.txt"):
+    for revision in hidden.values():
+      read = client.get(f"/api/projects/{pid}/versions/{revision}", headers=bearer, params={"path": path})
+      assert read.status_code == 404, (path, read.text)
+  assert client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": "server.pem"}).status_code == 404
+  assert client.get(f"/api/projects/{pid}/versions/{shown}", headers=bearer, params={"path": "notes.txt"}).status_code == 200
+  # The owner still sees all of it.
+  assert client.get(f"/api/projects/{pid}/versions/{hidden['server.pem']}", headers=auth, params={"path": "server.pem"}).status_code == 200
+
+
+def test_an_agents_restore_never_replaces_a_file_recreated_since_it_looked(client, auth, db, monkeypatch):
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  wanted = _save(client, auth, pid, "plan.md", "the plan\n")
+  assert client.delete(f"/api/projects/{pid}/file?path=plan.md", headers=auth).status_code in (200, 204)
+  key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  bearer = {"Authorization": f"Bearer {key}"}
+
+  def restore(expected):
+    return client.post(f"/api/projects/{pid}/restore", headers=bearer, json={
+      "path": "plan.md", "revision": wanted, "expected_revision": expected,
+    })
+
+  def now():
+    return client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"]
+
+  assert restore(None).status_code == 409  # no agent at work in this chat
+  workspace = asyncio.run(agent_workspaces.prepare(chat.id))
+  monkeypatch.setitem(agent_workspaces._active, chat.id, workspace)
+  chosen = client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": "plan.md"}).json()
+  # Someone makes the file again, and the agent's copy takes it in between
+  # two of its steps, as it does.
+  newer = _save(client, auth, pid, "plan.md", "a new plan\n")
+  asyncio.run(agent_workspaces.step(workspace))
+  assert (workspace.folder / "plan.md").read_text() == "a new plan\n"
+  assert restore(chosen["current_revision"]).status_code == 409
+  assert now() == "a new plan\n"
+
+  # Having seen it, the agent may replace it; its copy takes the result in,
+  # and the change is the agent's.
+  assert restore(newer).status_code == 200
+  asyncio.run(agent_workspaces.step(workspace))
+  assert now() == "the plan\n" and (workspace.folder / "plan.md").read_text() == "the plan\n"
+  db.expire_all()
+  last = db.query(models.ProjectChange).filter_by(project_id=pid).order_by(models.ProjectChange.id.desc()).first()
+  assert last.actor_key == f"agent:{chat.id}"
+
+
+def test_a_removed_members_agent_cannot_restore(client, auth, db, monkeypatch):
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "a.txt", "one\n")
+  second = _save(client, auth, pid, "a.txt", "two\n", first)
+  key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  workspace = asyncio.run(agent_workspaces.prepare(chat.id))
+  member = db.query(models.ProjectMember).filter_by(project_id=pid).first()
+  workspace.author_key = f"member:{member.id}"
+  member.role = "viewer"
+  db.commit()
+  monkeypatch.setitem(agent_workspaces._active, chat.id, workspace)
+  refused = client.post(f"/api/projects/{pid}/restore", headers={"Authorization": f"Bearer {key}"}, json={
+    "path": "a.txt", "revision": first, "expected_revision": second,
+  })
+  assert refused.status_code == 403, refused.text

@@ -184,3 +184,126 @@ def test_a_member_brings_back_a_file_from_before_they_joined_that_was_deleted_si
   kept = _version(client, guest, pid, deleted["base_revision"], "readme.md")
   assert kept.status_code == 200 and kept.content == b"written before Sam joined\n"
   _saved(client, guest, pid, "readme.md", kept.text)
+
+
+def _move(client, headers, project_id, source, dest):
+  response = client.post(
+    f"/api/projects/{project_id}/move", headers=headers, json={"from_path": source, "to_path": dest},
+  )
+  assert response.status_code == 200, response.text
+
+
+def _restore(client, headers, project_id, path, revision, expected):
+  return client.post(f"/api/projects/{project_id}/restore", headers=headers, json={
+    "path": path, "revision": revision, "expected_revision": expected,
+  })
+
+
+def test_a_version_gone_before_a_member_joined_stays_hidden_when_its_change_lands_after(client, auth, db, monkeypatch):
+  """The write path changes the disk before it records the change, and
+  someone can join in between: the version it replaced was gone by then."""
+  from app import project_writes
+  from app.database import SessionLocal
+  from app.timeutil import now_naive_utc
+  project = _project(client, auth)
+  pid = project["id"]
+  gone = _saved(client, auth, pid, "key.txt", "replaced before Sam joined\n")
+  removed = _saved(client, auth, pid, "note.txt", "deleted before Sam joined\n")
+  _age_changes(db, pid)
+  guest = _join(client, auth, pid)
+  record = project_writes._record
+
+  def join_first(*args, **kwargs):
+    with SessionLocal() as other:
+      other.query(models.ProjectMember).filter_by(project_id=pid).update({"joined_at": now_naive_utc()})
+      other.commit()
+    return record(*args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "_record", join_first)
+  _saved(client, auth, pid, "key.txt", "new\n", expected=gone)
+  _delete(client, auth, pid, "note.txt")
+  monkeypatch.setattr(project_writes, "_record", record)
+
+  assert gone not in str(_history(client, guest, pid)) and removed not in str(_history(client, guest, pid))
+  assert _version(client, guest, pid, gone, "key.txt").status_code == 404
+  assert _version(client, guest, pid, removed, "note.txt").status_code == 404
+  assert _restore(client, guest, pid, "note.txt", removed, None).status_code == 404
+  assert _version(client, auth, pid, gone, "key.txt").status_code == 200
+
+
+def test_a_folders_history_tells_names_apart_by_case(client, auth):
+  project = _project(client, auth)
+  pid = project["id"]
+  _saved(client, auth, pid, "Guide/a.txt", "upper\n")
+  _saved(client, auth, pid, "guide/b.txt", "lower\n")
+  _saved(client, auth, pid, "guide/c.txt", "moved out\n")
+  _move(client, auth, pid, "guide/c.txt", "elsewhere.txt")
+  assert {row["path"] for row in _history(client, auth, pid, "Guide")["changes"]} == {"Guide/a.txt"}
+  assert {row["path"] for row in _history(client, auth, pid, "guide")["changes"]} == {
+    "guide/b.txt", "guide/c.txt", "elsewhere.txt",
+  }
+
+
+def test_a_file_keeps_its_past_when_its_folder_is_renamed(client, auth):
+  project = _project(client, auth)
+  pid = project["id"]
+  first = _saved(client, auth, pid, "guide/a.txt", "one\n")
+  second = _saved(client, auth, pid, "guide/a.txt", "two\n", expected=first)
+  _saved(client, auth, pid, "guide/other.txt", "not this file\n")
+  _move(client, auth, pid, "guide", "manual")
+  _move(client, auth, pid, "manual", "handbook")
+  third = _saved(client, auth, pid, "handbook/a.txt", "three\n", expected=second)
+
+  rows = _history(client, auth, pid, "handbook/a.txt")["changes"]
+  assert [(row["kind"], row["path"]) for row in rows] == [
+    ("file_saved", "handbook/a.txt"), ("path_moved", "handbook"), ("path_moved", "manual"),
+    ("file_saved", "guide/a.txt"), ("file_saved", "guide/a.txt"),
+  ]
+  assert _version(client, auth, pid, first, "handbook/a.txt").content == b"one\n"
+  # Its old name says where the file went.
+  assert _history(client, auth, pid, "guide/a.txt")["changes"][0]["path"] == "manual"
+  assert _restore(client, auth, pid, "handbook/a.txt", first, third).status_code == 200
+
+
+def test_a_past_stops_where_an_older_name_was_another_files(client, auth):
+  project = _project(client, auth)
+  pid = project["id"]
+  other = _saved(client, auth, pid, "guide/a.txt", "an unrelated file\n")
+  _delete(client, auth, pid, "guide/a.txt")
+  mine = _saved(client, auth, pid, "guide/a.txt", "the file that moved\n")
+  _move(client, auth, pid, "guide", "manual")
+  after = _saved(client, auth, pid, "guide/a.txt", "a later file at the old name\n")
+
+  named = str(_history(client, auth, pid, "manual/a.txt"))
+  assert mine in named and other not in named and after not in named
+  assert _version(client, auth, pid, other, "manual/a.txt").status_code == 404
+  assert _version(client, auth, pid, after, "manual/a.txt").status_code == 404
+  assert _version(client, auth, pid, other, "guide/a.txt").status_code == 200
+
+
+def test_a_restore_lands_only_over_what_was_there_when_it_was_chosen(client, auth):
+  project = _project(client, auth)
+  pid = project["id"]
+  wanted = _saved(client, auth, pid, "plan.md", "the plan\n")
+  _delete(client, auth, pid, "plan.md")
+  chosen = _history(client, auth, pid, "plan.md")
+  assert chosen["current_revision"] is None
+  newer = _saved(client, auth, pid, "plan.md", "someone else's new plan\n")
+
+  assert _restore(client, auth, pid, "plan.md", wanted, chosen["current_revision"]).status_code == 409
+  assert _history(client, auth, pid, "plan.md")["current_revision"] == newer
+  back = _restore(client, auth, pid, "plan.md", wanted, newer)
+  assert back.status_code == 200 and back.json()["revision"] == wanted
+  # What must be there is always named.
+  assert client.post(f"/api/projects/{pid}/restore", headers=auth, json={"path": "plan.md", "revision": wanted}).status_code == 422
+
+
+def test_restoring_needs_edit_access(client, auth, db):
+  project = _project(client, auth)
+  pid = project["id"]
+  guest = _join(client, auth, pid)
+  first = _saved(client, auth, pid, "a.txt", "one\n")
+  second = _saved(client, auth, pid, "a.txt", "two\n", expected=first)
+  db.query(models.ProjectMember).filter_by(project_id=pid).update({"role": "viewer"})
+  db.commit()
+  assert _restore(client, guest, pid, "a.txt", first, second).status_code == 403
