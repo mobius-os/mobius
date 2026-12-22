@@ -26,6 +26,7 @@ const vite = await createSsrRenderServer({
 })
 after(() => vite.close())
 const { AnsweredBlock, AsideTrace } = await vite.ssrLoadModule('/src/components/ChatView/OwnerRequestsPanel.jsx')
+const { isAnswerRecord, recordedSettlementIds } = await vite.ssrLoadModule('/src/components/ChatView/ownerRequests.js')
 const { default: ToolBlock } = await vite.ssrLoadModule('/src/components/ChatView/ToolBlock.jsx')
 const { ownerInputAsked, toolCallLabel } = await vite.ssrLoadModule('/src/components/ChatView/toolActivityLabel.js')
 const { toolGroupPastSummary } = await vite.ssrLoadModule('/src/components/ChatView/groupBlocks.js')
@@ -94,6 +95,24 @@ test('a record saved before answers kept their request shows its picks and text 
   // foot with a lone "Submitted" under one reply.
   assert.match(html, /owner-requests--record-bare/)
   assert.doesNotMatch(html, /owner-requests__foot|Submitted/)
+})
+
+test('an approval the owner gave in a message they typed shows its action and their words, never a tapped card', () => {
+  // The record the server writes (owner_input_requests.stage_owner_message_record).
+  const record = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'owner_message_approval',
+    cid: 'owner-message-approval:r-1', content: '', owner_answers: [
+      { key: 'pr-status-abc', kind: 'approval', prompt: 'Merge example/project#7 at aaaaaaa',
+        selected: ['Approved in your message'], text: '\u201cYes, merge it once the review is all clear.\u201d' },
+    ] }
+  assert.equal(isAnswerRecord(record), true)
+  assert.deepEqual(recordedSettlementIds([record]), [], 'it settles no request the block draws')
+  const html = renderToStaticMarkup(createElement(AnsweredBlock, { answers: record.owner_answers }))
+  assert.match(html, /Merge example\/project#7 at aaaaaaa/)
+  assert.match(html, /Approved in your message/)
+  assert.match(html, /\u201cYes, merge it once the review is all clear\.\u201d<\/textarea>/)
+  assert.equal((html.match(/aria-checked="true"/g) || []).length, 1)
+  assert.match(html, /owner-requests--record-bare/)
+  assert.doesNotMatch(html, /owner-requests__foot|Submitted|You answered/)
 })
 
 test('an answer another participant gave is not credited to the owner', () => {

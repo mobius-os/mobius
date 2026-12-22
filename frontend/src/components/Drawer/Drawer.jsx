@@ -1309,7 +1309,7 @@ export default function Drawer({
                         <span className="drawer__date-toggle-text">
                           {item.label}
                           <ChevronDown
-                            className={`drawer__apps-card-chevron${item.collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+                            className="drawer__date-chevron"
                             width={14}
                             height={14}
                             aria-hidden="true"
