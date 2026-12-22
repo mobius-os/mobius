@@ -6372,17 +6372,19 @@ def _build_available_skills_block(data_dir: str | Path) -> str:
 
 def _build_provider_skills_block(
   data_dir: str | Path,
-  provider_name: str,
   *,
   codex_native_ready: bool = False,
 ) -> str:
   """Use one skill inventory: Codex native discovery, or Möbius's block.
 
+  Native discovery belongs to the Codex engine, not to OpenAI's models: a
+  Möbius or app-provided model running on it gets the same list.
+
   Suppress Möbius's block only after the Codex cache proved it represents every
   shared skill. A partial or failed sync retains the bounded fallback instead
   of silently making the skipped entries undiscoverable.
   """
-  if provider_name == "Codex" and codex_native_ready:
+  if codex_native_ready:
     return ""
   return _build_available_skills_block(data_dir)
 
@@ -6675,7 +6677,7 @@ async def _run_chat_impl_with_db(
   # Sync before reading the chat row: the read-to-snapshot-commit span below
   # must stay await-free so a concurrent picker PATCH cannot be overwritten.
   codex_native_skills_ready = False
-  if provider.name == "Codex":
+  if provider_runtime_kind(provider) == "codex_sdk":
     try:
       from app.codex_skills import codex_native_skills_ready as _skills_ready
       from app.providers import skills_enabled as _skills_enabled
@@ -6818,7 +6820,6 @@ async def _run_chat_impl_with_db(
     vp_line = f"\nViewport: {vp_w}x{vp_h}" if vp_w and vp_h else ""
     skills_block = _build_provider_skills_block(
       settings.data_dir,
-      provider.name,
       codex_native_ready=codex_native_skills_ready,
     )
     if ctx or provider_line or tz_line or vp_line or skills_block:

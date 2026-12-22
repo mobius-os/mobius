@@ -248,7 +248,7 @@ class ProjectRoom(Room):
   def control_tools(self) -> tuple[str, ...]:
     from app.platform_tools import PEER_TOOL_NAMES
     # Every agent in the project knows the others and leaves them notes.
-    tools = (*super().control_tools, *PEER_TOOL_NAMES)
+    tools = tuple(dict.fromkeys((*super().control_tools, *PEER_TOOL_NAMES)))
     if self.role.spec.data == "write":
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
