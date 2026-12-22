@@ -30,12 +30,22 @@ export function createSsrRenderServer({
     // The SDK UI package uses extensionless internal ESM imports that native
     // Node resolution cannot load, so server rendering bundles it.
     ssr: { noExternal: ['@openai/apps-sdk-ui', ...noExternal] },
-    // Server rendering never uses the browser dependency pre-bundle. Left on,
-    // every server wrote it into the one shared node_modules/.vite cache and
-    // rebuilt it whenever the previous test's configuration differed, roughly
-    // doubling the process to about 1 GB. `noDiscovery` without an `include`
-    // list is Vite's documented switch for turning the optimizer off.
-    optimizeDeps: { noDiscovery: true },
-    plugins,
+    plugins: [...plugins, withoutDepOptimizer],
   })
+}
+
+// Server rendering never uses the browser dependency pre-bundle. Left on,
+// every server wrote it into the one cache directory that parallel test files
+// share, rebuilt it whenever the previous test's configuration differed, and
+// two files committing at once crashed one with ENOTEMPTY on the rename into
+// `deps`. Vite turns the optimizer off only for `noDiscovery` with an empty
+// `include`, and @vitejs/plugin-react adds its runtimes to `include` from its
+// own config hook. Inline config cannot empty a list (Vite concatenates
+// arrays when merging), so this hook runs after the others and replaces it.
+const withoutDepOptimizer = {
+  name: 'ssr-test-without-dep-optimizer',
+  enforce: 'post',
+  config(config) {
+    config.optimizeDeps = { ...config.optimizeDeps, noDiscovery: true, include: [] }
+  },
 }

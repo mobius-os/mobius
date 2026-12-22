@@ -1931,6 +1931,18 @@ function defaultDocumentMerge(base, mine, theirs, identity = defaultIdentity) {
 	}
 	return reconcileIdentity(mine, merged, identity);
 }
+function reportDocumentError(onError, error, info) {
+	if (typeof onError !== "function") return;
+	const logObserverFailure = (failure) => {
+		console.error("mobius: useDocument onError callback failed", failure);
+	};
+	try {
+		const result = onError(error, info);
+		if (result && typeof result.then === "function") Promise.resolve(result).catch(logObserverFailure);
+	} catch (failure) {
+		logObserverFailure(failure);
+	}
+}
 function createUseDocument(storage, reactProvider = null) {
 	return function useDocument(path, opts = {}) {
 		const React = reactProvider || (typeof window !== "undefined" ? window.React : null);
@@ -1991,7 +2003,7 @@ function createUseDocument(storage, reactProvider = null) {
 					status: "error",
 					lastError: e
 				} : previous);
-				if (typeof onError === "function") onError(e, {
+				reportDocumentError(onError, e, {
 					path,
 					phase: "refresh"
 				});
@@ -2078,21 +2090,23 @@ function createUseDocument(storage, reactProvider = null) {
 							attempt += 1;
 							continue;
 						}
-						setState((previous) => previous.controller === controller ? {
-							controller,
-							value: controller.value,
-							status: "error",
-							lastError: e
-						} : previous);
-						if (typeof onError === "function") onError(e, {
-							path,
-							phase: "update"
-						});
 						throw e;
 					}
 				}
 			};
-			const next = controller.chain.then(run, run);
+			const next = controller.chain.then(run, run).catch((e) => {
+				setState((previous) => previous.controller === controller ? {
+					controller,
+					value: controller.value,
+					status: "error",
+					lastError: e
+				} : previous);
+				reportDocumentError(onError, e, {
+					path,
+					phase: "update"
+				});
+				throw e;
+			});
 			controller.chain = next.then(() => {}, () => {});
 			return next;
 		}, [
