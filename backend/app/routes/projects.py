@@ -14,7 +14,6 @@ import secrets
 import shutil
 import sqlite3
 import time
-import unicodedata
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -33,7 +32,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -700,41 +699,6 @@ def _resolve_project_path(project: models.Project, path: str) -> tuple[Path, Pat
 
 
 
-# Joiners are part of how some scripts and emoji are written; every other
-# format character (direction marks, zero-width spaces) only hides.
-_NAME_JOINERS = frozenset({"\u200c", "\u200d"})
-
-
-def _require_new_names(root: Path, target: Path, *, renaming: Path | None = None) -> None:
-  """Refuse a name this would create (each part of ``target`` not there yet)
-  that holds line breaks, tabs or invisible characters, or that reads the
-  same as a name already beside it (the same letters in another Unicode
-  form: two "é.md" that only a computer tells apart). Names already in the
-  project stay usable whatever they hold. ``renaming``: the path a move
-  takes this name from, which it may read the same as."""
-  cursor = root
-  for part in target.relative_to(root).parts:
-    parent, cursor = cursor, cursor / part
-    if cursor.exists() or cursor.is_symlink():
-      continue
-    if any(
-      unicodedata.category(ch) == "Cc" or (unicodedata.category(ch) == "Cf" and ch not in _NAME_JOINERS)
-      for ch in part
-    ):
-      raise HTTPException(400, "Names can’t contain line breaks, tabs or invisible characters.")
-    if not parent.is_dir():
-      return
-    same = unicodedata.normalize("NFC", part)
-    try:
-      siblings = os.listdir(parent)
-    except OSError:
-      return
-    for sibling in siblings:
-      if sibling != part and parent / sibling != renaming and unicodedata.normalize("NFC", sibling) == same:
-        raise HTTPException(409, f"“{sibling}” is already here, written the same way. Open it, or choose another name.")
-    return
-
-
 def _require_file_path(path: str) -> None:
   """A file's path names a file: one ending in / would make a file of what
   reads as a folder."""
@@ -810,7 +774,7 @@ async def _save_project_file(
       with _storage_refusals():
         _txn, [outcome] = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-          actor_key=actor, display_name=author or by, txn_id=txn_id,
+          actor_key=actor, display_name=author or by, txn_id=txn_id, check_names=True,
         )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -2545,9 +2509,9 @@ async def create_project_folder(
   root, target = _resolve_project_path(project, body.path)
   if target == root:
     raise HTTPException(400, "The project root already exists.")
-  _require_new_names(root, target)
   async with fs_locks.source_dir_lock(str(root)):
     require_parent_folders(target)
+    project_names.require_new_names(root, [(target.relative_to(root).as_posix(), None)])
     try:
       target.mkdir(parents=True, exist_ok=False)
     except FileExistsError as exc:
@@ -3251,7 +3215,6 @@ async def write_project_file(
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
-  _require_new_names(root, target)
   _require_save_precondition(
     principal, force, "expected_revision" in body.model_fields_set,
     target.relative_to(root).as_posix(),
@@ -3282,7 +3245,6 @@ async def write_project_file_bytes(
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
-  _require_new_names(root, target)
   named, expected_revision = workspace_files.revision_precondition(request)
   _require_save_precondition(
     principal, force, named, target.relative_to(root).as_posix(),
@@ -3372,8 +3334,6 @@ async def apply_project_changeset(
     _root, target = _resolve_project_path(project, entry.path)
     if target == root:
       raise HTTPException(400, "A project root is not a file.")
-    if entry.content is not None:
-      _require_new_names(root, target)
     content = None
     if entry.content is not None:
       try:
@@ -3405,6 +3365,7 @@ async def apply_project_changeset(
       txn_id, outcomes = await project_mutations.apply_changeset(
         project_id=str(project.id), root=root, changes=changes, actor_key=actor,
         display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+        check_names=True,
       )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
@@ -3551,15 +3512,16 @@ async def move_project_path(
     raise HTTPException(400, "Cannot move a path into itself or a descendant.")
   if _within_artifacts(root, source) or _within_artifacts(root, dest):
     raise HTTPException(409, "The artifacts area is managed by builds.")
-  if source.is_file():
-    _require_file_path(body.to_path)
-  _require_new_names(root, dest, renaming=source)
   async with fs_locks.source_dir_lock(str(root)):
     require_same_source(source, body.expect_source)
     if not source.exists():
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
+    if source.is_file():
+      _require_file_path(body.to_path)
+    from_path = source.relative_to(root).as_posix()
+    project_names.require_new_names(root, [(dest.relative_to(root).as_posix(), from_path)], frees=[from_path])
     with _storage_refusals(), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):

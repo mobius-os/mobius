@@ -1,9 +1,10 @@
-"""The names a project's files and folders may be given (``routes/projects``):
+"""The names a project's files and folders may be given (``project_names``):
 nothing hidden in them, none that reads the same as one beside it, and no
 file made of what reads as a folder."""
 
 from __future__ import annotations
 
+import base64
 import unicodedata
 
 import pytest
@@ -55,7 +56,8 @@ def test_a_name_that_reads_the_same_as_one_beside_it_is_refused(client, auth, db
   assert _write(client, auth, project, NFC).status_code == 200
   refused = _write(client, auth, project, NFD)
   assert refused.status_code == 409
-  assert NFC in refused.json()["detail"]
+  assert refused.json()["detail"]["code"] == "name_reads_the_same"
+  assert NFC in refused.json()["detail"]["message"]
   assert client.post(f"/api/projects/{project}/folder", headers=auth, json={"path": NFD}).status_code == 409
   # In another folder it's a different file.
   assert _write(client, auth, project, f"other/{NFD}").status_code == 200
@@ -87,3 +89,132 @@ def test_a_file_path_ending_in_a_slash_is_refused_not_made_a_file(client, auth, 
   assert not (_root(db, project) / "drafts").exists()
   assert client.post(f"/api/projects/{project}/folder", headers=auth, json={"path": "drafts/"}).status_code == 200
   assert (_root(db, project) / "drafts").is_dir()
+
+
+HIDDEN = "odd\u200bname.md"
+
+
+def _b64(text):
+  return base64.b64encode(text.encode()).decode()
+
+
+def _changeset(client, auth, project, *changes, txn="txn-names-1"):
+  return client.post(f"/api/projects/{project}/changeset", headers=auth, json={"txn_id": txn, "changes": [
+    {**change, **({"content": _b64(change["content"])} if change.get("content") is not None else {})}
+    for change in changes
+  ]})
+
+
+def _move(client, auth, project, source, dest, **more):
+  return client.post(f"/api/projects/{project}/move", headers=auth, json={"from_path": source, "to_path": dest, **more})
+
+
+def test_every_folder_a_path_would_make_is_checked(client, auth, db):
+  project = _project(client, auth)
+  root = _root(db, project)
+  assert _write(client, auth, project, "plain.md").status_code == 200
+  deep = "new/bad\u200bfolder/file.md"
+  assert _write(client, auth, project, deep).status_code == 400
+  assert _write(client, auth, project, f"new/sub/{HIDDEN}").status_code == 400
+  assert client.put(f"/api/projects/{project}/file-bytes", headers={**auth, "If-None-Match": "*"},
+                    params={"path": deep}, content=b"x").status_code == 400
+  assert client.post(f"/api/projects/{project}/folder", headers=auth, json={"path": "new/bad\u200bfolder"}).status_code == 400
+  assert _move(client, auth, project, "plain.md", deep, create_parents=True).status_code == 400
+  assert _changeset(client, auth, project, {"path": deep, "content": "x"}).status_code == 400
+  assert not (root / "new").exists()
+  assert (root / "plain.md").exists()
+
+
+def test_a_changeset_cannot_bring_two_names_that_read_the_same(client, auth, db):
+  project = _project(client, auth)
+  root = _root(db, project)
+  both = _changeset(client, auth, project, {"path": NFC, "content": "a"}, {"path": NFD, "content": "b"})
+  assert both.status_code == 409
+  folders = _changeset(
+    client, auth, project,
+    {"path": f"{NFC}/one.md", "content": "a"}, {"path": f"{NFD}/two.md", "content": "b"},
+  )
+  assert folders.status_code == 409
+  assert not (root / NFC).exists() and not (root / NFD).exists()
+
+
+def test_a_write_waiting_its_turn_sees_the_name_made_meanwhile(client, auth, db):
+  """The name is checked once the write has the project's lock, not before."""
+  from app import fs_locks
+  project = _project(client, auth)
+  root = _root(db, project)
+  real = fs_locks.source_dir_lock
+
+  class Taken:
+    """The lock's last holder made the other spelling just before letting go."""
+    def __init__(self, key):
+      self.lock = real(key)
+
+    async def __aenter__(self):
+      await self.lock.__aenter__()
+      (root / NFC).write_text("theirs\n")
+
+    async def __aexit__(self, *exc):
+      return await self.lock.__aexit__(*exc)
+
+  with pytest.MonkeyPatch.context() as patch:
+    patch.setattr(fs_locks, "source_dir_lock", Taken)
+    assert _write(client, auth, project, NFD).status_code == 409
+    assert client.post(f"/api/projects/{project}/folder", headers=auth, json={"path": NFD}).status_code == 409
+    assert _changeset(client, auth, project, {"path": NFD, "content": "x"}).status_code == 409
+  assert not (root / NFD).exists()
+
+
+def test_a_changeset_can_rename_a_file_to_its_plain_form_and_later_edits_follow(client, auth, db):
+  project = _project(client, auth)
+  root = _root(db, project)
+  assert _write(client, auth, project, NFD, "old\n").status_code == 200
+  base = client.get(f"/api/projects/{project}/file", headers=auth, params={"path": NFD}).json()["revision"]
+  renamed = _changeset(client, auth, project, {
+    "path": NFC, "from_path": NFD, "content": "old\n", "base_revision": base,
+  })
+  assert renamed.status_code == 200, renamed.text
+  assert not (root / NFD).exists()
+  # An edit made on the old spelling goes to the file where it is now.
+  edited = _changeset(client, auth, project, {"path": NFD, "content": "new\n", "base_revision": base}, txn="txn-names-2")
+  assert edited.status_code == 200, edited.text
+  assert edited.json()["outcomes"][0]["path"] == NFC
+  assert (root / NFC).read_text() == "new\n"
+  assert not (root / NFD).exists()
+  # A removal and a new file, as Git describes the same rename.
+  now = client.get(f"/api/projects/{project}/file", headers=auth, params={"path": NFC}).json()["revision"]
+  back = _changeset(client, auth, project, {"path": NFC, "content": None, "base_revision": now},
+                    {"path": NFD, "content": "new\n"}, txn="txn-names-3")
+  assert back.status_code == 200, back.text
+  assert (root / NFD).exists() and not (root / NFC).exists()
+
+
+def test_a_removal_that_does_not_happen_frees_no_name(client, auth, db):
+  project = _project(client, auth)
+  root = _root(db, project)
+  assert _write(client, auth, project, NFC, "theirs\n").status_code == 200
+  kept = _changeset(client, auth, project, {"path": NFC, "content": None, "base_revision": "0" * 64},
+                    {"path": NFD, "content": "mine\n"})
+  assert kept.status_code == 409
+  assert (root / NFC).read_text() == "theirs\n"
+
+
+def test_moving_without_renaming_keeps_a_name_as_it_is(client, auth, db):
+  project = _project(client, auth)
+  root = _root(db, project)
+  (root / HIDDEN).write_text("old\n")
+  (root / "odd\tfolder").mkdir()
+  assert _move(client, auth, project, HIDDEN, f"notes/{HIDDEN}", create_parents=True).status_code == 200
+  assert _move(client, auth, project, "odd\tfolder", "notes/odd\tfolder").status_code == 200
+  assert (root / "notes" / HIDDEN).read_text() == "old\n"
+  revision = client.get(f"/api/projects/{project}/file", headers=auth, params={"path": f"notes/{HIDDEN}"}).json()["revision"]
+  back = _changeset(client, auth, project, {
+    "path": HIDDEN, "from_path": f"notes/{HIDDEN}", "content": "old\n", "base_revision": revision,
+  })
+  assert back.status_code == 200, back.text
+  # A new folder on the way, a new hidden name, or a look-alike there still counts.
+  assert _move(client, auth, project, HIDDEN, f"bad\u200b/{HIDDEN}", create_parents=True).status_code == 400
+  assert _move(client, auth, project, HIDDEN, "other\u200bname.md").status_code == 400
+  (root / NFD).write_text("a\n")
+  (root / "notes" / NFC).write_text("b\n")
+  assert _move(client, auth, project, NFD, f"notes/{NFD}").status_code == 409
