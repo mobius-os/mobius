@@ -175,8 +175,7 @@
 .project-nav:not(.project-nav--overlay) .project-finder-side .project-finder__tool { width: 32px; height: 32px; min-width: 32px; min-height: 32px; }
 
 /* Changes, one level in: every row on the same edges as the tree's. */
-.project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; max-height: none; padding: 0 0 12px; }
-.project-finder__changes-view .project-change-diff { flex: none; }
+.project-finder__changes-view .project-finder__change-list { display: flex; flex-direction: column; max-height: none; padding: 0; }
 /* My chats / Shared chats: the Möbius sidebar's Recents / Archived toggle,
    and at its end the owner's "add an existing chat" button. */
 .project-nav__chats-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-right: 6px; }

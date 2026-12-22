@@ -20,7 +20,7 @@ import { GuestChatList, GuestChatPane, ProjectChatTabs } from './GuestChats.jsx'
 import { memberFileSource, roleAllows } from '../../lib/projectMembership.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { isAtOrUnder, movedPath } from '../../lib/projectFinderNav.js'
-import { hasProjectPlace, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
+import { hasProjectPlace, loadedTabs, projectOpenTabsKey, readProjectOpenTabs, rememberProjectOpenTabs } from '../../lib/projectOpenTabs.js'
 import { gitChangeCount } from '../../lib/projectGit.js'
 import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
@@ -157,13 +157,9 @@ export default function ProjectWorkspace({
   // first shown.
   const [shownTabs, setShownTabs] = useState(() => new Set())
   useEffect(() => {
-    if (!activeTab) return
-    const kind = id => id.slice(0, id.indexOf(':'))
-    // A phone shows one item and has no tabs to close, so opening an artifact
-    // or a chat puts away the one before it instead of leaving it running.
     setShownTabs(current => {
-      const next = [...current].filter(id => id !== activeTab && !(compact && kind(id) === kind(activeTab)))
-      return current.has(activeTab) && next.length === current.size - 1 ? current : new Set([...next, activeTab])
+      const next = loadedTabs([...current], activeTab, compact)
+      return next.length === current.size && next.every(id => current.has(id)) ? current : new Set(next)
     })
   }, [activeTab, compact])
   const wasShown = id => id === activeTab || shownTabs.has(id)

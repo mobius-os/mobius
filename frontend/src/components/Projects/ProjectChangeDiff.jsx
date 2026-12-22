@@ -1,10 +1,11 @@
 /* Saved changes open in the file pane; one renderer owns diff states in unified or side-by-side layout. */
-import { useMemo } from 'react'
+import { Fragment, useMemo, useState } from 'react'
+import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import Undo2 from 'lucide-react/dist/esm/icons/undo-2.mjs'
 import { entryIcon } from './ProjectFileTree.jsx'
 import DiffView from '../DiffView/DiffView.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
-import { gitStatusPresentation } from '../../lib/projectGit.js'
+import { changeTree, gitStatusPresentation } from '../../lib/projectGit.js'
 import { sharedEdges, splitDiffRows } from '../../lib/projectSplitDiff.js'
 
 export function ChangeLineCounts({ additions, deletions, truncated = false }) {
@@ -66,19 +67,51 @@ export function SplitDiff({ file, labels = ['Last commit', 'Now'] }) {
   )
 }
 
-// One changed file in the Changes list: its name, the folder it is in, its line
-// counts, and Discard when the viewer may take it back to the last commit. The
-// name says when the file is new or gone, as its counts do.
-export default function ProjectChangeDiff({ change, onOpenFile, active = false, onDiscard = null, busy = false }) {
+// The changed files as the tree Files shows them in: folders open in place, and
+// each file has its line counts and, when the viewer may take it back to the
+// last commit, Discard. A list with no folders needs no room for their arrows.
+export default function ProjectChangeTree({ changes, isActive, onOpenFile, onDiscard = null, busy = false }) {
+  const root = useMemo(() => changeTree(changes), [changes])
+  const [closed, setClosed] = useState(() => new Set())
+  const toggle = path => setClosed(current => {
+    const next = new Set(current)
+    if (!next.delete(path)) next.add(path)
+    return next
+  })
+  const rows = ({ folders, files }, depth) => (
+    <>
+      {folders.map(folder => {
+        const open = !closed.has(folder.path)
+        return (
+          <Fragment key={folder.path}>
+            <div className="project-tree__row" style={{ '--tree-depth': depth }}>
+              <button type="button" className="project-tree__main" title={folder.path} aria-expanded={open} onClick={() => toggle(folder.path)}>
+                <span className={`project-tree__chevron${open ? ' project-tree__chevron--open' : ''}`} aria-hidden="true"><ChevronRight size={13} /></span>
+                <span className="project-tree__icon" aria-hidden="true">{entryIcon({ type: 'directory' }, 15, open)}</span>
+                <span className="project-tree__name">{folder.name}</span>
+              </button>
+            </div>
+            {open && rows(folder, depth + 1)}
+          </Fragment>
+        )
+      })}
+      {files.map(change => <ChangedFile key={change.path} change={change} depth={depth} arrows={root.folders.length > 0} active={isActive(change.path)} onOpenFile={onOpenFile} onDiscard={onDiscard} busy={busy} />)}
+    </>
+  )
+  return <div className={`project-tree project-change-tree${root.folders.length ? '' : ' project-change-tree--flat'}`} role="group" aria-label="Changed files">{rows(root, 0)}</div>
+}
+
+function ChangedFile({ change, depth, arrows, active, onOpenFile, onDiscard, busy }) {
   const { label } = gitStatusPresentation(change.status)
   const name = change.path.split('/').pop()
-  const folder = change.path.slice(0, -name.length - 1)
-  return <div className={`project-change-diff${active ? ' project-change-diff--active' : ''}`}>
-    <button type="button" className="project-change-diff__open" aria-label={`View changes in ${change.path}, ${label.toLowerCase()}`} aria-current={active ? 'true' : undefined} title={`${change.path} · ${label}`} onClick={() => onOpenFile(change.path)}>
-      <span className="project-change-diff__icon" aria-hidden="true">{entryIcon({ type: 'file', name }, 16)}</span>
-      <span className={`project-change-diff__name${change.status === 'deleted' ? ' project-change-diff__name--deleted' : ''}`}>{name}</span>
-      <small className="project-change-diff__folder">{folder}</small>
-      {change.binary ? <small>Binary</small> : <ChangeLineCounts {...change} />}
+  return <div className={`project-tree__row project-change-diff${active ? ' project-tree__row--active' : ''}`} style={{ '--tree-depth': depth }}>
+    <button type="button" className="project-tree__main" aria-label={`View changes in ${change.path}, ${label.toLowerCase()}`} aria-current={active ? 'true' : undefined} title={`${change.path} · ${label}`} onClick={() => onOpenFile(change.path)}>
+      {arrows && <span className="project-tree__chevron" aria-hidden="true" />}
+      <span className="project-tree__icon" aria-hidden="true">{entryIcon({ type: 'file', name }, 15)}</span>
+      <span className="project-tree__name">
+        <span className={change.status === 'deleted' ? 'project-change-diff__deleted' : undefined}>{name}</span>
+      </span>
+      {change.status === 'conflict' ? <span className="project-change-diff__conflict">Conflict</span> : !change.binary && <ChangeLineCounts {...change} />}
     </button>
     {onDiscard && (
       <button type="button" className="project-change-diff__undo" disabled={busy} onClick={() => onDiscard([change.path])} aria-label={`Discard changes to ${change.path}`} title="Discard changes">

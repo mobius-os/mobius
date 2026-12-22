@@ -56,11 +56,11 @@ async function runTimers() {
   for (let turn = 0; turn < 10; turn += 1) await flush()
 }
 
-function openFinder({ holdReads = false } = {}) {
+function openFinder({ holdReads = false, index = { files: FILES, truncated: false }, folders = {}, files = async () => { throw new Error('the index is seeded') } } = {}) {
   const reads = []
   const source = {
     filesKey: path => ['projects', 'files', 'p', path],
-    files: async () => { throw new Error('the index is seeded') },
+    files,
     readFile: path => new Promise(resolve => {
       const answer = () => resolve({ ok: true, headers: { get: () => 'text/plain' }, text: async () => TEXT[path] || '' })
       if (holdReads) reads.push(answer)
@@ -68,7 +68,8 @@ function openFinder({ holdReads = false } = {}) {
     }),
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData([...source.filesKey(''), 'recursive'], { files: FILES, truncated: false })
+  if (index) client.setQueryData([...source.filesKey(''), 'recursive'], index)
+  for (const [path, entries] of Object.entries(folders)) client.setQueryData(source.filesKey(path), { entries })
   setShimQueryClient(client)
   const opened = []
   let closed = 0
@@ -94,6 +95,8 @@ function openFinder({ holdReads = false } = {}) {
     type: value => input().props.onChange({ target: { value } }),
     enter: () => input().props.onKeyDown({ key: 'Enter', preventDefault() {} }),
     rows: () => elements().filter(element => element.props.role === 'option').map(element => element.props.title + (element.props.className.includes('hit') ? ' (text)' : '')),
+    texts: role => elements().filter(element => element.props.role === role).map(element => [element.props.children].flat(3).filter(child => typeof child === 'string').join('')),
+    button: label => elements().find(element => element.type === 'button' && element.props.children === label),
     searching: () => elements().some(element => element.props.role === 'status'),
   }
 }
@@ -157,4 +160,43 @@ test('text hits are shown only for the query and source they were computed for',
 
   assert.deepEqual(quickOpenRows(FILES, 'gamma', null), [])
   assert.deepEqual(quickOpenRows(FILES, 'gamma', textHitsFor(done, 'gamma', source)).map(row => [row.path, row.line]), [['notes.md', 3]])
+})
+
+test('when the whole-project listing fails, the finder says so, offers a retry and still finds files in opened folders', async () => {
+  let offline = true
+  const answer = body => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) })
+  const finder = openFinder({
+    index: null,
+    folders: { docs: [FILES[1]] },
+    files: async (path, options) => {
+      if (!options?.recursive) return answer({ entries: [FILES[0], { name: 'docs', path: 'docs', type: 'directory' }] })
+      if (offline) throw new Error('offline')
+      return answer({ entries: FILES })
+    },
+  })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  finder.type('alpha')
+  await runTimers()
+  assert.match(finder.texts('alert').join(), /Couldn’t search the whole project/)
+  assert.equal(finder.searching(), false, 'nothing is still being searched')
+  assert.deepEqual(finder.rows(), ['docs/alpha.md'])
+  finder.type('notes')
+  assert.deepEqual(finder.rows(), ['notes.md'], 'the top level needs no folder opened')
+  offline = false
+  finder.button('Try again').props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await runTimers()
+  assert.deepEqual(finder.texts('alert'), [])
+})
+
+test('a listing cut short never reads as “No matches”, and finds a file in an opened folder beyond it', async () => {
+  const beyond = { name: 'zebra.md', path: 'late/zebra.md', type: 'file', size: 1 }
+  const finder = openFinder({ index: { files: FILES, truncated: true }, folders: { '': FILES, late: [beyond] } })
+  finder.type('zebra')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['late/zebra.md'])
+  finder.type('missing')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  assert.match(finder.texts('status').join(), /No matches so far\. This project has more files than one search covers/)
 })

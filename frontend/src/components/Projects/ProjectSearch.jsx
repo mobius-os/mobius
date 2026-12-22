@@ -2,7 +2,7 @@
    files, from one recursive file index. */
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { entryIcon, extensionOf } from './ProjectFileTree.jsx'
@@ -27,6 +27,24 @@ export function useProjectFileIndex(source, enabled) {
     enabled,
     staleTime: 5_000,
   })
+}
+
+// Where the whole-project listing failed or was cut short: the files in the
+// folders already opened in this browser tab, and the top level, so a file the
+// tree can show is still found by name.
+function useOpenedFolderFiles(source, enabled) {
+  const queryClient = useQueryClient()
+  const top = useQuery({
+    queryKey: source.filesKey(''),
+    queryFn: async ({ signal }) => jsonOrThrow(await source.files('', { signal }), 'Files failed:'),
+    enabled,
+  })
+  return useMemo(() => {
+    if (!enabled) return []
+    const listings = queryClient.getQueriesData({ queryKey: source.filesKey('').slice(0, -1) })
+    return listings.flatMap(([, data]) => data?.entries || []).filter(entry => entry.type !== 'directory')
+    // `top` arriving is when there is more to read.
+  }, [enabled, queryClient, source, top.data]) // eslint-disable-line react-hooks/exhaustive-deps
 }
 
 // The folder a file is in ('' at the top level), so hits in files of the same
@@ -137,14 +155,21 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState(0)
   const index = useProjectFileIndex(source, true)
+  const partial = index.isError || !!index.data?.truncated
+  const openedFiles = useOpenedFolderFiles(source, partial)
+  const files = useMemo(() => {
+    const listed = index.data?.files || []
+    const paths = new Set(listed.map(entry => entry.path))
+    return partial ? [...listed, ...openedFiles.filter(entry => !paths.has(entry.path))] : listed
+  }, [index.data, partial, openedFiles])
   const text = useProjectTextSearch(source, query)
   const inputRef = useRef(null)
   const needle = query.trim()
   // Only hits computed for what is typed now: Enter never opens a line found
   // for an earlier query while the search for this one is still running.
   const hits = textHitsFor(text, needle, source)
-  const matches = useMemo(() => quickOpenRows(index.data?.files, needle, hits), [index.data, needle, hits])
-  const searchingText = hits === null
+  const matches = useMemo(() => quickOpenRows(files, needle, hits), [files, needle, hits])
+  const searchingText = hits === null && !!index.data
   const firstLine = matches.findIndex(row => row.line != null)
   const open = row => { onOpen(row.path, true, row.line); onClose() }
   useEffect(() => { inputRef.current?.focus() }, [])
@@ -166,7 +191,7 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
           }}
         />
         <div className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
-          {index.isLoading ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && !searchingText ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
+          {index.isLoading ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && !searchingText && !partial ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
             <Fragment key={row.key}>
               {position === firstLine && <p className="project-quick-open__heading">In files</p>}
               <button type="button" role="option" aria-selected={position === cursor} className={`${position === cursor ? 'is-active' : ''}${row.line != null ? ' project-quick-open__hit' : ''}`} onMouseEnter={() => setCursor(position)} onClick={() => open(row)} title={row.path}>
@@ -178,6 +203,17 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
             </Fragment>
           ))}
           {searchingText && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
+          {index.isError && !index.data && (
+            <div className="project-quick-open__hint" role="alert">
+              Couldn’t search the whole project. Only file names in the folders you have opened are searched.{' '}
+              <button type="button" disabled={index.isFetching} onClick={() => void index.refetch()}>{index.isFetching ? 'Trying…' : 'Try again'}</button>
+            </div>
+          )}
+          {index.data?.truncated && !searchingText && (
+            <p className="project-quick-open__hint" role="status">
+              {matches.length === 0 && 'No matches so far. '}This project has more files than one search covers. Open the file’s folder in Files, then search again.
+            </p>
+          )}
         </div>
       </div>
     </div>,

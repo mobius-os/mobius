@@ -15,7 +15,7 @@ import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Rows2 from 'lucide-react/dist/esm/icons/rows-2.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
-import ProjectChangeDiff, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
+import ProjectChangeTree, { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
 import ProjectFileTree, { CODE_EXTS, ProjectNameRow, entryIcon, extensionOf } from './ProjectFileTree.jsx'
 import { useProjectFileIndex } from './ProjectSearch.jsx'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -1310,9 +1310,7 @@ export default function ProjectFinder({
           <div className="project-finder__change-list">
             {gitChanges.length === 0
               ? <p className="project-finder__hint">No changes since the last commit.</p>
-              : gitChanges.map(change => (
-                <ProjectChangeDiff key={change.path} change={change} active={selected === change.path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />
-              ))}
+              : <ProjectChangeTree changes={gitChanges} isActive={path => selected === path && fileView === 'changes'} onOpenFile={openChange} onDiscard={discardChanges} busy={discardBusy || versionBusy} />}
             {gitStatus.truncated && <small>Showing a partial change list.</small>}
             {discardChanges && gitChanges.length > 1 && <button type="button" className="project-finder__discard-all" disabled={discardBusy || versionBusy} onClick={() => discardChanges(gitChanges.map(change => change.path))}>Discard all changes</button>}
             {discardError && <p className="projects-error" role="alert">{discardError}</p>}

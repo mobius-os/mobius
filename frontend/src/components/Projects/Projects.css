@@ -1493,30 +1493,26 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-update-status { color: var(--green); font-size: 12px; }
 .project-workspace__view { position: relative; }
-/* Changed files are rows like the file tree's: name, folder, line counts and
-   Discard. Patches use the main pane's full width. */
-.project-change-diff { display: flex; align-items: center; border-radius: 8px; }
-.project-change-diff:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
-.project-change-diff--active { background: var(--sel-fill, var(--surface-2)); }
-.project-change-diff__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
-.project-change-diff__icon { flex: none; display: grid; color: var(--muted); }
-.project-change-diff__name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-change-diff__name--deleted { color: var(--muted); text-decoration: line-through; }
-.project-change-diff small { flex: none; color: var(--muted); font-size: 12px; }
-.project-change-diff .project-change-diff__folder { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-change-diff__undo { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+/* Changed files are the file tree's own rows, with line counts and Discard.
+   Patches use the main pane's full width. */
+.project-change-diff .project-tree__main { padding-top: 5px; padding-right: 12px; padding-bottom: 5px; }
+/* With no folders, files sit on the sidebar rows' own edge. */
+.project-finder .project-change-tree--flat .project-tree__main,
+.project-finder-side .project-change-tree--flat .project-tree__main { gap: 9px; padding-left: 12px; }
+.project-change-diff .project-finder__diff-total { align-self: center; }
+.project-change-diff__conflict { flex: none; align-self: center; color: var(--danger); font-size: 12px; font-weight: 600; }
+.project-change-diff__deleted { color: var(--muted); text-decoration: line-through; }
+.project-change-diff__undo { flex: none; align-self: center; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
 /* Under a mouse Discard takes the counts' place while the row is pointed at,
    so every count sits on the sidebar's right edge. */
 @media (hover: hover) {
-  .project-change-diff { position: relative; }
-  .project-change-diff__undo { position: absolute; right: 4px; opacity: 0; }
+  .project-change-diff__undo { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); opacity: 0; }
   .project-change-diff:is(:hover, :focus-within) .project-change-diff__undo { opacity: 1; }
-  .project-change-diff:has(.project-change-diff__undo):is(:hover, :focus-within) .project-change-diff__open > :last-child { visibility: hidden; }
+  .project-change-diff:has(.project-change-diff__undo):is(:hover, :focus-within) :is(.project-finder__diff-total, .project-change-diff__conflict) { visibility: hidden; }
 }
 .project-change-diff__undo:hover { color: var(--text); background: var(--surface-2); }
 .project-change-diff__undo:disabled { opacity: .45; cursor: default; }
 @media (hover: none) {
-  .project-change-diff__open { min-height: 44px; }
   .project-change-diff__undo { width: 44px; height: 44px; }
 }
 .project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 0 0; padding: 8px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }

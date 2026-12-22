@@ -397,6 +397,11 @@ test('Files names its changed files, which open Changes one level further in', (
   assert.match(inside, /drawer__item-text">Changes<\/span><span class="drawer__item-count">2</)
 })
 
+test('a conflicted file says so in its row, not only to a screen reader', () => {
+  const status = { available: true, branch: 'main', repository_scope: 'project', head: 'abc', changes: [{ path: 'docs/a.md', status: 'conflict' }], counts: { conflict: 1 } }
+  assert.match(renderFinder({}, status), />a\.md<\/span><\/span><span class="project-change-diff__conflict">Conflict</)
+})
+
 test('the Changes list gives each file its folder, counts and Discard, and Discard all past one', () => {
   const status = {
     available: true, branch: 'main', repository_scope: 'project', head: 'abc',
@@ -409,7 +414,8 @@ test('the Changes list gives each file its folder, counts and Discard, and Disca
   }
   const changes = renderFinder({}, status)
   assert.match(changes, /aria-label="View changes in a.md, modified"/)
-  assert.match(changes, /aria-label="View changes in notes\/new.md, added"[^]*__name">new.md<\/span><small class="project-change-diff__folder">notes<\/small>/)
+  // Its folder is a row of its own above it, as in Files.
+  assert.match(changes, /aria-expanded="true"[^]*?project-tree__name">notes<\/span>[^]*?aria-label="View changes in notes\/new.md, added"[^]*?>new.md</)
   assert.match(changes, /aria-label="Discard changes to a.md"/)
   assert.match(changes, />Discard all changes</)
   assert.match(changes, /placeholder="What changed\?"[^]*>Commit</)
