@@ -1812,6 +1812,10 @@ export default function ChatView({
         pendingQueue.hydrateFromTranscript(
           data.pending_messages || [], data.messages || [], data.pending_revision,
         )
+      } else {
+        // The transcript was merged above, so every owner row it proves
+        // committed must leave the queue/steer surfaces in this same commit.
+        pendingQueue.completeFromTranscript(data.messages || [])
       }
       const runtime = {
         running: !!data.running,
@@ -1844,6 +1848,7 @@ export default function ChatView({
     commitMessages,
     hasUnloadedNewerRef,
     pendingQueue.hydrateFromTranscript,
+    pendingQueue.completeFromTranscript,
     embedded,
     queryClient,
     reconcileFailedSendOutbox,
@@ -3971,6 +3976,20 @@ export default function ChatView({
     // after we clear it.
     if (fromComposer && listeningRef.current) stopVoiceRef.current?.()
 
+    // Resolve the ONE direct/queued/steered pin rule BEFORE blurring the
+    // textarea. Physical-tail geometry is authoritative; mode can lag a
+    // gesture/layout by a frame. Mobile blur can resize/clamp the viewport, so
+    // capture the complete decision before it.
+    const isFirstUserMsgAtSubmit = isFirstVisibleUserMessage()
+    const sendPinIntent = captureSendIntent({
+      canPin: pin,
+      isFirstUserMsg: isFirstUserMsgAtSubmit,
+    })
+    cancelOlderPage()
+    // captureSendIntent atomically snapshots current geometry and supersedes
+    // the older gesture that positioned it. Any input begun after this point
+    // opens fresh reader ownership and still wins normally.
+
     const queuesBehindLocalAnswer = localAnswerIntents.some(record => (
       record.body?.question_id === liveQuestionId
     ))
@@ -3982,22 +4001,6 @@ export default function ChatView({
       || serverRunningRef.current
       || pendingQueue.pendingMessagesRef.current.length > 0
     )
-
-    // Resolve the ONE direct/queued/steered pin rule BEFORE blurring the
-    // textarea. Physical-tail geometry is authoritative; mode can lag a
-    // gesture/layout by a frame. Mobile blur can resize/clamp the viewport, so
-    // capture the complete decision before it.
-    const isFirstUserMsgAtSubmit = isFirstVisibleUserMessage()
-    const sendPinIntent = captureSendIntent({
-      canPin: pin,
-      directComposer: fromComposer && !queuesBehindActiveTurn,
-      isFirstUserMsg: isFirstUserMsgAtSubmit,
-    })
-    cancelOlderPage()
-    // captureSendIntent atomically snapshots current geometry and supersedes
-    // the older gesture that positioned it. Any input begun after this point
-    // opens fresh reader ownership and still wins normally.
-
     const directSteer = opts.directSteer === true && queuesBehindActiveTurn && !deliveryDeferred
     const firstInlineSend = deliveryDeferred && !sendingRef.current
       && !isStreamingRef.current && !serverRunningRef.current

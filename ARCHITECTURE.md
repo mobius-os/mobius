@@ -715,7 +715,7 @@ installing Möbius.
 
 ## Chat scroll + steer contract
 
-**Owner-authoritative contract — v1.28 (2026-12-21).** This section is the
+**Owner-authoritative contract — v1.30 (2026-12-22).** This section is the
 canonical source of truth for how a chat scrolls and steers. When implementation,
 comments, and this contract disagree, the implementation/comments are the bug:
 fix behavior to match this contract. If a real case is unspecified or the desired
@@ -786,10 +786,12 @@ and attaches their rule ids to new diagnostic chats. The Playwright lock-in spec
 - **R2 — One send rule everywhere.** The first visible user message always pins to
   the viewport top. Every subsequent direct, queued, promoted, or steered message
   pins only when its submit-time DOM snapshot is at the one physical
-  tail. A direct composer Send from an untouched pin may measure that tail
-  at its same-width pre-keyboard height while the soft keyboard is up.
-  The original prompt must still be at the exact pin target, without newer
-  reader movement. Queue and steer do not get this exception.
+  tail. A send from an untouched pin measures that tail at its same-width
+  pre-keyboard height while the soft keyboard is up, whether it is direct,
+  queued, or steered (v1.30): the keyboard covering part of the reply is not
+  the reader leaving the tail. The original prompt must still be at the exact
+  pin target, without newer reader movement. Queueing from that pin keeps this
+  standing for the next send until the reader moves.
   Reserved reply spacer remains part of that distance: once the reader moves
   upward through it—even while the latest user message remains visible—the chat is
   in hold and the next send must leave the viewport untouched. Subtracting spacer
@@ -1079,7 +1081,7 @@ path means routing it through the same entries rather than inventing another rul
 |---|---|---|---|
 | First direct/queued/steered user row becomes visible | any | `PIN_USER_MSG` | New row to top |
 | Later send submitted at the physical autoscroll tail (mode may be one frame stale; a follower still where `FOLLOW_BOTTOM` last wrote counts before layout follows newly committed output) | any | `PIN_USER_MSG` | New row to top |
-| Direct composer Send with keyboard open, still at the original pin and same-width pre-keyboard tail, no reader movement | pin hold | `PIN_USER_MSG` | New row to top |
+| Later direct/queued/steered send with the soft keyboard up, from an untouched pin whose tail is within its pre-keyboard height | pin, or the hold a queued send took over it | `PIN_USER_MSG` | New row to top |
 | Later send submitted anywhere else | hold or stale follow | `ANCHOR_AT`/existing hold | None |
 | Reader reaches or explicitly swipes toward physical bottom | any | `FOLLOW_BOTTOM` | User-owned; follow the one physical tail, including remaining reservation |
 | Composer press or edit while a sent prompt has reserved reply room | live or settled pin | same pin | Keep the prompt at the top even if the keyboard covers some of the reply; an explicit scroll to the tail still follows |
