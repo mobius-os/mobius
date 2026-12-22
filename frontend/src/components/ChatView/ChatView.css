@@ -1578,10 +1578,9 @@
 }
 
 /* Activity lines (Thinking, commands, Memory and the other work rows) are
-   secondary to the reply: their labels sit a step below it and their glyphs
-   shrink with them. The 14px icon column and the row's hit area stay put;
-   the glyph is centred in that column by the row, not by an offset. Reply
-   text keeps its own size. */
+   secondary to the reply, so their labels sit a step below it. The 14px icon
+   column and the row's hit area stay put; the glyph is centred in that
+   column by the row, not by an offset. Reply text keeps its own size. */
 :is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
   --activity-glyph-size: 12px;
   width: var(--activity-glyph-size);
@@ -1592,7 +1591,7 @@
 @media (min-width: 1024px) {
   /* Give fine icon details another pixel on either side of the 12px lane.
      The even glyph stays centred without shifting the labels. */
-  :where(html.mobius-desktop-density) .chat:not(.chat-embed *)
+  :where(html.mobius-desktop-density) .chat:is(:not(.chat-embed *), .chat-embed--project *)
     :is(.chat__tool-icon, .chat__activity-icon, .chat__activity-think-icon) > svg {
     --activity-glyph-size: calc(100% + 2px);
   }
