@@ -42,7 +42,7 @@ MAX_CONTEXT_PEERS = 24
 RECENT_PEER_WINDOW = timedelta(hours=24)
 # A turn's coordination block carries at most this many notes, each whole up
 # to context_budget.PEER_NOTE_CHARS. A longer note arrives as a marked excerpt
-# naming read_agent_message, so the block stays bounded and its cursor still
+# naming read_more(message_id), so the block stays bounded and its cursor still
 # advances.
 MAX_CONTEXT_MESSAGES = 12
 PEER_MESSAGE_CURSOR_FIELD = "peer_message_through"
@@ -1138,7 +1138,7 @@ def context_message(message: dict[str, Any]) -> dict[str, Any]:
   if isinstance(body, str):
     result["body"] = excerpt(
       body, PEER_NOTE_CHARS,
-      f"read_agent_message(message_id={result['id']}) pages the full note",
+      f"read_more(message_id={result['id']}) pages the full note",
       total=message.get("body_chars") or len(body),
     )
   return result

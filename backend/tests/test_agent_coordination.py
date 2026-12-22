@@ -2386,7 +2386,7 @@ def test_notes_stored_beyond_the_send_cap_arrive_bounded_and_read_whole(
   for index, body in enumerate(bodies[:3]):
     assert len(body) <= PEER_NOTE_CHARS
     assert body.endswith(
-      f"of {len(huge)} characters; read_agent_message(message_id=stored-{index}) "
+      f"of {len(huge)} characters; read_more(message_id=stored-{index}) "
       "pages the full note]"
     )
   # The cursor still reaches the last note, so the next turn moves on.
@@ -2438,7 +2438,7 @@ def test_interrupt_carrier_excerpts_a_note_stored_beyond_the_send_cap(
   assert urgent.status_code == 200, urgent.text
   content = carriers[0]["content"]
   assert "act-now" in content
-  assert "read_agent_message(message_id=stored-0) pages the full note" in content
+  assert "read_more(message_id=stored-0) pages the full note" in content
   assert "x" * PEER_NOTE_CHARS not in content
   assert len(content) < 2 * PEER_NOTE_CHARS + 2_000
 
@@ -2517,7 +2517,7 @@ def test_long_note_to_many_recipients_is_stored_bounded_and_read_whole(
   receipt = data["messages"][0]
   # The receipt follows the same excerpt rule as turn context.
   assert len(receipt["body"]) <= PEER_NOTE_CHARS
-  assert f"read_agent_message(message_id={receipt['id']}) pages the full note" in receipt["body"]
+  assert f"read_more(message_id={receipt['id']}) pages the full note" in receipt["body"]
   card = peer_message.settle_peer_message(
     {"direction": "send", "status": "sending"}, json.dumps(data),
   )
@@ -2534,7 +2534,7 @@ def test_long_note_to_many_recipients_is_stored_bounded_and_read_whole(
   db.commit()
   context = _next_turn_context(db, chats["builder"], "builder-after-huge")
   assert huge not in context
-  assert f"read_agent_message(message_id={builder_row.id}) pages the full note" in context
+  assert f"read_more(message_id={builder_row.id}) pages the full note" in context
   assert _read_note(client, _delegated_auth(db, chats["builder"].id, "builder-run"),
                     builder_row.id) == huge
 
@@ -2560,14 +2560,14 @@ def test_send_receipt_within_the_display_limit_is_unchanged(client, auth, db):
   assert "pages the full note" in longer.json()["messages"][0]["body"]
 
 
-def test_read_work_claim_route_returns_one_text_whole(client, auth, db):
+def test_claim_text_route_returns_one_text_whole(client, auth, db):
   chats, _ = _network_fixture(db)
   scout = _delegated_auth(db, chats["scout"].id, "scout-run")
   summary = "Ship" + " the change" * 300
   claimed = client.post("/api/agent-coordination/work-claims", headers=scout,
                         json={"work_key": "pr:2004:merge", "summary": summary})
   assert claimed.status_code == 200, claimed.text
-  assert "read_work_claim(work_key=pr:2004:merge, field=summary, digest=" in claimed.json()["summary"]
+  assert "read_more(work_key=pr:2004:merge, field=summary, digest=" in claimed.json()["summary"]
   read = client.get("/api/agent-coordination/work-claims/text", headers=scout,
                     params={"work_key": "pr:2004:merge", "field": "summary"})
   assert read.status_code == 200 and read.json()["text"] == summary
@@ -2601,7 +2601,7 @@ def test_owner_card_labels_a_long_note_without_the_agent_marker(client, auth, db
   receipt = sent.json()["messages"][0]
   # The receipt marks its excerpt as owner views do and names its send.
   assert (receipt["truncated"], receipt["body_chars"]) == (True, len(huge.strip()))
-  assert "read_agent_message(" in receipt["body"]  # the sender's own excerpt
+  assert "read_more(" in receipt["body"]  # the sender's own excerpt
   stored = db.query(models.AgentCoordinationMessage).filter(
     models.AgentCoordinationMessage.id == receipt["id"],
   ).one()
@@ -2612,7 +2612,7 @@ def test_owner_card_labels_a_long_note_without_the_agent_marker(client, auth, db
   assert card["body_truncated"] is True
   assert (card["send_id"], card["run_id"]) == (stored.send_id, "scout-run")
   assert peer_message.bounded_peer_message(card)["run_id"] == "scout-run"
-  assert "read_agent_message" not in card["body"] and card["body"].endswith("…")
+  assert "read_more(" not in card["body"] and card["body"].endswith("…")
   assert huge.startswith(card["body"][:-1]) and len(card["body"]) <= PEER_NOTE_CHARS
 
 
@@ -2658,7 +2658,7 @@ def test_owner_and_embed_snapshots_carry_only_long_note_heads(client, auth, db):
   db.get(models.ChatRun, "root-run").provider_execution_admitted = True
   db.commit()
   context = _next_turn_context(db, chats["root"], "root-after-huge")
-  assert context.count(f"of {len(huge)} characters; read_agent_message(") == 3
+  assert context.count(f"of {len(huge)} characters; read_more(") == 3
   assert len(context) < 3 * PEER_NOTE_CHARS + 10_000
 
 
@@ -2720,7 +2720,7 @@ def test_a_shared_body_is_the_text_of_every_row_that_references_it(client, auth,
 
   context = _next_turn_context(db, chats["scout"], "scout-after-shared")
   assert short in context
-  assert f"of {len(huge)} characters; read_agent_message(message_id=huge-scout)" in context
+  assert f"of {len(huge)} characters; read_more(message_id=huge-scout)" in context
 
   assert client.get(f"/api/agent-coordination/chats/{chats['scout'].id}/messages/huge-scout",
                     headers=auth).json()["body"] == huge
@@ -2949,7 +2949,7 @@ def test_one_failing_recipient_does_not_stop_the_others(monkeypatch):
   assert attempted == ["first", "broken", "last"]
 
 
-def test_read_agent_message_reads_only_the_requested_page(client, auth, db):
+def test_peer_note_route_reads_only_the_requested_page(client, auth, db):
   from app.routes.agent_coordination import NOTE_PAGE_BYTES
 
   chats, runs = _network_fixture(db)
