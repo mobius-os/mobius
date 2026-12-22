@@ -1727,18 +1727,6 @@ def test_a_refusal_reason_is_shown_whole():
   assert "field7: Field required" in rendered
 
 
-def test_a_settled_goal_does_not_offer_its_old_next_action(monkeypatch):
-  control = _control_module()
-  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")  # an owner turn
-  monkeypatch.setenv("CHAT_ID", "chat-1")
-  goal = {"id": "g", "revision": 9, "objective": "Ship", "next_action": "Run the probe"}
-  for status, shown in (("open", True), ("completed", False)):
-    monkeypatch.setattr(control, "_agent_api_call", lambda *a, **k: {
-      "goal": {**goal, "status": status}, "plan": None,
-    })
-    assert ("Next action: Run the probe" in control._call_update_goal({})) is shown
-
-
 def test_owner_input_description_holds_mechanics_and_leaves_policy_to_core():
   """The description says what each op does, returns and enforces; when to
   ask and how to treat an open request is core.md's policy, said once."""
@@ -2237,3 +2225,34 @@ def test_engines_without_tool_search_reach_connections_for_tools_on_demand():
   }}
   # The plan itself is untouched: a Claude turn or another thread reads it unchanged.
   assert "?" not in plan.codex_config["mcp_servers"]["mobius_connector_4_gmail"]["url"]
+
+
+def test_a_write_answers_only_what_its_call_did_not_say(monkeypatch):
+  """Receipts reach every later turn, so they carry the outcome, not an echo."""
+  control = _control_module()
+  monkeypatch.setenv("CHAT_ID", "me")
+  monkeypatch.setenv("MOBIUS_RUN_TOKEN", "run-1")
+  row = {"id": "claim-1", "work_key": "pr:1", "summary": "Merge it", "owner_chat_id": "me",
+         "owner_name": "My chat", "revision": 3, "acquisition_id": "a", "owner_goal_id": "g",
+         "notification_pending": False, "takeover_reason": None, "completed_at": None}
+  answers = {"state": "claimed"}
+  monkeypatch.setattr(control, "_agent_api_call", lambda *_a: {**row, **answers})
+
+  claim = {"work_key": "pr:1", "summary": "Merge it"}
+  assert control._call_claim_agent_work(claim) == {"id": "claim-1", "state": "claimed"}
+  # Another chat's claim still says whose it is and what to do.
+  answers = {"state": "held_by_peer", "owner_chat_id": "peer", "owner_name": "Peer",
+             "summary": "Merge that", "next_action": "Do not duplicate it."}
+  assert control._call_claim_agent_work(claim) == {
+    "id": "claim-1", "state": "held_by_peer", "owner_chat_id": "peer", "owner_name": "Peer",
+    "summary": "Merge that", "next_action": "Do not duplicate it."}
+
+  wait = {"id": "wait-1", "chat_id": "me", "description": "Checks finish", "command": "exit 0",
+          "condition_owner": "CI", "kind": "command", "status": "armed", "can_withdraw": True,
+          "checks_count": 0, "deadline_at": "2026-12-23T00:00:00", "met_at": None}
+  monkeypatch.setattr(control, "_declare_wait", lambda *_a, **_k: dict(wait))
+  assert control._call_declare_wait({
+    "description": "Checks finish", "command": "exit 0", "condition_owner": "CI",
+    "deadline_secs": 60,
+  }) == {"id": "wait-1", "kind": "command", "status": "armed",
+         "deadline_at": "2026-12-23T00:00:00"}
