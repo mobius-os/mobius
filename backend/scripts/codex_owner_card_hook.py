@@ -9,20 +9,38 @@ receipt path still owns receipts not seen by a hook.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_BACKEND = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_BACKEND))
+sys.path.insert(0, str(_BACKEND / "scripts"))
 
-from app.owner_card_receipts import turn_end_receipt_id
+
+def _receipts():
+  """``app.owner_card_receipts``, loaded by its file. In a project's room
+  (``agent_roles.Room``) this script may read ``app`` but not list the folder
+  it is in, so ``import app`` finds nothing there."""
+  path = _BACKEND / "app" / "owner_card_receipts.py"
+  spec = importlib.util.spec_from_file_location("mobius_owner_card_receipts", path)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+turn_end_receipt_id = _receipts().turn_end_receipt_id
 
 
 # This hook runs after every Bash and control tool call; import the heavier
-# modules only once a turn-end receipt is found.
+# modules only once they are needed.
 def _load_turn_identity(thread_id: str) -> None:
+  # Only a shared helper host keeps the turn's identity outside its own
+  # environment (``app.helper_hosts``); a room is never one.
+  if "MOBIUS_THREAD_ENV_LINKS" not in os.environ:
+    return
   from codex_goal_brief_hook import _load_turn_identity as load
   load(thread_id)
 

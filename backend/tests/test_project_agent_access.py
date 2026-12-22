@@ -8,6 +8,7 @@ Möbius's own Git in the project never starts a program the repository's
 settings name (project_git)."""
 
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -1304,3 +1305,127 @@ def test_a_removed_members_agent_cannot_restore(client, auth, db, monkeypatch):
     "path": "a.txt", "revision": first, "expected_revision": second,
   })
   assert refused.status_code == 403, refused.text
+
+
+# --- Codex in a project's room -------------------------------------------------
+
+
+@pytest.mark.parametrize("room, followed", [("project edit", True), ("project read", False), ("app edit", False)])
+def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeypatch, room, followed):
+  from app import codex_sdk_runner
+  from tests.test_codex_goal_brief_hook import _run_turn
+  monkeypatch.setattr(codex_sdk_runner.shutil, "which", lambda _name: "/usr/bin/codex")
+  kind, role = room.split()
+  build = ProjectRoom.for_project if kind == "project" else Room.for_run
+  trusted = []
+
+  async def discovery(codex, sdk, cwd, config, hook_overrides, *, optional=()):
+    trusted.extend([*hook_overrides, *optional])
+    return config
+
+  result, captured = _run_turn(
+    monkeypatch, delegated=False, refresh=None, discovery=discovery,
+    app_room=build(
+      AgentRole(role, (), ""), chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+      storage_dir=tmp_path / "files", outbox=tmp_path / "outbox",
+    ),
+  )
+  assert result["error"] is None
+  hook = [codex_sdk_runner._codex_owner_card_hook_override()] if followed else []
+  assert trusted == hook
+  launched = captured["config"].kwargs["launch_args_override"]
+  assert [arg for arg in launched if arg.startswith("hooks.")] == hook
+
+
+@pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
+@pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
+def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, tmp_path, monkeypatch):
+  """The installed Codex in a real room, against this server: a file it
+  restores with one command is there to read and edit with the next, and so
+  is what someone else saved meanwhile."""
+  import asyncio
+  import json
+  import uvicorn
+  from app import agent_workspaces, codex_sdk_runner
+  from app.main import app
+  from tests.test_codex_goal_brief_hook import _stream
+  from tests.test_codex_sdk_runner import _FakeBroadcast
+
+  for name in ("CHAT_ID", "AGENT_TOKEN", "BASH_ENV", "ENV"):
+    monkeypatch.delenv(name, raising=False)
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, "notes.md", "old\n")
+  kept = _save(client, auth, pid, "plan.md", "the plan\n")
+  assert client.delete(f"/api/projects/{pid}/file?path=plan.md", headers=auth).status_code in (200, 204)
+  key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
+  restore = json.dumps({"path": "plan.md", "revision": kept, "expected_revision": None})
+  commands = [
+    "curl -sS -H \"Authorization: Bearer $AGENT_TOKEN\" -H 'Content-Type: application/json' "
+    f"-d '{restore}' $API_BASE_URL/api/projects/{pid}/restore; echo; ls",
+    "cat plan.md notes.md && echo more >> plan.md",
+  ]
+  asked = []
+
+  async def model(scope, receive, send):
+    body = b""
+    while True:
+      part = await receive()
+      body += part.get("body", b"")
+      if not part.get("more_body"):
+        break
+    asked.append(json.loads(body))
+    n = len(asked)
+    if n == 1:
+      # Someone saves while the agent's first command is on its way.
+      seen = (await asyncio.to_thread(client.get, f"/api/projects/{pid}/file?path=notes.md", headers=auth)).json()
+      await asyncio.to_thread(_save, client, auth, pid, "notes.md", "new\n", seen["revision"])
+    output = [{
+      "id": f"tool-{n}", "type": "function_call", "status": "completed", "call_id": f"call-{n}",
+      "name": "exec_command", "arguments": json.dumps({"cmd": commands[n - 1]}),
+    }] if n <= len(commands) else [{
+      "id": "reply", "type": "message", "role": "assistant", "status": "completed", "phase": "final_answer",
+      "content": [{"type": "output_text", "text": "Done.", "annotations": [], "logprobs": []}],
+    }]
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+    await send({"type": "http.response.body", "body": _stream(output, f"response-{n}", 10)})
+
+  async def served(scope, receive, send):
+    at_model = scope["type"] == "http" and scope["path"] == f"{agent_roles.GATEWAY_PATH}/v1/responses"
+    await (model if at_model else app)(scope, receive, send)
+
+  async def scenario():
+    server = uvicorn.Server(uvicorn.Config(served, host="0.0.0.0", port=0, lifespan="off", log_level="error"))
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+      await asyncio.sleep(0.02)
+    monkeypatch.setenv("PORT", str(server.servers[0].sockets[0].getsockname()[1]))
+    try:
+      async with agent_workspaces.session(chat.id) as workspace:
+        outbox = tmp_path / "outbox"
+        outbox.mkdir()
+        room = ProjectRoom.for_project(
+          SHARED_ROLE, chat_dir=tmp_path / "chat", scratch=tmp_path / "s",
+          storage_dir=workspace.folder, outbox=outbox,
+        )
+        return await codex_sdk_runner.run_codex_sdk_turn(
+          user_message="Bring plan.md back.", session_id=None, system_prompt="Work.",
+          base_env={"PATH": os.environ["PATH"], "CHAT_ID": chat.id, **room.env(key)},
+          cwd=str(room.cwd), chat_id=chat.id, bc=_FakeBroadcast(), pending_questions={}, db=None,
+          provider_config_overrides=[], app_room=room,
+        )
+    finally:
+      server.should_exit = True
+      await serving
+
+  result = asyncio.run(asyncio.wait_for(scenario(), timeout=90))
+  assert result["error"] is None
+  outputs = {
+    item["call_id"]: json.dumps(item["output"])
+    for item in asked[-1]["input"] if item.get("type") == "function_call_output"
+  }
+  # During the restoring command its copy is left as it was.
+  assert agent_workspaces.RESTORED in outputs["call-1"]
+  assert outputs["call-1"].rstrip('"').rstrip("\\n").endswith("notes.md"), outputs["call-1"]
+  assert "the plan\\nnew" in outputs["call-2"]
+  assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"

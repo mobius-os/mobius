@@ -858,6 +858,13 @@ class Room:
     return OWNER_INPUT_TOOL_NAME in self.control_tools
 
   @property
+  def works_in_copy(self) -> bool:
+    """Whether the agent works in its own copy of files others change too, so
+    each of its commands is followed by a step (``project_agent_access``).
+    An app's room has the files themselves."""
+    return False
+
+  @property
   def web(self) -> bool:
     return provider_web(self.role.tools)
 
