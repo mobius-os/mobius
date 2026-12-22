@@ -112,24 +112,32 @@ export function resizeComposerTextarea(textarea, value = textarea?.value) {
 }
 
 /**
- * Grow an inline-editor textarea to fit its content, capped at `maxHeight`.
+ * Grow an inline-editor textarea to fit its content, capped at its
+ * stylesheet `max-height`.
  *
- * For the small inline editors (the Q&A custom answer, the queued-message
- * editor) that live outside the composer pill and want to reveal a longer
- * draft instead of scrolling a cramped fixed box. Browsers with native
- * `field-sizing: content` size from CSS, so this is a no-op there; this is the
- * measurement fallback for the rest. Shared so a new inline editor reuses one
- * sizing rule rather than copying the measure/cap/overflow dance.
+ * For the small inline editors (the Q&A custom answer) that live outside the
+ * composer pill and want to reveal a longer draft instead of scrolling a
+ * cramped fixed box. Browsers with native `field-sizing: content` size from
+ * CSS, so this is a no-op there; this is the measurement fallback for the
+ * rest. The stylesheet stays the one owner of the cap, and a border-box field
+ * counts its vertical borders, which `scrollHeight` leaves out.
  */
-export function autoGrowTextarea(textarea, maxHeight) {
+export function autoGrowTextarea(textarea, getStyle = globalThis.getComputedStyle) {
   if (!textarea?.style || textareaUsesNativeSizing()) return
   textarea.style.height = 'auto'
   const contentHeight = Number(textarea.scrollHeight) || 0
   // A display:none pane reports 0; leave the intrinsic height rather than
   // collapsing the field to nothing.
   if (contentHeight <= 0) return
-  textarea.style.height = `${Math.min(contentHeight, maxHeight)}px`
-  textarea.style.overflowY = contentHeight > maxHeight ? 'auto' : 'hidden'
+  const style = typeof getStyle === 'function' ? getStyle(textarea) : null
+  const borders = style?.boxSizing === 'border-box'
+    ? (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0)
+    : 0
+  const cap = Number.parseFloat(style?.maxHeight)
+  const height = contentHeight + borders
+  const overflows = Number.isFinite(cap) && height > cap
+  textarea.style.height = `${overflows ? cap : height}px`
+  textarea.style.overflowY = overflows ? 'auto' : 'hidden'
 }
 
 /** Collapse immediately while React is still committing an empty value. */

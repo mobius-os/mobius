@@ -369,9 +369,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   justify-items: start;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 40%, var(--border));
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 8%, transparent);
 }
 .settings-github__panel .settings-google__locked { margin-bottom: 12px; }
 .settings-github__panel a.settings__btn { gap: 6px; text-decoration: none; }
@@ -407,9 +407,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   color: var(--green-text, var(--green));
 }
 .settings-badge--warning {
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent);
   color: var(--warning-text, var(--warning));
 }
+/* The dot is a marker, so it takes the fill amber, not the darker label. */
+.settings-badge--warning::before { background: var(--warning-fill, var(--warning)); }
 .settings-badge--danger {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger-text, var(--danger));
@@ -604,6 +606,7 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
    A labelled field (label, input, hint) and the controls Settings forms
    share: a text input, a segmented choice and a switch with its label. */
 .settings-field { display: grid; gap: 6px; min-width: 0; }
+.settings-item--block > .settings-field { margin-bottom: 12px; }
 .settings-field__label { color: var(--text); font-size: 13px; font-weight: 600; line-height: 1.3; }
 .settings-field__optional { margin-left: 4px; color: var(--muted); font-weight: 400; }
 .settings-field__hint { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }

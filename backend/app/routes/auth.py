@@ -711,7 +711,8 @@ def set_model_connection_enabled(
     },
   }):
     raise HTTPException(500, "Could not save model connection preference.")
-  get_system_broadcast().publish({"type": "model_providers_changed"})
+  # Named: a switched-off connection has no allowance reading to show.
+  get_system_broadcast().publish({"type": "model_providers_changed", "provider": provider_id})
   return {"enabled": body.enabled}
 
 

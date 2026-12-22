@@ -381,7 +381,8 @@
 .gemini-step__title { font-weight: 600; color: var(--text); }
 
 .gemini-billing { display: grid; gap: 4px; }
-.gemini-billing__note { margin: 0; padding-left: 10px; border-left: 3px solid var(--accent); }
+/* A note box with a whole outline, never an accent side stripe. */
+.gemini-billing__note { margin: 0; padding: 8px 12px; border: 1px solid var(--border-light, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--text) 3%, transparent); }
 
 .gemini-disclosure { border-top: 1px solid var(--border-light); }
 .gemini-disclosure__head {

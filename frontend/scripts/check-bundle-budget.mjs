@@ -15,8 +15,13 @@ import path from 'node:path'
 // Gzip bytes of JavaScript in the first-paint closure: about 8% above the
 // 536 KiB measured when the budget was introduced (703 KiB before the
 // composer's editor moved behind a dynamic import). Raised by 1 KiB for the
-// pane host every workspace pane provides (components/ui/PaneHost.jsx).
-export const FIRST_PAINT_JS_GZIP_BUDGET = 581 * 1024
+// pane host every workspace pane provides (components/ui/PaneHost.jsx), and
+// by 1 KiB for its one-viewer-per-pane turn and link-label images (about
+// 0.3 KiB measured), which left the shell 45 bytes under the old line, and
+// by 1 KiB for paging a chat window opened at a saved reading spot toward the
+// latest message (ChatView's newer-history pages and detached-window state;
+// about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all).
+export const FIRST_PAINT_JS_GZIP_BUDGET = 583 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel'])
 
@@ -37,17 +42,30 @@ export function staticClosure(starts, readChunk) {
   return seen
 }
 
-export function firstPaintChunks(buildDir) {
-  const html = readFileSync(path.join(buildDir, 'index.html'), 'utf8')
+/** Module chunks the built HTML entry loads by `<script type="module">`. */
+export function htmlEntryChunks(html) {
   const entries = [...html.matchAll(/<script[^>]+type="module"[^>]+src="\/(assets\/[^"]+\.js)"/g)]
     .map(([, src]) => src)
   if (!entries.length) throw new Error('no module entry script in index.html')
-  const shell = readdirSync(path.join(buildDir, 'assets'))
-    .filter(name => /^Shell-[\w-]+\.js$/.test(name))
-    .map(name => `assets/${name}`)
+  return entries
+}
+
+/**
+ * The first-paint closure from the built HTML, the emitted chunk names
+ * (`assets/<name>.js`), and a reader for each chunk's code. Shared by this
+ * gate, which reads dist/, and the build's Shell preload
+ * (scripts/shell-preload.mjs), which reads the bundle before it is written.
+ */
+export function firstPaintClosure(html, chunkNames, readChunk) {
+  const shell = chunkNames.filter(name => /^assets\/Shell-[\w-]+\.js$/.test(name))
   if (shell.length !== 1) throw new Error(`expected one Shell route chunk, found ${shell.length}`)
-  const read = chunk => readFileSync(path.join(buildDir, chunk), 'utf8')
-  return staticClosure([...entries, ...shell], read)
+  return staticClosure([...htmlEntryChunks(html), ...shell], readChunk)
+}
+
+export function firstPaintChunks(buildDir) {
+  const html = readFileSync(path.join(buildDir, 'index.html'), 'utf8')
+  const names = readdirSync(path.join(buildDir, 'assets')).map(name => `assets/${name}`)
+  return firstPaintClosure(html, names, chunk => readFileSync(path.join(buildDir, chunk), 'utf8'))
 }
 
 function main() {
