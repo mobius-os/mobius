@@ -2098,7 +2098,9 @@ def notify_member_change(
 ) -> None:
   """Tell the owner someone joined her project by link, or left it: nothing
   else tells her while she is elsewhere. A link member names themselves, so
-  the name is quoted as theirs. A failed notice never undoes the change."""
+  the name is quoted as theirs. A failed notice never undoes the change, and
+  the guest's answer never waits for its delivery: a joining guest holds the
+  only way in, already spent, and a leaving one gives up after a while."""
   name, project_name = _quoted(member.display_name), _quoted(project.name)
   from app.push import notify_owner
   try:
@@ -2111,21 +2113,30 @@ def notify_member_change(
       ),
       source_type="system", source_id=str(member.id),
       target=f"/shell/?project={project.id}",
-      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}",
+      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}", later=True,
     )
   except Exception:
     db.rollback()
     log.exception("telling the owner about member %s failed", member.id)
 
 
-def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> None:
+def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
   """End one membership, whether the owner removed the person or they left
-  (``project_member_access``). From a synchronous route."""
-  member.revoked_at = now_naive_utc()
+  (``project_member_access``). False when it had already ended meanwhile, by
+  another tab or the other of the two: that one ended it, and said so. From a
+  synchronous route."""
   # Every token the membership was ever given, renewals included, stops
   # working at once (``deps.resolve_project_principal``).
-  member.token_epoch += 1
+  ended = db.query(models.ProjectMember).filter(
+    models.ProjectMember.id == member.id, models.ProjectMember.revoked_at.is_(None),
+  ).update({
+    models.ProjectMember.revoked_at: now_naive_utc(),
+    models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
+  }, synchronize_session=False)
   db.commit()
+  db.refresh(member)
+  if not ended:
+    return False
   # Their open change streams check access when woken, and close now; so
   # do their co-editing connections, told directly.
   from app import project_feed
@@ -2139,6 +2150,7 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
+  return True
 
 
 @router.post(

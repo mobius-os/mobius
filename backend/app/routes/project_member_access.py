@@ -83,7 +83,8 @@ def leave_project(
   # membership is live there); another stays as unknown as it is elsewhere.
   if principal.project_id != project_id:
     raise HTTPException(404, "Project not found.")
-  end_project_membership(db, project_id, member)
+  if not end_project_membership(db, project_id, member):
+    return Response(status_code=204)  # ended already, by whoever says so
   project = db.get(models.Project, project_id)
   owner = db.query(models.Owner).first()
   if project is not None and owner is not None:
