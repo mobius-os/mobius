@@ -150,7 +150,7 @@
 .shared-app__access-row select { min-height: 34px; padding-inline: 9px; }
 .shared-app__access-row button { min-height: 34px; padding-inline: 10px; }
 .shared-app button.shared-app__quiet { background: var(--surface-2); color: var(--text); }
-.shared-app button.shared-app__danger { background: var(--danger-fill); color: var(--accent-fg); }
+.shared-app button.shared-app__danger { background: var(--danger-fill); color: var(--danger-fg, var(--status-fg, var(--accent-fg))); }
 
 .shared-app__surface { position: relative; flex: 1; min-height: 0; background: var(--bg); }
 .shared-app__frame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--bg); }

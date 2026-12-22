@@ -2206,6 +2206,13 @@ def test_broker_admits_every_listing_query_the_community_route_sends(sort):
   assert broker_module.BROKER_ROUTE_EPOCH >= 10
 
 
+def test_broker_forwards_the_question_whether_the_owners_apps_may_take_payments():
+  assert broker_module._community_scope("GET", "/v1/community/payments", "") == "community:read"
+  assert broker_module._community_scope("GET", "/v1/community/payments", "limit=1") is None
+  assert broker_module._community_scope("POST", "/v1/community/payments", "") is None
+  assert broker_module.BROKER_ROUTE_EPOCH >= 14
+
+
 @pytest.mark.parametrize("region_options, workspace_ids", [
   (False, True), (True, False), (True, True),
 ])

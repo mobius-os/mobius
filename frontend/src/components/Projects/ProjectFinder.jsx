@@ -24,6 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveDraftCopy } from '../../lib/draftCopy.js'
 import {
   dropParked, forget, isUnsaved, leaveShown, moveBuffers, noBuffers, park, patchShown, settleCopy, settlingAt, show, unpark,
   unsavedText as unsavedTextOf,
@@ -1340,23 +1341,14 @@ export default function ProjectFinder({
 
   async function saveConflictCopy() {
     if (!selected || readOnly || busy || saving) return
-    const slash = selected.lastIndexOf('/')
-    const dir = slash >= 0 ? selected.slice(0, slash + 1) : ''
-    const name = slash >= 0 ? selected.slice(slash + 1) : selected
-    const dot = name.lastIndexOf('.')
-    const stem = dot > 0 ? name.slice(0, dot) : name
-    const suffix = dot > 0 ? name.slice(dot) : ''
-    const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
-    const target = `${dir}${stem}-draft-${stamp}${suffix}`
     const original = selected
     const copiedText = content
     const card = remoteChange
     setBusy(true); setError('')
     try {
-      await jsonOrThrow(
-        await source.writeFile(target, copiedText, null),
-        'Draft copy failed:',
-      )
+      const target = await saveDraftCopy(original, async path => {
+        await jsonOrThrow(await source.writeFile(path, copiedText, null), 'Draft copy failed:')
+      })
       // The copy holds exactly this text from now on, before anything else
       // is awaited, and settles only the file it copied, wherever that is
       // now: never the file shown in its place. Typing added since is the

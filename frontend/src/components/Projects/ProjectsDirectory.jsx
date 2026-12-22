@@ -14,9 +14,9 @@ import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 
 const SORTS = [
-  { key: 'activity', label: 'Recent activity' },
   { key: 'name', label: 'Name' },
   { key: 'created', label: 'Date created' },
+  { key: 'activity', label: 'Recent activity' },
 ]
 const SORT_STORAGE_KEY = 'mobius.projects.sort'
 

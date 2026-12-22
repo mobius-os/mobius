@@ -310,6 +310,9 @@
         }
       }
     </style>
+    <!-- The build appends one more script after the entry's own tags: on a
+         signed-in shell load it starts the Shell route's first-paint chunks
+         with the entry instead of after it has run (scripts/shell-preload.mjs). -->
   </head>
   <!-- Theme bg comes from var(--bg), set by the pre-paint script above. -->
   <body style="margin:0;background:var(--bg,#000000)">
@@ -355,8 +358,10 @@
       var bootNotice = null
       var sessionExchangePending = false
       var sessionExchangeSettledAt = 0
+      // The Shell route's preloaded chunks (scripts/shell-preload.mjs) are not
+      // needed to mount, so they never hold back the failure check.
       var entryModules = Array.prototype.map.call(
-        document.querySelectorAll('script[type="module"][src], link[rel="modulepreload"][href]'),
+        document.querySelectorAll('script[type="module"][src], link[rel="modulepreload"][href]:not([data-mobius-shell-preload])'),
         function (el) { return el.src || el.href },
       )
       // main.jsx passes its pre-render session exchange (installed shells only)
