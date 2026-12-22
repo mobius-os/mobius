@@ -1,10 +1,13 @@
 import { useCallback, useMemo, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Chat } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
-import { confirmDialog } from '../../lib/confirmDialog.js'
+import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { formatRelativeTime } from '../../lib/relativeTime.js'
+import ConfirmDialog from '../ui/ConfirmDialog.jsx'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import SearchWindow, { SearchRow, useSearchCursor } from '../GlobalSearch/SearchWindow.jsx'
 
 // The owner's chats that can be filed under this project: chats with messages
@@ -27,6 +30,12 @@ export default function ProjectChatLinker({ projectId, projectName, onClose }) {
   const [busyId, setBusyId] = useState(null)
   const [added, setAdded] = useState(() => new Set())
   const [error, setError] = useState('')
+  // The chat being asked about: moving it takes it out of another project. The
+  // question is this picker's own layer above it, so Back answers it first and
+  // it goes when the picker does.
+  const [moving, setMoving] = useState(null)
+  const { open: openMoveHistory, close: cancelMove } = useHistoryDismiss(() => setMoving(null))
+  const windowHost = useOverlayHost('window').host
   const chatsQuery = useQuery({
     queryKey: ['projects', 'linkable-chats'],
     queryFn: async () => {
@@ -37,14 +46,7 @@ export default function ProjectChatLinker({ projectId, projectName, onClose }) {
   })
   const rows = useMemo(() => linkableChats(chatsQuery.data, projectId, query, added), [chatsQuery.data, projectId, query, added])
 
-  const link = useCallback(async chat => {
-    if (!chat || busyId || added.has(chat.id)) return
-    // A chat belongs to one project; adding it here takes it out of the other.
-    if (chat.project?.name && !(await confirmDialog({
-      title: `Move “${chat.title || 'this chat'}” into this project?`,
-      message: `It leaves ${chat.project.name}.`,
-      confirmLabel: 'Move',
-    }))) return
+  const file = useCallback(async chat => {
     setBusyId(chat.id)
     setError('')
     try {
@@ -59,9 +61,17 @@ export default function ProjectChatLinker({ projectId, projectName, onClose }) {
     } finally {
       setBusyId(null)
     }
-  }, [added, busyId, projectId, queryClient])
+  }, [projectId, queryClient])
 
-  const { active, setCursor, onKeyDown, rowRef } = useSearchCursor({ count: rows.length, resetKey: query, onPick: index => void link(rows[index]) })
+  const link = chat => {
+    if (!chat || busyId || added.has(chat.id)) return
+    // A chat belongs to one project; adding it here takes it out of the other.
+    if (!chat.project?.name) { void file(chat); return }
+    openMoveHistory()
+    setMoving(chat)
+  }
+
+  const { active, setCursor, onKeyDown, rowRef } = useSearchCursor({ count: rows.length, resetKey: query, onPick: index => link(rows[index]) })
   const state = chat => (busyId === chat.id ? 'Adding…' : added.has(chat.id) ? 'Added' : formatRelativeTime(chat.activity_at || chat.updated_at))
 
   return (
@@ -86,7 +96,7 @@ export default function ProjectChatLinker({ projectId, projectName, onClose }) {
       {error && <p className="global-search__status global-search__status--error" role="alert">{error}</p>}
       {chatsQuery.isLoading ? (
         <p className="global-search__status" role="status">Loading chats…</p>
-      ) : chatsQuery.isError ? (
+      ) : chatsQuery.isError && !chatsQuery.data ? (
         <p className="global-search__status global-search__status--error" role="alert">Your chats could not be loaded.</p>
       ) : rows.length === 0 ? (
         <div className="global-search__empty global-search__empty--results"><h3>{query ? 'No matches' : 'No other chats to add'}</h3></div>
@@ -104,10 +114,22 @@ export default function ProjectChatLinker({ projectId, projectName, onClose }) {
               selected={index === active}
               disabled={!!busyId}
               onPointerMove={() => setCursor(index)}
-              onClick={() => void link(chat)}
+              onClick={() => link(chat)}
             />
           ))}
         </div>
+      )}
+      {moving && createPortal(
+        <ConfirmDialog
+          title={`Move “${moving.title || 'this chat'}” into this project?`}
+          message={`It leaves ${moving.project.name}.`}
+          confirmLabel="Move"
+          onAnswer={yes => {
+            cancelMove()
+            if (yes) void file(moving)
+          }}
+        />,
+        windowHost,
       )}
     </SearchWindow>
   )

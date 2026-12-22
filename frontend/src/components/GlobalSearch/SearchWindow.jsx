@@ -81,7 +81,9 @@ export function useSearchCursor({ count, resetKey, onPick }) {
   useEffect(() => { rowRef.current?.scrollIntoView?.({ block: 'nearest' }) }, [cursor])
   const active = count ? Math.min(cursor, count - 1) : -1
   const onKeyDown = useCallback(event => {
-    if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+    // Enter and arrows inside an input method belong to it; React's own event
+    // does not carry that flag.
+    if (event.nativeEvent?.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
     if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && count) {
       event.preventDefault()
       setCursor(Math.max(0, Math.min(count - 1, active + (event.key === 'ArrowDown' ? 1 : -1))))
