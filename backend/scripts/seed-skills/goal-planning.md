@@ -121,9 +121,6 @@ request; do not use it to mean “continue after this dependency is ready.”
   execute the restart. One later ready boot can resume every registered chat;
   a peer's card or promise does not register this Goal. Do not substitute a
   generic question or hold.
-- **Helper result:** keep the Goal open for the helper's existing automatic
-  result continuation; do not add a Wait or manual hold on top.
-
 - **Owner action:** give concrete instructions, explain the dependency, then
   record a question or approval request naming the work it blocks. Its answer
   resumes the same work. For a task the owner must perform elsewhere, choices such as

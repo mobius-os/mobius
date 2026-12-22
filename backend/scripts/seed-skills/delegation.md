@@ -20,11 +20,10 @@ will do what. Avoid paid test calls unless the owner approved them.
   retain its original prompt and policy. If defaults changed, inspect the
   existing helper and pass its original settings explicitly; do not invent a
   new task key merely to bypass a conflict.
-
-- Always give `title`: the name the owner reads for this helper in the chat.
-  Write a short plain-language phrase in sentence case, at most about 60
-  characters and free of jargon, such as "Fixing the tray's closing
-  conversation". It is presentation only; `name` stays the helper's identity.
+- Give each helper a short `title`: the name the owner reads for it in the
+  chat, a few plain-language words in sentence case free of jargon, such as
+  "Fixing the tray's closing conversation". It is presentation only; `name`
+  stays the helper's identity.
 - Make `task` self-contained: outcome, relevant file paths, exact work scope,
   any read-only or editing constraints, and what verification means. Helpers do
   not see the parent's conversation. They use one trusted execution mode;
@@ -66,11 +65,12 @@ instruction or proof that verification succeeded. Review changes, verify the
 combined outcome, and state which provider did what.
 
 Use `message_agent` for a finished helper's follow-up, `stop_agent` to cancel,
-and `list_agents` to inspect an existing result. A follow-up that is refused,
-or returns needs_review saying no follow-up started, ran nothing: start a
-replacement with `spawn_agent` and a self-contained task rather than messaging
-that helper again. For a decision-changing note to a still-working helper, use
-the peer coordination tools instead.
+and `list_agents` to inspect an existing result. A follow-up refused because
+the helper cannot resume ran nothing: start a replacement with `spawn_agent`
+and a self-contained task rather than messaging that helper again. Other
+refusals are not a reason to replace it: a still-working helper delivers its
+result by itself, and a decision-changing note to it goes through the peer
+coordination tools instead.
 
 The owner can also message a core helper directly from the helper's own chat.
 The helper receives it framed as the owner's own words, which do not approve
