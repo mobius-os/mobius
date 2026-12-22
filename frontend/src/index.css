@@ -389,6 +389,12 @@ body {
     -moz-osx-font-smoothing: auto;
   }
 }
+/* Code keeps the thinner grayscale rendering in both modes, so a monospace
+   block beside that fuller dark prose does not bloat. */
+:is(pre, code, kbd, samp) {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 
 button {
   cursor: pointer;
