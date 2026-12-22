@@ -6,7 +6,6 @@ import {
 import { invalidateEventFedCachesAfterReconnect } from './eventFedCaches.js'
 import { ownerStore, sessionStore } from '../../lib/workspaceStorage.js'
 import { requestChatChanges } from '../../lib/chatChangesNavigation.js'
-import { recoverProjectAsking } from '../../lib/recoverProject.js'
 import { notifyChatRun, notifyChatRunsReopened } from '../../lib/chatRunEvents.js'
 import { openChatWithAppDraft, openExistingChat } from '../../lib/appChatNavigation.js'
 import { clearAppNavLocation } from '../../lib/appNavLocationStore.js'
@@ -4857,6 +4856,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       return { completedAt: recovered?.completed_at }
     }
     if (action.resourceType === 'project') {
+      // Loaded when needed: its question's dialog is no part of the first download.
+      const { recoverProjectAsking } = await import('../../lib/recoverProject.js')
       const recovered = await recoverProjectAsking(action.resourceId, payload)
       // The owner dismissed the question: nothing was recovered.
       if (!recovered) return { cancelled: true }
