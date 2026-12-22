@@ -66,7 +66,19 @@ const note = { asking_run_id: 'a-ask', id: 'r-note', key: 'note', kind: 'questio
 const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'secret', revision: 1, prompt: 'Mail key',
   state: { status: 'pending' },
   secure_input: { title: 'Mail key', description: 'Goes to the mail connector.', fields: [{ name: 'api_key', label: 'API key', type: 'password' }] } }
-let open = params.get('secret') === '1' ? [secret]
+// `?approvals=<n>`: n approvals of one kind, as a review run asks them, with a
+// question among them and one approval whose options are its own.
+const approvals = Array.from({ length: Number(params.get('approvals') || 0) }, (_, i) => ({
+  asking_run_id: 'a-ask', id: `r-pr-${i}`, key: `pr-${i}`, kind: 'approval', revision: 1, action_key: `pr-status:${i}`,
+  prompt: `${['Merge', 'Open for review:', 'Push the proposed repair to'][i % 3]} acme/notes#${120 + i}`,
+  context: `Pull request: acme/notes#${120 + i}: Group the changelog by area and link every entry to its guide\nMerges into: main\nVersion: 0e0cc6c\nMethod: Add to the merge queue\nResult: Merges on GitHub with your connected account. This cannot be undone.`,
+  links: [{ label: `acme/notes#${120 + i}`, url: `https://github.com/acme/notes/pull/${120 + i}` }],
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }))
+const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'approval', revision: 1, action_key: 'github:acme/notes:pr:99:close',
+  prompt: 'Close the duplicate pull request?', links: [{ label: 'acme/notes#99', url: 'https://github.com/acme/notes/pull/99' }],
+  options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
+let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), close]
+  : params.get('secret') === '1' ? [secret]
   : params.get('onlyPublish') === '1' ? [publish]
   : params.get('readable') === '1' ? [tone, publish, channels, note]
     : mixed ? [{ ...tone, asking_run_id: 'a5' }, publish] : [tone]
@@ -294,7 +306,7 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',

@@ -1,7 +1,7 @@
 /* The chat's open owner requests as one block in the conversation, and the read-only record of it an answer leaves where it was asked. */
 
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import { Paperclip } from '@openai/apps-sdk-ui/components/Icon'
+import { ArrowUpRight, ChevronDown, Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
@@ -10,13 +10,17 @@ import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
+import { disclosureIsOpen, persistDisclosureOpen } from './disclosureState.js'
+import { openInternalLink } from './internalLink.js'
+import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { readOwnerRequestDrafts, writeOwnerRequestDrafts } from './questionDraft.js'
 import {
   CHANGED, DRAFTED, RESTART_OPTION, RESTART_PRESSING, RESTART_REQUESTED, SECRET_CONSUMING, SECRET_OPEN, SENDING, SENT, wentFromBlock,
-  UPDATED, answerAttachments, answerItems, answeredBlockView, asideReply, initialOwnerRequestsLocal, isEditable,
-  isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart, shownOptionLabel, takesFiles,
+  UPDATED, answerAttachments, answerItems, answeredBlockView, approvalChecklist, approvingOption, asideReply, canTick, checklistNote,
+  initialOwnerRequestsLocal, isApproved, isEditable, isRestartPress, ownerRequestsReducer, ownerRequestsView, rescuedDrafts, sentPart,
+  shownOptionLabel, takesFiles,
 } from './ownerRequests.js'
 import './QuestionCard.css'
 import './OwnerRequestsPanel.css'
@@ -160,6 +164,7 @@ export default function OwnerRequestsPanel({
   const [muting, setMuting] = useState(false)
   const [muteFailed, setMuteFailed] = useState(false)
   const selectionRef = useRef(null)
+  const details = useChecklistDetails(chatId)
   const panelId = useId()
   // Whether the owner is in the block: focus inside it, or a press held on it.
   const rowRef = useRef(null)
@@ -425,6 +430,7 @@ export default function OwnerRequestsPanel({
     if (text || files.length) onRescue?.({ text, files, focus: false })
   }
 
+  const checklist = approvalChecklist(entries)
   const showSubmit = submit.visible && (!sentOnly || entries.some(wentFromBlock))
   // Mute: the open entries shown here stop needing the owner, as one state
   // the server keeps per request and revision. Muted only while every one is.
@@ -486,13 +492,18 @@ export default function OwnerRequestsPanel({
       onFocus={onRowFocus} onBlur={onRowBlur} onPointerDown={onRowPointerDown}>
     <section className="qcard qcard--grouped owner-requests" aria-label="What the agent needs from you">
       <div className="qcard__questions">
-        {entries.map(entry => (
-          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={entry.state}
+        {entries.flatMap(entry => [
+          entry === checklist[0] && checklistHead({
+            checklist, disabled: local.submitting,
+            onTick: (list, on) => dispatch({ type: 'tick', requests: list.map(item => item.request), on }),
+          }),
+          <div key={entry.id} className={entryClass(entry, checklist)} data-request-id={entry.id} data-state={entry.state}
             data-scroll-anchor-key={`request:${entry.id}`}>
             {entry.request.kind === 'secret'
               ? <SecretEntry chatId={chatId} entry={entry} onDone={status => dispatch({ type: 'secret_done', entry, status })} />
-              : answerEntry({
+              : (checklist.includes(entry) ? checklistEntry : answerEntry)({
                   entry,
+                  details,
                   textId: `${panelId}-${entry.index}`,
                   selectionRef,
                   dispatch,
@@ -507,8 +518,8 @@ export default function OwnerRequestsPanel({
                   onRemoveFile: removeFile,
                   withFiles: takesFiles(entry.request),
                 })}
-          </div>
-        ))}
+          </div>,
+        ])}
       </div>
       {fileNote && !sentOnly && <div className="qcard__submit-error owner-requests__error" role="status">{fileNote}</div>}
       {showSubmit && (
@@ -564,8 +575,112 @@ const RESTARTED_NOTES = {
   activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
 }
 
+const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
+
+/** Which checklist rows the owner opened. Kept with the chat's other
+ * disclosures, so the record an approval leaves keeps the row as it was. */
+function useChecklistDetails(chatId) {
+  const [, redraw] = useState(0)
+  const key = id => `request:${id}`
+  return {
+    isOpen: id => disclosureIsOpen(chatId, key(id)),
+    toggle: id => {
+      persistDisclosureOpen(chatId, key(id), !disclosureIsOpen(chatId, key(id)))
+      redraw(count => count + 1)
+    },
+  }
+}
+
+/** The checklist's heading: how many approvals, and one control that ticks
+ * every one not answered yet, or clears the ticks once none is left. A record
+ * passes no `onTick` and shows the heading alone. */
+function checklistHead({ checklist, disabled, onTick }) {
+  const left = checklist.filter(canTick)
+  const ticked = checklist.filter(entry => isEditable(entry.state) && isApproved(entry))
+  const selecting = left.length > 0
+  return (
+    <div key="checklist" className="owner-requests__check-head">
+      <span>{checklist.length} approvals</span>
+      {onTick && (selecting || ticked.length > 0) && (
+        <button type="button" className="owner-requests__check-all" disabled={disabled}
+          onClick={() => onTick(selecting ? left : ticked, selecting)}>
+          {selecting ? 'Select all' : 'Clear'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+// "Approve …" says itself; any other wording is what the tick chooses, and is
+// shown before the owner ticks it.
+const PLAIN_YES = /^(approve|yes)\b/i
+
+/**
+ * One approval as a checklist row: a tick that chooses its approving option,
+ * what it is about, its links, and Details, which opens the rest of the
+ * ordinary entry (its full context, every option, the owner's own reply).
+ */
+function checklistEntry(props) {
+  const { entry, textId, selectionRef, dispatch, details, onInternalNav, locked } = props
+  const { request, state } = entry
+  const open = details.isOpen(entry.id)
+  const detailsId = `${textId}-details`
+  const on = isApproved(entry)
+  const yes = shownOptionLabel(approvingOption(request).label).label
+  return (
+    <>
+      <div id={textId}>
+        {optionRow({
+          rowClass: 'owner-requests__opt',
+          label: request.prompt,
+          tag: checklistNote(entry),
+          number: '',
+          role: 'checkbox',
+          active: on,
+          inactive: !isEditable(state) || locked,
+          selectionRef,
+          onPick: () => dispatch({ type: 'tick', requests: [request], on: !on }),
+          onInternalNav,
+        })}
+      </div>
+      <div className="owner-requests__check-body">
+        {!PLAIN_YES.test(yes) && <div className="owner-requests__context">Approving means: {yes}</div>}
+        {request.context && !open && <div className="owner-requests__context owner-requests__check-preview">{request.context}</div>}
+        <div className="owner-requests__check-foot">
+          {requestLinks(request, onInternalNav)}
+          <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}
+            aria-describedby={textId}
+            onClick={event => { preserveTogglePosition(event.currentTarget); details.toggle(entry.id) }}>
+            {open ? 'Less' : 'Details'}
+            <ChevronDown width={14} height={14} aria-hidden="true" />
+          </button>
+        </div>
+        <div id={detailsId} hidden={!open}>{open && answerEntry({ ...props, nested: true })}</div>
+      </div>
+    </>
+  )
+}
+
+/** The pages a request is about (its pull request first of all), to open
+ * before answering. Never part of a choice's control. */
+function requestLinks(request, onInternalNav) {
+  if (!request.links?.length) return null
+  return (
+    <div className="owner-requests__links">
+      {request.links.map(link => (
+        <a key={link.url} href={link.url} title={link.url} target="_blank" rel="noopener noreferrer"
+          onClick={event => openInternalLink(event, link.url, onInternalNav)}>
+          {link.label}<ArrowUpRight width={13} height={13} aria-hidden="true" />
+        </a>
+      ))}
+    </div>
+  )
+}
+
+// `nested`: the open details of a checklist row, which already shows the
+// prompt and the links.
 function answerEntry({
-  entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav,
+  entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
 }) {
   const { request, state, answer, files } = entry
@@ -588,9 +703,10 @@ function answerEntry({
   const replyOn = Boolean(answer?.text) && !aside
   return (
     <>
-      {entryHead(entry)}
-      <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>
+      {!nested && entryHead(entry)}
+      {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
       {request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && requestLinks(request, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
           and shown in the record too, so the entry keeps its height. The
           checkboxes' own role already tells assistive technology. */}
@@ -746,7 +862,9 @@ export function SecretEntry({ chatId, entry, onDone }) {
 export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav }) {
   const baseId = useId()
   const selectionRef = useRef(null)
+  const details = useChecklistDetails(chatId)
   const view = answeredBlockView(answers, attachments)
+  const checklist = approvalChecklist(view.entries)
   // A record saved before answers carried the question as it was asked has
   // no option rows and was never this block greyed in place: it is drawn
   // compactly, the question and the reply, with no foot to hold a size.
@@ -756,8 +874,9 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
   return (
     <section className={`qcard qcard--grouped owner-requests owner-requests--record${bare ? ' owner-requests--record-bare' : ''}`} aria-label="Your answers">
       <div className="qcard__questions">
-        {view.entries.map(entry => (
-          <div key={entry.id} className={`qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}`} data-request-id={entry.id} data-state={SENT}>
+        {view.entries.flatMap(entry => [
+          entry === checklist[0] && checklistHead({ checklist }),
+          <div key={entry.id} className={entryClass(entry, checklist)} data-request-id={entry.id} data-state={SENT}>
             {entry.request.kind === 'secret'
               ? (
                 <>
@@ -769,8 +888,9 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
                   {entry.answer.text && <p className="owner-requests__context" role="status">{entry.answer.text}</p>}
                 </>
               )
-              : answerEntry({
+              : (checklist.includes(entry) ? checklistEntry : answerEntry)({
                   entry,
+                  details,
                   textId: `${baseId}-${entry.index}`,
                   selectionRef,
                   dispatch: () => {},
@@ -780,8 +900,8 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
                   locked: true,
                   withFiles: takesFiles(entry.request),
                 })}
-          </div>
-        ))}
+          </div>,
+        ])}
       </div>
       {/* The block's own foot as it was once sent, so the record is the
           block greyed, at the same size. */}

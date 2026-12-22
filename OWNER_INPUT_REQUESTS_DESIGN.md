@@ -112,7 +112,8 @@ block only the per-turn instruction. The four retired card tools
 (`request_question`, `request_approval`, `request_restart`, `request_secret`)
 are gone: a call gets the generic unavailable-tool reply and saves nothing.
 
-**What was settled** since the chat's last completed run (at most ten) is
+**What was settled** since the chat's last completed run (at most as many as
+can be open, since one Submit can settle them all) is
 reported at the next turn start, in `list` and after compaction: key, kind,
 status, who settled it, and the answer, outcome, an approval's `option_chosen`
 (true only for an explicit option of the answered revision) or the reason. The
@@ -204,7 +205,7 @@ Helpers never receive the owner's list.
 
 `owner_input_requests.owner_requests` projects the open, shown rows: id, key,
 kind, revision, prompt, context, options (ids and labels), `multiple`,
-`action_key`; a restart's prompt from its wait's requirement; a secret's
+`links`, `action_key`; a restart's prompt from its wait's requirement; a secret's
 labels and its receipt's status (`pending`, `consuming`). It is served on chat
 detail and `/runtime`, pushed whole as `owner_requests_changed` on the chat
 stream and invalidated on the shell channel (`chat_wait_changed`,
@@ -291,6 +292,26 @@ nudge counts only requests that are not muted.
   with the record, which keeps its own quieter greys.
   A tapped choice takes focus itself, so it never raises a phone keyboard the
   owner had put away.
+- **Approving several at once.** Two or more open approvals are drawn as one
+  checklist where the first was asked (`approvalChecklist`): a square tick per
+  approval, its prompt, two lines of context, its links and Details, which
+  opens the rest of the ordinary entry in place (full context, every option,
+  the reply). "Select all" ticks every approval with no answer yet, never one
+  the owner declined or replied to, and never one that arrives later; Submit
+  then reads "Approve 5 of 18". A tick is only a pick of that approval's
+  approving option (`approvingOption`), so one press sends separate answers,
+  each at the revision shown, settled all or none like any Submit; an unticked
+  approval stays open. The platform cannot know which of an agent's options
+  means yes, so a tick is offered only for exactly two options with one
+  beginning "Not now"; any other approval keeps its full entry. An approving
+  option in its own words ("Close #99") is written on the row before it is
+  ticked. The record keeps the same rows.
+- **Links.** A question or approval shows the pages it is about under its
+  context, never inside a choice: the agent's `links` (https, or a `/shell/`
+  page), then every pull request named in full in the prompt
+  (`owner/repo#number`) or the work_key (`github:owner/repo:pr:number`).
+  `request_links` derives these when the entry is served, so requests asked
+  before links existed have them too. Records keep them.
 - **Pick or type.** On an approval, a restart and a one-choice question the
   answer is one picked option or the owner's reply (typed text and files),
   never both: typing or attaching clears the pick, and a pick sets a reply

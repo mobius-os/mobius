@@ -69,3 +69,4 @@ this file's revisions.
 | Revision | Change |
 |---|---|
 | 1 | Initial contract: definitions moved out of the control server; uniform error results with stable codes and a schema check (names, presence, types, enum values) before every call; `read_more(cursor)` replaces the `offset`/`version` paging arguments of `update_goal`, `read_goal`, `read_work_claim` and `read_agent_message`, offered to owner and helper runs. Retired names recorded: `request_question`, `request_approval`, `request_restart`, `request_secret` (→ `owner_input`), `checkpoint_chat` (→ chat-note block). |
+| 2 | `owner_input` takes `links` (label and url, at most four) on questions and approvals, shown beside the request; a pull request named in full in the prompt or the work_key is linked by the platform. |

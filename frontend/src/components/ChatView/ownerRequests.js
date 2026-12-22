@@ -69,6 +69,50 @@ export function shownOptionLabel(label) {
   return bare && bare !== text ? { label: bare, recommended: true } : { label: text, recommended: false }
 }
 
+// How an approval's options say no, as every agent is told to offer it.
+const DECLINES = /^not now\b/i
+
+/**
+ * The option a tick on the approvals checklist chooses: the other of exactly
+ * two options, one of which is "Not now". The platform cannot otherwise tell
+ * which of an agent's options means yes, so any other shape (three choices, a
+ * decline in other words) is null and keeps its own full entry.
+ */
+export function approvingOption(request) {
+  const options = request?.kind === 'approval' ? request.options || [] : []
+  const yes = options.filter(option => !DECLINES.test(String(option.label || '').trim()))
+  return options.length === 2 && yes.length === 1 ? yes[0] : null
+}
+
+/** The entries drawn together as the approvals checklist: every approval a
+ * tick can answer, once there are at least two. One alone is an ordinary
+ * entry. */
+export function approvalChecklist(entries) {
+  const list = entries.filter(entry => approvingOption(entry.request))
+  return list.length > 1 ? list : []
+}
+
+/** What the entry's picks stand for now: none that were made for an older
+ * wording or that the server refused. */
+const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANGED ? [] : entry.answer?.selected || [])
+
+/** Whether the entry's answer, as it would be sent now, is its approval. */
+export const isApproved = entry => standingPicks(entry).includes(approvingOption(entry.request)?.id)
+
+/** Whether Select all ticks the entry: open and not answered otherwise. A
+ * decline or a reply the owner already gave is theirs to change. */
+export const canTick = entry => isEditable(entry.state) && !standingPicks(entry).length && !hasReply(entry)
+
+const hasReply = entry => Boolean(String(entry.answer?.text || '').trim()) || Boolean(entry.files?.length)
+
+/** What a checklist row says beside its prompt when it is not simply ticked
+ * or not: reworded since the owner answered, declined, or replied to. */
+export function checklistNote(entry) {
+  if (entry.state === UPDATED || entry.state === CHANGED) return 'Updated'
+  if (standingPicks(entry).length) return isApproved(entry) ? '' : 'Not now'
+  return hasReply(entry) ? 'Replied' : ''
+}
+
 const ownFiles = (local, request) => (takesFiles(request) ? local.files.filter(file => file.group === request.id) : [])
 
 function filled(request, draft) {
@@ -138,6 +182,13 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, sending = E
       id: held.request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus,
     })
   }
+  // The checklist's approvals stand together, where the first of them was asked.
+  const checklist = approvalChecklist(entries)
+  if (checklist.length) {
+    const at = entries.indexOf(checklist[0])
+    const rest = entries.filter(entry => !checklist.includes(entry))
+    entries.splice(0, entries.length, ...rest.slice(0, at), ...checklist, ...rest.slice(at))
+  }
   entries.forEach((entry, index) => { entry.index = index })
   const answerable = entries.filter(entry => entry.request.kind !== 'secret' && ANSWERABLE.has(entry.state))
   const drafted = answerable.filter(entry => entry.state === DRAFTED)
@@ -149,6 +200,11 @@ export function ownerRequestsView(requests, local, recorded = EMPTY, sending = E
   // As in the composer, a file still uploading holds Submit until it lands.
   const uploading = drafted.some(entry => entry.files.some(file => file.status === 'uploading'))
   let label = count > 0 && count < total ? `Submit ${count} of ${total} answers` : 'Submit'
+  // Only approvals ticked: the button says what it grants.
+  const tickable = checklist.filter(entry => isEditable(entry.state))
+  if (count > 0 && tickable.length > 1 && drafted.every(isApproved)) {
+    label = count === tickable.length ? `Approve all ${count}` : `Approve ${count} of ${tickable.length}`
+  }
   if (count === 0 && updated > 0) label = updated === 1 ? 'Edit the updated answer to send it' : 'Edit the updated answers to send them'
   if (local.submitting) label = 'Submitting…'
   else if (total === 0) label = 'Submitted'
@@ -244,6 +300,10 @@ export function ownerRequestsReducer(state, action) {
         return { selected: on ? draft.selected.filter(id => id !== optionId) : [...draft.selected, optionId] }
       })
     }
+    case 'tick':
+      // The checklist: each request's approving option, picked or cleared.
+      return action.requests.reduce((next, request) => edited(next, request, () => (
+        { selected: action.on ? [approvingOption(request).id] : [] })), state)
     case 'type':
       // Typing a reply makes it the answer: it clears an excluding pick.
       return edited(state, action.request, () => ({
@@ -383,6 +443,7 @@ export function answeredBlockView(answers, attachments = []) {
       kind,
       prompt: String(asked?.prompt || item.prompt || ''),
       ...(asked?.context ? { context: String(asked.context) } : {}),
+      ...(Array.isArray(asked?.links) ? { links: asked.links } : {}),
       options,
       ...(asked?.multiple ? { multiple: true } : {}),
     }

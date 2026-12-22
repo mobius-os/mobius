@@ -4,6 +4,7 @@ import {
   answerAttachments, answerItems, asideReply, initialOwnerRequestsLocal, ownerRequestsReducer as reduce, ownerRequestsView as view,
   isRestartPress, restartPressOutcome, answeredBlockView, recordedSettlementIds,
   closedAwaitingRecord, traceRequests, withoutRecorded,
+  approvalChecklist, approvingOption, canTick, checklistNote,
 } from '../ownerRequests.js'
 
 // The owner-requests block's pure model: every entry has one named state, and
@@ -379,4 +380,57 @@ test('a request listed again is open, and a hidden list closes nothing', () => {
   const kept = new Map()
   assert.equal(closedAwaitingRecord(kept, shown, { ...shown, version: 4 }), kept, 'nothing closed: the same map')
   assert.equal(traceRequests([tone], kept, []).length, 1)
+})
+
+// The approvals checklist: a tick is the approving option, and only that.
+const approval = (id, labels = ['Approve this exact action', 'Not now'], more = {}) => ({
+  id, key: id, kind: 'approval', revision: 1, prompt: `Merge acme/notes#${id}`,
+  options: labels.map((label, index) => ({ id: String(index), label })), ...more,
+})
+const [one, two, three] = ['1', '2', '3'].map(id => approval(id))
+const tick = (requests, on = true) => ({ type: 'tick', requests, on })
+
+test('a tick means the option beside "Not now", wherever it stands, and nothing when that is unclear', () => {
+  assert.equal(approvingOption(one).id, '0')
+  assert.equal(approvingOption(approval('r', ['Not now (keep it open)', 'Merge it'])).id, '1')
+  for (const unclear of [['Merge', 'Squash', 'Not now'], ['Publish', 'Later'], ['Not now', 'Not now, ask me Friday'], []]) {
+    assert.equal(approvingOption(approval('r', unclear)), null, unclear.join(' / '))
+  }
+  assert.equal(approvingOption({ ...one, kind: 'question' }), null, 'a question is never ticked as an approval')
+})
+
+test('approvals stand together where the first was asked; one alone is an ordinary entry', () => {
+  const unclear = approval('u', ['Merge', 'Squash', 'Not now'])
+  const { entries } = view([tone, one, regions, two, unclear, three], initialOwnerRequestsLocal())
+  assert.deepEqual(entries.map(entry => entry.id), [tone.id, '1', '2', '3', regions.id, 'u'])
+  assert.deepEqual(entries.map(entry => entry.index), [0, 1, 2, 3, 4, 5])
+  assert.deepEqual(approvalChecklist(entries).map(entry => entry.id), ['1', '2', '3'])
+  assert.deepEqual(approvalChecklist(view([tone, one], initialOwnerRequestsLocal()).entries), [])
+})
+
+test('ticking some sends only those approvals, each as its own answer at the revision shown', () => {
+  const requests = [one, two, three]
+  const local = run([tick([one, three])])
+  const shown = view(requests, local)
+  assert.equal(shown.submit.label, 'Approve 2 of 3')
+  assert.deepEqual(answerItems(shown.entries.filter(entry => entry.state === 'drafted')), [
+    { request_id: '1', revision: 1, selected: ['0'] }, { request_id: '3', revision: 1, selected: ['0'] }])
+  assert.equal(view(requests, run([tick(requests)])).submit.label, 'Approve all 3')
+  assert.equal(view(requests, run([tick([one]), tick([one], false)])).submit.ready, false, 'unticking takes it back')
+})
+
+test('the button says Approve only when approvals are all it sends', () => {
+  const requests = [one, two, three]
+  const declined = run([tick([one]), { type: 'pick', request: two, optionId: '1' }])
+  assert.equal(view(requests, declined).submit.label, 'Submit 2 of 3 answers')
+  const answered = run([tick([one]), { type: 'type', request: tone, text: 'Casual' }])
+  assert.equal(view([tone, ...requests], answered).submit.label, 'Submit 2 of 4 answers')
+})
+
+test('Select all leaves a decline or a reply alone, and an old tick never covers a reworded approval', () => {
+  const local = run([{ type: 'pick', request: one, optionId: '1' }, { type: 'type', request: two, text: 'Why now?' }, tick([three])])
+  const entries = view([one, two, { ...three, revision: 2 }], local).entries
+  assert.deepEqual(entries.map(canTick), [false, false, true])
+  assert.deepEqual(entries.map(checklistNote), ['Not now', 'Replied', 'Updated'])
+  assert.deepEqual(entries.filter(entry => entry.state === 'drafted').map(entry => entry.id), ['1', '2'], 'the reworded one is not sent')
 })
