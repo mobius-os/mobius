@@ -312,7 +312,7 @@ def handle_invite(db, project, handle):
   """An invitation addressed to ``@handle``, as sending one makes it, without
   looking the handle up."""
   from app.routes.projects import _issue_project_invite
-  return _issue_project_invite(db, db.get(models.Project, project["id"]), f"@{handle}")
+  return _issue_project_invite(db, db.get(models.Project, project["id"]), f"@{handle}", kind="handle")
 
 
 def deliver(client, url, sender="ana"):

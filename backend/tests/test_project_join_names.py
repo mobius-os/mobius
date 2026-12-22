@@ -3,9 +3,19 @@ the link route may spend (``routes/projects.redeem_project_invite``)."""
 
 from __future__ import annotations
 
+import threading
 from urllib.parse import urlsplit
 
+import pytest
+
 from app import models
+from app.routes import identity, projects
+
+
+@pytest.fixture(autouse=True)
+def no_handle_known(monkeypatch):
+  """Each test starts as Möbius does: with no lookup of the owner's handle."""
+  monkeypatch.setattr(projects, "_owner_labels", {})
 
 
 def _project(client, auth, name="Shared"):
@@ -62,15 +72,107 @@ def test_an_invitation_addressed_to_a_handle_is_not_spent_by_link(client, auth, 
   from app.routes.projects import _issue_project_invite
 
   project = _project(client, auth)
-  invite = _issue_project_invite(db, db.get(models.Project, project), "@ana")
+  invite = _issue_project_invite(db, db.get(models.Project, project), "@ana", kind="handle")
   refused = _join(client, _secret(invite), "Ana")
   assert refused.status_code == 410
   db.expire_all()
   assert db.get(models.ProjectInvite, invite["id"]).consumed_at is None
 
 
-def test_a_link_invitation_label_never_reads_as_a_handle(client, auth):
+@pytest.mark.parametrize("label", ["@sam", "@ @sam", " @@ sam", "\u200b@sam", "\uff20sam"])
+def test_a_link_works_whatever_its_label_and_never_reads_as_a_handle(client, auth, label):
   project = _project(client, auth)
-  invite = _invite(client, auth, project, invitee_name="@sam")
+  invite = _invite(client, auth, project, invitee_name=label)
   assert invite["invitee_name"] == "sam"
   assert _join(client, _secret(invite), "Sam").status_code == 200
+
+
+def test_a_link_made_before_invitations_kept_their_kind_still_works(client, auth, db):
+  """Its label could start with an @ then."""
+  project = _project(client, auth)
+  invite = _invite(client, auth, project)
+  row = db.get(models.ProjectInvite, invite["id"])
+  row.kind, row.invitee_name = None, "@sam"
+  db.commit()
+  assert _join(client, _secret(invite), "Sam").status_code == 200
+
+
+def test_a_name_saved_before_names_were_cleaned_is_still_taken(client, auth, db):
+  project = _project(client, auth)
+  member = _member(client, auth, project, "Placeholder")
+  secret = _secret(_invite(client, auth, project))
+  # Decomposed, doubly spaced, fullwidth, and holding an invisible mark.
+  for saved, typed in [("Jose\u0301  Diaz", "Jos\u00e9 Diaz"), ("\uff33am", "Sam"), ("K\u200bim", "kim"), ("Stra\u00dfe", "STRASSE")]:
+    db.get(models.ProjectMember, member).display_name = saved
+    db.commit()
+    refused = _join(client, secret, typed)
+    assert refused.status_code == 422 and "already uses that name" in refused.json()["detail"], typed
+    db.expire_all()
+    assert db.get(models.ProjectMember, member).display_name == saved
+  owner = db.query(models.Owner).first()
+  owner.username = "Le\u0301na  B"
+  db.commit()
+  assert "owner" in _join(client, secret, "L\u00e9na b").json()["detail"]
+
+
+def test_two_guests_joining_at_once_never_share_a_name(client, auth, monkeypatch):
+  project = _project(client, auth)
+  secrets = [_secret(_invite(client, auth, project)) for _ in range(2)]
+  # Both are past everything that comes before the check when either makes it.
+  both, names = threading.Barrier(2, timeout=20), projects._owner_names
+  monkeypatch.setattr(projects, "_owner_names", lambda owner_id: (names(owner_id), both.wait())[0])
+  answers = {}
+
+  def join(secret):
+    answers[secret] = _join(client, secret, "Sam")
+
+  threads = [threading.Thread(target=join, args=(secret,)) for secret in secrets]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join(30)
+  assert sorted(answer.status_code for answer in answers.values()) == [200, 422]
+  monkeypatch.setattr(projects, "_owner_names", names)
+  refused = next(secret for secret, answer in answers.items() if answer.status_code == 422)
+  assert _join(client, refused, "Sam B").status_code == 200
+
+
+def test_the_owners_handle_is_known_without_anyone_opening_people(client, auth, monkeypatch):
+  handles = {"now": "lena_b"}
+
+  async def handle(_db, _owner):
+    if handles["now"] is None:
+      raise RuntimeError("account service down")
+    return handles["now"]
+
+  monkeypatch.setattr(identity, "owner_handle", handle)
+  project = _project(client, auth)
+  secret = _secret(_invite(client, auth, project))
+
+  def expire():
+    projects._owner_labels.update({key: (0.0, label) for key, (_until, label) in projects._owner_labels.items()})
+
+  # Nothing looked it up yet (Möbius just started).
+  assert "owner" in _join(client, secret, "Lena_B").json()["detail"]
+  # Renamed since: once the remembered answer is old, the new handle counts.
+  handles["now"] = "lena_c"
+  expire()
+  assert "owner" in _join(client, secret, "lena_c").json()["detail"]
+  # The service cannot say: the last handle it gave still counts, and nobody
+  # is kept out by the outage.
+  handles["now"] = None
+  expire()
+  assert "owner" in _join(client, secret, "lena_c").json()["detail"]
+  assert _join(client, secret, "lena_b").status_code == 200
+
+
+def test_joining_never_waits_long_for_the_owners_handle(client, auth, monkeypatch):
+  import asyncio
+
+  async def stuck(_db, _owner):
+    await asyncio.sleep(60)
+
+  monkeypatch.setattr(identity, "owner_handle", stuck)
+  monkeypatch.setattr(projects, "_OWNER_LABEL_WAIT", 0.05)
+  project = _project(client, auth)
+  assert _join(client, _secret(_invite(client, auth, project)), "Sam").status_code == 200
