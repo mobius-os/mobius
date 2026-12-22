@@ -107,3 +107,18 @@ test('the picker only marks a saved app model selected on its own installation',
     assert.equal(html.includes('aria-pressed="true"'), installation === 'current')
   }
 })
+
+test('a pending switch to an app model without a known installation can still be confirmed', () => {
+  const catalog = { ...registry, providers: { ...registry.providers, 'app-7': [{ id: 'base', label: 'Base' }] } }
+  const appRequest = { ...request, provider: 'app-7', model: 'base' }
+  const client = statuses['app-7']
+  statuses['app-7'] = { configured: true }
+  try {
+    const html = render({ status: 'error', request: appRequest, error: 'Could not switch.', result: null }, { catalog })
+    assert.match(html, />Switch provider</)
+    assert.match(html, /role="alert"[^>]*>Could not switch\./)
+  } finally {
+    if (client === undefined) delete statuses['app-7']
+    else statuses['app-7'] = client
+  }
+})
