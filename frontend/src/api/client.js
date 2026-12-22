@@ -1833,9 +1833,6 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
     emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
-    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
-      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
-    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
