@@ -553,6 +553,9 @@ class PlatformUpdatePreview(TypedDict):
   files: list[PlatformFileChange]
   diff: str | None
   diff_truncated: bool
+  # The revision ``diff`` and ``files`` compare against, so a file left out of
+  # a truncated ``diff`` can be loaded on its own (``preview_file_diff``).
+  diff_base: NotRequired[str]
   conflict_paths: list[str]
   # Local image-owned changes the release's official image will not run
   # (:func:`local_image_changes`). They stay in the checkout; the update
@@ -7211,6 +7214,39 @@ def _preview_diff(repo: Path, base: str, target: str) -> tuple[str | None, bool]
   return (text or None), False
 
 
+class PlatformFileDiff(TypedDict):
+  """Response shape for ``GET /api/platform/update-preview/file-diff``."""
+
+  diff: str | None
+  truncated: bool
+
+
+def preview_file_diff(
+  repo: Path = PLATFORM_REPO, *, base: str, target: str, path: str,
+) -> PlatformFileDiff:
+  """One file's unified diff for a reviewed ``base..target``.
+
+  The review's combined diff stops at :data:`MAX_PREVIEW_DIFF_CHARS`, so a large
+  update loads each remaining file's diff when the owner opens it. Read-only;
+  both revisions must already be commits in the clone (a preview made them so),
+  and the path is matched literally. One file is capped at the same bound.
+  """
+  for sha in (base, target):
+    known = _git("cat-file", "-e", f"{sha}^{{commit}}", repo=repo, check=False)
+    if known.returncode != 0:
+      raise PlatformUpdateError("update_plan_stale")
+  proc = _git(
+    "diff", "--no-ext-diff", f"{base}..{target}", "--", f":(literal){path}",
+    repo=repo, check=False,
+  )
+  if proc.returncode != 0:
+    raise RuntimeError("git could not produce this file's diff")
+  text = proc.stdout
+  if len(text) > MAX_PREVIEW_DIFF_CHARS:
+    return PlatformFileDiff(diff=text[:MAX_PREVIEW_DIFF_CHARS], truncated=True)
+  return PlatformFileDiff(diff=text or None, truncated=False)
+
+
 def platform_update_preview(
   repo: Path = PLATFORM_REPO,
   *,
@@ -7368,7 +7404,7 @@ def _platform_update_preview_unlocked(
     commits_truncated=total_commits > len(commits),
     commits=commits,
     files=_preview_files(repo, change_base, target),
-    diff=diff, diff_truncated=truncated,
+    diff=diff, diff_truncated=truncated, diff_base=change_base,
     conflict_paths=sorted(set(conflict_paths)),
     retired_paths=[item.as_dict() for item in retired],
     local_image_paths=[],

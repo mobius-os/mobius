@@ -9,6 +9,7 @@ import FileDiffList, {
   buildFileRows,
   collapseFileRows,
   expandedFileKeys,
+  fileFromOwnDiff,
   filePreviewState,
   splitPath,
 } from '../FileDiffList.jsx'
@@ -284,4 +285,20 @@ test('a hunk missing its lines renders instead of throwing', () => {
     }),
   )
   assert.match(html, /@@ -1 \+1 @@/, 'the hunk header still renders')
+})
+
+test('a file loaded on its own matches its row and renders as a diff', () => {
+  const own = [
+    'diff --git a/src/b.js b/src/b.js',
+    '--- a/src/b.js',
+    '+++ b/src/b.js',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    '',
+  ].join('\n')
+  const file = fileFromOwnDiff(own, 'src/b.js')
+  assert.equal(file.path, 'src/b.js')
+  assert.equal(filePreviewState({ file }, false, false), 'diff')
+  assert.equal(fileFromOwnDiff('', 'src/b.js'), undefined)
 })

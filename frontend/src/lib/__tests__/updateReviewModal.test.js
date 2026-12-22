@@ -18,6 +18,9 @@ test('platform update delegates file disclosures to the canonical list', () => {
   assert.match(modal, /<UnifiedDiff[\s\S]*diff=\{preview\?\.diff\}/)
   assert.match(modal, /summaryOverrides=\{files\}/)
   assert.match(modal, /diffTruncated=\{!!preview\?\.diff_truncated\}/)
+  // A large update's left-out files load their own diff from the reviewed pair.
+  assert.match(modal, /loadFileDiff=\{diffBase && reviewedTarget \? loadFileDiff : null\}/)
+  assert.match(modal, /api\.platform\.updateFileDiff\(\{ base: diffBase, target: reviewedTarget, path \}\)/)
   assert.doesNotMatch(modal, /urm__file|toggleFile|diffByPath|<DiffView/)
   assert.doesNotMatch(modalCss, /\.urm__file/)
 })
@@ -74,12 +77,10 @@ test('successful apply projection survives an unavailable follow-up status read'
 test('errors have one alert owner and results focus a live control', () => {
   assert.match(modal, /<div className="urm__error">/ )
   assert.match(modal, /<Alert color="danger"/)
-  assert.match(modal, /buttonRef=\{resultActionRef\}/)
   assert.doesNotMatch(modal, /className="urm__error" role="alert"/)
-  assert.match(modal, /ref=\{resultActionRef\}/)
-  assert.match(modal, /applyAttemptedRef\.current = true/)
-  assert.match(modal, /applyAttemptedRef\.current && !busy/)
   assert.match(modal, /tabIndex=\{-1\}/)
+  // Apply closes the review; focus returns to the Updates row's action once
+  // it is enabled again, where the outcome is shown.
   assert.match(updates, /ref=\{actionRef\}/)
   assert.match(updates, /restoreFocus\.current = true/)
   assert.match(updates, /actionRef\.current\.focus/)
@@ -148,10 +149,10 @@ test('a proven-complete review offers a single Done, never a contradictory repai
   // rolled_back state showed "There's nothing to apply" alongside a "Not now" +
   // agent repair offer. The no-op case must suppress the repair reason
   // and collapse to one clear Done button.
-  assert.match(modal, /const nothingToApply = !!preview && actionable === false && !hasResult/)
-  assert.match(modal, /\(resultState === 'conflict' \|\| nothingToApply\) \? null : platformUpdateRepairReason/)
+  assert.match(modal, /const nothingToApply = !!preview && actionable === false/)
+  assert.match(modal, /nothingToApply \? null : platformUpdateRepairReason/)
   assert.match(modal, /nothingToApply \? <button[^>]*onClick=\{requestClose\}[^>]*>Done<\/button>/)
-  assert.match(modal, /\{!nothingToApply && <button[^>]*>\{observing \? 'Keep working' : 'Not now'\}/)
+  assert.match(modal, /\{!nothingToApply && <button[^>]*>Not now<\/button>/)
 })
 
 test('asking for help names one ordinary chat and explains the restart boundary', () => {
@@ -179,7 +180,6 @@ test('predicted overlaps hand the update to an agent instead of Apply', () => {
 
 test('primary update guidance avoids deployment jargon', () => {
   assert.match(modal, /Möbius will briefly go offline while the updated system starts/)
-  assert.match(modal, /earlier source was restored/)
   assert.doesNotMatch(modal, /This replaces the container/)
   assert.doesNotMatch(modal, /Prepare source/)
   assert.doesNotMatch(modal, /Preserve container setup|Keep my setup/)
@@ -213,6 +213,14 @@ test('a lost Apply reply is followed as progress, never offered as a failure to 
   // Settling ends the notice before any real outcome is shown.
   assert.match(requests, /function settled\(\) \{[^}]*setNotice\(''\)/)
   assert.match(requests, /observedApplyResult\(outcome, status\)\s*setNotice\(''\)\s*setError\(result\.error\)/)
-  assert.match(modal, /\{busy && applyNotice && <p className="urm__notice">\{applyNotice\}<\/p>\}/)
-  assert.match(updates, /applyNotice=\{update\.notice\}/)
+  assert.match(updates, /\{!review && update\.notice && <p className="platform-updates__description" role="status">\{update\.notice\}<\/p>\}/)
+})
+
+test('a running update lives in the Updates row and never holds Settings', () => {
+  // Apply starts the update and closes the review in the same press; the row
+  // shows the live phase and its outcome while the rest of Settings is usable.
+  assert.match(modal, /void \(reviewedUpdateUsesContainerRebuild\(preview\) \? onRebuild\(plan\) : onApply\(plan\)\)\s*onClose\(\)/)
+  assert.doesNotMatch(modal, /resultState|applyProgress|UPDATE_PHASE_LABELS|observing/)
+  assert.match(updates, /phase === 'applying' \? <ApplyProgressLabel phase=\{update\.progress\?\.phase\} \/>/)
+  assert.match(updates, /UPDATE_PHASE_LABELS\[phase\]/)
 })

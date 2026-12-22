@@ -15,9 +15,26 @@ import VersionRows from './VersionRows.jsx'
 import { ChatPreviewSurface } from '../Shell/AppChatPreview.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import { usePaneHost } from '../ui/PaneHost.jsx'
+import useElapsedWhile from '../../hooks/useElapsedWhile.js'
+import { elapsedLabel } from '../ChatView/toolTasks.js'
 import './PlatformUpdates.css'
 
 const RESTART_CONFIRM_MIN_MS = 500
+
+// What a running Apply is doing, shown in the Updates row while the rest of
+// Settings stays usable.
+const UPDATE_PHASE_LABELS = {
+  preparing: 'Preparing the update…', fetching: 'Getting the reviewed version…',
+  reconciling: 'Combining the update with your local changes…',
+  testing: 'Checking that your local changes still work on this version. This can take several minutes…',
+  validating: 'Checking the update…', building: 'Getting everything ready…',
+  finalizing: 'Finishing the update…',
+}
+
+function ApplyProgressLabel({ phase }) {
+  const elapsed = useElapsedWhile(true)
+  return <>{UPDATE_PHASE_LABELS[phase] || 'Preparing the update…'} {elapsedLabel(elapsed)}</>
+}
 
 export default function PlatformUpdates({ active, refreshToken, onOpenChat, inertBoundaryRef }) {
   const { chooseAgent, agentPicker } = useUpdateAgentChoice()
@@ -159,6 +176,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           ? { label: confirmRestart === 'primary' ? 'Confirm restart' : 'Restart to finish', act: () => pressRestart('primary') }
           : { label: phase === 'checking' ? 'Checking…' : 'Check for updates', act: check }
   const status = recoveryRequired || activeRebuild ? rebuildStatusLine(rebuild)
+    : phase === 'applying' ? <ApplyProgressLabel phase={update.progress?.phase} />
+    : phase === 'rebuilding' ? 'Starting the reviewed system update…'
     : settling ? 'Confirming the new container…'
     : update.reconnecting ? 'Restarting Möbius…'
       : !platform ? 'Checking update status…' : platformUpdateStatusLabel(platform)
@@ -295,8 +314,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
           onApply={plan => update.execute(plan, 'apply')}
           onRebuild={plan => update.execute(plan, 'rebuild')}
           onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
-          onChooseAgent={update.chooseAgent} applying={phase === 'applying'} rebuilding={phase === 'rebuilding'}
-          resolving={phase === 'resolving'} observing={update.reconnecting} applyError={update.error} applyErrorCode={update.errorCode} applyNotice={update.notice} onRefreshReview={update.clearError} applyProgress={update.progress} />
+          onChooseAgent={update.chooseAgent} resolving={phase === 'resolving'}
+          applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} />
       )}
       {active && previewChatId && <ChatPreviewSurface key={previewChatId} label="update-repair-preview"
         chatId={previewChatId} hostRef={previewHostRef} opener={actionRef} fallbackTitle="Finishing the update"

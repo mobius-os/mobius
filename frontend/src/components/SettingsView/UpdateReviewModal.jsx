@@ -4,22 +4,12 @@ import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import { X } from '@openai/apps-sdk-ui/components/Icon'
 import { api } from '../../api/client.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
-import useElapsedWhile from '../../hooks/useElapsedWhile.js'
-import { elapsedLabel } from '../ChatView/toolTasks.js'
 import { retiredLocalCopies, shortSha, summarizePreview } from '../../lib/platformUpdatePreview.js'
 import { deploymentKindLabel, platformActivationLabel, reviewedUpdateUsesContainerRebuild } from '../../lib/platformUpdateState.js'
 import UnifiedDiff from '../DiffView/UnifiedDiff.jsx'
 import UpdateRepairAction from './UpdateRepairAction.jsx'
 import { platformUpdateRepairReason } from '../../lib/platformUpdateRepair.js'
 import './UpdateReviewModal.css'
-
-const UPDATE_PHASE_LABELS = {
-  preparing: 'Preparing the update…', fetching: 'Getting the reviewed version…',
-  reconciling: 'Combining the update with your local changes…',
-  testing: 'Checking that your local changes still work on this version. This can take several minutes…',
-  validating: 'Checking the update…', building: 'Getting everything ready…',
-  finalizing: 'Finishing the update…',
-}
 
 function localImagePathLabel(path) {
   if (path === 'Dockerfile') return 'Tools and versions included with Möbius'
@@ -47,13 +37,12 @@ export function RetiredLocalCopies({ copies }) {
 
 export default function UpdateReviewModal({
   intent = 'update', platform, rebuild, onClose, onApply, onRebuild, onResolve, onChooseAgent,
-  applying, rebuilding, resolving, observing, applyError, applyErrorCode, applyNotice, onRefreshReview, applyProgress,
+  resolving, applyError, applyErrorCode, onRefreshReview,
   restoreFocusRef, inertBoundaryRef, onRepairReady,
 }) {
   const [preview, setPreview] = useState(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [resultState, setResultState] = useState('')
   const [parking, setParking] = useState(false)
   const parkingRef = useRef(false)
   const mountedRef = useRef(true)
@@ -63,11 +52,10 @@ export default function UpdateReviewModal({
   }, [])
   const dialogRef = useRef(null)
   const closeRef = useRef(null)
-  const resultActionRef = useRef(null)
-  const applyAttemptedRef = useRef(false)
-  const inFlight = applying || rebuilding || resolving || parking
-  const busy = inFlight || observing
-  const applyElapsed = useElapsedWhile(applying)
+  // Apply hands the update to the Settings row and closes this review, so
+  // only the agent hand-off can be in flight while it is open.
+  const inFlight = resolving || parking
+  const busy = inFlight
 
   const loadPreview = useCallback(async () => {
     setLoading(true); setLoadError(''); setPreview(null); onRefreshReview?.()
@@ -127,16 +115,24 @@ export default function UpdateReviewModal({
     }
   }
 
-  async function handleApply() {
-    applyAttemptedRef.current = true
+  // The update runs from Settings' Updates row, which shows its progress and
+  // outcome (overlap, rollback, errors) and keeps the rest of Settings usable.
+  // The review only starts it; it never holds the pane while it runs.
+  function handleApply() {
     const plan = { plan_id: preview.plan_id, current_sha: preview.current_sha,
       target_sha: preview.target_sha, image_digest: preview.image_digest }
-    const result = await (reviewedUpdateUsesContainerRebuild(preview) ? onRebuild(plan) : onApply(plan))
-    if (result?.state === 'conflict' || result?.state === 'rolled_back') setResultState(result.state)
-    // The request owner returns ok only for an explicit accepted domain outcome.
-    // HTTP success alone never closes this review.
-    else if (result?.ok) onClose()
+    void (reviewedUpdateUsesContainerRebuild(preview) ? onRebuild(plan) : onApply(plan))
+    onClose()
   }
+  // A large update's combined diff is cut short; each remaining file loads its
+  // own diff from the same reviewed revisions when opened.
+  const diffBase = preview?.diff_base
+  const reviewedTarget = preview?.target_sha
+  const loadFileDiff = useCallback(async path => {
+    const response = await api.platform.updateFileDiff({ base: diffBase, target: reviewedTarget, path })
+    if (!response.ok) throw new Error('file diff unavailable')
+    return response.json()
+  }, [diffBase, reviewedTarget])
   const summary = summarizePreview(preview)
   const target = shortSha(preview?.target_sha)
   const commits = preview?.commits || []
@@ -144,7 +140,6 @@ export default function UpdateReviewModal({
   const activation = preview?.activation
   const rebuildUpdate = reviewedUpdateUsesContainerRebuild(preview)
   const finish = preview?.operation === 'finish' || intent === 'finish'
-  const hasResult = ['conflict', 'rolled_back'].includes(resultState)
   const hasPlan = !!(preview?.plan_id && preview?.current_sha && preview?.target_sha)
   const actionable = preview?.actionable
   const localImagePaths = preview?.local_image_paths || []
@@ -156,45 +151,24 @@ export default function UpdateReviewModal({
   // The review proved there is nothing to apply. A leftover rolled_back flag
   // must not turn this into a "needs repair" offer — that is the contradictory
   // "already complete + agent repair" state. Show a single Done instead.
-  const nothingToApply = !!preview && actionable === false && !hasResult
-  const phaseLabel = (applyProgress?.plan_id === preview?.plan_id && UPDATE_PHASE_LABELS[applyProgress?.phase]) || 'Preparing the update…'
-  const progressLabel = observing ? 'Confirming the request. No second update will be sent…' : rebuilding ? 'Starting the reviewed system update…'
-    : `${phaseLabel} ${elapsedLabel(applyElapsed)}`
+  const nothingToApply = !!preview && actionable === false
   const needsRestart = activation?.level === 'server_restart'
-  const repairReason = (resultState === 'conflict' || nothingToApply) ? null : platformUpdateRepairReason({
-    preview, platform: { ...platform, state: resultState || platform?.state }, error: applyError, errorCode: applyErrorCode,
+  const repairReason = nothingToApply ? null : platformUpdateRepairReason({
+    preview, platform, error: applyError, errorCode: applyErrorCode,
   })
-  useEffect(() => {
-    // Result and repair actions can be rendered while the request owner is
-    // still settling its phase. Wait for the action to become enabled before
-    // moving focus; otherwise focusing a disabled button is a no-op and the
-    // pane loses its recovery affordance.
-    if (applyAttemptedRef.current && !busy && (resultState || repairReason)) {
-      resultActionRef.current?.focus({ preventScroll: true })
-    }
-  }, [busy, repairReason, resultState])
 
   return (
     <div className="urm__overlay" role="presentation" onClick={requestClose}>
       <div ref={dialogRef} className="urm" role="dialog" aria-modal="false" aria-labelledby="urm-title"
         tabIndex={-1} onClick={event => event.stopPropagation()}>
         <div className="urm__head">
-          <h2 id="urm-title" className="urm__title">{hasResult
-            ? (resultState === 'conflict' ? 'Update not applied' : 'Update rolled back')
-            : finish ? 'Finish update' : 'Review update'}</h2>
+          <h2 id="urm-title" className="urm__title">{finish ? 'Finish update' : 'Review update'}</h2>
           <button ref={closeRef} type="button" className="urm__close" onClick={requestClose} aria-label="Close" disabled={inFlight}>
             <X width={20} height={20} />
           </button>
         </div>
         <div className="urm__body">
-          {hasResult ? (
-            <div className="urm__notice" role="status">
-              <strong>{resultState === 'conflict' ? 'Your current version is still running.' : 'Your earlier source was restored.'}</strong>
-              <p>{resultState === 'conflict'
-                ? 'Your local changes overlap this update. Resolve the overlap in chat when you’re ready.'
-                : 'The update did not pass its checks. Your chats, apps, and saved changes are still there. Review the details before trying again.'}</p>
-            </div>
-          ) : loading ? <p className="urm__notice" role="status">Checking this update…</p>
+          {loading ? <p className="urm__notice" role="status">Checking this update…</p>
             : loadError ? <p className="urm__notice" role="status">{loadError}</p>
               : !actionable ? <p className="urm__notice" role="status">There’s nothing to apply. This update is already complete.</p>
                 : <>
@@ -240,30 +214,27 @@ export default function UpdateReviewModal({
                         <code className="urm__sha">{shortSha(commit.sha)}</code> {commit.subject}
                       </li>)}</ul>
                     </section>}
-                    {files.length > 0 && <UnifiedDiff diff={preview?.diff} summaryOverrides={files} diffTruncated={!!preview?.diff_truncated} />}
+                    {files.length > 0 && <UnifiedDiff diff={preview?.diff} summaryOverrides={files} diffTruncated={!!preview?.diff_truncated}
+                      loadFileDiff={diffBase && reviewedTarget ? loadFileDiff : null} />}
                   </details>
                 </>}
-          {busy && <p className="urm__notice" role="status">{parking ? 'Preparing the reviewed update for an agent…' : progressLabel}</p>}
-          {busy && applyNotice && <p className="urm__notice">{applyNotice}</p>}
+          {parking && <p className="urm__notice" role="status">Preparing the reviewed update for an agent…</p>}
         </div>
         {fixError && <div className="urm__error"><Alert color="danger" variant="soft" description={fixError} /></div>}
         {applyError && <div className="urm__error">{repairReason
           ? <details><summary>Failure details</summary><p>{applyError}</p></details>
           : <Alert color="danger" variant="soft" description={applyError} />}</div>}
         <div className="urm__foot">
-          {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>{observing ? 'Keep working' : 'Not now'}</button>}
-          {nothingToApply ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
-          : needsAgent && hasPlan ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
+          {!nothingToApply && <button type="button" className="settings__btn settings__btn--sm settings__btn--outline" onClick={requestClose} disabled={inFlight}>Not now</button>}
+          {nothingToApply ? <button type="button" className="settings__btn settings__btn--sm" onClick={requestClose} disabled={busy}>Done</button>
+          : needsAgent && hasPlan ? <button type="button" className="settings__btn settings__btn--sm"
             onClick={handleFixWithAgent} disabled={busy || loading}>{parking ? 'Preparing…' : resolving ? 'Opening chat…' : 'Fix with an agent'}</button>
           : repairReason ? <>
-            <UpdateRepairAction preview={preview} platform={{ ...platform, state: resultState || platform?.state }} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} disabled={busy || loading} buttonRef={resultActionRef} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
+            <UpdateRepairAction preview={preview} platform={platform} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} disabled={busy || loading} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
-          : hasResult ? <button ref={resultActionRef} type="button" className="settings__btn settings__btn--sm"
-            onClick={resultState === 'conflict' ? onResolve : requestClose} disabled={busy}>
-            {resultState === 'conflict' ? (resolving ? 'Opening…' : 'Resolve in chat') : 'Done'}
-          </button> : (loadError || ['update_plan_stale', 'update_plan_invalid', 'activation_changed'].includes(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
+          : (loadError || ['update_plan_stale', 'update_plan_invalid', 'activation_changed'].includes(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
             : <button type="button" className="settings__btn settings__btn--sm" onClick={handleApply} disabled={busy || loading || !actionable || !hasPlan}>
-              {busy ? 'Updating…' : rebuildUpdate ? 'Update now' : 'Apply update'}
+              {rebuildUpdate ? 'Update now' : 'Apply update'}
             </button>}
         </div>
       </div>

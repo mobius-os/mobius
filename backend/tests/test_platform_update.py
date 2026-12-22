@@ -5450,6 +5450,34 @@ def test_update_preview_caps_large_diff(clone_env):
   assert len(preview["diff"]) == pu.MAX_PREVIEW_DIFF_CHARS
 
 
+def test_file_left_out_of_a_large_preview_loads_its_own_diff(clone_env, monkeypatch):
+  origin, platform = clone_env
+  monkeypatch.setattr(pu, "MAX_PREVIEW_DIFF_CHARS", 2_000)
+  _advance_origin(origin, edits={
+    "backend/app/a_big.py": "x" * 5_000 + "\n",
+    "backend/app/z small.py": "small = 1\n",
+  }, msg="big and small")
+  pu._fetch(platform)
+  preview = pu.platform_update_preview(platform)
+  assert preview["diff_truncated"] is True
+  assert "z small.py" not in preview["diff"]
+
+  own = pu.preview_file_diff(
+    platform, base=preview["diff_base"], target=preview["target_sha"],
+    path="backend/app/z small.py",
+  )
+
+  assert own["truncated"] is False
+  assert "+small = 1" in own["diff"]
+  assert "a_big.py" not in own["diff"]
+
+
+def test_file_diff_refuses_revisions_the_clone_does_not_hold(clone_env):
+  _origin, platform = clone_env
+  with pytest.raises(pu.PlatformUpdateError):
+    pu.preview_file_diff(platform, base="0" * 40, target="1" * 40, path="README.md")
+
+
 def test_update_preview_reports_exact_total_beyond_rendered_commit_cap(
   clone_env, monkeypatch,
 ):
