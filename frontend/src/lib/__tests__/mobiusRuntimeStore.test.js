@@ -1987,6 +1987,139 @@ test('useDocument ignores a late refresh from the previous path', async () => {
   assert.deepEqual(updateInput, { id: 'b', body: 'server:b' })
 })
 
+for (const stage of ['read', 'merge', 'context', 'write']) {
+  test('useDocument reports a failed ' + stage + ' once and accepts the next edit', async t => {
+    freshEnv()
+    const failure = new Error(stage)
+    const errors = []
+    let fail = false
+    const check = phase => { if (fail && stage === phase) throw failure }
+    const doc = await renderUseDocument({
+      async getWithVersion() {
+        check('read')
+        return { value: 1, version: 'v1' }
+      },
+      subscribe: () => () => {},
+      async durableWrite() {
+        check('write')
+        return { durability: 'synced', version: 'v2' }
+      },
+    }, 'saved.json', {
+      initial: 0,
+      merge: (_, mine) => { check('merge'); return mine },
+      conflictContext: () => { check('context') },
+      onError: (error, info) => errors.push({ error, info }),
+    })
+    t.after(doc.cleanup)
+    await waitFor(() => doc.state().status === 'ready')
+    fail = true
+    await assert.rejects(doc.handle.set(2), failure)
+    assert.equal(doc.state().status, 'error')
+    assert.equal(doc.state().lastError, failure)
+    assert.deepEqual(errors, [{ error: failure, info: { path: 'saved.json', phase: 'update' } }])
+    fail = false
+    await doc.handle.set(3)
+    assert.equal(doc.state().value, 3)
+    assert.equal(doc.state().status, 'ready')
+    assert.equal(doc.state().lastError, null)
+  })
+}
+
+for (const stage of ['read', 'merge', 'context', 'write']) {
+  for (const observer of ['throws', 'rejects']) {
+    test('useDocument rejects a failed ' + stage + ' with its own error when onError ' + observer, async t => {
+      freshEnv()
+      const failure = new Error(stage)
+      const observerFailure = new Error('observer ' + observer)
+      const logged = []
+      const unhandled = []
+      const onUnhandled = reason => unhandled.push(reason)
+      const consoleError = console.error
+      console.error = (...args) => logged.push(args)
+      process.on('unhandledRejection', onUnhandled)
+      t.after(() => {
+        console.error = consoleError
+        process.off('unhandledRejection', onUnhandled)
+      })
+      let fail = false
+      const check = phase => { if (fail && stage === phase) throw failure }
+      const doc = await renderUseDocument({
+        async getWithVersion() {
+          check('read')
+          return { value: 1, version: 'v1' }
+        },
+        subscribe: () => () => {},
+        async durableWrite() {
+          check('write')
+          return { durability: 'synced', version: 'v2' }
+        },
+      }, 'observed.json', {
+        initial: 0,
+        merge: (_, mine) => { check('merge'); return mine },
+        conflictContext: () => { check('context') },
+        onError: observer === 'throws'
+          ? () => { throw observerFailure }
+          : async () => { throw observerFailure },
+      })
+      t.after(doc.cleanup)
+      await waitFor(() => doc.state().status === 'ready')
+      fail = true
+      await assert.rejects(doc.handle.set(2), failure)
+      assert.equal(doc.state().lastError, failure)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(logged.map(args => args[1]), [observerFailure])
+      fail = false
+      await doc.handle.set(3)
+      assert.equal(doc.state().status, 'ready')
+    })
+  }
+}
+
+test('useDocument rejects a failed refresh with its own error when onError throws', async t => {
+  freshEnv()
+  const failure = new Error('refresh')
+  const observerFailure = new Error('observer')
+  const logged = []
+  const consoleError = console.error
+  console.error = (...args) => logged.push(args)
+  t.after(() => { console.error = consoleError })
+  let fail = false
+  const doc = await renderUseDocument({
+    async getWithVersion() {
+      if (fail) throw failure
+      return { value: 1, version: 'v1' }
+    },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: 'v2' }),
+  }, 'refresh.json', { initial: 0, onError: () => { throw observerFailure } })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().status === 'ready')
+  fail = true
+  await assert.rejects(doc.handle.refresh(), failure)
+  assert.equal(doc.state().lastError, failure)
+  assert.deepEqual(logged.map(args => args[1]), [observerFailure])
+})
+
+test('useDocument retries a conflicting write without reporting a terminal error', async t => {
+  freshEnv()
+  let attempts = 0
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: async () => ({ value: 1, version: 'v1' }),
+    subscribe: () => () => {},
+    async durableWrite() {
+      if (++attempts === 1) throw Object.assign(new Error('retry'), { code: 'conflict' })
+      return { durability: 'synced', version: 'v2' }
+    },
+  }, 'retry.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  await doc.handle.set(2)
+  assert.equal(attempts, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
+})
+
 test('useDocument serializes updates and reconciles item ids by content identity', async () => {
   const { server } = freshEnv()
   const s = await newStorage()

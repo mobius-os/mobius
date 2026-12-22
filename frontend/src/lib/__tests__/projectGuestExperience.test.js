@@ -239,9 +239,14 @@ const ended = async () => {
   globalThis.__sharePage.listeners.get('mobius:ephemeral-auth-expired')?.()
   throw new Error('EMBED_AUTH_EXPIRED')
 }
-// Until the page's asynchronous steps (a digest, a request) have settled.
+// An invitation digest runs off the event loop. Hundreds of setImmediate
+// turns can pass before it completes, especially on a busy CI runner.
 async function settle(done) {
-  for (let turn = 0; turn < 500 && !done(); turn += 1) await flush()
+  const deadline = performance.now() + 5000
+  while (!done()) {
+    assert.ok(performance.now() < deadline, 'the shared project page did not reach its expected state')
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
 }
 
 function openSharePage({ path = '/shared/project/project-9', hash = '', stored = {}, session = {}, storageFails = false, tab = null } = {}) {

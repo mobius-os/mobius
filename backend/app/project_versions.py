@@ -144,7 +144,7 @@ def _project_lock(project_id: str, *, exclusive: bool) -> Iterator[Path]:
 def keep(project_id: str, content: bytes) -> str:
   """Keep one version durably and return its revision.
 
-  Idempotent: an existing blob only has its kept time refreshed. Raises
+  Idempotent: refresh a good copy's kept time; replace a damaged one. Raises
   ``OverflowError`` for content larger than the file API accepts and
   ``OSError`` when the store cannot be written; callers that keep before
   writing therefore fail before changing anything."""
@@ -153,7 +153,8 @@ def keep(project_id: str, content: bytes) -> str:
   revision = revision_of(content)
   blob = _blob_path(project_id, revision)
   with _project_lock(project_id, exclusive=False):
-    if blob.is_file():
+    # Merely finding the file does not mean a rollback can read it.
+    if blob.is_file() and read(project_id, revision) is not None:
       os.utime(blob)
       return revision
     # atomic_write fsyncs the file before its rename; the folder fsync makes
@@ -218,6 +219,12 @@ def keep_file(project_id: str, target: Path) -> str | None:
   except OSError:
     return None
   return keep(project_id, content)
+
+
+def _stored_size_limit(size: int) -> int:
+  """The largest zlib stream ``keep`` can write for ``size`` input bytes
+  (zlib's ``compressBound``)."""
+  return size + (size >> 12) + (size >> 14) + (size >> 25) + 13
 
 
 class Attempt:
@@ -700,12 +707,24 @@ def discard_original(project_id: str, original: Path) -> None:
 
 
 def read(project_id: str, revision: str | None) -> bytes | None:
-  """One kept version, or None when it was never kept (or no longer is)."""
+  """One kept version, or None when it was never kept (or no longer is).
+
+  Both the stored bytes and their inflated content are bounded by what
+  ``keep`` can have written, so a damaged blob costs at most one version's
+  memory and reads as missing (and ``keep`` then replaces it)."""
   if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
     return None
+  stored_limit = _stored_size_limit(MAX_VERSION_BYTES)
   try:
-    content = zlib.decompress(_blob_path(project_id, revision).read_bytes())
+    with _blob_path(project_id, revision).open("rb") as blob:
+      stored = blob.read(stored_limit + 1)
+    if len(stored) > stored_limit:
+      return None
+    inflate = zlib.decompressobj()
+    content = inflate.decompress(stored, MAX_VERSION_BYTES + 1)
   except (OSError, zlib.error):
+    return None
+  if len(content) > MAX_VERSION_BYTES or not inflate.eof:
     return None
   # A damaged blob must never be served as the version it names.
   return content if revision_of(content) == revision else None

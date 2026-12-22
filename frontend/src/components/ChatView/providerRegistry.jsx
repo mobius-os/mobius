@@ -3,6 +3,8 @@
  *  the background-agent defaults. It lives in its own light module (no heavy
  *  panel dependencies) so every surface reads the same source of truth and can
  *  be exercised in isolation. */
+import { appQueries } from '../../hooks/queries.js'
+import AppIcon from '../AppIcon.jsx'
 import './providerRegistry.css'
 
 
@@ -174,13 +176,25 @@ export function providerSetupTarget(id) {
   return app ? { kind: 'app', appId: Number(app[1]) } : null
 }
 
+/** An app provider's mark is its app's own icon, with the app's initials
+ *  while the icon loads, when it has none, or before the shell's reconciled
+ *  apps list is cached. It only reads that list, never fetches it. */
+function AppProviderLogo({ appId, label }) {
+  const apps = appQueries.list.useCached()
+  const app = (apps || []).find(row => row.id === appId)
+  return <AppIcon className="csp__app-logo" item={app} label={label} size={64} />
+}
+
 export function providerInfoFor(id, status) {
   if (PROVIDER_INFO[id]) return PROVIDER_INFO[id]
   const label = status?.[id]?.name || id
+  const appId = providerSetupTarget(id)?.appId
   return {
     id,
     label,
-    Logo: () => <span aria-hidden="true">{label.charAt(0).toUpperCase()}</span>,
+    Logo: appId
+      ? () => <AppProviderLogo appId={appId} label={label} />
+      : () => <span aria-hidden="true">{label.charAt(0).toUpperCase()}</span>,
     efforts: ['low', 'medium', 'high'].map(value => ({
       value, label: value.charAt(0).toUpperCase() + value.slice(1),
     })),

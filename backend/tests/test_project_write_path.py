@@ -88,6 +88,71 @@ def _apply(db, project_id, *changes, actor="owner", name="Owner"):
 
 # -- browser saves stay a strict compare-and-set -------------------------------------
 
+@pytest.mark.parametrize(("other", "blocked"), [
+  ({"from_path": "b.txt", "path": "new.txt"}, "new.txt"),
+  ({"from_path": "a.txt", "path": "another.txt"}, "a.txt"),
+  ({"path": "new.txt"}, "new.txt"),
+  ({"path": "a.txt"}, "a.txt"),
+])
+def test_one_batch_cannot_reuse_either_name_of_a_move(client, auth, db, other, blocked):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  _save(client, auth, project_id, "b.txt", "b", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "move-overlap",
+    "changes": [
+      {"path": "extra.txt", "content": "ZQ=="},
+      {"from_path": "a.txt", "path": "new.txt", "content": "YQ==", "base_revision": _rev("a")},
+      {**other, "content": "Yg=="},
+    ],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "path_reused"
+  assert response.json()["detail"]["path"] == blocked
+  assert "more than one change" in response.json()["detail"]["message"]
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert (root / "b.txt").read_bytes() == b"b"
+  assert not any((root / p).exists() for p in ("extra.txt", "new.txt", "another.txt"))
+
+
+@pytest.mark.parametrize("changes", [
+  [{"path": "new/child.txt", "content": "Yw=="},
+   {"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")}],
+  [{"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")},
+   {"path": "new/child.txt", "content": "Yw=="}],
+  [{"path": "new/child.txt", "content": "Yw=="}, {"path": "new", "content": "Yg=="}],
+])
+def test_one_batch_cannot_write_a_file_where_another_change_puts_a_folder(client, auth, db, changes):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "file-and-folder", "changes": changes,
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "path_reused"
+  assert response.json()["detail"]["path"] == "new"
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert not os.path.lexists(root / "new")  # no folder left behind to block a retry
+
+
+def test_disjoint_moves_in_one_batch_still_land(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  for name in ("a", "b"):
+    _save(client, auth, project_id, name, name, None)
+  _apply(db, project_id, *(pm.Change(path=f"{name}.txt", from_path=name, base_revision=_rev(name),
+                                    content=name.encode()) for name in ("a", "b")))
+  for name in ("a", "b"):
+    assert not (root / name).exists()
+    assert (root / f"{name}.txt").read_text() == name
+
+
 def test_a_save_and_the_version_it_replaced_are_kept_before_it_is_acknowledged(client, auth, db):
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
   # Written directly (no route recorded it), then replaced by a collaborator.
@@ -1707,6 +1772,64 @@ def test_a_damaged_kept_version_is_never_served_as_the_version_it_names(client, 
   import zlib
   project_versions._blob_path(project_id, revision).write_bytes(zlib.compress(b"tampered\n"))
   assert project_versions.read(project_id, revision) is None
+
+
+@pytest.mark.parametrize("damage", ["truncated", "wrong content"])
+def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeypatch, damage):
+  import zlib
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  revision = _save(client, auth, project_id, "notes.txt", "old\n", None)
+  blob = project_versions._blob_path(project_id, revision)
+  blob.write_bytes(blob.read_bytes()[:-2] if damage == "truncated" else zlib.compress(b"other\n"))
+  assert project_versions.read(project_id, revision) is None
+
+  def fail_record(*args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail_record)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("notes.txt", b"new\n", revision))
+  assert (root / "notes.txt").read_bytes() == b"old\n"
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
+def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
+  import tracemalloc
+  import zlib
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"old\n")
+  blob = project_versions._blob_path(project_id, revision)
+  if damage == "inflates past the limit":
+    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+  else:
+    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+
+  tracemalloc.start()
+  try:
+    assert project_versions.keep(project_id, b"old\n") == revision
+    peak = tracemalloc.get_traced_memory()[1]
+  finally:
+    tracemalloc.stop()
+  assert peak < 1024 * 1024
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("size", ["empty", "largest"])
+def test_keeping_a_healthy_version_again_reuses_its_copy(client, auth, monkeypatch, size):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  content = b"" if size == "empty" else os.urandom(project_versions.MAX_VERSION_BYTES)
+  revision = project_versions.keep(project_id, content)
+
+  def no_rewrite(*args, **kwargs):
+    raise AssertionError("a healthy copy was written again")
+
+  monkeypatch.setattr(project_versions.storage_io, "atomic_write", no_rewrite)
+  assert project_versions.keep(project_id, content) == revision
+  assert project_versions.read(project_id, revision) == content
 
 
 def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, auth, db):
