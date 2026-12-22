@@ -27,7 +27,9 @@ source lock, by one rule:
 A change goes to its own path, unless the file it was made on was moved
 since: then it follows the file (``project_files.follow``), even when a new
 file has taken the old name. A strict change (below) is refused instead,
-naming where the file went.
+naming where the file went. Two changes that need the same name (a move's
+old or new name, or a file where another puts a folder) land nothing
+(``PathReused``): each was decided against the same files.
 
 The whole changeset then lands as one transaction (``project_writes
 .land_many``): every version kept first, then the files written and every
@@ -48,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -108,6 +111,20 @@ class MoveBlocked(Exception):
 
   def __init__(self, path: str):
     super().__init__(f"{path} is already taken")
+    self.path = path
+
+
+class PathReused(Exception):
+  """Two changes of one changeset need the same name: a move's old or new
+  name that another change also writes (often one that followed a file
+  moved meanwhile), or a file where another change puts a folder. Every
+  change was planned against the same files, so nothing lands. Unlike a
+  taken name (``MoveBlocked``), splitting a move into a removal and a new
+  file does not help: the writer frees the name and sends its changes
+  again."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} is used by more than one change of the changeset")
     self.path = path
 
 
@@ -254,6 +271,9 @@ def apply_changes(
       executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
     plans.append((change, result, landed))
+  reused = _reused_path(writes)
+  if reused is not None:
+    raise PathReused(reused)
   landing = project_writes.plan(writes)
   with project_member_storage.counted(project_id, root, actor_key, landing) as count:
     landed_list = count.report(project_writes.land_many(landing, txn_id, builds=builds))
@@ -278,6 +298,28 @@ def apply_changes(
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
+
+
+def _reused_path(writes: list[project_writes.Write]) -> str | None:
+  """A name two of ``writes`` need (``PathReused``), or None. Every write was
+  planned against the same files: a move must own both of its names, even
+  when another change followed an earlier rename onto one, and no file may
+  stand where another write puts a folder."""
+  moves = [write for write in writes if write.moves_from]
+  uses = Counter(write.path for write in writes)
+  uses.update(move.moves_from for move in moves)
+  for move in moves:
+    for path in (move.moves_from, move.path):
+      if uses[path] > 1:
+        return path
+  files = {write.path for write in writes if not write.deletes}
+  for path in sorted(files):
+    parts = path.split("/")
+    for depth in range(1, len(parts)):
+      folder = "/".join(parts[:depth])
+      if folder in files:
+        return folder
+  return None
 
 
 def _would_lose(root: Path, path: str) -> bool:

@@ -232,3 +232,95 @@ export function creditsMoney(value, currency) {
 function currencySymbol(currency) {
   return { GBP: '£', USD: '$', EUR: '€' }[String(currency || '').toUpperCase()] || ''
 }
+
+
+/**
+ * An earnings or payout amount the service gives as decimal credits ("8.004"),
+ * rounded half up to the cent in its currency, whole amounts without ".00"
+ * ("$8"). One credit is one unit of that currency. Rounding reads the decimal
+ * digits themselves, so "1.005" is $1.01 rather than a binary float's $1.
+ */
+export function earningsMoney(credits, currency) {
+  return money(centsOf(credits), currency)
+}
+
+function centsOf(credits) {
+  const match = /^(-?)(\d+)(?:\.(\d*))?$/.exec(String(credits ?? '').trim())
+  if (!match) return Math.round(Number(credits) * 100)
+  const [, sign, whole, fraction = ''] = match
+  const digits = fraction.padEnd(3, '0')
+  const cents = Number(whole) * 100 + Number(digits.slice(0, 2)) + (Number(digits[2]) >= 5 ? 1 : 0)
+  return sign ? -cents : cents
+}
+
+/**
+ * What to tell the owner after withdrawing earnings or keeping them as
+ * credits, as `{ text, provisional }`. A withdrawal Stripe has not confirmed
+ * is not a failure, and what is said about it is provisional: the next
+ * wallet read states where it stands instead (useWallet).
+ *
+ * The service pays any credits owed out of a conversion before the rest
+ * becomes spendable, and its receipt names the whole amount converted, so
+ * that amount is never promised as spendable.
+ *
+ * A withdrawal's amount is already net: the service repays credits owed
+ * from cleared earnings first and sends exactly the amount it showed. A
+ * reversed one returns that amount to earnings; the debt repaid stays repaid.
+ * A receipt names an amount only when its amount reads as one.
+ *
+ * Only a receipt the service confirmed as reversed says the transfer did not
+ * happen. Any other answer (a missing or unrecognised status, an unreadable reply, a lost
+ * connection: `payoutUncertain`) may still have moved money, so it is told as
+ * unknown and provisional until the wallet is read again.
+ */
+export function payoutOutcome(action, result, currency) {
+  const stated = /^\d+(?:\.\d+)?$/.test(String(result?.amount ?? '').trim())
+  const amount = stated ? earningsMoney(result.amount, currency) : ''
+  if (result?.status === 'needs_review') {
+    return { provisional: true, text: 'This withdrawal is being checked with Stripe by a person at Möbius. '
+      + 'It is usually settled within two working days.' }
+  }
+  if (result?.status === 'pending') {
+    return { provisional: true, text: 'Stripe has not confirmed this yet. Your money is safe; check again in a moment.' }
+  }
+  if (result?.status === 'reversed') {
+    return { provisional: false, text: action === 'withdraw'
+      ? `Stripe reversed this transfer, and ${amount || 'the withdrawal amount'} went back to your earnings.`
+      : 'That did not go through.' }
+  }
+  if (result?.status !== 'done') return payoutUncertain(action)
+  return {
+    provisional: false,
+    text: action === 'withdraw'
+      ? `${amount || 'Your withdrawal'} is on its way to your Stripe account.`
+      : `${amount ? `${amount} of earnings` : 'Your earnings'} became credits, after paying off any credits you owed.`,
+  }
+}
+
+/** An outcome nobody confirmed either way: never a failure, never a send again. */
+export function payoutUncertain(action) {
+  return {
+    provisional: true,
+    text: action === 'withdraw'
+      ? 'We could not confirm whether this withdrawal was sent. Check it before trying again; checking never starts another.'
+      : 'We could not confirm whether these earnings became credits. Your wallet below shows where they stand.',
+  }
+}
+
+/**
+ * Whether a failed payout request may still have reached the service: no
+ * answer at all, or a server-side failure other than one that says the
+ * request was never sent. A 4xx refusal is definite.
+ */
+export function payoutErrorUncertain(error) {
+  const status = Number(error?.status)
+  if (!status) return true
+  return status >= 500 && error?.code !== 'payouts_unsupported'
+}
+
+/** The service's reason a button is off, as a sentence. */
+export function sentence(reason) {
+  const text = String(reason || '').trim()
+  if (!text) return ''
+  return `${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? '' : '.'}`
+}
