@@ -2,23 +2,22 @@
    is the project's sidebar; on a phone it is a drawer over the project
    (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
-   level at a time (`sub`: Files, then Changes), with Back to the level above. Its header is one
-   row the height of the Möbius bar (back to All projects, the project's icon
-   and name, and Settings at its end), so New chat sits where it does in the Möbius sidebar. */
+   level at a time (`sub`: Files, then Changes). Its header is one row the
+   height of the Möbius bar (the project's icon and name, and its search), so
+   New chat sits where it does in the Möbius sidebar. Header and bottom row stay
+   on every level; a level in starts with one row naming it, which steps back. */
 import { useContext, useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
-import X from 'lucide-react/dist/esm/icons/x.mjs'
 import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
 import './ProjectNav.css'
 
 // One row: icon, label and a quiet count at its end. A row that opens a
-// window (`popup: 'dialog'`) says so to assistive tech. A row with `onClose`
-// (an open item on a phone) has a close button at its end.
+// window (`popup: 'dialog'`) says so to assistive tech.
 function NavRow({ item }) {
-  const { label, Icon, current, end, onClick, onClose, disabled, popup, className = '' } = item
-  const row = (
+  const { label, Icon, current, end, onClick, disabled, popup, className = '' } = item
+  return (
     <button
       type="button"
       className={`drawer__item project-nav__row${className ? ` ${className}` : ''}${current ? ' drawer__item--active' : ''}`}
@@ -31,15 +30,6 @@ function NavRow({ item }) {
       <span className="drawer__item-text">{label}</span>
       {end != null && end !== '' && <span className="drawer__item-count">{end}</span>}
     </button>
-  )
-  if (!onClose) return row
-  return (
-    <div className="drawer__row">
-      {row}
-      <button type="button" className="project-nav__close" aria-label={`Close ${label}`} title="Close" onClick={onClose}>
-        <X width={16} height={16} aria-hidden="true" />
-      </button>
-    </div>
   )
 }
 
@@ -54,7 +44,7 @@ export default function ProjectNav({
   headerAction = null,
   // The bottom row, where the Möbius sidebar keeps Settings.
   footer = null,
-  // Rows at the top: [{ id, label, Icon, current, end, onClick, onClose, disabled, popup }].
+  // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
   artifacts = null,
@@ -62,7 +52,8 @@ export default function ProjectNav({
   groups = [],
   // The project's chats, below its groups.
   chats = null,
-  // One level in: { title, backLabel, onBack, aside, content }; `inside` shows it.
+  // One level in: { title, onBack, aside, items, content }; `inside` shows it.
+  // `items` are rows above the content, and `aside` ends the title's row.
   sub = null,
   inside = false,
   // A phone's drawer: { open, onClose }.
@@ -102,18 +93,19 @@ export default function ProjectNav({
         <SidebarResizeHandle width={sidebar.width} onWidthChange={sidebar.onWidthChange} panelRef={navRef} resizingClass="project-nav--resizing" />
       )}
       <div className="project-nav__viewport">
+      <div className="project-nav__header">
+        {/* One way back at a time: a level in steps back from its own row. */}
+        {onAllProjects && !inside && (
+          <button type="button" className="project-nav__icon project-nav__home" aria-label={allProjectsLabel} title={allProjectsLabel} onClick={onAllProjects}>
+            <ChevronLeft width={18} height={18} aria-hidden="true" />
+          </button>
+        )}
+        <ProjectIdentityIcon project={project} size={30} />
+        <div className="project-nav__name">{title}</div>
+        {headerAction}
+      </div>
       <div className="project-nav__track">
         <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
-          <div className="project-nav__header">
-            {onAllProjects && (
-              <button type="button" className="project-nav__icon project-nav__home" aria-label={allProjectsLabel} title={allProjectsLabel} onClick={onAllProjects}>
-                <ChevronLeft width={18} height={18} aria-hidden="true" />
-              </button>
-            )}
-            <ProjectIdentityIcon project={project} size={30} />
-            <div className="project-nav__name">{title}</div>
-            {headerAction}
-          </div>
           <div className="project-nav__scroll">
             {items.map(item => <NavRow key={item.id} item={item} />)}
             {artifacts}
@@ -125,18 +117,21 @@ export default function ProjectNav({
             ))}
             {chats}
           </div>
-          {footer && <div className="drawer__group drawer__group--bottom">{footer}</div>}
         </div>
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
-          <div className="project-nav__top">
-            <button type="button" className="project-nav__back" onClick={sub?.onBack}>
-              <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.backLabel || project.name}</span>
-            </button>
+          <div className="project-nav__subtitle">
+            <h2>
+              <button type="button" className="project-nav__back" title="Back" aria-label={`${sub?.title || ''}, back`} onClick={sub?.onBack}>
+                <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.title || ''}</span>
+              </button>
+            </h2>
+            {sub?.aside}
           </div>
-          <div className="project-nav__subtitle"><h2>{sub?.title || ''}</h2>{sub?.aside}</div>
+          {sub?.items?.map(item => <NavRow key={item.id} item={item} />)}
           <div className="project-nav__sub">{sub?.content}</div>
         </div>
       </div>
+      {footer && <div className="drawer__group drawer__group--bottom">{footer}</div>}
       </div>
     </nav>
   )

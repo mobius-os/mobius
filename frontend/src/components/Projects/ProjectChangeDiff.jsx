@@ -1,7 +1,7 @@
 /* Saved changes open in the file pane; one renderer owns diff states in unified or side-by-side layout. */
 import { useMemo } from 'react'
-import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import Undo2 from 'lucide-react/dist/esm/icons/undo-2.mjs'
+import { entryIcon } from './ProjectFileTree.jsx'
 import DiffView from '../DiffView/DiffView.jsx'
 import { parseUnifiedDiff } from '../DiffView/parseUnifiedDiff.js'
 import { gitStatusPresentation } from '../../lib/projectGit.js'
@@ -66,14 +66,18 @@ export function SplitDiff({ file, labels = ['Last commit', 'Now'] }) {
   )
 }
 
-// One changed file in the Changes list: its letter (M, A, D), its line counts,
-// and Discard when the viewer may take it back to the last commit.
+// One changed file in the Changes list: its name, the folder it is in, its line
+// counts, and Discard when the viewer may take it back to the last commit. The
+// name says when the file is new or gone, as its counts do.
 export default function ProjectChangeDiff({ change, onOpenFile, active = false, onDiscard = null, busy = false }) {
-  const { code, label } = gitStatusPresentation(change.status)
+  const { label } = gitStatusPresentation(change.status)
+  const name = change.path.split('/').pop()
+  const folder = change.path.slice(0, -name.length - 1)
   return <div className={`project-change-diff${active ? ' project-change-diff--active' : ''}`}>
-    <button type="button" className="project-change-diff__open" aria-label={`View changes in ${change.path}`} aria-current={active ? 'true' : undefined} onClick={() => onOpenFile(change.path)}>
-      <span className={`project-finder__git-badge project-finder__git-badge--${change.status}`} title={label}>{code}</span>
-      <span className="project-change-diff__name" title={change.path}>{change.path}</span>
+    <button type="button" className="project-change-diff__open" aria-label={`View changes in ${change.path}, ${label.toLowerCase()}`} aria-current={active ? 'true' : undefined} title={`${change.path} · ${label}`} onClick={() => onOpenFile(change.path)}>
+      <span className="project-change-diff__icon" aria-hidden="true">{entryIcon({ type: 'file', name }, 16)}</span>
+      <span className={`project-change-diff__name${change.status === 'deleted' ? ' project-change-diff__name--deleted' : ''}`}>{name}</span>
+      <small className="project-change-diff__folder">{folder}</small>
       {change.binary ? <small>Binary</small> : <ChangeLineCounts {...change} />}
     </button>
     {onDiscard && (
@@ -82,11 +86,4 @@ export default function ProjectChangeDiff({ change, onOpenFile, active = false, 
       </button>
     )}
   </div>
-}
-
-// "4 changed ›" beside the Files title, in plain text like the Files row's
-// count; it opens Changes.
-export function ChangesCount({ count, onClick }) {
-  if (!count) return null
-  return <button type="button" className="project-changes-count" onClick={onClick} aria-label={`${count} changed, show changes`}>{count} changed<ChevronRight size={14} aria-hidden="true" /></button>
 }

@@ -651,32 +651,6 @@
 .project-finder__title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; }
 .project-finder__scan { flex: 0 0 auto; color: var(--muted); font-size: 11px; }
 
-.project-finder__git-summary {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 42%;
-  height: 25px;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 0 7px;
-  border: 1px solid var(--border-light);
-  border-radius: 7px;
-  color: var(--muted);
-  background: var(--surface);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.project-finder__git-summary span { overflow: hidden; text-overflow: ellipsis; }
-.project-finder__git-summary b { color: var(--text); font-weight: 650; }
-.project-finder__version-action {
-  min-height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
-  border: 1px solid var(--border-light); border-radius: 999px; color: var(--muted);
-  background: transparent; font: inherit; font-size: 11px; font-weight: 650; cursor: pointer;
-}
-.project-finder__version-action:hover { color: var(--text); background: var(--surface); }
-.project-finder__version-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
 .project-finder__changes {
   border-bottom: 1px solid var(--border-light);
   color: var(--muted);
@@ -695,12 +669,20 @@
 }
 .project-finder__changes > summary::-webkit-details-marker { display: none; }
 .project-finder__changes > summary > span { display: inline-flex; align-items: center; gap: 7px; }
-.project-finder__commit { display: grid; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--border-light); }
-.project-finder__commit > label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 11px; font-weight: 700; }
-.project-finder__commit > div { display: flex; gap: 7px; }
-.project-finder__commit input { min-width: 0; flex: 1; min-height: 38px; padding: 7px 9px; border: 1px solid var(--border-light); border-radius: 8px; color: var(--text); background: transparent; font: inherit; }
-.project-finder__commit button { min-height: 38px; padding: 7px 10px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 11px; font-weight: 700; }
-.project-finder__commit small { color: var(--muted); font-size: 10px; }
+.project-finder__commit { display: grid; gap: 6px; padding: 4px 12px 10px; }
+.project-finder__commit > div { display: flex; gap: 8px; }
+.project-finder__commit input { min-width: 0; flex: 1; min-height: 36px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); background: transparent; font: inherit; font-size: 13.5px; }
+.project-finder__commit input:focus-visible { outline: none; border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
+.project-finder__commit button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; color: var(--text); background: var(--btn-fill, var(--surface-2)); box-shadow: inset 0 0 0 1px var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent)); font: inherit; font-size: 13.5px; font-weight: 500; cursor: pointer; }
+.project-finder__commit button:disabled { opacity: .5; cursor: default; }
+.project-finder__commit small { color: var(--muted); font-size: 12px; }
+/* "History is off · Turn on", or the branch and GitHub: one quiet line on the
+   rows' own edges. */
+.project-finder__history { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 0 12px; color: var(--muted); font-size: 14px; }
+.project-finder__history > svg { flex: none; }
+.project-finder__history > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-finder__history button { flex: none; min-height: 36px; padding: 0; border: 0; color: var(--text); background: none; font: inherit; cursor: pointer; }
+.project-finder__history button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .project-finder__changes[open] > summary { color: var(--text); background: var(--surface); }
 .project-finder__change-list {
   max-height: 216px;
@@ -997,6 +979,8 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-finder__diff-total { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px; font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .project-finder__diff-total b { color: var(--green); font: inherit; }
 .project-finder__diff-total i { color: var(--danger); font: inherit; font-style: normal; }
+/* In the sidebar the counts are part of the row, in its own type. */
+.project-nav .project-finder__diff-total { font: 400 12px/1 var(--font); font-variant-numeric: tabular-nums; }
 .project-finder__pane-actions { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 7px; }
 .project-finder__pane-actions button {
   display: inline-flex;
@@ -1539,39 +1523,41 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 .project-update-status { color: var(--green); font-size: 12px; }
 .project-workspace__view { position: relative; }
-/* Changed files are navigation rows; patches use the main pane's full width. */
-/* Changed files are navigation rows with their letter, line counts and
-   Discard; patches use the main pane's full width. */
-.project-change-diff { display: flex; align-items: center; gap: 2px; border-radius: 6px; }
-.project-change-diff:hover { background: var(--surface); }
-.project-change-diff--active { background: var(--surface-2); }
-.project-change-diff__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 4px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.project-change-diff__name { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
-.project-change-diff__name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
-/* Who changed it, under the name. */
-.project-change-diff__name > small { overflow: hidden; color: var(--muted); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
-.project-change-diff small { color: var(--muted); font-size: 11px; }
-.project-change-diff__undo { flex: 0 0 auto; display: grid; place-items: center; width: 30px; height: 30px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; }
-.project-change-diff:hover .project-change-diff__undo, .project-change-diff__undo:focus-visible { opacity: 1; }
+/* Changed files are rows like the file tree's: name, folder, line counts and
+   Discard. Patches use the main pane's full width. */
+.project-change-diff { display: flex; align-items: center; border-radius: 8px; }
+.project-change-diff:hover { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.project-change-diff--active { background: var(--sel-fill, var(--surface-2)); }
+.project-change-diff__open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.project-change-diff__icon { flex: none; display: grid; color: var(--muted); }
+.project-change-diff__name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-change-diff__name--deleted { color: var(--muted); text-decoration: line-through; }
+.project-change-diff small { flex: none; color: var(--muted); font-size: 12px; }
+.project-change-diff .project-change-diff__folder { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-change-diff__undo { flex: none; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+/* Under a mouse Discard takes the counts' place while the row is pointed at,
+   so every count sits on the sidebar's right edge. */
+@media (hover: hover) {
+  .project-change-diff { position: relative; }
+  .project-change-diff__undo { position: absolute; right: 4px; opacity: 0; }
+  .project-change-diff:is(:hover, :focus-within) .project-change-diff__undo { opacity: 1; }
+  .project-change-diff:has(.project-change-diff__undo):is(:hover, :focus-within) .project-change-diff__open > :last-child { visibility: hidden; }
+}
 .project-change-diff__undo:hover { color: var(--text); background: var(--surface-2); }
 .project-change-diff__undo:disabled { opacity: .45; cursor: default; }
-@media (hover: none) { .project-change-diff__undo { opacity: 1; } }
-.project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 4px 0; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+@media (hover: none) {
+  .project-change-diff__open { min-height: 44px; }
+  .project-change-diff__undo { width: 44px; height: 44px; }
+}
+.project-finder__change-list .project-finder__discard-all { align-self: flex-start; margin: 6px 0 0; padding: 8px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
 .project-finder__discard-all:hover { color: var(--danger); background: var(--surface); }
 .project-finder__discard-all:disabled { opacity: .5; cursor: default; }
-.project-finder__section-label { display: flex; align-items: center; gap: 6px; padding: 10px 12px 4px; border-top: 1px solid var(--border-light); color: var(--text); font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
-.project-finder__section-label span { padding: 0 6px; border-radius: 8px; color: var(--muted); background: var(--surface-2); font-size: 10px; line-height: 16px; }
 .project-finder__hint { margin: 0; padding: 6px 12px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .project-finder__hint button { padding: 0; border: 0; color: var(--text); background: none; font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
-/* Each changed file's letter, in its status colour. */
+/* A changed file's letter in the tree, in its status colour. */
 .project-finder__git-badge--modified { color: var(--warning); }
 .project-finder__git-badge--added, .project-finder__git-badge--untracked { color: var(--green); }
 .project-finder__git-badge--deleted, .project-finder__git-badge--conflict { color: var(--danger); }
-/* "4 changed ›" beside the Files title: a plain link that opens Changes. */
-.project-changes-count { margin-left: auto; display: inline-flex; align-items: center; gap: 1px; padding: 4px 0; border: 0; color: var(--text); background: transparent; font: 500 12.5px/1 var(--font); cursor: pointer; }
-.project-changes-count:hover { text-decoration: underline; text-underline-offset: 3px; }
-.project-finder__git-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
-.project-finder__git-controls .project-finder__git-summary { margin-right: auto; }
 .project-finder__view-switch { display: flex; flex: 0 0 auto; gap: 4px; padding: 4px 10px; border-bottom: 1px solid var(--border-light); }
 .project-finder__view-switch button { min-height: 36px; padding: 6px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
 .project-finder__view-switch button:hover { color: var(--text); background: var(--surface); }
