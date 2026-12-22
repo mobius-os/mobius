@@ -946,7 +946,13 @@ async def _broker_on_demand_exchange(
           "tools": [core.tool_instructions(listed[item]) for item in wanted],
         })
       tool = listed.get(name)
-      if tool is not None and core.needs_instructions(tool, arguments):
+      if tool is None:
+        # Without its definition, nothing says an empty call is harmless.
+        return _tool_result(message.get("id"), {
+          "error": f"No tool named {name} on this connection.",
+          "available": sorted(str(key) for key in listed),
+        }, is_error=True)
+      if core.needs_instructions(tool, arguments):
         return _tool_result(message.get("id"), {
           "message": f"{name} was called without inputs, so it did not run. Call it again with at least one input. Its instructions:",
           **core.tool_instructions(tool),

@@ -300,7 +300,7 @@ function unwrapAppTool(tool) {
   }
 }
 
-// Tools merged in contract revision 6 keep the wording of the tool each form
+// Tools merged in contract revision 2 keep the wording of the tool each form
 // replaced, so a new call and a saved historical one read the same.
 function controlForm(tool) {
   const bare = bareControlName(tool?.tool)

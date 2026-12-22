@@ -753,7 +753,7 @@ TOOL_DEFINITIONS = {
         "cancel": {"type": "string", "minLength": 1,
                    "description": "Owner-called-off reason, not an unreachable-work shortcut."},
         "defer": {"type": "string", "minLength": 1,
-                  "description": "Reason the owner chose a manual hold, after independent authorized work is done. Stops automatic continuation until a later owner request; never for waiting on a restart, decision, dependency or helper (register that handoff). Not with next_action or outcomes."},
+                  "description": "Reason for a manual hold on the owner's choice, after independent authorized work is done. Stops automatic continuation until a later owner request; never for waiting on a restart, decision, dependency or helper (register that handoff). Not with next_action or outcomes."},
         "claim_reports": {
           "type": "object", "additionalProperties": _WORK_REPORT_SCHEMA,
           "description": "Optional owner-facing reports keyed by a finished_claims work_key: brief purpose, actual result, optional next_step; never infer live or installed state. Not a second whole-Goal summary.",
@@ -1102,5 +1102,5 @@ def replacement_call(name: str, arguments: dict | None = None) -> dict | None:
 # Append a revision; never rewrite an earlier one.
 REVISION_DIGESTS = {
   1: "c291d9bd3bdc4f9d51ab9a16852d96fd4962b0cd862d220315eb8033e2347d4c",
-  2: "52954dba5a4452fbdd69e353be975c003474b685f2d5080794f83c4c6e72c87a",
+  2: "5c1488d29e33ded8027ceecdbf8b351b9ea5aa9133bd2adca5b20927bf2cebd8",
 }

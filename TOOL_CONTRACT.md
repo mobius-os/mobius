@@ -17,11 +17,7 @@ recorded.
 | `backend/tests/test_tool_contract.py` | Fails on a stale snapshot or an unversioned change. |
 
 Installed apps' tools are declared in each app's manifest and are not part of
-this file's revisions; they have their own record (below). Owner
-connections' tools (Gmail, Drive and so on) are not either: on an engine that
-cannot defer tools, their broker lists each one as a one-line summary under its
-own name and annotations, plus a read-only `tool_instructions(tools)` that
-returns full definitions (`backend/app/connectors.py`, `summarize_tool`). Neither are owner
+this file's revisions; they have their own record (below). Neither are owner
 connections' tools (Gmail, Drive and so on): on an engine that cannot defer
 tools, their broker lists each one as a one-line summary under its own name
 and annotations, plus a read-only `tool_instructions(tools)` that returns full

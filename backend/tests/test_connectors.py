@@ -1523,6 +1523,10 @@ def test_an_empty_on_demand_call_never_reaches_a_tool_that_changes_something(cli
   assert ran == [
     {"name": "list_drafts", "arguments": {}}, {"name": "create_draft", "arguments": {"subject": "Hi"}},
   ]
+  # Nor does an empty call to a name the service did not list.
+  missing = run("delete_draft", {})
+  assert missing["isError"] is True and "delete_draft" in missing["content"][0]["text"]
+  assert len(ran) == 2
   # Without the service's list, it is unknown what an empty call would do.
   listing_works[0] = False
   assert run("create_draft", {})["isError"] is True

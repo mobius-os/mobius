@@ -1775,7 +1775,9 @@ async def _run_codex_sdk_turn(
   # runner also serves the mobius provider (provider_runtime_kind == codex_sdk),
   # so validate against the active provider_id rather than a hardcoded 'codex' —
   # otherwise a legitimate mobius model would be rejected as cross-provider.
-  from app.providers import _model_belongs_to_other_provider, get_provider
+  from app.providers import (
+    _model_belongs_to_other_provider, get_provider, registered_provider,
+  )
   if model and _model_belongs_to_other_provider(model, provider_id):
     raise ValueError(
       f"Selected model {model!r} does not belong to provider {provider_id!r}."
@@ -1860,10 +1862,9 @@ async def _run_codex_sdk_turn(
   from app.app_tools import live_app_tools
   from app.platform_tools import codex_turn_mcp_config
   # A turn may bring its own provider settings (a Möbius models snapshot).
-  provider = get_provider(provider_id, data_dir=runtime_data_dir)
   provider_overrides = (
     provider_config_overrides if provider_config_overrides is not None
-    else provider.codex_config_overrides()
+    else get_provider(provider_id, data_dir=runtime_data_dir).codex_config_overrides()
   )
   config_overrides = _codex_config_overrides()
   if app_room is not None:
@@ -1886,7 +1887,7 @@ async def _run_codex_sdk_turn(
       app_tool_names=tuple(
         tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
       ),
-      app_tools_on_demand=not provider.searches_tools(model),
+      app_tools_on_demand=not registered_provider(provider_id).searches_tools(model),
     )
     config_overrides.extend(provider_overrides)
     config_overrides.extend(_codex_platform_hook_overrides())

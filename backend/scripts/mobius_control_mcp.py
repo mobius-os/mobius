@@ -1768,7 +1768,7 @@ def _paged_read(name: str, handler, arguments: dict[str, Any]):
 # arguments, offset and the whole result's version), so continuing needs no
 # server state: the page is re-read and checked against that version.
 _CURSOR_TOOLS = _PAGED_READ_TOOLS | {READ_MORE_TOOL}
-# Cursors issued before revision 6 name the tools read_more absorbed.
+# Cursors issued before revision 2 name the tools read_more absorbed.
 _LEGACY_CURSOR_TOOLS = frozenset({"read_agent_message", "read_work_claim"})
 # Far beyond any page budget; a larger offset was never issued.
 _MAX_CURSOR_OFFSET = 1 << 31

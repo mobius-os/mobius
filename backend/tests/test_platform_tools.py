@@ -1972,7 +1972,7 @@ def test_read_more_returns_a_peer_note_plain_and_pages_a_long_one(monkeypatch):
     error = json.loads(control._call_tool({"name": "read_more", "arguments": arguments})["content"][0]["text"])["error"]
     assert error["code"] == "invalid_args" and error[fact[0]] == fact[1], error
   assert platform_tools.READ_MORE_TOOL_NAME in platform_tools.PEER_TOOL_NAMES
-  # A note sent before revision 6 named read_agent_message: its call still
+  # A note sent before revision 2 named read_agent_message: its call still
   # explains the new shape, and a cursor it issued still reads the next page.
   error = json.loads(control._call_tool({"name": "read_agent_message", "arguments": {
     "message_id": "n"}})["content"][0]["text"])["error"]
