@@ -218,7 +218,12 @@ of the app's source, so it is reviewed, versioned and published with the code:
 - Apply the app so the listing is in its accepted source, then check it with
   `mapi "/api/community/publications/github/preview?app_id=<id>"`. Its
   `checklist` names every unmet item at once, and `ready` is true only when
-  `listing` is exactly what the Store will publish.
+  `listing` is exactly what the Store will publish. A `payments` item is about
+  the owner's own payout setup, not the listing: leave it to them, and never
+  remove an app's payments to clear it. With `ready` true, it only says that
+  this couldn't be checked; publishing asks again. If a publish was cut off and
+  payouts were refused since, the Store's Publish tab can look for the version
+  on GitHub without sending anything.
 - The owner can also write the listing by hand in the Store's Publish tab,
   which saves it into this same source. An older app with no `mobius.json`
   needs an agent to create one first, preserving its existing permissions,
@@ -398,7 +403,11 @@ manifest, layered by how always-on they are:
   (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
   (`{"models": [rows]}`), using its own token, without an update. Rows follow
   the same rules as the manifest's `models`; the endpoint, key and
-  `default_model` stay the declared ones.
+  `default_model` stay the declared ones. For a large catalogue where the owner
+  picks the whole list and its default, add `"chosen_models": "<file>.json"`
+  instead and write `{"models": [rows], "default_model": "id"}` to that file
+  through the storage API; a valid list replaces the declared models. Neither
+  flag asks for a new permission in an update review.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then

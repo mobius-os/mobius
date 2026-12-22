@@ -392,7 +392,7 @@ textarea:focus-visible {
 @media (forced-colors: none) {
   [data-quiet-focus]:focus-visible,
   .workspace__strip:has(.shell__tab-open[data-quiet-focus]:focus-visible),
-  .qcard__opt:has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
+  :is(.qcard__opt, .owner-requests__opt):has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
   label:has(> input[data-quiet-focus]:focus-visible),
   .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop {
     outline-style: none !important;

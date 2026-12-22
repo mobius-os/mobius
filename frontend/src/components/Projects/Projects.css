@@ -1309,7 +1309,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .artifact-pill--idle { color: var(--muted); background: var(--surface); }
 .artifact-pill--building { color: var(--text); background: var(--accent-dim); }
 .artifact-pill--ok { color: var(--green-text); background: color-mix(in srgb, var(--green) 16%, transparent); }
-.artifact-pill--ready { color: var(--accent-fg); background: var(--green-fill); }
+.artifact-pill--ready { color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
 .artifact-pill--stale { color: var(--warning-text); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 18%, transparent); }
 .artifact-pill--error { color: var(--danger-text); background: color-mix(in srgb, var(--danger) 16%, transparent); }
 

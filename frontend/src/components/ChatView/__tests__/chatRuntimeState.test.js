@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  settledEntryPhase,
   answerKeepsCurrentTurn,
   answerTurnDisposition,
   canFastForwardQueue,
@@ -16,6 +17,7 @@ import {
   jumpToLatestShown,
   RUNTIME_STREAM_FRESH_MS,
   runtimeStreamDelivering,
+  runtimeTranscriptReconcile,
   runtimeSnapshotTransition,
   shouldRepairRuntimeStream,
   serverSnapshotBehindLocal,
@@ -399,6 +401,15 @@ test('a parked owner question uses compact history until its answer resumes the 
     running: false,
     pendingQuestionId: null,
   }), false)
+})
+
+test('a running activation awaits stream catch-up only when its stream attaches now', () => {
+  assert.equal(settledEntryPhase({ attachesToStream: true }), 'stream-catchup')
+  assert.equal(settledEntryPhase({ attachesToStream: false }), 'ready')
+  assert.equal(settledEntryPhase({
+    attachesToStream: true,
+    detached: true,
+  }), 'ready', 'a detached window defers its stream, so no catch-up can settle the phase')
 })
 
 test('an accepted runtime releases a failed stream exactly when it has no stream owner', () => {
@@ -970,4 +981,14 @@ test('only a stream with a read inside one keepalive counts as delivering', () =
   assert.equal(runtimeStreamDelivering({ ...stream, connectionError: 'retrying', lastReadAt: now - 5_000 }), false)
   assert.equal(runtimeStreamDelivering({ ...stream, isStreaming: false, lastReadAt: now - 5_000 }), false)
   assert.ok(RUNTIME_STREAM_FRESH_MS > 30_000, 'longer than the server keepalive interval')
+})
+
+test('a detached window applies a runtime read that proves its transcript stale', () => {
+  // Attached: the detail page re-reads the transcript and carries the runtime.
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: true, detached: false }), 'refetch')
+  // Detached: the transcript waits for the attach, so the runtime read itself
+  // must settle Stop, the queue and the question state.
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: true, detached: true }), 'defer')
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: false, detached: true }), 'current')
+  assert.equal(runtimeTranscriptReconcile({ transcriptStale: false, detached: false }), 'current')
 })

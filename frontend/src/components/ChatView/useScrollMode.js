@@ -106,6 +106,7 @@ import {
 import {
   followStickBand,
   composerTailIntentRequestsFollow,
+  entrySubmitAtTail,
   isNearPhysicalBottom,
   delayedSendWillPin,
   gestureLayoutRetryDelay,
@@ -130,7 +131,8 @@ import {
   readerInputNeedsFrameRelease,
   readerIntentAfterScroll,
   readerInputIsLayoutPress,
-  modeAfterEntrySubmit,
+  entrySubmitFollow,
+  modeAfterEntryAnswerResponse,
   readerScrollEscapeDirection,
   scrollAuthorityAllowsCommit,
   settledPinMode,
@@ -219,6 +221,7 @@ function _appendScrollTrace(bucket, entry) {
   window.__mobiusChatScrollTrace = trace
 }
 
+const NEVER_DETACHED = Object.freeze({ current: false })
 
 /**
  * Hook that owns the chat scroll subsystem.
@@ -264,6 +267,12 @@ function _appendScrollTrace(bucket, entry) {
  *   True only for the physical ChatView participating in the active workspace
  *   handoff. Retained hidden owners may keep DOM geometry, but never consume
  *   or write the logical chat's one durable reading coordinate.
+ * @param {React.MutableRefObject<boolean>} [args.tailDetachedRef]
+ *   True while the loaded window stops short of the latest message. Its
+ *   physical bottom is then not the conversation tail: reaching it holds an
+ *   exact ANCHOR_AT instead of entering FOLLOW_BOTTOM (which would glue the
+ *   reader to every appended newer page), and no reply-room spacer is
+ *   reserved below a user row that is not the latest.
  */
 export default function useScrollMode({
   chatId,
@@ -279,6 +288,7 @@ export default function useScrollMode({
   ownsReadingPosition,
   readingHandoff = null,
   onReadingHandoffDone,
+  tailDetachedRef = NEVER_DETACHED,
 }) {
   const messageCount = messages.length
   const [revealed, setRevealed] = useState(false)
@@ -537,8 +547,11 @@ export default function useScrollMode({
   // through the methods returned by this hook; layout and reader paths below
   // use the same transition function, so mode ownership cannot drift across
   // a collection of direct `modeRef.current = ...` writes.
-  const transitionMode = useCallback((proposedMode, event) => {
+  const transitionMode = useCallback((requestedMode, event) => {
     const previousMode = modeRef.current
+    const proposedMode = requestedMode?.kind === 'FOLLOW_BOTTOM' && tailDetachedRef.current
+      ? anchorModeFromScroll(scrollRef.current)
+      : requestedMode
     const nextMode = modeForScrollTransition(previousMode, proposedMode, event)
     if (!nextMode) return previousMode
     if (nextMode === previousMode) return previousMode
@@ -562,7 +575,7 @@ export default function useScrollMode({
       to: nextMode,
     })
     return nextMode
-  }, [recordTrace, scrollRef])
+  }, [recordTrace, scrollRef, tailDetachedRef])
 
   // The sole automatic scrollTop funnel inside the controller. `applyMode`
   // remains exported as a pure executor for unit tests, but live code routes
@@ -1436,7 +1449,9 @@ export default function useScrollMode({
       // A sent row remounts when its optimistic identity becomes canonical.
       // Read the mounted last-user row while its React ref reattaches so that
       // brief handoff cannot collapse the reservation to zero.
-      const lastUserEl = _lastUserRowEl(scrollEl) || lastUserMsgRef.current
+      const lastUserEl = tailDetachedRef.current
+        ? null
+        : _lastUserRowEl(scrollEl) || lastUserMsgRef.current
       const h = _computeSpacerH(
         scrollEl, listEl, lastUserEl, modeRef.current,
         { pinViewportHeight: observedScrollViewportRef.current.pinHeight },
@@ -2808,17 +2823,35 @@ export default function useScrollMode({
   }, [transitionMode])
 
   // The owner submits the block: a hold on the entry worked in ends here,
-  // before the commit that folds the unanswered entries (modeAfterEntrySubmit).
-  const endEntryHoldForSubmit = useCallback(() => {
-    const next = modeAfterEntrySubmit({
+  // before the commit that folds the unanswered entries (entrySubmitFollow).
+  // A held tail keeps its hold through acceptance and returns the submission
+  // that followEntryAnswerResponse releases once the reply renders; null
+  // otherwise.
+  const endEntryHoldForSubmit = useCallback(({ folds = true } = {}) => {
+    const follow = entrySubmitFollow({
       mode: modeRef.current,
       followedAt: entryFollowedAtRef.current,
       intentVersion: readerIntentVersionRef.current,
       atBottom: isNearPhysicalBottom(scrollRef.current),
+      atTail: folds && entrySubmitAtTail(scrollRef.current, footRef.current),
+      folds,
     })
     entryFollowedAtRef.current = null
+    if (follow === 'now') transitionMode({ kind: 'FOLLOW_BOTTOM' }, 'reader:answer-follows-reply')
+    return follow === 'on-response' ? { readerIntentVersion: readerIntentVersionRef.current } : null
+  }, [scrollRef, footRef, transitionMode])
+
+  // The first content of the reply that answer started has committed (the
+  // ChatView layout effect, before it paints): the held tail follows it.
+  const followEntryAnswerResponse = useCallback((submission) => {
+    const next = modeAfterEntryAnswerResponse({
+      currentMode: modeRef.current,
+      submission,
+      currentReaderIntentVersion: readerIntentVersionRef.current,
+    })
+    // The reader's Submit asked for this follow; the reply only times it.
     if (next) transitionMode(next, 'reader:answer-follows-reply')
-  }, [scrollRef, transitionMode])
+  }, [transitionMode])
 
   const composerEdited = useCallback((event) => {
     composerEditRunRef.current?.(event)
@@ -2843,6 +2876,7 @@ export default function useScrollMode({
     resumeQuestionSubmissionOnResponse,
     resumeFollowAfterEntryAnswer,
     endEntryHoldForSubmit,
+    followEntryAnswerResponse,
     revealConversationTail,
     revealPendingQuestion,
     revealAnchor,

@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { ColorTheme, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -37,6 +37,7 @@ import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
 import SharedFoldersPage from './SharedFoldersPage.jsx'
+import CustomizationPage from './CustomizationPage.jsx'
 import { useSettingsFocus } from './useSettingsFocus.js'
 import MobiusAccountPage, { MobiusModelAccess } from './MobiusAccountPage.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -53,6 +54,7 @@ import './SettingsPage.css'
 const MobiusLogo = PROVIDER_INFO.mobius?.Logo
 // The detail pages that are not providers; every other detailPage value is a provider id.
 const SHARED_FOLDERS_PAGE = 'shared-folders'
+const CUSTOMIZATION_PAGE = 'customization'
 // The key list; each key's page (`key:<name>`, '' for a new key) returns here.
 const KEYS_PAGE = 'keys'
 const MOBIUS_ACCOUNT_PAGE = 'mobius-account'
@@ -294,6 +296,7 @@ export default function SettingsView({
   const [detailPage, setDetailPage] = useState(null)
   const keyPage = typeof detailPage === 'string' && detailPage.startsWith('key:') ? detailPage.slice(4) : null
   const sharedFoldersOpen = detailPage === SHARED_FOLDERS_PAGE
+  const customizationOpen = detailPage === CUSTOMIZATION_PAGE
   const mobiusAccountOpen = detailPage === MOBIUS_ACCOUNT_PAGE
   const creditsOpen = detailPage === CREDITS_PAGE
   const keysOpen = detailPage === KEYS_PAGE
@@ -976,6 +979,26 @@ export default function SettingsView({
       ? 'Not signed in'
       : mobiusAccount.status === 'loading' ? 'Checking…' : 'Account and deployments'
 
+  const appearanceToggle = (
+    <button
+      type="button"
+      className="settings__appearance-toggle"
+      role="switch"
+      aria-label="Dark mode"
+      aria-checked={themeMode === 'dark'}
+      aria-busy={themeSwitching}
+      disabled={themeSwitching}
+      onClick={toggleTheme}
+    >
+      <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Sun width={17} height={17} />
+      </span>
+      <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
+        <Moon width={17} height={17} />
+      </span>
+    </button>
+  )
+
   let subhead = null
   let detailBody = null
   if (mobiusAccountOpen) {
@@ -1038,6 +1061,9 @@ export default function SettingsView({
         />
       </KeysGate>
     )
+  } else if (customizationOpen) {
+    subhead = <SettingsSubhead title="Customization" mark={<ColorTheme width={20} height={20} />} onBack={closeDetailPage} />
+    detailBody = <CustomizationPage appearanceToggle={appearanceToggle} />
   } else if (sharedFoldersOpen) {
     subhead = <SettingsSubhead title="Shared folders" mark={<Folder width={20} height={20} />} onBack={closeDetailPage} />
     detailBody = <SharedFoldersPage />
@@ -1146,23 +1172,7 @@ export default function SettingsView({
       <div className="settings__content">
         {subhead || <header className="settings__header">
           <h1 className="settings__title">Settings</h1>
-          <button
-            type="button"
-            className="settings__appearance-toggle"
-            role="switch"
-            aria-label="Dark mode"
-            aria-checked={themeMode === 'dark'}
-            aria-busy={themeSwitching}
-            disabled={themeSwitching}
-            onClick={toggleTheme}
-          >
-            <span className={`settings__appearance-option${themeMode === 'light' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Sun width={17} height={17} />
-            </span>
-            <span className={`settings__appearance-option${themeMode === 'dark' ? ' settings__appearance-option--active' : ''}`} aria-hidden="true">
-              <Moon width={17} height={17} />
-            </span>
-          </button>
+          {appearanceToggle}
         </header>}
         {themeError && <Alert color="danger" variant="soft" description={themeError} />}
 
@@ -1265,6 +1275,25 @@ export default function SettingsView({
             <div className="settings__notice" role="status">Loading providers…</div>
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
+        </section>
+
+        <section className="settings-group" aria-labelledby="settings-customization-title">
+          <div className="settings-group__head">
+            <div className="settings-group__heading">
+              <h2 className="settings-group__title" id="settings-customization-title">Customization</h2>
+              <p className="settings-group__desc">Colors, text size and layout for all of Möbius.</p>
+            </div>
+          </div>
+          <div className="settings-list">
+            {/* Opens its own page, so no arrow: arrows in Settings mean "expands here". */}
+            <button type="button" className="settings-item" onClick={() => openDetailPage(CUSTOMIZATION_PAGE)} aria-label="Customization: colors, text size and layout">
+              <span className="settings-item__icon" aria-hidden="true"><ColorTheme width={18} height={18} /></span>
+              <span className="settings-item__body">
+                <span className="settings-item__title">Colors and layout</span>
+                <span className="settings-item__sub">Accent, corners, text, chat width, sidebar</span>
+              </span>
+            </button>
+          </div>
         </section>
 
         <KeysSummary onOpen={() => openDetailPage(KEYS_PAGE)} />
