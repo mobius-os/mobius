@@ -1978,6 +1978,9 @@ class AppModelDeclaration(NamedTuple):
   runtime_rows: list[dict]
   # The owner's validated chosen models (``_read_chosen_models``), if any.
   chosen: dict | None = None
+  # Ids other apps hold through rows they added
+  # (``app_runtime_models.reserved_ids``); a chosen list may not take one.
+  reserved_elsewhere: frozenset[str] = frozenset()
 
 
 def _apply_app_model_load(load: int, declarations: list[AppModelDeclaration] | None) -> None:
@@ -2016,14 +2019,26 @@ def _usable_app_model_rows(db, app_id: int | None = None) -> list[tuple[Any, dic
   ]
 
 
-def _usable_app_model_declarations(db, app_id: int | None = None) -> list[AppModelDeclaration]:
-  """Capture each accepted installation and its servable rows in the same read."""
-  from app.app_runtime_models import servable_rows
+def _usable_app_model_declarations(db) -> list[AppModelDeclaration]:
+  """Capture each accepted installation, its servable rows and the ids other
+  apps' added rows reserve in the same read."""
+  from app.app_runtime_models import reserved_ids, servable_rows
+  reserved = reserved_ids(db)
   return [
     AppModelDeclaration(
       app.id, app.install_id, declaration, scope, servable_rows(declaration, app.runtime_models),
+      reserved_elsewhere=frozenset().union(*(
+        ids for holder, ids in reserved.items() if holder != app.id
+      )),
     )
-    for app, declaration, scope in _usable_app_model_rows(db, app_id)
+    for app, declaration, scope in _usable_app_model_rows(db)
+  ]
+
+
+def _with_chosen_models(entries: list[AppModelDeclaration]) -> list[AppModelDeclaration]:
+  return [
+    entry._replace(chosen=_read_chosen_models(entry.app_id, entry.declaration))
+    for entry in entries
   ]
 
 
@@ -2037,10 +2052,7 @@ def _read_app_model_declarations() -> list[AppModelDeclaration] | None:
   except Exception as exc:
     _model_registry_log.warning("app model registry read failed: %s", exc)
     return None
-  return [
-    entry._replace(chosen=_read_chosen_models(entry.app_id, entry.declaration))
-    for entry in usable
-  ]
+  return _with_chosen_models(usable)
 
 
 # The owner's chosen list is a short catalogue; anything larger is not one.
@@ -2049,6 +2061,19 @@ _CHOSEN_MODELS_MAX_BYTES = 64 * 1024
 # runs about once a second: an unchanged file is neither re-parsed nor
 # re-reported.
 _chosen_models_seen: dict[int, tuple[tuple | None, dict | None]] = {}
+
+
+def chosen_models_file(contract: Any) -> str | None:
+  """The storage file an app's accepted contract names for the owner's chosen
+  models, or None for an app that did not opt in."""
+  declaration = contract.get("model_provider") if isinstance(contract, dict) else None
+  name = declaration.get("chosen_models") if isinstance(declaration, dict) else None
+  return name if isinstance(name, str) else None
+
+
+def _open_without_following(path: str, flags: int) -> int:
+  # The app can put anything at this name: never follow a link or wait on a FIFO.
+  return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
 def _read_chosen_models(app_id: int, declaration: dict) -> dict | None:
@@ -2069,27 +2094,36 @@ def _read_chosen_models(app_id: int, declaration: dict) -> dict | None:
   protocol = declaration.get("protocol", "responses")
   declared_default = declaration["default_model"]
   path = Path(get_settings().data_dir) / "apps" / str(app_id) / name
+  seen = _chosen_models_seen.get(app_id)
+  problem = None
+  raw = b""
   try:
-    info = path.lstat()
-    identity = (name, protocol, declared_default, info.st_mtime_ns, info.st_size, info.st_ino)
+    # Checks, cache identity and bytes all come from this one open file, so a
+    # replacement at the path cannot lend its bytes to another file's result.
+    with open(path, "rb", opener=_open_without_following) as handle:
+      info = os.fstat(handle.fileno())
+      identity = (name, protocol, declared_default, info.st_mtime_ns, info.st_size, info.st_ino)
+      if seen is not None and seen[0] == identity:
+        return seen[1]
+      if not stat.S_ISREG(info.st_mode):
+        problem = "is not a plain file"
+      else:
+        raw = handle.read(_CHOSEN_MODELS_MAX_BYTES + 1)
+        if len(raw) > _CHOSEN_MODELS_MAX_BYTES:
+          problem = "is too large"
   except FileNotFoundError:
     identity = None
   except OSError as exc:
-    _model_registry_log.warning("app-%s chosen models unreadable: %s", app_id, exc)
-    return None
-  seen = _chosen_models_seen.get(app_id)
+    # A link, a folder or a refused read; reported once while it stays so.
+    identity = (name, exc.errno)
+    problem = f"cannot be read as a plain file ({exc.strerror})"
   if seen is not None and seen[0] == identity:
     return seen[1]
   chosen = None
   if identity is not None:
-    problem = None
-    if not stat.S_ISREG(info.st_mode):
-      problem = "is not a plain file"
-    elif info.st_size > _CHOSEN_MODELS_MAX_BYTES:
-      problem = "is too large"
-    else:
+    if problem is None:
       try:
-        body = json.loads(path.read_bytes())
+        body = json.loads(raw)
         models = body.get("models") if isinstance(body, dict) else None
         ids = [row.get("id") for row in models if isinstance(row, dict)] if isinstance(models, list) else []
         # A default the owner did not choose (or no longer offers) falls to
@@ -2099,7 +2133,7 @@ def _read_chosen_models(app_id: int, declaration: dict) -> dict | None:
           default = declared_default if declared_default in ids else next(iter(ids), None)
         validate_provider_models(models, default, protocol)
         chosen = {"models": models, "default_model": default}
-      except (OSError, ValueError, RecursionError, ManifestContractError) as exc:
+      except (ValueError, RecursionError, ManifestContractError) as exc:
         problem = str(exc) or type(exc).__name__
     if problem:
       _model_registry_log.warning(
@@ -2140,15 +2174,15 @@ def _usable_app_model_install(
     return None
 
 
-def _apply_app_model_declarations(
-  declarations: list[AppModelDeclaration] | None,
-) -> None:
-  """Apply one completed load; a failed read keeps the current registry."""
-  global _app_provider_sync_at
-  if declarations is None:
-    _app_provider_sync_at = 0.0
-    return
-  next_ids: set[str] = set()
+def _admit_app_models(
+  declarations: list[AppModelDeclaration],
+) -> tuple[list[tuple[AppModelDeclaration, dict | None]], set[str]]:
+  """The app providers one load serves, each with its chosen list or None, and
+  every built-in, declared and chosen id they claim.
+
+  The one ownership decision: the registry applies it, and a runtime-models
+  write (``app_runtime_models``) refuses the ids it gives other apps.
+  """
   accepted: list[AppModelDeclaration] = []
   # Built-in, Möbius and earlier apps' declared ids collide, exactly as for the
   # Möbius catalogue. Claude/Codex discovery does not: an id both list is
@@ -2166,25 +2200,40 @@ def _apply_app_model_declarations(
       continue
     claimed_models.update(model_ids)
     accepted.append(entry)
-  # A chosen list claims ids only after every reviewed declaration has, so a
-  # pick never takes another app's provider down; one holding an id claimed
-  # elsewhere leaves its app's declared list in place.
-  chosen_lists: list[dict | None] = []
+  # A chosen list claims ids only after every reviewed declaration has, and
+  # never one another app added at runtime, so a pick takes neither another
+  # app's provider nor a model its chats use; a list holding an id claimed
+  # elsewhere is set aside whole and leaves its app's declared list in place.
+  admitted: list[tuple[AppModelDeclaration, dict | None]] = []
   for entry in accepted:
     chosen = entry.chosen
     if chosen:
       ids = {row["id"] for row in chosen["models"]}
-      if (ids - {row["id"] for row in entry.declaration["models"]}) & claimed_models:
+      fresh = ids - {row["id"] for row in entry.declaration["models"]}
+      if fresh & (claimed_models | entry.reserved_elsewhere):
         _model_registry_log.warning("app model provider app-%s: a chosen model id collides", entry.app_id)
         chosen = None
       else:
         claimed_models |= ids
-    chosen_lists.append(chosen)
+    admitted.append((entry, chosen))
+  return admitted, claimed_models
+
+
+def _apply_app_model_declarations(
+  declarations: list[AppModelDeclaration] | None,
+) -> None:
+  """Apply one completed load; a failed read keeps the current registry."""
+  global _app_provider_sync_at
+  if declarations is None:
+    _app_provider_sync_at = 0.0
+    return
+  next_ids: set[str] = set()
+  admitted, claimed_models = _admit_app_models(declarations)
   choice_changed = False
   # Runtime rows claim ids last: one app's added model never evicts another
   # app's declared or chosen one, and a colliding row is skipped alone rather
   # than taking its provider down.
-  for entry, chosen in zip(accepted, chosen_lists):
+  for entry, chosen in admitted:
     provider_id = f"app-{entry.app_id}"
     declaration = entry.declaration
     added = []
@@ -2215,8 +2264,9 @@ def _apply_app_model_declarations(
   _app_provider_ids.update(next_ids)
   _app_provider_sync_at = time.monotonic()
   if choice_changed:
-    # The pick is a storage write no route announces, so the load that first
-    # sees it tells open pickers.
+    # The storage routes force this load after a committed write, so open
+    # pickers hear of the pick at once; a file edited on disk is announced by
+    # the next load to read it. No provider id: sign-in and allowance stay.
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({"type": "model_providers_changed"})
 

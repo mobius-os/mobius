@@ -170,31 +170,44 @@ def _ids_owned_elsewhere(db: Session, app_id: int) -> set[str]:
 
   Built-in and Möbius ids come from the registry. Every other app's declared
   and stored added ids are read from its row here, not from the throttled
-  registry, so of two apps adding one id the second is refused.
+  registry, so of two apps adding one id the second is refused. An owner's
+  chosen list counts only when the registry would serve it: a list set aside
+  for one colliding id holds none of its others.
   """
   from app import providers
 
   owned = providers._declared_model_ids(("claude", "codex", "mobius", "gemini"))
-  for app, declaration, _scope in providers._usable_app_model_rows(db):
-    if app.id != app_id:
-      owned.update(row["id"] for row in declaration["models"])
-      # The owner's chosen list replaces the declared one and, like it,
-      # claims ids before any added row (providers._apply_app_model_declarations).
-      chosen = providers._read_chosen_models(app.id, declaration)
-      if chosen:
-        owned.update(row["id"] for row in chosen["models"])
-  # Unlike declarations, added ids remain reserved while hidden, even
-  # during a reversible uninstall. Restoring an app must not evict a model
-  # another app successfully registered in the meantime.
-  retained = db.query(models.App.runtime_models).filter(
-    models.App.id != app_id, models.App.runtime_models.is_not(None),
+  declarations = providers._with_chosen_models(providers._usable_app_model_declarations(db))
+  admitted, _claimed = providers._admit_app_models(declarations)
+  for entry in declarations:
+    if entry.app_id != app_id:
+      owned.update(row["id"] for row in entry.declaration["models"])
+  for entry, chosen in admitted:
+    if entry.app_id != app_id and chosen:
+      owned.update(row["id"] for row in chosen["models"])
+  for holder, ids in reserved_ids(db).items():
+    if holder != app_id:
+      owned |= ids
+  return owned
+
+
+def reserved_ids(db: Session) -> dict[int, set[str]]:
+  """The model ids each app holds through its stored added rows.
+
+  Unlike declarations, added ids remain reserved while hidden, even during a
+  reversible uninstall. Restoring an app must not evict a model another app
+  successfully registered in the meantime.
+  """
+  retained = db.query(models.App.id, models.App.runtime_models).filter(
+    models.App.runtime_models.is_not(None),
   )
-  for (stored,) in retained:
-    owned.update(
+  return {
+    app_id: {
       row["id"] for row in _stored_rows(stored)
       if isinstance(row, dict) and isinstance(row.get("id"), str)
-    )
-  return owned
+    }
+    for app_id, stored in retained
+  }
 
 
 def _opted_in_declaration(app: models.App | None) -> dict:

@@ -278,7 +278,8 @@ def test_app_provider_sync_reads_only_the_contract_not_app_source_or_icons(db):
   assert app_reads, statements
   for sql in app_reads:
     assert "jsx_source" not in sql and "icon_png" not in sql, sql
-    assert "capability_contract" in sql
+    # The contracts, or the ids other apps' added rows reserve.
+    assert "capability_contract" in sql or "runtime_models" in sql, sql
 
 
 # Owner-chosen models (MODEL-PROVIDERS.md, Owner-chosen models)
@@ -495,3 +496,151 @@ def test_an_unchanged_choice_is_checked_again_when_the_declaration_changes(tmp_p
   assert providers._read_chosen_models(987001, declaration)["default_model"] == "x"
   # `minimal` is a Responses effort; the Claude engine has no such level.
   assert providers._read_chosen_models(987001, {**declaration, "protocol": "anthropic_messages"}) is None
+
+
+def test_chosen_models_come_from_the_file_that_was_checked(tmp_path, monkeypatch):
+  """A replacement at the path after the checks can lend neither its bytes nor
+  its size to the file that passed them."""
+  import os
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  monkeypatch.setattr(providers, "_chosen_models_seen", {})
+  declaration = _chosen_manifest()["model_provider"]
+  oversized = json.dumps({"models": [{"id": "swapped", "label": "Swapped"}]}) + " " * 65_536
+  _write_chosen(str(tmp_path), 987001, {"models": [{"id": "checked", "label": "Checked"}]})
+  real_fstat = os.fstat
+
+  def replaced_after_check(fd):
+    info = real_fstat(fd)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    _write_chosen(str(tmp_path), 987001, oversized)
+    return info
+
+  monkeypatch.setattr(os, "fstat", replaced_after_check)
+  assert providers._read_chosen_models(987001, declaration)["default_model"] == "checked"
+  # The next load sees the replacement itself, and refuses it for its size.
+  assert providers._read_chosen_models(987001, declaration) is None
+
+
+def test_a_chosen_models_file_that_grows_while_read_is_still_capped(tmp_path, monkeypatch):
+  import os
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  monkeypatch.setattr(providers, "_chosen_models_seen", {})
+  path = tmp_path / "apps" / "987001" / "chosen-models.json"
+  _write_chosen(str(tmp_path), 987001, {"models": [{"id": "small", "label": "Small"}]})
+  real_fstat = os.fstat
+
+  def grown_after_check(fd):
+    info = real_fstat(fd)
+    with path.open("a") as handle:
+      handle.write(" " * 65_536)
+    return info
+
+  monkeypatch.setattr(os, "fstat", grown_after_check)
+  assert providers._read_chosen_models(987001, _chosen_manifest()["model_provider"]) is None
+
+
+@pytest.mark.parametrize("kind", ["link", "fifo", "folder"])
+def test_a_chosen_models_name_that_is_not_a_plain_file_is_refused_once(
+  tmp_path, monkeypatch, caplog, kind,
+):
+  import os
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  monkeypatch.setattr(providers, "_chosen_models_seen", {})
+  path = tmp_path / "apps" / "987001" / "chosen-models.json"
+  path.parent.mkdir(parents=True)
+  if kind == "link":
+    (tmp_path / "elsewhere.json").write_text(json.dumps({"models": [{"id": "x", "label": "X"}]}))
+    path.symlink_to(tmp_path / "elsewhere.json")
+  elif kind == "fifo":
+    os.mkfifo(path)
+  else:
+    path.mkdir()
+  declaration = _chosen_manifest()["model_provider"]
+  for _ in range(2):
+    assert providers._read_chosen_models(987001, declaration) is None
+  assert len([r for r in caplog.records if "chosen models" in r.getMessage()]) == 1
+
+
+@pytest.fixture
+def picker_events(monkeypatch):
+  from app import broadcast
+  sent = []
+  real = broadcast.get_system_broadcast().publish
+
+  def record(event):
+    if event.get("type") == "model_providers_changed":
+      sent.append(event)
+    return real(event)
+
+  monkeypatch.setattr(broadcast.get_system_broadcast(), "publish", record)
+  return sent
+
+
+def test_every_committed_change_to_the_choice_tells_open_pickers_at_once(
+  client, auth, db, tmp_path, picker_events,
+):
+  """The writer never reads the model list back, so the write itself must load
+  the pick and announce it. No provider id: no account allowance changed."""
+  app = _install(db, tmp_path, _chosen_manifest())
+  provider_id, data_dir = f"app-{app.id}", get_settings().data_dir
+  base = f"/api/storage/apps/{app.id}"
+  pick = {"models": [{"id": "picked", "label": "Picked"}], "default_model": "picked"}
+  declared = ["deepseek-flash", "deepseek-v4-pro"]
+  announced = [{"type": "model_providers_changed"}]
+
+  def offered():
+    # The registry as it stands: reading it here must not be what loads it.
+    return [row["id"] for row in providers.PROVIDERS[provider_id].declaration["models"]]
+
+  def change(request):
+    picker_events.clear()
+    response = request()
+    assert response.status_code == 204, response.text
+
+  try:
+    providers.sync_app_model_providers(data_dir, force=True)
+    assert offered() == declared
+
+    change(lambda: client.put(f"{base}/notes.json", headers=auth, json=pick))
+    assert (offered(), picker_events) == (declared, [])
+
+    change(lambda: client.put(f"{base}/chosen-models.json", headers=auth, json=pick))
+    assert (offered(), picker_events) == (["picked"], announced)
+    assert providers.DEFAULT_MODELS[provider_id] == "picked"
+
+    change(lambda: client.put(f"{base}/chosen-models.json", headers=auth, json=pick))
+    assert (offered(), picker_events) == (["picked"], [])
+
+    change(lambda: client.delete(f"{base}/chosen-models.json", headers=auth))
+    assert (offered(), picker_events) == (declared, announced)
+
+    change(lambda: client.post(
+      f"{base}/move", headers=auth, json={"from": "notes.json", "to": "chosen-models.json"},
+    ))
+    assert (offered(), picker_events) == (["picked"], announced)
+
+    change(lambda: client.delete(f"/api/apps/{app.id}/data", headers=auth))
+    assert (offered(), picker_events) == (declared, announced)
+  finally:
+    app.deleted_at = datetime.now(UTC)
+    db.commit()
+    providers.sync_app_model_providers(data_dir, force=True)
+    providers.invalidate_model_cache()
+
+
+def test_switching_a_connection_names_the_provider_whose_allowance_changes(
+  client, auth, db, tmp_path, picker_events,
+):
+  app = _install(db, tmp_path, _manifest())
+  provider_id, data_dir = f"app-{app.id}", get_settings().data_dir
+  try:
+    providers.sync_app_model_providers(data_dir, force=True)
+    response = client.patch(
+      f"/api/auth/providers/{provider_id}/enabled", headers=auth, json={"enabled": False},
+    )
+    assert response.status_code == 200, response.text
+    assert picker_events == [{"type": "model_providers_changed", "provider": provider_id}]
+  finally:
+    app.deleted_at = datetime.now(UTC)
+    db.commit()
+    providers.sync_app_model_providers(data_dir, force=True)

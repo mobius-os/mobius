@@ -117,21 +117,33 @@ not chosen falls to the declared default when that is chosen, otherwise the
 first chosen model. A missing, oversized (over 64 KiB), invalid or empty file
 leaves the manifest list in place, and so does a list holding an id another
 provider claims; the log says why. Chosen lists claim ids only after every
-app's declared models have, so a pick never takes another provider down. Rows
-an app adds at runtime (below) are served after the chosen list, and an added
-row whose id the chosen list already offers is skipped.
+app's declared models have, and never one another app stored as an added row
+(below), so a pick takes neither another provider nor a model its chats use.
+A list that is set aside claims none of its ids. Rows the app itself adds at
+runtime are served after its chosen list, and one whose id that list already
+offers is skipped.
 
-The choice is catalogue, not access. The registry keeps the reviewed
+The choice is catalogue, not access. The registry keeps the accepted
 declaration as the provider's `accepted_declaration`, and relay authorization,
-the key, its sites, the address and the protocol come only from it; only the
-`chosen_models` opt-in itself is reviewed, as part of that declaration. An app
-without the opt-in cannot change its models this way, whatever its storage
-holds. The file is ordinary app storage, so whatever may write there (the app
-and its own agent, the owner, an app it shares write access with) can change
-the pick; the runtime route below has a narrower caller list. The registry
-re-reads the file with its usual one-second throttle, re-parses it only when it
-changes, and tells open pickers (`model_providers_changed`) on the first load
-that sees a new pick.
+the key, its sites, the address and the protocol come only from it. The opt-in
+is part of that declaration, so installing, updating or applying the package is
+what turns it on, and **it gets no access review of its own**: like
+`runtime_models` it asks no new permission (an update could already change the
+model list). An update that only adds `chosen_models` is reported as unchanged
+access and shows the same "Add a model provider" row, yet from then on whatever
+may write the app's storage (the app and its own agent, the owner, an app it
+shares write access with) can replace the offered models and the default
+without another update. The runtime route below has a narrower caller list. An
+app without the opt-in cannot change its models this way, whatever its storage
+holds.
+
+Write the file through the storage API. A committed write, move or delete of
+it, or clearing the app's data, loads the pick before the request returns and
+tells open pickers (`model_providers_changed`). A file edited on disk, by a
+service or an agent, is seen by the next model read instead, which then tells
+them. The registry reads at most 64 KiB, from a plain file only, and re-parses
+it only when it changes. `model_providers_changed` without a `provider` means
+only model lists changed: pickers and Settings refresh, account usage stays.
 
 The other required `mobius.json` fields (`id`, `name`, `version`,
 `description`, `entry`) are omitted above. The app also needs an actual setup
