@@ -2498,8 +2498,7 @@ def test_only_the_same_save_by_the_same_person_counts_as_landed(client, auth, db
     (auth, "two\n", first), (member, "other\n", first), (member, "two\n", _rev("two\n")),
   ):
     refused = _send(client, headers, project, "notes.md", content, expected, "save-0001")
-    # Its writer hears that it never landed, not only that the file changed.
-    assert (refused.status_code, refused.json()["detail"]["landed"]) == (409, False)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "file_revision_conflict")
   # One that never landed is an ordinary save.
   assert _send(client, member, project, "notes.md", "four\n", _rev("three\n"), "save-0002").status_code == 200
   assert (_root(db, project) / "notes.md").read_text() == "four\n"
@@ -2518,6 +2517,35 @@ def test_a_landed_save_is_recognized_at_the_files_new_name_and_never_at_another_
   there = _send(client, auth, project, "plan.md", "two\n", first, "save-0001")
   assert there.json()["content"] == "three\n"
   assert (_root(db, project) / "notes.md").read_text() == "someone else's\n"
+
+
+def test_a_save_sent_again_after_the_file_stopped_being_text_says_so(client, auth, db):
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  binary = b"\xff\xfe\x00"
+  client.put(
+    f"/api/projects/{project}/file-bytes?path=notes.md", content=binary,
+    headers={**auth, "Content-Type": "application/octet-stream", "If-Match": f'"{_rev("two\n")}"'},
+  ).raise_for_status()
+  again = _send(client, auth, project, "notes.md", "two\n", first, "save-0001").json()
+  assert again["not_text"] is True and "content" not in again
+  assert (_root(db, project) / "notes.md").read_bytes() == binary
+
+
+def test_a_save_is_named_in_the_projects_changes(client, auth, db):
+  """What an editor that never heard back looks for (projectTextSave.js)."""
+  project = _project(client, auth)
+  first = _save(client, auth, project, "notes.md", "one\n", None)
+  since = client.get(f"/api/projects/{project}/changes", headers=auth).json()["cursor"]
+  assert _send(client, auth, project, "notes.md", "two\n", first, "save-0001").status_code == 200
+  client.post(
+    f"/api/projects/{project}/move", headers=auth, json={"from_path": "notes.md", "to_path": "plan.md"},
+  ).raise_for_status()
+  page = client.get(f"/api/projects/{project}/changes?after={since}", headers=auth).json()
+  assert page["truncated"] is False
+  assert [(row["kind"], row["txn_id"] == "save-0001") for row in page["changes"]] == [("file_saved", True), ("path_moved", False)]
+  assert (page["changes"][1]["prior_path"], page["changes"][1]["path"]) == ("notes.md", "plan.md")
 
 
 def test_a_combined_save_sent_again_is_recognized_too(client, auth, db):

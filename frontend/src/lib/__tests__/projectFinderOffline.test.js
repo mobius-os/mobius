@@ -39,6 +39,7 @@ const revisionOf = async text => Array.from(
 
 // The project on its server. `away`: how a save fails without an answer,
 // after it landed ('lost') or before it arrived ('unreachable', 'host').
+// `log`: the changes made there; `pruned`: how many of them it has dropped.
 let server
 function fileSource() {
   const own = server
@@ -46,14 +47,18 @@ function fileSource() {
     id: 'project-1',
     liveSync: true,
     keepVersion: async () => new Response(null, { status: 204 }),
-    changes: async cursor => (cursor === null ? json({ cursor: 0, changes: [] }) : json(own.pages.shift() || { cursor, changes: [] })),
+    changes: async cursor => json({
+      cursor: own.log.length,
+      changes: cursor === null ? [] : own.log.slice(Math.max(cursor, own.pruned)),
+      truncated: cursor !== null && cursor < own.pruned,
+    }),
     filesKey: path => ['projects', 'files', 'project-1', path],
     gitStatusKey: () => ['projects', 'git', 'project-1', 'status'],
     gitDiffKey: path => ['projects', 'git', 'project-1', 'diff', path],
     files: async () => json({ entries: [] }),
     gitStatus: async () => json({ available: false }),
     gitDiff: async () => json({ available: false }),
-    readFile: async path => (path in own.files
+    readFile: async path => (own.binary ? new Response(new Uint8Array([0xff, 0xfe]), { headers: { 'content-type': 'application/octet-stream' } }) : path in own.files
       ? json({ content: own.files[path], revision: await revisionOf(own.files[path]) })
       : json({ detail: 'Not found' }, 404)),
     writeFile: async (path, content, expected, { saveId } = {}) => {
@@ -65,6 +70,7 @@ function fileSource() {
       if (now === undefined || await revisionOf(now) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
       own.files[path] = content
       own.landed.add(saveId)
+      own.log.push({ path, txn_id: saveId })
       if (own.away === 'lost') throw new TypeError('Failed to fetch')
       return json({ ok: true, revision: await revisionOf(content) })
     },
@@ -75,7 +81,7 @@ function fileSource() {
 beforeEach(() => {
   intervals.clear()
   globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {}, key: () => null, length: 0 }
-  server = { files: { 'notes.txt': 'one\n' }, landed: new Set(), pages: [], tries: 0, away: null }
+  server = { files: { 'notes.txt': 'one\n' }, landed: new Set(), log: [], pruned: 0, binary: false, tries: 0, away: null }
   setShimQueryClient(new QueryClient({ defaultOptions: { queries: { retry: false } } }))
 })
 
@@ -92,6 +98,7 @@ async function typeWhileAway(away, typed) {
   const all = () => elementsOf(view.result.current)
   const finder = {
     view,
+    props,
     type: text => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt').props.onChange(text),
     text: () => all().find(element => element.props.label === 'Edit notes.txt')?.props.value,
     status: () => textOf(all().find(element => element.props.className === 'project-source-editor__state')),
@@ -136,9 +143,9 @@ for (const how of ['the retry', 'a refresh']) {
     const finder = await typeWhileAway('lost', 'mine\n')
     try {
       server.files['notes.txt'] = 'theirs\n'
+      server.log.push({ path: 'notes.txt', txn_id: 'theirs' })
       server.away = null
       if (how === 'the retry') retryNow()
-      else server.pages.push({ cursor: 1, changes: [{ path: 'notes.txt' }] })
       assert.ok(await until(() => finder.status() === 'Saved'))
       assert.equal(finder.text(), 'theirs\n')
       assert.equal(server.files['notes.txt'], 'theirs\n')
@@ -151,7 +158,6 @@ test('a refresh that finds the text already saved clears the warning', async () 
   const finder = await typeWhileAway('lost', 'mine\n')
   try {
     server.away = null
-    server.pages.push({ cursor: 1, changes: [{ path: 'notes.txt' }] })
     assert.ok(await until(() => finder.status() === 'Saved'))
     assert.equal(finder.warning(), '')
     assert.equal(waiting().length, 0)
@@ -172,5 +178,80 @@ test('a file removed meanwhile asks what to do and is not tried again', async ()
     await new Promise(resolve => setTimeout(resolve, 80))
     assert.equal(server.tries, tries)
     assert.equal(finder.text(), 'mine\n')
+  } finally { finder.view.unmount() }
+})
+
+// The save may have landed, and the project's changes no longer say.
+async function askWhichStays() {
+  const finder = await typeWhileAway('lost', 'mine\n')
+  server.files['notes.txt'] = 'theirs\n'
+  server.files['other.txt'] = 'other\n'
+  server.log.push({ path: 'notes.txt', txn_id: 'theirs' })
+  server.pruned = server.log.length
+  server.away = null
+  retryNow()
+  assert.ok(await until(() => finder.button('Load latest')))
+  return finder
+}
+const quiet = () => new Promise(resolve => setTimeout(resolve, 80))
+
+test('nothing saves a file that waits for a choice: not Done, not another tab, not coming back', async () => {
+  const finder = await askWhichStays()
+  try {
+    const { tries } = server
+    finder.button('Done').props.onClick()
+    await quiet()
+    const show = file => finder.view.rerender({ ...finder.props, file, openFiles: ['notes.txt', 'other.txt'] })
+    show('other.txt')
+    await settle()
+    await quiet()
+    assert.equal(finder.button('Load latest'), undefined, 'the choice is about the other file')
+    show('notes.txt')
+    await settle()
+    await quiet()
+    assert.equal(server.tries, tries)
+    assert.equal(server.files['notes.txt'], 'theirs\n')
+    assert.equal(finder.text(), 'mine\n')
+    finder.button('Load latest').props.onClick()
+    assert.ok(await until(() => !finder.button('Load latest')))
+    finder.button('Edit').props.onClick()
+    await settle()
+    assert.equal(finder.text(), 'theirs\n')
+    finder.type('theirs, and mine\n')
+    assert.ok(await until(() => server.files['notes.txt'] === 'theirs, and mine\n'), 'typing saves again')
+  } finally { finder.view.unmount() }
+})
+
+test('a newer edit while the choice waits is offered, not combined', async () => {
+  const finder = await askWhichStays()
+  try {
+    const { tries } = server
+    server.files['notes.txt'] = 'one\n'
+    server.log.push({ path: 'notes.txt', txn_id: 'undone' })
+    document.dispatchEvent?.(new Event('visibilitychange'))
+    await quiet()
+    assert.equal(server.tries, tries)
+    assert.equal(finder.text(), 'mine\n')
+    finder.button('Load latest').props.onClick()
+    assert.ok(await until(() => !finder.button('Load latest')))
+    finder.button('Edit').props.onClick()
+    await settle()
+    assert.equal(finder.text(), 'one\n')
+  } finally { finder.view.unmount() }
+})
+
+test('typing on a file that stopped being text is kept for a choice', async () => {
+  const finder = await typeWhileAway('lost', 'mine\n')
+  try {
+    server.binary = true
+    server.log.push({ path: 'notes.txt', txn_id: 'theirs' })
+    server.away = null
+    const { tries } = server
+    retryNow()
+    assert.ok(await until(() => finder.button('Load latest')))
+    assert.equal(finder.text(), 'mine\n')
+    finder.button('Done').props.onClick()
+    await quiet()
+    assert.equal(server.tries, tries)
   } finally { finder.view.unmount() }
 })

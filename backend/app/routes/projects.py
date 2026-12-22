@@ -798,9 +798,6 @@ async def _save_project_file(
         "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
         # Where the file is now, when it was renamed since it was opened.
         **({"current_path": exc.moved_to} if exc.moved_to else {}),
-        # A named save was looked for above: its writer, who may have lost an
-        # earlier answer, knows it never landed (an older server can't say).
-        **({"landed": False} if txn_id else {}),
       }) from None
     except project_mutations.BaseMissing:
       raise HTTPException(status_code=409, detail={
@@ -826,13 +823,15 @@ async def _save_project_file(
 
 def _saved(path: str, revision: str | None, content: bytes | None) -> dict:
   """A save's answer. ``content``: what the file holds now, when that is not
-  what was sent (combined with edits the save had not seen)."""
+  what was sent (combined with edits the save had not seen, or changed again
+  since a save now sent twice). ``not_text``: it holds something no text
+  editor can go on from."""
   saved = {"ok": True, "path": path, "revision": revision}
   if content is not None:
     try:
       saved["content"] = content.decode("utf-8")
     except UnicodeDecodeError:
-      pass
+      saved["not_text"] = True
   return saved
 
 

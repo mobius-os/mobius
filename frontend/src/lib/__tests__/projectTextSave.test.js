@@ -13,7 +13,8 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 // project_mutations, it compares a save with the file through the version the
 // typing started from (`opened_revision`) and records a clash where the save
 // replaced lines the file changed since.
-// `older`: one that does not recognize a save sent again.
+// `older`: one that does not recognize a save sent again. Either names each
+// save in its changes (`changes`), like every host a project is shared from.
 function fakeServer(path, text, { older = false } = {}) {
   const files = { [path]: text }
   const versions = new Map([[revisionOf(text), text]])
@@ -22,14 +23,20 @@ function fakeServer(path, text, { older = false } = {}) {
   // Each save by its name: one sent again after it landed is answered with
   // what the file holds now, as the project's save route does.
   const landed = new Map()
+  const log = { rows: [], pruned: 0 }
+  const record = row => log.rows.push({ id: log.rows.length + 1, kind: 'file_saved', ...row })
   const source = {
+    async changes(after) {
+      const kept = log.rows.filter(row => row.id > Math.max(after, log.pruned))
+      return json({ cursor: kept.slice(0, 100).at(-1)?.id ?? after, changes: kept.slice(0, 100), truncated: kept.length > 100 || after < log.pruned })
+    },
     async writeFile(target, content, expected, { openedRevision, saveId } = {}) {
       writes.push({ target, content, expected, openedRevision, saveId })
       if (!older && landed.get(saveId) === `${expected} ${content}` && target in files) {
         const now = files[target]
         return json({ ok: true, path: target, revision: revisionOf(now), ...(now === content ? {} : { content: now }) })
       }
-      const conflict = { detail: { code: 'file_revision_conflict', ...(older ? {} : { landed: false }) } }
+      const conflict = { detail: { code: 'file_revision_conflict' } }
       if (!(target in files)) return json(conflict, 409)
       if (revisionOf(files[target]) !== expected) return json(conflict, 409)
       if (openedRevision && !versions.has(openedRevision)) return json({ detail: { code: 'opened_revision_unavailable' } }, 409)
@@ -39,6 +46,7 @@ function fakeServer(path, text, { older = false } = {}) {
       }
       files[target] = content
       landed.set(saveId, `${expected} ${content}`)
+      record({ path: target, txn_id: saveId })
       versions.set(revisionOf(content), content)
       return json({ ok: true, path: target, revision: revisionOf(content) })
     },
@@ -52,7 +60,7 @@ function fakeServer(path, text, { older = false } = {}) {
       return new Response(null, { status: 204 })
     },
   }
-  return { files, versions, writes, clashes, source }
+  return { files, versions, writes, clashes, log, record, source }
 }
 
 test('a save on the current revision lands as typed', async () => {
@@ -160,6 +168,7 @@ test('typing over the same lines as an agent edit still reaches the server as a 
 function revisionOnlyServer(path, text) {
   const server = fakeServer(path, text)
   delete server.source.keepVersion
+  delete server.source.changes
   const write = server.source.writeFile
   server.source.writeFile = (target, content, expected) => write(target, content, expected)
   return server
@@ -172,9 +181,8 @@ test('on a revision-only source, typing never silently replaces an agent edit to
   const typedFrom = { revision: revisionOf(opened), text: opened }
   await assert.rejects(
     saveTypedText(server.source, { path: 'app.py', text: 'title = "Mine"\n', base: opened, baseRevision: typedFrom.revision, typedFrom }),
-    error => error.code === 'file_changed'
-      && error.latest.content === 'title = "Agent"\n'
-      && error.latest.revision === revisionOf('title = "Agent"\n'),
+    error => error.choice.content === 'title = "Agent"\n'
+      && error.choice.revision === revisionOf('title = "Agent"\n'),
   )
   assert.equal(server.files['app.py'], 'title = "Agent"\n')
 })
@@ -230,10 +238,14 @@ function loseNext(server, { lands }) {
     throw new TypeError('Failed to fetch')
   }
 }
-const edit = (server, text) => { server.files['a.txt'] = text; server.versions.set(revisionOf(text), text) }
+const edit = (server, text) => {
+  server.files['a.txt'] = text
+  server.versions.set(revisionOf(text), text)
+  server.record({ path: 'a.txt', txn_id: 'someone-else' })
+}
 async function loseSave(server, opened, text, lands) {
   loseNext(server, { lands })
-  const from = { path: 'a.txt', base: opened, baseRevision: revisionOf(opened), typedFrom: { revision: revisionOf(opened), text: opened } }
+  const from = { path: 'a.txt', base: opened, baseRevision: revisionOf(opened), typedFrom: { revision: revisionOf(opened), text: opened }, since: server.log.rows.length }
   const cause = await saveTypedText(server.source, { ...from, text }).then(() => null, error => error)
   assert.ok(cause?.unanswered, 'the save is handed back to settle')
   return next => saveTypedText(server.source, { ...from, text: next, unanswered: cause.unanswered })
@@ -269,39 +281,114 @@ test('a save that never arrived is an ordinary save the next time', async () => 
   assert.equal(untouched.files['a.txt'], 'mine, longer\n')
 })
 
-test('a host that cannot say whether the save landed: an edit of the same lines is a choice, never replaced', async () => {
-  const older = text => fakeServer('a.txt', text, { older: true })
-  const server = older('one\n')
+const hosts = [['a current host', false], ['a host that would save it twice', true]]
+for (const [host, older] of hosts) {
+  test(`${host}: what the changes say settles a lost answer, whatever the file holds since`, async () => {
+    const lost = async (opened, text, lands = true) => {
+      const server = fakeServer('a.txt', opened, { older })
+      return [server, await loseSave(server, opened, text, lands)]
+    }
+    // Undone since: the file holds exactly what the save replaced.
+    const [undone, again] = await lost('one\n', 'mine\n')
+    edit(undone, 'one\n')
+    assert.equal((await again('mine\n')).saved, 'one\n')
+    assert.equal(undone.files['a.txt'], 'one\n')
+    assert.equal(undone.writes.length, 1, 'nothing is sent again')
+    // Undone, and another line edited.
+    const [both, retry] = await lost('one\ntwo\nthree\n', 'mine\ntwo\nthree\n')
+    edit(both, 'one\ntwo\ntheirs\n')
+    assert.equal((await retry('mine\ntwo\nthree\n')).saved, 'one\ntwo\ntheirs\n')
+    assert.equal(both.files['a.txt'], 'one\ntwo\ntheirs\n')
+    // Typed on, on the same line, beside someone's edit of another one.
+    const [typed, on] = await lost('one\ntwo\nthree\n', 'mine\ntwo\nthree\n')
+    edit(typed, 'mine\ntwo\ntheirs\n')
+    assert.equal((await on('mine, longer\ntwo\nthree\n')).saved, 'mine, longer\ntwo\ntheirs\n')
+    assert.deepEqual(typed.clashes, [])
+    // It never landed: saved now, beside what others did elsewhere.
+    const [never, send] = await lost('one\n', 'mine\n', false)
+    never.record({ path: 'b.txt', txn_id: 'someone-else' })
+    assert.equal((await send('mine\n')).saved, 'mine\n')
+    assert.equal(never.files['a.txt'], 'mine\n')
+  })
+}
+
+test('changes that no longer reach back to the save leave a choice, never a second write', async () => {
+  for (const now of ['one\n', 'theirs\n']) {
+    const server = fakeServer('a.txt', 'one\n')
+    const again = await loseSave(server, 'one\n', 'mine\n', true)
+    edit(server, now)
+    server.log.pruned = server.log.rows.length
+    const cause = await again('mine\n').then(() => null, error => error)
+    assert.deepEqual(cause?.choice, { content: now, revision: revisionOf(now), unsure: true })
+    assert.equal(cause.unanswered, undefined)
+    assert.equal(server.files['a.txt'], now)
+    assert.equal(server.writes.length, 1)
+  }
+  // The file holds the save itself: nothing to choose, and typing goes on.
+  const server = fakeServer('a.txt', 'one\n')
   const again = await loseSave(server, 'one\n', 'mine\n', true)
-  edit(server, 'theirs\n')
-  const cause = await again('mine\n').then(() => null, error => error)
-  assert.equal(cause?.code, 'file_changed')
-  assert.deepEqual(cause.latest, { content: 'theirs\n', revision: revisionOf('theirs\n') })
-  assert.equal(server.files['a.txt'], 'theirs\n')
-  // Also when the connection goes again before the file could be read.
-  const { readFile } = server.source
-  server.source.readFile = async () => { throw new TypeError('Failed to fetch') }
-  const cut = await again('mine\n').then(() => null, error => error)
-  assert.ok(cut?.unanswered)
-  server.source.readFile = readFile
-  const settled = saveTypedText(server.source, { path: 'a.txt', text: 'mine\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null, unanswered: cut.unanswered })
-  await assert.rejects(settled, { code: 'file_changed' })
-  // Nobody else edited: typing on after it needs no choice.
-  const alone = older('one\n')
-  assert.equal((await (await loseSave(alone, 'one\n', 'mine\n', true))('mine, longer\n')).saved, 'mine, longer\n')
-  // Edits of other lines combine as ever.
-  const apart = older('one\ntwo\nthree\n')
-  const retry = await loseSave(apart, 'one\ntwo\nthree\n', 'mine\ntwo\nthree\n', true)
-  edit(apart, 'mine\ntwo\ntheirs\n')
-  assert.equal((await retry('mine\ntwo\nthree\n')).saved, 'mine\ntwo\ntheirs\n')
+  server.log.pruned = server.log.rows.length
+  assert.equal((await again('mine, longer\n')).saved, 'mine, longer\n')
+})
+
+test('a save is found many changes back, and at the name its file has now', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const again = await loseSave(server, 'one\n', 'mine\n', true)
+  for (let n = 0; n < 250; n += 1) server.record({ path: 'b.txt', txn_id: `other-${n}` })
+  edit(server, 'one\n')
+  assert.equal((await again('mine\n')).saved, 'one\n')
+  server.record({ kind: 'path_moved', prior_path: 'a.txt', path: 'docs/a.txt' })
+  const moved = await again('mine\n').then(() => null, error => error)
+  assert.deepEqual([moved?.code, moved?.movedTo], ['file_moved', 'docs/a.txt'])
+  assert.ok(moved.unanswered)
+})
+
+test('a connection lost while settling keeps the save to settle; a refusal says its own reason', async () => {
+  const server = fakeServer('a.txt', 'one\n')
+  const again = await loseSave(server, 'one\n', 'mine\n', true)
+  const { changes, readFile } = server.source
+  for (const method of ['changes', 'readFile']) {
+    server.source[method] = async () => { throw new TypeError('Failed to fetch') }
+    const cut = await again('mine\n').then(() => null, error => error)
+    assert.equal(cut?.unanswered?.id, server.writes[0].saveId)
+    assert.equal(saveFailure(cut, true).offline, true)
+    Object.assign(server.source, { changes, readFile })
+  }
+  server.source.changes = async () => json({ detail: 'Your access ended.' }, 403)
+  const refused = await again('mine\n').then(() => null, error => error)
+  assert.ok(refused?.unanswered)
+  assert.deepEqual(saveFailure(refused, true), { message: 'Your access ended.', offline: false })
+})
+
+test('a file that is no longer text is a choice, never written over', async () => {
+  const binary = server => {
+    server.source.readFile = async () => new Response(new Uint8Array([0xff, 0xfe]), { headers: { 'content-type': 'application/octet-stream' } })
+    server.files['a.txt'] = 'the binary bytes'
+  }
+  const landed = fakeServer('a.txt', 'one\n')
+  const again = await loseSave(landed, 'one\n', 'mine\n', true)
+  binary(landed)
+  await assert.rejects(again('mine, longer\n'), error => error.choice?.notText === true)
+  assert.equal(landed.writes.length, 1)
+  // An ordinary save finds it too.
+  const ordinary = fakeServer('a.txt', 'one\n')
+  binary(ordinary)
+  const save = { path: 'a.txt', text: 'mine\n', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null }
+  await assert.rejects(saveTypedText(ordinary.source, save), error => error.choice?.notText === true)
+  // And a server that recognizes the save says so itself.
+  ordinary.source.writeFile = async () => json({ ok: true, revision: 'r', not_text: true })
+  await assert.rejects(saveTypedText(ordinary.source, save), error => error.choice?.notText === true)
+  assert.equal(ordinary.files['a.txt'], 'the binary bytes')
 })
 
 test('a second lost answer is settled too, and so is one that breaks off', async () => {
   const server = fakeServer('a.txt', 'one\n')
-  const again = await loseSave(server, 'one\n', 'mine\n', true)
+  const again = await loseSave(server, 'one\n', 'mine\n', false)
   loseNext(server, { lands: true })
   const cause = await again('mine\n').then(() => null, error => error)
   assert.equal(cause.unanswered.id, server.writes[0].saveId, 'the same save, not a new one')
+  assert.equal((await again('mine\n')).saved, 'mine\n')
+  assert.equal(server.writes.length, 1)
   const cut = fakeServer('a.txt', 'one\n')
   const { writeFile } = cut.source
   cut.source.writeFile = async (...args) => { await writeFile(...args); return new Response('{"ok": tr', { status: 200 }) }
