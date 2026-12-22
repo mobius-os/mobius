@@ -2,71 +2,16 @@
 // (projectToolbar.fixture.jsx): everything the bar offers stays inside it and
 // is what a press there reaches, with the rest in its ••• menu, which the
 // keyboard can use; and full screen keeps a PDF's page buttons.
-import { test, before, after } from 'node:test'
+import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, readFile, rm, access, constants } from 'node:fs/promises'
-import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { mountedFixture } from './mountedFixture.mjs'
 
-const root = resolve(import.meta.dirname, '../../..')
-const FIXTURE = '/src/lib/__tests__/projectToolbar.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-// As the other mounted tests: CI installs Playwright's Chromium and must run
-// this; elsewhere CHROME_BIN or an installed Playwright Chromium is used, and
-// without one the test is skipped (not failed).
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted Projects tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted toolbar test.'
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'project-toolbar-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'),
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/bar')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else if (req.url === '/vendor/pdfjs/pdf.worker.mjs') {
-      // The image build copies PDF.js's worker there (Dockerfile).
-      res.writeHead(200, { 'Content-Type': 'text/javascript' })
-      res.end(await readFile(createRequire(import.meta.url).resolve('pdfjs-dist/build/pdf.worker.mjs')))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({ executablePath: found.executablePath, args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'] })
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const { skip, open: openPage } = await mountedFixture('projectToolbar.fixture.jsx')
 
 async function open({ show, width, name = false, status = '' }) {
   // A touch pointer has the larger buttons, so it is the tighter case.
-  const context = await browser.newContext({ viewport: { width: Math.max(width, 1000), height: 700 }, hasTouch: true, isMobile: true })
-  const page = await context.newPage()
-  page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}/bar?show=${show}&width=${width}&name=${name ? 1 : 0}&status=${status}`)
-  await page.waitForSelector('.project-toolbar', { timeout: 20000 })
+  const page = await openPage({ show, width, name: name ? 1 : 0, status }, { viewport: { width: Math.max(width, 1000), height: 700 }, hasTouch: true, isMobile: true })
+  await page.waitForSelector('.project-toolbar')
   return { page, button: label => page.locator('.project-toolbar').getByRole('button', { name: label, exact: true }) }
 }
 
@@ -102,7 +47,7 @@ for (const width of [360, 390, 560, 720]) {
 
     for (const status of ['stale', 'error']) test(`a PDF (${status}) keeps its pages, Download and Rebuild at ${where}`, { skip }, async () => {
       const { page, button } = await open({ show: 'pdf', width, name, status })
-      await page.waitForSelector('[aria-label="Page 1 of 2"]', { timeout: 20000 })
+      await page.waitForSelector('[aria-label="Page 1 of 2"]')
       assert.deepEqual(await unreachable(page), [])
       const wide = await button('Download').isVisible()
       if (!wide) await button('More actions').click()
@@ -134,7 +79,7 @@ for (const width of [360, 390, 560, 720]) {
 
 test('the ••• menu takes the keyboard: first row, arrows, and Escape back to its button', { skip }, async () => {
   const { page, button } = await open({ show: 'pdf', width: 390 })
-  await page.waitForSelector('[aria-label="Page 1 of 2"]', { timeout: 20000 })
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
   const focused = () => page.evaluate(() => document.activeElement.getAttribute('aria-label') || document.activeElement.textContent.trim())
   await button('More actions').focus()
   await page.keyboard.press('Enter')
@@ -154,7 +99,7 @@ test('the ••• menu takes the keyboard: first row, arrows, and Escape back 
 
 test('a PDF’s pages turn in full screen, under the same one bar', { skip }, async () => {
   const { page } = await open({ show: 'pdf', width: 900 })
-  await page.waitForSelector('[aria-label="Page 1 of 2"]', { timeout: 20000 })
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
   await page.locator('.project-toolbar').getByRole('button', { name: 'Full screen' }).click()
   await page.waitForFunction(() => document.fullscreenElement)
   const inside = page.locator(':fullscreen')
