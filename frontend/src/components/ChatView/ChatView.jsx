@@ -5717,9 +5717,6 @@ export default function ChatView({
   async function steerRows(steerRowsList) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
-    // A tap that raced the connection dropping leaves the rows queued; the
-    // queue already delivers them on reconnect.
-    if (!getDeliveryReadySnapshot()) return
     // The steered rows leave the tray on the live stream's split event, which
     // only an attached window receives.
     const latestFailure = await installLatestBeforeSend()

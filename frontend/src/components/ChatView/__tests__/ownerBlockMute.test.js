@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile, mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { FOLLOW_STICK_BAND_PX } from '../scroll/policy.js'
 import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted mute test')
@@ -48,21 +49,19 @@ test('phone arrow yields to a visible final owner Submit, but returns for clippi
     const submit = block(page).locator('.owner-requests__foot .qcard__submit')
     const arrow = page.locator('.chat__jump-latest')
     await submit.waitFor()
-    // Tail space makes this a genuine away-from-latest reading position
-    // without adding a transcript message after the standing owner block.
-    await page.evaluate(() => {
-      const scroller = document.querySelector('.chat__scroll')
-      const spacer = document.createElement('div')
-      spacer.id = 'qa-tail-space'
-      spacer.style.height = '900px'
-      scroller.append(spacer)
-    })
-    await submit.evaluate(node => {
+    await settled(page)
+    // Submit sits just above the composer with only the reply's footer row
+    // left below: the reader is far enough up that the arrow would show, on a
+    // page whose one control is already in reach.
+    const away = await submit.evaluate(node => {
       const scroller = node.closest('.chat__scroll')
-      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -500, bubbles: true }))
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true }))
       scroller.scrollTop += node.getBoundingClientRect().bottom
-        - document.querySelector('.chat__foot').getBoundingClientRect().top + 40
+        - document.querySelector('.chat__foot').getBoundingClientRect().top + 4
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
     })
+    assert.ok(away > FOLLOW_STICK_BAND_PX, `the reader is away from the latest row: ${away}`)
+    await settled(page)
     const geometry = () => submit.evaluate(node => {
       const scroller = node.closest('.chat__scroll')
       const target = node.getBoundingClientRect()
@@ -72,7 +71,7 @@ test('phone arrow yields to a visible final owner Submit, but returns for clippi
         footTop: document.querySelector('.chat__foot').getBoundingClientRect().top }
     })
     const visible = await geometry()
-    assert.ok(visible.top >= visible.viewportTop && visible.bottom < visible.footTop - 20,
+    assert.ok(visible.top >= visible.viewportTop && visible.bottom < visible.footTop,
       `Submit should fit above composer: ${JSON.stringify(visible)}`)
     assert.equal(await arrow.count(), 0, 'visible final Submit owns the phone footer')
     if (process.env.QA_SHOTS_DIR) {

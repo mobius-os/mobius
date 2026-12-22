@@ -183,12 +183,15 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         )
       )}
       {shortcutsOpen && (
-        <LazySurface label="keyboard-shortcuts" onDismiss={() => setShortcutsOpen(false)}>
-          <KeyboardShortcutsDialog
-            commands={commands}
-            onClose={() => setShortcutsOpen(false)}
-          />
-        </LazySurface>
+        createPortal(
+          <LazySurface label="keyboard-shortcuts" onDismiss={() => setShortcutsOpen(false)}>
+            <KeyboardShortcutsDialog
+              commands={commands}
+              onClose={() => setShortcutsOpen(false)}
+            />
+          </LazySurface>,
+          windowHost,
+        )
       )}
     </div>
   )
