@@ -287,8 +287,11 @@ async def test_claude_collects_fast_generated_file_at_turn_end(monkeypatch, tmp_
 
 @pytest.mark.asyncio
 async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
-  monkeypatch,
+  monkeypatch, tmp_path,
 ):
+  project_skill = tmp_path / ".claude" / "skills" / "house-style"
+  project_skill.mkdir(parents=True)
+  (project_skill / "SKILL.md").write_text("---\nname: house-style\n---\n", encoding="utf-8")
   observed = {}
   from contextlib import contextmanager
   original_config_handle = connector_core.claude_mcp_config_handle
@@ -306,7 +309,9 @@ async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
       super().__init__(options)
       assert options.strict_mcp_config is True
       assert options.setting_sources == ["user", "project"]
-      assert options.skills == "all"
+      # Only what the owner's folders carry: naming one hides bundled skills.
+      assert options.skills == ["house-style"]
+      assert "Skill" in options.tools
       observed["path"] = str(options.mcp_servers)
       assert observed["path"].startswith(f"/proc/{os.getpid()}/fd/")
       assert "private-key" not in observed["path"]
@@ -340,7 +345,7 @@ async def test_claude_mcp_set_stays_strict_with_native_skills_and_fd_retirement(
   })
 
   result = await _run_turn(
-    "claude-mcp-config", connector_plan=plan, skills_enabled=True,
+    "claude-mcp-config", connector_plan=plan, skills_enabled=True, cwd=str(tmp_path),
   )
 
   assert "private-key" in observed["config"]
@@ -2227,9 +2232,8 @@ async def test_run_claude_sdk_turn_requests_summarized_thinking(monkeypatch):
   assert set(claude_sdk_runner._CLAUDE_NATIVE_OWNER_INPUT_TOOLS) <= set(
     options.disallowed_tools
   )
-  assert set(claude_sdk_runner._CLAUDE_UNUSED_BUILTINS) <= set(
-    options.disallowed_tools
-  )
+  assert options.tools == list(claude_sdk_runner.CLAUDE_BUILTIN_TOOLS)
+  assert options.skills is None
   assert options.thinking == {
     "type": "adaptive",
     "display": "summarized",
@@ -4935,9 +4939,7 @@ async def test_one_after_tool_callback_runs_every_step_in_order(monkeypatch):
 
 
 @pytest.mark.parametrize("tool_name", [
-  "Bash", "Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "Glob", "Grep",
-  "WebFetch", "WebSearch", "TodoWrite", "ToolSearch", "TaskStop", "TaskOutput",
-  "mcp__mobius_control__checkpoint_chat",
+  *claude_sdk_runner.CLAUDE_BUILTIN_TOOLS, "mcp__mobius_control__checkpoint_chat",
 ])
 @pytest.mark.parametrize("delegated", [False, True])
 @pytest.mark.asyncio
@@ -4958,6 +4960,51 @@ async def test_auto_allowed_tools_are_exactly_those_the_callback_allows_unchange
   decision = await options.can_use_tool(tool_name, given, None)
   assert isinstance(decision, PermissionResultAllow)
   assert decision.updated_input == given
+
+
+@pytest.mark.parametrize("skills_enabled", [False, True])
+@pytest.mark.parametrize("delegated", [False, True])
+@pytest.mark.asyncio
+async def test_a_turn_offers_exactly_the_chosen_builtin_tools(
+  monkeypatch, tmp_path, delegated, skills_enabled,
+):
+  """A CLI update cannot hand an agent a tool, or a skill, nobody chose."""
+  clients = _install_fake_client(monkeypatch)
+  await _run_turn(
+    f"builtin-tools-{delegated}-{skills_enabled}", bc=_Bus(), cwd=str(tmp_path),
+    skills_enabled=skills_enabled,
+    **({"run_policy": SimpleNamespace()} if delegated else {}),
+  )
+  options = clients[0].options
+  assert options.tools == [
+    "Bash", "Edit", "NotebookEdit", "Read", "TaskStop", "ToolSearch",
+    "WebFetch", "WebSearch", "Write",
+  ]
+  assert options.skills is None
+  assert options.setting_sources == (["user", "project"] if skills_enabled else ["user"])
+
+
+def test_native_skills_are_those_the_session_folder_and_claude_folder_carry(tmp_path):
+  for folder in (tmp_path / "work" / ".claude" / "skills" / "deploy",
+                 tmp_path / "claude" / "skills" / "tone"):
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("x", encoding="utf-8")
+  (tmp_path / "claude" / "skills" / "not-a-skill").mkdir()
+  # The SDK refuses the whole session over a name it cannot quote.
+  for odd in ("foo (1)", "a,b", " padded"):
+    (tmp_path / "claude" / "skills" / odd).mkdir()
+    (tmp_path / "claude" / "skills" / odd / "SKILL.md").write_text("x", encoding="utf-8")
+
+  env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+  options = claude_sdk_runner.native_skill_options
+  assert options(str(tmp_path / "work"), env) == {"skills": ["deploy", "tone"]}
+  home = {"HOME": str(tmp_path / "home")}
+  assert options(str(tmp_path / "work"), home) == {"skills": ["deploy"]}
+  assert options(str(tmp_path / "elsewhere"), home) == {}
+  (tmp_path / "claude").rename(tmp_path / "home-claude")
+  (tmp_path / "home").mkdir()
+  (tmp_path / "home-claude").rename(tmp_path / "home" / ".claude")
+  assert options(str(tmp_path / "elsewhere"), home) == {"skills": ["tone"]}
 
 
 @pytest.mark.asyncio

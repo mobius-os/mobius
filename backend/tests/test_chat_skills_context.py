@@ -38,7 +38,6 @@ def test_available_skills_lists_flat_and_directory_skills(tmp_path):
     {
       "description": "Create and edit artifacts.",
       "name": "artifacts",
-      "path": str(skills_dir / "artifacts.md"),
     },
     {
       "description": "Fill and inspect PDF files.",
@@ -47,6 +46,8 @@ def test_available_skills_lists_flat_and_directory_skills(tmp_path):
     },
   ]
   assert "skills-index.md" not in block
+  # A path is given only where the shared pattern does not already name it.
+  assert f"{skills_dir}/<name>.md, or `path` when given" in block
 
 
 def test_available_skills_missing_directory_is_silent(tmp_path):
@@ -102,7 +103,7 @@ def test_available_skills_bounds_large_inventories(tmp_path):
     if line.startswith("{")
   ]
 
-  assert len([record for record in records if "path" in record]) == (
+  assert len([record for record in records if "name" in record]) == (
     AVAILABLE_SKILLS_CONTEXT_LIMIT
   )
   assert records[-1]["omitted"] == 3
