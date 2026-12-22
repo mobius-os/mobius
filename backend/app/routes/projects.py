@@ -1784,13 +1784,15 @@ def redeem_project_invite(
     member_id=member_id,
     member_epoch=0,
   )
-  return {
+  joined = {
     "access_token": token,
     "token_type": "bearer",
     "project": _project_response(project, []),
     "role": member.role,
     "member_id": member.id,
   }
+  notify_member_change(db, owner, project, member, joined=True)
+  return joined
 
 
 @router.get("/{project_id}/collaboration")
@@ -2099,14 +2101,55 @@ def revoke_project_member(
   return Response(status_code=204)
 
 
-def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> None:
+def _quoted(text: str, limit: int = 80) -> str:
+  text = " ".join(str(text or "").split())
+  return f"“{text if len(text) <= limit else text[:limit - 1] + '…'}”"
+
+
+def notify_member_change(
+  db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember, *, joined: bool,
+) -> None:
+  """Tell the owner someone joined her project by link, or left it: nothing
+  else tells her while she is elsewhere. A link member names themselves, so
+  the name is quoted as theirs. A failed notice never undoes the change, and
+  the guest's answer never waits for its delivery: a joining guest holds the
+  only way in, already spent, and a leaving one gives up after a while."""
+  name, project_name = _quoted(member.display_name), _quoted(project.name)
+  from app.push import notify_owner
+  try:
+    notify_owner(
+      db, owner.id,
+      title=f"Someone joined {project_name} by link as {name}" if joined else f"{name} left {project_name}",
+      body=(
+        "They can edit its files and use its chats. See or remove people in the project’s Settings › People."
+        if joined else "They no longer have access. Their shared chats stay in the project."
+      ),
+      source_type="system", source_id=str(member.id),
+      target=f"/shell/?project={project.id}",
+      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}", later=True,
+    )
+  except Exception:
+    db.rollback()
+    log.exception("telling the owner about member %s failed", member.id)
+
+
+def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
   """End one membership, whether the owner removed the person or they left
-  (``project_member_access``). From a synchronous route."""
-  member.revoked_at = now_naive_utc()
+  (``project_member_access``). False when it had already ended meanwhile, by
+  another tab or the other of the two: that one ended it, and said so. From a
+  synchronous route."""
   # Every token the membership was ever given, renewals included, stops
   # working at once (``deps.resolve_project_principal``).
-  member.token_epoch += 1
+  ended = db.query(models.ProjectMember).filter(
+    models.ProjectMember.id == member.id, models.ProjectMember.revoked_at.is_(None),
+  ).update({
+    models.ProjectMember.revoked_at: now_naive_utc(),
+    models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
+  }, synchronize_session=False)
   db.commit()
+  db.refresh(member)
+  if not ended:
+    return False
   # Their open change streams check access when woken, and close now; so
   # do their co-editing connections, told directly.
   from app import project_feed
@@ -2120,6 +2163,7 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
+  return True
 
 
 @router.post(

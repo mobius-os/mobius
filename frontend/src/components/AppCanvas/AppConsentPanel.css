@@ -79,7 +79,10 @@
   border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, transparent); background: color-mix(in srgb, var(--warning-fill, var(--warning)) 10%, transparent);
 }
 .app-consent__agents-tools .app-consent__tool--warning span { color: var(--warning-text, var(--warning)); }
-.app-consent__dot { flex: none; width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; background: var(--danger); }
+/* The dot is a span in a row; `.app-consent__row span` would give it (and its
+   ring) the muted ink, so the row-scoped selector keeps it red. */
+.app-consent__dot,
+.app-consent__row .app-consent__dot { flex: none; width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; color: var(--m-dot-danger, var(--danger)); background: currentColor; box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent); }
 .app-consent__meta { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
 .app-consent__error { margin: 0; color: var(--danger); font-size: 12.5px; }
 .app-consent__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }

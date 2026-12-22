@@ -14,7 +14,8 @@
  *                                    the stable client `cid` (data-cid)
  *   { kind: 'FOLLOW_BOTTOM' }     — sticky-bottom for streaming
  *   { kind: 'ANCHOR_AT', key, offset, part?, targetKey?,
- *     questionSubmitBaseMode?, questionPrepareCancelMode?, submissionLayoutHold? }
+ *     questionSubmitBaseMode?, questionPrepareCancelMode?, submissionLayoutHold?,
+ *     queuedOverPinCid? }
  *                                  — anchored at a message and, when that row
  *                                    is taller than the viewport, an ordered
  *                                    child-index path within it (including
@@ -30,8 +31,8 @@
  * first visible user message always pins; every later message pins only at the
  * physical bottom/autoscroll tail at submit time. Reserved reply room is real
  * scroll distance for this decision: once the reader moves upward into it,
- * their next send must hold the exact reading position. A direct composer
- * send from an untouched pin can discount the same-width keyboard resize.
+ * their next send must hold the exact reading position. A send, queued send,
+ * or steer from an untouched pin discounts the same-width keyboard resize.
  * A live pin leaves FOLLOW_BOTTOM while its dynamic spacer is being consumed,
  * then hands off to FOLLOW_BOTTOM exactly when that reservation reaches zero.
  * A short reply never reaches the handoff and remains pinned after settle.
@@ -137,6 +138,7 @@ import {
   readerScrollEscapeDirection,
   scrollAuthorityAllowsCommit,
   settledPinMode,
+  pinCidOf,
   shouldPinSend,
   terminalLayoutAuthority,
 } from './scroll/policy.js'
@@ -756,7 +758,6 @@ export default function useScrollMode({
 
   const captureSendIntent = useCallback(({
     canPin = true,
-    directComposer = false,
     isFirstUserMsg = false,
     previousIntent = null,
   } = {}) => {
@@ -767,7 +768,7 @@ export default function useScrollMode({
       mode: modeRef.current,
       isFirstUserMsg,
       followTailTop: followTailTopRef.current,
-      keyboardPinViewport: directComposer && modeRef.current?.kind === 'PIN_USER_MSG'
+      keyboardPinViewport: pinCidOf(modeRef.current) != null
         && modeAdoptedAtReaderIntentVersionRef.current === readerIntentVersion
         && isTouchPrimary() && softKeyboardShowing()
         ? observedScrollViewportRef.current : null,
