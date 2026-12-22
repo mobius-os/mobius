@@ -82,7 +82,7 @@ function fakeServer(text, { pageSize = 100, slowPages = 0 } = {}) {
   }
 }
 
-function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = fakeServer(text), fail = null, searchable = true } = {}) {
+function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = fakeServer(text), fail = null, searchable = true, truncated = false } = {}) {
   const asked = []
   const cursors = []
   const read = []
@@ -104,7 +104,7 @@ function openFinder({ holdSearch = false, files = FILES, text = TEXT, server = f
     }),
   }
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData([...source.filesKey(''), 'recursive'], { files, truncated: false, searchable })
+  client.setQueryData([...source.filesKey(''), 'recursive'], { files, truncated, searchable })
   setShimQueryClient(client)
   const opened = []
   let closed = 0
@@ -293,6 +293,12 @@ test('a project on an older Möbius keeps its text search', async () => {
   for (let turn = 0; turn < 200 && large.searching(); turn += 1) await flush()
   assert.equal(large.rows().length, 150)
   assert.match(String(large.hints().at(-1)), /some matches may be missing/)
+  // So does a file list that was itself cut short.
+  const cut = openFinder({ searchable: false, truncated: true })
+  cut.type('gamma')
+  await runTimers()
+  assert.deepEqual(cut.rows(), ['notes.md (text)'])
+  assert.match(String(cut.hints().at(-1)), /some matches may be missing/)
 })
 
 test('a phrase longer than the server takes says how long it may be', async () => {

@@ -76,8 +76,8 @@ function withPage({ names, lines }, page) {
 export function useProjectSearch(source, query, index) {
   const [state, setState] = useState(IDLE)
   const runRef = useRef(null)
-  const filesRef = useRef([])
-  filesRef.current = index.data?.files || []
+  const indexRef = useRef(null)
+  indexRef.current = index.data
   const needle = query.trim()
   // Who searches is known once the file list is in; without one, ask the server.
   const how = index.data ? (index.data.searchable ? 'server' : 'here') : index.isError ? 'server' : null
@@ -98,7 +98,7 @@ export function useProjectSearch(source, query, index) {
       try {
         do {
           const page = how === 'here'
-            ? await scanProjectText(source, filesRef.current, needle, signal)
+            ? await scanProjectText(source, indexRef.current, needle, signal)
             : await jsonOrThrow(await source.search(needle, found.next, { signal }), 'Search failed:')
           if (signal.aborted) return
           found = withPage(found, page)

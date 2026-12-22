@@ -13,8 +13,9 @@ const MAX_LINES_PER_FILE = 50
 const extensionOf = name => name.slice(name.lastIndexOf('.') + 1).toLowerCase()
 
 /** One page of results in the shape the server's search answers with
- * (backend project_search.py), for `files` (the project's file index). */
-export async function scanProjectText(source, files, query, signal) {
+ * (backend project_search.py), for the project's file index: its `files`,
+ * and whether that listing itself left files out (`truncated`). */
+export async function scanProjectText(source, { files, truncated }, query, signal) {
   const needle = query.toLowerCase()
   const starts = file => !file.name.toLowerCase().startsWith(needle)
   const names = files.filter(file => file.path.toLowerCase().includes(needle))
@@ -23,7 +24,7 @@ export async function scanProjectText(source, files, query, signal) {
   const readable = files.filter(file => TEXT_EXTS.has(extensionOf(file.name)))
   const scanned = readable.filter(file => !(file.size > MAX_FILE_BYTES)).slice(0, MAX_SCANNED_FILES)
   const lines = []
-  let limited = readable.length > scanned.length
+  let limited = truncated || readable.length > scanned.length
   for (const { path, name } of scanned) {
     if (lines.length >= MAX_LINES) { limited = true; break }
     let text = ''
