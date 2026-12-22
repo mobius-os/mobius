@@ -3159,7 +3159,7 @@
   opacity: 0;
 }
 
-/* ArrowUp keeps its established 24px SDK box, but its long straight edges read
+/* ArrowRight keeps its established 24px SDK box, but its long straight edges read
    optically light. Add a hairline around the existing path rather than
    enlarging the glyph. The idle microphone owns its lighter 22px treatment in
    ComposerMicIcon. */
@@ -3167,14 +3167,6 @@
   stroke: currentColor;
   stroke-width: 0.24;
   stroke-linejoin: round;
-}
-
-/* Send points right, along the line being written. The same SDK arrow turned
-   a quarter (the standalone `rotate` property, so the Stop hand-off's
-   `transform: scale()` still composes with it), keeping the icon set and the
-   first-load script unchanged. */
-.chat__action-glyph--send {
-  rotate: 90deg;
 }
 
 .chat__action-glyphs--send .chat__action-glyph--send,
