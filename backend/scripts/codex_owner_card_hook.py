@@ -69,6 +69,12 @@ def project_changes_context(payload: dict) -> str | None:
   return note if isinstance(note, str) and note else None
 
 
+STEP_UNCONFIRMED = (
+  "Möbius has not confirmed the step after this command. Your latest changes may not be published yet, and your "
+  "copy may not have what others changed or you restored. This is tried again after your next command."
+)
+
+
 def finish_card_tool(payload: dict) -> None:
   if payload.get("hook_event_name") != "PostToolUse" or payload.get("agent_id"):
     return
@@ -99,9 +105,11 @@ def main() -> None:
     print(f"Turn-end hook failed: {exc}", file=sys.stderr)
   try:
     note = project_changes_context(payload)
-  except Exception as exc:  # a note is a convenience; the tool result stands
+  except Exception as exc:
+    # The step may still be running, or have failed: said, since no note
+    # means that it finished with nothing to tell. The tool result stands.
     print(f"Project changes note failed: {exc}", file=sys.stderr)
-    note = None
+    note = STEP_UNCONFIRMED
   if note:
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
   else:

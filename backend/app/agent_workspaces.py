@@ -1300,15 +1300,30 @@ async def restore(ws: Workspace, path: str, write: Callable[[], Awaitable[dict]]
   return {**saved, "copy": RESTORED if untouched else CHANGED_MEANWHILE}
 
 
-# What a restore's answer says about the agent's own copy.
+# What a restore's answer says about the agent's own copy. The step that
+# brings the file there comes after the command and can be late or fail, so
+# neither says it is there: ``holds`` does.
+_ONCE_THERE = (
+  "In a later command, ask for this file's history again: copy_is_current is true once your copy has it. "
+  "While it is false, neither read nor edit the file there; look again in another command."
+)
 RESTORED = (
-  "The project has the restored file. Your copy gets it once this command ends: read or edit it there only then."
+  "The project has the restored file; your copy does not have it yet. It comes in the step after this command. "
+  + _ONCE_THERE
 )
 CHANGED_MEANWHILE = (
   "The project has the restored file, but the file in your copy was changed while it was being restored. That "
   "change is kept and publishes next, combined with the restored file; where both changed the same lines, "
-  "yours stand. Read the file after this command. If the change was not meant, restore again from its history."
+  "yours stand. " + _ONCE_THERE + " If the change was not meant, restore again from its history."
 )
+
+
+def holds(ws: Workspace, path: str, revision: str | None) -> bool:
+  """Whether the copy has the project's file at ``path`` as it is at
+  ``revision`` (None: no such file), with nothing of it still to take in.
+  A step records a version as agreed on only once its file is in the copy
+  (``_take_in``), so this stays false while a step waits, runs or fails."""
+  return _read_bases(ws).get(path) == revision
 
 
 def _agrees(ws: Workspace, path: str) -> bool:
@@ -1344,7 +1359,10 @@ async def step_note(chat_id: str) -> str | None:
     report = await step(ws)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
-    return "Your latest changes could not be published yet; they will be on your next step."
+    return (
+      "Your latest changes may not be published yet, and your copy may not have what others changed or you "
+      "restored. This is tried again after your next command."
+    )
   return dataclasses.replace(
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),

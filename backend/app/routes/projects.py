@@ -3452,9 +3452,13 @@ def list_project_history(
   it had as ``base_revision``: read it from ``versions/{revision}``, or bring
   it back with ``restore``. ``current_revision`` is what the file at ``path``
   held before these changes were read (None when there is no file): a restore
-  that names it never replaces anything newer than what is listed here."""
+  that names it never replaces anything newer than what is listed here.
+  For an agent at work in its own copy, ``copy_is_current`` is whether the
+  copy has that version too: false after a restore until the step that
+  brings it there has succeeded (``agent_workspaces.holds``)."""
   project = _project_for(db, project_id, principal, "viewer")
   reader, relative, current = _project_reader(db, request, project, principal), "", None
+  in_copy = {}
   if path:
     root, target = _resolve_project_path(project, path)
     if target != root:
@@ -3462,7 +3466,14 @@ def list_project_history(
       if not reader.sees_path(relative):
         raise HTTPException(404, "That path isn't one of the project's files you can see.")
       current = workspace_files.file_revision(target) if target.is_file() else None
-  return {**project_history.changes(db, str(project.id), relative, reader, before), "current_revision": current}
+      key = getattr(request.state, "agent_key", None)
+      workspace = agent_workspaces.active(key.chat) if key is not None and key.project else None
+      if workspace is not None and workspace.project_id == str(project.id) and not target.is_dir():
+        in_copy = {"copy_is_current": agent_workspaces.holds(workspace, relative, current)}
+  return {
+    **project_history.changes(db, str(project.id), relative, reader, before),
+    "current_revision": current, **in_copy,
+  }
 
 
 @router.get("/{project_id}/versions/{revision}")
@@ -3515,8 +3526,8 @@ async def restore_project_version(
   between its steps, so a file recreated meanwhile would pass for the one it
   meant to replace. It lands as one of the agent's own steps, and not while
   the copy holds a change of its own to that file (409 ``unpublished_change``).
-  Its copy gets the file on its next step; ``copy`` in the answer says so
-  (``agent_workspaces.restore``)."""
+  Its copy gets the file on a later step: ``copy`` in the answer says so,
+  and the file's history when it has (``copy_is_current``)."""
   project = _project_for(db, project_id, principal, "editor")
   root, target = _resolve_project_path(project, body.path)
   relative = target.relative_to(root).as_posix()

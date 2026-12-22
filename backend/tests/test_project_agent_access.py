@@ -1208,6 +1208,61 @@ def test_a_file_brought_back_no_longer_counts_as_removed(client, auth, db, monke
   assert (workspace.folder / "plan.md").read_text() == "one\n"
 
 
+def _copy_is_current(client, bearer, pid, path):
+  answer = client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": path})
+  assert answer.status_code == 200, answer.text
+  return answer.json()["copy_is_current"]
+
+
+@pytest.mark.parametrize("draft", [None, "one\n\nthree!\n", "ONE!\n\nthree\n"])
+def test_a_restored_file_counts_as_in_the_copy_only_once_a_step_brought_it(client, auth, db, monkeypatch, draft):
+  """A step that waits, or fails, leaves the answer as it was: not there."""
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "plan.md", "ONE\n\nthree\n")
+  second = _save(client, auth, pid, "plan.md", "one\n\nthree\n", first)
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  mine = workspace.folder / "plan.md"
+  assert _copy_is_current(client, bearer, pid, "plan.md") is True
+  assert _put_back(client, bearer, pid, "plan.md", first, second).status_code == 200
+  if draft is not None:
+    mine.write_text(draft)
+  before = mine.read_text()
+  assert _copy_is_current(client, bearer, pid, "plan.md") is False
+
+  async def waiting():
+    async with workspace.lock:
+      late = asyncio.create_task(agent_workspaces.step_note(workspace.chat_id))
+      await asyncio.sleep(0.05)
+      seen = await asyncio.to_thread(_copy_is_current, client, bearer, pid, "plan.md")
+      late.cancel()
+      await asyncio.gather(late, return_exceptions=True)
+      return seen
+  assert asyncio.run(waiting()) is False and mine.read_text() == before
+
+  taking_in = agent_workspaces._take_in
+
+  def failing(_ws):
+    raise OSError("the volume is away")
+  monkeypatch.setattr(agent_workspaces, "_take_in", failing)
+  assert "may not have what others changed or you restored" in asyncio.run(
+    agent_workspaces.step_note(workspace.chat_id))
+  monkeypatch.setattr(agent_workspaces, "_take_in", taking_in)
+  if draft is None:
+    assert _copy_is_current(client, bearer, pid, "plan.md") is False and mine.read_text() == before
+
+  asyncio.run(agent_workspaces.step(workspace))
+  assert _copy_is_current(client, bearer, pid, "plan.md") is True
+  in_project = client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"]
+  assert mine.read_text() == in_project
+  assert in_project == {None: "ONE\n\nthree\n", "one\n\nthree!\n": "ONE\n\nthree!\n"}.get(draft, draft)
+  # Only an agent at work in a copy is told about one.
+  owner = client.get(f"/api/projects/{pid}/history", headers=auth, params={"path": "plan.md"}).json()
+  assert "copy_is_current" not in owner
+
+
 def test_an_agents_edit_after_its_restore_is_made_on_the_restored_file(client, auth, db, monkeypatch):
   import asyncio
   from app import agent_workspaces
@@ -1339,10 +1394,12 @@ def test_only_a_codex_agent_in_its_own_copy_runs_the_step_hook(tmp_path, monkeyp
 
 @pytest.mark.skipif(not _rooms_available(), reason="host cannot build rooms")
 @pytest.mark.skipif(not shutil.which("codex"), reason="installed Codex is required")
-def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fails", [False, True])
+def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, tmp_path, monkeypatch, fails):
   """The installed Codex in a real room, against this server: a file it
   restores with one command is there to read and edit with the next, and so
-  is what someone else saved meanwhile."""
+  is what someone else saved meanwhile. When the step between them fails,
+  the agent is told, and the file's history says when a later one made it."""
   import asyncio
   import json
   import uvicorn
@@ -1360,12 +1417,18 @@ def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, 
   assert client.delete(f"/api/projects/{pid}/file?path=plan.md", headers=auth).status_code in (200, 204)
   key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools, provider="codex")
   restore = json.dumps({"path": "plan.md", "revision": kept, "expected_revision": None})
+  look = (
+    'curl -sS -H "Authorization: Bearer $AGENT_TOKEN" '
+    f'"$API_BASE_URL/api/projects/{pid}/history?path=plan.md"; echo; ls'
+  )
   commands = [
     "curl -sS -H \"Authorization: Bearer $AGENT_TOKEN\" -H 'Content-Type: application/json' "
     f"-d '{restore}' $API_BASE_URL/api/projects/{pid}/restore; echo; ls",
+    *([look] if fails else []),
+    look,
     "cat plan.md notes.md && echo more >> plan.md",
   ]
-  asked = []
+  asked, steps = [], []
 
   async def model(scope, receive, send):
     body = b""
@@ -1391,6 +1454,12 @@ def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, 
     await send({"type": "http.response.body", "body": _stream(output, f"response-{n}", 10)})
 
   async def served(scope, receive, send):
+    if scope["type"] == "http" and scope["path"].endswith("/notes"):
+      steps.append(scope["path"])
+      if fails and len(steps) == 1:
+        await send({"type": "http.response.start", "status": 503, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+        return
     at_model = scope["type"] == "http" and scope["path"] == f"{agent_roles.GATEWAY_PATH}/v1/responses"
     await (model if at_model else app)(scope, receive, send)
 
@@ -1421,11 +1490,18 @@ def test_codexs_next_command_finds_what_its_last_one_restored(client, auth, db, 
   result = asyncio.run(asyncio.wait_for(scenario(), timeout=90))
   assert result["error"] is None
   outputs = {
-    item["call_id"]: json.dumps(item["output"])
+    item["call_id"]: item["output"].split("Output:\n", 1)[1].splitlines()
     for item in asked[-1]["input"] if item.get("type") == "function_call_output"
   }
   # During the restoring command its copy is left as it was.
-  assert agent_workspaces.RESTORED in outputs["call-1"]
-  assert outputs["call-1"].rstrip('"').rstrip("\\n").endswith("notes.md"), outputs["call-1"]
-  assert "the plan\\nnew" in outputs["call-2"]
+  answer, *files = outputs["call-1"]
+  assert json.loads(answer)["copy"] == agent_workspaces.RESTORED and files == ["notes.md"]
+  told = ["has not confirmed the step after this command" in json.dumps(request["input"]) for request in asked]
+  assert told[1] is fails
+  looks = [
+    (json.loads(answer)["copy_is_current"], files)
+    for answer, *files in (outputs[f"call-{n}"] for n in range(2, len(commands)))
+  ]
+  assert looks == [*([(False, ["notes.md"])] if fails else []), (True, ["notes.md", "plan.md"])]
+  assert outputs[f"call-{len(commands)}"] == ["the plan", "new"]
   assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "the plan\nmore\n"
