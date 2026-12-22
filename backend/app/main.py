@@ -80,6 +80,7 @@ from app.response_policy import (
   static_embed_csp,
 )
 from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -496,6 +497,43 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset that could not be wholly undone: every file not put
+  # back is named, and its earlier version is kept. Something new in a
+  # file's place stays; a full disk still says so.
+  from app.routes.projects import DISK_FULL, is_disk_full
+  kept = "The earlier version is kept on the server for 7 days."
+  if is_disk_full(exc.cause):
+    return JSONResponse(status_code=507, content={"detail": {
+      "code": "disk_full",
+      "message": f"{DISK_FULL} {', '.join(exc.paths)} could not be put back as it was. {kept}",
+      "paths": exc.paths,
+    }})
+  changed = [path for path in exc.paths if path in exc.taken_over]
+  lost = [path for path in exc.paths if path not in exc.taken_over]
+  parts = ([f"{', '.join(changed)} changed meanwhile"] if changed else []) + (
+    [f"{', '.join(lost)} could not be put back"] if lost else [])
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {'; '.join(parts)}. {kept}",
+      "paths": exc.paths,
+    }},
   )
 
 
