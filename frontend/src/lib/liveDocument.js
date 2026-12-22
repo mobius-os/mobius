@@ -56,8 +56,9 @@ function textOf(value) { return Text.of(value.split('\n')) }
  * `host` is the editor: `{ state(), dispatch(spec), enable(extension),
  * replace(text, extension, lineBreak), lineBreakChanges?(lineBreak) }`,
  * where `enable` adds the collaboration extension in place and `replace`
- * starts a fresh state with it. `opened` is the text the editor was opened
- * with (what typing before the session answered was based on). `token()`
+ * starts a fresh state with it. `opened()` is the text typing before the
+ * session answered is made on: what the editor opened with, or what the page
+ * has taken in since (the file saved, or read again). `token()`
  * gives the bearer each connection opens with (or a promise of it);
  * `renewToken()` renews it after the server refused it.
  */
@@ -97,8 +98,8 @@ export function openLiveDocument({
   const state = () => editor.state()
   const currentText = () => state().doc.toString()
   // The text the typing not yet confirmed was made on.
-  const confirmedText = () => (mirror ? mirror.toString() : opened)
-  const pending = () => (enabled ? sendableUpdates(state()).length > 0 : currentText() !== opened)
+  const confirmedText = () => (mirror ? mirror.toString() : opened())
+  const pending = () => (enabled ? sendableUpdates(state()).length > 0 : currentText() !== opened())
   const report = () => {
     const waiting = pending()
     const base = waiting ? mirror : null
@@ -228,9 +229,9 @@ export function openLiveDocument({
   // (lineBreaks.js); the editor follows it.
   const join = (text, version, lineBreak) => {
     const mine = currentText()
-    const merge = mine === text ? null : mergeText(opened, mine, text)
+    const merge = mine === text ? null : mergeText(opened(), mine, text)
     if (merge && merge.clashes.length) {
-      finish('conflict', { base: opened, text: mine })
+      finish('conflict', { base: opened(), text: mine })
       return
     }
     mirror = textOf(text)
