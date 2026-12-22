@@ -2938,50 +2938,6 @@ class DirectMergeAttempt(Base):
   __table_args__ = (UniqueConstraint("owner_id", "work_key", name="uq_direct_merge_attempt_key"),)
 
 
-class StandingPullGrant(Base):
-  """The owner's standing approval for their own pull requests in one GitHub organization.
-
-  While it stands, an independent all-clear of a PR's exact head and base counts
-  as the owner's approval for that PR's merge, opening for review and guarded
-  repair pushes (standing_pull_grants.py). Only the owner's own session creates
-  one; it names the GitHub account connected then, and revoking sets revoked_at.
-
-  This new table is created by normal startup metadata.create_all.
-  """
-  __tablename__ = "github_standing_pull_grants"
-  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
-  repo_owner = Column(String(64), nullable=False)  # lowercased GitHub organization or user
-  actor_id = Column(String(32), nullable=False)  # the connected GitHub account's id
-  actor_login = Column(String(64), nullable=False)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-  revoked_at = Column(DateTime, nullable=True)
-
-
-class StandingPullGrantUse(Base):
-  """One action an agent took under a standing grant, saved before its write is sent.
-
-  ``applying`` until the guarded path answers, then ``done``, ``refused`` (nothing
-  reached GitHub) or ``unconfirmed`` (it may have; never repeated). The owner
-  reads these in Settings.
-  """
-  __tablename__ = "github_standing_pull_grant_uses"
-  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-  grant_id = Column(String(36), ForeignKey("github_standing_pull_grants.id"), nullable=False, index=True)
-  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
-  chat_id = Column(String(64), nullable=False)
-  review_run_id = Column(String(64), nullable=False)
-  action = Column(String(16), nullable=False)  # merge, ready or repair-push
-  repo = Column(String(256), nullable=False)
-  number = Column(Integer, nullable=False)
-  head_sha = Column(String(40), nullable=False)
-  evidence_json = Column(JSON, nullable=False)
-  state = Column(String(16), nullable=False)
-  detail = Column(Text, nullable=True)
-  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
-  settled_at = Column(DateTime, nullable=True)
-
-
 class ProjectSourceCopy(Base):
   """An immutable reviewed source package, separate from live membership."""
   __tablename__ = 'project_source_copies'

@@ -1836,9 +1836,6 @@ export const api = {
     }),
     disconnect: (options = {}) => apiFetch('/google-connection', { ...options, method: 'DELETE' }),
     emailStyle: (options = {}) => apiFetch('/google-connection/email-style', options),
-    learnEmailStyle: (sampleSize, options = {}) => apiFetch('/google-connection/email-style', {
-      ...options, method: 'POST', body: JSON.stringify({ sample_size: sampleSize }),
-    }),
   },
   settings: {
     get: () => apiFetch('/settings'),
@@ -1927,6 +1924,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
+    // Settings → Customization (backend theme_custom.py): accent and corners
+    // over any theme. `previewCustomization` saves nothing.
+    customization: () => apiFetch('/theme/customization'),
+    previewCustomization: (values) => apiFetch('/theme/customization/preview', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    }),
+    saveCustomization: (values) => apiFetch('/theme/customization', {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    }),
+    resetCustomization: () => apiFetch('/theme/customization', { method: 'DELETE' }),
   },
   notify: {
     send: (payload) => apiFetch('/notify', {
@@ -2102,6 +2111,16 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ channel }),
     }),
+    // Save the local changes summarised as head/comparison/tree, then run the
+    // official version they were made on; and the saved sets that keeps.
+    returnToRelease: ({ head, comparison, tree }) => apiFetch('/platform/version/return', {
+      method: 'POST',
+      body: JSON.stringify({ head, comparison, tree }),
+    }),
+    savedChanges: () => apiFetch('/platform/version/saved'),
+    savedChangesDiff: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/diff`),
+    restoreSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}/restore`, { method: 'POST' }),
+    deleteSavedChanges: (name) => apiFetch(`/platform/version/saved/${encodeURIComponent(name)}`, { method: 'DELETE' }),
     launcherSide: () => apiFetch('/platform/launcher-side'),
     chooseLauncherSide: (side) => apiFetch('/platform/launcher-side', {
       method: 'POST',

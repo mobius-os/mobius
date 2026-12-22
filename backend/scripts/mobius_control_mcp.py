@@ -48,6 +48,7 @@ OPEN_PAGE_MAX_CHARS = 60_000
 CALLER_ENV_FILE_ENV = "MOBIUS_CALLER_ENV_FILE"
 HELPER_HOST_ENV = "MOBIUS_HELPER_HOST"
 CALLER_ENV_ARGUMENT = "_mobius_caller_env_file"
+TOP_LEVEL_HOST_ENV = "MOBIUS_TOP_LEVEL_HOST"
 
 
 def _helper_module(filename: str, module_name: str) -> ModuleType:
@@ -437,7 +438,13 @@ def _app_agent_app_tools() -> frozenset[str]:
 
 def _available_tool_names() -> tuple[str, ...]:
   return _PLATFORM_TOOLS.expected_control_tool_names(
-    top_level=bool(_run_environ().get("MOBIUS_RUN_TOKEN")),
+    # A warm owner process lists its tools before any call names its caller;
+    # its launcher marks the turns it serves top-level (claude_warm). Calls
+    # are still checked against the caller's own run token.
+    top_level=bool(_run_environ().get("MOBIUS_RUN_TOKEN")) or bool(
+      os.environ.get(HELPER_HOST_ENV)
+      and os.environ.get(TOP_LEVEL_HOST_ENV) == "1"
+    ),
     coordination_enabled=_run_environ().get("MOBIUS_COORDINATION_ENABLED") != "0",
     app_agent_tools=_app_agent_tools(),
   )

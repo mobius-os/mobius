@@ -17,6 +17,11 @@ function removeHistoryRows(queryClient, isRemoved) {
 // without making navigation, workspace, or pane state aware of that product UI.
 export default function useNotificationCenter(queryClient) {
   const [open, setOpen] = useState(false)
+  const [trayMounted, setTrayMounted] = useState(false)
+  // Opening the bell may only show a lazy fallback. Only the tray itself
+  // can acknowledge notices, once its DOM is attached.
+  const displayed = open && trayMounted
+  const trayRef = useCallback(node => setTrayMounted(Boolean(node)), [])
   const openRef = useRef(open)
   const rootRef = useRef(null)
   const bellRef = useRef(null)
@@ -24,7 +29,7 @@ export default function useNotificationCenter(queryClient) {
 
   const unreadQuery = notificationQueries.unreadCount.useQuery()
   const newQuery = notificationQueries.newCount.useQuery()
-  const session = useSessionNotices(open)
+  const session = useSessionNotices(displayed)
   const unreadCount = (unreadQuery.data ?? 0) + session.unreadCount
   const newCount = (newQuery.data ?? 0) + session.newCount
 
@@ -108,10 +113,11 @@ export default function useNotificationCenter(queryClient) {
     }
   }, [open])
 
-  const toggle = useCallback(() => {
-    if (!openRef.current) void acknowledgeNew().catch(() => {})
-    setOpen(value => !value)
-  }, [acknowledgeNew])
+  useEffect(() => {
+    if (displayed) void acknowledgeNew().catch(() => {})
+  }, [displayed, acknowledgeNew])
+
+  const toggle = useCallback(() => setOpen(value => !value), [])
   const close = useCallback(() => setOpen(false), [])
   const reconcile = useCallback(() => {
     notificationQueries.unreadCount.invalidate(queryClient)
@@ -122,12 +128,12 @@ export default function useNotificationCenter(queryClient) {
     notificationQueries.unreadCount.invalidate(queryClient)
     notificationQueries.list.invalidate(queryClient)
     notificationQueries.newCount.invalidate(queryClient)
-    if (openRef.current) void acknowledgeNew().catch(() => {})
-  }, [acknowledgeNew, queryClient])
+    if (displayed) void acknowledgeNew().catch(() => {})
+  }, [displayed, acknowledgeNew, queryClient])
 
   return {
-    state: { open, unreadCount, newCount, sessionNotices: session.rows, announcement: session.announcement },
+    state: { open, displayed, unreadCount, newCount, sessionNotices: session.rows, announcement: session.announcement },
     actions: { toggle, close, clearAll, dismiss, markRead, markAllRead, reconcile, onCreated, addNotice: session.addNotice, runNoticeAction: session.runAction },
-    meta: { rootRef, bellRef },
+    meta: { rootRef, bellRef, trayRef },
   }
 }

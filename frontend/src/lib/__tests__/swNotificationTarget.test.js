@@ -136,9 +136,10 @@ test('out-of-scope targets still fall back to root', () => {
 
 // Run the whole push worker against a fake ServiceWorkerGlobalScope so the
 // push handler is exercised as the browser would drive it.
-function loadPushWorker() {
+function loadPushWorker({ windows = [] } = {}) {
   const listeners = {}
   const shown = []
+  const opened = []
   const self = {
     location: { origin: 'https://mobius.test' },
     addEventListener: (type, fn) => { listeners[type] = fn },
@@ -146,7 +147,7 @@ function loadPushWorker() {
     registration: {
       showNotification: async (title, options) => { shown.push({ title, options }) },
     },
-    clients: { claim: async () => {} },
+    clients: { claim: async () => {}, matchAll: async () => windows, openWindow: async url => { opened.push(url) } },
   }
   Function('self', `"use strict"; ${SOURCE}`)(self)
   async function push(data) {
@@ -154,7 +155,12 @@ function loadPushWorker() {
     listeners.push({ data: { json: () => data }, waitUntil: p => { pending = p } })
     await pending
   }
-  return { push, shown }
+  async function tap(data) {
+    let pending = null
+    listeners.notificationclick({ notification: { data, close() {} }, waitUntil: p => { pending = p } })
+    await pending
+  }
+  return { push, tap, shown, opened }
 }
 
 test('a tagged push replaces its predecessor and still alerts', async () => {
@@ -171,4 +177,16 @@ test('a tagged push replaces its predecessor and still alerts', async () => {
 test('a push for the Projects list opens the Projects list', () => {
   assert.equal(safeTarget('/shell/?projects=1'), '/shell/?projects=1')
   assert.equal(safeTarget('/shell/?projects=0'), '/shell/')
+})
+
+test('tapping a push about a project opens that project, in an open window or a new one', async () => {
+  const data = { target: '/shell/?project=0b1c-2d' }
+  const closed = loadPushWorker()
+  await closed.tap(data)
+  assert.deepEqual(closed.opened, ['/shell/?project=0b1c-2d'])
+  const went = []
+  const window = { visibilityState: 'visible', focus: async () => {}, navigate: async url => { went.push(url); return window } }
+  await loadPushWorker({ windows: [window] }).tap(data)
+  assert.deepEqual(went, ['/shell/?project=0b1c-2d'])
+  assert.equal(safeTarget('/shell/?project=../x'), '/shell/')
 })

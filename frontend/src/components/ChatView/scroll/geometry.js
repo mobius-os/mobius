@@ -796,6 +796,7 @@ export function _durableSubmissionMode(mode) {
   if (!isQuestionSubmissionMode(mode) && !mode?.submissionLayoutHold) return mode
   const {
     submissionLayoutHold: _transientLayoutHold,
+    queuedOverPinCid: _transientPinCid,
     questionSubmitBaseMode: _transientBaseMode,
     questionPrepareCancelMode: _transientCancelMode,
     ...durable
