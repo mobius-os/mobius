@@ -24,7 +24,7 @@ export default function useSessionNotices(open = false) {
   const rowsRef = useRef(rows)
   rowsRef.current = rows
 
-  const addNotice = useCallback((message, { variant = 'info', action, noticeKey } = {}) => {
+  const addNotice = useCallback((message, { variant = 'info', action, noticeKey, body, onSeen } = {}) => {
     const timestamp = new Date().toISOString()
     sequenceRef.current += 1
     const notice = {
@@ -37,7 +37,10 @@ export default function useSessionNotices(open = false) {
       variant,
       noticeKey,
       sessionAction: action,
+      ...(body ? { body } : {}),
+      ...(onSeen ? { onSeen } : {}),
     }
+    if (openRef.current) onSeen?.()
     setRows(current => addSessionNotice(current, notice))
     setAnnouncement({ id: notice.id, title: message })
   }, [])
@@ -45,6 +48,8 @@ export default function useSessionNotices(open = false) {
   useEffect(() => {
     if (!open) return
     const timestamp = new Date().toISOString()
+    // A notice that remembers being seen (What's new) learns it here.
+    rowsRef.current.forEach(row => { if (!row.seen_at) row.onSeen?.() })
     setRows(current => current.map(row => (
       row.seen_at ? row : { ...row, seen_at: timestamp }
     )))
@@ -76,7 +81,7 @@ export default function useSessionNotices(open = false) {
       const completed = await row.sessionAction.onAction()
       if (completed === false) throw new Error('Couldn’t complete this action. Try again.')
       setRows(current => current.map(notice => notice.id === id ? {
-        ...notice, sessionAction: null, actionStatus: 'Undone',
+        ...notice, sessionAction: null, actionStatus: row.sessionAction.doneStatus || 'Undone',
         actionWorking: false, read_at: new Date().toISOString(),
       } : notice))
     } catch (error) {

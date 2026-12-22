@@ -8,6 +8,7 @@ network in CI.
 """
 
 import asyncio
+import contextlib
 import mimetypes
 import os
 import time
@@ -365,6 +366,64 @@ def test_build_missing_source_records_error_not_500(client, auth, db):
   art = _artifact(client, auth, project["id"], "website")
   assert art["status"] == "error"
   assert art["source_missing"] is True
+
+
+@pytest.mark.parametrize("ending", ["timeout", "cancel", "log_error"])
+def test_a_stopped_builder_does_not_wait_for_output_it_no_longer_owns(
+  tmp_path, monkeypatch, ending,
+):
+  """Stopping a build kills its group and reaps it even when a process
+  outside the group still holds the output pipe and the pipe is full."""
+  import signal
+
+  pid_file = tmp_path / "helper.pid"
+  script = (
+    f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' & "
+    f"while [ ! -s {pid_file} ]; do sleep 0.01; done; "
+    "head -c 1000000 /dev/zero; sleep 60"
+  )
+
+  async def helper_started():
+    while not pid_file.exists() or not pid_file.read_text().strip():
+      await asyncio.sleep(0.01)
+
+  async def failing_log(stream, log_file):
+    await helper_started()
+    raise OSError("log full")
+
+  if ending == "log_error":
+    monkeypatch.setattr(project_builders, "_drain_to_log", failing_log)
+  if ending == "timeout":
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 1)
+  else:
+    monkeypatch.setattr(project_builders, "_BUILD_TIMEOUT_SECS", 120)
+
+  async def scenario():
+    build = asyncio.ensure_future(project_builders._run_confined(
+      ["bash", "-c", script], script=tmp_path / "build.sh", root=tmp_path,
+      env={"PATH": os.environ["PATH"]}, log_path=tmp_path / "build.log",
+    ))
+    if ending == "cancel":
+      await helper_started()
+      build.cancel()
+    # Before the fix this waited for the helper's 60 seconds to end.
+    done, _pending = await asyncio.wait({build}, timeout=10)
+    assert done, "stopping the build waited on a pipe writer outside its group"
+    return build
+
+  try:
+    build = asyncio.run(scenario())
+    expected = {
+      "timeout": (RuntimeError, "timed out"),
+      "cancel": (asyncio.CancelledError, None),
+      "log_error": (OSError, "log full"),
+    }[ending]
+    with pytest.raises(expected[0], match=expected[1]):
+      build.result()
+  finally:
+    if pid_file.exists() and pid_file.read_text().strip():
+      with contextlib.suppress(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 def test_stale_building_reads_error_and_allows_rebuild(

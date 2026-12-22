@@ -765,7 +765,7 @@ async def _run_confined(
     except _OutOfRoom:
       await _stop(proc)
       raise RuntimeError(LOW_DISK_BUILD) from None
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, OSError):
       await _stop(proc)
       raise
   if proc.returncode:
@@ -775,6 +775,13 @@ async def _run_confined(
 async def _stop(proc: asyncio.subprocess.Process) -> None:
   with contextlib.suppress(ProcessLookupError):
     os.killpg(proc.pid, signal.SIGKILL)
+  # Nothing is logged after a stop, so close our end of the output pipe
+  # instead of waiting for its EOF: a process that left the group can hold
+  # the pipe open, and after a failed log write it may be full. ``wait()``
+  # only returns once every pipe is closed.
+  output = proc._transport.get_pipe_transport(1)
+  if output is not None:
+    output.close()
   await proc.wait()
 
 
