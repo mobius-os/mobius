@@ -773,9 +773,16 @@ def _chat_detail_window(
   limit: int,
   before: int | None,
   anchor_key: str | None,
+  after: int | None = None,
   metadata: list | None = None,
 ) -> tuple[list, int, bool | None]:
-  """Select one authoritative detail window and report anchor coverage."""
+  """Select one authoritative detail window and report anchor coverage.
+
+  Every window holds at most `limit` rows past its first (an anchor adds one
+  predecessor), so a reopened long chat never hydrates its whole tail. The
+  client compares `offset + len(messages)` with `total` to know whether the
+  window reaches the latest message, and pages forward with `after`.
+  """
   total = len(messages)
   if anchor_key is not None:
     is_question = anchor_key.startswith("question:")
@@ -790,12 +797,19 @@ def _chat_detail_window(
       # offset is clamped even though the requested row was found. The reader
       # then returns to the right message at the wrong vertical position.
       # A bounded following range is enough to expose the requested row without
-      # hydrating every later turn in a long-running chat.
+      # hydrating every later turn in a long-running chat; newer rows load
+      # through the `after` cursor as the reader scrolls down.
       start = max(0, anchor_index - 1)
-      end = min(total, anchor_index + limit) if is_question else total
+      end = min(total, anchor_index + limit)
       return messages[start:end], start, True
     start = max(0, total - limit)
     return messages[start:], start, False
+  if after is not None:
+    # `after` is the absolute index of the first message the client does NOT
+    # have at the newer end of its window. Clamp like `before` so the reported
+    # offset always equals the first returned row's index.
+    start = min(max(after, 0), total)
+    return messages[start:start + limit], start, None
   if before is not None:
     # `before` is an absolute index cursor. Clamp it to the transcript so a
     # negative value can't wrap to Python's from-the-end slicing, and an
@@ -843,6 +857,7 @@ def _chat_detail_response(
   db: Session,
   limit: int = 20,
   before: int | None = None,
+  after: int | None = None,
   anchor_key: str | None = None,
   expose_session: bool = True,
   compact: bool = False,
@@ -883,6 +898,7 @@ def _chat_detail_response(
     all_msgs,
     limit=limit,
     before=before,
+    after=after,
     anchor_key=anchor_key,
     metadata=coordinates if anchor_key is not None else None,
   )
@@ -957,6 +973,8 @@ def _chat_detail_response(
       binding=resolve_recall_binding(db, include_uninstalled=True),
       live_message=compact_exempt_live_message,
     )
+  from app.owner_input_activity import with_resolution_prompts
+  page = with_resolution_prompts(page, db=db, chat_id=chat.id)
   from app.chat_media_dimensions import project_message_image_dimensions
   page = project_message_image_dimensions(
     page,
@@ -2421,6 +2439,7 @@ def get_chat(
   chat_id: str,
   limit: int = Query(20, ge=1),
   before: int | None = None,
+  after: int | None = None,
   anchor: str | None = Query(None, max_length=512),
   compact: bool = False,
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
@@ -2437,12 +2456,19 @@ def get_chat(
   messages have higher indices. The response includes `offset` (the index
   of the first message in this page) and `total` (total message count).
 
+  `after` is the forward cursor: the index of the first message the client
+  does not have at the newer end of a window that stops short of `total`. It
+  returns up to `limit` messages starting there, with `offset == after`
+  (clamped to the transcript).
+
   `anchor` is a durable rendered-row key used when restoring an older reading
   position. If found, the response includes a predecessor when available and reports
-  `requested_anchor_found=true`. A `question:` anchor returns at most `limit`
-  messages starting at the matched row; other anchors extend through the tail,
-  ignoring `limit`. Both use one authoritative snapshot. If no row matches the
-  anchor, the ordinary latest page returns `requested_anchor_found=false`.
+  `requested_anchor_found=true`, then at most `limit` messages starting at the
+  matched row; when `offset + len(messages) < total` the client pages newer
+  rows with `after`. All forms use one authoritative snapshot. If no row
+  matches the anchor, the ordinary latest page returns
+  `requested_anchor_found=false`. `anchor` wins over `after`, which wins over
+  `before`.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -2459,6 +2485,7 @@ def get_chat(
     db=db,
     limit=limit,
     before=before,
+    after=after,
     anchor_key=anchor,
     compact=compact,
     # Provider thread ids are backend continuity state, not part of the
@@ -2684,7 +2711,9 @@ def get_chat_activity_detail(
     [detail_message],
     chat_id=chat.id,
     fetchable_tool_output_ids=fetchable_tool_ids,
-  )[0]["blocks"]
+  )
+  from app.owner_input_activity import with_resolution_prompts
+  projected = with_resolution_prompts(projected, db=db, chat_id=chat.id)[0]["blocks"]
   return {
     "entries": [
       {"item": block, "idx": raw_index}

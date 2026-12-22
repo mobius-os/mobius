@@ -109,8 +109,9 @@ def _icon_normalized_in_place(declared: str) -> bool:
 def note_what_saving_fixes(checklist: list[dict], root: Path, app: models.App) -> None:
   """Mark the checklist items that saving the listing completes by itself.
 
-  ``automatic`` is True when a save fixes the item, False when only an agent
-  can; absent means the owner (or an agent) supplies it.
+  ``automatic`` is True when a save fixes the item (or, for the payments
+  item, when nothing in the listing can), False when only an agent can;
+  absent means the owner (or an agent) supplies it.
   """
   items = {item["id"]: item for item in checklist}
   details = items["details"]

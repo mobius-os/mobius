@@ -16,7 +16,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import Text, and_, cast, or_
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, load_only, object_session
 
 from app import chat_queue, chat_writer, contribution_review_runs as reviews, models, owner_grants, owner_input_requests, providers, transcript_rows, settled
 from app import owner_typed_messages
@@ -770,14 +770,14 @@ def _last_reply_error(chat) -> str:
   A run that stopped on out-of-credits or a provider block should say so,
   rather than only that it stopped.
   """
-  for message in reversed(transcript_rows.history(chat) if chat else []):
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-      continue
-    errors = [block["message"].strip() for block in (message.get("blocks") or [])
-              if isinstance(block, dict) and block.get("type") == "error"
-              and isinstance(block.get("message"), str) and block["message"].strip()]
-    return errors[-1].splitlines()[0][:240] if errors else ""
-  return ""
+  db = object_session(chat) if chat else None
+  message = transcript_rows.last_assistant(db, chat) if db else None
+  if not isinstance(message, dict):
+    return ""
+  errors = [block["message"].strip() for block in (message.get("blocks") or [])
+            if isinstance(block, dict) and block.get("type") == "error"
+            and isinstance(block.get("message"), str) and block["message"].strip()]
+  return errors[-1].splitlines()[0][:240] if errors else ""
 
 
 def _frozen_model_matches(frozen, chat) -> bool:

@@ -11,7 +11,7 @@
  * bought with, while that is still the current pairing.
  *
  * Earnings live there too: what other people's paid runs of this owner's apps
- * brought in, the Stripe account they are withdrawn to, and keeping them as
+ * brought in, the bank account they are withdrawn to, and keeping them as
  * credits instead. The service is the authority on every amount; this screen
  * only asks and shows its answer.
  */
@@ -57,8 +57,8 @@ export function useWallet({ queryClient, active }) {
   const pairing = useRef(null)
   const mounted = useRef(false)
   const checkout = useRef(null)
-  // The pairing of a withdrawal sent from here whose outcome is not yet
-  // confirmed (pending, held, or unknown), until an earnings read states it.
+  // The pairing of a withdrawal step taken here that may have left one open
+  // (quoted, pending, held, or unknown), until an earnings read states it.
   const unsettled = useRef(null)
 
   useEffect(() => {
@@ -93,15 +93,17 @@ export function useWallet({ queryClient, active }) {
     pairing.current = nextPairing
     // Another wallet, or this one's earnings read again, settles what this
     // screen knew about an unconfirmed withdrawal.
-    const sentHere = Boolean(nextPairing) && unsettled.current === nextPairing
-    if (!sentHere || next.earnings) unsettled.current = null
+    const openedHere = Boolean(nextPairing) && unsettled.current === nextPairing
+    if (!openedHere || next.earnings) unsettled.current = null
     setSummary(last => {
       const prior = nextPairing && last?.pairing === nextPairing ? last : null
       // With a balance, an error and no earnings means the payout read failed.
       // During a full outage keep only a check for this same wallet: one it
-      // already offered, or for a withdrawal just sent and not yet confirmed.
-      const hadCheck = sentHere || prior?.retryWithdrawal
-        || (prior?.earnings?.withdrawal_unresolved && prior.earnings.withdraw_available)
+      // already offered, or for a withdrawal that is or may still be open.
+      const hadCheck = openedHere || prior?.retryWithdrawal
+        || prior?.earnings?.withdrawal_unresolved || prior?.earnings?.quote
+        // Reserved, though its fee could not be loaded.
+        || prior?.earnings?.withdrawal_status === 'quoted'
       const failed = !next.earnings && (next.error || next.mode === 'unknown')
       return {
         ...next,
@@ -237,28 +239,28 @@ export function useWallet({ queryClient, active }) {
     }
   }, [load])
 
-  // `terms` are what the owner confirmed (EarningsPanel's confirmationTerms):
-  // this Möbius refuses them under another pairing, and the service refuses
-  // an amount or payout account that changed since, before moving money.
-  const movePayout = useCallback(async (action, terms) => {
-    const { pairing: shownUnder, amount_micro, destination_ref } = terms
+  // `terms` are what the owner was shown (EarningsPanel): this Möbius refuses
+  // them under another pairing, and the service refuses an amount, bank
+  // account or quote that changed since, before moving money.
+  const movePayout = useCallback(async (action, path, terms) => {
+    const shownUnder = terms.pairing
     if (!mounted.current || !shownUnder || pairing.current !== shownUnder) return
     const request = { pairing: shownUnder, busy: action }
     setEarningsResult(request)
     let outcome
     try {
-      const result = await post(`/identity/credits/v2/payouts/${action}`,
-        { pairing: shownUnder, amount_micro, destination_ref })
+      const result = await post(`/identity/credits/${path}`, terms)
       outcome = payoutOutcome(action, result, currency)
     } catch (error) {
       // A request lost on the way may still have moved money: say so, never
       // that it failed, and let the owner check rather than send it again.
+      // The read below shows a quote that replaced the one refused.
       outcome = payoutErrorUncertain(error)
         ? payoutUncertain(action)
         : { refusal: error?.message || 'That could not be done just now.' }
     }
     if (!mounted.current || pairing.current !== shownUnder) return
-    if (action === 'withdraw' && outcome.provisional) unsettled.current = shownUnder
+    if (action !== 'convert' && outcome.provisional) unsettled.current = shownUnder
     const receipt = { ...request, ...outcome }
     setEarningsResult(current => current === request ? receipt : current)
     // Even an interrupted request may have moved money.
@@ -301,7 +303,16 @@ export function useWallet({ queryClient, active }) {
     summary, terms, busy, notice, refusal, buy, pairWithAccount,
     earningsBusy: result?.busy ?? '', earningsNotice: result?.text ?? null, earningsRefusal: result?.refusal ?? null,
     checkWithdrawal,
-    withdraw: terms => movePayout('withdraw', terms),
-    keepAsCredits: terms => movePayout('convert', terms),
+    quoteWithdrawal: ({ pairing: shown, amount_minor, destination_ref }) => (
+      movePayout('quote', 'payouts/quote', { pairing: shown, amount_minor, destination_ref })),
+    // Names the withdrawal it asks about, so it can never reserve another.
+    retryQuote: ({ pairing: shown, payout_id }) => (
+      movePayout('requote', `payouts/${payout_id}/quote`, { pairing: shown })),
+    confirmWithdrawal: ({ pairing: shown, payout_id, quote_version }) => (
+      movePayout('confirm', `payouts/${payout_id}/confirm`, { pairing: shown, quote_version })),
+    cancelWithdrawal: ({ pairing: shown, payout_id }) => (
+      movePayout('cancel', `payouts/${payout_id}/cancel`, { pairing: shown })),
+    keepAsCredits: ({ pairing: shown, amount_micro }) => (
+      movePayout('convert', 'v2/payouts/convert', { pairing: shown, amount_micro })),
   }
 }

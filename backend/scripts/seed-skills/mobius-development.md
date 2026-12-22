@@ -137,7 +137,9 @@ reason to hide or skip validation. Inside Möbius:
   `test:hooks:file` for hook tests) rather than the whole suite. That
   scratch lives on the container's own disk, which Railway's Free and Trial
   plans cap at about 1 GB (exceeding it redeploys the service): on those
-  plans run only focused tests, never a full suite or coverage;
+  plans run only focused tests, never a full suite or coverage. When the
+  browser test dependencies are installed, `wt-npm.sh` uses the image's
+  managed Chromium unless you set `CHROME_BIN` yourself;
 - keep resources bounded: every running chat and helper shares one cgroup's
   CPU, process-id and memory limits, which vary by install whatever `nproc`
   reports, so aggregate concurrency counts, not just one process's memory.
