@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
@@ -370,6 +371,23 @@ async def _listed_in_store(app: models.App, files: list[dict[str, str]]) -> bool
   return False
 
 
+async def _publishing_accounts() -> tuple[str, str, str]:
+  """The GitHub token, and the Möbius identity's issuer and subject, that
+  publish this owner's apps."""
+  token = github_auth.get_token()
+  if not token:
+    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
+  try:
+    identity, _, _ = await community_broker.request("GET", "/identity")
+  except CommunityBrokerError as exc:
+    raise _broker_error(exc) from exc
+  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
+  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
+  if not issuer or not subject:
+    raise HTTPException(409, "Link a Möbius identity before publishing.")
+  return token, issuer, subject
+
+
 async def _payments_refusal(
   files: list[dict[str, str]],
 ) -> CommunityPublicationError | None:
@@ -653,17 +671,7 @@ async def publish_local_app_to_github(
   )
   if app is None:
     raise HTTPException(404, "App not found.")
-  token = github_auth.get_token()
-  if not token:
-    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
-  try:
-    identity, _, _ = await community_broker.request("GET", "/identity")
-  except CommunityBrokerError as exc:
-    raise _broker_error(exc) from exc
-  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
-  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
-  if not issuer or not subject:
-    raise HTTPException(409, "Link a Möbius identity before publishing.")
+  token, issuer, subject = await _publishing_accounts()
 
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
@@ -790,15 +798,17 @@ async def _publish_local_source(
   repository_name: str,
   accepted_commit: str,
   files: list[dict[str, str]],
+  before_first_write: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, str]:
   """Publish one accepted source tree, or reuse its managed GitHub commit.
 
   The caller holds the app's publication lock. Whether its creator can be paid
   is asked right before the first GitHub write: an earlier answer may no longer
   hold, and nothing takes the source back once it is public. A revision that is
-  already on GitHub is found first and needs no answer.
+  already on GitHub is found first and needs no answer. ``before_first_write``
+  replaces that question, for a caller that writes nothing.
   """
-  async def before_first_write() -> None:
+  async def ask_about_payments() -> None:
     refusal = await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
@@ -822,9 +832,46 @@ async def _publish_local_source(
       local_app_id=local_app_id,
       accepted_commit=accepted_commit,
       files=files,
-      before_first_write=before_first_write,
+      before_first_write=before_first_write or ask_about_payments,
     )
   return pushed.repository, pushed.commit_sha
+
+
+class _NotOnGitHub(Exception):
+  """Publishing this revision would have to write to GitHub."""
+
+
+async def _already_on_github(
+  app: models.App, files: list[dict[str, str]], accepted_commit: str,
+) -> bool:
+  """Whether GitHub already has this exact revision, found by reading only.
+
+  It takes the very steps a retry of the publish takes and stops before the
+  first write, so it says yes only where that retry would write nothing. This
+  recovers a revision whose reply was lost before sends were noted
+  (``note_source_sending``), in the repository the app last published to or
+  the one the listing suggests. Anything that cannot be read is a no.
+  """
+  async def stop() -> None:
+    raise _NotOnGitHub
+
+  local_app_id = _local_app_id(app)
+  earlier = read_publication_journal(local_app_id)
+  names = dict.fromkeys(
+    ([earlier.repository_name] if earlier is not None else []) + [app.slug],
+  )
+  for name in names:
+    try:
+      token, issuer, subject = await _publishing_accounts()
+      await _publish_local_source(
+        app=app, token=token, issuer=issuer, subject=subject,
+        local_app_id=local_app_id, repository_name=name,
+        accepted_commit=accepted_commit, files=files, before_first_write=stop,
+      )
+    except (_NotOnGitHub, HTTPException, httpx.HTTPError):
+      continue
+    return True
+  return False
 
 
 @router.get(
@@ -864,6 +911,14 @@ async def preview_local_app_publication(
       _local_app_id(app), accepted_commit,
     ):
       payments_refusal = await _payments_refusal(files)
+      # Not knowing must not hide a send that no note was made of, as before
+      # this check existed; GitHub has it. (After a plain no, the Store would
+      # refuse that retry too.)
+      if (
+        payments_refusal is not None and payments_refusal.code == "payments_unchecked"
+        and await _already_on_github(app, files, accepted_commit)
+      ):
+        payments_refusal = None
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(
@@ -971,17 +1026,7 @@ async def _prepare_existing_github_revision(
       400, "Inherited GitHub publication uses your public GitHub identity.",
     )
 
-  token = github_auth.get_token()
-  if not token:
-    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
-  try:
-    identity, _, _ = await community_broker.request("GET", "/identity")
-  except CommunityBrokerError as exc:
-    raise _broker_error(exc) from exc
-  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
-  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
-  if not issuer or not subject:
-    raise HTTPException(409, "Link a Möbius identity before publishing.")
+  token, issuer, subject = await _publishing_accounts()
 
   requested_repo = body.repository
   parent_sha = body.commit_sha.lower()
