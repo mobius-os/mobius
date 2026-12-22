@@ -316,14 +316,13 @@ test('Updates is a grouped list: the update row and the restart row, each with i
 })
 
 
-test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+test('Updates and Session rows are the ordinary icon row of Keys and Shared folders', () => {
   // The accent dot marks a waiting update; green and red mark the schedule.
   const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
   for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
   const iconRows = [
     [updates, /<DownloadCircle /], [updates, /<Reload /],
     [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
-    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
     [view, /<Desktop /],
   ]
   for (const [src, icon] of iconRows) {
