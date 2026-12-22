@@ -212,3 +212,37 @@ test('an app tool reached through app_tool reads as that tool', () => {
   assert.equal(effectiveToolName(wrapped), effectiveToolName(direct))
   assert.equal(effectiveToolName(tool('mobius_control:app_tool', '')), 'AppTool')
 })
+
+test('a call that only read a tool on demand never claims the tool ran', () => {
+  const appTool = (args, status) => tool('mobius_control:app_tool', JSON.stringify(args), status)
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember' })), 'Read how to use Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember' }, 'running')), 'Reading how to use Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember', arguments: {} })), 'Memory remember')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__app_tool', 'tool=memory_remember, arguments={}')), 'Memory remember')
+  assert.equal(toolCallLabel(appTool({ tool: 'memory_remember', arguments: { fact: 'Likes tea' } })), 'Saved to Memory: Likes tea')
+  assert.equal(toolCallLabel(tool('mobius_control:memory_search', '{}')), 'Searched Memory')
+
+  for (const input of ['', '{}']) {
+    assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:send_message', input)), 'Gmail: send message')
+    assert.equal(toolCallLabel(tool('mcp__mobius_connector_4_gmail__create_draft', input)), 'Gmail: create draft')
+    assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:list_labels', input)), 'Checked Gmail labels')
+  }
+  assert.equal(toolCallLabel(tool('mobius_connector_4_gmail:tool_instructions', '{"tools":["reply"]}')), 'Read Gmail tool instructions')
+  // Compact history keeps no input, which is not an empty call.
+  assert.equal(toolCallLabel({ type: 'tool', status: 'done', tool: 'mcp__mobius_connector_4_gmail__send_message' }), 'Sent an email')
+})
+
+test('a failed control or app call says it failed, never the outcome it was after', () => {
+  const remember = JSON.stringify({ fact: 'Likes tea' })
+  const wrapped = JSON.stringify({ tool: 'memory_remember', arguments: { fact: 'Likes tea' } })
+  for (const failure of [{ status: 'failed' }, { output_exit_code: 1 }, { output: JSON.stringify({ isError: true }) }]) {
+    const failed = (name, input) => toolCallLabel({ ...tool(name, input), ...failure })
+    assert.equal(failed('mobius_control:memory_remember', remember), 'Saving to Memory failed')
+    assert.equal(failed('mobius_control:app_tool', wrapped), 'Saving to Memory failed')
+    assert.equal(failed('mobius_control:app_tool', JSON.stringify({ tool: 'memory_remember' })), 'Memory remember failed')
+    assert.equal(failed('mcp__mobius_control__memory_search', 'query=launch'), 'Searching Memory failed')
+    assert.equal(failed('mcp__mobius_control__screenshot', 'route=/'), 'Taking a screenshot failed')
+    assert.equal(failed('mcp__mobius_control__notes_add_entry', 'title=Plans'), 'Notes add entry failed')
+    assert.equal(failed('mcp__mobius_connector_4_gmail__send_message', 'subject=Hello'), 'Gmail: send message failed')
+  }
+})

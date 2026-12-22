@@ -521,8 +521,24 @@ function summaryValue(input, key) {
 }
 
 function withDetail(verb, detail) {
-  // Without a detail, drop the connective that introduced it (":" or " of").
-  return detail ? `${verb} ${detail}` : verb.replace(/(?::| of)$/, '')
+  // Without a detail, drop the connective that introduced it.
+  return detail ? `${verb} ${detail}` : verb.replace(/(?::| of| for)$/, '')
+}
+
+// A settled call that did not do its work. The compact row hides ToolBlock's
+// exit chip, so its words carry the failure.
+function callFailed(tool) {
+  return tool?.status !== 'running'
+    && (tool?.status === 'failed' || toolBlockFailed(tool) || !!requestError(tool?.output))
+}
+
+// Whether a call was sent with nothing in it. A tool offered on demand answers
+// such a call with its instructions instead of running (connectors.
+// needs_instructions, and `app_tool` without arguments). A compact history row
+// carries no input at all, which says nothing either way.
+function sentEmpty(input) {
+  if (input == null) return false
+  return typeof input === 'string' ? /^\s*(?:\{\s*\})?\s*$/.test(input) : !Object.keys(input).length
 }
 
 function goalCallLabel(tool) {
@@ -554,10 +570,21 @@ function controlCallLabel(block) {
   const bare = bareControlName(tool?.tool)
   if (!bare) return null
   const running = tool?.status === 'running'
+  const failed = callFailed(tool)
   const input = tool?.input
+  if (bareControlName(block.tool) === 'app_tool' && bare !== 'app_tool') {
+    // Named alone, or with nothing in its arguments: it read how the tool
+    // works, or may have, so the row never claims the tool's outcome.
+    const args = controlInputValue(block.input, 'arguments')
+    const name = appToolCallLabel(bare, '')
+    if (args == null) return failed ? `${name} failed` : `${running ? 'Reading' : 'Read'} how to use ${name}`
+    if (sentEmpty(args)) return failed ? `${name} failed` : name
+  }
   if (bare === 'update_goal' || bare === 'update_goal_tasks') return goalCallLabel(tool)
   const call = CONTROL_CALLS.get(bare)
   if (call) {
+    // "Saving to Memory failed": the attempt, never its outcome.
+    if (failed) return `${withDetail(call[0], '')} failed`
     let detail = summaryValue(input, call[2])
     if (bare === 'apply_app') detail = detail.split('/').filter(Boolean).pop() || detail
     // A screenshot targets either a route or an app id; name whichever it used.
@@ -569,7 +596,7 @@ function controlCallLabel(block) {
     return withDetail(running ? call[0] : call[1], detail)
   }
   if (CONTROL_TOOLS.has(bare)) return null
-  return appToolCallLabel(bare, input)
+  return failed ? `${appToolCallLabel(bare, '')} failed` : appToolCallLabel(bare, input)
 }
 
 // An unknown tool falls back to its raw name (then the generic 'Tool' for a
@@ -756,10 +783,14 @@ function connectorCallLabel(tool) {
   // "Gmail: send message", the operation's own name, for any other service.
   const words = parsed.tool.replace(/[_-]+/g, ' ').trim().toLowerCase()
   const operation = `${connectorServiceName(parsed.service)}: ${words}`
-  // A refused or failed call never claims its outcome ("Sent an email"). The
-  // compact row hides ToolBlock's exit chip, so the words carry the failure,
-  // by the same predicate as the row's failed state.
-  if (!running && (tool?.status === 'failed' || toolBlockFailed(tool))) return `${operation} failed`
+  // A refused or failed call never claims its outcome ("Sent an email").
+  if (callFailed(tool)) return `${operation} failed`
+  if (parsed.tool === 'tool_instructions') {
+    return `${running ? 'Reading' : 'Read'} ${connectorServiceName(parsed.service)} tool instructions`
+  }
+  // Nor does an empty one, which may only have read the tool's instructions. A
+  // listing takes no input to do its work.
+  if (!running && sentEmpty(tool?.input) && !parsed.tool.startsWith('list_')) return operation
   const call = CONNECTOR_CALLS.get(parsed.service)?.get(parsed.tool)
   if (call) return withDetail(running ? call[0] : call[1], summaryValue(tool?.input, call[2]))
   return operation
