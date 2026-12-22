@@ -260,7 +260,12 @@ jobs:
           python3 scripts/test-rebuild-recovery-docker.py
       - name: Audit locked Python runtime dependencies
         working-directory: backend
-        run: pip-audit --strict --disable-pip -r requirements.lock
+        # CVE-2026-137940 (Pillow 13.0.0 and earlier) has no fixed release yet.
+        # It needs an ImageMath divide or modulo, and nothing here uses
+        # ImageMath. Remove the exception with the update to Pillow's next release.
+        run: >-
+          pip-audit --strict --disable-pip -r requirements.lock
+          --ignore-vuln CVE-2026-137940
       - name: Run serviceability contracts
         working-directory: backend
         env:

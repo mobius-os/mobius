@@ -241,16 +241,13 @@ const ended = async () => {
   globalThis.__sharePage.listeners.get('mobius:ephemeral-auth-expired')?.()
   throw new Error('EMBED_AUTH_EXPIRED')
 }
-// Until the page's asynchronous steps (a digest, a request) have settled.
-// Waits until `done()`, for up to five seconds. Some steps finish off the
-// event loop (an invitation's digest is hashed on another thread), so a
-// count of its turns says nothing of how long they had: on a busy machine
-// that ran out before the page was ready.
+// An invitation digest runs off the event loop. Hundreds of setImmediate
+// turns can pass before it completes, especially on a busy CI runner.
 async function settle(done) {
-  const until = Date.now() + 5_000
-  while (!done() && Date.now() < until) {
-    await flush()
-    if (!done()) await new Promise(resolve => setTimeout(resolve, 1))
+  const deadline = performance.now() + 5000
+  while (!done()) {
+    assert.ok(performance.now() < deadline, 'the shared project page did not reach its expected state')
+    await new Promise(resolve => setTimeout(resolve, 5))
   }
 }
 
