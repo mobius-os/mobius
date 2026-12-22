@@ -3,7 +3,7 @@
  * waits for the owner's Pay. Kept here so they are tested rather than eyeballed.
  */
 
-import { creditsMoney } from './creditsWallet.js'
+import { creditsMoney } from './creditsMoney.js'
 
 /**
  * How long the sheet must stay quiet before Pay arms. An app's service

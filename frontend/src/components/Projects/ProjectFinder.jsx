@@ -24,6 +24,7 @@ import {
 } from '../../api/projectFiles.js'
 import { mergeText } from '../../lib/textMerge.js'
 import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
+import { saveDraftCopy } from '../../lib/draftCopy.js'
 import { heldTyping } from '../../lib/heldTyping.js'
 import { peerColor } from '../../lib/peerColor.js'
 import CodeEditor from './CodeEditor.jsx'
@@ -1093,20 +1094,11 @@ export default function ProjectFinder({
 
   async function saveConflictCopy() {
     if (!selected || busy || saving) return
-    const slash = selected.lastIndexOf('/')
-    const dir = slash >= 0 ? selected.slice(0, slash + 1) : ''
-    const name = slash >= 0 ? selected.slice(slash + 1) : selected
-    const dot = name.lastIndexOf('.')
-    const stem = dot > 0 ? name.slice(0, dot) : name
-    const suffix = dot > 0 ? name.slice(dot) : ''
-    const stamp = new Date().toISOString().slice(11, 19).replaceAll(':', '')
-    const target = `${dir}${stem}-draft-${stamp}${suffix}`
     setBusy(true); setError('')
     try {
-      await jsonOrThrow(
-        await source.writeFile(target, content, null),
-        'Draft copy failed:',
-      )
+      const target = await saveDraftCopy(selected, async path => {
+        await jsonOrThrow(await source.writeFile(path, content, null), 'Draft copy failed:')
+      })
       const original = selected
       const removed = !!remoteChange?.deleted
       setRemoteChange(null)

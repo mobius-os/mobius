@@ -30,6 +30,7 @@ const ICONS = {
 // and targets pass through the fail-closed shared parser before navigation.
 export default function NotificationsView({
   active = false,
+  trayRef,
   onOpenTarget,
   onClearAll,
   onDismiss,
@@ -145,6 +146,7 @@ export default function NotificationsView({
 
   return (
     <section
+      ref={trayRef}
       id="notification-preview"
       className="notifications"
       aria-labelledby="notification-preview-title"

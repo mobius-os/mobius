@@ -160,6 +160,12 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
     ),
     (
       "POST",
+      "/api/community/publications/github/find",
+      {"app_id": 999, "repository_name": "control-test"},
+      None,
+    ),
+    (
+      "POST",
       "/api/community/apps",
       {"repository": "owner/repo", "commit_sha": "0" * 40},
       idempotency,
