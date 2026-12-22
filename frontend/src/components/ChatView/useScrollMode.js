@@ -30,8 +30,8 @@
  * first visible user message always pins; every later message pins only at the
  * physical bottom/autoscroll tail at submit time. Reserved reply room is real
  * scroll distance for this decision: once the reader moves upward into it,
- * their next send must hold the exact reading position. ScrollMode is only a
- * fallback when no scroll element exists.
+ * their next send must hold the exact reading position. A direct composer
+ * send from an untouched pin can discount the same-width keyboard resize.
  * A live pin leaves FOLLOW_BOTTOM while its dynamic spacer is being consumed,
  * then hands off to FOLLOW_BOTTOM exactly when that reservation reaches zero.
  * A short reply never reaches the handoff and remains pinned after settle.
@@ -76,6 +76,7 @@
 
 import { dpx } from '../../lib/desktopDensity.js'
 import { useState, useRef, useLayoutEffect, useCallback } from 'react'
+import { softKeyboardShowing } from '../../lib/softKeyboard.js'
 import { isTouchPrimary } from '../../lib/pointerPrimary.js'
 import { BEFORE_SHELL_RELOAD_EVENT } from '../../lib/shellReloadEvents.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
@@ -755,6 +756,7 @@ export default function useScrollMode({
 
   const captureSendIntent = useCallback(({
     canPin = true,
+    directComposer = false,
     isFirstUserMsg = false,
     previousIntent = null,
   } = {}) => {
@@ -765,6 +767,10 @@ export default function useScrollMode({
       mode: modeRef.current,
       isFirstUserMsg,
       followTailTop: followTailTopRef.current,
+      keyboardPinViewport: directComposer && modeRef.current?.kind === 'PIN_USER_MSG'
+        && modeAdoptedAtReaderIntentVersionRef.current === readerIntentVersion
+        && isTouchPrimary() && softKeyboardShowing()
+        ? observedScrollViewportRef.current : null,
     })
     const intent = {
       willPin: delayedSendWillPin({
@@ -2471,6 +2477,10 @@ export default function useScrollMode({
     }
     const runComposerTailIntent = (event) => {
       if (!composerTailIntentRequestsFollow(event, scrollEl)) return
+      // A pinned prompt can be at the physical tail solely because its
+      // reply room fills the screen. Typing isn't a request to release it.
+      // Keep the pin's full-height reservation across keyboard motion.
+      if (modeRef.current?.kind === 'PIN_USER_MSG' && spacerEl.offsetHeight > 1) return
       // Once FOLLOW already owns layout, later characters carry no new scroll
       // intent. Keep this a one-time handoff instead of persisting and tracing
       // the same state on every input event. An unfinished older gesture still

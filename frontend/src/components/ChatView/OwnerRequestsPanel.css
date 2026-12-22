@@ -775,7 +775,7 @@
   margin-top: 14px;
 }
 
-/* A durable, non-interactive trace: each prompt is one short line. */
+/* A durable, collapsible, read-only trace: each prompt is one short line. */
 /* Its header reads like the reply's own "Asked …" activity line: the calm UI
    font, never the tool row's monospace (which narrow screens otherwise keep). */
 .owner-requests-row--aside .chat__tool-name { font-family: var(--font); }

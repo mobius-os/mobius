@@ -70,7 +70,7 @@ const secret = { asking_run_id: 'a-ask', id: 'r-secret', key: 'mail', kind: 'sec
 // question among them and one approval whose options are its own.
 const approvals = Array.from({ length: Number(params.get('approvals') || 0) }, (_, i) => ({
   asking_run_id: 'a-ask', id: `r-pr-${i}`, key: `pr-${i}`, kind: 'approval', revision: 1, action_key: `pr-status:${i}`,
-  prompt: `${['Merge', 'Open for review:', 'Push the proposed repair to'][i % 3]} acme/notes#${120 + i}`,
+  prompt: `${['Squash and merge', 'Open for review:', 'Push the proposed repair to'][i % 3]} acme/notes#${120 + i}`,
   // One with a long context of its own, the rest a title and its size.
   context: i === 3 ? `Moves the changelog into one file per area.\n${'Each entry keeps its date, its author and its guide. '.repeat(8)}`
     : `Group the changelog by area and link every entry to its guide\n+${40 + i}\u00a0\u2212${15 + i}`,
