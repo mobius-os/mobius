@@ -2007,6 +2007,7 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0140_bind_agent_relay_grants_to_invites",
     "0139_retire_saved_copy_sessions",
     "0141_credits_stable_installations",
+    "0142_retire_standing_pull_grants",
   ]
   assert second == first
 
@@ -5457,3 +5458,21 @@ def test_credits_stable_installations_records_only_installations_present_at_upgr
     rows = conn.execute(text(
       "SELECT install_id, app_id FROM credits_stable_installations ORDER BY app_id")).all()
   assert [tuple(row) for row in rows] == [("a1", 1), ("c3", 3)]
+
+
+def test_retiring_standing_pull_grants_drops_both_tables_once(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'standing.db'}")
+  migrations._retire_standing_pull_grants(eng)  # fresh database: nothing to drop
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE github_standing_pull_grants (id VARCHAR(36) PRIMARY KEY)"))
+    conn.execute(text(
+      "CREATE TABLE github_standing_pull_grant_uses (id VARCHAR(36) PRIMARY KEY, "
+      "grant_id VARCHAR(36) REFERENCES github_standing_pull_grants(id))"
+    ))
+    conn.execute(text("INSERT INTO github_standing_pull_grants (id) VALUES ('g')"))
+    conn.execute(text("INSERT INTO github_standing_pull_grant_uses (id, grant_id) VALUES ('u', 'g')"))
+  migrations._retire_standing_pull_grants(eng)
+  migrations._retire_standing_pull_grants(eng)
+  from sqlalchemy import inspect as sa_inspect
+  assert not {"github_standing_pull_grants", "github_standing_pull_grant_uses"} & set(
+    sa_inspect(eng).get_table_names())

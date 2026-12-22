@@ -56,6 +56,13 @@ owns activation and restarts, and `contributing` owns public GitHub actions.
   participant that can read the chat may answer a question, and only the owner
   settles an approval, restart or secret. Do not add a second answer role or
   token hierarchy.
+- **Owner-typed provenance.** A message counts as the owner's own words
+  (citable as their approval of a guarded GitHub action) only through the
+  `_owner_typed` stamp the chat writer puts on the stored row when the send
+  passed `deps.is_owner_typed_principal`: an HMAC over a canonical JSON array of the chat, the cid, the
+  owner and the exact words (`owner_typed_messages.py`). Only the writer
+  stamps; it strips any stamp a caller supplies, and a whole-transcript
+  replacement keeps only stamps already stored. Never infer it otherwise.
 - **Owner-input requests.** Agents record what they need on the chat's
   durable request list (`owner_input`, `app/owner_input_requests.py`); asking
   never ends a turn, and a turn end shows what is open as a projection of the
