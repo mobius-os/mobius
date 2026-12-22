@@ -702,7 +702,7 @@ def _resolve_project_path(project: models.Project, path: str) -> tuple[Path, Pat
 def _require_file_path(path: str) -> None:
   """A file's path names a file: one ending in / would make a file of what
   reads as a folder."""
-  if path.rstrip().endswith("/"):
+  if path.endswith("/"):
     raise HTTPException(400, "A file name can’t end with /. To make a folder, use New folder.")
 
 

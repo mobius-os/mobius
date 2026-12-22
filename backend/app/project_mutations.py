@@ -63,7 +63,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app import (
-  file_checks, fs_locks, project_activity, project_names, project_versions, project_writes, settled, workspace_files,
+  file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files,
 )
 
 log = logging.getLogger(__name__)
@@ -310,14 +310,11 @@ def apply_changes(
   reused = _reused_path(writes)
   if reused is not None:
     raise PathReused(reused)
-  if check_names:
-    project_names.require_new_names(
-      root, [(write.path, write.moves_from) for write in writes if not write.deletes],
-      frees=[write.path if write.deletes else write.moves_from for write in writes if write.deletes or write.moves_from],
-    )
   landing = project_writes.plan(writes)
   with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-    landed_list = count.report(project_writes.land_many(landing, txn_id, builds=builds))
+    landed_list = count.report(project_writes.land_many(
+      landing, txn_id, builds=builds, check_names=check_names,
+    ))
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:

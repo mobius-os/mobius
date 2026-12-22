@@ -9,7 +9,7 @@ import unicodedata
 
 import pytest
 
-from app import models
+from app import models, workspace_files
 
 NFC = unicodedata.normalize("NFC", "é.md")
 NFD = unicodedata.normalize("NFD", "é.md")
@@ -197,6 +197,66 @@ def test_a_removal_that_does_not_happen_frees_no_name(client, auth, db):
                     {"path": NFD, "content": "mine\n"})
   assert kept.status_code == 409
   assert (root / NFC).read_text() == "theirs\n"
+
+
+@pytest.mark.parametrize("by_member", [True, False])
+def test_a_removal_with_no_room_to_back_up_frees_no_name(client, auth, db, monkeypatch, by_member):
+  """The file it would remove is too large for a version and cannot be
+  copied, so it stays: a new file that reads the same would stand beside it."""
+  from app import project_versions
+  from tests.test_project_write_path import _on_another_volume, _originals_kept, _shared_file
+  project, member, root = _shared_file(client, auth, db, "one\n")
+  (root / NFC).write_text("m" * 200)
+  base = client.get(f"/api/projects/{project}/file", headers=auth, params={"path": NFC}).json()["revision"]
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  as_whom = member if by_member else auth
+  changes = {"path": NFC, "content": None, "base_revision": base}, {"path": NFD, "content": "mine\n"}
+  refused = _changeset(client, as_whom, project, *changes, {"path": "beside.md", "content": "too\n"})
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "name_reads_the_same"
+  assert (root / NFC).read_text() == "m" * 200
+  assert not (root / NFD).exists() and not (root / "beside.md").exists() and _originals_kept(project) == []
+  # With room for the copy it is an ordinary rename to the other form.
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: True)
+  assert _changeset(client, as_whom, project, *changes, txn="txn-names-2").status_code == 200
+  assert (root / NFD).read_text() == "mine\n" and not (root / NFC).exists()
+
+
+@pytest.mark.parametrize("blank", [" ", "\t"])
+def test_a_file_already_named_with_only_spaces_stays_usable(client, auth, db, blank):
+  project = _project(client, auth)
+  root = _root(db, project)
+  (root / "docs").mkdir()
+  for path in (f"docs/{blank}", "plain.md"):
+    (root / path).write_text("old\n")
+
+  def revision(path):
+    return workspace_files.file_revision(root / path)
+
+  def save(path, content, expected):
+    return client.put(f"/api/projects/{project}/file", headers=auth, params={"path": path},
+                      json={"content": content, "expected_revision": expected})
+
+  path = f"docs/{blank}"
+  assert save(path, "text\n", revision(path)).status_code == 200
+  as_bytes = client.put(f"/api/projects/{project}/file-bytes", headers={**auth, "If-Match": f'"{revision(path)}"'},
+                        params={"path": path}, content=b"bytes\n")
+  assert as_bytes.status_code == 200, as_bytes.text
+  assert _move(client, auth, project, path, f"notes/{blank}", create_parents=True).status_code == 200
+  path = f"notes/{blank}"
+  assert (root / path).read_text() == "bytes\n"
+  # A new name of only spaces, or a path that names a folder, is still refused.
+  assert save(f"new/{blank}", "x", None).status_code == 400
+  assert _move(client, auth, project, "plain.md", f"new/{blank}", create_parents=True).status_code == 400
+  assert save("new/", "x", None).status_code == 400
+  assert _changeset(client, auth, project, {"path": "new/", "content": "x"}).status_code == 400
+  assert not (root / "new").exists()
+  edit = {"path": path, "content": "again\n", "base_revision": revision(path)}
+  assert _changeset(client, auth, project, edit, txn="txn-names-2").status_code == 200
+  gone = {"path": path, "content": None, "base_revision": revision(path)}
+  assert _changeset(client, auth, project, gone, txn="txn-names-3").status_code == 200
+  assert not (root / path).exists()
 
 
 def test_moving_without_renaming_keeps_a_name_as_it_is(client, auth, db):

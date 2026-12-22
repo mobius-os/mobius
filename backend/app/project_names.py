@@ -32,8 +32,8 @@ def require_new_names(
   root: Path, creates: Iterable[tuple[str, str | None]], frees: Iterable[str] = (),
 ) -> None:
   """Refuse a name that holds line breaks, tabs or invisible characters, or
-  that reads the same as another beside it (the same letters in another
-  Unicode form: two "é.md" that only a computer tells apart).
+  only spaces, or that reads the same as another beside it (the same letters
+  in another Unicode form: two "é.md" that only a computer tells apart).
 
   ``creates``: each path to be written, with the path it is moved from (or
   None). A move that keeps the file's or folder's own name gives it no new
@@ -70,7 +70,7 @@ def require_new_names(
 
 
 def _hides(name: str) -> bool:
-  return any(
+  return name.isspace() or any(
     unicodedata.category(ch) == "Cc" or (unicodedata.category(ch) == "Cf" and ch not in _JOINERS)
     for ch in name
   )
