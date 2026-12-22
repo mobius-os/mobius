@@ -303,6 +303,7 @@ function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLab
 export default function SettingsView({
   onThemeChange,
   onOpenChat,
+  onStartChat,
   focusTarget = null,
   active = true,
   refreshToken = 0,
@@ -1258,6 +1259,7 @@ export default function SettingsView({
               onToggle={toggleGoogle}
               onExpand={expandGoogle}
               onOpenKey={name => openDetailPage(`key:${name}`)}
+              onStartChat={onStartChat}
               focusRef={(node) => setSetupFocusRef('google', node)}
               attention={attentionSection === 'google'}
             />

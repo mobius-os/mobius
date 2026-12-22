@@ -862,8 +862,10 @@ def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
     "stable_release": {"sha": _SHA, "version": "v1.0.0"},
     "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
     "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,
-              "commits": 2, "files": 3, "insertions": 4, "deletions": 1, "left_out": ["child/"]},
+              "commits": 2, "uncommitted": True, "files": 3, "insertions": 4, "deletions": 1,
+              "left_out": ["child/"]},
     "local_unavailable": None,
+    "saved": 2,
   }
   monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
 
@@ -916,3 +918,68 @@ def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch
   assert moved.json()["detail"] == {
     "code": "version_changed", "message": "Möbius changed since these changes were read.",
   }
+
+
+_SAVED = "saved-20261218T093000000000Z-main-" + "a" * 8
+
+
+def test_return_is_bound_to_the_summary_and_says_why_it_refuses(client, auth, monkeypatch):
+  asked = []
+
+  def return_to_release(*, head, comparison, tree):
+    asked.append((head, comparison, tree))
+    if tree != "c" * 40:
+      raise platform_update.PlatformUpdateError("version_changed")
+    return {"saved": _SAVED, "activation": {
+      "level": "live", "required_actions": [], "deployment": "self_hosted", "reasons": [], "guidance": [],
+    }}
+
+  monkeypatch.setattr("app.routes.platform.platform_update.return_to_release", return_to_release)
+  url = "/api/platform/version/return"
+  summary = {"head": _SHA, "comparison": _SHA, "tree": "c" * 40}
+
+  assert client.post(url, json=summary).status_code == 401
+  assert client.post(url, headers=auth, json={**summary, "tree": "main"}).status_code == 422
+  assert asked == []
+  done = client.post(url, headers=auth, json=summary)
+  assert done.status_code == 200 and done.json()["saved"] == _SAVED
+
+  moved = client.post(url, headers=auth, json={**summary, "tree": "d" * 40})
+
+  assert moved.status_code == 409
+  assert moved.json()["detail"] == {
+    "code": "version_changed",
+    "message": "Your changes moved since you opened this. Review them again; nothing was changed.",
+  }
+
+
+def test_saved_changes_routes_name_only_saved_sets(client, auth, monkeypatch):
+  calls = []
+
+  def restore(name):
+    calls.append(("restore", name))
+    return {"state": "conflict", "restored": 1, "included": 0,
+            "conflict_paths": ["backend/app/main.py"], "activation": None}
+
+  def delete(name):
+    calls.append(("delete", name))
+    raise platform_update.PlatformUpdateError("saved_changes_missing")
+
+  monkeypatch.setattr("app.routes.platform.platform_update.saved_change_sets", lambda: [])
+  monkeypatch.setattr("app.routes.platform.platform_update.restore_saved_changes", restore)
+  monkeypatch.setattr("app.routes.platform.platform_update.delete_saved_changes", delete)
+
+  assert client.get("/api/platform/version/saved").status_code == 401
+  assert client.get("/api/platform/version/saved", headers=auth).json() == []
+  # Other set-aside refs are never addressable here.
+  for other in ("retired-20261218T000000Z-abcdef12", "projects-leftovers-1"):
+    assert client.post(f"/api/platform/version/saved/{other}/restore", headers=auth).status_code == 422
+    assert client.delete(f"/api/platform/version/saved/{other}", headers=auth).status_code == 422
+  assert calls == []
+
+  restored = client.post(f"/api/platform/version/saved/{_SAVED}/restore", headers=auth)
+  assert restored.status_code == 200 and restored.json()["state"] == "conflict"
+  missing = client.delete(f"/api/platform/version/saved/{_SAVED}", headers=auth)
+  assert missing.status_code == 404
+  assert missing.json()["detail"]["code"] == "saved_changes_missing"
+  assert calls == [("restore", _SAVED), ("delete", _SAVED)]
