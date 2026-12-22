@@ -2659,6 +2659,20 @@ test('queued submission retains only the room needed to keep the reading positio
 })
 
 
+test('a queue hold over a pin remembers it through further queueing, never in a saved place', () => {
+  const row = { offsetTop: 304, offsetHeight: 60, dataset: { key: 'u1' } }
+  const scrollEl = {
+    clientHeight: 488, scrollTop: 300,
+    querySelectorAll: () => [row],
+    querySelector: selector => selector === '[data-key="u1"]' ? row : null,
+  }
+  const first = modeForQueuedSubmission(scrollEl, { kind: 'PIN_USER_MSG', cid: 'sent', followWhenFilled: true })
+  assert.equal(first.queuedOverPinCid, 'sent')
+  assert.equal(modeForQueuedSubmission(scrollEl, first).queuedOverPinCid, 'sent')
+  assert.deepEqual(_validateSavedMode(first, [], scrollEl), { kind: 'ANCHOR_AT', key: 'u1', offset: 4 })
+})
+
+
 test('durable queue anchors lose submission authority and cannot restore off-content space', () => {
   const row = { offsetTop: 720, offsetHeight: 120, dataset: { key: 'answer' } }
   const scrollEl = {
@@ -2865,7 +2879,7 @@ test('the open block counts as the tail only with its Submit above the composer 
   assert.equal(entrySubmitAtTail(transcript(rect(700, 740), [row(['chat__spacer'])]), foot), true, 'layout filler is not a row')
 })
 
-test('only an exact keyboard resize at the original pin qualifies for a follow-up Send', () => {
+test('only an untouched pin qualifies a send for its pre-keyboard tail', () => {
   const row = { offsetTop: 304 }
   const scrollEl = {
     clientWidth: 426, clientHeight: 488, scrollTop: 300, scrollHeight: 1114,
@@ -2875,10 +2889,18 @@ test('only an exact keyboard resize at the original pin qualifies for a follow-u
   const viewport = { element: scrollEl, width: 426, pinHeight: 814 }
   const pin = keyboardPinViewport => shouldPinSend({ scrollEl, mode, keyboardPinViewport })
   assert.equal(pin(viewport), true)
-  assert.equal(pin(null), false, 'no direct composer intent')
+  assert.equal(pin(null), false, 'no keyboard, or the reader moved')
   assert.equal(pin({ ...viewport, width: 425 }), false, 'reflow')
   assert.equal(pin({ ...viewport, element: {} }), false, 'different scroller')
-  assert.equal(pin({ ...viewport, pinHeight: 800 }), false, 'unrelated gap')
+  assert.equal(pin({ ...viewport, pinHeight: 800 }), false, 'the reply runs past the whole screen')
+  // A queued send freezes the view over the pin and keeps only the room the
+  // keyboard leaves; the next send is still one from that pin.
+  const queued = { kind: 'ANCHOR_AT', key: 'u1', offset: 4, submissionLayoutHold: true, queuedOverPinCid: 'sent' }
+  scrollEl.scrollHeight = 900
+  assert.equal(shouldPinSend({ scrollEl, mode: queued, keyboardPinViewport: viewport }), true)
+  const { queuedOverPinCid: _pin, ...readingHold } = queued
+  assert.equal(shouldPinSend({ scrollEl, mode: readingHold, keyboardPinViewport: viewport }), false, 'an ordinary queued hold')
   scrollEl.scrollTop -= 1
   assert.equal(pin(viewport), false, 'reader movement before gesture settlement')
+  assert.equal(shouldPinSend({ scrollEl, mode: queued, keyboardPinViewport: viewport }), false)
 })
