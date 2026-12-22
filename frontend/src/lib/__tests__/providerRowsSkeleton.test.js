@@ -16,8 +16,9 @@ const bars = html => (html.match(/settings-meter--pending/g) || []).length
 
 test('the placeholder announces "Loading providers…" as visually hidden text', () => {
   const html = render({ providers: ['claude', 'gemini'] })
-  assert.match(html, /role="status" aria-busy="true"/)
-  assert.match(html, /<span class="settings-sr-only">Loading providers…<\/span>/)
+  assert.match(html, /<span class="settings-sr-only" role="status">Loading providers…<\/span>/)
+  // The first row is the list's first child, which draws the card's rounded top.
+  assert.match(html, /<div class="settings-list settings-bg-list" aria-hidden="true"><div class="settings-bg-row /)
 })
 
 test('before connections are known, providers with usage readings keep a bar in place', () => {

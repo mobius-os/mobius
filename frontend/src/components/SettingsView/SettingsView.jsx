@@ -261,24 +261,27 @@ const USAGE_PROVIDERS = new Set(['claude', 'codex', 'mobius'])
 export function ProviderRowsSkeleton({ providers, connected = null }) {
   const rows = providers.length ? providers : ['claude', 'codex', 'mobius', 'gemini']
   return (
-    <div className="settings-list settings-bg-list" role="status" aria-busy="true">
-      <span className="settings-sr-only">Loading providers…</span>
-      {rows.map(provider => (
-        <div key={provider} className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton" aria-hidden="true">
-          <span className="settings-bg-row__drag-spacer" />
-          <div className="settings-bg-row__body">
-            <span className="settings-provider-summary">
-              <span className="settings-provider-summary__icon settings-skeleton" />
-              <span className="settings-provider-summary__copy">
-                <span><span className="settings-skeleton settings-skeleton__text" style={{ width: '32%' }} /></span>
-                <small><span className="settings-skeleton settings-skeleton__text" style={{ width: '52%' }} /></small>
+    <>
+      {/* Outside the list: its first row draws the card's rounded top. */}
+      <span className="settings-sr-only" role="status">Loading providers…</span>
+      <div className="settings-list settings-bg-list" aria-hidden="true">
+        {rows.map(provider => (
+          <div key={provider} className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton">
+            <span className="settings-bg-row__drag-spacer" />
+            <div className="settings-bg-row__body">
+              <span className="settings-provider-summary">
+                <span className="settings-provider-summary__icon settings-skeleton" />
+                <span className="settings-provider-summary__copy">
+                  <span><span className="settings-skeleton settings-skeleton__text" style={{ width: '32%' }} /></span>
+                  <small><span className="settings-skeleton settings-skeleton__text" style={{ width: '52%' }} /></small>
+                </span>
+                {USAGE_PROVIDERS.has(provider) && (connected?.has(provider) ?? true) && <UsageMeter usage={null} pending />}
               </span>
-              {USAGE_PROVIDERS.has(provider) && (connected?.has(provider) ?? true) && <UsageMeter usage={null} pending />}
-            </span>
+            </div>
           </div>
-        </div>
-      ))}
-    </div>
+        ))}
+      </div>
+    </>
   )
 }
 
