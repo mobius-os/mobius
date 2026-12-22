@@ -1,23 +1,34 @@
 """Search a project's files by name and by the text inside them.
 
 Every file the project shares is searched; nothing is sampled. Results come a
-page at a time, file names first (best match first), then lines inside text
-files in a stable path order, and each page names the ``next`` cursor to ask
-for the rest. A page also ends early once it has spent ``TIME_BUDGET_S``
-reading, so a large project answers promptly and simply continues on the next
-request; only ``next`` being ``None`` means the search has seen every file.
+page at a time, in three passes over the project: files whose name starts with
+the query, files whose path contains it otherwise, then lines inside text
+files. Each page names the ``next`` cursor to ask for the rest; only ``next``
+being ``None`` means the search has seen every file.
+
+A cursor names the last file or folder a page looked at, never a count, and
+the walk goes in path order from there: files added or removed between pages
+never make it skip or repeat another file. The walk reads one folder at a
+time, so a page that has spent ``TIME_BUDGET_S``, finding files or reading
+them, stops where it is and the next request goes on, without walking what
+came before again. A page that ends inside a file names that file's version.
+If the file changed since, its lines are listed again from its start and the
+page says so (``again``), once: a file written all the time then continues by
+line number rather than holding the search up.
 
 What is searched is what the project shares (``project_scan.eligible``):
 version-control data, dependency and cache folders, credentials and build
-output under ``artifacts/`` are left out, as are symbolic links.
+output under ``artifacts/`` are left out, as are symbolic links and names that
+are not text (no route can open one). A line is found only in a file that
+opens as text (``workspace_files.read_text``).
 """
 
 from __future__ import annotations
 
-import bisect
+import hashlib
 import os
-import stat
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 from app import project_scan, workspace_files
@@ -25,104 +36,109 @@ from app import project_scan, workspace_files
 
 PAGE_SIZE = 100
 TIME_BUDGET_S = 2.0
-# A file with a NUL byte near its start is binary, whatever its name says.
-_SNIFF_BYTES = 8192
+# The longest phrase asked for at once; the finder says so (ProjectSearch.jsx).
+MAX_QUERY = 1000
 # Lines are shown around the first match, so a hit far along a long line is
 # still visible and highlighted.
 _BEFORE = 60
 _AFTER = 180
+
+_STARTS, _CONTAINS, _TEXT = "s", "n", "t"
+_PASSES = (_STARTS, _CONTAINS, _TEXT)
+# A cursor inside a file whose lines were already listed again once.
+_ANY_VERSION = "~"
 
 
 class BadCursor(ValueError):
   """The cursor was not one this module hands out."""
 
 
-def _files(root: Path) -> list[str]:
-  """Every searchable file under ``root``, in stable path order."""
-  found: list[str] = []
-  folders: list[tuple[str, tuple[str, ...]]] = [(str(root), ())]
-  while folders:
-    folder, parts = folders.pop()
-    try:
-      with os.scandir(folder) as entries:
-        children = list(entries)
-    except OSError:
-      continue
-    for child in children:
-      try:
-        if child.is_symlink():
+def _children(folder: str, parts: tuple[str, ...]) -> list[tuple[str, bool]]:
+  """The shared entries of one folder in name order: (name, is a folder)."""
+  found: list[tuple[str, bool]] = []
+  try:
+    with os.scandir(folder) as entries:
+      for child in entries:
+        try:
+          child.name.encode("utf-8")
+          is_folder = child.is_dir(follow_symlinks=False)
+          if not is_folder and not child.is_file(follow_symlinks=False):
+            continue
+        except (OSError, UnicodeEncodeError):
           continue
-        directory = child.is_dir(follow_symlinks=False)
-        plain_file = not directory and child.is_file(follow_symlinks=False)
-      except OSError:
-        continue
-      relative = "/".join((*parts, child.name))
-      if directory:
+        relative = "/".join((*parts, child.name))
         # A folder is entered only when a file in it could be shared.
-        if project_scan.eligible(f"{relative}/x"):
-          folders.append((child.path, (*parts, child.name)))
-      elif plain_file and project_scan.eligible(relative):
-        found.append(relative)
-  found.sort(key=_order)
+        if project_scan.eligible(f"{relative}/x" if is_folder else relative):
+          found.append((child.name, is_folder))
+  except OSError:
+    return []
+  found.sort()
   return found
 
 
-def _order(path: str) -> list[str]:
-  return path.split("/")
+def _walk(root: Path, after: str, *, inclusive: bool = False) -> Iterator[tuple[str, bool]]:
+  """(path, is a file) for every shared file and folder past ``after`` in path
+  order, a folder just before what is in it. Folders wholly before ``after``
+  are not read. ``inclusive`` starts at ``after`` itself, if it is there."""
+  def level(parts: tuple[str, ...], bound: tuple[str, ...]):
+    for name, is_folder in _children(os.path.join(root, *parts), parts):
+      if bound and name < bound[0]:
+        continue
+      on_the_way = bool(bound) and name == bound[0]
+      rest = bound[1:] if on_the_way else ()
+      yield (*parts, name), is_folder, not on_the_way or (inclusive and not rest), rest
+
+  levels = [level((), tuple(after.split("/")) if after else ())]
+  while levels:
+    entry = next(levels[-1], None)
+    if entry is None:
+      levels.pop()
+      continue
+    parts, is_folder, past, rest = entry
+    if past:
+      yield "/".join(parts), not is_folder
+    if is_folder:
+      levels.append(level(parts, rest))
 
 
-def _text(target: Path) -> str | None:
-  """A plain file's UTF-8 text, or ``None`` for anything else (binary, too
-  large to open, unreadable, or no longer a plain file)."""
-  try:
-    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-  except OSError:
-    return None
-  try:
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > workspace_files.READ_MAX:
-      return None
-    with os.fdopen(fd, "rb", closefd=False) as handle:
-      raw = handle.read(workspace_files.READ_MAX + 1)
-  except OSError:
-    return None
-  finally:
-    os.close(fd)
-  if len(raw) > workspace_files.READ_MAX or b"\0" in raw[:_SNIFF_BYTES]:
-    return None
-  try:
-    return raw.decode("utf-8")
-  except UnicodeDecodeError:
-    return None
+def _in_original(line: str, lowered: str, at: int) -> int:
+  """The place in ``line`` that offset ``at`` of its lowercase form comes
+  from: a few letters are longer in lowercase ("İ")."""
+  if len(line) == len(lowered):
+    return at
+  seen = 0
+  for index, char in enumerate(line):
+    seen += len(char.lower())
+    if seen > at:
+      return index
+  return len(line)
 
 
-def _snippet(line: str, at: int, length: int) -> str:
-  start = max(0, at - _BEFORE)
-  end = min(len(line), at + length + _AFTER)
-  return ("…" if start else "") + line[start:end] + ("…" if end < len(line) else "")
+def _snippet(line: str, start: int, end: int) -> str:
+  first, last = max(0, start - _BEFORE), min(len(line), end + _AFTER)
+  return ("…" if first else "") + line[first:last] + ("…" if last < len(line) else "")
 
 
 def _name(path: str) -> str:
   return path.rsplit("/", 1)[-1]
 
 
-def _parse(cursor: str | None) -> tuple[str, int, str]:
-  """``("names", offset, "")`` or ``("text", line, path)``."""
+def _cursor(at_pass: str, path: str, line: int = 0, version: str = "") -> str:
+  return f"{at_pass}:{line}:{version}:{path}"
+
+
+def _parse(cursor: str | None) -> tuple[str, int, str, str]:
+  """(pass, line, file version, path); a version only inside a file, and no
+  path when a pass has yet to look at anything."""
   if not cursor:
-    return "names", 0, ""
-  kind, _, rest = cursor.partition(":")
-  try:
-    if kind == "n":
-      offset = int(rest)
-      if offset >= 0:
-        return "names", offset, ""
-    elif kind == "t":
-      line, _, path = rest.partition(":")
-      if int(line) >= 0 and path:
-        return "text", int(line), path
-  except ValueError:
-    pass
-  raise BadCursor(cursor)
+    return _STARTS, 0, "", ""
+  fields = cursor.split(":", 3)
+  if len(fields) != 4:
+    raise BadCursor(cursor)
+  at_pass, line, version, path = fields
+  if at_pass not in _PASSES or not line.isascii() or not line.isdigit() or (version and (at_pass != _TEXT or not path)):
+    raise BadCursor(cursor)
+  return at_pass, int(line), version, path
 
 
 def search(root: Path, query: str, cursor: str | None = None) -> dict:
@@ -130,47 +146,60 @@ def search(root: Path, query: str, cursor: str | None = None) -> dict:
 
   ``names`` are files whose path contains the query; ``lines`` are lines of
   text files that contain it (``line`` counts from 1). ``next`` continues the
-  search, or is ``None`` once every file has been searched.
+  search, or is ``None`` once every file has been searched. ``again`` names
+  the file whose lines this page lists anew, replacing earlier ones.
   """
+  deadline = time.monotonic() + TIME_BUDGET_S
   needle = query.lower()
-  files = _files(root)
   names: list[dict] = []
   lines: list[dict] = []
-  kind, position, start_path = _parse(cursor)
+  again: str | None = None
+  first_pass, first_line, first_version, after = _parse(cursor)
 
-  if kind == "names":
-    matched = sorted(
-      (path for path in files if needle in path.lower()),
-      key=lambda path: (not _name(path).lower().startswith(needle), len(path), _order(path)),
-    )
-    names = [{"path": path, "name": _name(path)} for path in matched[position:position + PAGE_SIZE]]
-    if position + PAGE_SIZE < len(matched):
-      return {"names": names, "lines": [], "next": f"n:{position + PAGE_SIZE}"}
-    index, first_line = 0, 0
-  else:
-    index = bisect.bisect_left([_order(path) for path in files], _order(start_path))
-    first_line = position if index < len(files) and files[index] == start_path else 0
+  def page(next_cursor: str | None) -> dict:
+    # Within a page the shortest path first; pages follow path order.
+    names.sort(key=lambda row: (not row["name"].lower().startswith(needle), len(row["path"]), row["path"]))
+    return {"names": names, "lines": lines, "next": next_cursor, **({"again": again} if again else {})}
 
-  room = PAGE_SIZE - len(names)
-  deadline = time.monotonic() + TIME_BUDGET_S
-  for at in range(index, len(files)):
-    path = files[at]
-    text = _text(root / path)
-    if text is not None:
-      skip = first_line if at == index else 0
-      for number, value in enumerate(text.split("\n")[skip:], start=skip):
-        found = value.lower().find(needle)
-        if found < 0:
-          continue
-        if len(lines) >= room:
-          return {"names": names, "lines": lines, "next": f"t:{number}:{path}"}
-        value = value.rstrip("\r")
-        lines.append({
-          "path": path,
-          "name": _name(path),
-          "line": number + 1,
-          "text": _snippet(value, found, len(needle)),
-        })
-    if time.monotonic() > deadline and at + 1 < len(files):
-      return {"names": names, "lines": lines, "next": f"t:0:{files[at + 1]}"}
-  return {"names": names, "lines": lines, "next": None}
+  for at_pass in _PASSES[_PASSES.index(first_pass):]:
+    last = after
+    for path, is_file in _walk(root, after, inclusive=bool(first_version)):
+      full = len(names) + len(lines) >= PAGE_SIZE
+      if is_file and at_pass != _TEXT:
+        starts = _name(path).lower().startswith(needle)
+        if starts if at_pass == _STARTS else not starts and needle in path.lower():
+          if full:
+            return page(_cursor(at_pass, last))
+          names.append({"path": path, "name": _name(path)})
+      elif is_file:
+        text = workspace_files.read_text(root / path)
+        if text is not None:
+          version, skip = "", 0
+          if first_version and path == after:
+            version, skip = first_version, first_line
+            if version not in (_ANY_VERSION, _version(text)):
+              version, skip, again = _ANY_VERSION, 0, path
+          for number, value in enumerate(text.split("\n")[skip:], start=skip):
+            lowered = value.lower()
+            found = lowered.find(needle)
+            if found < 0:
+              continue
+            if len(names) + len(lines) >= PAGE_SIZE:
+              return page(_cursor(_TEXT, path, number, version or _version(text)))
+            value = value.rstrip("\r")
+            lines.append({
+              "path": path,
+              "name": _name(path),
+              "line": number + 1,
+              "text": _snippet(value, _in_original(value, lowered.rstrip("\r"), found),
+                               _in_original(value, lowered.rstrip("\r"), found + len(needle) - 1) + 1),
+            })
+      last = path
+      if time.monotonic() > deadline:
+        return page(_cursor(at_pass, path))
+    after = first_version = ""
+  return page(None)
+
+
+def _version(text: str) -> str:
+  return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]

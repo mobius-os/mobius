@@ -1,6 +1,10 @@
 """Project search covers every shared file and pages through all matches."""
 
+import json
+import os
 from urllib.parse import urlsplit
+
+import pytest
 
 from app import project_search
 
@@ -74,9 +78,9 @@ def test_a_slow_page_stops_early_and_the_next_one_resumes(tmp_path, monkeypatch)
   for name in ("a.md", "b.md", "c.md"):
     _write(tmp_path, name, "match\n")
 
-  page = project_search.search(tmp_path, "match", "t:0:a.md")
+  page = project_search.search(tmp_path, "match", "t:0::")
   assert [row["path"] for row in page["lines"]] == ["a.md"]
-  assert page["next"] == "t:0:b.md"
+  assert page["next"] == "t:0::a.md"
   _, lines, _ = _all_pages(tmp_path, "match")
   assert [row["path"] for row in lines] == ["a.md", "b.md", "c.md"]
 
@@ -120,6 +124,110 @@ def test_a_hit_far_along_a_long_line_is_shown_around_the_match(tmp_path):
   assert len(text) < 260
 
 
+def _next_pages(root, query, page):
+  rows = []
+  while page["next"]:
+    page = project_search.search(root, query, page["next"])
+    rows += page["names"] + page["lines"]
+  return rows
+
+
+def test_changes_between_pages_never_skip_or_repeat_another_file(tmp_path, monkeypatch):
+  monkeypatch.setattr(project_search, "PAGE_SIZE", 100)
+  for number in range(101):
+    _write(tmp_path, f"plan-{number:03}.md", "x")
+  first = project_search.search(tmp_path, "plan")
+  assert len(first["names"]) == 100
+  # A file already shown goes, and one already passed by is added.
+  (tmp_path / "plan-004.md").unlink()
+  _write(tmp_path, "plan-000b.md", "x")
+  assert [row["path"] for row in _next_pages(tmp_path, "plan", first)] == ["plan-100.md"]
+
+  # The same inside files: a folder shown before is gone, the file the page
+  # ended in too.
+  monkeypatch.setattr(project_search, "PAGE_SIZE", 2)
+  for name in ("a/one.md", "b/two.md", "b/x/three.md", "c.md"):
+    _write(tmp_path, name, "needle\n")
+  first = project_search.search(tmp_path, "needle")
+  assert [row["path"] for row in first["lines"]] == ["a/one.md", "b/two.md"]
+  (tmp_path / "a/one.md").unlink()
+  (tmp_path / "b/x/three.md").unlink()
+  assert [row["path"] for row in _next_pages(tmp_path, "needle", first)] == ["c.md"]
+
+
+def test_a_file_edited_between_its_pages_is_listed_again_from_its_start_once(tmp_path, monkeypatch):
+  monkeypatch.setattr(project_search, "PAGE_SIZE", 3)
+  _write(tmp_path, "log.txt", "hit\n" * 8)
+  _write(tmp_path, "z.txt", "hit\n")
+  first = project_search.search(tmp_path, "hit")
+  assert [row["line"] for row in first["lines"]] == [1, 2, 3] and "again" not in first
+  # Two lines above push every line down.
+  _write(tmp_path, "log.txt", "new\nnew\n" + "hit\n" * 8)
+  second = project_search.search(tmp_path, "hit", first["next"])
+  assert second["again"] == "log.txt"
+  assert [row["line"] for row in second["lines"]] == [3, 4, 5]
+  # A file that keeps changing still lets the search get past it.
+  _write(tmp_path, "log.txt", "new\nnew\n" + "hit\n" * 9)
+  third = project_search.search(tmp_path, "hit", second["next"])
+  assert "again" not in third
+  assert [row["line"] for row in third["lines"]] == [6, 7, 8]
+  assert _next_pages(tmp_path, "hit", third)[-1]["path"] == "z.txt"
+
+
+def test_finding_files_is_held_to_the_time_budget_and_never_starts_over(tmp_path, monkeypatch):
+  for folder in range(5):
+    _write(tmp_path, f"f{folder}/notes.md", "needle\n")
+  read = []
+  real = project_search._children
+
+  def children(folder, parts):
+    read.append("/".join(parts))
+    return real(folder, parts)
+
+  monkeypatch.setattr(project_search, "_children", children)
+  monkeypatch.setattr(project_search, "TIME_BUDGET_S", -1)
+  page = project_search.search(tmp_path, "needle")
+  # Out of time while still looking for names: it stops there.
+  assert (page["names"], page["lines"], read) == ([], [], [""])
+  read.clear()
+  page = project_search.search(tmp_path, "needle", "t:0::f3")
+  assert [row["path"] for row in page["lines"]] == ["f3/notes.md"]
+  assert read == ["", "f3"], "folders before the cursor are not read again"
+  _, lines, _ = _all_pages(tmp_path, "needle")
+  assert [row["path"] for row in lines] == [f"f{folder}/notes.md" for folder in range(5)]
+
+
+def test_a_name_that_is_not_text_hides_no_other_match(tmp_path):
+  _write(tmp_path, "needle.md", "needle\n")
+  with open(os.fsencode(tmp_path) + b"/needle-\xff.md", "wb") as handle:
+    handle.write(b"needle\n")
+  os.mkdir(os.fsencode(tmp_path) + b"/dir-\xff")
+  with open(os.fsencode(tmp_path) + b"/dir-\xff/needle.md", "wb") as handle:
+    handle.write(b"needle\n")
+  page = project_search.search(tmp_path, "needle")
+  assert json.loads(json.dumps(page, ensure_ascii=False).encode("utf-8")) == page
+  assert [row["path"] for row in page["names"]] == ["needle.md"]
+  assert [row["path"] for row in page["lines"]] == ["needle.md"]
+
+
+def test_the_shown_part_of_a_line_holds_the_match_past_letters_that_grow_in_lowercase(tmp_path):
+  _write(tmp_path, "names.txt", "İ" * 300 + " needle " + "x" * 400)
+  [row] = project_search.search(tmp_path, "NEEDLE")["lines"]
+  assert "needle" in row["text"]
+
+
+def test_a_cursor_must_be_one_the_search_hands_out(tmp_path):
+  _write(tmp_path, "a.md", "needle")
+  for forged in ("t", "t:0:a.md", "x:0::a.md", "t:-1::a.md", "t:x::a.md", "n:0:abc:a.md", "t:0:abc:"):
+    with pytest.raises(project_search.BadCursor):
+      project_search.search(tmp_path, "needle", forged)
+  # A path that leads out of the project only sets where to go on from.
+  outside = tmp_path / "in"
+  _write(outside, "b.md", "needle")
+  page = project_search.search(outside, "needle", "t:0:~:../a.md")
+  assert [row["path"] for row in page["lines"]] == ["b.md"]
+
+
 def _project(client, auth):
   response = client.post(
     "/api/projects", headers=auth, json={"name": "Search", "template_id": "blank"},
@@ -153,7 +261,40 @@ def test_the_route_serves_members_and_refuses_a_forged_cursor(client, auth):
     assert found.json()["next"] is None
 
   assert client.get(f"{base}/search", params={"q": "plan"}).status_code == 401
+  # A member's newer Möbius asks this before relying on the search.
+  for listing in ("", "nothing-here"):
+    assert client.get(f"{base}/files", params={"path": listing}, headers=guest).json()["searchable"] is True
   assert client.get(
     f"{base}/search", params={"q": "plan", "cursor": "t:x:plan.md"}, headers=auth,
   ).status_code == 400
   assert client.get(f"{base}/search", params={"q": ""}, headers=auth).status_code == 422
+
+
+def test_text_that_is_found_opens_as_text(client, auth, db):
+  from app import models
+  from app.routes.projects import _project_root
+  project = _project(client, auth)
+  base = f"/api/projects/{project['id']}"
+  root = _project_root(db.get(models.Project, project["id"]))
+  files = {"Makefile": "build: needle\n", "analysis.ipynb": '{"cells": ["needle"]}', "table.tsv": "a\tneedle\n", "odd.ts": "needle"}
+  for path, content in files.items():
+    _write(root, path, content)
+  _write(root, "scan.pdf", "%PDF-1.4 needle")
+  _write(root, "tool.bin", b"\x7fELF\x00needle")
+  found = client.get(f"{base}/search", params={"q": "needle"}, headers=auth).json()
+  assert {row["path"] for row in found["lines"]} == set(files)
+  for path, content in files.items():
+    opened = client.get(f"{base}/file", params={"path": path}, headers=auth)
+    assert opened.json()["content"] == content, path
+  for path in ("scan.pdf", "tool.bin"):
+    assert "json" not in client.get(f"{base}/file", params={"path": path}, headers=auth).headers["content-type"]
+
+
+def test_a_long_phrase_is_searched_whole(client, auth):
+  project = _project(client, auth)
+  base = f"/api/projects/{project['id']}"
+  phrase = "a very long phrase " * 40
+  client.put(f"{base}/file?path=notes.md", headers=auth, json={"content": f"see {phrase}here\n", "expected_revision": None})
+  found = client.get(f"{base}/search", params={"q": phrase.strip()}, headers=auth)
+  assert [row["path"] for row in found.json()["lines"]] == ["notes.md"]
+  assert client.get(f"{base}/search", params={"q": "x" * (project_search.MAX_QUERY + 1)}, headers=auth).status_code == 422

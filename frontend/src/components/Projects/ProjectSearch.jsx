@@ -1,13 +1,16 @@
 /* The project's finder (Ctrl+P): file names first, then lines of text inside
    files. The server searches every file the project shares and answers a page
-   at a time (backend project_search.py); "Show more results" asks for the
-   next page, so no match is ever out of reach. */
+   at a time (backend project_search.py); each page shows as it arrives and
+   "Show more results" asks for the next, so no match is ever out of reach.
+   A project on an older Möbius says it has no such search; its text files are
+   then read from here, within bounds (lib/projectTextScan.js). */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { jsonOrThrow } from '../../api/client.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { entryIcon } from './ProjectFileTree.jsx'
+import { scanProjectText } from '../../lib/projectTextScan.js'
 import './ProjectSearch.css'
 
 // Rows asked for at a time. A page the server cut short to answer promptly
@@ -17,15 +20,18 @@ const PAGE_ROWS = 100
 // Names listed from the file index while nothing is typed, or while the search
 // for what is typed is still on its way.
 const INDEX_ROWS = 50
+// The longest phrase the server searches for at once (project_search.MAX_QUERY).
+const MAX_QUERY = 1000
 
 // Every file in the project (one recursive listing, bounded by the server):
-// { files, truncated }. The tree's filter and the finder share it.
+// { files, truncated, searchable }. The tree's filter and the finder share it.
+// `searchable`: the project's Möbius searches text itself.
 export function useProjectFileIndex(source, enabled) {
   return useQuery({
     queryKey: source ? [...source.filesKey(''), 'recursive'] : ['projects', 'files', 'none'],
     queryFn: async ({ signal }) => {
       const data = await jsonOrThrow(await source.files('', { signal, recursive: true }), 'Files failed:')
-      return { files: (data?.entries || []).filter(entry => entry.type !== 'directory'), truncated: !!data?.truncated }
+      return { files: (data?.entries || []).filter(entry => entry.type !== 'directory'), truncated: !!data?.truncated, searchable: data?.searchable === true }
     },
     enabled,
     staleTime: 5_000,
@@ -48,79 +54,78 @@ function Highlighted({ text, needle }) {
   return parts.map((part, index) => (part.toLowerCase() === needle.toLowerCase() ? <mark key={index}>{part}</mark> : part))
 }
 
-const IDLE = { status: 'idle', query: '', source: null, names: [], lines: [], next: null, more: false, error: '' }
+const IDLE = { query: '', source: null, names: [], lines: [], next: null, answered: false, busy: false, error: '', limited: false }
 
-function searchError(cause) {
-  return `Couldn’t search inside files. ${cause?.message || ''}`.trim()
-}
-
-// Pages from `cursor` on until PAGE_ROWS rows are in hand or nothing is left.
-async function collect(source, needle, cursor, signal) {
-  const names = []
-  const lines = []
-  let next = cursor
-  do {
-    const page = await jsonOrThrow(await source.search(needle, next, { signal }), 'Search failed:')
-    names.push(...(page?.names || []))
-    lines.push(...(page?.lines || []))
-    next = page?.next || null
-  } while (next && names.length + lines.length < PAGE_ROWS)
-  return { names, lines, next }
+// The results in hand with one more page: a file listed `again` (it changed
+// between pages) replaces its earlier lines.
+function withPage({ names, lines }, page) {
+  return {
+    names: [...names, ...(page?.names || [])],
+    lines: [...(page?.again ? lines.filter(hit => hit.path !== page.again) : lines), ...(page?.lines || [])],
+    next: page?.next || null,
+    limited: !!page?.limited,
+  }
 }
 
 // Searches the project for `query`. Each state names the query and source it
-// was computed for (`query`, `source`), so a reader can tell a finished search
-// for what is typed now from one still standing for an earlier query.
-// `showMore` adds the next rows; `next` is null once every file was searched.
-export function useProjectSearch(source, query, enabled = true) {
+// was computed for (`query`, `source`), so a reader can tell results for what
+// is typed now from ones still standing for an earlier query. Every page is
+// shown as soon as it arrives; `searchOn` asks for the next rows, or again
+// for the page that failed (`error`), from where the last one ended. `next`
+// is null once every file was searched.
+export function useProjectSearch(source, query, index) {
   const [state, setState] = useState(IDLE)
-  const controllerRef = useRef(null)
+  const runRef = useRef(null)
+  const filesRef = useRef([])
+  filesRef.current = index.data?.files || []
   const needle = query.trim()
+  // Who searches is known once the file list is in; without one, ask the server.
+  const how = index.data ? (index.data.searchable ? 'server' : 'here') : index.isError ? 'server' : null
 
   useEffect(() => {
-    if (!enabled || !needle || !source) { setState(IDLE); return undefined }
-    const controller = new AbortController()
-    controllerRef.current = controller
-    setState({ ...IDLE, status: 'searching', query: needle, source })
-    const timer = window.setTimeout(async () => {
-      try {
-        const found = await collect(source, needle, null, controller.signal)
-        if (!controller.signal.aborted) setState({ ...IDLE, ...found, status: 'done', query: needle, source })
-      } catch (cause) {
-        if (cause?.name === 'AbortError' || controller.signal.aborted) return
-        setState({ ...IDLE, status: 'error', query: needle, source, error: searchError(cause) })
-      }
-    }, 250)
-    return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [enabled, needle, source])
-
-  const showMore = useCallback(async () => {
-    const controller = controllerRef.current
-    if (state.status !== 'done' || !state.next || state.more || !controller) return
-    const { query: asked, source: from, next } = state
-    const current = value => value.query === asked && value.source === from && !controller.signal.aborted
-    setState(value => (current(value) ? { ...value, more: true, error: '' } : value))
-    try {
-      const found = await collect(from, asked, next, controller.signal)
-      setState(value => (current(value)
-        ? { ...value, names: [...value.names, ...found.names], lines: [...value.lines, ...found.lines], next: found.next, more: false }
-        : value))
-    } catch (cause) {
-      if (cause?.name === 'AbortError') return
-      setState(value => (current(value) ? { ...value, more: false, error: searchError(cause) } : value))
+    if (!needle || !source || !how) { setState(IDLE); return undefined }
+    if (how === 'server' && needle.length > MAX_QUERY) {
+      setState({ ...IDLE, query: needle, source, answered: true, error: `Search for up to ${MAX_QUERY.toLocaleString('en')} characters at a time.` })
+      return undefined
     }
-  }, [state])
+    const controller = new AbortController()
+    const { signal } = controller
+    let found = { names: [], lines: [], next: null }
+    const show = more => { if (!signal.aborted) setState(value => ({ ...value, ...more })) }
+    const run = async () => {
+      const goal = found.names.length + found.lines.length + PAGE_ROWS
+      show({ busy: true, error: '' })
+      try {
+        do {
+          const page = how === 'here'
+            ? await scanProjectText(source, filesRef.current, needle, signal)
+            : await jsonOrThrow(await source.search(needle, found.next, { signal }), 'Search failed:')
+          if (signal.aborted) return
+          found = withPage(found, page)
+          show({ ...found, answered: true, busy: !!found.next && found.names.length + found.lines.length < goal })
+        } while (found.next && found.names.length + found.lines.length < goal)
+      } catch (cause) {
+        if (cause?.name === 'AbortError') return
+        show({ busy: false, error: `Couldn’t search inside files. ${cause?.message || ''}`.trim() })
+      }
+    }
+    runRef.current = run
+    setState({ ...IDLE, busy: true, query: needle, source })
+    const timer = window.setTimeout(run, 250)
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [how, needle, source])
 
-  return { ...state, showMore }
+  const searchOn = useCallback(() => { void runRef.current?.() }, [])
+  return { ...state, searchOn }
 }
 
-// The search to show for `needle` in `source`: the one that was run for exactly
-// that query in that source, once it has answered. While a newer search is
-// pending, an earlier query's results are not shown and cannot be opened.
-// null until the search for `needle` has answered.
+// The search to show for `needle` in `source`: the one run for exactly that
+// query in that source, once it has a page. While a newer search is pending,
+// an earlier query's results are not shown and cannot be opened. null until
+// the search for `needle` has answered.
 export function searchFor(search, needle, source) {
   if (!needle) return null
-  return search?.status === 'done' && search.query === needle && search.source === source ? search : null
+  return search?.answered && search.query === needle && search.source === source ? search : null
 }
 
 function fileRow(path, name) {
@@ -128,21 +133,20 @@ function fileRow(path, name) {
 }
 
 // The finder's rows for `needle`: file names that match, best first, then the
-// lines of text inside files. Until the search for `needle` has answered
-// (`found` null), names come from the file index.
+// lines of text inside files. Until the search (`found`) has been through the
+// names, those the file index knows are listed too.
 export function quickOpenRows(files, needle, found) {
-  if (found) {
-    return [
-      ...found.names.map(row => fileRow(row.path, row.name)),
-      ...found.lines.map(hit => ({ ...fileRow(hit.path, hit.name), key: `${hit.path}:${hit.line}`, line: hit.line, text: hit.text.trim() })),
-    ]
-  }
   const lower = needle.toLowerCase()
-  const named = lower
-    ? (files || []).filter(entry => entry.path.toLowerCase().includes(lower))
+  const known = new Set(found?.names.map(row => row.path))
+  const named = found && (found.lines.length || !found.next) ? [] : lower
+    ? (files || []).filter(entry => !known.has(entry.path) && entry.path.toLowerCase().includes(lower))
       .sort((a, b) => Number(!a.name.toLowerCase().startsWith(lower)) - Number(!b.name.toLowerCase().startsWith(lower)) || a.path.length - b.path.length)
     : files || []
-  return named.slice(0, INDEX_ROWS).map(entry => ({ ...fileRow(entry.path, entry.name), entry }))
+  return [
+    ...(found?.names || []).map(row => fileRow(row.path, row.name)),
+    ...named.slice(0, INDEX_ROWS).map(entry => ({ ...fileRow(entry.path, entry.name), entry })),
+    ...(found?.lines || []).map(hit => ({ ...fileRow(hit.path, hit.name), key: `${hit.path}:${hit.line}`, line: hit.line, text: hit.text.trim() })),
+  ]
 }
 
 // The finder (Ctrl+P): type part of a file name or some text; arrows move,
@@ -154,15 +158,15 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
   const [query, setQuery] = useState('')
   const [cursor, setCursor] = useState(0)
   const index = useProjectFileIndex(source, true)
-  const search = useProjectSearch(source, query)
+  const search = useProjectSearch(source, query, index)
   const inputRef = useRef(null)
   const needle = query.trim()
   // Only results found for what is typed now: Enter never opens a line found
   // for an earlier query while the search for this one is still running.
   const found = searchFor(search, needle, source)
   const matches = useMemo(() => quickOpenRows(index.data?.files, needle, found), [index.data, needle, found])
-  const searching = !!needle && !found && search.status !== 'error'
-  const failed = needle && search.status === 'error' && search.query === needle ? search.error : ''
+  const current = needle && search.query === needle && search.source === source ? search : null
+  const searching = !!needle && (!current || current.busy)
   const firstLine = matches.findIndex(row => row.line != null)
   const open = row => { onOpen(row.path, true, row.line); onClose() }
   useEffect(() => { inputRef.current?.focus() }, [])
@@ -184,7 +188,7 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
           }}
         />
         <div className="project-quick-open__list" role="listbox" aria-label="Matching files and text">
-          {index.isLoading && !needle ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && found && !found.next ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
+          {index.isLoading && !needle ? <p className="project-quick-open__hint" role="status">Loading files…</p> : matches.length === 0 && found && !found.next && !found.error ? <p className="project-quick-open__hint">No matches</p> : matches.map((row, position) => (
             <Fragment key={row.key}>
               {position === firstLine && <p className="project-quick-open__heading">In files</p>}
               <button type="button" role="option" aria-selected={position === cursor} className={`${position === cursor ? 'is-active' : ''}${row.line != null ? ' project-quick-open__hit' : ''}`} onMouseEnter={() => setCursor(position)} onClick={() => open(row)} title={row.path}>
@@ -196,12 +200,13 @@ export function ProjectQuickOpen({ source, onOpen, onClose }) {
             </Fragment>
           ))}
           {searching && <p className="project-quick-open__hint" role="status">Searching inside files…</p>}
-          {found?.next && (
-            <button type="button" className="project-quick-open__more" disabled={found.more} onClick={found.showMore}>
-              {found.more ? 'Searching inside files…' : 'Show more results'}
+          {current?.error && <p className="project-quick-open__hint" role="alert">{current.error}</p>}
+          {found?.limited && <p className="project-quick-open__hint">This project’s Möbius can’t search all its text yet, so some matches may be missing.</p>}
+          {current && !current.busy && (current.next || (current.error && needle.length <= MAX_QUERY)) && (
+            <button type="button" className="project-quick-open__more" onClick={current.searchOn}>
+              {current.error ? 'Try again' : 'Show more results'}
             </button>
           )}
-          {(failed || found?.error) && <p className="project-quick-open__hint" role="alert">{failed || found.error}</p>}
         </div>
       </div>
     </div>,
