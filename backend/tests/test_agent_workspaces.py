@@ -509,6 +509,29 @@ def test_the_codex_hook_prints_the_note_as_added_context(monkeypatch):
   assert ("GET", "/api/project-agent/codex-chat/notes") in calls
 
 
+def test_the_codex_hook_says_when_the_step_was_not_confirmed(monkeypatch, capsys):
+  import importlib.util
+  import io
+  import sys
+  script = Path(__file__).resolve().parents[1] / "scripts" / "codex_owner_card_hook.py"
+  spec = importlib.util.spec_from_file_location("codex_owner_card_hook_late", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  monkeypatch.setenv("CHAT_ID", "codex-chat")
+  monkeypatch.setenv("MOBIUS_PROJECT_COPY", "1")
+
+  def late(*_args, **_kwargs):
+    raise TimeoutError("timed out")
+
+  monkeypatch.setattr(module, "_agent_api_call", late)
+  monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+    "hook_event_name": "PostToolUse", "session_id": "s", "tool_name": "Bash", "tool_response": "ok",
+  })))
+  module.main()
+  said = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+  assert said == module.STEP_UNCONFIRMED
+
+
 def test_the_codex_hook_asks_nothing_outside_a_project_copy(monkeypatch):
   import importlib.util
   import io

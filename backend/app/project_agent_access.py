@@ -245,11 +245,15 @@ class ProjectRoom(Room):
     return cls(**{**room.__dict__, "door": door, "guest": guest})
 
   @property
+  def works_in_copy(self) -> bool:
+    return self.role.spec.data == "write"
+
+  @property
   def control_tools(self) -> tuple[str, ...]:
     from app.platform_tools import PEER_TOOL_NAMES
     # Every agent in the project knows the others and leaves them notes.
     tools = (*super().control_tools, *PEER_TOOL_NAMES)
-    if self.role.spec.data == "write":
+    if self.works_in_copy:
       from app.platform_tools import DELETION_TOOL_NAMES
       tools = (*tools, *DELETION_TOOL_NAMES)
     return tools
@@ -257,10 +261,10 @@ class ProjectRoom(Room):
   def fence_args(self) -> list[str]:
     args = super().fence_args()
     extra: list[str] = []
-    if self.role.spec.data == "write":
+    if self.works_in_copy:
       extra += ["--keep-env", PROJECT_COPY_ENV]
     if self.door is not None:
-      if self.data is not None and self.role.spec.data == "write":
+      if self.data is not None and self.works_in_copy:
         # The agent's own copy (agent_workspaces): Möbius never follows a
         # link there, and package managers make them.
         at = next(i for i in range(len(args) - 1)
@@ -277,7 +281,7 @@ class ProjectRoom(Room):
     """An editing agent's own copy is marked, so Codex's tool hook asks for
     what changed after each step (``routes/project_agent``) only there."""
     env = super().env(key)
-    if self.role.spec.data == "write":
+    if self.works_in_copy:
       env[PROJECT_COPY_ENV] = "1"
     if self.door is not None:
       proxy = f"http://{self.door[0]}:{self.door[1]}"

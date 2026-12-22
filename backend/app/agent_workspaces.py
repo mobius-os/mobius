@@ -1276,7 +1276,10 @@ async def step_note(chat_id: str) -> str | None:
     report = await step(ws)
   except Exception:
     log.exception("workspace step failed for chat %s", chat_id)
-    return "Your latest changes could not be published yet; they will be on your next step."
+    return (
+      "Your latest changes may not be published yet, and your copy may not have what others changed. "
+      "This is tried again after your next command."
+    )
   return dataclasses.replace(
     report, kept_private=_untold(ws, "kept_private", report.kept_private),
     shadowing=_untold(ws, "shadowing", report.shadowing),
