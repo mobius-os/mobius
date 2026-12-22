@@ -319,15 +319,23 @@ const CONTROL_CALLS = new Map([
   ['google_status', ['Checking the Google connection', 'Checked the Google connection']],
 ])
 
-// A screenshot's route, in the owner's words rather than a raw address.
+// A screenshot's route, in the owner's words rather than a raw address. The
+// Claude summary clips each argument at 60 characters with a trailing "…"
+// (tool_summaries._clip), which can cut an app's slug or a percent escape in
+// it: such a slug is not a name, so it reads "an app".
 function screenshotTarget(route) {
-  const value = String(route || '').replace(/…$/, '').trim()
+  const raw = String(route || '').trim()
+  const clipped = raw.endsWith('…')
+  const value = clipped ? raw.slice(0, -1).trim() : raw
   if (!value) return ''
   if (value === '/' || value === '/shell' || value === '/shell/') return 'Möbius'
-  const app = value.match(/^\/apps\/([^/?#]+)/)
+  const app = value.match(/^\/apps\/([^/?#]+)([/?#])?/)
   if (app) {
-    const words = decodeURIComponent(app[1]).replace(/[-_]+/g, ' ')
-    return words.charAt(0).toUpperCase() + words.slice(1)
+    if (clipped && !app[2]) return 'an app'
+    let slug
+    try { slug = decodeURIComponent(app[1]) } catch { return 'an app' }
+    const words = slug.replace(/[-_]+/g, ' ').trim()
+    return words ? words.charAt(0).toUpperCase() + words.slice(1) : 'an app'
   }
   if (/^\/shell\/?\?/.test(value)) {
     const params = new URLSearchParams(value.slice(value.indexOf('?') + 1))
@@ -588,26 +596,20 @@ const INSTANCE_VERBS = new Map([
   ['HelperStop', ['Stopping helper', 'Stopped helper']],
 ])
 
-// A viewed image is named by its file, not the folder it sits in.
-function imageFileName(path) {
-  return String(path || '').split('/').filter(Boolean).pop() || ''
-}
-
-// What a helper call names: Claude's summary is the helper's name; Codex keeps
-// the JSON arguments, whose `title` is the owner-facing phrase. A bare id is
-// not a name, so the row falls back to "Messaged a helper".
+// What a helper call names: both providers summarize a helper call to the
+// helper's name (tool_summaries.summarize_tool_input); older saved Codex rows
+// keep JSON arguments with `name` or `helper`. A bare id is not a name, so the
+// row falls back to "Messaged a helper".
 const BARE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 function helperDetail(input) {
   const read = key => {
     const value = controlInputValue(input, key)
     return typeof value === 'string' ? value.trim() : ''
   }
-  const title = read('title')
   let name = read('name') || read('helper')
-  // Claude's summary is the bare name, with no `key=` around it.
+  // The summary is the bare name, with no `key=` around it.
   if (!name && !/^[{]|^[a-z_]+=/.test(String(input || ''))) name = String(input || '').trim()
-  if (BARE_ID.test(name)) name = ''
-  return { title, name }
+  return BARE_ID.test(name) ? '' : name
 }
 
 // Connected services' tools arrive as `mcp__mobius_connector_<n>_<service>__<tool>`
@@ -718,11 +720,16 @@ function connectorCallLabel(tool) {
   const parsed = connectorTool(tool?.tool)
   if (!parsed) return null
   const running = tool?.status === 'running'
+  // "Gmail: send message", the operation's own name, for any other service.
+  const words = parsed.tool.replace(/[_-]+/g, ' ').trim().toLowerCase()
+  const operation = `${connectorServiceName(parsed.service)}: ${words}`
+  // A refused or failed call never claims its outcome ("Sent an email"). The
+  // compact row hides ToolBlock's exit chip, so the words carry the failure,
+  // by the same predicate as the row's failed state.
+  if (!running && (tool?.status === 'failed' || toolBlockFailed(tool))) return `${operation} failed`
   const call = CONNECTOR_CALLS.get(parsed.service)?.get(parsed.tool)
   if (call) return withDetail(running ? call[0] : call[1], summaryValue(tool?.input, call[2]))
-  // Any other service: "Mobbin: search screens".
-  const words = parsed.tool.replace(/[_-]+/g, ' ').trim().toLowerCase()
-  return `${connectorServiceName(parsed.service)}: ${words}`
+  return operation
 }
 
 export function toolCallLabel(tool) {
@@ -757,13 +764,11 @@ export function toolCallLabel(tool) {
     }
   }
   let input = typeof tool?.input === 'string' ? tool.input.trim() : ''
-  if (name === 'ViewImage') input = imageFileName(imagePathFromInput(tool?.input) || input)
-  if (name === 'HelperSpawn' || name === 'HelperMessage' || name === 'HelperStop') {
-    const helper = helperDetail(input)
-    const running = tool?.status === 'running'
-    if (helper.title) return `${running ? 'Starting a helper' : 'Started a helper'}: ${helper.title}`
-    input = helper.name
-  }
+  // The disclosed step keeps the exact path: two files can share a name, and
+  // ToolBlock shows no separate input for an image. The overview line
+  // (ViewedImages) names files only.
+  if (name === 'ViewImage') input = imagePathFromInput(tool?.input) || input
+  if (name === 'HelperSpawn' || name === 'HelperMessage' || name === 'HelperStop') input = helperDetail(input)
   const verbs = INSTANCE_VERBS.get(name)
   if (!verbs) return name + (input ? `: ${input}` : '')
 

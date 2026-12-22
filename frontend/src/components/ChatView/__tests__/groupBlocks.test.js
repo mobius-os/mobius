@@ -442,8 +442,12 @@ test('effectiveToolName classifies image reads from the STRING wire input', () =
   )
   assert.equal(
     toolCallLabel(T('functions:view_image', '{"path":"/tmp/preview.png"}')),
-    'Viewed preview.png',
+    'Viewed /tmp/preview.png',
   )
+  // The disclosed step names the exact file: two views of same-named files
+  // stay apart (ToolBlock shows no separate input for an image).
+  assert.notEqual(toolCallLabel(T('Read', '/data/a/report.png')), toolCallLabel(T('Read', '/data/b/report.png')))
+  assert.match(toolCallLabel(T('Read', '/data/b/report.png')), /\/data\/b\/report\.png/)
   assert.equal(effectiveToolName(T('Read', '/src/app.js')), 'Read')              // non-image folds
   assert.equal(effectiveToolName(T('Bash', 'ls')), 'Bash')
   // Defensive: an object shape (unit fixtures / any future source) still classifies.

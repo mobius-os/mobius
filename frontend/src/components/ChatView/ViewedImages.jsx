@@ -18,11 +18,20 @@ import { imagePathFromInput, servedImageReference } from './toolImageResult.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import { toolBlockFailed } from './toolResultFormat.js'
 
+// A view that failed shows no picture, even when its path names a real chat
+// image: the agent did not see it. Same predicate as ToolBlock's failed row.
+function viewFailed(tool) {
+  return tool?.status !== 'running' && (tool?.status === 'failed' || toolBlockFailed(tool))
+}
+
 export function viewedImagesLabel(tools, live) {
-  const count = tools.length
+  const failed = tools.filter(viewFailed).length
+  const count = tools.length - failed
   const running = live || tools.some(tool => tool?.status === 'running')
-  const verb = running ? 'Viewing' : 'Viewed'
-  return count === 1 ? `${verb} an image` : `${verb} ${count} images`
+  const images = n => (n === 1 ? 'an image' : `${n} images`)
+  if (!count) return `Could not view ${images(failed)}`
+  const viewed = `${running ? 'Viewing' : 'Viewed'} ${images(count)}`
+  return failed ? `${viewed}, ${failed} failed` : viewed
 }
 
 function fileName(tool) {
@@ -31,12 +40,13 @@ function fileName(tool) {
 
 function Thumb({ tool, chatId, generatedFiles }) {
   const name = fileName(tool)
-  const reference = useStableImageReference(useMemo(() => servedImageReference(tool?.input, chatId, {
+  const failed = viewFailed(tool)
+  const reference = useStableImageReference(useMemo(() => failed ? null : servedImageReference(tool?.input, chatId, {
     files: generatedFiles,
     viewedDigest: tool?.viewed_image_sha256,
     viewedMedia: tool?.viewed_image_media,
     completed: tool?.status === 'done',
-  }), [tool?.input, tool?.viewed_image_sha256, tool?.viewed_image_media, tool?.status, chatId, generatedFiles]))
+  }), [failed, tool?.input, tool?.viewed_image_sha256, tool?.viewed_image_media, tool?.status, chatId, generatedFiles]))
   const preview = useToolImagePreview(reference, { enabled: !!reference })
   if (preview.status === 'ready') {
     return (
@@ -52,15 +62,17 @@ function Thumb({ tool, chatId, generatedFiles }) {
       </span>
     )
   }
-  // Loading, or a picture this chat cannot serve (a shared path outside its
-  // files): a quiet tile keeps the count honest and the strip's height fixed.
-  const unavailable = !reference || preview.status === 'failed' || toolBlockFailed(tool)
+  // Loading, a failed view, or a picture this chat cannot serve (a shared
+  // path outside its files): a quiet tile keeps the count honest and the
+  // strip's height fixed.
+  const unavailable = !reference || preview.status === 'failed'
+  const state = failed ? 'could not be viewed' : unavailable ? 'preview unavailable' : 'loading'
   return (
     <span
       className={`chat__viewed-thumb chat__viewed-thumb--placeholder${unavailable ? '' : ' chat__viewed-thumb--loading'}`}
-      title={unavailable ? `${name} (preview unavailable)` : name}
+      title={unavailable ? `${name} (${state})` : name}
       role="img"
-      aria-label={unavailable ? `${name}, preview unavailable` : `${name}, loading`}
+      aria-label={`${name}, ${state}`}
     >
       <ImageSquare width={16} height={16} aria-hidden="true" />
     </span>
