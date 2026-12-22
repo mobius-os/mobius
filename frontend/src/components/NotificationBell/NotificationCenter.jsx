@@ -45,9 +45,9 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [updateNoticeSeen, setUpdateNoticeSeen] = useState(false)
   const {
-    state: { open, unreadCount, newCount, sessionNotices, announcement },
+    state: { open, displayed, unreadCount, newCount, sessionNotices, announcement },
     actions: { toggle, close, clearAll, dismiss, markRead, markAllRead, reconcile, onCreated, addNotice, runNoticeAction },
-    meta: { rootRef, bellRef },
+    meta: { rootRef, bellRef, trayRef },
   } = useNotificationCenter(queryClient)
   const updateNoticeActive = updateAvailable && typeof onUpdateNow === 'function'
   const visibleNewCount = newCount + (
@@ -57,10 +57,10 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   useEffect(() => {
     if (!updateNoticeActive) {
       setUpdateNoticeSeen(false)
-    } else if (open) {
+    } else if (displayed) {
       setUpdateNoticeSeen(true)
     }
-  }, [open, updateNoticeActive])
+  }, [displayed, updateNoticeActive])
 
   const openTarget = useCallback((target) => {
     close()
@@ -101,9 +101,8 @@ const NotificationCenter = forwardRef(function NotificationCenter(
   const toggleNotifications = useCallback(() => {
     setSearchOpen(false)
     setShortcutsOpen(false)
-    if (updateNoticeActive) setUpdateNoticeSeen(true)
     toggle()
-  }, [toggle, updateNoticeActive])
+  }, [toggle])
 
   const applyUpdate = useCallback(() => {
     setUpdateNoticeSeen(true)
@@ -154,6 +153,7 @@ const NotificationCenter = forwardRef(function NotificationCenter(
       {open && (
         <LazySurface label="notification-preview" onDismiss={close}>
           <NotificationsView
+            trayRef={trayRef}
             active
             onOpenTarget={openTarget}
             onClearAll={clearAll}
