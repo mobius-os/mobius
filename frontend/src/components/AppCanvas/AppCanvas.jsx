@@ -2040,7 +2040,13 @@ const AppCanvas = forwardRef(function AppCanvas({
                   <button
                     type="button"
                     className="canvas-loading__offline-button canvas-loading__offline-button--primary"
-                    onClick={() => refetchAppToken()}
+                    onClick={() => {
+                      // A permission review that failed to load let the token
+                      // request run; load the review again too, or a pending
+                      // review would never be shown.
+                      if (consentQuery.isError) void consentQuery.refetch()
+                      void refetchAppToken()
+                    }}
                     disabled={appTokenFetching}
                   >
                     {appTokenFetching ? 'Trying again…' : 'Try again'}

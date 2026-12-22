@@ -1,5 +1,5 @@
-/* One model in a model picker (ModelOption.jsx), shared by the chat's picker
-   and Settings' model sheets. */
+/* One model in a model picker (ModelOption.jsx), shared by the agent list
+   (AgentModelList) and the background-model sheet (ModelSheet). */
 
 .model-option {
   display: flex;
@@ -107,18 +107,31 @@
 .model-option--selected .model-option__dot::after {
   content: '';
   position: absolute;
-  left: 4px;
-  top: 2px;
+  /* Centred on the circle; the extra lift moves the ink (the L's two
+     strokes), not its box, onto the centre. */
+  left: 50%;
+  top: 50%;
   width: 5px;
   height: 8px;
   border: 1.5px solid var(--accent-fg);
   border-top: 0;
   border-left: 0;
-  transform: rotate(45deg);
+  transform: translate(-50%, calc(-50% - 1.5px)) rotate(45deg);
 }
 
 /* Lines the effort stepper up under the model's name (logo pad 10 + icon 30
    + model button pad 12 = 52). EffortStepper.css owns the stepper itself. */
 .model-option__effort {
   margin: 4px 12px 8px 52px;
+}
+
+/* A little tighter on a phone (name at 8 + 28 + 10 = 46, with or without a
+   separate setup button). */
+@media (max-width: 480px) {
+  .model-option { min-height: 44px; }
+  .model-option__icon-button { padding: 7px 0 7px 8px; }
+  .model-option__button { padding: 7px 8px 7px 10px; }
+  .model-option__button--whole { padding-left: 8px; gap: 10px; }
+  .model-option__icon { width: 28px; height: 28px; }
+  .model-option__effort { margin: 3px 10px 5px 46px; }
 }

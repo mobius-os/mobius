@@ -3,9 +3,9 @@ import './ModelOption.css'
 
 /**
  * One model in a model picker: the provider logo, the model's name with a
- * line under it, and a round selection mark. The chat's picker and Settings'
- * model sheets both draw their rows through it, so a model reads the same
- * wherever it is chosen.
+ * line under it, and a round selection mark. The agent list (AgentModelList)
+ * and the background-model sheet (ModelSheet) both draw their rows through it,
+ * so a model reads the same wherever it is chosen.
  *
  * The logo and the name are two separate buttons when `setup` is passed
  * (`{ label, open }`): the logo opens that provider's setup and never changes

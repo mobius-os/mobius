@@ -11,7 +11,7 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'attachment-thumb-hooks', enforce: 'pre',
     transform(source, id) {
-      if (/\/(FileChips|ImagePreviewButton|Attachments|useHistoryDismiss)\.jsx$/.test(id)) {
+      if (/\/(FileChips|ImagePreviewButton|Attachments|PaneHost|useHistoryDismiss)\.jsx$/.test(id)) {
         return source.replaceAll("from 'react'", "from 'attachment-thumb-hooks'")
       }
     },
