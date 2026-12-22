@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
@@ -106,12 +107,15 @@ def _store_owner_control(
   return owner
 
 
-class PublishLocalGitHubAppIn(BaseModel):
+class FindPublishedSourceIn(BaseModel):
   app_id: int = Field(gt=0)
   repository_name: str = Field(
     min_length=1, max_length=100,
     pattern=r"^[A-Za-z0-9_.-]+$",
   )
+
+
+class PublishLocalGitHubAppIn(FindPublishedSourceIn):
   confirm_source_public: Literal[True]
   public_identity: Literal["github"] = "github"
 
@@ -647,25 +651,7 @@ async def publish_local_app_to_github(
   so a reload or retry can finish the listing without repeating publication.
   """
   _idempotency(idempotency_key)
-  app = (
-    db.query(models.App)
-    .filter(models.App.id == body.app_id, models.App.deleted_at.is_(None))
-    .first()
-  )
-  if app is None:
-    raise HTTPException(404, "App not found.")
-  token = github_auth.get_token()
-  if not token:
-    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
-  try:
-    identity, _, _ = await community_broker.request("GET", "/identity")
-  except CommunityBrokerError as exc:
-    raise _broker_error(exc) from exc
-  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
-  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
-  if not issuer or not subject:
-    raise HTTPException(409, "Link a Möbius identity before publishing.")
-
+  app, token, issuer, subject = await _local_publisher(db, body.app_id)
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
@@ -675,6 +661,15 @@ async def publish_local_app_to_github(
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
+
+  async def require_payments_allowed() -> None:
+    # Asked right before the first GitHub write: an earlier answer may no longer
+    # hold, and nothing takes the source back once it is public.
+    refusal = await _payments_refusal(files)
+    if refusal is not None:
+      raise HTTPException(
+        refusal.status_code, {"code": refusal.code, "message": refusal.detail},
+      )
 
   local_app_id = _local_app_id(app)
   async with _publication_lock(local_app_id):
@@ -722,6 +717,7 @@ async def publish_local_app_to_github(
         repository_name=body.repository_name,
         accepted_commit=accepted_commit,
         files=files,
+        before_first_write=require_payments_allowed,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,
@@ -781,6 +777,104 @@ async def publish_local_app_to_github(
   return response
 
 
+class _SourceNotOnGitHub(Exception):
+  """Looking for a revision reached the point where only a push would go on."""
+
+
+@router.post(
+  "/publications/github/find",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def find_published_source(
+  body: FindPublishedSourceIn,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(store_github_owner_control),
+) -> dict[str, Any]:
+  """Look for the accepted revision on GitHub under the name the owner gives.
+
+  A push can reach GitHub while its reply is lost, so nothing here records that
+  the source is public. Publishing would find it again, but publishing is not
+  offered while the Store refuses the app's payments. This only reads GitHub,
+  needs no payout answer and never asks the Store to list anything: a revision
+  it finds is recorded as waiting for its listing, like any other publication
+  whose source is public.
+  """
+  app, token, issuer, subject = await _local_publisher(db, body.app_id)
+  try:
+    async with fs_locks.source_dir_lock(str(app.source_dir)):
+      accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
+  except CommunityPublicationError as exc:
+    raise HTTPException(
+      exc.status_code, {"code": exc.code, "message": exc.detail},
+    ) from exc
+
+  async def only_look() -> None:
+    raise _SourceNotOnGitHub
+
+  local_app_id = _local_app_id(app)
+  async with _publication_lock(local_app_id):
+    repository_name = body.repository_name.casefold()
+    journal = _publication_journal(
+      local_app_id=local_app_id,
+      accepted_commit=accepted_commit,
+      repository_name=repository_name,
+    )
+    if journal is None:
+      try:
+        repository, source_commit_sha = await _publish_local_source(
+          app=app,
+          token=token,
+          issuer=issuer,
+          subject=subject,
+          local_app_id=local_app_id,
+          repository_name=body.repository_name,
+          accepted_commit=accepted_commit,
+          files=files,
+          before_first_write=only_look,
+        )
+      except _SourceNotOnGitHub:
+        return {"found": False}
+      except HTTPException as exc:
+        # The name belongs to a repository that is not this app's.
+        if exc.status_code == 409:
+          return {"found": False}
+        raise
+      journal = new_publication_journal(
+        local_app_id=local_app_id,
+        accepted_commit=accepted_commit,
+        repository_name=repository_name,
+        repository=repository,
+        source_commit_sha=source_commit_sha,
+      )
+      _record_source_public(journal)
+    return {"found": True, "publication": _journal_projection(journal)}
+
+
+async def _local_publisher(
+  db: Session, app_id: int,
+) -> tuple[models.App, str, str, str]:
+  """The app, the GitHub token and the linked identity a publication needs."""
+  app = (
+    db.query(models.App)
+    .filter(models.App.id == app_id, models.App.deleted_at.is_(None))
+    .first()
+  )
+  if app is None:
+    raise HTTPException(404, "App not found.")
+  token = github_auth.get_token()
+  if not token:
+    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
+  try:
+    identity, _, _ = await community_broker.request("GET", "/identity")
+  except CommunityBrokerError as exc:
+    raise _broker_error(exc) from exc
+  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
+  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
+  if not issuer or not subject:
+    raise HTTPException(409, "Link a Möbius identity before publishing.")
+  return app, token, issuer, subject
+
+
 async def _publish_local_source(
   *,
   app: models.App,
@@ -791,21 +885,14 @@ async def _publish_local_source(
   repository_name: str,
   accepted_commit: str,
   files: list[dict[str, str]],
+  before_first_write: Callable[[], Awaitable[None]],
 ) -> tuple[str, str]:
   """Publish one accepted source tree, or reuse its managed GitHub commit.
 
-  The caller holds the app's publication lock. Whether its creator can be paid
-  is asked right before the first GitHub write: an earlier answer may no longer
-  hold, and nothing takes the source back once it is public. A revision that is
-  already on GitHub is found first and needs no answer.
+  The caller holds the app's publication lock. A revision that is already on
+  GitHub is found first; otherwise ``before_first_write`` decides whether
+  anything is sent (see ``push_accepted_source``).
   """
-  async def before_first_write() -> None:
-    refusal = await _payments_refusal(files)
-    if refusal is not None:
-      raise HTTPException(
-        refusal.status_code, {"code": refusal.code, "message": refusal.detail},
-      )
-
   async with github_app_source.github_api_client(token) as github:
     user, _ = await github_app_source.github_json(github, "GET", "/user")
     pushed = await github_app_source.push_accepted_source(

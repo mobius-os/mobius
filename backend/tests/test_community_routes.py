@@ -922,6 +922,61 @@ async def test_a_publish_whose_reply_was_lost_can_be_finished_while_payouts_are_
   assert set(events) == {"read"}
 
 
+def _find_payments_app(db, name: str = "pocket-list"):
+  return community.find_published_source(
+    community.FindPublishedSourceIn(app_id=42, repository_name=name), db, None,
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["pocket-list", "chosen-by-hand"])
+async def test_a_publish_whose_reply_was_lost_can_be_found_after_a_payout_refusal(
+  monkeypatch, db, name,
+):
+  app = _local_app(db)
+  managed = github_app_source.repository_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository=f"octo-owner/{name}", local_app_id=community._local_app_id(app),
+  )
+  release = github_app_source.release_marker(
+    repository_marker=managed, accepted_commit="a" * 40,
+  )
+  events: list = []
+  # The only payout question is the first preview's: finding it asks nothing,
+  # and any call to the Store would find no reply.
+  _payments_app(
+    monkeypatch, [_NO_PAYOUTS], main=f"Publish\n\n{managed}\n{release}", events=events, name=name,
+  )
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is False
+
+  events.clear()
+  for _ in range(2):
+    answer = await _find_payments_app(db, name)
+    assert answer["found"] is True
+    assert answer["publication"]["status"] == "listing_pending"
+    assert answer["publication"]["repository_url"] == f"https://github.com/octo-owner/{name}"
+    assert answer["publication"]["commit_sha"] == "c" * 40
+  assert set(events) == {"read"}
+  # The listing opens again, so its owner can finish it once the Store allows it.
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main", [
+  None, "", f"Previous release\n\n{_MANAGED}", "Someone else's code",
+])
+async def test_looking_for_a_revision_github_does_not_have_changes_nothing(
+  monkeypatch, db, main,
+):
+  _local_app(db)
+  monkeypatch.setattr(github_app_source, "accepted_history_contains", lambda *_: False)
+  events: list = []
+  _payments_app(monkeypatch, [], main=main, events=events)
+  assert await _find_payments_app(db) == {"found": False}
+  assert set(events) == {"read"}
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", [_NO_PAYOUTS, None])
 async def test_a_listing_on_offer_with_payouts_unknown_still_writes_nothing_without_a_yes(
