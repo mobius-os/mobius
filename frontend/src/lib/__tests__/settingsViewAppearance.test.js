@@ -17,6 +17,10 @@ const pageCss = readFileSync(
   new URL('../../components/SettingsView/SettingsPage.css', import.meta.url),
   'utf8',
 )
+const subhead = readFileSync(
+  new URL('../../components/SettingsView/SettingsSubhead.jsx', import.meta.url),
+  'utf8',
+)
 const providerPage = readFileSync(
   new URL('../../components/SettingsView/ProviderPage.jsx', import.meta.url),
   'utf8',
@@ -246,7 +250,7 @@ test('provider-dependent model controls stay unavailable until connected', () =>
 })
 
 test('Settings sub-page back button has a 44px touch target and keeps the shared 18px icon', () => {
-  assert.match(view, /className="settings-subhead__back"[\s\S]*<ArrowLeft width=\{18\} height=\{18\}/)
+  assert.match(subhead, /className="settings-subhead__back"[\s\S]*<ArrowLeft width=\{18\} height=\{18\}/)
   const backStyle = pageCss.match(/\.settings-subhead__back\s*\{([^}]+)\}/s)[1]
   assert.match(backStyle, /display:\s*grid;/)
   assert.match(backStyle, /width:\s*36px;/)

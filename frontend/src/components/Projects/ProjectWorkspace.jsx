@@ -29,7 +29,7 @@ import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectSettings, { dismissSettingsFromHistory } from './ProjectSettings.jsx'
+import ProjectSettings from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
@@ -41,14 +41,14 @@ const COMPACT_WIDTH = 520
 const LINKED_APP_ROW = 'linked-app'
 
 // A project in front is its own workspace: its sidebar, drawn like the Möbius
-// sidebar (New chat, Files, its results, its starter prompts, then its chats;
-// Settings, with Share and Activity, sits beside its name), beside its own
-// strip of tabs. Its chats, its results, its files and the Results page all
-// open as those tabs, so the project covers the Möbius tab strips while it is
+// sidebar (New chat, Files, its results, its starter prompts, then its chats,
+// with Settings as the bottom row), beside its own strip of tabs. Its chats,
+// its results, its files, the Results page and its Settings all open as those
+// tabs, so the project covers the Möbius tab strips while it is
 // in front (Shell.jsx).
 // Files steps the sidebar into the project's file tree.
 //
-// Tab ids: 'results', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
+// Tab ids: 'results', 'settings', 'chat:<id>', 'artifact:<id>', 'file:<path>'.
 //
 // `membership` is set for a project someone else owns that this Möbius's
 // owner joined (a remote project, RemoteProject): `{ role, ownerName,
@@ -104,9 +104,11 @@ export default function ProjectWorkspace({
   const [renameValue, setRenameValue] = useState(project.name)
   const [renameBusy, setRenameBusy] = useState(false)
   const [creatingChat, setCreatingChat] = useState(false)
-  // The settings window's open section (general, people, version-control,
-  // activity), or null.
-  const [settingsSection, setSettingsSection] = useState(null)
+  // The page Settings shows ('' is its list), kept while its tab is open.
+  const [settingsSection, setSettingsSection] = useState('')
+  // Set by Settings: `() => Promise<boolean>`, whether its tab may close.
+  const settingsLeaveRef = useRef(null)
+  const openSettings = (section = '') => { setSettingsSection(section); showTab('settings') }
   // The project finder (Ctrl+P): file names and text inside files. Back
   // closes it.
   const [quickOpen, setQuickOpen] = useState(false)
@@ -114,15 +116,6 @@ export default function ProjectWorkspace({
   const openQuickOpen = useCallback(() => { openQuickOpenHistory(); setQuickOpen(true) }, [openQuickOpenHistory])
   // Filing one of the owner's existing chats under this project.
   const [linkingChat, setLinkingChat] = useState(false)
-  // Back closes the settings window, but never past unsaved Knowledge text:
-  // the window puts its history entry back and asks first (settingsLeaveRef).
-  const settingsLeaveRef = useRef(null)
-  const settingsHistory = useHistoryDismiss(() => void dismissSettingsFromHistory(settingsLeaveRef.current, {
-    closeNow: () => setSettingsSection(null),
-    keepOpen: () => settingsHistory.open(),
-    closeAfterDiscard: () => settingsHistory.close(),
-  }))
-  const openSettings = section => { if (!settingsSection) settingsHistory.open(); setSettingsSection(section) }
   const [requestedFile, setRequestedFile] = useState(null)
   // The project's own tabs, in strip order, and the one in front. A reload
   // brings back what was open (projectOpenTabs); a project the shell opens
@@ -158,13 +151,15 @@ export default function ProjectWorkspace({
   useProjectBackSteps({
     phone: compact,
     inFront,
-    overlayOpen: quickOpen || !!settingsSection,
+    overlayOpen: quickOpen,
     drawerOpen,
     setDrawerOpen,
     filesIn,
     setFilesIn,
     filesView,
     setFilesView,
+    settingsIn: activeTab === 'settings' && settingsSection !== '',
+    leaveSettingsPage: () => setSettingsSection(''),
   })
   const renameInputRef = useRef(null)
   const queryClient = useQueryClient()
@@ -335,7 +330,9 @@ export default function ProjectWorkspace({
   }
   // Typing saves itself a moment after each pause, so a file closed mid-edit
   // waits briefly for that save; only one that still can't save asks.
+  // Settings asks the same about text not saved yet.
   async function closeTab(id) {
+    if (id === 'settings' && settingsLeaveRef.current && !(await settingsLeaveRef.current())) return
     const path = id.startsWith('file:') ? id.slice(5) : null
     if (path && unsavedRef.current.has(path)) {
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
@@ -510,6 +507,7 @@ export default function ProjectWorkspace({
 
   function tabTitle(id) {
     if (id === 'results') return 'Artifacts'
+    if (id === 'settings') return 'Settings'
     if (id.startsWith('file:')) {
       // Two open files with one name read with their folder.
       const path = id.slice(5)
@@ -617,10 +615,9 @@ export default function ProjectWorkspace({
       title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
       onAllProjects={onBack || null}
       allProjectsLabel={backLabel}
-      // Settings sits where the Möbius sidebar keeps it: the bottom row. It
-      // opens over a phone's drawer, so closing it returns there.
+      // Settings sits where the Möbius sidebar keeps it: the bottom row.
       footer={(
-        <button type="button" className="drawer__item drawer__item--settings project-nav__settings" aria-label="Project settings" aria-haspopup="dialog" onClick={() => openSettings(member ? 'knowledge' : 'general')}>
+        <button type="button" className={`drawer__item drawer__item--settings project-nav__settings${activeTab === 'settings' ? ' drawer__item--active' : ''}`} aria-label="Project settings" aria-current={activeTab === 'settings' ? 'page' : undefined} onClick={() => openSettings()}>
           <span className="drawer__item-icon" aria-hidden="true"><SettingsNavIcon /></span>
           <span className="drawer__item-text">Settings</span>
         </button>
@@ -724,6 +721,22 @@ export default function ProjectWorkspace({
                 />
               </div>
             )}
+            {/* Settings keeps the page and the text in it across tab switches. */}
+            {tabs.includes('settings') && wasShown('settings') && (
+              <div className="project-tabs__panel" hidden={activeTab !== 'settings'}>
+                <ProjectSettings
+                  project={project}
+                  section={settingsSection}
+                  onSection={setSettingsSection}
+                  leaveRef={settingsLeaveRef}
+                  canShare={!member}
+                  membership={membership}
+                  onRename={onRename}
+                  onDelete={onDelete}
+                  onOpenChat={onOpenChat}
+                />
+              </div>
+            )}
             {/* The open file tabs share one Finder; its tree is in the
                 sidebar while Files is stepped in. */}
             {(filesIn || activeFile || filePaths.length > 0) && (
@@ -793,18 +806,6 @@ export default function ProjectWorkspace({
       {/* The finder's history entry goes first, so the file's screen takes
           its place rather than sitting above it. */}
       {quickOpen && <ProjectQuickOpen source={searchSource} onOpen={path => { closeQuickOpen(); showTab(`file:${path}`) }} onClose={closeQuickOpen} />}
-      {settingsSection && <ProjectSettings
-        project={project}
-        section={settingsSection}
-        onSection={setSettingsSection}
-        onClose={settingsHistory.close}
-        leaveRef={settingsLeaveRef}
-        canShare={!member}
-        membership={membership}
-        onRename={onRename}
-        onDelete={onDelete}
-        onOpenChat={onOpenChat}
-      />}
     </section>
   )
 }

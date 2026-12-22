@@ -1,26 +1,33 @@
-/* A project's instructions, the Instructions section of its settings. The
-   instructions are an ordinary project file, so edits use the file endpoints
-   (revision checks, a record of who changed what, live updates), and
-   everyone on the project who may write files edits them alike; a viewer
-   reads them (`readOnly`). The owner's review of an
-   imported repository is the only knowledge-specific call. Memory and skills
-   are ordinary project files too, edited below the instructions the same
-   way; reference files have no screen of their own. */
+/* What a project's agents know: the Instructions, Memory and Skills pages of
+   its settings. The instructions are an ordinary project file, so edits use
+   the file endpoints (revision checks, a record of who changed what, live
+   updates), and everyone on the project who may write files edits them alike;
+   a viewer reads them (`readOnly`). The owner's review of an imported
+   repository is the only knowledge-specific call. Memory and skills are
+   ordinary project files too, edited the same way; reference files have no
+   screen of their own. */
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
 import ShieldAlert from 'lucide-react/dist/esm/icons/shield-alert.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { settingsQueries } from '../../hooks/queries.js'
 import { writeProjectFile } from '../../api/projectFiles.js'
+import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import { reportUnsavedKnowledge } from '../../lib/unsavedKnowledge.js'
 import './ProjectInstructions.css'
 
-// How long a 'Saved' note stays (ProjectSettings uses the same).
+// How long a 'Saved' note stays.
 const SAVED_NOTE_MS = 2500
 
-export const KNOWLEDGE_COPY = 'What every agent in this project knows and follows, yours and collaborators’ alike: its instructions, its memory and its skills.'
-
-const knowledgeKey = projectId => ['projects', 'knowledge', String(projectId)]
+// The project's knowledge manifest: where its files are, its skills, and
+// whether an imported one still waits for the owner's review.
+export const knowledgeQuery = projectId => ({
+  queryKey: ['projects', 'knowledge', String(projectId)],
+  queryFn: async ({ signal }) => jsonOrThrow(await api.projects.knowledge(projectId, { signal }), 'Instructions failed'),
+  refetchInterval: 20_000,
+})
 
 async function readText(projectId, path) {
   const response = await api.projects.readFile(projectId, path)
@@ -119,12 +126,14 @@ export function draftOverCurrent(draft, loaded) {
 
 // One Markdown file, edited in place with a revision check so two people
 // saving at once never overwrite each other silently.
-// `name` is how the settings window's discard question refers to it, and
-// onDirtyChange(path, name | null) tells the window while text is unsaved.
+// `name` is how Settings' discard question refers to it, and
+// onDirtyChange(path, name | null) tells Settings while text is unsaved.
 // A parent that keeps the draft while the editor is closed (skills) passes
 // `draft` and `onDraft(update)` and reports unsaved text itself. `readOnly`
-// shows the file to someone whose role cannot save it.
-export function FileEditor({ projectId, path, placeholder, onSaved, label, name = label, onDirtyChange = null, rows = 12, draft: keptDraft = null, onDraft = null, readOnly = false }) {
+// shows the file to someone whose role cannot save it. `actionsNode`, when a
+// page passes one, is where Save and Discard draw (its header, always in
+// view), and the text then is the page itself rather than a box on it.
+export function FileEditor({ projectId, path, placeholder, onSaved, label, name = label, onDirtyChange = null, rows = 12, draft: keptDraft = null, onDraft = null, readOnly = false, actionsNode }) {
   const fileQuery = useQuery({
     queryKey: ['projects', 'knowledge-file', String(projectId), path],
     queryFn: () => readText(projectId, path),
@@ -196,8 +205,22 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
     return <p className="knowledge__muted" role="status">Loading…</p>
   }
   const refreshFailed = fileQuery.isError
+  const conflicted = status === CONFLICT_MESSAGE || (!status && draft?.error === CONFLICT_MESSAGE)
+  const message = conflicted ? conflictAdvice({ behind, removed })
+    : status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))
+  const saveButton = !readOnly && <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
+  const discardButton = draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>
+  const overwriteButton = !readOnly && behind && !saving && <button type="button" onClick={() => {
+    const mine = draftOverCurrent(draft, loaded)
+    setDraft(() => mine); setStatus('')
+    if (mine) void save(mine)
+  }}>Save mine over theirs</button>
+  // On a page of its own, the header has room for a word; anything that needs
+  // reading or a choice sits above the text.
+  const isPage = actionsNode !== undefined
+  const pageNote = isPage && !readOnly && message !== '' && message !== 'Saved' && message !== 'Unsaved changes'
   return (
-    <div className="knowledge__editor">
+    <div className={`knowledge__editor${isPage ? ' knowledge__editor--page' : ''}`}>
       {refreshFailed && (
         <div className="knowledge__refresh-error" role="alert">
           <p className="projects-error">Couldn’t refresh this file: {fileQuery.error.message}</p>
@@ -213,6 +236,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
           <button type="button" onClick={() => setDraft(current => draftAsNewFile(current))}>Save as a new file here</button>
         </div>
       )}
+      {pageNote && <div className="knowledge__file-note" role="alert"><span>{message}</span>{overwriteButton}</div>}
       <textarea
         aria-label={label}
         value={value}
@@ -223,34 +247,38 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
         onChange={event => { if (readOnly) return; const text = event.target.value; setDraft(current => editDraft(current, text, loaded)); setStatus('') }}
         onKeyDown={event => { if (!readOnly && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); void save() } }}
       />
-      {readOnly && draft != null && (
+      {!isPage ? (saveButton || discardButton) && (
         <div className="knowledge__actions">
-          <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>
+          {saveButton}
+          {discardButton}
+          {overwriteButton}
+          {!readOnly && <span className="knowledge__status" role="status">{message}</span>}
         </div>
-      )}
-      {!readOnly && (
+      ) : actionsNode && createPortal(
         <div className="knowledge__actions">
-          <button type="button" className="knowledge__primary" disabled={!dirty || saving || removed} onClick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
-          {draft != null && <button type="button" disabled={saving} onClick={() => { setDraft(null); setStatus('') }}>Discard</button>}
-          {behind && !saving && <button type="button" onClick={() => {
-            const mine = draftOverCurrent(draft, loaded)
-            setDraft(() => mine); setStatus('')
-            if (mine) void save(mine)
-          }}>Save mine over theirs</button>}
-          <span className="knowledge__status" role="status">{(status === CONFLICT_MESSAGE || (!status && draft?.error === CONFLICT_MESSAGE)) ? conflictAdvice({ behind, removed }) : status || (saving ? '' : draft?.error || (behind ? 'Unsaved changes. Someone else saved this since you started.' : dirty ? 'Unsaved changes' : ''))}</span>
-        </div>
+          {!readOnly && <span className="knowledge__status" role="status">{pageNote ? '' : message}</span>}
+          {discardButton}
+          {saveButton}
+        </div>,
+        actionsNode,
       )}
     </div>
   )
 }
 
 // Every Knowledge draft lives here, keyed by the file it was typed for, until
-// it is saved or discarded: an editor that closes, or a file that stops being
-// the one shown (another instructions file takes over, a skill leaves the
-// list), never takes a draft with it. The settings window's leave question
-// is told about every unsaved draft from this one place.
-export function useKeptDrafts(onDirtyChange, labelFor) {
-  const [drafts, setDrafts] = useState({})
+// it is saved or discarded: an editor that closes, a file that stops being the
+// one shown (another instructions file takes over, a skill leaves the list) or
+// a project that leaves the page (`projectId`'s own store, projectDraftStore)
+// never takes a draft with it. Settings' question about unsaved text is told
+// about every draft from this one place.
+export function useKeptDrafts(onDirtyChange, labelFor, projectId = null) {
+  const [store] = useState(() => projectDraftStore(projectId))
+  const [drafts, setDrafts] = useState(store.get)
+  useEffect(() => {
+    setDrafts(store.get())
+    return store.subscribe(setDrafts)
+  }, [store])
   // The same unsaved text, held outside the screen for a link guest whose
   // session ends (lib/unsavedKnowledge.js): it is all they can still copy.
   const owner = useId()
@@ -268,14 +296,7 @@ export function useKeptDrafts(onDirtyChange, labelFor) {
     for (const [path, label, sending] of entries) onDirtyChange(path, label, { sending })
     return () => { for (const [path] of entries) onDirtyChange(path, null) }
   }, [onDirtyChange, unsaved])
-  const updaterFor = useCallback(path => update => setDrafts(all => {
-    const next = typeof update === 'function' ? update(all[path] ?? null) : update
-    if (next === (all[path] ?? null)) return all
-    const copy = { ...all }
-    if (next == null) delete copy[path]
-    else copy[path] = next
-    return copy
-  }), [])
+  const updaterFor = useCallback(path => update => store.update(path, update), [store])
   return { drafts, updaterFor }
 }
 
@@ -286,8 +307,8 @@ const SKILL_TEMPLATE = name => `---\nname: ${name}\ndescription: When agents sho
 
 // The project's skills: each is a SKILL.md in its own folder that agents read
 // when its description fits their task. Opening one edits it in place; its
-// draft is kept here by path, so closing it loses nothing and the settings
-// window still asks before discarding it.
+// draft is kept here by path, so closing it loses nothing and Settings still
+// asks before discarding it.
 export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFor, readOnly = false }) {
   const [open, setOpen] = useState(null)
   const [name, setName] = useState('')
@@ -335,6 +356,7 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
             <button type="button" className={`knowledge__skill${skill.orphan ? ' knowledge__skill--orphan' : ''}`} aria-expanded={open === skill.path} onClick={() => setOpen(open === skill.path ? null : skill.path)}>
               <strong>{skill.name}</strong>
               <small>{skill.description}</small>
+              <ChevronDown className="knowledge__chevron" size={16} aria-hidden="true" />
               {open !== skill.path && draftIsDirty(drafts[skill.path]) && <small className="knowledge__unsaved">Unsaved changes</small>}
             </button>
             {open === skill.path && (
@@ -354,18 +376,17 @@ export function SkillsSection({ projectId, knowledge, onChanged, drafts, draftFo
   )
 }
 
-export default function ProjectInstructions({ project, isOwner = true, readOnly = false, onDirtyChange = null }) {
+// `view` is the page in front (instructions, memory or skills) and
+// `actionsNode` its header's place for Save. The three stay mounted together,
+// so their drafts, and a save still being sent, survive moving between them.
+export default function ProjectInstructions({ project, isOwner = true, readOnly = false, onDirtyChange = null, view = 'instructions', actionsNode }) {
   const projectId = project.id
   const queryClient = useQueryClient()
-  const query = useQuery({
-    queryKey: knowledgeKey(projectId),
-    queryFn: async ({ signal }) => jsonOrThrow(await api.projects.knowledge(projectId, { signal }), 'Instructions failed'),
-    refetchInterval: 20_000,
-  })
+  const query = useQuery(knowledgeQuery(projectId))
   const knowledge = query.data
   // Turning on an imported repository's knowledge changes what the editors show, so they reload too.
   const setKnowledge = value => {
-    queryClient.setQueryData(knowledgeKey(projectId), value)
+    queryClient.setQueryData(knowledgeQuery(projectId).queryKey, value)
     void queryClient.invalidateQueries({ queryKey: ['projects', 'knowledge-file', String(projectId)] })
   }
   // Claude's own skill loading (an owner setting, off by default) reads skills straight from the files,
@@ -381,17 +402,16 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
     const skill = (skills || []).find(entry => entry.path === path)
     return `the ${skill?.name || skillFolderName(path)} skill`
   }, [skills, memoryPath])
-  const kept = useKeptDrafts(onDirtyChange, labelFor)
+  const kept = useKeptDrafts(onDirtyChange, labelFor, projectId)
   // The instructions file the editor shows. It follows the project's current
   // one (AGENTS.md, or CLAUDE.md when only that exists), except while a draft
   // typed for another file is kept: that draft stays on its own file until it
   // is saved or discarded, and the editor says which file it will write.
   const currentInstructions = knowledge?.paths.instructions
-  const [instructionsPath, setInstructionsPath] = useState(null)
-  const shownInstructions = instructionsPath && kept.drafts[instructionsPath] != null ? instructionsPath : currentInstructions
-  useEffect(() => {
-    if (shownInstructions && shownInstructions !== instructionsPath) setInstructionsPath(shownInstructions)
-  }, [shownInstructions, instructionsPath])
+  const shownInstructions = Object.keys(kept.drafts).find(path => path !== memoryPath && !isSkillPath(path)) ?? currentInstructions
+  // Only the page in front draws in the header; without a header (undefined)
+  // every editor keeps its own buttons.
+  const slot = id => (actionsNode === undefined ? undefined : view === id ? actionsNode : null)
 
   // The blocking error is for a first load only. A failed background refresh
   // keeps the editors mounted, so their drafts and the leave warning survive,
@@ -404,7 +424,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
     <div className="knowledge knowledge__body">
       {query.isError && (
         <div className="knowledge__refresh-error" role="alert">
-          <p className="projects-error">Couldn’t refresh Knowledge: {query.error.message} Your unsaved text is kept.</p>
+          <p className="projects-error">Couldn’t refresh this: {query.error.message} Your unsaved text is kept.</p>
           <button type="button" onClick={() => void query.refetch()}>Try again</button>
         </div>
       )}
@@ -424,8 +444,7 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
           {reviewError && <p className="projects-error" role="alert">{reviewError}</p>}
         </div>
       )}
-      <h3 className="knowledge__heading knowledge__heading--first">Instructions</h3>
-      <p className="knowledge__muted">What this project is and how to work on it. Agents always follow these.</p>
+      <div hidden={view !== 'instructions'}>
       {shownInstructions !== currentInstructions && (
         <p className="knowledge__file-note" role="status">
           {readOnly
@@ -445,23 +464,26 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
         draft={kept.drafts[shownInstructions] ?? null}
         onDraft={kept.updaterFor(shownInstructions)}
         readOnly={readOnly}
+        actionsNode={slot('instructions')}
       />
-      <h3 className="knowledge__heading">Memory</h3>
-      <p className="knowledge__muted">The project's shared notes: decisions, lessons, what was tried. Agents read its opening lines every time and add to it as they work.</p>
+      </div>
+      <div hidden={view !== 'memory'}>
       <FileEditor
         key={knowledge.paths.memory}
         projectId={projectId}
         path={knowledge.paths.memory}
         label="Memory"
-        rows={10}
         placeholder={'# Notes\n\n- What we decided, and why.\n- What worked, what did not.'}
         onSaved={() => query.refetch()}
         draft={kept.drafts[knowledge.paths.memory] ?? null}
         onDraft={kept.updaterFor(knowledge.paths.memory)}
         readOnly={readOnly}
+        actionsNode={slot('memory')}
       />
-      <h3 className="knowledge__heading">Skills</h3>
+      </div>
+      <div hidden={view !== 'skills'}>
       <SkillsSection projectId={projectId} knowledge={knowledge} onChanged={() => void query.refetch()} drafts={kept.drafts} draftFor={kept.updaterFor} readOnly={readOnly} />
+      </div>
     </div>
   )
 }

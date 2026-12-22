@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
-import { ArrowLeft, Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
+import { Credits, Desktop, Folder, Key, Moon, Sun } from '@openai/apps-sdk-ui/components/Icon'
 import GripVertical from 'lucide-react/dist/esm/icons/grip-vertical.mjs'
 import { api, clearQueryCache, clearToken, isSharedBrowserAuth } from '../../api/client.js'
 import { authQueries, modelQueries, settingsQueries, themeQueries } from '../../hooks/queries.js'
@@ -32,6 +32,7 @@ import GithubConnection from './GithubConnection.jsx'
 import GoogleConnection from './GoogleConnection.jsx'
 import KeysSummary, { KeyPage, KeyPageSubtitle, KeysGate, KeysPage } from './KeysSection.jsx'
 import SharedFoldersSummary from './SharedFoldersSummary.jsx'
+import SettingsSubhead from './SettingsSubhead.jsx'
 import SidebarSettings from './SidebarSettings.jsx'
 import AccountCredits from './AccountCredits.jsx'
 import { useWallet } from './useWallet.js'
@@ -245,21 +246,6 @@ function BackgroundProviderRow({
         </button>
       </div>
     </div>
-  )
-}
-
-function SettingsSubhead({ title, mark, round = false, subtitle, onBack, backLabel = 'Back to Settings' }) {
-  return (
-    <header className="settings-subhead">
-      <button type="button" className="settings-subhead__back" aria-label={backLabel} onClick={onBack}>
-        <ArrowLeft width={18} height={18} aria-hidden="true" />
-      </button>
-      {mark && <span className={`settings-subhead__mark${round ? ' settings-subhead__mark--round' : ''}`} aria-hidden="true">{mark}</span>}
-      <div className="settings-subhead__copy">
-        <h1 className="settings-subhead__title">{title}</h1>
-        {subtitle && <div className="settings-subhead__sub">{subtitle}</div>}
-      </div>
-    </header>
   )
 }
 

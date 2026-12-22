@@ -19,13 +19,14 @@
   container-name: project-workspace;
 }
 
-/* The sidebar's rows are the Möbius sidebar's own (Drawer.css) and keep its type. */
+/* The sidebar's rows are the Möbius sidebar's own (Drawer.css), and Settings is
+   Möbius's (SettingsPage.css): both keep their type. */
 .projects-directory button,
-.project-workspace button:not(:where(.drawer__item)),
+.project-workspace button:not(:where(.drawer__item, .project-settings *)),
 .projects-directory input,
 .projects-directory select,
-.project-workspace input,
-.project-workspace textarea { font: inherit; }
+.project-workspace input:not(:where(.project-settings *)),
+.project-workspace textarea:not(:where(.project-settings *)) { font: inherit; }
 
 .projects-directory__header {
   min-height: 52px;

@@ -23,7 +23,7 @@ const hooks = shimHooksFor({
 
 const vite = await createSsrRenderServer({ plugins: [hooks] })
 const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useKeptDrafts, CONFLICT_MESSAGE, UNCONFIRMED_MESSAGE, conflictAdvice, draftOverCurrent } = await vite.ssrLoadModule('/src/components/Projects/ProjectInstructions.jsx?hooks')
-const { ProjectSettingsCard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
@@ -326,24 +326,27 @@ test('saving a kept Instructions draft writes its original file, then follows th
   }
   globalThis.__knowledge.read = async () => ({ status: 200, body: { content: 'my edit', revision: 'c2' } })
   globalThis.__knowledge.knowledge = async () => ({ body: KNOWLEDGE })
-  const view = renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  const open = () => renderHook(() => ProjectInstructions({ project: { id: PROJECT_ID }, onDirtyChange() {} }))
+  let view = open()
   const instructions = () => elementsOf(view.result.current).find(element => element.type === FileEditor && element.props.label === 'Instructions')
   try {
     instructions().props.onDraft(current => editDraft(current, 'my edit', { content: 'old rules', revision: 'c1' }))
     client.setQueryData(knowledgeKey, KNOWLEDGE)
     await settle()
     assert.equal(instructions().props.path, 'CLAUDE.md')
-    // Saving through the kept draft, as the editor's Save does.
-    const editorView = renderHook(() => FileEditor({ ...instructions().props }))
+    // Saving through the kept draft, as the editor's Save does. The harness
+    // holds one component's state at a time, so the page closes meanwhile; its
+    // draft is the project's own and stays.
+    const props = instructions().props
+    view.unmount()
+    const editorView = renderHook(() => FileEditor({ ...props }))
     const save = elementsOf(editorView.result.current).find(element => element.type === 'button' && element.props.className === 'knowledge__primary')
     save.props.onClick()
     await settle(); await settle()
     editorView.unmount()
     assert.deepEqual(writes, [{ path: 'CLAUDE.md', content: 'my edit', expectedRevision: 'c1' }])
-    // The harness re-renders only the last-rendered hook on a state change.
-    view.rerender()
+    view = open()
     await settle()
-    view.rerender()
     assert.equal(instructions().props.draft, null)
     assert.equal(instructions().props.path, 'AGENTS.md')
   } finally { view.unmount() }
@@ -772,7 +775,7 @@ function knowledgeFor(role) {
   seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
   const membership = { role, members: [] }
   return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
-    React.createElement(ProjectSettingsCard, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'knowledge', membership, onSection() {}, onClose() {} })))
+    React.createElement(ProjectSettings, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'instructions', membership, onSection() {} })))
 }
 
 test('Knowledge follows the member’s role: a viewer reads it, an editor edits it', () => {
@@ -782,7 +785,8 @@ test('Knowledge follows the member’s role: a viewer reads it, an editor edits 
   assert.match(viewer, /deploy/)
   const editorView = knowledgeFor('editor')
   assert.doesNotMatch(editorView, /readOnly=""/i)
-  assert.match(editorView, />Save<[^]*>Add skill</)
+  // Save draws in the page's header once it is on screen (projectSettings.test.js).
+  assert.match(editorView, />Add skill</)
 })
 
 // The pending-review banner of a saved copy, as the owner or a member sees it,
@@ -794,7 +798,7 @@ function pendingReviewFor({ membership = null, settings } = {}) {
   seeded.setQueryData(fileKey(KNOWLEDGE.paths.memory), { content: '', revision: null })
   if (settings !== undefined) seeded.setQueryData(['settings'], settings)
   return renderToStaticMarkup(React.createElement(QueryClientProvider, { client: seeded },
-    React.createElement(ProjectSettingsCard, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'knowledge', membership, onSection() {}, onClose() {} })))
+    React.createElement(ProjectSettings, { project: { id: PROJECT_ID, name: 'Notes' }, section: 'instructions', membership, onSection() {} })))
 }
 
 test('a saved copy’s pending review says Claude can still find its skills only while Claude’s own skill loading is on', () => {
