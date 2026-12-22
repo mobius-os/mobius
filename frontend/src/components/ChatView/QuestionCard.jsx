@@ -160,6 +160,13 @@ export function CustomAnswerArea({
     if (!queueClipboardTextUndoably(e.currentTarget, text, insertControlled)) insertControlled()
   }
 
+  // The final text can equal the last interim result, which changes no value,
+  // so the measured fallback sizes the field again once the hold is off.
+  function endComposition(e) {
+    releaseTextareaCompositionHold(e.currentTarget)
+    resizeCustomAnswer(e.currentTarget)
+  }
+
   // The measured fallback also reacts to width: wrapping can add lines without
   // changing the answer value when a pane or device rotates.
   useEffect(() => {
@@ -203,8 +210,8 @@ export function CustomAnswerArea({
       // chat at its bottom bounces on every update.
       onCompositionStart={e => holdTextareaHeightForComposition(e.currentTarget)}
       onCompositionUpdate={e => holdTextareaHeightForComposition(e.currentTarget)}
-      onCompositionEnd={e => releaseTextareaCompositionHold(e.currentTarget)}
-      onBlur={e => releaseTextareaCompositionHold(e.currentTarget)}
+      onCompositionEnd={endComposition}
+      onBlur={endComposition}
       onFocus={e => placeCaretAtTextEnd(e.currentTarget)}
       readOnly={answered}
       disabled={disabled && !answered}

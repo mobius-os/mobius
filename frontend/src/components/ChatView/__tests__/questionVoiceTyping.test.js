@@ -74,3 +74,33 @@ test('Voice interim results grow the answer without shrinking it back or bouncin
     await context.close()
   }
 })
+
+test('A shorter final result shrinks the answer where the browser does not size fields itself', { skip: shell.skip }, async () => {
+  const context = await shell.browser.newContext({ viewport: { width: 426, height: 860 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
+  try {
+    const page = await context.newPage()
+    await page.addInitScript(() => {
+      const supports = CSS.supports.bind(CSS)
+      CSS.supports = (...args) => args[0] !== 'field-sizing' && supports(...args)
+    })
+    await page.goto(`${shell.origin}/shell/?chat=long&idle=1&carried=1`)
+    const input = page.locator('.owner-requests-row .qcard__input').first()
+    await input.waitFor({ timeout: 60000 })
+    await settled(page)
+    await input.tap()
+    const height = () => input.evaluate(field => Math.round(field.getBoundingClientRect().height))
+    const oneLine = await height()
+    const cdp = await context.newCDPSession(page)
+    const compose = text => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length })
+    await compose(WORDS.join(' '))
+    await settled(page)
+    assert.ok(await height() > oneLine + 20, 'the phrase takes several lines')
+    // The last interim result is already the final text, so the value holds.
+    await compose('so')
+    await cdp.send('Input.insertText', { text: 'so' })
+    await settled(page)
+    assert.equal(await height(), oneLine)
+  } finally {
+    await context.close()
+  }
+})
