@@ -1,12 +1,14 @@
-/** Saved edits synchronize across independent project guests without GitHub.
- * Keep this separate from keystroke co-editing: unsaved drafts stay local and
- * stale saves must never overwrite a collaborator's newer revision.
+/** Saved and live edits synchronize across independent project guests without GitHub.
+ * Since #2522 project files save themselves (no Save or Cancel) and members
+ * editing the same text file share one live co-editing session; since #2539
+ * every member is a full collaborator (no viewer or editor role). A stale save
+ * must still never overwrite a collaborator's newer revision.
  */
 import { expect, test } from '@playwright/test'
 
 const BASE = process.env.MOBIUS_URL || 'http://localhost:8001'
 
-test('two editors share saves, preserve conflicting drafts, and deny viewer writes', async ({ page, request, browser }) => {
+test('two members share saves and live edits, and a stale save never overwrites newer work', async ({ page, request, browser }) => {
   await page.goto(`${BASE}/shell/`, { waitUntil: 'domcontentloaded' })
   const token = await page.evaluate(() => localStorage.getItem('token'))
   expect(token).toBeTruthy()
@@ -17,6 +19,7 @@ test('two editors share saves, preserve conflicting drafts, and deny viewer writ
   expect(created.ok()).toBeTruthy()
   const project = await created.json()
   const url = `${BASE}/api/projects/${project.id}`
+  const savedContent = async () => (await (await request.get(`${url}/file?path=notes.txt`, { headers })).json()).content
   const contexts = []
   const deployments = []
   const githubCalls = []
@@ -25,11 +28,14 @@ test('two editors share saves, preserve conflicting drafts, and deny viewer writ
       headers, data: { content: 'original\n', expected_revision: null },
     })
     expect(seeded.ok()).toBeTruthy()
+    const { revision: seededRevision } = await seeded.json()
+    expect(seededRevision).toBeTruthy()
     const initialized = await request.post(`${url}/git/init`, { headers })
     expect(initialized.ok()).toBeTruthy()
-    async function guest(name, role) {
+    async function guest(name) {
+      // One member role: an invitation names the person, never a role.
       const invited = await request.post(`${url}/invites`, {
-        headers, data: { invitee_name: name, role },
+        headers, data: { invitee_name: name },
       })
       expect(invited.ok()).toBeTruthy()
       const { join_url: joinUrl } = await invited.json()
@@ -45,53 +51,54 @@ test('two editors share saves, preserve conflicting drafts, and deny viewer writ
       await guestPage.goto(`${BASE}${join.pathname}${join.search}${join.hash}`)
       await guestPage.getByLabel('Your name', { exact: true }).fill(name)
       await guestPage.getByRole('button', { name: 'Join project', exact: true }).click()
-      await expect(guestPage.locator('.project-finder')).toBeVisible()
+      // A member gets the owner's project screen: Files steps its sidebar into
+      // the file tree, and a file opens in a tab of its own.
+      await guestPage.getByRole('button', { name: /^Files\b/ }).click()
       await guestPage.locator('.project-tree__main').filter({ hasText: 'notes.txt' }).click()
+      await expect(guestPage.locator('.project-finder')).toBeVisible()
       await expect(guestPage.locator('.project-finder__pane-title')).toContainText('notes.txt')
       return guestPage
     }
-    const alice = await guest('Editor Alice', 'editor')
-    const bob = await guest('Editor Bob', 'editor')
-    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
-    await alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Alice shared save\n')
-    await alice.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(alice.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
-    // Bob is a different browser context: this can only arrive through the
-    // real changes feed and revision read, not shared query cache or events.
-    await expect(bob.locator('.project-finder__surface')).toContainText('Alice shared save', { timeout: 15000 })
-    await bob.getByRole('button', { name: 'Edit', exact: true }).click()
-    await bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Bob unsaved draft\n')
-    await expect(bob.getByText('Editing · unsaved changes', { exact: true })).toBeVisible()
-    bob.once('dialog', dialog => dialog.dismiss())
-    await bob.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
-    await alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true }).fill('Alice newer save\n')
-    await alice.getByRole('button', { name: 'Save', exact: true }).click()
-    await expect(bob.getByText('This file changed elsewhere', { exact: true })).toBeVisible({ timeout: 15000 })
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    await bob.getByRole('button', { name: 'Changes', exact: true }).click()
-    await expect(bob.getByText('Showing saved changes. Your unsaved draft is preserved in Code.')).toBeVisible()
-    await bob.getByRole('button', { name: /^Code/ }).click()
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    const staleSave = bob.waitForResponse(response => response.url().includes('/file?path=notes.txt') && response.request().method() === 'PUT')
-    await bob.getByRole('button', { name: 'Save', exact: true }).click()
-    expect((await staleSave).status()).toBe(409)
-    await expect(bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })).toHaveValue('Bob unsaved draft\n')
-    const saved = await request.get(`${url}/file?path=notes.txt`, { headers })
-    expect((await saved.json()).content).toBe('Alice newer save\n')
+    const alice = await guest('Editor Alice')
+    const bob = await guest('Editor Bob')
+    const aliceEditor = alice.getByRole('textbox', { name: 'Edit notes.txt', exact: true })
+    const bobEditor = bob.getByRole('textbox', { name: 'Edit notes.txt', exact: true })
 
-    const viewer = await guest('Read only Robin', 'viewer')
-    await expect(viewer.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
-    const denied = await viewer.evaluate(async ({ projectId, apiUrl }) => {
-      const guestToken = sessionStorage.getItem(`mobius:project-session:${projectId}`)
-      const response = await fetch(`${apiUrl}/file?path=blocked.txt`, {
+    // Alice's typing saves itself; Bob's open file is a different browser
+    // context, so it can only update through the real changes feed.
+    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
+    await aliceEditor.fill('Alice shared save')
+    await expect.poll(savedContent, { timeout: 15000 }).toBe('Alice shared save')
+    await alice.getByRole('button', { name: 'Done', exact: true }).click()
+    await expect(alice.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
+    await expect(bob.locator('.project-finder__surface')).toContainText('Alice shared save', { timeout: 15000 })
+
+    // Both editing the same file share one live text and see each other.
+    await alice.getByRole('button', { name: 'Edit', exact: true }).click()
+    await bob.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(bobEditor).toHaveText('Alice shared save')
+    await expect(bob.getByLabel(/^Also here: .*Editor Alice/)).toBeVisible({ timeout: 15000 })
+    await expect(alice.getByLabel(/^Also here: .*Editor Bob/)).toBeVisible({ timeout: 15000 })
+    await aliceEditor.fill('Alice live edit')
+    await expect(bobEditor).toHaveText('Alice live edit', { timeout: 15000 })
+    await bobEditor.fill('Bob live edit')
+    await expect(aliceEditor).toHaveText('Bob live edit', { timeout: 15000 })
+    await expect.poll(savedContent, { timeout: 15000 }).toBe('Bob live edit')
+
+    // A write naming a revision someone else has since replaced is refused
+    // and leaves the newer text in place.
+    const stale = await bob.evaluate(async ({ projectId, apiUrl, expectedRevision }) => {
+      const guestToken = JSON.parse(localStorage.getItem(`mobius:project-session:${projectId}`))?.token
+      const response = await fetch(`${apiUrl}/file?path=notes.txt`, {
         method: 'PUT', headers: { Authorization: `Bearer ${guestToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: 'must not save', expected_revision: null }),
+        body: JSON.stringify({ content: 'Bob stale save', expected_revision: expectedRevision }),
       })
-      return response.status
-    }, { projectId: project.id, apiUrl: url })
-    expect(denied).toBe(403)
+      return { status: response.status, body: await response.json().catch(() => null) }
+    }, { projectId: project.id, apiUrl: url, expectedRevision: seededRevision })
+    expect(stale.status).toBe(409)
+    expect(stale.body?.detail?.code).toBe('file_revision_conflict')
+    expect(await savedContent()).toBe('Bob live edit')
+    await expect(aliceEditor).toHaveText('Bob live edit')
     expect(deployments).toEqual([])
     expect(githubCalls).toEqual([])
   } finally {

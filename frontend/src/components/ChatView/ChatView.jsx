@@ -2066,6 +2066,19 @@ export default function ChatView({
     request: apiFetch,
   })
 
+  // The ordinary menu's visibility doesn't grant permission to save a choice.
+  // An embed that hides the menu may still need to reconfirm an app model.
+  const canRecoverModel = embedded
+    ? !readOnly && embedOperations?.includes('chat:settings') && embedOperations.includes('models:read')
+      && (showPicker || chatInfo?.provider?.startsWith('app-'))
+    : showPicker
+
+  const requestModelRecovery = useCallback(err => {
+    if (!canRecoverModel || !isModelSelectionRequiredFailure(err)) return false
+    setModelSelectionRequest(request => request + 1)
+    return true
+  }, [canRecoverModel])
+
   useLayoutEffect(() => {
     if (!newChatSession?.materialized || !newChatSession.chatInfo) return
     setChatInfo(newChatSession.chatInfo)
@@ -2175,10 +2188,12 @@ export default function ChatView({
         const endingGoal = goalPresentationRef.current
         // Goal status and pending rows both belong to durable server truth at
         // this boundary, so either condition earns one terminal reconcile.
-        // A Stop reads the held queue itself once the run is confirmed idle;
-        // a refetch now could overwrite the partial it is about to promote.
-        if (endingGoal || (pendingQueue.pendingMessagesRef.current.length > 0
-          && !handlingStopRef.current)) {
+        // A Stop reads the held queue and the Goal itself once the run is
+        // confirmed idle (it pauses the Goal); a refetch now could overwrite
+        // the partial it is about to promote, and would show the stopped run
+        // still open, bringing the turn, and Stop, back until the run closes.
+        if (!handlingStopRef.current
+          && (endingGoal || pendingQueue.pendingMessagesRef.current.length > 0)) {
           fetchMessages({ force: true, authoritative: true })
         }
         setPinnedSettleSeq(seq => seq + 1)
@@ -2418,6 +2433,10 @@ export default function ChatView({
   const processedExternalSignalRef = useRef(effectiveRunSignal)
   const externalReconcileInFlightRef = useRef(false)
   const externalClaimedRunRef = useRef(false)
+  // A run's end signal drained while a Stop was in flight: the Stop read only
+  // the runtime for it, so handleStop reads the saved transcript once it has
+  // given up ownership and the run is seen closed (settleRunEndedDuringStop).
+  const runEndedDuringStopRef = useRef(false)
   const reconcileExternalActivity = useCallback(async () => {
     // A retained surface from the other workspace world is layout state, not a
     // second chat runtime. Its visible twin owns fetch/stream reconciliation.
@@ -2437,6 +2456,14 @@ export default function ChatView({
         const target = externalSignalRef.current
         processedExternalSignalRef.current = target
         const delta = chatRunSignalDelta(previous, target)
+        // A Stop in flight ends this turn itself (handleStop). Until it
+        // settles, a detail read would still show the stopped run open (its
+        // runner closes it later) and bring the turn, and Stop, back.
+        if (handlingStopRef.current) {
+          if (delta.finished) runEndedDuringStopRef.current = true
+          await reconcileRuntimeState()
+          continue
+        }
         const locallyActive = (
           sendingRef.current
           || isStreamingRef.current
@@ -3890,8 +3917,6 @@ export default function ChatView({
         }
       } catch (err) {
         const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-        const modelSelectionBlocked = showPicker
-          && isModelSelectionRequiredFailure(err)
         const keepQueued = !directSteer && shouldKeepQueuedAfterSendFailure(err)
         let failedAttempt = null
         // A durable outbox intent is now the owner of this row. Do not put a
@@ -3917,16 +3942,12 @@ export default function ChatView({
           }
           if (!stagesFiles) keepFailedDraft(failedAttempt, err)
         }
-        const banner = modelSelectionBlocked ? null : sendFailureNotice(err, {
+        const banner = requestModelRecovery(err) ? null : sendFailureNotice(err, {
           online: getOnlineSnapshot(), onInternalNav: internalNav,
         })
         setSendFailure(banner)
         if (!stagesFiles && !keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
-        if (modelSelectionBlocked) {
-          setModelSelectionRequest(request => request + 1)
-        } else if (pendingQuestionBlocked) {
-          revealPendingQuestion()
-        }
+        if (pendingQuestionBlocked) revealPendingQuestion()
         return false
       } finally {
         if (stagesFiles) stagedSendRef.current = false
@@ -4107,8 +4128,6 @@ export default function ChatView({
       return true
     } catch (err) {
       const pendingQuestionBlocked = isPendingQuestionSendFailure(err)
-      const modelSelectionBlocked = showPicker
-        && isModelSelectionRequiredFailure(err)
       if (!pendingQuestionBlocked) {
         setSending(false)
         sendingRef.current = false
@@ -4147,15 +4166,12 @@ export default function ChatView({
           return next
         })
       }
-      const banner = modelSelectionBlocked ? null : sendFailureNotice(err, {
+      const banner = requestModelRecovery(err) ? null : sendFailureNotice(err, {
         online: getOnlineSnapshot(), onInternalNav: internalNav,
       })
       setSendFailure(banner)
       if (!keepQueued && isAmbiguousSendFailure(err)) settleAmbiguousFailure(failedAttempt)
-      if (modelSelectionBlocked) {
-        setModelSelectionRequest(request => request + 1)
-        onStreamEndRef.current?.({ continues: false })
-      } else if (pendingQuestionBlocked) {
+      if (pendingQuestionBlocked) {
         revealPendingQuestion()
       } else {
         onStreamEndRef.current?.({ continues: false })
@@ -4179,6 +4195,7 @@ export default function ChatView({
     // stale-closure trap for callers crossing a render boundary).
   }, [
     chatId,
+    requestModelRecovery,
     sendAfterSettingsSaved,
     localAnswerIntents,
     liveQuestionId,
@@ -4456,9 +4473,7 @@ export default function ChatView({
       sendingRef.current = wasSending
       setSending(wasSending)
       setServerRunningState(wasServerRunning)
-      if (showPicker && isModelSelectionRequiredFailure(err)) {
-        setModelSelectionRequest(request => request + 1)
-      }
+      requestModelRecovery(err)
       if (isQuestionStateChangedError(err)) {
         // The backend refused this answer because the durable transcript no
         // longer has that open question (for example Stop cancelled it, or a
@@ -4479,6 +4494,7 @@ export default function ChatView({
     }
   }, [
     streamSend,
+    requestModelRecovery,
     cancelQuestionSubmission,
     commitMessages,
     fetchMessages,
@@ -4686,6 +4702,7 @@ export default function ChatView({
       settings: chatInfo?.provider && settings.model
         ? {
           provider: chatInfo.provider,
+          installation: settings.model_installation,
           agentSettings: {
             model: settings.model,
             ...(settings.effort ? { effort: settings.effort } : {}),
@@ -5067,6 +5084,8 @@ export default function ChatView({
     // time; the guard clears in the finally.
     if (handlingStopRef.current) return
     handlingStopRef.current = true
+    runEndedDuringStopRef.current = false
+    let stopConfirmed = false
     const stoppedTurnOwner = streamTurnOwnerRef.current
     setStopInFlight(true)
     try {
@@ -5174,6 +5193,9 @@ export default function ChatView({
       promoteStreamToMessages()
       setSending(false)
       setServerRunningLocalState(false)
+      // Stop ended the run, whoever started it. Its end signal, if it came
+      // while the Stop ran, was left to this (reconcileExternalActivity).
+      externalClaimedRunRef.current = false
       retireStoppedStreamSnapshot(stoppedTurnOwner)
       // Stop has now been confirmed idle by server truth. Retire the durable
       // question barrier in both mounted state and the warm activation cache;
@@ -5198,10 +5220,29 @@ export default function ChatView({
       // the next render mirrors the state.
       sendingRef.current = false
       onStreamEnd?.({ continues: false })
+      stopConfirmed = true
     } finally {
       handlingStopRef.current = false
       setStopInFlight(false)
     }
+    if (stopConfirmed && runEndedDuringStopRef.current) await settleRunEndedDuringStop()
+  }
+
+  // A run's end signal came while a Stop ran, and the Stop read only the
+  // runtime for it. With the Stop's ownership given up (later signals take the
+  // normal path), read the run's state afresh, not from the Stop's last
+  // confirmation, which the close may have crossed: once the run is closed,
+  // take its saved reply. A run still closing announces its end again.
+  async function settleRunEndedDuringStop() {
+    runEndedDuringStopRef.current = false
+    try {
+      const res = await apiFetch(`${chatPath(chatId)}/runtime`, { timeoutMs: 5000 })
+      if (!res.ok || chatIdStaleRef.current) return
+      const runtime = await res.json()
+      if (runtime?.running === false && runtime?.run_status !== 'running') {
+        await fetchMessages({ force: true, authoritative: true })
+      }
+    } catch { /* the run's own close signal refreshes the transcript */ }
   }
 
   // Send with an empty composer while a Stop holds the queue: start the next
@@ -5230,7 +5271,7 @@ export default function ChatView({
       }
       adoptStartedQueueTurn(result)
     } catch (err) {
-      setSendFailure(queueSendFailureMessage(err))
+      if (!requestModelRecovery(err)) setSendFailure(queueSendFailureMessage(err))
       fetchMessages({ force: true, authoritative: true })
     } finally {
       sendQueueInFlightRef.current = false
@@ -6349,11 +6390,16 @@ export default function ChatView({
   })
   const progressGoal = currentProgressGoal(goalPresentation, { turnActive })
   const ownedHelpers = trayHelpers(backgroundHelpers, progressGoal)
-  // A resource or provider park is the idle chat's own hold; a running turn
-  // has already moved past it.
+  // A resource or model-capacity park is the idle chat's own hold; a running
+  // turn has already moved past it. A provider-limit park is not repeated
+  // here: its card in the transcript is the one place it lives (with the next
+  // retry time and its actions), and the off-screen nudge points back to it.
   const footResourcePause = turnActive
     ? null
-    : resourcePause || (modelCapacityPause || pendingLimitPark ? pendingResumeBlock : null)
+    : resourcePause || (modelCapacityPause ? pendingResumeBlock : null)
+  // While that card holds the chat, the waits it is blocking fold into one
+  // line under it instead of stacking their own bars above the composer.
+  const footFoldWaits = !turnActive && pendingLimitPark
   const buildPhaseRail = buildPhaseRailViewModel(buildPhases)
   // Goal ownership comes from authoritative runtime reconciliation, never
   // message text or a momentary browser transport signal.
@@ -7260,6 +7306,7 @@ export default function ChatView({
             helpers={ownedHelpers.rows}
             unlistedHelpers={ownedHelpers.unlistedHelpers}
             resourcePause={footResourcePause}
+            foldWaits={footFoldWaits}
             handoff={turnActive ? null : serverHandoff}
             chatId={chatId}
             onCancel={handleCancelWait}
@@ -7390,7 +7437,9 @@ export default function ChatView({
                 triggerIcon={icon}
                 providerUsage={providerUsage}
                 triggerAriaLabel={embedded ? 'Attach files' : ariaLabel}
-                chatInfo={showPicker ? chatInfo : null}
+                chatInfo={showPicker || canRecoverModel ? chatInfo : null}
+                showPicker={showPicker}
+                canHandoff={canCondense}
                 chatId={chatId}
                 chatReady={activationSettled && !provisionalNewChat}
                 onAttachClick={() => attachTriggerRef.current?.()}

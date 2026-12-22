@@ -8,7 +8,7 @@ import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import User from 'lucide-react/dist/esm/icons/user.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
-import { api, jsonOrThrow } from '../../api/client.js'
+import { api } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
@@ -19,7 +19,9 @@ import ProjectTypeIcon from './ProjectTypeIcon.jsx'
 import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
 import { entriesFromFolder, entriesFromZip, prepareImport, takeChosenFiles } from '../../lib/projectImportFiles.js'
 import { inviteHandle } from '../../lib/mobiusAccount.js'
+import { inviteToNewProject } from '../../lib/newProjectInvites.js'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import Button from '../ui/Button.jsx'
 import '../ui/Switch.css'
 import './ProjectCreateMenu.css'
 import './ProjectNewDialog.css'
@@ -141,25 +143,7 @@ export default function ProjectCreateMenu({
       const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
-      // Send every invitation at once so the wait is one delivery budget, not
-      // one per handle, and keep delivered and unconfirmed apart: a 202 means
-      // the other Möbius never confirmed it received the invitation.
-      const failed = []
-      const settled = await Promise.allSettled(pending.map(async handle => {
-        const result = await jsonOrThrow(await api.projects.sendHandleInvite({ project_id: project.id, handle, role: 'editor' }), 'Invitation failed:')
-        return { handle, delivery: result?.delivery === 'unconfirmed' ? 'unconfirmed' : 'delivered' }
-      }))
-      const invited = []
-      settled.forEach((outcome, index) => {
-        if (outcome.status === 'fulfilled') invited.push(outcome.value)
-        else failed.push({ handle: pending[index], message: outcome.reason?.message || 'Could not send.' })
-      })
-      let link = null
-      if (wantLink) {
-        try {
-          link = (await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null, role: 'editor' }), 'Invitation failed:')).join_url
-        } catch (cause) { failed.push({ handle: null, message: cause?.message || 'Could not create the link.' }) }
-      }
+      const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
       setSummary({ name: project.name, invited, failed, link })
     } catch (cause) {
       setError(cause?.message || 'Could not create that project.')
@@ -301,12 +285,12 @@ export default function ProjectCreateMenu({
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
         <div className="project-new__link">
           <input readOnly value={summary.link} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
-          <button type="button" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</button>
+          <Button size="lg" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</Button>
         </div>
       </>}
       {summary.failed.map((row, index) => <p key={index} className="project-new__failed">{row.handle ? `@${row.handle}: ` : ''}{row.message}</p>)}
       <small>You can manage people any time from People in the project’s settings.</small>
-      <div className="project-new__actions"><button type="button" className="project-new__primary" onClick={() => setOpen(false)}>Done</button></div>
+      <div className="project-new__actions"><Button size="lg" className="project-new__primary" onClick={() => setOpen(false)}>Done</Button></div>
     </div>
   ) : (
     <form className="project-new__form" onSubmit={createProject}>
@@ -374,11 +358,11 @@ export default function ProjectCreateMenu({
           {onImportFiles && <button type="button" disabled={busyKey != null} onClick={() => { setView('computer'); setError(''); setPicked(null); setProjectName('') }}><Upload width={14} height={14} aria-hidden="true" /> From your computer</button>}
           {onImportSource && <button type="button" disabled={busyKey != null} onClick={() => void openSources()}><Folder width={15} height={15} aria-hidden="true" /> Add existing work</button>}
         </div>
-        <button type="submit" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
+        <Button type="submit" size="lg" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
           {busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
             : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project'}
-        </button>
+        </Button>
       </div>
     </form>
   )

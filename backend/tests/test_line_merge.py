@@ -45,6 +45,16 @@ def test_changes_to_the_same_lines_clash(ours, theirs):
   assert merge_lines(B, theirs, ours) is None
 
 
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_a_new_line_cannot_be_fused_to_an_unterminated_edit(ending):
+  base = b"first" + ending
+  edited = b"changed"
+  appended = base + b"second" + ending
+  assert merge_lines(base, edited, appended) is None
+  assert merge_lines(base, appended, edited) is None
+  assert merge_lines(base, edited + ending, appended) == edited + ending + b"second" + ending
+
+
 def test_line_endings_are_kept_as_they_are():
   base = b"a\r\nb\r\nc\r\n"
   assert merge_lines(base, b"A\r\nb\r\nc\r\n", b"a\r\nb\r\nC\r\n") == b"A\r\nb\r\nC\r\n"

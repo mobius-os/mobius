@@ -16,6 +16,8 @@ venv/
 node_modules/
 frontend/.node_modules.borrow.*
 frontend/.node_modules.retired-*
+# CI's sharded frontend unit runs (frontend/scripts/test-lib-shard.mjs).
+frontend/coverage-shards/
 dist/
 .vite/
 .vite-cache/

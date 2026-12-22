@@ -255,10 +255,26 @@ test('question card css has no stale styling hook', () => {
     'expiration status styling should not come back')
   assert.match(css, /\.qcard__input:disabled,\s*\.qcard__input\[readonly\]\s*\{[\s\S]*?color:\s*var\(--muted\);[\s\S]*?-webkit-text-fill-color:\s*var\(--muted\);[\s\S]*?\}/,
     'a submitted custom answer should visibly gray out in every browser')
-  assert.match(css, /\.qcard__input\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*38px;[\s\S]*?font-size:\s*13px;[\s\S]*?field-sizing:\s*content;[\s\S]*?max-height:\s*180px;[\s\S]*?overflow-y:\s*auto;[\s\S]*?resize:\s*none;/,
+  assert.match(css, /\.qcard__input\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*38px;[\s\S]*?font-size:\s*13px;[\s\S]*?field-sizing:\s*content;[\s\S]*?max-height:\s*calc\(var\(--qcard-input-edge\) \* 2 \+ 1\.45em \* 8\);[\s\S]*?overflow-y:\s*auto;[\s\S]*?resize:\s*none;/,
     'the custom answer should expand inline to a bounded, internally scrollable height')
   assert.match(css, /\.qcard__submit-error\s*\{/,
     'a failed answer should keep its retry notice attached to the card')
+})
+
+test('a long custom answer scrolls in whole lines between steady margins', () => {
+  const panelCss = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
+  // Padding sits inside the scrolling area: once the reply overflows, the top
+  // margin scrolls away and clips a line against the divider. The margins are
+  // a transparent border instead, outside the scroll, and the cap is whole lines.
+  assert.match(css, /\.qcard__input\s*\{[\s\S]*?padding:\s*0 11px;[\s\S]*?border:\s*solid transparent;[\s\S]*?border-width:\s*var\(--qcard-input-edge\) 0;/)
+  assert.match(panelCss, /\.qcard\.owner-requests \.qcard__input \{[^}]*--qcard-input-edge:\s*11px;[^}]*max-height:\s*calc\(var\(--qcard-input-edge\) \* 2 \+ 1\.6em \* 7\);[^}]*padding:\s*0;[^}]*line-height:\s*1\.6;/)
+  assert.match(component, /function resizeCustomAnswer\(textarea\) \{[^}]*autoGrowTextarea\(textarea\)/,
+    'the measured fallback follows the stylesheet cap rather than a copied number')
+})
+
+test('a typed reply keeps its underline once sent', () => {
+  const panelCss = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
+  assert.match(panelCss, /\.qcard\.owner-requests \.qcard__composer:focus-within,\s*\.qcard\.owner-requests \.qcard__composer\.qcard__composer--active \{\s*box-shadow: inset 0 -2px 0 var\(--accent\);/)
 })
 
 test('multiple questions read as one compact decision panel', () => {

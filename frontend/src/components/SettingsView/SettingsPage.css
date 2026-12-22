@@ -17,7 +17,7 @@
   align-items: flex-end;
   justify-content: space-between;
   gap: 12px;
-  margin: 0 2px 10px;
+  margin: 0 0 10px;
 }
 .settings-group__heading { min-width: 0; }
 .settings-group__title {
@@ -58,12 +58,19 @@
 .settings-link:hover { text-decoration: underline; }
 
 /* ── Grouped list ─────────────────────────────────────────────────────── */
+/* --settings-list-fill is the one fill for a grouped list and the rows that
+   paint their own background inside it. Dark sits on the page colour: the 1px
+   border and row lines draw the box, so no second surface is stacked on the
+   black page. Light keeps the card surface, so the list still reads as a
+   raised card on the white page. */
 .settings-list {
+  --settings-list-fill: var(--surface);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
+  background: var(--settings-list-fill);
 }
+[data-theme="dark"] .settings-list { --settings-list-fill: var(--bg); }
 [data-theme="light"] .settings-list {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 1px 3px rgba(0, 0, 0, 0.04);
 }
@@ -118,6 +125,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   display: block;
 }
 .settings-item--top { align-items: flex-start; }
+/* A one-line row with a leading icon keeps the height of the two-line ones
+   (Keys, Shared folders): 66px on the phone; on desktop the 0.9 density step
+   turns 71px into the 64px those rows measure there. */
+.settings-item--icon-row { min-height: 66px; }
+@media (min-width: 1024px) { .settings-item--icon-row { min-height: 71px; } }
 
 .settings-item__icon {
   box-sizing: border-box;
@@ -357,9 +369,9 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   justify-items: start;
   gap: 10px;
   padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 40%, var(--border));
   border-radius: 10px;
-  background: color-mix(in srgb, var(--warning) 8%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 8%, transparent);
 }
 .settings-github__panel .settings-google__locked { margin-bottom: 12px; }
 .settings-github__panel a.settings__btn { gap: 6px; text-decoration: none; }
@@ -395,9 +407,11 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   color: var(--green-text, var(--green));
 }
 .settings-badge--warning {
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent);
   color: var(--warning-text, var(--warning));
 }
+/* The dot is a marker, so it takes the fill amber, not the darker label. */
+.settings-badge--warning::before { background: var(--warning-fill, var(--warning)); }
 .settings-badge--danger {
   background: color-mix(in srgb, var(--danger) 14%, transparent);
   color: var(--danger-text, var(--danger));
@@ -447,9 +461,24 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-/* Compact meter in a top-level row: label under a short bar. */
-.settings-meter--compact { width: 92px; }
-.settings-meter--compact .settings-meter__label { justify-content: flex-end; }
+/* Compact meter in a top-level row: under the row's text, a bar that grows
+   with the label to its right. */
+.settings-meter--compact { display: contents; }
+.settings-meter--compact .settings-meter__label { grid-column: 3; grid-row: 2; align-self: baseline; justify-self: end; gap: 4px; font-size: 13px; }
+.settings-meter--compact .settings-meter__value { color: inherit; font-size: inherit; font-weight: 600; }
+.settings-meter--danger.settings-meter--compact .settings-meter__value { color: var(--danger-text, var(--danger)); }
+.settings-meter--compact .settings-meter__track { grid-column: 2 / 4; grid-row: 3; margin-top: 10px; }
+/* A phone is too narrow to share the Background line with the figure without
+   cutting the model name, so there the figure sits under the Background line,
+   left-aligned with it, and the bar follows. Desktop keeps it on the right. */
+@container settings (max-width: 480px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
+}
+@media (max-width: 767.98px) {
+  .settings-meter--compact .settings-meter__label { grid-column: 2 / 4; grid-row: 3; justify-self: start; margin-top: 0; }
+  .settings-meter--compact .settings-meter__track { grid-row: 4; margin-top: 8px; }
+}
 
 /* A full usage window on a provider page: name and figure, bar, reset time. */
 .provider-usage__window { gap: 8px; }
@@ -467,6 +496,21 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
 }
 .provider-usage__window .settings-meter__track { height: 8px; }
 .provider-usage__msg { margin: 4px 0 0; }
+
+/* A native label makes the whole row activate its switch. */
+.settings-item--toggle { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+@media (pointer: coarse) {
+  .settings-item--toggle button[role="switch"] { position: relative; }
+  .settings-item--toggle button[role="switch"]::after {
+    content: "";
+    position: absolute;
+    width: 44px;
+    height: 44px;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+  }
+}
 
 /* ── Sub-page header ──────────────────────────────────────────────────── */
 .settings-subhead {
@@ -607,6 +651,25 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   .settings-item { padding: 12px 14px; }
   .settings-item-panel { padding: 4px 14px 14px; }
   .settings-group { margin-top: 26px; }
+  /* One phone rule for every action in Settings (the Updates card is the
+     model): the text keeps the full width and each button gets its own
+     full-width 44px line. No button sits squeezed beside text. */
+  .settings-item:has(> .settings__btn, > .settings-item__trail > .settings__btn) { flex-wrap: wrap; }
+  .settings-item:has(> .settings__btn, > .settings-item__trail > .settings__btn) > .settings-item__body { flex: 1 1 60%; }
+  .settings-item > .settings-item__trail:has(> .settings__btn) { flex: 1 1 100%; }
+  .settings-item > .settings__btn { flex: 1 1 100%; }
+  .settings-item > .settings-item__trail > .settings__btn { flex: 1 1 auto; }
+  .settings-item > .settings__btn,
+  .settings-item > .settings-item__trail > .settings__btn,
+  .settings-actions > .settings__btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-height: 44px;
+  }
+  .settings-actions { flex-direction: column; align-items: stretch; }
+  .settings-actions.settings-actions > .settings__btn { flex: none; width: 100%; }
   .settings-subhead { gap: 12px; margin-bottom: 22px; }
   .settings-subhead__mark { width: 36px; height: 36px; }
   .settings-subhead__title { font-size: 20px; }

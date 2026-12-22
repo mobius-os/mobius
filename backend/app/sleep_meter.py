@@ -122,7 +122,7 @@ class SleepMeter:
     current state."""
     data_dir = get_settings().data_dir
     if not self._recorded_loaded:
-      self._recorded = sleep_history.last_recorded_state(data_dir)
+      self._recorded = sleep_history.last_recorded_state(data_dir, now)
       self._recorded_loaded = True
     if verdict.state != self._recorded:
       record = sleep_history.transition_record(verdict, now)

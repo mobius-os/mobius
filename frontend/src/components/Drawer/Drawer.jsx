@@ -6,6 +6,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
+  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -54,7 +55,16 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
+  recentAt,
 } from './drawerInformationArchitecture.js'
+import {
+  recentsDateGroupContaining,
+  setRecentsGroupCollapsed,
+  useCollapsedRecentsGroups,
+  useGroupRecentsByDate,
+  useLocalDayStart,
+  withRecentsDateHeadings,
+} from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
@@ -63,6 +73,7 @@ import {
   drawerListMinHeight,
   drawerRowSpacerHeights,
   drawerRowWindow,
+  onDrawerRowHeightChange,
   drawerRowWindowForIndex,
   drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
@@ -237,7 +248,37 @@ export default function Drawer({
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
-  const listItems = showingArchived ? archivedItems : allRecents
+  // Recents may be grouped by date (a Settings choice, on by default). The
+  // headings are list entries of one row height, so windowing stays exact; a
+  // collapsed group's rows are left out of the list, not hidden in place.
+  // The local day is an input too, so the groups roll over at midnight even
+  // when no chat changes and the list keeps the same array.
+  const groupRecentsByDate = useGroupRecentsByDate()
+  const collapsedRecentsGroups = useCollapsedRecentsGroups()
+  const localDay = useLocalDayStart()
+  const groupedRecents = useMemo(() => (
+    groupRecentsByDate
+      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
+      : allRecents
+  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+
+  // Arriving at a chat opens its date group if that group was collapsed, so the
+  // active row is never hidden. It runs once per chat and group: collapsing the
+  // group again afterwards is the owner's choice and is kept.
+  const openedActiveGroupRef = useRef(null)
+  useEffect(() => {
+    if (!groupRecentsByDate || activeChatId == null) return
+    const chatId = String(activeChatId)
+    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
+      kind === 'chat' && String(item.id) === chatId
+    ), localDay)
+    if (!group) return
+    const arrival = `${chatId}:${group}`
+    if (openedActiveGroupRef.current === arrival) return
+    openedActiveGroupRef.current = arrival
+    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
+  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+  const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -322,6 +363,14 @@ export default function Drawer({
       sameDrawerRowWindow(current, next) ? current : next
     ))
   }, [listItems.length])
+
+  // A change of pointer type changes the row height: re-measure so the window
+  // and spacers follow it at once.
+  const [, setRowHeightTick] = useState(0)
+  useEffect(() => onDrawerRowHeightChange(() => {
+    setRowHeightTick(tick => tick + 1)
+    measureListWindow()
+  }), [measureListWindow])
 
   // Measure once before an opened drawer paints, then update the small row
   // window at most once per animation frame while it scrolls. The scroll path
@@ -1116,7 +1165,7 @@ export default function Drawer({
 
               {pinnedItems.length > 0 && (
                 <section className="drawer__section" aria-labelledby="drawer-pinned-label">
-                  <h2 id="drawer-pinned-label" className="drawer__label">
+                  <h2 id="drawer-pinned-label" className="drawer__label drawer__label--section">
                     <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
                     <span>Pinned</span>
                     <span className="drawer__section-count">{pinnedItems.length}</span>
@@ -1243,7 +1292,26 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => (
+                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
+                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
+                      <button
+                        type="button"
+                        className="drawer__date-toggle"
+                        aria-expanded={!item.collapsed}
+                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
+                      >
+                        <span className="drawer__date-toggle-text">
+                          {item.label}
+                          <ChevronDown
+                            className={`drawer__apps-card-chevron${item.collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+                            width={14}
+                            height={14}
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </button>
+                    </h3>
+                  ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}
@@ -1479,7 +1547,7 @@ const DrawerRow = memo(function DrawerRow({
   const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
-  const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
+  const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
   const waiting = kind === 'chat' && item.handoff?.kind === 'automatic'
   const recovery = kind === 'chat' && item.handoff?.kind === 'recovery'
   const onHold = kind === 'chat' && item.handoff?.kind === 'on_hold'
@@ -1844,8 +1912,8 @@ const DrawerRow = memo(function DrawerRow({
         )}
         <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
         {badgeLabel && (
-          // The app's own unread count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={`${badgeLabel} unread`}>
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
             {badgeLabel}
           </span>
         )}

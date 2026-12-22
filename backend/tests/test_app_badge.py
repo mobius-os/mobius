@@ -1,4 +1,4 @@
-"""Apps report their own unread count for the sidebar pill."""
+"""Apps report their own count (unread items or available updates) for the sidebar pill."""
 
 import asyncio
 import secrets
@@ -69,7 +69,9 @@ def test_app_sets_and_clears_its_badge_and_nudges_only_on_change(
     reply = client.put(f"/api/apps/{app.id}/badge", headers=service,
                        json={"count": 5})
     assert reply.status_code == 200, reply.text
-    assert reply.json() == {"count": 5, "revision": None, "applied": True}
+    assert reply.json() == {
+      "count": 5, "revision": None, "kind": "unread", "applied": True,
+    }
     assert _drain(events) == [nudge]
     # Re-reporting the same count is a no-op for live shells.
     assert client.put(f"/api/apps/{app.id}/badge", headers=service,
@@ -141,7 +143,7 @@ def test_stale_revisions_are_ignored_and_unrevisioned_reports_reset(
   # landed first. The late, older report must not resurrect the count.
   assert put({"count": 0, "revision": 11})["applied"] is True
   assert put({"count": 2, "revision": 10}) == {
-    "count": 0, "revision": 11, "applied": False,
+    "count": 0, "revision": 11, "kind": "unread", "applied": False,
   }
   # An equal revision is the same state, not a newer one.
   assert put({"count": 5, "revision": 11})["applied"] is False
@@ -152,7 +154,9 @@ def test_stale_revisions_are_ignored_and_unrevisioned_reports_reset(
   assert _badge(client, auth, app.id) == 0
   # An unrevisioned report always applies and resets the ordering: the
   # recovery for an app whose revisions restarted lower (a data restore).
-  assert put({"count": 4}) == {"count": 4, "revision": None, "applied": True}
+  assert put({"count": 4}) == {
+    "count": 4, "revision": None, "kind": "unread", "applied": True,
+  }
   assert put({"count": 1, "revision": 1})["applied"] is True
   assert _badge(client, auth, app.id) == 1
 
@@ -170,6 +174,72 @@ def test_wiping_app_data_forgets_its_badge(client, auth, db):
   assert client.put(f"/api/apps/{app.id}/badge", headers=service,
                     json={"count": 2, "revision": 3}).json()["applied"] is True
   assert _badge(client, auth, app.id) == 2
+
+
+def test_updates_kind_is_stored_and_served_with_the_count(client, auth, db):
+  app = _app(db, "badge-updates")
+  service = _service_auth(db, app)
+
+  def served():
+    row = next(a for a in client.get("/api/apps/", headers=auth).json()
+               if a["id"] == app.id)
+    one = client.get(f"/api/apps/{app.id}", headers=auth).json()
+    assert (one["badge_count"], one["badge_kind"]) == (
+      row["badge_count"], row["badge_kind"])
+    return row["badge_count"], row["badge_kind"]
+
+  assert served() == (0, "unread")
+  reply = client.put(f"/api/apps/{app.id}/badge", headers=service,
+                     json={"count": 3, "kind": "updates", "revision": 1})
+  assert reply.json() == {
+    "count": 3, "revision": 1, "kind": "updates", "applied": True,
+  }
+  assert served() == (3, "updates")
+  # A report without a kind means what it always meant: an unread count.
+  client.put(f"/api/apps/{app.id}/badge", headers=service, json={"count": 3})
+  assert served() == (3, "unread")
+
+
+def test_unknown_badge_kind_is_refused_rather_than_shown_as_unread(
+  client, auth, db,
+):
+  app = _app(db, "badge-kind-unknown")
+  service = _service_auth(db, app)
+  for kind in ("alerts", "Updates", None):
+    reply = client.put(f"/api/apps/{app.id}/badge", headers=service,
+                       json={"count": 1, "kind": kind})
+    assert reply.status_code == 422, kind
+  assert _badge(client, auth, app.id) == 0
+
+def test_stale_report_changes_neither_the_count_nor_its_kind(client, auth, db):
+  app = _app(db, "badge-kind-order")
+  service = _service_auth(db, app)
+  client.put(f"/api/apps/{app.id}/badge", headers=service,
+             json={"count": 2, "kind": "updates", "revision": 5})
+  stale = client.put(f"/api/apps/{app.id}/badge", headers=service,
+                     json={"count": 7, "revision": 4})
+  assert stale.json() == {
+    "count": 2, "revision": 5, "kind": "updates", "applied": False,
+  }
+
+
+def test_changing_only_the_kind_nudges_live_shells(client, auth, db):
+  # The sidebar announces the count by its kind, so a kind change alone must
+  # refresh it.
+  app = _app(db, "badge-kind-nudge")
+  service = _service_auth(db, app)
+  client.put(f"/api/apps/{app.id}/badge", headers=service, json={"count": 4})
+  bus = get_system_broadcast()
+  events = bus.subscribe()
+  try:
+    client.put(f"/api/apps/{app.id}/badge", headers=service,
+               json={"count": 4, "kind": "updates"})
+    assert _drain(events) == [{"type": "app_activity", "appId": str(app.id)}]
+    client.put(f"/api/apps/{app.id}/badge", headers=service,
+               json={"count": 4, "kind": "updates"})
+    assert _drain(events) == []
+  finally:
+    bus.unsubscribe(events)
 
 
 async def _report_while_lock_held(app_id, principal, count, revision, between):
@@ -219,9 +289,11 @@ async def test_change_detection_sees_a_write_that_landed_while_waiting(client, d
     # open sidebar keeps showing 5 while the database holds 0.
     answer = await _report_while_lock_held(
       app.id, _app_principal(db, app), 0, 3,
-      lambda other: app_badge.apply_report(other, app.id, 5, 2),
+      lambda other: app_badge.apply_report(other, app.id, 5, 2, "unread"),
     )
-    assert answer == {"count": 0, "revision": 3, "applied": True}
+    assert answer == {
+      "count": 0, "revision": 3, "kind": "unread", "applied": True,
+    }
     assert {"type": "app_activity", "appId": str(app.id)} in _drain(events)
   finally:
     bus.unsubscribe(events)

@@ -1,6 +1,7 @@
 """Accepted app services own policy; the platform owns their hard boundary."""
 
 import asyncio
+import functools
 import gc
 import json
 import logging
@@ -2340,17 +2341,25 @@ def test_number_classifier_matches_stdlib_for_fuzzed_tokens_and_every_split():
       ) == shape
 
 
+@functools.cache
 def _resource_corpus():
-  n = 40_000
+  # Each shape spans several 16 KiB scan chunks. Measured peak over estimate is
+  # the same at a quarter of the former 40,000 elements (fixed costs are a
+  # small part of either), and tracing that many fewer allocations is what
+  # made these the suite's slowest tests. Two-to-three-byte elements keep
+  # proportionally more, so no shape fits in one or two chunks; shared
+  # literals and UTF-32 keep their former size, which a tree undercount needs
+  # to show above the fixed costs.
+  n = 10_000
   return {
-    "small-ints": b"[" + b"0," * n + b"0]",
+    "small-ints": b"[" + b"0," * (n * 5 // 2) + b"0]",
     "large-ints": _compact([2 ** 62 + i for i in range(n)]),
     "long-int": _compact(int("9" * 4000)),
-    "floats": _compact([i + 0.5 for i in range(n // 4)]),
-    "float-render-expansion": b"[" + b"1e15," * (n // 4) + b"1e15]",
-    "literals": _compact([True, False, None] * (n // 3)),
-    "empty-lists": b"[" + b"[]," * n + b"[]]",
-    "empty-objects": b"[" + b"{}," * n + b"{}]",
+    "floats": _compact([i + 0.5 for i in range(n)]),
+    "float-render-expansion": b"[" + b"1e15," * n + b"1e15]",
+    "literals": _compact([True, False, None] * (4 * n // 3)),
+    "empty-lists": b"[" + b"[]," * (2 * n) + b"[]]",
+    "empty-objects": b"[" + b"{}," * (2 * n) + b"{}]",
     "one-member-objects": _compact([{"k": i} for i in range(n)]),
     "wide-object-distinct-keys": _compact({f"key{i}": i for i in range(n)}),
     "duplicate-keys": b"{" + b'"x":0,' * n + b'"x":0}',
@@ -2369,7 +2378,7 @@ def _resource_corpus():
     "utf-8-bom": b"\xef\xbb\xbf" + _compact({"items": ["QUJD" * 1000], "caption": "雪😀"}),
     "utf-16": _compact(["雪😀", "x"] * n, "utf-16"),
     "utf-16-le-no-bom": _compact(["雪😀", "x"] * n, "utf-16-le"),
-    "utf-32": _compact(["é", 1.5] * (n // 4), "utf-32"),
+    "utf-32": _compact(["é", 1.5] * n, "utf-32"),
     "base64-media-mixed-caption": _compact({"items": ["QUJD" * 250_000] * 2, "caption": "雪😀"}),
     "binary-with-unicode-metadata": _compact({
       "body_base64": "QUJD" * 250_000, "media_type": "image/gif", "headers": {"x-note": "雪😀"},
@@ -2431,6 +2440,7 @@ async def test_decode_estimates_cover_measured_allocation_peaks(shape):
         estimate = admission.request_cost if direction == "request" else admission.response_cost
         assert decode_peak <= estimate, direction
         if direction == "request":
+          tracemalloc.stop()  # retain() is charged below, not measured
           await admission.retain(value)
           retained = admission.request_cost
         else:
@@ -2933,12 +2943,23 @@ async def test_http_scope_cancellation_drains_auth_before_session_cleanup(
     assert finished.is_set() and closed.is_set()
 
 
-DENSE_RESPONSE_SERVICE = b'''import json, sys
+# The structural cap, the dense response and every memory bound on it are an
+# eighth of production's: 350,000 lists against 1 << 19 units scanned under
+# tracemalloc took about 20 s a test. The proportions hold: the response still
+# exceeds the cap by the same factor, materializing it still costs well over the
+# lower bound, and the scan that rejects it stays well under the upper one.
+DENSE_SCALE = 8
+DENSE_LISTS = 350_000 // DENSE_SCALE
+DENSE_RESPONSE_SERVICE = f'''import json, sys
 MOBIUS_PRELOAD = True
 if __name__ == "__main__":
   json.load(sys.stdin)
-  sys.stdout.write('{"body":[' + '[],' * 349_999 + '[]]}')
-'''
+  sys.stdout.write('{{"body":[' + '[],' * {DENSE_LISTS - 1} + '[]]}}')
+'''.encode()
+
+
+def _scale_dense_structure_cap(monkeypatch):
+  monkeypatch.setattr(app_services, "MAX_JSON_STRUCTURE", app_services.MAX_JSON_STRUCTURE // DENSE_SCALE)
 
 
 @pytest.mark.asyncio
@@ -2951,6 +2972,7 @@ async def test_dense_service_response_is_rejected_before_json_materialization(
   import tracemalloc
   from app import service_preload
 
+  _scale_dense_structure_cap(monkeypatch)
   app = _service_app(db, access="public", service_bytes=DENSE_RESPONSE_SERVICE, max_bytes=60 * 1024 * 1024)
   owner = db.query(models.Owner).first()
   service = app_services.service_contract(app, access="public")
@@ -2983,7 +3005,7 @@ async def test_dense_service_response_is_rejected_before_json_materialization(
     await service_preload.shutdown()
   assert caught.value.status_code == 502
   assert "structural resource limit" in caught.value.detail
-  assert peak < 8 * 1024 * 1024
+  assert peak < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
 
 
@@ -2992,6 +3014,7 @@ async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth,
   import tracemalloc
   from app import service_preload
 
+  _scale_dense_structure_cap(monkeypatch)
   app = _service_app(db, service_bytes=DENSE_RESPONSE_SERVICE, max_bytes=60 * 1024 * 1024)
   owner = db.query(models.Owner).first()
   monkeypatch.setattr(service_preload, "ready_host", lambda *_: None)
@@ -3004,7 +3027,7 @@ async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth,
   try:
     result = await app_services.invoke_service(app, owner, {"actor": {}}, lane="tools")
     before = tracemalloc.get_traced_memory()[1]
-    assert len(result[1]) == 350_000
+    assert len(result[1]) == DENSE_LISTS
   finally:
     tracemalloc.stop()
   del result
@@ -3017,8 +3040,8 @@ async def test_spawned_response_decode_peak_includes_stdout_allocation(db, auth,
   finally:
     tracemalloc.stop()
   assert caught.value.status_code == 502
-  assert before > 20 * 1024 * 1024
-  assert after < 8 * 1024 * 1024
+  assert before > 20 * 1024 * 1024 // DENSE_SCALE
+  assert after < 8 * 1024 * 1024 // DENSE_SCALE
   assert app_services._admitted_exchange_cost == 0
   print(f"Spawned response decode peak including stdout: before={before}, after={after} bytes")
 

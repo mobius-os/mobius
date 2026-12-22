@@ -96,6 +96,7 @@ test('settings + owner status queries persist by full key', () => {
   )
   assert.equal(shouldPersistQueryKey(['platform', 'status']), true)
   assert.equal(shouldPersistQueryKey(['platform', 'auto-update']), true)
+  assert.equal(shouldPersistQueryKey(['platform', 'version']), true)
 })
 
 test('Settings opens filled: usage, GitHub and the Möbius summary persist', () => {
