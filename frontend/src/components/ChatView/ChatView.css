@@ -3144,6 +3144,14 @@
   stroke-linejoin: round;
 }
 
+/* Send points right, along the line being written. The same SDK arrow turned
+   a quarter (the standalone `rotate` property, so the Stop hand-off's
+   `transform: scale()` still composes with it), keeping the icon set and the
+   first-load script unchanged. */
+.chat__action-glyph--send {
+  rotate: 90deg;
+}
+
 .chat__action-glyphs--send .chat__action-glyph--send,
 .chat__action-glyphs--steer .chat__action-glyph--steer {
   opacity: 1;
@@ -3169,17 +3177,28 @@
 }
 
 .chat__send {
-  background: var(--accent); /* CONTRACT: vivid opaque accent fill */
+  /* A compact 30px violet disc inside the unchanged 40px touch target: the
+     transparent border takes the difference and the fill stops at it. */
+  border-width: 5px;
+  padding: 0;
+  background-clip: padding-box;
+  background-color: var(--accent); /* CONTRACT: vivid opaque accent fill */
   color: var(--accent-fg);
 }
 
 .chat__send:hover:not(:disabled) {
-  background: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
+  background-color: var(--accent-hover); /* CONTRACT: vivid opaque accent on hover */
 }
 
 .chat__send:disabled {
-  background: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
+  background-color: var(--border); /* CONTRACT: used as a 1px separator stripe — border color repurposed as fill */
   cursor: not-allowed;
+}
+
+/* Forced colours draw a transparent border as a system-colour ring; keep it
+   the original hairline rather than a 5px band. */
+@media (forced-colors: active) {
+  .chat__send { border-width: 1px; }
 }
 
 /* Stop button — keep the 40px touch target, but remove the visible circular
