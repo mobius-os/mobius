@@ -1,4 +1,4 @@
-"""Settings' Version rows: the release channel, the code it runs, local changes.
+"""Settings' Version row: the release channel, the code it runs, local changes.
 
 One fetch-free answer to "what does this instance follow, and how does its
 code differ from it". ``platform_update.release_baseline`` names the release
@@ -40,6 +40,8 @@ class LocalChanges(TypedDict):
   tree_sha: str
   # Local commits (not merges); None when Git could not count them.
   commits: int | None
+  # Whether files differ from the commit: Return saves them as one change.
+  uncommitted: bool
   files: int
   insertions: int
   deletions: int
@@ -64,6 +66,8 @@ class VersionView(TypedDict):
   # (``no_comparison``), or the working tree could not be read
   # (``unreadable``).
   local_unavailable: Literal["no_comparison", "unreadable"] | None
+  # Saved sets of local changes Return kept (``platform_update.saved_change_sets``).
+  saved: int
 
 
 class VersionDiff(TypedDict):
@@ -122,6 +126,7 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
         comparison_sha=installed,
         tree_sha=snapshot.tree,
         commits=_count(repo, head, f"^{installed}", *official),
+        uncommitted=snapshot.tree != platform_update._commit_tree_oid(repo, head),
         files=changed["files"],
         insertions=changed["insertions"],
         deletions=changed["deletions"],
@@ -140,6 +145,7 @@ def version_view(repo: Path = platform_update.PLATFORM_REPO) -> VersionView:
     running=running,
     local=local,
     local_unavailable=unavailable,
+    saved=platform_update.saved_change_count(repo),
   )
 
 
