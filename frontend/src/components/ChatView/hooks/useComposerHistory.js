@@ -23,7 +23,7 @@ export const QUEUED_SAVE_NOTES = Object.freeze({
   waiting: 'Reconnect to save this edit. Your changes are kept here.',
   context_pending: 'This message includes app context. It can be edited after delivery is confirmed.',
   error: 'Couldn’t save this edit. Try again.',
-  attachment_error: 'Couldn’t add the attachments. They’re still here; try again or remove them.',
+  attachment_error: 'Couldn’t update the attachments. Check them, then try again.',
 })
 
 /**
@@ -33,8 +33,8 @@ export const QUEUED_SAVE_NOTES = Object.freeze({
  * @param {Array}  options.sentHistory  composerHistoryFromMessages() entries
  * @param {Array}  options.queuedMessages visible pending rows, in queue order
  * @param {(value: string) => void} options.showValue  puts text in the box
- * @param {(cid: string, text: string, chips?: Array) => Promise<string>} options.saveQueued
- *        the queue's save; resolves to 'saved', 'gone', 'confirming',
+ * @param {(cid: string, text: string, chips: Array) => Promise<string>} options.saveQueued
+ *        the queue's save, with every file the message should keep or gain; resolves to 'saved', 'gone', 'confirming',
  *        'waiting', 'context_pending', or 'error'
  * @param {{ set: (draft: string) => void, take: () => (string|null) }} [options.draftAside]
  *        the draft's durable owner: `set` keeps the set-aside draft as the
@@ -150,9 +150,7 @@ export default function useComposerHistory({
     commit({ ...browseRef.current, saving: true, note: null })
     let outcome = 'error'
     try {
-      outcome = chips.length
-        ? await saveQueuedRef.current?.(key, text.trim(), chips)
-        : await saveQueuedRef.current?.(key, text.trim())
+      outcome = await saveQueuedRef.current?.(key, text.trim(), chips)
     } catch {}
     const current = browseRef.current
     if (current.key !== key) {
@@ -180,6 +178,9 @@ export default function useComposerHistory({
    * Enter or the send button. Returns 'handled' when a queued message was
    * saved (or the save explained why not), otherwise 'send': the caller sends
    * the box as a new message, and the draft returns once that send clears it.
+   *
+   * `chips` is every file the open message shows: its own (`saved`) ones still
+   * on it, and any added in this edit.
    */
   const submit = useCallback((chips = []) => {
     const current = browseRef.current
@@ -188,11 +189,12 @@ export default function useComposerHistory({
     if (position.kind === 'queued' && position.entry) {
       if (current.saving || blocksAttachmentSubmission(chips)) return 'handled'
       const text = valueRef.current
-      if (!text.trim() && !chips.length && !position.entry.hasAttachments) {
+      if (!text.trim() && !chips.length) {
         commit({ ...current, note: QUEUED_SAVE_NOTES.empty })
         return 'handled'
       }
-      if (!chips.length && text.trim() === position.entry.text.trim()) {
+      const filesChanged = chips.length !== position.entry.fileCount || chips.some(chip => !chip.saved)
+      if (!filesChanged && text.trim() === position.entry.text.trim()) {
         apply(returnToComposerDraft(current))
         return 'handled'
       }

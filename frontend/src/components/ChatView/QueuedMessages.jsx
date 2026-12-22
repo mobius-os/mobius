@@ -2,15 +2,17 @@ import { useRef, useState } from 'react'
 import {
   ArrowRotateCw,
   ArrowUp,
-  ChevronDown,
+  ChevronRight,
   DoubleChevronRight,
   Paperclip,
   Pencil,
   X,
 } from '@openai/apps-sdk-ui/components/Icon'
+// The SDK set has no queue glyph.
+import ListEnd from 'lucide-react/dist/esm/icons/list-end.mjs'
 import { stripAugmentation } from './msgText.js'
 import { cidOf } from './messageIdentity.js'
-import { queuedHint } from './queuedHint.js'
+import { queuedHint, queuedHintMatters } from './queuedHint.js'
 import { queuedFilesLabel, queuedPreview } from './queuedPreview.js'
 import {
   pointerSelectionChangedWithin,
@@ -20,9 +22,11 @@ import {
 /**
  * Queued-messages tray rendered above the chat input.
  *
- * The header is tappable to collapse/expand the list of queued items.
- * When collapsed, the header still shows (so the user knows there are
- * pending messages) but the items below are hidden. Expanded by default.
+ * One ordinary queued message is a single slim row. Two or more, or one the
+ * owner must know more about (held, offline, rejected), get a header saying how many wait and
+ * why. The header is tappable to collapse/expand the list: collapsed, it still
+ * shows (so the user knows there are pending messages) but the items below are
+ * hidden. Expanded by default.
  *
  * Each queued message is itself a collapsible row showing a truncated
  * first line. Click the row to expand and see the full content. The pencil
@@ -32,9 +36,9 @@ import {
  * and stays shown even when the tray is collapsed. The X cancels (DELETE the
  * pending message on the backend).
  *
- * Visual model: a soft, slightly raised stack — distinct from the chat
- * transcript so it's clear these are "not yet sent" turns. Lives between
- * the chat list and the input form. Empty queue → nothing rendered.
+ * Visual model: one flat card of equal-height rows, sharing an inset, an icon
+ * column and bare trailing controls. Lives between the chat list and the input
+ * form. Empty queue → nothing rendered.
  */
 export default function QueuedMessages({
   items, onCancel, onEditInComposer, inComposerCid = null, inComposerSaving = false, onStopEditing,
@@ -50,10 +54,14 @@ export default function QueuedMessages({
 
   // The caption states the real reason these are waiting (see queuedHint).
   const rejectedCount = items.filter(msg => msg.recoveryAvailable).length
-  const hint = rejectedCount ? `${rejectedCount} ${rejectedCount === 1 ? 'needs' : 'need'} attention — kept here` : queuedHint({
+  const waiting = {
     turnActive, online, restarting, sharedGuest,
     held: items.filter(msg => msg.held).length, total: items.length,
-  })
+  }
+  const hint = rejectedCount
+    ? `${rejectedCount} ${rejectedCount === 1 ? 'needs' : 'need'} attention — kept here`
+    : queuedHint(waiting)
+  const single = items.length === 1 && !rejectedCount && !onSendHeld && !queuedHintMatters(waiting)
 
   // Stable key: the row's `cid` (client-minted, or a `legacy-<ts>`
   // derivation for pre-cid rows). cid is minted once at compose time and
@@ -87,15 +95,15 @@ export default function QueuedMessages({
   // A collapsed tray still shows the row open in the chat box: with no strip
   // above the box, that row and its Stop editing are the edit's only cue and
   // its only touch exit.
-  const shownItems = collapsed ? items.filter(msg => keyOf(msg) === inComposerCid) : items
+  const shownItems = collapsed && !single ? items.filter(msg => keyOf(msg) === inComposerCid) : items
 
   return (
     <div
-      className={`queued${shownItems.length ? '' : ' queued--collapsed'}`}
+      className={`queued${single ? ' queued--single' : ''}`}
       role="list"
       aria-label="Queued messages"
     >
-      <div className="queued__bar">
+      {!single && <div className="queued__bar">
       <div
         className="queued__hdr"
         role="button"
@@ -109,6 +117,7 @@ export default function QueuedMessages({
         aria-expanded={!collapsed}
         aria-controls={itemsId}
       >
+        <ListEnd className="queued__icon" width={14} height={14} aria-hidden="true" />
         <span className="queued__count">
           {items.length} queued
         </span>
@@ -118,12 +127,7 @@ export default function QueuedMessages({
         <span className="queued__hint">
           {hint}
         </span>
-        <ChevronDown
-          className={`queued__hdr-chevron${collapsed ? ' queued__hdr-chevron--collapsed' : ''}`}
-          width={10}
-          height={10}
-          aria-hidden="true"
-        />
+        <ChevronRight className="chat__panel-chevron queued__chevron" width={12} height={12} aria-hidden="true" />
       </div>
       {onSendHeld && (
         // A Stop held the queue and nothing runs: send it as one turn. The
@@ -139,7 +143,7 @@ export default function QueuedMessages({
           <ArrowUp width={16} height={16} aria-hidden="true" />
         </button>
       )}
-      </div>
+      </div>}
       {shownItems.length > 0 && (
         <div id={itemsId} className="queued__items">
           {shownItems.map(msg => {
@@ -182,14 +186,10 @@ export default function QueuedMessages({
                     ? (isExpanded ? 'Collapse message' : 'Expand message')
                     : undefined}
                 >
-                  {needsTruncation && (
-                    <ChevronDown
-                      className={`queued__chevron${isExpanded ? ' queued__chevron--open' : ''}`}
-                      width={10}
-                      height={10}
-                      aria-hidden="true"
-                    />
-                  )}
+                  {single && <>
+                    <ListEnd className="queued__icon" width={14} height={14} aria-hidden="true" />
+                    <span className="chat__sr-only">{hint}: </span>
+                  </>}
                   {(!filesOnly || rejected) && (
                     <span className="queued__text">
                       {isExpanded ? text : preview}
@@ -199,10 +199,21 @@ export default function QueuedMessages({
                     </span>
                   )}
                   {filesLabel && (
-                    <span className={`queued__files${filesOnly ? ' queued__files--only' : ''}`}>
+                    <span
+                      className={`queued__files${filesOnly ? ' queued__files--only' : ''}`}
+                      title={filesOnly ? undefined : filesLabel}
+                    >
                       <Paperclip width={14} height={14} aria-hidden="true" />
-                      <span className="queued__files-name">{filesLabel}</span>
+                      {filesOnly
+                        ? <span className="queued__files-name">{filesLabel}</span>
+                        : <>
+                          <span aria-hidden="true">{msg.attachments.length}</span>
+                          <span className="chat__sr-only">{filesLabel}</span>
+                        </>}
                     </span>
+                  )}
+                  {needsTruncation && (
+                    <ChevronRight className="chat__panel-chevron queued__chevron" width={12} height={12} aria-hidden="true" />
                   )}
                 </MessageSurface>
                 {rejected && (
@@ -220,10 +231,10 @@ export default function QueuedMessages({
                 {steerActive && !rejected && !inComposer && (
                   // Per-row fast-forward (owner ask, 2026-07-17): the same
                   // double-chevron as the composer's steer button, in the
-                  // queue action's compact neutral well — send exactly THIS
+                  // queue actions' shared hit area — send exactly THIS
                   // message into the running turn now. Order is send · edit ·
                   // cancel (owner ask, 2026-08-21).
-                  // Render it with the optimistic row so the action well and
+                  // Render it with the optimistic row so the action and
                   // cancel-X arrive together. An early tap waits for this
                   // row's queue write in ChatView before force-steering it.
                   // The row open in the chat box has none: it would send the

@@ -399,8 +399,7 @@ textarea:focus-visible {
   }
 
   /* Only these controls use a shadow instead of an outline for the ring. */
-  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back,
-      .queued__in-composer, .queued__action)[data-quiet-focus]:focus-visible {
+  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back)[data-quiet-focus]:focus-visible {
     box-shadow: none;
   }
 }
