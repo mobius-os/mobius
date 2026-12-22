@@ -100,9 +100,12 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     return () => cancelAnimationFrame(frame)
   }, [review, busy, platform, confirmRestart])
 
+  // The review covers the whole pane, the docked repair preview included, so
+  // that preview closes rather than staying reachable by keyboard beneath it.
   function openReview(intent = 'update') {
     update.clearError()
     setConfirmRestart(null)
+    setPreviewChatId(null)
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }

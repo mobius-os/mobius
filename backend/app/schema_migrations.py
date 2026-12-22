@@ -8510,6 +8510,8 @@ def _retire_saved_copy_sessions(eng) -> None:
       UPDATE chats SET branch_origin = json_set(branch_origin, '$.fork', NULL)
       WHERE json_type(branch_origin, '$.fork') = 'object' AND id IN ({copy_chats})
     """))
+
+
 def _add_agent_relay_ticket_tokens(eng) -> None:
   """A relay ticket counts the tokens its requests use against a budget
   (``agent_relay.TICKET_MAX_TOKENS``). Tickets from before it start at none
@@ -8524,6 +8526,29 @@ def _add_agent_relay_ticket_tokens(eng) -> None:
   with eng.begin() as conn:
     conn.execute(text(
       "ALTER TABLE agent_relay_tickets ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0"
+    ))
+
+
+def _record_credits_stable_installations(eng) -> None:
+  """Record, once, the installations that predate installation-scoped credits keys.
+
+  The stable release paid a local app's calls under its row number. A row
+  number can be reused after purge, so it alone cannot say which installation
+  paid. Only installations present at this upgrade are recorded; a fresh
+  install records none, and nothing installed later is ever added.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "apps" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS credits_stable_installations ("
+      "install_id VARCHAR(32) NOT NULL PRIMARY KEY, app_id INTEGER NOT NULL)"
+    ))
+    conn.execute(text(
+      "INSERT OR IGNORE INTO credits_stable_installations (install_id, app_id) "
+      "SELECT install_id, id FROM apps WHERE install_id IS NOT NULL"
     ))
 
 
@@ -8693,7 +8718,8 @@ _SCHEMA_MIGRATIONS = (
   ("0137_bound_remote_project_access", _bound_remote_project_access),
   ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
-  ("0141_agent_relay_ticket_tokens", _add_agent_relay_ticket_tokens),
+  ("0141_credits_stable_installations", _record_credits_stable_installations),
+  ("0142_agent_relay_ticket_tokens", _add_agent_relay_ticket_tokens),
 )
 
 

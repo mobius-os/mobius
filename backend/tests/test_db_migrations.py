@@ -2006,7 +2006,8 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0137_bound_remote_project_access",
     "0140_bind_agent_relay_grants_to_invites",
     "0139_retire_saved_copy_sessions",
-    "0141_agent_relay_ticket_tokens",
+    "0141_credits_stable_installations",
+    "0142_agent_relay_ticket_tokens",
   ]
   assert second == first
 
@@ -5443,3 +5444,17 @@ def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
       "ORDER BY ended_at DESC LIMIT 1"
     ), {"end": "2026-12-10"}).one()
   assert "ix_chat_runs_ended_at" in plan[-1]
+
+
+def test_credits_stable_installations_records_only_installations_present_at_upgrade(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'credits-stable.db'}")
+  migrations._record_credits_stable_installations(eng)  # no apps table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY, install_id VARCHAR(32))"))
+    conn.execute(text("INSERT INTO apps (id, install_id) VALUES (1, 'a1'), (2, NULL), (3, 'c3')"))
+  migrations._record_credits_stable_installations(eng)
+  migrations._record_credits_stable_installations(eng)  # idempotent retry
+  with eng.connect() as conn:
+    rows = conn.execute(text(
+      "SELECT install_id, app_id FROM credits_stable_installations ORDER BY app_id")).all()
+  assert [tuple(row) for row in rows] == [("a1", 1), ("c3", 3)]

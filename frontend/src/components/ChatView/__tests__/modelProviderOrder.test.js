@@ -225,6 +225,7 @@ test('the Möbius mark is its colour logo wherever provider marks appear', async
   // surface that shows it (Settings) never waits for the deferred chat picker.
   const registry = readFileSync(new URL('../providerRegistry.jsx', import.meta.url), 'utf8')
   assert.match(registry, /import '\.\/providerRegistry\.css'/)
-  const picker = readFileSync(new URL('../ChatSettingsPanel.css', import.meta.url), 'utf8')
-  assert.doesNotMatch(picker, /\.csp__mobius-logo/)
+  for (const deferred of ['../ChatSettingsPanel.css', '../../ui/AgentModelList.css']) {
+    assert.doesNotMatch(readFileSync(new URL(deferred, import.meta.url), 'utf8'), /\.csp__mobius-logo/, deferred)
+  }
 })
