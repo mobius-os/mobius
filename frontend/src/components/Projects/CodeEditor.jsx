@@ -70,7 +70,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
           opened: toEditorText(options.opened ?? start.value, lineBreak),
           host: editorRef.current.liveHost,
           onUp: text => { liveUpRef.current = true; callbacks.current.live?.onUp?.(fileText(text)) },
-          onPending: pending => callbacks.current.live?.onPending?.(pending),
+          onPending: (pending, base) => callbacks.current.live?.onPending?.(pending, base === null ? null : fileText(base)),
           onPeers: peers => {
             editorRef.current?.liveHost.showPeers(peers)
             callbacks.current.live?.onPeers?.(peers)

@@ -2,8 +2,9 @@
 // reload, a closed project, or a phone discarding the tab does not lose it.
 // Typing saves itself a moment after each pause (ProjectFinder); what is kept
 // here is only the text that has not reached the server: the last moment of
-// typing, and drafts whose save failed. A file being co-edited keeps its
-// typing on the server instead, so it has nothing to keep here.
+// typing, and drafts whose save failed. A co-edited file's typing is on the
+// server once confirmed, so only what is not confirmed yet is kept here, on
+// the confirmed text (which names no `revision`).
 //
 // Each draft is kept by its file source (`scope`: a project, a member's view
 // of one, an app's source) and path, with the text it was typed on

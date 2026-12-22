@@ -25,9 +25,11 @@ import {
 import { mergeText } from '../../lib/textMerge.js'
 import { saveStatus, saveTypedText, takeInNewerText, textRevision } from '../../lib/projectTextSave.js'
 import {
-  dropParked, forget, isUnsaved, leaveShown, moveBuffers, noBuffers, park, patchShown, settleCopy, show, unpark, unsavedText as unsavedTextOf,
+  dropParked, forget, isUnsaved, leaveShown, moveBuffers, noBuffers, park, patchShown, settleCopy, settlingAt, show, unpark,
+  unsavedText as unsavedTextOf,
 } from '../../lib/fileBuffers.js'
 import { heldTyping } from '../../lib/heldTyping.js'
+import { settlingTyping, startSettling } from '../../lib/settlingTyping.js'
 import { combineWithLatest, keptFileDraftPaths, reopenFileDraft, reopenKeptDraft } from '../../lib/projectFileDrafts.js'
 import useKeptFileDrafts from '../../hooks/useKeptFileDrafts.js'
 import { peerColor } from '../../lib/peerColor.js'
@@ -273,14 +275,18 @@ export default function ProjectFinder({
     openFileView()
   }, [expandTo, inProject, onOpenFile, openFileView])
 
-  // Inside a project a closed tab's kept edit goes with it.
+  // Inside a project a closed tab's kept edit goes with it, as the tab closes
+  // (which asked first): typing left without a tab since is nobody's to drop.
   const openFilesRef = useRef(openFiles)
   openFilesRef.current = openFiles
   const openFilesKey = openFiles ? openFiles.join('\n') : null
+  const tabsRef = useRef(new Set())
   useEffect(() => {
     if (openFilesKey == null) return
+    const before = tabsRef.current
     const open = new Set(openFilesKey ? openFilesKey.split('\n') : [])
-    changeBuffers(dropParked, path => !open.has(path))
+    tabsRef.current = open
+    changeBuffers(dropParked, path => before.has(path) && !open.has(path))
   }, [changeBuffers, openFilesKey])
 
   // A moved file or folder takes its open file and kept edits along, its
@@ -433,7 +439,7 @@ export default function ProjectFinder({
   const unsavedText = useMemo(
     () => (ownsBuffers ? unsavedTextOf({ shown, parked }) : {}),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ownsBuffers, parked, shown.path, shown.content, shown.baseline, shown.revision, shown.editing, shown.copied],
+    [ownsBuffers, parked, shown.path, shown.content, shown.baseline, shown.revision, shown.editing, shown.unconfirmed, shown.copied],
   )
   // Sends a save that is waiting for the typist's pause, now (autosave below).
   const pendingSaveRef = useRef(null)
@@ -495,21 +501,33 @@ export default function ProjectFinder({
   // A file left with typing not yet saved keeps it as a draft (shown again on
   // return) and saves it in the background like any other typing. The saved
   // change then shows in the changes list (and, for an app, as unpublished).
-  const saveDraftInBackground = useCallback((path, draft) => {
-    void persistText(path, draft.content, draft.baseline, draft.revision).then(() => {
+  // Resolves to whether it saved.
+  const saveDraftInBackground = useCallback((path, draft) => (
+    persistText(path, draft.content, draft.baseline, draft.revision).then(() => {
       if (buffersRef.current.parked[path] === draft) changeBuffers(dropParked, candidate => candidate === path)
       void queryClient.invalidateQueries({ queryKey: source.gitStatusKey() })
-    }).catch(() => { /* kept as a draft; showing the file again saves it again */ })
-  }, [changeBuffers, persistText, queryClient, source])
+      return true
+    }).catch(() => false /* kept as a draft; showing the file again saves it again */)
+  ), [changeBuffers, persistText, queryClient, source])
 
   // Co-editing (lib/liveDocument.js): while the open file's session is up,
-  // everyone's typing meets in one text on the server, which keeps it; the
-  // text is then never "unsaved" here, only briefly unconfirmed. Files that
-  // cannot be co-edited (a project nobody else works on, a large file) keep
-  // the ordinary save path.
+  // everyone's typing meets in one text on the server, which keeps it. Here
+  // it is unsaved only until the server confirms it (`unconfirmed`), and the
+  // session, not a save, sends it. Files that cannot be co-edited (a project
+  // nobody else works on, a large file) keep the ordinary save path.
   const liveUpRef = useRef(null)
   const liveOffRef = useRef(new Set())
-  const [livePending, setLivePending] = useState(false)
+  // Files whose session ended or is still sending, by path: { done, closed,
+  // wasUp }. `closed`: their editor let go of them, so it opens again only
+  // once this session is done (one session sends a file's typing at a time).
+  const settlingRef = useRef(new Map())
+  const [settled, setSettled] = useState(0)
+  const [, showSettled] = useState(0)
+  const closedRef = useRef(false)
+  useEffect(() => {
+    closedRef.current = false
+    return () => { closedRef.current = true }
+  }, [])
   // Who else has the shown file open (each person once).
   const [peers, setPeers] = useState([])
   const editorChanged = useCallback(text => {
@@ -525,6 +543,9 @@ export default function ProjectFinder({
   // base) and this editor's typing on top stays unsaved until that is in
   // the file. A clash on joining means the session held nothing (it says
   // so before its text).
+  // The editor may have let go of the file by then: for another file, which
+  // leaves the typing parked (`settling`), or by closing, which leaves it
+  // kept in the browser, where it stays unless it is delivered.
   const liveEnded = useCallback(async (path, handoff) => {
     if (liveUpRef.current === path) liveUpRef.current = null
     if (handoff.reason === 'unavailable' || handoff.reason === 'ended') liveOffRef.current.add(path)
@@ -533,20 +554,57 @@ export default function ProjectFinder({
       heldRef.current.hold(path, handoff.message)
       setNotSaved({ path, message: handoff.message, held: true })
     }
-    if (handoff.mounted) setLivePending(false)
     // The base is only what this editor's typing merges with; whether the
     // session still holds its typing is the session's to say (heldTyping.js).
+    const before = buffersRef.current.shown.content
     const baseRevision = await textRevision(handoff.base)
-    if (handoff.base === handoff.text && !handoff.mounted) return
-    if (handoff.mounted && buffersRef.current.shown.path === path) {
-      changeBuffers(patchShown, { content: handoff.text, baseline: handoff.base, revision: baseRevision })
+    const settling = settlingRef.current.get(path)
+    if (settling?.closed && !settling.wasUp) {
+      // Closed before it came up: the typing is still ordinary unsaved
+      // typing, saved as the file was left; the project closing saves it here.
+      const typing = closedRef.current && !buffersRef.current.shown.waits && unsavedTextOf(buffersRef.current)[path]
+      if (typing && !typing.waiting && await saveDraftInBackground(path, typing)) keptDrafts.discard(path)
       return
     }
-    if (!handoff.pending) return
-    const draft = { content: handoff.text, baseline: handoff.base, revision: baseRevision }
-    changeBuffers(park, path, draft)
-    saveDraftInBackground(path, draft)
-  }, [changeBuffers, saveDraftInBackground])
+    const draft = handoff.pending && handoff.base !== handoff.text
+      ? { content: handoff.text, baseline: handoff.base, revision: baseRevision }
+      : null
+    if (closedRef.current || buffersRef.current.sourceId !== source.id) {
+      if (!draft || await saveDraftInBackground(path, draft)) keptDrafts.discard(path)
+      return
+    }
+    const { shown } = buffersRef.current
+    if (shown.path === path) {
+      // Still on screen, perhaps no longer open for typing (Done): what was
+      // not delivered is unsaved typing again. (Typing in its sheet since is
+      // newer than the session's text.)
+      if (handoff.mounted || !isUnsaved(shown)) {
+        changeBuffers(patchShown, {
+          baseline: handoff.base, revision: baseRevision, unconfirmed: null,
+          // Typing entered since the hand-back is on top of it, and stays.
+          content: handoff.mounted && shown.content !== before ? shown.content : handoff.text,
+          ...(draft ? { editing: true } : {}),
+        })
+        return
+      }
+      changeBuffers(patchShown, { unconfirmed: null })
+    }
+    const at = settlingAt(buffersRef.current, path)
+    if (draft) {
+      changeBuffers(park, at ?? path, draft)
+      await saveDraftInBackground(at ?? path, draft)
+    } else if (at) changeBuffers(dropParked, candidate => candidate === at)
+  }, [changeBuffers, keptDrafts, saveDraftInBackground, source.id])
+  // From the moment the editor lets go of the file, or its session ends,
+  // until its typing is delivered or kept, the file waits to open.
+  const settleLive = useCallback((path, state) => {
+    if (!settlingRef.current.has(path)) settlingRef.current.set(path, { done: startSettling(source.id, path), ...state })
+  }, [source.id])
+  const settledLive = useCallback(path => {
+    settlingRef.current.get(path)?.done()
+    settlingRef.current.delete(path)
+    showSettled(count => count + 1)
+  }, [])
   // Typing waiting for a choice is not co-edited: the session would combine
   // it unasked.
   const liveDocument = !readOnly && !choiceWaits && source.documentUrl && loaded && !liveOffRef.current.has(selected)
@@ -560,23 +618,30 @@ export default function ProjectFinder({
           liveUpRef.current = selected
           heldRef.current.release(selected)
           if (buffersRef.current.shown.path !== selected) return
-          changeBuffers(patchShown, { content: text, baseline: text, card: null })
+          changeBuffers(patchShown, { content: text, baseline: text, card: null, unconfirmed: null })
           setNotSaved(null)
         },
-        onPending: pending => { if (liveUpRef.current === selected) setLivePending(pending) },
+        onPending: (pending, base) => {
+          if (liveUpRef.current === selected && buffersRef.current.shown.path === selected) {
+            changeBuffers(patchShown, { unconfirmed: pending ? base : null })
+          }
+        },
         onPeers: list => {
           if (selectedRef.current !== selected) return
           setPeers([...new Map(list.map(peer => [peer.actor, peer])).values()])
         },
         onDetach: () => {
+          settleLive(selected, { closed: true, wasUp: liveUpRef.current === selected })
           if (liveUpRef.current === selected) liveUpRef.current = null
-          setLivePending(false)
           setPeers([])
         },
-        onEnd: handoff => { void liveEnded(selected, handoff) },
+        onEnd: handoff => {
+          settleLive(selected)
+          void liveEnded(selected, handoff).finally(() => settledLive(selected))
+        },
       }
     : null
-  const unconfirmed = livePending && liveUpRef.current === selected
+  const unconfirmed = loaded && buffers.shown.unconfirmed !== null
   const shownNotSaved = notSaved?.path === selected && fileKind === 'text' ? notSaved : null
 
   const pendingEditRef = useRef(null)
@@ -646,6 +711,8 @@ export default function ProjectFinder({
     [fileKind, content],
   )
   const windowed = !!codeWindow?.windowed
+  // The editor waits while its last session here is still sending (above).
+  const typingOpen = editing && !windowed && !settlingRef.current.get(selected)?.closed
   const codeLike = selected && CODE_EXTS.has(extensionOf(selected))
   const htmlLike = selected && ['html', 'htm'].includes(extensionOf(selected))
   const markdownLike = selected && ['md', 'markdown'].includes(extensionOf(selected))
@@ -699,23 +766,37 @@ export default function ProjectFinder({
     // file was renamed with its typing: the text, its choice and what a copy
     // settled stay as they are.
     if (selected && shown.path === selected) {
-      if (readOnly && shown.editing && !isUnsaved(shown)) changeBuffers(patchShown, { editing: false })
+      if (readOnly && shown.editing && !isUnsaved(shown) && shown.unconfirmed === null) changeBuffers(patchShown, { editing: false })
       return undefined
     }
     // The file that was shown keeps its unsaved typing while another takes its
     // place (another tab, the tree, Back); showing it again restores it. A
     // closed tab's typing goes with the tab. Typing that waits for a choice
     // keeps waiting: a save now would combine it unasked, or write it over a
-    // file that is not text.
+    // file that is not text. Typing a co-editing session is still sending is
+    // left to it (`liveEnded`), even as the tab closes: nobody let that go.
     const parkedBefore = buffersRef.current.parked[shown.path]
-    changeBuffers(leaveShown, { keep: !openFilesRef.current || openFilesRef.current.includes(shown.path) })
+    changeBuffers(leaveShown, {
+      keep: shown.unconfirmed !== null || !openFilesRef.current || openFilesRef.current.includes(shown.path),
+    })
     const left = buffersRef.current.parked[shown.path]
-    if (left && left !== parkedBefore && !left.waiting) saveDraftInBackground(shown.path, left)
+    if (left && left !== parkedBefore && !left.waiting && !left.settling) void saveDraftInBackground(shown.path, left)
     if (!selected) {
       changeBuffers(show, { path: null })
       setFileKind('none'); setHighlighted(null)
       setPdfData(null); replaceObjectUrl(null); setFileError('')
       return undefined
+    }
+    // Its last typing is still on its way: the file opens once that is
+    // settled, with the typing if it could not be delivered. (Renamed since,
+    // the typing is parked here and its session still goes by the old name.)
+    const settling = settlingTyping(source.id, buffersRef.current.parked[selected]?.settling ?? selected)
+    if (settling) {
+      let waiting = true
+      setFileError('')
+      const spinner = setTimeout(() => { if (waiting) setFileLoading(true) }, SLOW_SCAN_DELAY_MS)
+      void settling.then(() => { if (waiting) setSettled(count => count + 1) })
+      return () => { waiting = false; clearTimeout(spinner); setFileLoading(false) }
     }
     if (buffersRef.current.parked[selected]) {
       changeBuffers(unpark, selected)
@@ -729,12 +810,15 @@ export default function ProjectFinder({
     // Typing kept from before comes back, unsaved, for a choice: on the
     // version it was typed on, beside a newer one, or beside what took the
     // file's place. Whether there was any.
-    const reopenKept = latest => {
+    const reopenKept = async latest => {
       const { kept, reopened } = reopenFileDraft(source.id, selected, latest) || {}
       if (!reopened) return false
+      const { content, baseline, changedElsewhere } = reopened
+      // Co-edited typing the server never confirmed names no revision.
+      const revision = reopened.revision ?? await textRevision(baseline)
+      if (!active) return true
       pendingEditRef.current = null
       keptDrafts.adopt(selected, kept)
-      const { content, baseline, revision, changedElsewhere } = reopened
       changeBuffers(show, { path: selected, content, baseline, revision, editing: true, card: changedElsewhere, waits: true })
       setFileKind('text')
       setPdfData(null); replaceObjectUrl(null)
@@ -749,7 +833,8 @@ export default function ProjectFinder({
       try {
         const res = await source.readFile(selected, { signal: controller.signal })
         if (!active) return
-        if (res.status === 404 && reopenKept({ missing: true })) return
+        if (res.status === 404 && await reopenKept({ missing: true })) return
+        if (!active) return
         if (res.status === 404 && selectedChangeRef.current?.status === 'deleted') {
           changeBuffers(show, { path: null })
           setFileKind('deleted')
@@ -761,19 +846,20 @@ export default function ProjectFinder({
           const data = await jsonOrThrow(res, 'File open failed:')
           if (!active) return
           const latest = { content: data.content, revision: data.revision || null }
-          if (reopenKept({ ...latest, held: data.held })) {
+          if (await reopenKept({ ...latest, held: data.held })) {
             // The typing may sit on what a co-editing session holds and the
             // file does not have yet: it saves, and combines, only once that
             // is written, which only the server says.
-            if (data.held) heldRef.current.hold(selected, data.held.message)
+            if (active && data.held) heldRef.current.hold(selected, data.held.message)
             return
           }
+          if (!active) return
           const edit = pendingEditRef.current === selected && !readOnly && !windowedCode(data.content, WINDOW_CHARS).windowed
           changeBuffers(show, { path: selected, baseline: data.content, ...latest, editing: edit })
           setFileKind('text')
           setPdfData(null); replaceObjectUrl(null)
         } else if (res.ok) {
-          if (reopenKept(null)) return
+          if (await reopenKept(null)) return
           const blob = await res.blob()
           if (!active) return
           const isPdf = blob.type === 'application/pdf' || selected.toLowerCase().endsWith('.pdf')
@@ -802,7 +888,7 @@ export default function ProjectFinder({
       }
     })()
     return () => { active = false; openingRef.current = null; controller.abort(); clearTimeout(spinner) }
-  }, [source, selected, replaceObjectUrl, readOnly, changeBuffers, saveDraftInBackground, keptDrafts])
+  }, [source, selected, replaceObjectUrl, readOnly, changeBuffers, saveDraftInBackground, keptDrafts, settled])
 
   // Reads the shown file again. `force` (Load latest, Discard) replaces any
   // typing with it. Resolves to whether the file shown is now that version.
@@ -829,7 +915,8 @@ export default function ProjectFinder({
       const data = await jsonOrThrow(res, 'File refresh failed:')
       if (selectedRef.current !== selectedAtStart) return
       // Co-edited: changes from elsewhere reach the editor through its session.
-      if (liveUpRef.current === selectedAtStart) return
+      // (Its editor closed, they do until the last of its typing is confirmed.)
+      if (liveUpRef.current === selectedAtStart || (!force && buffersRef.current.shown.unconfirmed !== null)) return
       const nextRevision = data.revision || null
       // The session says whether it still holds typing it has not written,
       // whatever this file's view: once it does not, typing on top saves as
@@ -880,7 +967,7 @@ export default function ProjectFinder({
         // While the file is still opening, that read decides what it opens with.
         path: openingRef.current === selectedAtStart ? null : selectedAtStart,
         content: data.content, baseline: data.content, revision: nextRevision, card: null, waits: false,
-        ...(force ? { editing: false } : {}),
+        ...(force ? { editing: false, unconfirmed: null } : {}),
       })
       setFileKind('text')
       setPdfData(null)
@@ -1753,7 +1840,7 @@ export default function ProjectFinder({
                         </table>
                       </div>
                     </div>
-                  ) : markdownLike && fileView === 'preview' && editing && !windowed ? (
+                  ) : markdownLike && fileView === 'preview' && typingOpen ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Markdown editor">
                         <span>Markdown</span>
@@ -1766,7 +1853,7 @@ export default function ProjectFinder({
                     </div>
                   ) : markdownLike && fileView === 'preview' ? (
                     <div className="project-markdown__scroll"><article className="project-markdown" dangerouslySetInnerHTML={{ __html: markdownPreview }} /></div>
-                  ) : htmlLike && fileView === 'preview' && editing && !windowed ? (
+                  ) : htmlLike && fileView === 'preview' && typingOpen ? (
                     <div className="project-finder__live-edit">
                       <section className="project-finder__live-code" aria-label="Source editor">
                         <span>Source</span>
@@ -1786,7 +1873,7 @@ export default function ProjectFinder({
                         ? <div className="project-document__empty" role="alert"><p>{htmlPreviewError}</p></div>
                         : <ProjectPreviewFrame projectId={projectId} sourcePath={selected} title={`${selected} preview`} srcDoc={htmlPreview} />}
                     </div>
-                  ) : editing && !windowed ? (
+                  ) : typingOpen ? (
                     <CodeEditor key={selected} ext={extensionOf(selected)} narrow={narrow} label={`Edit ${selected}`} value={content} onChange={editorChanged} onSave={() => void saveFile()} live={liveDocument} />
                   ) : (
                     <div className="project-finder__code">

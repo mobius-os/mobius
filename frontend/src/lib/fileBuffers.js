@@ -17,16 +17,23 @@
 //   waits     the typing saves only once a choice is made on the card. Apart
 //             from `card`: reading the file again changes what the card
 //             offers, and only a choice ends the wait.
+//   unconfirmed  while co-edited: the text the server has confirmed, when it
+//             has not confirmed all of `content` yet, or null. The session
+//             sends that typing, so no save does (`baseline` follows
+//             `content`), but until it is confirmed it is unsaved like any.
 //   copied    { content, waiting }: Keep as a new file saved exactly this
 //             text elsewhere, so nothing writes this file any more; typing
 //             added since stays unsaved, and waits for the choice it had
 // }
-// parked: { [path]: { content, baseline, revision, waiting } }, `waiting`
-// being the card its choice is on, or null.
+// parked: { [path]: { content, baseline, revision, waiting, settling } },
+// `waiting` being the card its choice is on, or null. `settling`: a co-editing
+// session is still sending this typing, for the file it names (the path it had
+// then), and says how that ended (ProjectFinder `liveEnded`); nothing else
+// saves it. Its revision is null: `baseline` is the session's text.
 
 import { isAtOrUnder, movedPath } from './projectFinderNav.js'
 
-const NOBODYS = { path: null, editing: false, card: null, waits: false, copied: null }
+const NOBODYS = { path: null, editing: false, card: null, waits: false, unconfirmed: null, copied: null }
 const BLANK = { ...NOBODYS, content: '', baseline: '', revision: null }
 
 export const noBuffers = sourceId => ({ sourceId, shown: BLANK, parked: {} })
@@ -37,12 +44,23 @@ export const isUnsaved = shown => shown.path !== null && shown.editing && shown.
 // Text a copy holds is the copy's; only typing added since is this file's.
 const isKept = shown => isUnsaved(shown) && shown.content !== shown.copied?.content
 
-/** Everything not saved yet, by file: { [path]: { content, baseline, revision } }. */
-export function unsavedText({ shown, parked }) {
-  if (!isKept(shown)) return parked
-  const { path, content, baseline, revision } = shown
-  return { ...parked, [path]: { content, baseline, revision } }
+// The shown file's typing that is not saved yet, or null.
+function shownDraft(shown) {
+  const { path, content, baseline, revision, unconfirmed } = shown
+  if (path !== null && unconfirmed !== null && unconfirmed !== content) {
+    return { content, baseline: unconfirmed, revision: null, settling: path }
+  }
+  return isKept(shown) ? { content, baseline, revision } : null
 }
+
+/** Everything not saved yet, by file: { [path]: { content, baseline, revision, settling } }. */
+export function unsavedText({ shown, parked }) {
+  const draft = shownDraft(shown)
+  return draft ? { ...parked, [shown.path]: draft } : parked
+}
+
+/** Where the typing the session of `path` is still sending is parked now, or null. */
+export const settlingAt = ({ parked }, path) => Object.keys(parked).find(at => parked[at].settling === path) ?? null
 
 /** Changes what the shown file's buffer says; whose it is stays. */
 export const patchShown = (state, fields) => ({ ...state, shown: { ...state.shown, ...fields } })
@@ -52,12 +70,12 @@ export function leaveShown(state, { keep = true } = {}) {
   const { shown } = state
   // Nobody's text has nothing to park; a card said of an image, say, still goes.
   if (shown.path === null) return shown.card ? patchShown(state, NOBODYS) : state
-  const { path, content, baseline, revision } = shown
+  const draft = keep ? shownDraft(shown) : null
   const waiting = (shown.waits ? shown.card : null) || shown.copied?.waiting || null
   return {
     ...state,
     shown: { ...shown, ...NOBODYS },
-    parked: keep && isKept(shown) ? { ...state.parked, [path]: { content, baseline, revision, waiting } } : state.parked,
+    parked: draft ? { ...state.parked, [shown.path]: { ...draft, waiting } } : state.parked,
   }
 }
 
@@ -92,13 +110,13 @@ export function forget(state, matches) {
 
 /** A file or folder moved: typing goes along. A shown file without any is read again at its new name. */
 export function moveBuffers(state, from, to) {
-  const { shown } = state
+  const moves = state.shown.path !== null && isAtOrUnder(state.shown.path, from)
+  const left = moves && !isUnsaved(state.shown) ? leaveShown(state) : state
   const moved = {
-    ...state,
-    parked: Object.fromEntries(Object.entries(state.parked).map(([path, draft]) => [movedPath(path, from, to), draft])),
+    ...left,
+    parked: Object.fromEntries(Object.entries(left.parked).map(([path, draft]) => [movedPath(path, from, to), draft])),
   }
-  if (shown.path === null || !isAtOrUnder(shown.path, from)) return moved
-  return isUnsaved(shown) ? patchShown(moved, { path: movedPath(shown.path, from, to) }) : leaveShown(moved)
+  return moves && moved.shown.path !== null ? patchShown(moved, { path: movedPath(moved.shown.path, from, to) }) : moved
 }
 
 /**

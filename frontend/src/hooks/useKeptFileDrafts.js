@@ -3,7 +3,9 @@ import { fileDraftKeeper } from '../lib/projectFileDrafts.js'
 import { reportUnsavedText } from '../lib/unsavedText.js'
 
 // Typing goes to storage after this pause; a file starting or ending its
-// unsaved typing goes at once.
+// unsaved typing goes at once. Typing a co-editing session is still sending
+// (`settling`) is usually confirmed well within the pause, so it only ever
+// waits for it (or for the page to be hidden or left).
 export const KEEP_TYPING_AFTER_MS = 1_000
 
 /**
@@ -32,7 +34,7 @@ export default function useKeptFileDrafts(scope, unsaved, onHidden) {
     reportUnsavedText(owner, Object.entries(unsaved).map(([path, draft]) => ({
       path, label: 'File', text: draft.content, writer: keeper.writer, adopted: keeper.adoptedKey(path),
     })))
-    const paths = Object.keys(unsaved).sort().join('\n')
+    const paths = Object.keys(unsaved).filter(path => !unsaved[path].settling).sort().join('\n')
     if (paths !== pathsRef.current) {
       pathsRef.current = paths
       keeper.flush()
