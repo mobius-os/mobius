@@ -589,7 +589,7 @@ def _ready_listing_files(license: str, **fields) -> list[dict[str, str]]:
     **fields,
   }
   return [
-    {"path": path, "content_base64": base64.b64encode(content).decode()}
+    {"path": path, "mode": "100644", "content_base64": base64.b64encode(content).decode()}
     for path, content in (
       ("mobius.json", json.dumps(manifest).encode()),
       ("index.jsx", b"export default function App() { return null }"),
@@ -680,18 +680,26 @@ class _SourceStarted(Exception):
   """The publish reached its first GitHub write."""
 
 
-def _payments_app(monkeypatch, answers: list, permissions=None, on_push=None):
+def _payments_app(
+  monkeypatch, answers: list, permissions=None, *, main=None, stop=True, events=None,
+):
   """Publish an app with payments; each payout check takes the next answer.
 
-  An answer of None is a check that failed. Returns the answers left, and the
-  Host's admission replies to queue (an exception is raised, else returned).
+  An answer of None is a check that failed. ``main`` is what GitHub already
+  has: None for no repository, "" for one without commits, else the message of
+  its latest commit. The first write raises ``_SourceStarted`` unless ``stop``
+  is false. ``events`` collects the payout checks and GitHub calls in order.
+  Returns the Host's admission replies to queue (an exception is raised, else
+  returned).
   """
   host: list = []
+  events = [] if events is None else events
 
   async def fake_broker(method, path, **_kwargs):
     if path == "/identity":
       return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
     assert (method, path) == ("GET", "/v1/community/payments")
+    events.append("payout check")
     answer = answers.pop(0)
     if answer is None:
       raise community.CommunityBrokerError(502, "central identity request failed")
@@ -706,13 +714,22 @@ def _payments_app(monkeypatch, answers: list, permissions=None, on_push=None):
     yield object()
 
   async def fake_github(_client, method, path, **_kwargs):
-    assert (method, path) == ("GET", "/user")
-    return {"id": 77, "login": "octo-owner"}, 200
-
-  async def push(*_args, **_kwargs):
-    if on_push is None:
-      raise _SourceStarted
-    return on_push()
+    events.append("read" if method == "GET" else "write")
+    repo = {"full_name": "octo-owner/pocket-list", "private": False, "owner": {"id": 77}}
+    if method != "GET":
+      if stop:
+        raise _SourceStarted
+      return repo if path == "/user/repos" else {
+        "sha": "c" * 40, "commit": {"sha": "d" * 40},
+      }, 201
+    if path == "/user":
+      return {"id": 77, "login": "octo-owner"}, 200
+    if path == "/repos/octo-owner/pocket-list":
+      return (None, 404) if main is None else (repo, 200)
+    if path.endswith("/git/ref/heads/main"):
+      return ({"object": {"sha": "c" * 40}}, 200) if main else (None, 404)
+    assert path.endswith("/commits/" + "c" * 40)
+    return {"commit": {"message": main}}, 200
 
   async def fake_prepare(body, key, *, local_app_id=""):
     return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
@@ -734,7 +751,6 @@ def _payments_app(monkeypatch, answers: list, permissions=None, on_push=None):
   )
   monkeypatch.setattr(community.github_app_source, "github_api_client", github_client)
   monkeypatch.setattr(community.github_app_source, "github_json", fake_github)
-  monkeypatch.setattr(community.github_app_source, "push_accepted_source", push)
   monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
   monkeypatch.setattr(community, "_request", fake_host)
   return host
@@ -805,13 +821,68 @@ async def test_a_publish_that_waited_its_turn_uses_the_payout_answer_of_that_mom
   assert raised.value.detail["code"] == "payouts_required"
 
 
+_MANAGED = github_app_source.repository_marker(
+  issuer="https://www.mobius.you", subject="user_owner",
+  repository="octo-owner/pocket-list", local_app_id="app:42:pocket-list",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main", [None, "", f"Previous release\n\n{_MANAGED}"])
+async def test_the_payout_check_is_the_last_thing_before_the_first_github_write(
+  monkeypatch, db, main,
+):
+  _local_app(db)
+  events: list = []
+  host = _payments_app(monkeypatch, [_CAN_BE_PAID], main=main, stop=False, events=events)
+  host[:] = [SimpleNamespace(status_code=201, headers={})]
+  await _publish_payments_app(db, "0001")
+  first_write = events.index("write")
+  assert events[first_write - 1] == "payout check"
+  assert events.count("payout check") == 1
+  assert "read" not in events[first_write:]
+
+  _payments_app(monkeypatch, [_NO_PAYOUTS], main=main, events=(refused := []))
+  community_publish._journal_path("app:42:pocket-list").unlink()
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0002")
+  assert raised.value.detail["code"] == "payouts_required"
+  assert "write" not in refused
+
+
+@pytest.mark.asyncio
+async def test_a_version_github_already_has_is_recovered_without_a_payout_check(
+  monkeypatch, db,
+):
+  """GitHub took the push, but its answer was lost before the journal was saved."""
+  _local_app(db)
+  release = github_app_source.release_marker(
+    repository_marker=_MANAGED, accepted_commit="a" * 40,
+  )
+  events: list = []
+  host = _payments_app(
+    monkeypatch, [], main=f"Publish\n\n{_MANAGED}\n{release}", events=events,
+  )
+  host[:] = [HTTPException(
+    409, {"code": "payouts_required", "message": "Set up payouts first."},
+  )]
+
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+
+  assert set(events) == {"read"}
+  # The Store's own answer, about source it knows is public.
+  assert raised.value.detail["publication"]["status"] == "listing_pending"
+  journal = community.read_publication_journal("app:42:pocket-list")
+  assert journal.source_commit_sha == "c" * 40
+
+
 @pytest.mark.asyncio
 async def test_a_payout_check_never_hides_source_that_is_already_public(monkeypatch, db):
   _local_app(db)
   # Only the first publish may ask: a second question would find no answer.
   host = _payments_app(
-    monkeypatch, [_CAN_BE_PAID],
-    on_push=lambda: SimpleNamespace(repository="octo-owner/pocket-list", commit_sha="c" * 40),
+    monkeypatch, [_CAN_BE_PAID], stop=False,
   )
   refused = HTTPException(409, {"code": "payouts_required", "message": "Set up payouts first."})
   host[:] = [refused, refused, SimpleNamespace(status_code=201, headers={})]
@@ -839,9 +910,8 @@ async def test_a_payout_check_never_hides_source_that_is_already_public(monkeypa
     (_CAN_BE_PAID, None, None),
     # Unknown shows as unknown, never as ready.
     (None, None, "payments_unchecked"),
-    # This very version is public already: only the Store's answer is missing.
-    (_NO_PAYOUTS, "a" * 40, None),
-    (None, "a" * 40, None),
+    # This very version is public already: opening it waits for no answer.
+    ("unasked", "a" * 40, None),
     (_NO_PAYOUTS, "b" * 40, "payouts_required"),
   ],
 )
@@ -849,7 +919,7 @@ async def test_publication_preview_says_why_an_app_with_payments_cannot_be_liste
   monkeypatch, db, answer, public_commit, code,
 ):
   _local_app(db)
-  _payments_app(monkeypatch, [answer])
+  _payments_app(monkeypatch, [] if answer == "unasked" else [answer])
   if public_commit is not None:
     community_publish.write_publication_journal(community.new_publication_journal(
       local_app_id="app:42:pocket-list", accepted_commit=public_commit,

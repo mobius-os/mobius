@@ -791,17 +791,20 @@ async def _publish_local_source(
 ) -> tuple[str, str]:
   """Publish one accepted source tree, or reuse its managed GitHub commit.
 
-  The caller holds the app's publication lock, and whether its creator can be
-  paid is asked here, last: an answer from before waiting for that lock may no
-  longer hold, and nothing takes the source back once it is public.
+  The caller holds the app's publication lock. Whether its creator can be paid
+  is asked right before the first GitHub write: an earlier answer may no longer
+  hold, and nothing takes the source back once it is public. A revision that is
+  already on GitHub is found first and needs no answer.
   """
-  async with github_app_source.github_api_client(token) as github:
-    user, _ = await github_app_source.github_json(github, "GET", "/user")
+  async def require_payable() -> None:
     refusal = await _payments_refusal(files)
     if refusal is not None:
       raise HTTPException(
         refusal.status_code, {"code": refusal.code, "message": refusal.detail},
       )
+
+  async with github_app_source.github_api_client(token) as github:
+    user, _ = await github_app_source.github_json(github, "GET", "/user")
     pushed = await github_app_source.push_accepted_source(
       github,
       user=user,
@@ -816,6 +819,7 @@ async def _publish_local_source(
       local_app_id=local_app_id,
       accepted_commit=accepted_commit,
       files=files,
+      before_first_write=require_payable,
     )
   return pushed.repository, pushed.commit_sha
 
@@ -849,13 +853,13 @@ async def preview_local_app_publication(
       # Without the Store's answer, the License item says what a new
       # listing needs; publishing asks again.
       listed = False
-    payments_refusal = await _payments_refusal(files)
-    if payments_refusal is not None:
+    payments_refusal = None
+    if takes_payments(files):
       # Source that is already public only waits for the Store, which gives
-      # its own answer when the owner retries the listing.
+      # its own answer when the owner retries the listing: nothing to ask.
       journal = read_publication_journal(_local_app_id(app))
-      if journal is not None and journal.accepted_commit == accepted_commit:
-        payments_refusal = None
+      if journal is None or journal.accepted_commit != accepted_commit:
+        payments_refusal = await _payments_refusal(files)
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(
