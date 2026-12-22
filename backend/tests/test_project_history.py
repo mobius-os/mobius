@@ -73,6 +73,20 @@ def test_a_version_names_what_changed_and_an_unchanged_project_gets_none(client,
   assert "-one" in diff["patch"] and "+three" in diff["patch"] and diff["status"] == "modified"
 
 
+def test_a_versions_diff_holds_the_whole_file_unless_it_is_large(client, auth, project, monkeypatch):
+  pid, root = project
+  lines = [f"line {number}" for number in range(100)]
+  (root / "a.txt").write_text("\n".join(lines))
+  project_history.record(pid, root, YOU)
+  (root / "a.txt").write_text("\n".join([*lines[:50], "new", *lines[50:]]))
+  version = project_history.record(pid, root, YOU)
+  whole = project_history.file_diff(pid, version, "a.txt")
+  assert whole["whole"] and " line 0\n" in whole["patch"] and " line 98\n" in whole["patch"]
+  monkeypatch.setattr(project_history, "WHOLE_FILE_MAX_BYTES", 100)
+  near = project_history.file_diff(pid, version, "a.txt")
+  assert not near["whole"] and "+new\n" in near["patch"] and " line 0\n" not in near["patch"]
+
+
 def test_versions_hold_no_credentials_and_leave_the_projects_own_git_alone(client, auth, project):
   pid, root = project
   subprocess.run(["git", "init", "-q", "-b", "work", str(root)], check=True)

@@ -54,6 +54,9 @@ QUIET_S = 60.0
 ENABLED = os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
 TITLE_MAX = 120
 PATCH_MAX_BYTES = 1024 * 1024
+# A change to a text file no larger than this is sent with the whole file
+# around it, so the page can open the unchanged lines too.
+WHOLE_FILE_MAX_BYTES = 256 * 1024
 FILES_LISTED = 200
 OWNER = "owner"
 _BRANCH = "refs/heads/main"
@@ -303,7 +306,8 @@ def _known(repo: Path, version: str | None) -> str:
 
 def file_diff(project_id: str, version: str, path: str) -> dict:
   """What a version did to one file, in the shape of the project's other
-  diffs (``project_git.project_file_diff``)."""
+  diffs (``project_git.project_file_diff``). ``whole`` says the patch holds
+  every line of the file, not only those near a change."""
   repo = repository(project_id)
   entry, = [_parse(part) for part in _git(
     repo, "log", "-z", "-n1", f"--format={_FORMAT}", "--raw", "--numstat", "--no-renames", "--root", "--no-abbrev",
@@ -312,14 +316,20 @@ def file_diff(project_id: str, version: str, path: str) -> dict:
   change = next((file for file in entry.files if file.path == path), None)
   if entry.id != version or change is None:
     raise NoSuchVersion(path)
-  patch = app_git._run(
-    repo, "diff-tree", "-p", "--no-commit-id", "--no-color", "--no-ext-diff", "--no-renames", "--root", version, "--",
-    path, env={"GIT_LITERAL_PATHSPECS": "1"}, text=False, read_only=True,
-  ).stdout
+  def patch_with(context: int) -> bytes:
+    return app_git._run(
+      repo, "diff-tree", "-p", f"-U{context}", "--no-commit-id", "--no-color", "--no-ext-diff", "--no-renames", "--root",
+      version, "--", path, env={"GIT_LITERAL_PATHSPECS": "1"}, text=False, read_only=True,
+    ).stdout
+
   binary = change.additions is None
+  patch = b"" if binary else patch_with(1_000_000)
+  whole = not binary and len(patch) <= WHOLE_FILE_MAX_BYTES
+  if not binary and not whole:
+    patch = patch_with(3)
   return {
     "available": True, "status": change.status, "binary": binary,
-    "patch": "" if binary else patch[:PATCH_MAX_BYTES].decode("utf-8", "replace"),
+    "patch": patch[:PATCH_MAX_BYTES].decode("utf-8", "replace"), "whole": whole,
     "additions": change.additions or 0, "deletions": change.deletions or 0, "changed_lines": [],
     "truncated": len(patch) > PATCH_MAX_BYTES,
   }

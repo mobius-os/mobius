@@ -1548,8 +1548,7 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 .project-split-diff__head span { padding: 0 12px; }
 .project-split-diff__head span + span { border-left: 1px solid var(--border-light); }
 .project-split-diff__hunk { min-width: 720px; }
-.project-split-diff__hunk-header, .project-split-diff__meta { padding: 2px 12px; color: var(--muted); background: var(--accent-dim); font-size: 12px; }
-.project-split-diff__meta { color: var(--muted); background: transparent; }
+.project-split-diff__meta { padding: 2px 12px; color: var(--muted); font-size: 12px; }
 .project-split-diff__row { display: grid; grid-template-columns: 46px minmax(0, 1fr) 46px minmax(0, 1fr); }
 .project-split-diff__num { padding: 0 8px; color: color-mix(in srgb, var(--muted) 60%, transparent); text-align: right; user-select: none; }
 .project-split-diff__num:nth-child(3) { border-left: 1px solid var(--border-light); }

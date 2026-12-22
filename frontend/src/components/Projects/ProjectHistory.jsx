@@ -1,15 +1,19 @@
 /* A private project's Changes: the versions Möbius saves by itself, each with
    who made it and Undo (ProjectVersionList, in the project's sidebar), and one
    of them opened as a tab, its files before and after (ProjectVersionView). */
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import FoldVertical from 'lucide-react/dist/esm/icons/fold-vertical.mjs'
 import Redo2 from 'lucide-react/dist/esm/icons/redo-2.mjs'
+import SquareArrowOutUpRight from 'lucide-react/dist/esm/icons/square-arrow-out-up-right.mjs'
 import Undo2 from 'lucide-react/dist/esm/icons/undo-2.mjs'
+import UnfoldVertical from 'lucide-react/dist/esm/icons/unfold-vertical.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
 import {
   clashText, fileCountLabel, listedVersions, projectHistoryKey, versionAuthor, versionDetail, versionTotals,
 } from '../../lib/projectHistory.js'
 import { formatRelativeTime } from '../../lib/relativeTime.js'
+import FileDiffList from '../DiffView/FileDiffList.jsx'
 import Spinner from '../ui/Spinner.jsx'
 import DiffLayoutSwitch, { useDiffLayout } from './DiffLayout.jsx'
 import { ChangeLineCounts, ProjectFileDiff } from './ProjectChangeDiff.jsx'
@@ -19,8 +23,10 @@ import './ProjectHistory.css'
 
 // Two columns of code need this much room; narrower reads inline.
 const SPLIT_WIDTH = 680
-// Files whose changes are drawn at once; the rest follow on request.
-const FILES_SHOWN = 10
+// A change of up to this many files opens with all of them read at once; a
+// larger one with its first.
+const FILES_OPEN = 8
+const STATUS_LETTER = { added: 'A', deleted: 'D', modified: 'M' }
 
 const savedAt = version => new Date(version.at * 1000).toISOString()
 
@@ -113,7 +119,9 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
   const [node, setNode] = useState(null)
   const narrow = !!useNarrowerThan(node, SPLIT_WIDTH)
   const [layout, setLayout] = useDiffLayout(narrow)
-  const [shown, setShown] = useState(FILES_SHOWN)
+  const [whole, setWhole] = useState(() => new Set())
+  const [foldable, setFoldable] = useState(() => new Set())
+  const [expansion, setExpansion] = useState(null)
   const query = useQuery({
     queryKey: [...projectHistoryKey(projectId), 'version', versionId],
     queryFn: async ({ signal }) => jsonOrThrow(await api.projects.version(projectId, versionId, { signal }), 'Change failed:'),
@@ -121,15 +129,19 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
     staleTime: 5_000,
   })
   const version = query.data
-  const sections = useRef(new Map())
+  // A version never changes, so its files keep their rows (and which are open).
+  const rows = useMemo(() => (version?.files || []).map(file => ({
+    path: file.path, literal: true, status: STATUS_LETTER[file.status], insertions: file.additions, deletions: file.deletions,
+  })), [version?.id, version?.files.length]) // eslint-disable-line react-hooks/exhaustive-deps
+  const few = rows.length > 0 && rows.length <= FILES_OPEN
+  useEffect(() => { if (few) setExpansion({ expanded: true }) }, [few])
   useEffect(() => {
-    const index = jump ? version?.files.findIndex(file => file.path === jump.path) ?? -1 : -1
-    if (index < 0) return undefined
-    setShown(count => Math.max(count, index + 1))
-    const frame = requestAnimationFrame(() => sections.current.get(jump.path)?.scrollIntoView({ block: 'start' }))
+    if (!jump || !node || !rows.length) return undefined
+    if (!few) setExpansion({ expanded: true })
+    const frame = requestAnimationFrame(() => [...node.querySelectorAll('[data-path]')].find(row => row.dataset.path === jump.path)?.scrollIntoView({ block: 'start' }))
     return () => cancelAnimationFrame(frame)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jump?.key, !!version])
+  }, [jump?.key, !!node, rows.length])
 
   if (!version) {
     return <div ref={setNode} className="project-document__empty" role={query.isError ? 'alert' : 'status'}>
@@ -140,7 +152,32 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
   const Icon = undone ? Redo2 : Undo2
   const label = undone ? 'Put back' : 'Undo'
   const refused = undo.refused?.id === version.id ? undo.refused : null
-  const hidden = version.file_count - Math.min(shown, version.files.length)
+  const hidden = version.file_count - version.files.length
+  const expanded = expansion?.expanded === true
+  const toggleWhole = path => setWhole(current => {
+    const next = new Set(current)
+    if (!next.delete(path)) next.add(path)
+    return next
+  })
+  const noteFoldable = (path, folds) => setFoldable(current => {
+    if (current.has(path) === folds) return current
+    const next = new Set(current)
+    if (folds) next.add(path)
+    else next.delete(path)
+    return next
+  })
+  const actions = ({ path, status }, open) => (
+    <span className="project-version__file-actions">
+      {open && foldable.has(path) && (
+        <button type="button" aria-pressed={whole.has(path)} aria-label={`${whole.has(path) ? 'Show only what changed' : 'Show the whole file'}: ${path}`} title={whole.has(path) ? 'Show only what changed' : 'Show the whole file'} onClick={() => toggleWhole(path)}>
+          {whole.has(path) ? <FoldVertical size={15} aria-hidden="true" /> : <UnfoldVertical size={15} aria-hidden="true" />}
+        </button>
+      )}
+      {status !== 'D' && (
+        <button type="button" aria-label={`Open ${path}`} title="Open this file" onClick={() => onOpenFile(path)}><SquareArrowOutUpRight size={15} aria-hidden="true" /></button>
+      )}
+    </span>
+  )
   return (
     <section ref={setNode} className={`project-version${undone ? ' project-version--undone' : ''}`} aria-label={version.title}>
       <header className="project-finder__pane-head">
@@ -149,6 +186,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
           <span>{undone ? 'Undone' : version.first ? '' : `${versionAuthor(version)} · `}{undone ? ' · ' : ''}{fileCountLabel(version.file_count)} · {formatRelativeTime(savedAt(version))}</span>
         </div>
         {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
+        {rows.length > 1 && <button type="button" className="project-version__expand" onClick={() => setExpansion({ expanded: !expanded })}>{expanded ? 'Collapse all' : 'Expand all'}</button>}
         <DiffLayoutSwitch layout={layout} onLayout={setLayout} iconOnly />
         {!version.first && (
           <div className="project-finder__pane-actions">
@@ -165,42 +203,25 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
             <button type="button" onClick={undo.dismiss}>OK</button>
           </div>
         )}
-        {version.files.slice(0, shown).map((file, index) => (
-          <VersionFile
-            key={file.path}
-            projectId={projectId}
-            version={version}
-            file={file}
-            layout={layout}
-            labels={index === 0 ? ['Before', 'After'] : null}
-            sectionRef={element => { if (element) sections.current.set(file.path, element); else sections.current.delete(file.path) }}
-            onOpenFile={onOpenFile}
-          />
-        ))}
-        {shown < version.files.length
-          ? <button type="button" className="project-versions__more" onClick={() => setShown(count => count + FILES_SHOWN)}>Show more files ({hidden})</button>
-          : hidden > 0 && <p className="project-finder__hint">{hidden} more files changed.</p>}
+        <FileDiffList
+          summaryOverrides={rows}
+          expansionCommand={expansion}
+          initiallyOpenFirst
+          renderActions={actions}
+          renderPanel={({ path }) => <VersionFile projectId={projectId} versionId={version.id} path={path} layout={layout} showAll={whole.has(path)} onFoldable={folds => noteFoldable(path, folds)} />}
+        />
+        {hidden > 0 && <p className="project-finder__hint">{hidden} more files changed.</p>}
       </div>
     </section>
   )
 }
 
-const FILE_STATE = { added: 'New file', deleted: 'Deleted' }
-
-function VersionFile({ projectId, version, file, layout, labels, sectionRef, onOpenFile }) {
+function VersionFile({ projectId, versionId, path, layout, showAll, onFoldable }) {
   // A version never changes, so neither does what it did to a file.
   const diff = useQuery({
-    queryKey: ['projects', 'version-diff', String(projectId), version.id, file.path],
-    queryFn: async ({ signal }) => jsonOrThrow(await api.projects.versionDiff(projectId, version.id, file.path, { signal }), 'Change failed:'),
+    queryKey: ['projects', 'version-diff', String(projectId), versionId, path],
+    queryFn: async ({ signal }) => jsonOrThrow(await api.projects.versionDiff(projectId, versionId, path, { signal }), 'Change failed:'),
     staleTime: Infinity,
   })
-  return (
-    <section ref={sectionRef} className="project-version__file" aria-label={file.path}>
-      <header>
-        {file.status === 'deleted' ? <span className="project-version__path">{file.path}</span> : <button type="button" className="project-version__path" title={`Open ${file.path}`} onClick={() => onOpenFile(file.path)}>{file.path}</button>}
-        {FILE_STATE[file.status] && !version.first && <span>{FILE_STATE[file.status]}</span>}
-      </header>
-      <ProjectFileDiff query={diff} changed layout={layout} labels={labels} />
-    </section>
-  )
+  return <ProjectFileDiff query={diff} changed layout={layout} labels={null} showAll={showAll} onFoldable={onFoldable} />
 }

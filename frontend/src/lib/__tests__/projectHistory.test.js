@@ -74,8 +74,12 @@ test('a refused undo names what stands in the way, beside its change', () => {
   assert.match(view({ id: 'a', text: 'Later work is there.' }), /role="alert"><p>Later work is there.</)
   const markup = view({ id: 'b', text: 'Later work is there.' })
   assert.doesNotMatch(markup, /Later work is there/)
-  assert.match(markup, />Before<\/span><span>After</)
-  assert.match(markup, /order.html<\/button><span>New file</)
+  // The files are the shared change viewer's cards, the first one open.
+  assert.match(markup, /class="file-diff-list"/)
+  assert.match(markup, /aria-expanded="true"[^]*?basename">index.html</)
+  assert.match(markup, /file-diff-list__kind">new</)
+  assert.match(markup, /aria-label="Open index.html"/)
+  assert.doesNotMatch(markup, /@@/)
 })
 
 test('saved versions replace turning history on; a repository of its own adds what is not committed', () => {

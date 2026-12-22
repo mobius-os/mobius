@@ -172,33 +172,37 @@ export function filePreviewState(row, truncated, truncatedTail) {
   return 'empty'
 }
 
-function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle }) {
+function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle, renderPanel, renderActions }) {
   const kind = row.file?.binary
     ? 'bin'
     : KIND_LABELS[String(row.status || '').charAt(0).toUpperCase()]
   const previewState = filePreviewState(row, truncated, truncatedTail)
+  const actions = renderActions?.(row, open)
+  const toggle = (
+    <button
+      type="button"
+      className="file-diff-list__row"
+      aria-expanded={open}
+      aria-controls={open ? panelId : undefined}
+      onClick={onToggle}
+    >
+      <span className="file-diff-list__caret" aria-hidden="true" />
+      <FilePath path={row.path} />
+      <span className="file-diff-list__meta">
+        {kind ? <span className="file-diff-list__kind">{kind}</span> : null}
+        {row.file?.binary ? null : (
+          <FileStat insertions={row.insertions} deletions={row.deletions} />
+        )}
+      </span>
+    </button>
+  )
 
   return (
-    <li className="file-diff-list__item">
-      <button
-        type="button"
-        className="file-diff-list__row"
-        aria-expanded={open}
-        aria-controls={open ? panelId : undefined}
-        onClick={onToggle}
-      >
-        <span className="file-diff-list__caret" aria-hidden="true" />
-        <FilePath path={row.path} />
-        <span className="file-diff-list__meta">
-          {kind ? <span className="file-diff-list__kind">{kind}</span> : null}
-          {row.file?.binary ? null : (
-            <FileStat insertions={row.insertions} deletions={row.deletions} />
-          )}
-        </span>
-      </button>
+    <li className="file-diff-list__item" data-path={row.path}>
+      {actions ? <div className="file-diff-list__head">{toggle}{actions}</div> : toggle}
       {open ? (
         <div className="file-diff-list__panel" id={panelId}>
-          {previewState === 'truncated' ? (
+          {renderPanel ? renderPanel(row) : previewState === 'truncated' ? (
             <p className="file-diff-list__message">
               Diff not shown — this update is large; the full change still applies.
             </p>
@@ -226,6 +230,8 @@ function FileRow({ row, open, panelId, truncated, truncatedTail, onToggle }) {
  * Render parsed files with optional ordered per-path summary overrides.
  * Overrides supply authoritative counts and can represent files omitted from a
  * truncated diff; apps with only diff text can pass `files` alone.
+ * `renderPanel(row)` draws an open file itself (one read only when opened, say)
+ * and `renderActions(row, open)` puts buttons at the end of its row.
  */
 export default function FileDiffList({
   files,
@@ -233,6 +239,8 @@ export default function FileDiffList({
   diffTruncated = false,
   expansionCommand = null,
   initiallyOpenFirst = false,
+  renderPanel = null,
+  renderActions = null,
 }) {
   const parsedFiles = useMemo(() => (Array.isArray(files) ? files : []), [files])
   const rows = useMemo(
@@ -283,6 +291,8 @@ export default function FileDiffList({
               truncated={diffTruncated}
               truncatedTail={diffTruncated && row.file === lastParsedFile}
               onToggle={() => toggleFile(row.key)}
+              renderPanel={renderPanel}
+              renderActions={renderActions}
             />
           )
         })}
