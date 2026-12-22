@@ -3412,6 +3412,11 @@ async def apply_project_changeset(
       "message": "Send the version this change was made from, then send the changeset again.",
       "path": exc.path, "opened_revision": exc.revision,
     }) from None
+  except project_mutations.PathReused as exc:
+    raise HTTPException(status_code=409, detail={
+      "code": "path_reused", "path": exc.path,
+      "message": f"{exc.path} is used by more than one change in this changeset. Nothing was changed.",
+    }) from None
   except project_mutations.MoveBlocked as exc:
     raise HTTPException(status_code=409, detail={
       "code": "move_blocked", "message": f"{exc.path} already exists. Nothing was changed.", "path": exc.path,

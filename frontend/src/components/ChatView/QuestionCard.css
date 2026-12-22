@@ -372,8 +372,16 @@
   width: 100%;
   min-width: 0;
   min-height: 38px;
-  padding: 10px 11px;
-  border: 0;
+  /* The space above and below the text is a transparent border, not
+     padding: borders sit outside the scrolling area, so a reply taller than
+     the cap scrolls in whole lines between steady margins. As padding, the
+     top margin scrolled away (clipping the first visible line against the
+     divider) while the caret's line rested inside the bottom one. Taps on
+     it still land in the field. */
+  --qcard-input-edge: 10px;
+  padding: 0 11px;
+  border: solid transparent;
+  border-width: var(--qcard-input-edge) 0;
   border-radius: inherit;
   background: transparent;
   color: var(--text);
@@ -388,7 +396,8 @@
   /* Grow with the answer while the chat scroll owner keeps the surrounding
      reading position anchored. Older browsers use the measured JSX fallback. */
   field-sizing: content;
-  max-height: 180px;
+  /* Whole lines, so the scrolled view never shows a partial one at rest. */
+  max-height: calc(var(--qcard-input-edge) * 2 + 1.45em * 8);
   overflow-y: auto;
   overscroll-behavior-y: auto;
   resize: none;
