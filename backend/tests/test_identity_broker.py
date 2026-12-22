@@ -2633,3 +2633,89 @@ def test_broker_forwards_the_revision_a_share_delete_names(broker):
     server.server_close()
     thread.join(timeout=2)
     shutil.rmtree(socket_dir, ignore_errors=True)
+
+
+def _link_broker(broker) -> None:
+  """Give the broker a saved link, as an earlier enrollment left it."""
+  state = {
+    "issuer": broker_module.IDENTITY_BASE_URL,
+    "subject": "user_example",
+    "instance_id": broker.instance_id,
+    "key_thumbprint": broker.thumbprint(),
+    "key_generation": 1,
+  }
+  broker_module._atomic_root_write(
+    broker_module.STATE_PATH, json.dumps(state).encode(),
+  )
+  broker.state = state
+
+
+def _launcher_answers(broker, handler) -> None:
+  broker.client.close()
+  broker.client = httpx.Client(transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("gateway_direct", [False, True])
+def test_a_link_the_launcher_ended_is_forgotten_so_sign_in_can_enroll_again(
+  broker, gateway_direct,
+):
+  _link_broker(broker)
+  broker.gateway_direct = gateway_direct
+  broker_module._atomic_root_write(broker_module.OAUTH_STATE_PATH, b"{}")
+  key_before = broker_module.KEY_PATH.read_bytes()
+
+  def handler(request: httpx.Request):
+    if request.url.path == "/identity/capabilities":
+      return httpx.Response(401, json={"error": "identity_link_revoked"})
+    return httpx.Response(401, json={"error": {"code": "identity_link_unavailable"}})
+
+  _launcher_answers(broker, handler)
+  with pytest.raises(httpx.HTTPStatusError):
+    _read_models(broker)
+
+  assert broker.identity()["linked"] is False
+  assert not broker_module.STATE_PATH.exists()
+  # A sign-in already under way, and this server's own identity, survive.
+  assert broker_module.OAUTH_STATE_PATH.exists()
+  assert broker_module.KEY_PATH.read_bytes() == key_before
+  restarted = broker_module.Broker()
+  try:
+    assert restarted.identity()["linked"] is False
+    assert restarted.instance_id == broker.instance_id
+  finally:
+    restarted.close()
+
+
+@pytest.mark.parametrize("answer", [
+  {"status_code": 401, "json": {"error": "invalid_assertion"}},
+  {"status_code": 401, "json": {"error": {"code": "identity_link_revoked"}}},
+  {"status_code": 401, "text": "identity_link_revoked"},
+  {"status_code": 403, "json": {"error": "identity_link_revoked"}},
+  {"status_code": 409, "json": {"error": "assertion_replayed"}},
+  {"status_code": 503, "json": {"error": "identity_link_revoked"}},
+])
+def test_other_launcher_failures_keep_the_link(broker, answer):
+  _link_broker(broker)
+  _launcher_answers(broker, lambda _request: httpx.Response(**answer))
+
+  with pytest.raises(httpx.HTTPStatusError):
+    _read_models(broker)
+
+  assert broker.identity()["linked"] is True
+  assert broker_module.STATE_PATH.exists()
+
+
+def test_a_refusal_older_than_a_new_enrollment_keeps_the_new_link(broker):
+  _link_broker(broker)
+
+  def handler(_request: httpx.Request):
+    # The owner's sign-in finishes while this request is still in flight.
+    broker.state = {**broker.state, "linked_at": 2}
+    return httpx.Response(401, json={"error": "identity_link_revoked"})
+
+  _launcher_answers(broker, handler)
+  with pytest.raises(httpx.HTTPStatusError):
+    _read_models(broker)
+
+  assert broker.identity()["linked"] is True
+  assert broker_module.STATE_PATH.exists()

@@ -1251,11 +1251,13 @@ class Broker:
       "key_generation": int(identity.get("key_generation") or 1),
       "linked_at": int(time.time()),
     }
-    _atomic_root_write(
-      STATE_PATH,
-      json.dumps(state, sort_keys=True, separators=(",", ":")).encode(),
-    )
+    # One step under the lock, so forgetting an ended link never removes the
+    # file of the enrollment that replaces it.
     with self.lock:
+      _atomic_root_write(
+        STATE_PATH,
+        json.dumps(state, sort_keys=True, separators=(",", ":")).encode(),
+      )
       self.state = state
     return self.identity()
 
@@ -1272,6 +1274,31 @@ class Broker:
       OAUTH_STATE_PATH.unlink(missing_ok=True)
       self.state = None
     return self.identity()
+
+  @staticmethod
+  def _launcher_ended_link(response: httpx.Response) -> bool:
+    """Whether the launcher says this link is revoked or expired for good."""
+    if response.status_code != 401:
+      return False
+    try:
+      value = response.json()
+    except ValueError:
+      return False
+    return isinstance(value, dict) and value.get("error") == "identity_link_revoked"
+
+  def _forget_ended_link(self, ended: dict[str, Any] | None) -> None:
+    """Drop the local link so the owner's next sign-in enrolls this server.
+
+    Only a new consent switches an ended link back on, and sign-in offers this
+    server's key only while it is unlinked. A link enrolled while the refused
+    request was in flight is newer than the answer and stays.
+    """
+    with self.lock:
+      if ended is None or self.state is not ended:
+        return
+      STATE_PATH.unlink(missing_ok=True)
+      self.state = None
+    log.warning("The mobius.you link has ended; sign in again to restore it")
 
   def queue_bootstrap(self, receipt: str) -> None:
     """Persist an unconsumed enrollment receipt across runtime restarts.
@@ -1441,11 +1468,15 @@ class Broker:
     return claims
 
   def _capability(self, **binding: Any) -> str:
+    with self.lock:
+      link = self.state
     response = self.client.post(
       f"{IDENTITY_BASE_URL}/identity/capabilities",
       json={"assertion": self._sign(self._request_claims(**binding))},
       headers={"Accept": "application/json"},
     )
+    if self._launcher_ended_link(response):
+      self._forget_ended_link(link)
     response.raise_for_status()
     value = response.json()
     token = value.get("capability") if isinstance(value, dict) else None

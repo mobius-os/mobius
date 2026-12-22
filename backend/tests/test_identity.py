@@ -1536,6 +1536,81 @@ def test_link_complete_consumes_attempt_and_stores_encrypted_grant(
   assert replay.status_code == 400
 
 
+@pytest.mark.parametrize("link_ended", [True, False])
+def test_sign_in_enrolls_again_only_when_the_runtime_link_has_ended(
+  client, auth, monkeypatch, link_ended,
+):
+  """The broker still says linked until it has used an ended link once."""
+  granted = _app_auth(client, auth, granted=True)
+  linked = True
+  broker_calls, token_requests = [], []
+
+  async def broker_request(method, route, payload=None, *, timeout=10.0):
+    nonlocal linked
+    broker_calls.append((method, route))
+    if route == "/v1/balance" and link_ended:
+      linked = False
+      request = httpx.Request(method, "http://broker" + route)
+      raise httpx.HTTPStatusError(
+        "ended", request=request, response=httpx.Response(502, request=request),
+      )
+    if route == "/identity/enroll":
+      linked = True
+    return {
+      "linked": linked,
+      "subject": "usr_123" if linked else None,
+      "instance_id": "mob_self_test",
+      "public_key_jwk": {"kty": "OKP", "crv": "Ed25519", "x": "key"},
+      "key_thumbprint": "a" * 64,
+    }
+
+  monkeypatch.setattr(
+    "app.routes.identity.runtime_identity_broker_request", broker_request,
+  )
+
+  class Response:
+    status_code = 200
+
+    def json(self):
+      return {
+        "access_token": "account-token-" + "x" * 40,
+        "scope": (
+          "deployments:delete deployments:read identity:read identity:write "
+          "railway:read railway:write"
+        ),
+        "identity": {"profile": {"user_id": "usr_123"}, "deployments": []},
+        "enrollment_receipt": "header.payload.signature",
+      }
+
+  class Client:
+    def __init__(self, *args, **kwargs):
+      pass
+
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *args):
+      return None
+
+    async def post(self, url, **kwargs):
+      token_requests.append(kwargs["json"])
+      return Response()
+
+  started = client.post(
+    "/api/identity/link/start", json={"provider": "google"}, headers=granted,
+  ).json()
+  monkeypatch.setattr("app.routes.identity.httpx.AsyncClient", Client)
+  completed = client.post("/api/identity/link/complete", json={
+    "code": "one-use-code-" + "c" * 32,
+    "state": started["state"],
+    "attempt": started["attempt"],
+  }, headers=granted)
+
+  assert completed.status_code == 200, completed.text
+  assert ("runtime_identity" in token_requests[0]) is link_ended
+  assert (("POST", "/identity/enroll") in broker_calls) is link_ended
+
+
 def test_unlink_removes_local_link_when_remote_grant_is_already_gone(
   client, auth, monkeypatch,
 ):

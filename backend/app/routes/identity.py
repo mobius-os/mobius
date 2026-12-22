@@ -1556,6 +1556,23 @@ async def start_link(
   }
 
 
+async def _current_runtime_identity() -> dict:
+  """The broker's identity, after one use of the link it holds.
+
+  The broker learns that the account service ended a link only by using it.
+  Reading the balance is such a use, so a sign-in made before any hosted call
+  still enrolls this server again.
+  """
+  identity = await runtime_identity_broker_request("GET", "/identity")
+  if identity.get("linked") is not True:
+    return identity
+  try:
+    await runtime_identity_broker_request("GET", "/v1/balance")
+  except (httpx.HTTPError, OSError, ValueError):
+    return await runtime_identity_broker_request("GET", "/identity")
+  return identity
+
+
 @router.post(
   "/link/complete",
   dependencies=[Depends(require_nondelegated_owner_or_app_control)],
@@ -1587,7 +1604,7 @@ async def complete_link(
     db.commit()
     raise
   try:
-    runtime_identity = await runtime_identity_broker_request("GET", "/identity")
+    runtime_identity = await _current_runtime_identity()
   except (httpx.HTTPError, OSError, ValueError) as exc:
     raise HTTPException(
       502, "This Möbius could not prepare trial activation. Please try again."
