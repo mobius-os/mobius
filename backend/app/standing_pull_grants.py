@@ -92,8 +92,10 @@ def all_clear_receipt(item: dict, target: dict) -> dict:
   this re-proves it from the saved run, and that a later verdict of the same reviewer has not
   superseded it.
   """
+  # A private receipt (a review-only revision's) is never action evidence.
   receipts = item.get("independent_reviews", [])
-  receipt = next((r for r in receipts if r.get("id") == item.get("independent_receipt_id")), None)
+  receipt = next((r for r in receipts if r.get("id") == item.get("independent_receipt_id")
+                  and not reviews.is_private_review(r)), None)
   latest = next((r for r in reversed(receipts)
                  if receipt and r.get("delegation_id") == receipt.get("delegation_id")), None)
   if (item.get("state") != "all_clear" or item.get("head_sha") != target["head_sha"]
@@ -110,7 +112,8 @@ def repair_evidence(item: dict, target: dict, attempt: dict) -> dict:
   if attempt.get("tests_passed") is not True or attempt.get("from_sha") != target["head_sha"]:
     raise HTTPException(403, NOT_REVIEWED_PREDECESSOR)
   receipt = next((r for r in reversed(item.get("independent_reviews", []))
-                  if r.get("head_sha") == target["head_sha"] and r.get("base_sha") == target["base_sha"]), None)
+                  if r.get("head_sha") == target["head_sha"] and r.get("base_sha") == target["base_sha"]
+                  and not reviews.is_private_review(r)), None)
   if receipt is not None:
     return {"independent_receipt_id": receipt["id"], "verdict": receipt.get("state"),
             "base_sha": receipt["base_sha"], "attempt_id": attempt["id"], "pushes": attempt["head_sha"]}

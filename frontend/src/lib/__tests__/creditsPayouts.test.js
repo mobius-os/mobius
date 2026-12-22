@@ -6,15 +6,16 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderHook } from '../../components/ChatView/hooks/__tests__/react-hook-shim.mjs'
 import AccountCredits from '../../components/SettingsView/AccountCredits.jsx'
-import { confirmationTerms } from '../../components/SettingsView/EarningsPanel.jsx'
 import { useWallet } from '../../components/SettingsView/useWallet.js'
 import { activityHistory } from '../creditsActivity.js'
 import { flush } from './componentHooksHarness.mjs'
 
 const debit = { id: 'debit', at: '2026-11-01T10:00:00Z', amount: '-5.00', description: 'Withdrawal debit' }
 const reversal = { ...debit, id: 'return', amount: '5.00', description: 'Returned to earnings' }
-const receipt = /£5 is on its way to your Stripe account/
+const receipt = /9\.80 BAM is on its way to your bank/
 const refusal = /A refused the withdrawal/
+const QUOTE = { payout_id: 'w-1', send_minor: 450, fee_minor: 50, quote_version: 1,
+  receive: { amount_minor: 980, currency: 'bam' } }
 const answer = (body, status = 200) => Response.json(body, { status })
 
 // Drive the real wallet hook and subscribe to the same live history query as
@@ -22,7 +23,8 @@ const answer = (body, status = 200) => Response.json(body, { status })
 // failures where neither the balance nor the earnings panel may be present.
 async function openCredits(t, initial = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, summaries: 0, ...initial }
+  const server = { pairing: 'A', history: [], reads: [], methods: [], posts: 0, summaries: 0,
+    quoted: true, version: 1, bodies: [], ...initial }
   let hook, close
   t.after(() => {
     close?.()
@@ -55,9 +57,10 @@ async function openCredits(t, initial = {}) {
         balance: outage || server.failure === 'balance' ? null : { available: '2.00', balance_micro: 2_000_000, currency },
         earnings: outage || server.failure === 'earnings' ? null : {
           withdrawal_unresolved: server.unresolved,
-          connected: true, transfers_active: true, withdraw_available: true, earned: '5.00',
+          withdraw_available: !server.quoted && !server.unresolved, earned: '5.00',
           withdrawable: '5.00', withdrawable_micro: 5_000_000, destination_ref: `opaque-${pairing}`,
-          destination: pairing === 'A' ? '…aaaa' : '…bbbb',
+          recipient: { country: pairing === 'A' ? 'BA' : 'DE', currency: pairing === 'A' ? 'bam' : 'eur', ready: true },
+          quote: server.quoted && !server.unresolved ? { ...QUOTE, quote_version: server.version } : null,
         },
       })
     }
@@ -70,25 +73,28 @@ async function openCredits(t, initial = {}) {
       if (server.holdHistory) await server.holdHistory
       return answer({ transactions })
     }
-    if (pathname.endsWith('/v2/payouts/withdraw')) {
+    if (pathname.endsWith('/payouts/w-1/confirm')) {
+      server.bodies.push(JSON.parse(options.body))
       if (server.holdWrite) await server.holdWrite
       if (server.refuse) return answer({ detail: { message: 'A refused the withdrawal' } }, 409)
       if (server.lost === 'connection') throw new TypeError('Failed to fetch')
       if (server.lost) return answer({ detail: { message: 'Could not reach the service.' } }, server.lost)
       if (server.receipt) return answer(server.receipt)
-      return answer({ status: server.pending ? 'pending' : 'done', amount: '5.00' })
+      server.quoted = false
+      return answer({ status: server.pending ? 'pending' : 'sent', receive_amount_minor: 980,
+        receive_currency: 'bam', quote: null })
     }
     throw new Error(`Unexpected request: ${pathname}`)
   }
   hook = renderHook(useWallet, { queryClient: client, active: true })
   await flush()
   const { summary } = hook.result.current
-  const terms = confirmationTerms('withdraw', summary.earnings, summary.pairing)
+  const terms = { pairing: summary.pairing, payout_id: 'w-1', quote_version: 1 }
   const observer = new InfiniteQueryObserver(client, activityHistory(summary.pairing))
   close = observer.subscribe(() => {})
   await flush()
   return {
-    server, withdraw: () => hook.result.current.withdraw(terms),
+    server, withdraw: () => hook.result.current.confirmWithdrawal(terms),
     check: () => hook.result.current.checkWithdrawal(),
     render: () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
       createElement(AccountCredits, { wallet: hook.result.current }))),
@@ -97,7 +103,7 @@ async function openCredits(t, initial = {}) {
 
 for (const failure of ['earnings', 'outage', 'summary']) {
   test(`a failed withdrawal check keeps a read-only retry after ${failure} failure`, async t => {
-    const { server, check, render } = await openCredits(t, { unresolved: true, history: [debit] })
+    const { server, check, render } = await openCredits(t, { unresolved: true, quoted: false, history: [debit] })
     assert.match(render(), />Check withdrawal</)
     server.failure = failure
     await check()
@@ -108,7 +114,7 @@ for (const failure of ['earnings', 'outage', 'summary']) {
     assert.match(failed, /could not check your withdrawal status/)
     assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
     assert.match(failed, /Withdrawal debit/)
-    assert.doesNotMatch(failed, /Withdraw to Stripe|Keep as credits|…aaaa/)
+    assert.doesNotMatch(failed, /Confirm withdrawal|>Withdraw<|Keep as credits|Bosnia/)
 
     const retry = check()
     assert.match(render(), /<button[^>]*disabled[^>]*>Checking…</)
@@ -117,7 +123,7 @@ for (const failure of ['earnings', 'outage', 'summary']) {
     server.failure = null
     server.unresolved = false
     await check()
-    assert.match(render(), />Withdraw to Stripe</)
+    assert.match(render(), />Withdraw</)
     assert.doesNotMatch(render(), /Check again|could not check/)
     assert.deepEqual([...new Set(server.methods)], ['GET'])
   })
@@ -131,16 +137,17 @@ test('a withdrawal retry cannot carry over to another wallet or a later unrelate
   server.pairing = 'B'
   server.failure = 'outage'
   await check()
-  assert.doesNotMatch(render(), /Check again|…aaaa/)
+  assert.doesNotMatch(render(), /Check again|Bosnia/)
   server.failure = null
   server.unresolved = false
+  server.quoted = false // Nothing of B's is open.
   window.dispatchEvent(new Event('focus'))
   await flush()
-  assert.match(render(), /…bbbb/)
+  assert.match(render(), /Germany/)
   server.failure = 'summary'
   window.dispatchEvent(new Event('focus'))
   await flush()
-  assert.doesNotMatch(render(), /Check again|…bbbb/)
+  assert.doesNotMatch(render(), /Check again|Germany/)
   assert.equal(server.posts, 0)
 })
 
@@ -218,7 +225,7 @@ for (const failure of [null, 'summary', 'balance', 'earnings']) {
     if (failure === 'balance') assert.match(html, /Balance unavailable/)
     if (failure === 'summary') {
       assert.match(html, /Your credits could not be read/)
-      assert.doesNotMatch(html, /Withdraw to Stripe|Keep as credits|…aaaa/)
+      assert.doesNotMatch(html, /Confirm withdrawal|>Withdraw<|Keep as credits|Bosnia/)
     }
   })
 }
@@ -240,14 +247,14 @@ for (const refuse of [false, true]) {
       server.pairing = 'B'
       window.dispatchEvent(new Event('focus'))
       await flush()
-      assert.match(render(), /…bbbb/)
+      assert.match(render(), /Germany/)
       assert.doesNotMatch(render(), /A refused|on its way|Working…/)
       release()
       await payment
       await flush()
       const html = render()
-      assert.match(html, /…bbbb/)
-      assert.doesNotMatch(html, /A refused|on its way|…aaaa|Withdrawal debit/)
+      assert.match(html, /Germany/)
+      assert.doesNotMatch(html, /A refused|on its way|Bosnia|Withdrawal debit/)
       await withdraw() // A stale event carrying A's terms never starts another request.
       assert.equal(server.posts, 1)
     })
@@ -272,7 +279,7 @@ for (const [scenario, outcome] of Object.entries(uncertainWithdrawals)) {
     const html = render()
     assert.match(html, /Withdrawal debit/)
     assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal</)
-    assert.doesNotMatch(html, /unchanged|did not go through|Could not reach|Withdraw to Stripe/)
+    assert.doesNotMatch(html, /unchanged|did not go through|Could not reach|Confirm withdrawal|>Withdraw</)
     assert.equal(server.posts, 1)
   })
 }
@@ -297,7 +304,7 @@ for (const [sent, outcome] of Object.entries(unconfirmed)) {
       const failed = render()
       assert.match(failed, /could not check your withdrawal status/)
       assert.match(failed, /<button(?![^>]*disabled)[^>]*>Check again</)
-      assert.doesNotMatch(failed, /unchanged|did not go through|Withdraw to Stripe/)
+      assert.doesNotMatch(failed, /unchanged|did not go through|Confirm withdrawal|>Withdraw</)
       // Still failing: the check stays offered for this wallet.
       await check()
       assert.match(render(), /<button(?![^>]*disabled)[^>]*>Check again</)
@@ -322,7 +329,7 @@ test('an unconfirmed withdrawal check is dropped once the wallet changes', async
   server.pairing = 'B'
   server.failure = 'outage'
   await check()
-  assert.doesNotMatch(render(), /Check again|…aaaa/)
+  assert.doesNotMatch(render(), /Check again|Bosnia/)
   // Wallet A again: what was known about its withdrawal went with the change.
   server.pairing = 'A'
   window.dispatchEvent(new Event('focus'))
@@ -358,4 +365,15 @@ test('coming back to the window reads the wallet and its history once', async t 
   window.dispatchEvent(new Event('focus'))
   await flush()
   assert.equal(server.summaries, 2)
+})
+
+test('a quote that changed since it was shown is refused, and the new one is shown to confirm', async t => {
+  const { server, withdraw, render } = await openCredits(t)
+  server.refuse = true
+  server.version = 2
+  await withdraw()
+  assert.deepEqual(server.bodies, [{ pairing: 'A', quote_version: 1 }])
+  assert.match(render(), refusal)
+  assert.match(render(), /<button(?![^>]*disabled)[^>]*>Confirm withdrawal</)
+  assert.equal(server.posts, 1)
 })

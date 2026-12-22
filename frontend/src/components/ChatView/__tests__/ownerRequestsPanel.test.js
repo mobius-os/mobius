@@ -1203,7 +1203,7 @@ test('stepped aside, a pressed Restart now stays read-only with only a Submitted
   } finally { view.panel.unmount() }
 })
 
-test('the historical line quietly says what happened without an action or arrow', () => {
+test('the historical line toggles its read-only prompts, without offering any request actions', () => {
   const asked = [
     { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
     { id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] },
@@ -1214,8 +1214,16 @@ test('the historical line quietly says what happened without an action or arrow'
     assert.equal(row.props['data-key'], 'owner-aside:1')
     const header = byClass(row, 'chat__tool-header')[0]
     assert.match(text(header), /Asked 2 questions/)
-    assert.equal(header.type, 'div')
-    assert.equal(elements(row).some(node => node.type === 'button'), false)
+    assert.equal(header.type, 'button')
+    assert.equal(header.props['aria-expanded'], false)
+    const list = () => byClass(line.result.current, 'owner-requests__trace-list')[0]
+    assert.equal(header.props['aria-controls'], list().props.id)
+    assert.equal(list().props.hidden, true)
+    click(header)
+    assert.equal(list().props.hidden, false)
+    assert.deepEqual(elements(row).filter(node => node.type === 'button'), [header])
+    click(header)
+    assert.equal(list().props.hidden, true)
   } finally { line.unmount() }
   assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
 })

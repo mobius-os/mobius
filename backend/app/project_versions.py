@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -65,6 +66,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,11 +74,14 @@ from pathlib import Path
 
 from app import storage_io, workspace_files
 from app.config import get_settings
+from app.path_utils import NAME_MAX_BYTES
 
 log = logging.getLogger(__name__)
 
 STORE_DIRNAME = "project-versions"
 LOCK_NAME = ".lock"
+# In a project's store folder: the write attempts on the store's volume (``Attempt``).
+ASIDE_DIRNAME = "aside"
 # Long enough that a version replaced without a record naming it (a direct
 # write, a file that predates this store) is no longer the base of any edit
 # still on its way.
@@ -139,7 +144,7 @@ def _project_lock(project_id: str, *, exclusive: bool) -> Iterator[Path]:
 def keep(project_id: str, content: bytes) -> str:
   """Keep one version durably and return its revision.
 
-  Idempotent: an existing blob only has its kept time refreshed. Raises
+  Idempotent: refresh a good copy's kept time; replace a damaged one. Raises
   ``OverflowError`` for content larger than the file API accepts and
   ``OSError`` when the store cannot be written; callers that keep before
   writing therefore fail before changing anything."""
@@ -148,7 +153,8 @@ def keep(project_id: str, content: bytes) -> str:
   revision = revision_of(content)
   blob = _blob_path(project_id, revision)
   with _project_lock(project_id, exclusive=False):
-    if blob.is_file():
+    # Merely finding the file does not mean a rollback can read it.
+    if blob.is_file() and read(project_id, revision) is not None:
       os.utime(blob)
       return revision
     # atomic_write fsyncs the file before its rename; the folder fsync makes
@@ -215,6 +221,273 @@ def keep_file(project_id: str, target: Path) -> str | None:
   return keep(project_id, content)
 
 
+def _stored_size_limit(size: int) -> int:
+  """The largest zlib stream ``keep`` can write for ``size`` input bytes
+  (zlib's ``compressBound``)."""
+  return size + (size >> 12) + (size >> 14) + (size >> 25) + 13
+
+
+class Attempt:
+  """One write attempt's private holding folder: what the attempt takes
+  from a project (a file it removes, or what its rollback must check before
+  putting an original back) and the copies it may have to restore wait
+  there until the attempt settles.
+
+  A thing is only ever moved within its own volume, by one rename, into a
+  folder this attempt made beforehand (``_holding_area``): in the store
+  when the file is on the store's volume, otherwise in a hidden folder
+  (``HOLDING_DIRNAME``) at the top of the file's volume within the data
+  folder, outside every project. So the attempt owns its folder before
+  anything moves, and once a rename succeeds there is nothing left to
+  record: what was moved is in the attempt's folder, and from then on only
+  the attempt's explicit outcome (put it back, drop it, or leave it) settles
+  it. Renaming or deleting project folders never reaches it. When the only
+  such place would be inside the project (the project, or the folder
+  holding the file, is a volume of its own), ``take`` refuses and nothing
+  moves; a writer calls ``prepare`` for every path it will write or take
+  before changing any, so what it publishes can always be taken back.
+
+  Only this attempt adds to its folders or removes them (``discard``), so a
+  later attempt of the same request can never discard what this one holds.
+  A folder left behind, by a crash or because an original could not be put
+  back, is removed by ``sweep`` ``UNREFERENCED_GRACE_S`` after the attempt
+  began (its name says when); a removal that fails is tried again at the
+  next sweep."""
+
+  def __init__(self, project_id: str, root: Path):
+    self.project_id = str(project_id)
+    self.root = Path(root)
+    self.name = f"{int(time.time())}-{uuid.uuid4().hex}"
+    self._folders: dict[int, Path] = {}  # by volume (device): this attempt's folder there
+    self._renames_from: set[Path] = set()  # folders a rename into those was made from (``prepare``)
+    self._count = 0
+
+  def _slot_on(self, device: int, folder: Path) -> Path:
+    """A fresh name in this attempt's folder on ``device`` (``folder``, the
+    one holding the path the slot is for, is on it). The attempt's folder
+    is made, and checked to be on that volume, first."""
+    held = self._held_on(device, folder)
+    self._count += 1
+    return held / str(self._count)
+
+  def prepare(self, path: Path) -> None:
+    """Make sure this attempt can take, and so undo, whatever it will put
+    at ``path`` (or take from there), before anything changes: its folder
+    on ``path``'s volume is made, and a rename from ``path``'s folder into
+    it is made for real (``_try_rename``), so a boundary no device number
+    shows (a bind mount of the same filesystem) is met here, not by a
+    rollback. Raises ``OSError`` when there is no such place; the caller
+    then changes nothing."""
+    folder = path.parent
+    while not folder.exists() and folder != folder.parent:
+      folder = folder.parent  # a new file's folders are made under this one
+    if folder in self._renames_from:
+      return
+    held = self._held_on(_device(folder), folder)
+    _try_rename(folder, held)
+    self._renames_from.add(folder)
+
+  def _held_on(self, device: int, folder: Path) -> Path:
+    held = self._folders.get(device)
+    if held is None:
+      area = _holding_area(self.project_id, folder, device, self.root)
+      area.mkdir(parents=True, exist_ok=True)
+      held = area / self.name
+      held.mkdir(mode=0o700)
+      if _device(held) != device:
+        held.rmdir()
+        raise OSError(errno.EXDEV, "no holding folder on the file's volume", str(folder))
+      self._folders[device] = held
+    return held
+
+  def _slot_for(self, path: Path) -> Path:
+    return self._slot_on(_device(path.parent), path.parent)
+
+  def take(self, path: Path) -> Path | None:
+    """Move whatever is at ``path`` (a file, a folder or a link) into this
+    attempt; None when nothing is there. Raises ``OSError`` with ``path``
+    untouched when it cannot be moved."""
+    try:
+      device = _device(path.parent)
+    except FileNotFoundError:
+      return None  # its folder is gone, and so is the path
+    slot = self._slot_on(device, path.parent)
+    try:
+      os.rename(path, slot)  # within one volume: it moves, or nothing does
+    except FileNotFoundError:
+      return None
+    return slot
+
+  def write(self, content: bytes, mode: int, path: Path) -> Path:
+    """A new file of ``content`` in this attempt, on ``path``'s volume, to
+    be put back there (``put_back``)."""
+    slot = self._slot_for(path)
+    storage_io.atomic_write(slot, content, mode=mode)
+    return slot
+
+  def put_back(self, slot: Path, path: Path) -> bool:
+    """Move ``slot`` to ``path`` unless something is there now: it never
+    replaces anything. False when ``path`` is taken (``slot`` stays). A
+    slot on another volume than ``path`` (a large original in the store)
+    is first copied into this attempt's folder on ``path``'s volume, a file
+    the copy creates itself, and that copy is moved in by the same step;
+    the slot stays where it is."""
+    storage_io.make_parent_folders(path)
+    try:
+      _rename_without_replacing(slot, path)
+      return True
+    except FileExistsError:
+      return False
+    except OSError as exc:
+      if exc.errno != errno.EXDEV:
+        raise
+    copy = self._slot_for(path)
+    _copy_new(slot, copy)
+    try:
+      _rename_without_replacing(copy, path)
+    except FileExistsError:
+      self.drop(copy)
+      return False
+    return True
+
+  def drop(self, slot: Path) -> None:
+    """Remove what this attempt took into ``slot``: it is no longer needed."""
+    if slot.is_dir() and not slot.is_symlink():
+      shutil.rmtree(slot, ignore_errors=True)
+    else:
+      with contextlib.suppress(OSError):
+        slot.unlink()
+
+  def where(self) -> str:
+    """Where what this attempt still holds waits: its folders."""
+    return ", ".join(str(folder) for folder in self._folders.values()) or "nowhere"
+
+  def discard(self) -> None:
+    for folder in self._folders.values():
+      shutil.rmtree(folder, ignore_errors=True)  # what is left goes with the sweep
+
+
+def _try_rename(folder: Path, held: Path) -> None:
+  """Rename a new empty file from ``folder`` into ``held`` (an attempt's
+  folder), and remove it: whether a rename between them works at all is
+  only known by making one. Raises ``OSError`` when it does not; the file
+  is removed either way. Named like an atomic write's temp file
+  (``storage_io.is_atomic_write_temp_name``), which watchers pass over."""
+  fd, name = tempfile.mkstemp(dir=folder, prefix=".attempt-check.", suffix=".tmp")
+  os.close(fd)
+  probe = Path(name)
+  try:
+    os.rename(probe, held / probe.name)
+  except OSError as exc:
+    with contextlib.suppress(OSError):
+      probe.unlink()
+    raise OSError(exc.errno, "no place outside the project that a rename from the file's folder reaches", str(folder)) from exc
+  (held / probe.name).unlink()
+
+
+# On a volume other than the store's: the folder, at the top of that volume
+# within the data folder, that holds write attempts (``Attempt``).
+HOLDING_DIRNAME = ".project-attempts"
+
+
+def _device(path: Path) -> int:
+  return os.stat(path).st_dev
+
+
+def _volume_top(folder: Path, device: int) -> Path | None:
+  """The topmost folder within the data folder, on the way to ``folder``,
+  that is on ``device``; None when ``folder`` is outside the data folder."""
+  data = Path(get_settings().data_dir).resolve()
+  try:
+    parts = Path(os.path.realpath(folder)).relative_to(data).parts
+  except ValueError:
+    return None
+  for depth in range(len(parts) + 1):
+    candidate = data.joinpath(*parts[:depth])
+    if _device(candidate) == device:
+      return candidate
+  return None
+
+
+def _holding_area(project_id: str, folder: Path, device: int, root: Path) -> Path:
+  """Where a write attempt in ``project_id`` holds what it takes from
+  ``folder`` (on ``device``): on that volume, outside every project. Raises
+  ``OSError`` when there is no such place."""
+  store = _project_dir(project_id)
+  store.mkdir(parents=True, exist_ok=True)
+  if _device(store) == device:
+    return store / ASIDE_DIRNAME
+  top = _volume_top(folder, device)
+  project = Path(os.path.realpath(root))
+  if top is None or top == project or project in top.parents:
+    raise OSError(errno.EXDEV, "no place outside the project on the file's volume to hold it", str(folder))
+  return top / HOLDING_DIRNAME / _project_dir(project_id).name
+
+
+def _attempt_began(folder: Path) -> float:
+  """When the attempt that made ``folder`` began: its name says
+  (``Attempt``); for any other name, the folder's last change."""
+  began, _, _ = folder.name.partition("-")
+  return float(began) if began.isdigit() else folder.lstat().st_mtime
+
+
+def _sweep_attempts(area: Path, cutoff: float) -> None:
+  """Remove the attempt folders in ``area`` begun before ``cutoff``. One
+  that cannot be removed now (wholly) stays, and the next sweep tries
+  again."""
+  try:
+    folders = list(area.iterdir())
+  except FileNotFoundError:
+    return
+  for folder in folders:
+    try:
+      if _attempt_began(folder) < cutoff:
+        shutil.rmtree(folder)
+    except FileNotFoundError:
+      continue  # its attempt settled and removed it meanwhile (``Attempt.discard``)
+    except OSError:
+      log.warning("Could not remove the write attempt %s; the next sweep tries again", folder, exc_info=True)
+
+
+def _holding_tops(db) -> set[Path]:
+  """The tops of every volume, other than the store's, where an attempt
+  may hold something (``_holding_area``): the data folder's and every
+  project's."""
+  from app import models
+  data = Path(get_settings().data_dir).resolve()
+  try:
+    store = _device(_store_root())
+  except OSError:
+    return set()
+  tops: set[Path] = set()
+  for folder in (data, *(data / root_path for (root_path,) in db.query(models.Project.root_path))):
+    try:
+      device = _device(folder)
+      top = _volume_top(folder, device)
+    except OSError:
+      continue
+    if top is not None and device != store:
+      tops.add(top)
+  return tops
+
+
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
+
+
+def _rename_without_replacing(source: Path, target: Path) -> None:
+  """``rename`` that fails with ``FileExistsError`` instead of replacing
+  what is at ``target`` (Linux ``renameat2`` with ``RENAME_NOREPLACE``): the
+  check and the move are one step, so nothing created meanwhile is lost."""
+  libc = ctypes.CDLL(None, use_errno=True)
+  renameat2 = libc.renameat2
+  renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+  renameat2.restype = ctypes.c_int
+  if renameat2(_AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE) != 0:
+    error = ctypes.get_errno()
+    raise OSError(error, os.strerror(error), str(target))
+
+
 def _originals(project_id: str) -> Path:
   return _project_dir(project_id) / ORIGINALS_DIRNAME
 
@@ -262,12 +535,70 @@ def _link_or_copy(source: Path, dest: Path, *, may_copy: bool = True) -> None:
     raise NoRoomToKeep("a link was planned, and a copy would take room nobody set aside")
   if not _room_to_copy(source.stat().st_size):
     raise NoRoomToKeep("not enough free space to keep a copy of the file")
+  _copy_durably(source, dest)
+
+
+def _copy_durably(source: Path, dest: Path) -> None:
+  """``dest`` becomes a copy of ``source``, mode and times, on disk."""
   shutil.copy2(source, dest, follow_symlinks=False)
   fd = os.open(dest, os.O_RDONLY)
   try:
     os.fsync(fd)
   finally:
     os.close(fd)
+
+
+def _temp_stem(path: Path) -> str:
+  return os.fsencode(path.name)[:NAME_MAX_BYTES - 14].decode("utf-8", errors="ignore") or "file"
+
+
+def _copy_through(fd: int, source: Path) -> None:
+  """Copy ``source`` (bytes, mode and times, synced) into the new file
+  open as ``fd``, only through that handle; closes ``fd``."""
+  with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
+    shutil.copyfileobj(src, out, 1024 * 1024)
+    out.flush()
+    found = os.fstat(src.fileno())
+    os.fchmod(out.fileno(), found.st_mode & 0o7777)
+    os.utime(out.fileno(), ns=(found.st_atime_ns, found.st_mtime_ns))
+    os.fsync(out.fileno())
+
+
+def _copy_new(source: Path, dest: Path) -> None:
+  """Copy ``source`` to ``dest``, a file this call creates (in an
+  attempt's own folder)."""
+  fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+  try:
+    _copy_through(fd, source)
+  except BaseException:
+    with contextlib.suppress(OSError):
+      dest.unlink()
+    raise
+
+
+def _copy_beside(source: Path, path: Path) -> tuple[Path, tuple[int, int]]:
+  """Copy ``source`` into a temp file this call creates beside ``path``, on
+  its filesystem, to replace it at once (as ``storage_io.atomic_write``
+  does): created exclusively, so never a file someone else holds. Returns
+  the temp file and its identity (``_remove_own``)."""
+  fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{_temp_stem(path)}.", suffix=".tmp")
+  temp = Path(name)
+  made = os.fstat(fd)
+  made_id = (made.st_dev, made.st_ino)
+  try:
+    _copy_through(fd, source)
+  except BaseException:
+    _remove_own(temp, made_id)
+    raise
+  return temp, made_id
+
+
+def _remove_own(path: Path, identity: tuple[int, int]) -> None:
+  """Remove ``path`` only while it is still the file ``identity`` names."""
+  with contextlib.suppress(OSError):
+    found = os.lstat(path)
+    if (found.st_dev, found.st_ino) == identity:
+      path.unlink()
 
 
 @dataclass(frozen=True)
@@ -354,12 +685,13 @@ def restore_original(project_id: str, original: Path, target: Path) -> None:
       if exc.errno != errno.EXDEV:
         raise
       # A name the direct-edit watcher passes over, like any atomic write.
-      temp = target.parent / f".{target.name[:200]}.{os.urandom(4).hex()}.tmp"
-      _link_or_copy(original, temp)
+      if not _room_to_copy(original.stat().st_size):
+        raise NoRoomToKeep("not enough free space to put a copy of the file back")
+      temp, made = _copy_beside(original, target)
       try:
         os.replace(temp, target)
       except BaseException:
-        temp.unlink(missing_ok=True)
+        _remove_own(temp, made)
         raise
     else:
       with contextlib.suppress(OSError):
@@ -375,12 +707,24 @@ def discard_original(project_id: str, original: Path) -> None:
 
 
 def read(project_id: str, revision: str | None) -> bytes | None:
-  """One kept version, or None when it was never kept (or no longer is)."""
+  """One kept version, or None when it was never kept (or no longer is).
+
+  Both the stored bytes and their inflated content are bounded by what
+  ``keep`` can have written, so a damaged blob costs at most one version's
+  memory and reads as missing (and ``keep`` then replaces it)."""
   if not revision or not workspace_files.REVISION_RE.fullmatch(revision):
     return None
+  stored_limit = _stored_size_limit(MAX_VERSION_BYTES)
   try:
-    content = zlib.decompress(_blob_path(project_id, revision).read_bytes())
+    with _blob_path(project_id, revision).open("rb") as blob:
+      stored = blob.read(stored_limit + 1)
+    if len(stored) > stored_limit:
+      return None
+    inflate = zlib.decompressobj()
+    content = inflate.decompress(stored, MAX_VERSION_BYTES + 1)
   except (OSError, zlib.error):
+    return None
+  if len(content) > MAX_VERSION_BYTES or not inflate.eof:
     return None
   # A damaged blob must never be served as the version it names.
   return content if revision_of(content) == revision else None
@@ -461,8 +805,9 @@ def sweep(*, now: float | None = None) -> SweepResult:
         except OSError:
           log.warning("Could not sweep deleted project %s", project_id, exc_info=True)
         continue
+      _sweep_attempts(project_dir / ASIDE_DIRNAME, cutoff)
       for blob in project_dir.glob("*/*"):
-        if blob.parent.name == ORIGINALS_DIRNAME:
+        if blob.parent.name in (ASIDE_DIRNAME, ORIGINALS_DIRNAME):
           continue
         name = blob.name
         # An interrupted keep leaves only its temp file; it names nothing.
@@ -490,7 +835,30 @@ def sweep(*, now: float | None = None) -> SweepResult:
           continue
         shutil.rmtree(entry, ignore_errors=True)
         removed += 1
+  _sweep_holdings(cutoff)
   return SweepResult(removed, kept, removed_projects)
+
+
+def _sweep_holdings(cutoff: float) -> None:
+  """Remove the write attempts held on volumes other than the store's
+  (``_holding_area``) begun before ``cutoff``, every project's, and the
+  folders of projects that no longer exist once they are empty."""
+  from app import models
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    tops = _holding_tops(db)
+    existing = {str(project_id) for (project_id,) in db.query(models.Project.id)}
+  for top in tops:
+    try:
+      projects = list((top / HOLDING_DIRNAME).iterdir())
+    except OSError:
+      continue
+    for project in projects:
+      _sweep_attempts(project, cutoff)
+      if project.name not in existing:
+        with contextlib.suppress(OSError):
+          project.rmdir()
 
 
 async def supervise() -> None:

@@ -224,7 +224,7 @@ def on_volume(size: int) -> int:
 
 def atomic_write(
   file_path: Path, content: str | bytes, *, mode: int = 0o644,
-) -> None:
+) -> os.stat_result:
   """Writes content to file_path atomically — no torn or interleaved reads.
 
   A reader (or the listing-based completion poll a mini-app runs after a job)
@@ -234,7 +234,9 @@ def atomic_write(
   ``os.replace()`` onto the target — a same-filesystem rename is atomic on
   POSIX, so a reader sees either the old file or the new one, never a
   truncation. A crash mid-write leaves only the temp file; the target is never
-  partial.
+  partial. Returns the written file's ``stat``, taken before it was renamed
+  into place: its device and inode name the very file published, whatever
+  is at ``file_path`` by the time the caller looks.
   """
   make_parent_folders(file_path)
   data = content.encode("utf-8") if isinstance(content, str) else content
@@ -256,6 +258,7 @@ def atomic_write(
       f.write(data)
       f.flush()
       os.fsync(f.fileno())
+      written = os.fstat(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, file_path)
   except BaseException:
@@ -264,6 +267,7 @@ def atomic_write(
     except OSError:
       pass
     raise
+  return written
 
 
 async def read_capped_body(

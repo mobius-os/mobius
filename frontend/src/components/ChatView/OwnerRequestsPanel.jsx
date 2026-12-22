@@ -10,6 +10,8 @@ import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
 import { APPROVAL_LABEL, numberMark, optionRow } from './optionRow.jsx'
 import { ActivityTypeIcon } from './ActivityLineHeader.jsx'
+import { useDisclosureState } from './disclosureState.js'
+import { preserveTogglePosition } from './preserveTogglePosition.js'
 import { toolActivityIcon } from './toolActivityLabel.js'
 import { SecureFields, SecureReceipts, secureFormAutoComplete, useSecureSubmission } from './SecureInputCard.jsx'
 import { ownerRequestsFileKey, ownerRequestsRecordFiles, ownerRequestsRecordLive, ownerRequestsRescuing, useOwnerRequestsLocal } from './ownerRequestsStore.js'
@@ -841,16 +843,22 @@ export function AnsweredBlock({ answers, attachments = [], chatId, onInternalNav
  * `asked` is a list of askedItem values; `rowKey` keys it among the
  * transcript's rows.
  */
-export function AsideTrace({ rowKey, asked }) {
+export function AsideTrace({ chatId, rowKey, asked }) {
+  const [open, setOpen] = useDisclosureState(chatId, rowKey)
+  const detailId = useId()
   if (!asked?.length) return null
   return (
     <li className="chat__msg chat__msg--assistant owner-requests-row owner-requests-row--aside" data-key={rowKey}>
       <div className="chat__tool chat__tool--done chat__tool--compact">
-        <div className="chat__tool-header">
+        <button type="button" className="chat__tool-header" aria-expanded={open} aria-controls={detailId}
+          onClick={event => {
+            preserveTogglePosition(event.currentTarget)
+            setOpen(value => !value)
+          }}>
           <span className="chat__tool-icon" data-tool-kind={toolActivityIcon('AskControl')} aria-hidden="true"><ActivityTypeIcon kind={toolActivityIcon('AskControl')} /></span>
           <span className="chat__tool-name">{asked.length === 1 ? 'Asked a question' : `Asked ${asked.length} questions`}</span>
-        </div>
-        <ul className="owner-requests__trace-list">
+        </button>
+        <ul id={detailId} className="owner-requests__trace-list" hidden={!open}>
           {asked.map(item => <li key={item.id} title={item.prompt}>
             {item.kind === 'approval' && <span className="owner-requests__trace-kind">Approval · </span>}
             {item.prompt}
