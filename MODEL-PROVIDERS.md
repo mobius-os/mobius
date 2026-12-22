@@ -97,6 +97,58 @@ illustrative and should be updated by the app publisher as the API changes):
 }
 ```
 
+### Owner-chosen models
+
+A vault-key declaration may add `"chosen_models": "<file>.json"`, naming a
+file at the top of the app's own storage. The app writes the owner's pick
+from its provider's catalogue there, in the declaration's own shape:
+
+```json
+{"models": [{"id": "vendor/model", "label": "Model", "effort_levels": ["low", "high"]}],
+ "default_model": "vendor/model"}
+```
+
+While that file holds a valid list, the provider offers it instead of the
+manifest's `models`: pickers, background defaults, engine catalogues and the
+Gemini relay's model check all read it. It passes exactly the manifest's model
+rules (`manifest_contract.validate_provider_models`: 1–32 unique wire ids, the
+protocol's effort vocabulary, and so on). A `default_model` that is absent or
+not chosen falls to the declared default when that is chosen, otherwise the
+first chosen model. A missing, oversized (over 64 KiB), invalid or empty file
+leaves the manifest list in place, and so does a list holding an id another
+provider claims; the log says why. Chosen lists claim ids only after every
+app's declared models have, and never one another app stored as an added row
+(below) or offers through a chosen list already in use, so a pick takes neither
+another provider nor a model its chats use. Which lists are in use is saved
+(`.active-model-choices.json` in the data directory) and survives a restart; app
+order decides only between lists that are not in use yet. A list that is set
+aside claims none of its ids, and one stops being in use when its app is
+uninstalled or loses its consent. Rows the app itself adds at
+runtime are served after its chosen list, and one whose id that list already
+offers is skipped.
+
+The choice is catalogue, not access. The registry keeps the accepted
+declaration as the provider's `accepted_declaration`, and relay authorization,
+the key, its sites, the address and the protocol come only from it. The opt-in
+is part of that declaration, so installing, updating or applying the package is
+what turns it on, and **it gets no access review of its own**: like
+`runtime_models` it asks no new permission (an update could already change the
+model list). An update that only adds `chosen_models` is reported as unchanged
+access and shows the same "Add a model provider" row, yet from then on whatever
+may write the app's storage (the app and its own agent, the owner, an app it
+shares write access with) can replace the offered models and the default
+without another update. The runtime route below has a narrower caller list. An
+app without the opt-in cannot change its models this way, whatever its storage
+holds.
+
+Write the file through the storage API. A committed write, move or delete of
+it, or clearing the app's data, loads the pick before the request returns and
+tells open pickers (`model_providers_changed`). A file edited on disk, by a
+service or an agent, is seen by the next model read instead, which then tells
+them. The registry reads at most 64 KiB, from a plain file only, and re-parses
+it only when it changes. `model_providers_changed` without a `provider` means
+only model lists changed: pickers and Settings refresh, account usage stays.
+
 The other required `mobius.json` fields (`id`, `name`, `version`,
 `description`, `entry`) are omitted above. The app also needs an actual setup
 screen that asks for its `api_key` key and shows whether it is approved; the
@@ -147,7 +199,8 @@ ones, declared models first, then added ones.
   `manifest_contract.validate_model_rows`); an optional field sent as `null`
   is stored as left out. A new or changed row may not repeat a declared
   model's id (422), and an id the app did not already store may not be one
-  another provider declares or added (409, read inside the write). The live
+  another provider declares, offers through its owner-chosen list, or added
+  (409, read inside the write). The live
   Möbius catalogue counts, not an inert broker manifest. A stored row
   continues to reserve its id against new runtime claims while hidden, even
   during a reversible uninstall. Removing the row or purging the app releases
@@ -247,9 +300,12 @@ removes a provider from pickers and blocks new turns without deleting chats.
   never turns Möbius on as a background-task provider; the owner chooses that.
   The preference lives in shared agent settings, so it survives any app
   install or uninstall.
-- App models are manifest-declared, plus any rows an opted-in app adds at
-  runtime (above). The platform does not query the provider's own model list;
-  an app that wants that calls it itself and publishes the result.
+- App models are manifest-declared, or owner-chosen through `chosen_models`,
+  plus any rows an opted-in app adds at runtime (both above). The platform
+  does not query the provider's own model list; an app that offers a large
+  catalogue lets the owner pick from it in its own screen and writes the pick,
+  or calls the list itself and publishes the result. The manifest list stays
+  the reviewed fallback.
 - One provider per app, one protocol per provider, and one vault key.
   OAuth, provider-specific headers, multiple endpoints per app, and further
   protocols (such as Chat Completions, which Codex no longer speaks) need
