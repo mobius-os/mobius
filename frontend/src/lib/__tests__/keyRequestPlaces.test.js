@@ -9,9 +9,9 @@ import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
 const {
-  appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests, keySpotFromMessage, placeAppKeyRequests, keySpotCardBox,
-  recordKeySpot, forgetKeySpots, liveKeySpots, keySpotCardMaxHeight,
+  appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests, keySpotFromMessage, recordKeySpot, forgetKeySpots, liveKeySpots,
 } = await vite.ssrLoadModule('/src/lib/keyRequestPlaces.js')
+const { placeAppKeyRequests, keySpotCardBox, keySpotCardMaxHeight } = await vite.ssrLoadModule('/src/lib/keySpotPlacement.js')
 const { requestAppPaused } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())
 

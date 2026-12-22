@@ -5,7 +5,8 @@ import { isSharedBrowserAuth } from '../../api/client.js'
 import KeyRequest from '../SettingsView/KeyRequest.jsx'
 import { KEYS_QUERY, useAppNames, useKeys } from '../SettingsView/keysQueries.js'
 import { requestAppPaused, requestFormKey } from '../../lib/keysSettingsText.js'
-import { appKeyRequestsToShow, keySpotCardBox, keySpotCardMaxHeight, placeAppKeyRequests } from '../../lib/keyRequestPlaces.js'
+import { appKeyRequestsToShow } from '../../lib/keyRequestPlaces.js'
+import { keySpotCardBox, keySpotCardMaxHeight, placeAppKeyRequests } from '../../lib/keySpotPlacement.js'
 import './AppKeyRequestCard.css'
 
 function subscribeToPageVisibility(onChange) {
