@@ -3,27 +3,36 @@ import { ordinal } from './dateTimeFormat.js'
 
 export const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
-function joinNames(names) {
-  if (names.length < 2) return names.join('')
-  return `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
+/** The server stores only a full HH:mm time, even while updates are off. */
+export function isScheduleTime(time) {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time || '')
 }
 
-/** "Every Sunday at 03:00", "Every day at 03:00", "On the 1st of each month at 03:00". */
+/** "Every Sunday at 03:00", "Every day at 03:00", "On the 1st of each month at 03:00"; "Off" while turned off. */
 export function scheduleRule(schedule) {
-  if (!schedule?.enabled) return 'Off. Möbius updates only when you press Update.'
+  if (!schedule?.enabled) return 'Off'
   const at = `at ${schedule.time}`
-  if (schedule.frequency === 'daily' || schedule.weekdays?.length === 7) return `Every day ${at}`
+  if (schedule.frequency === 'daily') return `Every day ${at}`
   if (schedule.frequency === 'monthly') return `On the ${ordinal(schedule.day_of_month)} of each month ${at}`
-  return `Every ${joinNames(schedule.weekdays.map(day => DAY_NAMES[day]))} ${at}`
+  return `Every ${DAY_NAMES[schedule.weekday]} ${at}`
+}
+
+function zonedPart(date, timeZone, options) {
+  return new Intl.DateTimeFormat('en-GB', { timeZone, ...options }).format(date)
+}
+
+/** "Sun 6 Dec" in the schedule's own time zone. */
+export function runDateLabel(iso, timeZone) {
+  const date = iso ? new Date(iso) : null
+  if (!date || Number.isNaN(date.getTime())) return ''
+  return `${zonedPart(date, timeZone, { weekday: 'short' })} ${zonedPart(date, timeZone, { day: 'numeric', month: 'short' })}`
 }
 
 /** "Sun 6 Dec at 03:00" in the schedule's own time zone. */
 export function runTimeLabel(iso, timeZone) {
-  if (!iso) return ''
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  const part = options => new Intl.DateTimeFormat('en-GB', { timeZone, ...options }).format(date)
-  return `${part({ weekday: 'short' })} ${part({ day: 'numeric', month: 'short' })} at ${part({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}`
+  const day = runDateLabel(iso, timeZone)
+  if (!day) return ''
+  return `${day} at ${zonedPart(new Date(iso), timeZone, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}`
 }
 
 /** The "Last run" line: a tone for its dot and one sentence. The server words
@@ -31,33 +40,19 @@ export function runTimeLabel(iso, timeZone) {
 export function lastRunSummary(view) {
   const step = view?.pending || view?.last_run
   if (!step) return null
-  return { tone: step.tone || '', when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
+  const tone = FAILED_OUTCOMES.has(step.outcome) ? 'bad' : step.tone || ''
+  return { tone, when: runTimeLabel(step.since || step.at, view.schedule?.timezone), text: step.text || '' }
 }
 
-/** One sentence for the closed More settings: what happens on overlap, restart and container. */
-export function moreSummary(schedule) {
-  return [
-    schedule.on_conflict === 'agent' ? 'An agent fixes overlaps' : 'Overlaps stop the update',
-    schedule.restart === 'when_idle' ? 'restarts when no chat is working' : 'restarts at the set time',
-    schedule.container === 'ask' ? 'container updates wait for you' : 'container updates run too',
-  ].join(', ') + '.'
-}
+/** Runs that ended without applying the update: their dot is red, not amber. */
+const FAILED_OUTCOMES = new Set(['failed', 'checks_failed'])
 
-/** The hour with the longest run of quiet hours around it, for "Use my quietest hour". */
-export function quietestHour(activity) {
-  if (!Array.isArray(activity) || activity.length !== 24) return 3
-  const floor = Math.min(...activity)
-  let best = { start: 0, length: 0 }
-  let start = -1
-  for (let hour = 0; hour <= 48; hour += 1) {
-    const quiet = hour < 48 && activity[hour % 24] === floor
-    if (quiet && start < 0) start = hour
-    if (!quiet && start >= 0) {
-      if (hour - start > best.length) best = { start, length: Math.min(hour - start, 24) }
-      start = -1
-    }
-  }
-  return (best.start + Math.floor(best.length / 2)) % 24
+/** The server's sentence, shortened for a one-line row:
+    "Updated. Your local changes are kept." -> "updated, your changes kept". */
+export function runOutcomeBrief(text) {
+  const brief = String(text || '').trim().replace(/\.\s+(\p{Lu})/gu, (_, c) => `, ${c.toLowerCase()}`).replace(/\.$/, '')
+    .replace(/\byour local changes are kept\b/i, 'your changes kept')
+  return brief.charAt(0).toLowerCase() + brief.slice(1)
 }
 
 /** This device's IANA time zone, saved with the schedule. */

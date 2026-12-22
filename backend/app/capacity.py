@@ -19,15 +19,22 @@ This module adds, WITHOUT forking the resource_pressure seam:
   content read. This does not relax the file explorer's privacy deny-list;
 * an absolute 8 / 5 / 2 GiB free ALERT LADDER on ``/data``, layered on the same
   disk fact, for early operator warning before the turn-workspace reserve;
+* the same ladder on the system disk (``/``) when it is a separate filesystem.
+  Temporary files, provider CLIs and tools write there, and a full one fails
+  them while ``/data`` still looks healthy. It only warns: admission and the
+  storage guard read the data volume alone, so a full system disk never pauses
+  chats or deletes anything;
 
 Sizing is bounded (time budget, no symlink follow) and best-effort;
-it is for the periodic monitor / deploy preflight / operator status, NOT the hot
-per-turn admission or per-probe readiness path.
+it is for the monitor under disk pressure and the owner's capacity view
+(``capacity_attribution`` decides when), NOT the hot per-turn admission or
+per-probe readiness path.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -83,6 +90,36 @@ def data_alert_tier(
   return tier
 
 
+def _same_filesystem(first: str | Path, second: str | Path) -> bool:
+  """Whether two paths live on one filesystem (the same device)."""
+  try:
+    return os.stat(first).st_dev == os.stat(second).st_dev
+  except OSError:
+    return False
+
+
+# What free space may change by between the two mount reads of one snapshot.
+_SAME_DISK_FREE_SLACK = 256 * 1024 * 1024
+
+
+def _system_disk_is_data_disk(
+  data_dir: str | Path, root: dict[str, Any], data: dict[str, Any],
+) -> bool:
+  """Whether the system disk is the data volume's disk, so one alert covers both.
+
+  The same device answers directly. Otherwise equal sizes and free space mean
+  one disk too: a container's overlay root and a Docker volume on the host's
+  root disk have different device ids but both report that host disk.
+  """
+  if _same_filesystem("/", data_dir):
+    return True
+  root_free, data_free = root.get("free_bytes"), data.get("free_bytes")
+  root_total = root.get("total_bytes")
+  return (isinstance(root_total, int) and root_total == data.get("total_bytes")
+          and isinstance(root_free, int) and isinstance(data_free, int)
+          and abs(root_free - data_free) <= _SAME_DISK_FREE_SLACK)
+
+
 def _db_paths() -> list[Path]:
   """The SQLite database file and its WAL/SHM sidecars, if SQLite."""
   from app.config import get_settings
@@ -97,13 +134,31 @@ def _db_paths() -> list[Path]:
 def _files_size(paths: list[Path]) -> dict[str, Any]:
   total = 0
   present = 0
+  truncated = False
   for p in paths:
     try:
       total += p.stat().st_blocks * 512
       present += 1
-    except OSError:
+    except FileNotFoundError:
       continue
-  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": False}
+    except OSError:
+      truncated = True
+  return {"exists": present > 0, "bytes": total, "entries": present, "truncated": truncated}
+
+
+def _domain_root(path: Path) -> bool | None:
+  """Whether a domain root is present, distinguishing absent from unreadable.
+
+  A symlink counts as absent because it is never followed. Any other entry,
+  including a regular file where a directory is expected, is present and must
+  be measured rather than ranked as a complete zero.
+  """
+  try:
+    return not stat.S_ISLNK(path.lstat().st_mode)
+  except FileNotFoundError:
+    return False
+  except OSError:
+    return None
 
 
 def _dir_size(
@@ -119,8 +174,15 @@ def _dir_size(
   budget or entry cap — reporting ``truncated: True`` rather than silently
   undercounting.
   """
-  if not root.exists() or root.is_symlink():
-    return {"exists": False, "bytes": 0, "entries": 0, "truncated": False}
+  exists = _domain_root(root)
+  if not exists:
+    return {"exists": False, "bytes": 0, "entries": 0, "truncated": exists is None}
+  try:
+    root_stat = root.lstat()
+  except OSError:
+    return {"exists": True, "bytes": 0, "entries": 0, "truncated": True}
+  if not stat.S_ISDIR(root_stat.st_mode):
+    return {"exists": True, "bytes": root_stat.st_blocks * 512, "entries": 1, "truncated": False}
   total = 0
   entries = 0
   truncated = False
@@ -146,33 +208,48 @@ def _dir_size(
             elif entry.is_file(follow_symlinks=False):
               total += entry.stat(follow_symlinks=False).st_blocks * 512
           except OSError:
-            continue
+            truncated = True
     except OSError:
-      continue
+      truncated = True
   return {"exists": True, "bytes": total, "entries": entries, "truncated": truncated}
 
 
 def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
   """Return exact allocated totals from one bounded, non-following du pass."""
+  # An absent optional root must not make the entire pass fail. A present
+  # non-directory (say a regular file) is still a du operand: du measures it
+  # without following, exactly as it would a directory.
+  # Never run du with no operands: that would measure the working directory.
+  result = {}
+  roots = []
+  for name, path in paths.items():
+    exists = _domain_root(path)
+    if exists:
+      roots.append(str(path))
+    else:
+      result[name] = {"exists": False, "bytes": 0, "entries": None, "truncated": exists is None}
+  if not roots:
+    return result
+  skipped = list(result)
   # -l makes each domain independent of operand order when Git has hard-links
   # across roots. Summed domain totals may therefore exceed physical volume
   # use; each individual figure is the domain's reclaim footprint.
   argv = [
-    "du", "-sxl", "-B1", "--", *(str(path) for path in paths.values()),
+    "du", "-sxl", "-B1", "--", *roots,
   ]
   process = subprocess.Popen(
     argv,
     stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
     text=True,
   )
   timed_out = False
   try:
-    stdout, _ = process.communicate(timeout=_DU_TIME_BUDGET_S)
+    stdout, errors = process.communicate(timeout=_DU_TIME_BUDGET_S)
   except subprocess.TimeoutExpired:
     timed_out = True
     process.kill()
-    stdout, _ = process.communicate()
+    stdout, errors = process.communicate()
 
   by_path: dict[str, int] = {}
   for line in stdout.splitlines():
@@ -183,16 +260,30 @@ def _du_domain_sizes(paths: dict[str, Path]) -> dict[str, dict[str, Any]]:
       by_path[raw_path] = int(raw_size)
     except ValueError:
       continue
-  return {
-    name: {
-      "exists": path.exists() and not path.is_symlink(),
+  # du can emit a subtotal even for a directory it could not finish.
+  # Without per-root diagnostics no subtotal from a failed pass is certain.
+  # A timeout does not prove our kill ended du: it may already have exited
+  # on an error. Only a signal death leaves the printed subtotals complete,
+  # and only if du reported no error before it.
+  failed = process.returncode > 0 or bool(errors)
+  for name, path in paths.items():
+    if name in result:
+      continue
+    missing = str(path) not in by_path
+    result[name] = {
+      "exists": True,
       "bytes": by_path.get(str(path), 0),
       "entries": None,
-      "truncated": str(path) not in by_path and path.exists(),
-      **({"timed_out": True} if timed_out and str(path) not in by_path else {}),
+      "truncated": failed or missing,
+      **({"timed_out": True} if timed_out and missing else {}),
     }
-    for name, path in paths.items()
-  }
+  # A root that appeared or became unreadable while du ran was never
+  # measured, so its zero is not a complete total.
+  for name in skipped:
+    exists = _domain_root(paths[name])
+    if exists is not False:
+      result[name] = {**result[name], "exists": bool(exists), "truncated": True}
+  return result
 
 
 def data_domains(
@@ -270,15 +361,13 @@ def _mount_facts(
 def capacity_snapshot(
   data_dir: str | Path,
   *,
-  include_domains: bool = False,
   status_reader: Callable[..., dict[str, Any]] | None = None,
-  domains_reader: Callable[[str | Path], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
   """A point-in-time capacity snapshot for monitoring / deploy / operators.
 
-  Cheap by default (mount reads only). ``include_domains=True`` adds the bounded
-  per-domain walk — do that in the periodic loop / deploy preflight, and read
-  the cached result elsewhere so a status probe stays cheap.
+  Mount reads only, so it is cheap anywhere. The per-folder breakdown is a walk
+  and is attached by its callers through ``capacity_attribution``, only when
+  someone can use it.
   """
   reader = status_reader or resource_status
   mounts = {
@@ -291,6 +380,15 @@ def capacity_snapshot(
   tier = data_alert_tier(
     data_free if isinstance(data_free, int) else None, data_total,
   )
+  # A system disk shared with /data is already covered by the data tier.
+  system_tier = None
+  root = mounts["host_root"]
+  if not _system_disk_is_data_disk(data_dir, root, mounts["data"]):
+    root_free, root_total = root.get("free_bytes"), root.get("total_bytes")
+    system_tier = data_alert_tier(
+      root_free if isinstance(root_free, int) else None,
+      root_total if isinstance(root_total, int) else None,
+    )
   snapshot: dict[str, Any] = {
     "captured_at": datetime.now(UTC).isoformat(),
     "mounts": mounts,
@@ -298,12 +396,10 @@ def capacity_snapshot(
     "data_total_bytes": mounts["data"].get("total_bytes"),
     "alert_tier": tier,
     "alert_ladder": data_alert_ladder(data_total),
+    "system_alert_tier": system_tier,
   }
   from app.storage_guard import reserve_report
   snapshot["recovery_reserve"] = reserve_report(data_dir)
-  if include_domains:
-    domain_fn = domains_reader or data_domains
-    snapshot["domains"] = domain_fn(data_dir)
   return snapshot
 
 

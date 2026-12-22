@@ -8,16 +8,21 @@ therefore serve bounded diagnostics without executing partial maintenance.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import inspect
 import logging
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Awaitable, Callable, Protocol
+from typing import IO, TYPE_CHECKING, Awaitable, Callable, Protocol
 
+from app.boot_timing import BootStopwatch
 from app.database import SessionLocal
 from app.memory_observability import record_memory_checkpoint
 from app.storage_io import atomic_write
@@ -58,6 +63,15 @@ class DatabaseBootResult:
     return self.reason is None
 
 
+@dataclass(frozen=True)
+class PlatformSkillsRun:
+  """A skills reconcile subprocess that boot has started and not yet joined."""
+
+  process: subprocess.Popen
+  output: IO[str]
+  started: float
+
+
 @dataclass
 class StartupContext:
   app: StartupApp
@@ -82,6 +96,11 @@ class StartupContext:
   failed_tasks: list[str] = field(default_factory=list)
   # Default apps that failed only transiently, retried once serving.
   bootstrap_retry: BootstrapOutcome | None = None
+  # The platform-skills reconcile started at the top of boot and not yet
+  # joined (see _start_platform_skills_reconcile).
+  platform_skills: PlatformSkillsRun | None = None
+  # Times every task below and the lifespan phases around them (boot_timing).
+  stopwatch: BootStopwatch = field(default_factory=BootStopwatch)
 
 
 TaskAction = Callable[[StartupContext], object | Awaitable[object]]
@@ -109,7 +128,6 @@ async def run_startup_tasks(
 ) -> None:
   """Run the fixed boot plan in order with explicit failure semantics."""
   for task in tasks:
-    started = time.monotonic()
     try:
       result = task.action(context)
       if inspect.isawaitable(result):
@@ -131,7 +149,9 @@ async def run_startup_tasks(
       if task.checkpoint:
         record_memory_checkpoint(task.checkpoint)
     finally:
-      elapsed = time.monotonic() - started
+      # The boot stopwatch is the one clock: it records the step and hands back
+      # how long it took, which is what decides whether the task is named here.
+      elapsed = context.stopwatch.lap(task.name)
       if elapsed >= SLOW_STARTUP_TASK_SECONDS:
         context.logger.info(
           "startup task %s took %.1fs", task.name, elapsed,
@@ -144,6 +164,16 @@ async def run_startup_plan(context: StartupContext) -> DatabaseBootResult:
   Returns the database verdict used by HTTP diagnostics and long-lived
   supervisors, keeping one serviceability decision for the entire boot.
   """
+  try:
+    return await _run_startup_plan(context)
+  finally:
+    # A plan cut short before the join task must still reap and report the
+    # reconcile process it started; a no-op once the plan joined it.
+    if context.platform_skills is not None:
+      await run_startup_tasks(context, (_JOIN_PLATFORM_SKILLS,))
+
+
+async def _run_startup_plan(context: StartupContext) -> DatabaseBootResult:
   await run_startup_tasks(context, PROCESS_STARTUP_TASKS)
   if not context.database_boot.serviceable:
     detail = (
@@ -308,17 +338,24 @@ def _migrate_saved_theme(context: StartupContext) -> None:
 _SKILL_RECONCILER = Path(__file__).resolve().parents[1] / "scripts" / "init_skills.py"
 
 
-async def _reconcile_platform_skills(context: StartupContext) -> None:
-  """Apply the running checkout's skill templates to the installed skills.
+_SKILL_RECONCILE_TIMEOUT_SECONDS = 120
+
+
+def _start_platform_skills_reconcile(context: StartupContext) -> None:
+  """Start applying the checkout's skill templates, without waiting for it.
 
   Templates follow the served source, so a release that only changes them
   needs a restart rather than a new container image. Local edits stay put and
   are marked for review by the reconciler itself.
-  """
-  import asyncio
-  import subprocess
-  import sys
 
+  The reconciler is a separate process that touches only /data/shared/skills,
+  its sidecars and the checkout's read-only Git history, never the database,
+  so it overlaps the remaining process setup and the database tasks before
+  "complete platform update swap". "reconcile platform skills" joins it
+  before anything else that may touch those files: the swap rewrites the
+  checkout it reads, and app installs (bootstrap apps, app update batches)
+  run the same reconcile under an in-process lock this process cannot hold.
+  """
   from app.config import _read_build_info
 
   if "backend/scripts/init_skills.py" in (_read_build_info().get("image_inputs") or {}):
@@ -328,16 +365,38 @@ async def _reconcile_platform_skills(context: StartupContext) -> None:
     # the served step takes over only once the container is replaced.
     context.logger.info("platform skills stay with this image until it is replaced")
     return
-  result = await asyncio.to_thread(
-    subprocess.run,
-    [sys.executable, str(_SKILL_RECONCILER)],
-    capture_output=True, text=True, timeout=120,
+  # A file, not a pipe: nothing reads the output until the join.
+  output = tempfile.TemporaryFile("w+", encoding="utf-8")
+  context.platform_skills = PlatformSkillsRun(
+    process=subprocess.Popen(
+      [sys.executable, str(_SKILL_RECONCILER)],
+      stdout=output, stderr=subprocess.STDOUT,
+    ),
+    output=output,
+    started=time.monotonic(),
   )
-  for line in (result.stdout + result.stderr).splitlines():
-    if line.strip():
-      context.logger.info("%s", line)
-  if result.returncode != 0:
-    raise RuntimeError(f"skill reconciler exited {result.returncode}")
+
+
+async def _reconcile_platform_skills(context: StartupContext) -> None:
+  """Wait for the skills reconcile started at the top of boot and report it."""
+  run, context.platform_skills = context.platform_skills, None
+  if run is None:
+    return
+  remaining = _SKILL_RECONCILE_TIMEOUT_SECONDS - (time.monotonic() - run.started)
+  try:
+    await asyncio.to_thread(run.process.wait, timeout=max(0.0, remaining))
+  except subprocess.TimeoutExpired:
+    run.process.kill()
+    run.process.wait()
+    raise
+  finally:
+    run.output.seek(0)
+    for line in run.output.read().splitlines():
+      if line.strip():
+        context.logger.info("%s", line)
+    run.output.close()
+  if run.process.returncode != 0:
+    raise RuntimeError(f"skill reconciler exited {run.process.returncode}")
 
 
 def _initialize_database(context: StartupContext) -> None:
@@ -359,6 +418,16 @@ def _verify_app_identity_cutover(context: StartupContext) -> None:
 
   if not app_identity_cutover_is_current(engine, context.settings.data_dir):
     raise RuntimeError("app identity database/filesystem cutover is incomplete")
+
+
+async def _recover_text_sessions(context: StartupContext) -> None:
+  """Accepted co-editing changes that a crash kept from the file are written
+  now (``text_sessions``)."""
+  from app import text_sessions
+
+  recovered = await text_sessions.recover_unsaved()
+  if recovered:
+    context.logger.info("recovered %s co-editing sessions", recovered)
 
 
 def _settle_launcher_sessions(context: StartupContext) -> None:
@@ -630,12 +699,21 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
 
   Boot has no live writer/sink for these terminal runs. The latest durable run
   supplies their reply root when available; otherwise the explicit end
-  fallback is safer than leaving an unanswerable old wording on screen.
+  fallback is safer than leaving an unanswerable old wording on screen. The
+  same show step as every turn end (`stage_turn_end_show`); its commit
+  publishes the change to any view already open.
+
+  A chat whose latest run is parked and will resume by itself is left to
+  that resumed turn's end, as a park that retries shortly shows nothing
+  (showing here would flash the block in just before the resume steps it
+  aside). A parked run that waits for the owner is no stopped turn: what it
+  asked is shown, but a restart stays unshown, since its wait is bound to
+  the run and boot that will verify it, as at a limit park
+  (`chat._show_open_owner_requests`).
   """
   from app import models
-  from app.owner_input_requests import (
-    chats_with_unshown_requests, restart_requirement_for_recovery, stage_shown,
-  )
+  from app.chat import continuation_handoff_for_chat
+  from app.owner_input_requests import chats_with_unshown_requests, stage_turn_end_show
 
   recovered = 0
   with SessionLocal() as db:
@@ -645,13 +723,12 @@ def _report_unshown_owner_requests(context: StartupContext) -> None:
         continue
       run = (db.query(models.ChatRun).filter(models.ChatRun.chat_id == chat_id)
              .order_by(models.ChatRun.started_at.desc()).first())
-      requirement = restart_requirement_for_recovery(db, chat.id, run)
-      shown = stage_shown(db, chat, run=run, restart_requirement=requirement, stopped=True)
-      if shown:
-        db.commit()
+      parked = run is not None and run.status in models.CONTINUATION_RUN_STATUSES
+      if parked and continuation_handoff_for_chat(db, chat_id)["kind"] == "automatic":
+        continue
+      if stage_turn_end_show(db, chat, run=None if parked else run, stopped=not parked):
         recovered += 1
-      else:
-        db.rollback()
+      db.commit()
   if recovered:
     context.logger.warning("recovered unshown owner requests in %d chat(s)", recovered)
 
@@ -756,6 +833,11 @@ def _route_diagnostics_to_chat_log(_context: StartupContext) -> None:
     # Update phases, durations, local-test verdicts and client disconnects:
     # the progress file keeps only the latest phase.
     ("app.platform_update", logging.INFO),
+    # One summary line per boot; the full step list is in boot-timings.jsonl.
+    ("app.boot_timing", logging.INFO),
+    # One line per periodic cache pass: whether it achieves anything is the
+    # evidence the sweep exists to produce.
+    ("app.idle_cache_sweep", logging.INFO),
   ):
     logging.getLogger(name).setLevel(level)
   # Outside `app`, so it needs the handler itself.
@@ -779,7 +861,12 @@ def _capture_platform_activation_snapshot(context: StartupContext) -> None:
     capture_ready_boot_snapshot(db, boot_id=context.boot_id)
 
 
+# Joins the skills reconcile that the first process task started. A named
+# constant because the plan also runs it when it cuts the database phase short.
+_JOIN_PLATFORM_SKILLS = StartupTask("reconcile platform skills", _reconcile_platform_skills)
+
 PROCESS_STARTUP_TASKS = (
+  StartupTask("start platform skills reconcile", _start_platform_skills_reconcile),
   StartupTask("refresh pm-commit launcher", _refresh_commit_launcher),
   StartupTask("validate provider defaults", _validate_provider_defaults),
   StartupTask("check Codex SDK pin", _check_codex_sdk_pin),
@@ -800,7 +887,6 @@ PROCESS_STARTUP_TASKS = (
     "configure Claude settings defaults",
     _configure_claude_settings_defaults,
   ),
-  StartupTask("reconcile platform skills", _reconcile_platform_skills),
   StartupTask("migrate saved theme", _migrate_saved_theme),
   StartupTask(
     "initialize database",
@@ -827,8 +913,12 @@ DATABASE_STARTUP_TASKS = (
     "backfill active assistant identities",
     _backfill_active_assistant_identities,
   ),
+  StartupTask("recover co-editing sessions", _recover_text_sessions),
   StartupTask("purge expired chat tombstones", _purge_expired_chats),
   StartupTask("backfill prompt snapshots", _backfill_prompt_snapshots),
+  # Everything above is independent of the skills files; the swap and every
+  # later task may not be (see _start_platform_skills_reconcile).
+  _JOIN_PLATFORM_SKILLS,
   # A checkout that cannot be placed relative to its update must not resume
   # work (images without the boot transaction reach this path).
   StartupTask(

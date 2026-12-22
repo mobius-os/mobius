@@ -12,13 +12,14 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, sleep_meter
 from app.allocator import allocator_status
 from app.broadcast import (
   broadcast_memory_diagnostics,
   get_all_active_broadcasts,
 )
 from app.browser_profiles import browser_profile_status
+from app.cache_inventory import cache_inventory
 from app.chat import active_sink_memory_diagnostics
 from app.chat_writer import writer_memory_diagnostics
 from app.config import get_settings
@@ -239,24 +240,28 @@ def debug_capacity(
   /data, size-only per-domain attribution (cli-auth by byte totals only), the
   8/5/2 GiB alert tier, and the time-to-exhaustion forecast.
 
-  Reads the snapshot cached by the periodic monitor so the probe stays cheap
-  (no synchronous subtree walk). ``refresh=1`` forces a fresh domain-aware
-  sample on demand (an explicit, bounded operator opt-in).
+  Mount facts and the forecast come from the snapshot cached by the periodic
+  monitor. The per-domain sizes are measured here, on demand: opening the view
+  walks the folders unless a measurement a few minutes old exists, and
+  ``domains_status`` says which happened. ``refresh=1`` always walks.
   """
-  from app.capacity import capacity_snapshot, latest_snapshot, set_latest_snapshot
+  from app.capacity import capacity_snapshot, latest_snapshot
+  from app.capacity_attribution import VIEW_MAX_AGE_SECONDS, measure_domains
   from app.capacity_history import forecast, load_samples
 
   data_dir = get_settings().data_dir
-  if refresh:
-    snapshot = capacity_snapshot(data_dir, include_domains=True)
+  snapshot = None if refresh else latest_snapshot()
+  if snapshot is None:
+    # Fresh boot (the monitor has not run yet) or an explicit refresh.
+    snapshot = capacity_snapshot(data_dir)
     snapshot["forecast"] = forecast(load_samples(data_dir, limit=1000))
-    set_latest_snapshot(snapshot)
-    return snapshot
-  cached = latest_snapshot()
-  if cached is not None:
-    return cached
-  # The periodic monitor has not run yet (fresh boot): a cheap mount-only view.
-  return capacity_snapshot(data_dir, include_domains=False)
+  return {
+    **snapshot,
+    **measure_domains(
+      data_dir, tier=snapshot["alert_tier"],
+      max_age_seconds=VIEW_MAX_AGE_SECONDS, force=refresh,
+    ),
+  }
 
 
 @router.get("/memory")
@@ -272,6 +277,8 @@ def debug_memory(
   processes and, when requested, GC-tracked object types. If opt-in
   tracemalloc was enabled before process import, ``allocation_limit`` source
   locations are included; otherwise its report explains that tracing is off.
+  ``retained`` sizes the known long-lived in-process caches and counts loaded
+  modules, to be read at two moments of one process's life and compared.
   """
   from app.oom_diagnostics import recent_oom_events
 
@@ -281,6 +288,7 @@ def debug_memory(
     "processes": process_inventory(limit=process_limit),
     "runtime_memory": _runtime_memory_ownership(),
     "gc": gc_diagnostics(deep=deep),
+    "retained": cache_inventory(),
     "allocations": allocation_report(limit=allocation_limit),
     "oom_events": recent_oom_events(get_settings().data_dir, limit=10),
   }
@@ -333,3 +341,47 @@ def debug_logs(
   # an otherwise line-bounded diagnostic response.
   result = [elide(line, 4000)[0] for line in all_lines[-lines:]]
   return {"lines": result, "total_size": total_size}
+
+
+@router.get("/sleep-status")
+async def debug_sleep_status(
+  _owner: models.Owner = Depends(get_current_owner),
+):
+  """Could this instance have slept right now, and what falls due next?
+
+  A read-only observation; nothing here sleeps, stops or skips anything.
+  ``could_sleep`` is true when nothing is busy, no client or Connect connection
+  is open, the instance has been idle for 30 minutes and nothing falls due
+  within 10; ``reasons`` says what blocks it otherwise.
+  ``could_sleep_ignoring_schedules`` applies the same rule with scheduled app
+  jobs set aside; owner-written cron still counts. ``next_due`` is the soonest
+  chat wait, park, automatic update
+  or cron fire. Browser tabs: the shell reports which apps it shows, not
+  whether its page is visible, so ``shell.visibility`` is ``unknown`` and every
+  open stream counts. This read records nothing; ``/sleep-history`` is fed by
+  the wedged-run sweep's existing once-a-minute tick, which writes a line only
+  when a verdict changes. One reading runs at a time on the meter's own worker; while an
+  earlier one is stuck this answers 503 instead of queueing behind it.
+  """
+  try:
+    return await sleep_meter.current_status()
+  except sleep_meter.LookUnavailable as exc:
+    raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/sleep-history")
+async def debug_sleep_history(
+  _owner: models.Owner = Depends(get_current_owner),
+  days: int = Query(default=14, ge=1, le=60),
+  tz: str | None = Query(default=None, max_length=64),
+):
+  """Minutes per local day the instance could have slept, from the recorded
+  transitions (``/data/logs/sleep-transitions.jsonl``), with the longest
+  stretches. ``tz`` is an IANA zone name; the default is the server's zone. Like
+  the status read, it answers 503 while an earlier read is stuck."""
+  try:
+    return await sleep_meter.history(days, tz)
+  except ValueError as exc:
+    raise HTTPException(status_code=422, detail=str(exc)) from exc
+  except sleep_meter.LookUnavailable as exc:
+    raise HTTPException(status_code=503, detail=str(exc)) from exc

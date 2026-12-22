@@ -12,6 +12,7 @@ function Fixture() {
   const [input, setInput] = useState('')
   const [files, setFiles] = useState([])
   const inputRef = useRef(null)
+  const slashTriggerRef = useRef(null)
   const submits = useRef([])
   const intents = useRef([])
   const send = event => { event?.preventDefault?.(); submits.current.push(input); setInput('') }
@@ -22,6 +23,8 @@ function Fixture() {
     replace: setInput,
     attachments: setFiles,
     reconcile: () => reconcileComposerTextarea(inputRef.current),
+    // The Brain menu's Slash commands entry.
+    slashCommands: () => slashTriggerRef.current?.(),
     submissions: submits.current,
     intents: intents.current,
   }
@@ -31,6 +34,7 @@ function Fixture() {
       onSubmit={send} onSubmitSteer={send} onToggleVoice={() => {}}
       messageHistory={[{ key: 'old', kind: 'sent', text: 'older **message**' }]}
       leftButtons={<div className="composer-plus"><button type="button" className="chat__plus chat__brain-usage" aria-label="Composer settings"><BrainUsageIcon leftPercent={50} rightPercent={25} /></button></div>}
+      slashTriggerRef={slashTriggerRef} provider="claude"
       pendingFiles={files} onRemoveFile={id => setFiles(current => current.filter(file => file.id !== id))} />
   </div>
 }

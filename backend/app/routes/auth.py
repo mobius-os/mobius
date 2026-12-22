@@ -8,6 +8,8 @@ and carries the same delegation lineage, so it stays a delegated credential. A
 top-level agent's app token carries the agent's chat (``via_agent_chat``): it still
 works wherever an app token does, but a route that wants the owner's own tap
 refuses it, so an agent cannot turn its bearer into a clean app credential there.
+An app service or tool invocation an agent starts carries the same chat into its
+APP_TOKEN (app_services.request_actor), so that hop cannot launder it either.
 """
 
 import asyncio
@@ -17,9 +19,11 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -32,7 +36,9 @@ from slowapi import Limiter
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import app_consent, auth, models, runtime_identity, schemas, setup_code
+from app import (
+  app_consent, auth, models, owner_provision, runtime_identity, schemas, setup_code,
+)
 from app.broadcast import get_system_broadcast
 from app.config import _validated_origin, get_settings
 from app.database import get_db
@@ -308,32 +314,10 @@ def setup(
         "the setup-code file in the data folder."
       ),
     )
-  owner = models.Owner(
-    username=body.username,
-    hashed_password=auth.hash_password(body.password),
-  )
-  db.add(owner)
   try:
-    # The emptiness check above and this insert are separate statements, so
-    # two concurrent first-boot requests with different usernames could both
-    # pass it and leave two owners — a silent second account with full owner
-    # authority. Flushing takes SQLite's single write lock for the rest of
-    # this transaction, so the count below sees any owner committed before
-    # it, and a concurrent setup waits and then sees this one.
-    db.flush()
-    if db.query(models.Owner).count() != 1:
-      db.rollback()
-      raise HTTPException(status_code=400, detail="Already configured.")
-    db.commit()
-  except IntegrityError:
-    db.rollback()
+    owner = owner_provision.provision_owner(db, body.username, body.password)
+  except owner_provision.OwnerAlreadyConfigured:
     raise HTTPException(status_code=400, detail="Already configured.")
-  setup_code.retire()
-  db.refresh(owner)
-  try:
-    auth.write_service_token(owner.username, owner.token_epoch)
-  except OSError as exc:
-    log.warning("Could not write service token: %s", exc)
   token = auth.create_access_token(
     {"sub": owner.username}, token_epoch=owner.token_epoch
   )
@@ -465,14 +449,27 @@ def redeem_install_pass(
   )
 
 
-# Bcrypt-verifying against this dummy hash when the username is unknown makes the
+# Bcrypt-verifying against a dummy hash when the username is unknown makes the
 # missing-user path cost the same as a wrong-password path (anti-enumeration —
 # the old short-circuit skipped bcrypt entirely for unknown users, leaking
-# existence by timing). Computed at import with the real hasher so the cost
-# factor matches stored hashes.
-_DUMMY_PASSWORD_HASH = auth.hash_password(
-  "login-timing-equalizer-not-a-real-credential"
-)
+# existence by timing). It is hashed with the real hasher so the cost factor
+# matches stored hashes, but on first use rather than at import: hashing costs
+# about 0.2 s, and a restart imports this module twice. `login` asks for it
+# before it looks at the username, so the first login attempt after a restart
+# pays that cost whether or not the user exists: no unknown name ever answers
+# more slowly than a known one.
+_dummy_password_hash_lock = threading.Lock()
+_dummy_password_hash: str | None = None
+
+
+def _login_timing_equalizer_hash() -> str:
+  global _dummy_password_hash
+  with _dummy_password_hash_lock:
+    if _dummy_password_hash is None:
+      _dummy_password_hash = auth.hash_password(
+        "login-timing-equalizer-not-a-real-credential"
+      )
+    return _dummy_password_hash
 
 
 @router.post("/token", response_model=schemas.TokenResponse)
@@ -505,11 +502,17 @@ def login(
   )
   # Constant-time: always run bcrypt so a missing username can't be told from a
   # wrong password by response timing. Verifying against a dummy hash when the
-  # owner is absent keeps the cost identical; the boolean is then discarded.
+  # owner is absent keeps the cost identical; the boolean is then discarded. A
+  # desktop-bootstrapped owner with no browser password yet carries an unusable
+  # marker that bcrypt would reject without any work, so it goes through the
+  # dummy too: that login is always rejected (a no-password owner can never sign
+  # in with a password) and the no-password state stays invisible to timing.
+  equalizer_hash = _login_timing_equalizer_hash()
+  owner_has_password = owner is not None and auth.password_is_set(owner.hashed_password)
   password_ok = auth.verify_password(
-    form.password, owner.hashed_password if owner else _DUMMY_PASSWORD_HASH
+    form.password, owner.hashed_password if owner_has_password else equalizer_hash
   )
-  if not owner or not password_ok:
+  if not owner_has_password or not password_ok:
     _record_login_failure(login_key)
     raise HTTPException(
       status_code=401,
@@ -708,8 +711,105 @@ def set_model_connection_enabled(
     },
   }):
     raise HTTPException(500, "Could not save model connection preference.")
-  get_system_broadcast().publish({"type": "model_providers_changed"})
+  # Named: a switched-off connection has no allowance reading to show.
+  get_system_broadcast().publish({"type": "model_providers_changed", "provider": provider_id})
   return {"enabled": body.enabled}
+
+
+class RuntimeModelsReplace(BaseModel):
+  # Rows are checked by the manifest's own row rules, not by this schema.
+  models: list[Any]
+
+
+class RuntimeModelsChange(BaseModel):
+  upsert: list[Any] = []
+  remove: list[str] = []
+
+
+def _runtime_models_app(provider_id: str, principal: Principal) -> int:
+  """The app whose added models this caller may read and change.
+
+  Only that app's own credentials (frame, service or job) and the owner's own
+  session: never another app, an app's confined agent, a guest, or an agent
+  or helper, including through an app token it minted (``via_agent_chat``)
+  or one carrying its delegation.
+  """
+  from app.deps import is_owner_input_principal, refuse_app_agent
+  app_id = provider_id.removeprefix("app-")
+  if not provider_id.startswith("app-") or not app_id.isdigit() or app_id.startswith("0"):
+    raise HTTPException(404, "This app model connection is not installed.")
+  refuse_app_agent(principal, "change an app's models")
+  require_installation_owner_control(principal)
+  own_app = principal.app_id == int(app_id) and principal.via_agent_chat is None
+  owner = principal.scope == "owner" and is_owner_input_principal(principal)
+  if not (own_app or owner):
+    raise HTTPException(403, "Only the declaring app or the owner can change its models.")
+  return int(app_id)
+
+
+def _runtime_models_response(provider_id: str, rows: list[dict]) -> dict:
+  from app.app_runtime_models import RUNTIME_MODELS_MAX
+  return {"provider": provider_id, "models": rows, "limit": RUNTIME_MODELS_MAX}
+
+
+@router.get("/providers/{provider_id}/runtime-models")
+def list_runtime_models(
+  provider_id: str,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """The models the app added to its provider, as stored (declared ones not
+  included); see ``app_runtime_models.read_runtime_models``."""
+  from app.app_runtime_models import RuntimeModelsRefused, read_runtime_models
+  app_id = _runtime_models_app(provider_id, principal)
+  try:
+    return _runtime_models_response(provider_id, read_runtime_models(db, app_id))
+  except RuntimeModelsRefused as refused:
+    raise HTTPException(refused.status, refused.message) from refused
+
+
+def _change_runtime_models(provider_id: str, principal: Principal, db: Session, change) -> dict:
+  from app.app_runtime_models import RuntimeModelsRefused, change_runtime_models
+  app_id = _runtime_models_app(provider_id, principal)
+  try:
+    rows = change_runtime_models(db, app_id, change, principal)
+  except RuntimeModelsRefused as refused:
+    raise HTTPException(refused.status, refused.message) from refused
+  # Without a provider id: the connection's sign-in and allowance are unchanged.
+  get_system_broadcast().publish({"type": "model_providers_changed"})
+  return _runtime_models_response(provider_id, rows)
+
+
+@router.put("/providers/{provider_id}/runtime-models")
+def replace_runtime_models(
+  provider_id: str,
+  body: RuntimeModelsReplace,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Make the app's added models exactly ``models`` (``[]`` removes them all)."""
+  return _change_runtime_models(provider_id, principal, db, lambda _current: body.models)
+
+
+@router.patch("/providers/{provider_id}/runtime-models")
+def patch_runtime_models(
+  provider_id: str,
+  body: RuntimeModelsChange,
+  principal: Principal = Depends(get_principal),
+  db: Session = Depends(get_db),
+):
+  """Remove the ``remove`` ids, then add each ``upsert`` row or replace the
+  added row with its id in place. Removing an id the app did not add is a
+  no-op: declared models change only with an update."""
+  def apply(current: list[dict]) -> list:
+    # The merge needs a key before the resulting rows reach manifest validation.
+    if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in body.upsert):
+      raise HTTPException(422, "Each model update must be an object with a string id.")
+    gone = set(body.remove)
+    rows = {row["id"]: row for row in current if row["id"] not in gone}
+    rows.update((row["id"], row) for row in body.upsert)
+    return list(rows.values())
+  return _change_runtime_models(provider_id, principal, db, apply)
 
 
 # -- Provider auth (self-managed PKCE OAuth) -------------------------------
@@ -915,10 +1015,15 @@ async def providers_status(
   window, so the sign-in can end up to three days before it.
   """
   require_chat_embed_operation(principal, "models:read")
-  is_owner_caller = (
+  return await provider_statuses(for_owner=(
     principal.app_id is None and principal.scope == "owner"
     and not acts_for_guest(principal)
-  )
+  ))
+
+
+async def provider_statuses(*, for_owner: bool) -> dict:
+  """Each provider's availability here, as ``providers_status`` answers it.
+  ``for_owner`` adds what only this Möbius's owner sees."""
   from app.providers import PROVIDERS, provider_selectable
   data_dir = get_settings().data_dir
   from app.providers import refresh_app_model_providers
@@ -937,12 +1042,12 @@ async def providers_status(
       "error": error,
       "available": enabled,
     }
-    if pid == "mobius" and error is None and is_owner_caller:
+    if pid == "mobius" and error is None and for_owner:
       try:
         out[pid]["trial"] = await run_in_threadpool(provider.trial_status)
       except Exception:
         out[pid]["trial"] = None
-    if pid == "claude" and error is None and is_owner_caller:
+    if pid == "claude" and error is None and for_owner:
       from app.providers import claude_login_expires_at
       out[pid]["login_expires_at"] = await run_in_threadpool(
         claude_login_expires_at, data_dir,

@@ -1,5 +1,5 @@
 import {
-  forwardRef, lazy, Suspense, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
+  forwardRef, lazy, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo,
   useReducer, useRef, useState,
 } from 'react'
 import { flushSync } from 'react-dom'
@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client.js'
 import { appQueries, themeQueries } from '../../hooks/queries.js'
 import { serviceSurfaceFrameUrl } from '../../lib/serviceSurface.js'
+import { forgetKeySpots, keySpotFromMessage, liveKeySpots as liveKeySpotsOf, recordKeySpot } from '../../lib/frameKeySpots.js'
 import { useReachabilityPhase } from '../../hooks/useOnlineStatus.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import useImmersiveStateEcho from '../../hooks/useImmersiveStateEcho.js'
@@ -315,10 +316,13 @@ function AppFileExportDialog({ appName, themeColor, request, onCancel, onConfirm
 // make them, never a hidden passive or buffered frame):
 //   - {type: 'moebius:new-chat', draft?}                     frame → host
 //     (always an editable draft; see appHostRequest)
-//   - {type: 'moebius:open-chat', chatId, draft?}            frame → host
-//   - {type: 'moebius:open-existing-chat', requestId, chatId, draft?}
+//   - {type: 'moebius:open-chat', chatId, draft?, preview?}  frame → host
+//     (`preview: true`: a read-only preview in the app's own pane where the
+//     host supports it; otherwise the full chat opens)
+//   - {type: 'moebius:open-existing-chat', requestId, chatId, draft?, preview?}
 //     → {type: 'moebius:open-chat-result', requestId, ok, result: {outcome}}
-//     (that exact chat or an outcome, never a new-chat fallback)
+//     (that exact chat or an outcome, never a new-chat fallback; a preview
+//     for an app that left the screen meanwhile is `unavailable`)
 //   - {type: 'moebius:open-app', appId, intent?}             frame → host
 //   - {type: 'moebius:open-settings', section?}              frame → host
 // App crashes are separately attributed here and sent to `onAppError`.
@@ -877,6 +881,7 @@ const AppCanvas = forwardRef(function AppCanvas({
           frameNavRef.current.delete(v)
           frameImmersiveRef.current.delete(v)
           blockDocumentsRef.current.delete(v)
+          setKeySpotsByVersion(current => forgetKeySpots(current, v))
           cache.delete(v)
         }
       }
@@ -892,6 +897,33 @@ const AppCanvas = forwardRef(function AppCanvas({
   // idempotent, no side effect.
   const liveVersionRef = useRef(swap.liveVersion)
   liveVersionRef.current = swap.liveVersion
+
+  // Spots each frame marked for its key requests (runtime/keySpots.js), by
+  // frame version and the exact document that marked them (recordKeySpot): a
+  // frame reports a spot once and again only when it moves, so an incoming
+  // frame's spots are kept for when it is promoted. Only the live frame's are
+  // drawn (AppKeyRequestCard), and a promotion forgets the rest; a reload or
+  // a removed frame forgets that frame's (handleFrameLoad, frameRefCb). A
+  // withdrawn spot is kept with a null rect, so the frame's claim on its key
+  // outlives the element (the owner moved to another page).
+  const [keySpotsByVersion, setKeySpotsByVersion] = useState(() => new Map())
+  const postToFrameRef = useRef(null)
+  useEffect(() => {
+    setKeySpotsByVersion(current => (current.size === 0 || (current.size === 1 && current.has(swap.liveVersion))
+      ? current
+      : new Map(current.has(swap.liveVersion) ? [[swap.liveVersion, current.get(swap.liveVersion)]] : [])))
+  }, [swap.liveVersion])
+  const liveKeySpots = useMemo(
+    () => liveKeySpotsOf(keySpotsByVersion, swap.liveVersion),
+    [keySpotsByVersion, swap.liveVersion],
+  )
+  // A card's height and reveal messages go to the document that marked its
+  // spot, and to nothing once that document is gone or reloaded: a successor
+  // numbers its spots from spot-1 too.
+  const postToKeySpot = useCallback((spot, message) => {
+    if (blockDocumentsRef.current.get(spot.version)?.generation !== spot.generation) return
+    postToFrameRef.current?.(spot.version, { ...message, id: spot.id })
+  }, [])
   const activeRef = useRef(active)
   activeRef.current = active
   const interactiveRef = useRef(interactive)
@@ -997,6 +1029,7 @@ const AppCanvas = forwardRef(function AppCanvas({
     // checks on replies plus the frame's parent-origin check on receipt.
     framesRef.current.get(v)?.contentWindow?.postMessage(message, '*')
   }
+  postToFrameRef.current = postToFrame
 
   useManagedAppFrameForwarding(framesRef, subscribeManagedAppEvents, capabilityContract)
   useAppActivityFrameForwarding(framesRef, loadedDocsRef, subscribeManagedAppEvents, appId)
@@ -1263,6 +1296,19 @@ const AppCanvas = forwardRef(function AppCanvas({
       // the payload would let any frame toggle immersive for a different
       // app. `=== true` keeps the wire contract strictly boolean (truthy
       // garbage reads as a release, the safe direction).
+      if (msg.type === 'moebius:key-spot') {
+        const spot = keySpotFromMessage(msg)
+        // App code runs only after this document's frame-init, which its
+        // load sends, so a loaded document is the one that marked the spot.
+        const generation = blockDocumentsRef.current.get(srcVersion)?.generation
+        if (!spot || generation == null) return
+        // A withdrawn spot stays as the frame's claim on its key (rect
+        // null): its request then waits for the page to show a spot again
+        // instead of opening the dialog (placeAppKeyRequests).
+        setKeySpotsByVersion(current => recordKeySpot(current, srcVersion, generation, spot))
+        return
+      }
+
       if (msg.type === 'moebius:immersive' || msg.type === 'moebius:immersive-menu') {
         const menu = msg.type === 'moebius:immersive-menu'
         if (menu && !supportsImmersiveMenu) return
@@ -2037,7 +2083,13 @@ const AppCanvas = forwardRef(function AppCanvas({
                   <button
                     type="button"
                     className="canvas-loading__offline-button canvas-loading__offline-button--primary"
-                    onClick={() => refetchAppToken()}
+                    onClick={() => {
+                      // A permission review that failed to load let the token
+                      // request run; load the review again too, or a pending
+                      // review would never be shown.
+                      if (consentQuery.isError) void consentQuery.refetch()
+                      void refetchAppToken()
+                    }}
                     disabled={appTokenFetching}
                   >
                     {appTokenFetching ? 'Trying again…' : 'Try again'}
@@ -2162,6 +2214,8 @@ const AppCanvas = forwardRef(function AppCanvas({
     frameNavRef.current.set(v, { instanceId })
     // onLoad always denotes a new document, even when its version survives.
     const blockDocument = blockDocumentsRef.current.load(v)
+    // The old document's spots went with it; the new one marks its own.
+    setKeySpotsByVersion(current => forgetKeySpots(current, v))
     if (v === liveVersionRef.current && reportedBlockRef.current && blockSessionRef.current) {
       reportedBlockRef.current = { generation: blockDocument.generation, supported: null }
       // Commit the block host's reset before this document's init: otherwise
@@ -2212,49 +2266,55 @@ const AppCanvas = forwardRef(function AppCanvas({
   // in-app state) — only appId+version identify a frame. During a swap the
   // incoming frame keeps the same key when promoted (only its className flips),
   // so it is NOT reloaded at the moment it becomes visible.
+  //
+  // Every frame version sits in one stable branch. A dialog over the app (the
+  // key request) holds that branch inert, so a frame a swap adds while it is
+  // open is blocked too, without the dialog reopening.
   return (
     <div className="canvas-wrap" ref={canvasWrapRef}>
-      {frameVersions.map((v) => {
-        const isLive = v === swap.liveVersion
-        // The response CSP applies the opaque-origin sandbox. Keeping the
-        // element unsandboxed until navigation lets the shell worker serve
-        // this versioned document from CacheStorage while offline.
-        return (
-          <iframe
-            ref={frameRefCb(v)}
-            key={`${appId}-${v}`}
-            className={`canvas ${isLive ? 'canvas--live' : 'canvas--incoming'}${
-              isLive && intentHandoffPending ? ' canvas--intent-pending' : ''
-            }`}
-            src={appFrameRequestUrl(appId, v, frameRev)}
-            title={appName || 'Mini-app'}
-            // data-app-id marks the app's VISIBLE browsing context. Exactly one
-            // frame carries it (the live one) at every observable moment, so
-            // useNavigation's `iframe[data-app-id="…"]` selector always resolves
-            // the frame the user sees — even mid-swap. The hidden incoming frame
-            // withholds it, and so does an embedded transcript view.
-            data-app-id={isLive && navigationTarget ? appId : undefined}
-            data-frame-version={v}
-            // The app document is sandboxed to an opaque origin, so a bare
-            // `allow="feature"` (which targets only the src origin) never
-            // reaches it: delegated features must name `*`, which still
-            // reaches only this frame and what it nests. An explicit
-            // `fullscreen` entry overrides `allowFullScreen`, so it needs `*`
-            // too. `clipboard-write` stays bare because apps copy through the
-            // host clipboard broker. The motion sensors (accelerometer,
-            // gyroscope, magnetometer) let `devicemotion` and
-            // `deviceorientation` events reach the app; unlike camera and
-            // location they carry no shell-owned permission grant. `web-share *`
-            // lets an app open the device share sheet from a tap; the browser
-            // still requires that user gesture and shows its own sheet. Pointer
-            // lock is a sandbox flag in the frame's response CSP (backend
-            // `app_frame_csp`), not a feature.
-            allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
-            allowFullScreen
-            onLoad={() => handleFrameLoad(v)}
-          />
-        )
-      })}
+      <div className="canvas-frames">
+        {frameVersions.map((v) => {
+          const isLive = v === swap.liveVersion
+          // The response CSP applies the opaque-origin sandbox. Keeping the
+          // element unsandboxed until navigation lets the shell worker serve
+          // this versioned document from CacheStorage while offline.
+          return (
+            <iframe
+              ref={frameRefCb(v)}
+              key={`${appId}-${v}`}
+              className={`canvas ${isLive ? 'canvas--live' : 'canvas--incoming'}${
+                isLive && intentHandoffPending ? ' canvas--intent-pending' : ''
+              }`}
+              src={appFrameRequestUrl(appId, v, frameRev)}
+              title={appName || 'Mini-app'}
+              // data-app-id marks the app's VISIBLE browsing context. Exactly one
+              // frame carries it (the live one) at every observable moment, so
+              // useNavigation's `iframe[data-app-id="…"]` selector always resolves
+              // the frame the user sees — even mid-swap. The hidden incoming frame
+              // withholds it, and so does an embedded transcript view.
+              data-app-id={isLive && navigationTarget ? appId : undefined}
+              data-frame-version={v}
+              // The app document is sandboxed to an opaque origin, so a bare
+              // `allow="feature"` (which targets only the src origin) never
+              // reaches it: delegated features must name `*`, which still
+              // reaches only this frame and what it nests. An explicit
+              // `fullscreen` entry overrides `allowFullScreen`, so it needs `*`
+              // too. `clipboard-write` stays bare because apps copy through the
+              // host clipboard broker. The motion sensors (accelerometer,
+              // gyroscope, magnetometer) let `devicemotion` and
+              // `deviceorientation` events reach the app; unlike camera and
+              // location they carry no shell-owned permission grant. `web-share *`
+              // lets an app open the device share sheet from a tap; the browser
+              // still requires that user gesture and shows its own sheet. Pointer
+              // lock is a sandbox flag in the frame's response CSP (backend
+              // `app_frame_csp`), not a feature.
+              allow="clipboard-write; fullscreen *; gamepad *; accelerometer *; gyroscope *; magnetometer *; web-share *"
+              allowFullScreen
+              onLoad={() => handleFrameLoad(v)}
+            />
+          )
+        })}
+      </div>
       <CameraPreviewLayer preview={cameraPreview} />
       {/* Host-painted media.call video. Covers exactly the frame's box, so tiles
           given in the app's CSS pixels move, resize, and clip with the frame;
@@ -2281,7 +2341,7 @@ const AppCanvas = forwardRef(function AppCanvas({
       )}
       {keyRequests && visible && (
         <Suspense fallback={null}>
-          <AppKeyRequestCard appId={appId} covered={shellCovers} />
+          <AppKeyRequestCard appId={appId} covered={shellCovers} spots={liveKeySpots} onSpotMessage={postToKeySpot} />
         </Suspense>
       )}
       {/* One-shot "updated" shimmer on a successful swap. Keyed on the SWAP

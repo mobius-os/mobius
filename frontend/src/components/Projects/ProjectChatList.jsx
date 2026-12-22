@@ -1,73 +1,44 @@
-/* A project's Chats list: every row opens its chat and offers the sidebar's
-   chat actions menu through the same right-click, hold, and keyboard gestures. */
+/* A project's Chats list, drawn like the Möbius sidebar's Recents: the same
+   rows (ui/ListRow) and status markers. Every row opens its chat and offers the
+   sidebar's chat actions menu through the same right-click, hold, and keyboard
+   gestures. A member's lists (GuestChats.jsx) draw through the same rows, menu
+   state and rename field exported here. */
 
 import { useEffect, useRef, useState } from 'react'
-import { Chat as MessageSquare } from '@openai/apps-sdk-ui/components/Icon'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
+import DrawerStatusMarker from '../Drawer/DrawerStatusMarker.jsx'
 import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
 import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectChatStatus } from '../../lib/projectChats.js'
 import { writeClipboardText } from '../../runtime/clipboard.js'
+import ListRow from '../ui/ListRow.jsx'
 
-function chatLabel(chat) {
+const EMPTY_SET = new Set()
+
+export function chatLabel(chat) {
   return chat?.title || 'New chat'
 }
 
-function ProjectChatRow({ chat, onOpen, onOpenMenu }) {
-  const { triggerProps, consumeHeldClick } = useItemMenuGestures(
-    (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
-  )
-  const status = projectChatStatus(chat)
-  return (
-    <button
-      type="button"
-      className="project-chats__row"
-      onClick={() => {
-        if (consumeHeldClick()) return
-        onOpen(chat)
-      }}
-      {...triggerProps}
-    >
-      <MessageSquare width={16} height={16} aria-hidden="true" />
-      <span><strong>{chatLabel(chat)}</strong>{status && <small className={chat.running ? 'project-chats__status--working' : undefined}>{status}</small>}</span>
-    </button>
-  )
+export function copyChatName(label, onError) {
+  void writeClipboardText(label).then(copied => {
+    if (!copied) onError?.("Couldn't copy the name.")
+  })
 }
 
-function ProjectChatRename({ chat, onSubmit, onCancel }) {
-  return (
-    <div className="project-chats__row project-chats__row--editing">
-      <MessageSquare width={16} height={16} aria-hidden="true" />
-      <InlineRenameInput
-        className="project-chats__rename"
-        initialValue={chat.title || ''}
-        maxLength={drawerNameMaxLength('chat')}
-        ariaLabel="Rename chat"
-        onSubmit={onSubmit}
-        onCancel={onCancel}
-      />
-    </div>
-  )
-}
-
-export default function ProjectChatList({
-  chats,
-  pinnedChatIds,
-  chatActions,
-  onOpenChat,
-  onError,
-}) {
+/* Which row's actions menu is open, where it sits and where focus returns
+   when it closes. Back closes it like any sheet, and a row that leaves the
+   list (deleted, or filtered away) takes its menu with it. `menuProps`
+   spreads onto DrawerItemActionMenu. */
+export function useChatRowMenu(chats) {
   const [menu, setMenu] = useState(null)
-  const [renamingId, setRenamingId] = useState(null)
   const restoreFocusRef = useRef(null)
   const { open: openMenuHistory, close: closeMenu } = useHistoryDismiss(() => setMenu(null))
   const menuChat = menu
     ? chats.find(chat => String(chat.id) === menu.chatId) || null
     : null
 
-  // A deleted row cannot keep owning the menu.
   useEffect(() => {
     if (menu && !menuChat) closeMenu()
   }, [menu, menuChat, closeMenu])
@@ -82,6 +53,110 @@ export default function ProjectChatList({
     })
   }
 
+  return {
+    menuChat,
+    openMenu,
+    menuProps: {
+      open: Boolean(menuChat),
+      placement: menu?.placement,
+      focusFirstAction: menu?.focusFirstAction === true,
+      restoreFocusRef,
+      onClose: closeMenu,
+    },
+  }
+}
+
+function ChatRow({ chat, active, status, marker, onOpen, onOpenMenu }) {
+  const { triggerProps, consumeHeldClick } = useItemMenuGestures(
+    (point, trigger, options) => onOpenMenu(chat, point, trigger, options),
+  )
+  return (
+    <ListRow
+      className="project-chat-row"
+      active={active}
+      label={chatLabel(chat)}
+      trailing={status && <small className="project-chat-row__status">{status}</small>}
+      status={marker}
+      onClick={() => {
+        if (consumeHeldClick()) return
+        onOpen(chat)
+      }}
+      {...triggerProps}
+    />
+  )
+}
+
+function ChatRename({ chat, onSubmit, onCancel }) {
+  return (
+    <div className="drawer__item drawer__item--editing">
+      <InlineRenameInput
+        className="drawer__rename-input"
+        initialValue={chat.title || ''}
+        maxLength={drawerNameMaxLength('chat')}
+        ariaLabel="Rename chat"
+        onSubmit={onSubmit}
+        onCancel={onCancel}
+      />
+    </div>
+  )
+}
+
+/* A project's chat rows, drawn like the sidebar's: the owner's own chats and
+   a member's (GuestChatList) differ only in what each row says. `status`
+   gives a row's quiet word at its end; `marker`, when passed, gives each row
+   the sidebar's status column (a list without it draws none). The row being
+   renamed (`renamingId`) turns into the inline rename field. */
+export function ChatRows({
+  chats,
+  activeChatId = '',
+  renamingId = null,
+  status,
+  marker,
+  onOpenChat,
+  onOpenMenu,
+  onRename,
+  onCancelRename,
+}) {
+  return (
+    <div className="project-chats__list">
+      {chats.map(chat => (String(chat.id) === renamingId ? (
+        <ChatRename
+          key={chat.id}
+          chat={chat}
+          onSubmit={title => onRename(chat, title)}
+          onCancel={onCancelRename}
+        />
+      ) : (
+        <ChatRow
+          key={chat.id}
+          chat={chat}
+          active={String(chat.id) === activeChatId}
+          status={status(chat)}
+          marker={marker?.(chat)}
+          onOpen={onOpenChat}
+          onOpenMenu={onOpenMenu}
+        />
+      )))}
+    </div>
+  )
+}
+
+export default function ProjectChatList({
+  chats,
+  pinnedChatIds,
+  chatActions,
+  ownerInputChatIds = EMPTY_SET,
+  // The chat whose tab is in front, highlighted like the sidebar's current chat.
+  activeChatId = '',
+  onOpenChat,
+  // (chat, shared) => shares the chat with the project's members, or stops:
+  // the menu offers it in Archive's place.
+  onShare,
+  onError,
+}) {
+  const [renamingId, setRenamingId] = useState(null)
+  const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
+
   const menuChatId = menuChat?.id
   const pinned = menuChat ? pinnedChatIds.has(String(menuChatId)) : false
   const archived = !!menuChat?.archived_at
@@ -89,41 +164,40 @@ export default function ProjectChatList({
 
   return (
     <>
-      <div className="project-chats__list">
-        {chats.map(chat => (String(chat.id) === renamingId ? (
-          <ProjectChatRename
-            key={chat.id}
-            chat={chat}
-            onSubmit={title => {
-              setRenamingId(null)
-              void chatActions.onRename(chat.id, title)
-            }}
-            onCancel={() => setRenamingId(null)}
+      <ChatRows
+        chats={chats}
+        activeChatId={activeChatId}
+        renamingId={renamingId}
+        // A running chat shows the sidebar's streaming dot; Archived, Empty
+        // and Shared stay a quiet word at the row's end.
+        status={chat => (chat.running ? null : projectChatStatus(chat) || (chat.shared ? 'Shared' : null))}
+        marker={chat => (
+          <DrawerStatusMarker
+            streaming={!!chat.running}
+            ownerRequired={(ownerInputChatIds || EMPTY_SET).has(String(chat.id))}
           />
-        ) : (
-          <ProjectChatRow
-            key={chat.id}
-            chat={chat}
-            onOpen={onOpenChat}
-            onOpenMenu={openMenu}
-          />
-        )))}
-      </div>
+        )}
+        onOpenChat={onOpenChat}
+        onOpenMenu={openMenu}
+        onRename={(chat, title) => {
+          setRenamingId(null)
+          void chatActions.onRename(chat.id, title)
+        }}
+        onCancelRename={() => setRenamingId(null)}
+      />
       <DrawerItemActionMenu
-        open={Boolean(menuChat)}
+        {...menuProps}
         itemKind="chat"
         itemName={label}
         pinned={pinned}
         archived={archived}
-        placement={menu?.placement}
-        focusFirstAction={menu?.focusFirstAction === true}
-        restoreFocusRef={restoreFocusRef}
-        onClose={closeMenu}
         onPin={() => void chatActions.onPin(menuChatId, !pinned)}
-        onArchive={() => void chatActions.onSetArchived(menuChatId, !archived)}
-        onCopy={() => void writeClipboardText(label).then(copied => {
-          if (!copied) onError?.("Couldn't copy the name.")
-        })}
+        onArchive={onShare ? undefined : () => void chatActions.onSetArchived(menuChatId, !archived)}
+        shareAction={onShare && menuChat ? {
+          label: menuChat.shared ? 'Stop sharing' : 'Share with project',
+          onClick: () => void onShare(menuChat, !menuChat.shared),
+        } : undefined}
+        onCopy={() => copyChatName(label, onError)}
         onRename={() => setRenamingId(String(menuChatId))}
         projectActionLabel={chatActions.onRemoveFromProject ? 'Remove from project' : undefined}
         onProjectAction={chatActions.onRemoveFromProject

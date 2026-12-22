@@ -8,14 +8,21 @@ import Link2 from 'lucide-react/dist/esm/icons/link-2.mjs'
 import User from 'lucide-react/dist/esm/icons/user.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import X from 'lucide-react/dist/esm/icons/x.mjs'
-import { api, jsonOrThrow } from '../../api/client.js'
+import { api } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 import { useMobiusAccountSummary } from '../../hooks/mobiusAccountQueries.js'
 import useDialogFocus from '../../hooks/useDialogFocus.js'
 import AppIcon from '../AppIcon.jsx'
 import { defaultProjectName, globalProjectTemplates } from '../../lib/projectTypes.js'
 import ProjectTypeIcon from './ProjectTypeIcon.jsx'
-import { HANDLE_PATTERN } from '../../lib/mobiusAccount.js'
+import Upload from 'lucide-react/dist/esm/icons/upload.mjs'
+import { entriesFromFolder, entriesFromZip, prepareImport, takeChosenFiles } from '../../lib/projectImportFiles.js'
+import { inviteHandle } from '../../lib/mobiusAccount.js'
+import { inviteToNewProject } from '../../lib/newProjectInvites.js'
+import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import Button from '../ui/Button.jsx'
+import '../ui/Switch.css'
 import './ProjectCreateMenu.css'
 import './ProjectNewDialog.css'
 
@@ -30,16 +37,24 @@ export default function ProjectCreateMenu({
   onCreate,
   onImportGithub,
   onImportSource,
+  onImportFiles,
   className = '',
   label = 'Create project',
   showLabel = false,
 }) {
+  // The New project dialog is a document-wide modal, like the drawer's install sheet.
+  const windowHost = useOverlayHost('window').host
   const [open, setOpen] = useState(false)
   const [busyKey, setBusyKey] = useState(null)
   const [error, setError] = useState('')
   const [view, setView] = useState('types')
   const [repository, setRepository] = useState('')
   const [projectName, setProjectName] = useState('')
+  // Import from computer: the prepared files and upload progress.
+  const [picked, setPicked] = useState(null)
+  const [progress, setProgress] = useState(null)
+  const folderInputRef = useRef(null)
+  const zipInputRef = useRef(null)
   const sourcesQuery = projectQueries.importSources.useQuery(open && view === 'sources')
   const sources = sourcesQuery.data
   const sourcesLoading = sourcesQuery.isFetching
@@ -62,8 +77,8 @@ export default function ProjectCreateMenu({
   const [handles, setHandles] = useState([])
   const [handleDraft, setHandleDraft] = useState('')
   const [wantLink, setWantLink] = useState(false)
-  // After creation with invitations: who was invited (with delivery), what
-  // failed, and the private link.
+  // Once the project exists and invitations went out: who was invited (with
+  // delivery), what failed, and the private link.
   const [summary, setSummary] = useState(null)
   const [copied, setCopied] = useState(false)
   // 'creating' while the project is made, 'inviting' while invitations go out.
@@ -92,17 +107,13 @@ export default function ProjectCreateMenu({
     if (busyKey) return
     setOpen(false)
   }
-  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: closeDialog })
+  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: view === 'types' && !summary ? nameInputRef : firstItemRef, restoreFocusRef: triggerRef, onClose: closeDialog })
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
   function checkedHandle(raw) {
-    const clean = String(raw || '').trim().toLowerCase().replace(/^@/, '')
-    if (!clean) return null
-    if (!HANDLE_PATTERN.test(clean)) { setError(`“${raw.trim()}” isn't a Möbius @handle (3–30 letters, numbers or _).`); return null }
-    // The send route refuses the owner's own handle (400); catch it here, the
-    // one remaining case the client can see, so it never creates the project first.
-    if (account.handle && clean === account.handle.toLowerCase()) { setError('That’s your own @handle.'); return null }
-    return clean
+    const { handle, error: problem } = inviteHandle(raw, account.handle)
+    if (problem) setError(problem)
+    return handle || null
   }
 
   function addHandle(raw = handleDraft) {
@@ -132,25 +143,7 @@ export default function ProjectCreateMenu({
       const project = await onCreate?.(selectedTemplate, { name: newName.trim() || null })
       if (!inviting || !project?.id) { setOpen(false); return }
       setPhase('inviting')
-      // Send every invitation at once so the wait is one delivery budget, not
-      // one per handle, and keep delivered and unconfirmed apart: a 202 means
-      // the other Möbius never confirmed it received the invitation.
-      const failed = []
-      const settled = await Promise.allSettled(pending.map(async handle => {
-        const result = await jsonOrThrow(await api.projects.sendHandleInvite({ project_id: project.id, handle, role: 'editor' }), 'Invitation failed:')
-        return { handle, delivery: result?.delivery === 'unconfirmed' ? 'unconfirmed' : 'delivered' }
-      }))
-      const invited = []
-      settled.forEach((outcome, index) => {
-        if (outcome.status === 'fulfilled') invited.push(outcome.value)
-        else failed.push({ handle: pending[index], message: outcome.reason?.message || 'Could not send.' })
-      })
-      let link = null
-      if (wantLink) {
-        try {
-          link = (await jsonOrThrow(await api.projects.createInvite(project.id, { invitee_name: null, role: 'editor' }), 'Invitation failed:')).join_url
-        } catch (cause) { failed.push({ handle: null, message: cause?.message || 'Could not create the link.' }) }
-      }
+      const { invited, failed, link } = await inviteToNewProject(api.projects, project.id, { handles: pending, wantLink })
       setSummary({ name: project.name, invited, failed, link })
     } catch (cause) {
       setError(cause?.message || 'Could not create that project.')
@@ -183,6 +176,58 @@ export default function ProjectCreateMenu({
       setError(cause?.message || 'Could not import that repository.')
     } finally {
       setBusyKey(null)
+    }
+  }
+
+  async function pickFolder(event) {
+    const list = takeChosenFiles(event.target)
+    if (!list.length) {
+      setPicked(null)
+      setError('No files were received from that folder. If your computer asked for permission, allow it and try again.')
+      return
+    }
+    setError('')
+    const prepared = prepareImport(entriesFromFolder(list))
+    setPicked({ ...prepared, source: `${prepared.rootName} folder` })
+    setProjectName(prepared.rootName)
+  }
+
+  async function pickZip(event) {
+    const [file] = takeChosenFiles(event.target)
+    if (!file) return
+    setError('')
+    try {
+      const fallback = file.name.replace(/\.zip$/i, '') || 'Imported project'
+      const prepared = prepareImport(entriesFromZip(await file.arrayBuffer()), fallback)
+      setPicked({ ...prepared, source: file.name })
+      setProjectName(prepared.rootName)
+    } catch (cause) {
+      setPicked(null)
+      setError(cause?.message || 'Could not read that file.')
+    }
+  }
+
+  async function importPicked(event) {
+    event.preventDefault()
+    if (busyKey || !picked || picked.problem) return
+    setBusyKey('computer')
+    setError('')
+    setProgress({ done: 0, total: picked.files.length })
+    try {
+      await onImportFiles?.({
+        name: projectName.trim() || picked.rootName,
+        files: picked.files,
+        onProgress: done => setProgress({ done, total: picked.files.length }),
+      })
+      setOpen(false)
+      setView('types')
+      setPicked(null)
+      setProjectName('')
+    } catch (cause) {
+      setError(cause?.message || 'Could not import those files.')
+    } finally {
+      setBusyKey(null)
+      setProgress(null)
     }
   }
 
@@ -235,17 +280,17 @@ export default function ProjectCreateMenu({
       <span className="project-new__done" aria-hidden="true"><Check size={20} /></span>
       <h3>{summary.name} is ready</h3>
       {summary.invited.some(row => row.delivery === 'delivered') && <p>Invited {summary.invited.filter(row => row.delivery === 'delivered').map(row => `@${row.handle}`).join(', ')} as {summary.invited.filter(row => row.delivery === 'delivered').length === 1 ? 'an editor' : 'editors'}. They'll get a notification in their Möbius.</p>}
-      {summary.invited.filter(row => row.delivery === 'unconfirmed').map(row => <p key={`unconfirmed-${row.handle}`} className="project-new__failed">Couldn’t confirm @{row.handle} received it. The invitation may still have arrived, so it stays under Pending invitations — revoke it from Share if they don’t see it.</p>)}
+      {summary.invited.filter(row => row.delivery === 'unconfirmed').map(row => <p key={`unconfirmed-${row.handle}`} className="project-new__failed">Couldn’t confirm @{row.handle} received it. The invitation may still have arrived, so it stays under Pending invitations — revoke it from People in the project’s settings if they don’t see it.</p>)}
       {summary.link && <>
         <p>Send this private link to someone. It works once and expires in 7 days.</p>
         <div className="project-new__link">
           <input readOnly value={summary.link} aria-label="Invitation link" onFocus={event => event.currentTarget.select()} />
-          <button type="button" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</button>
+          <Button size="lg" className="project-new__primary" onClick={copyLink}>{copied ? <><Check size={14} /> Copied</> : <><Copy size={14} /> Copy link</>}</Button>
         </div>
       </>}
       {summary.failed.map((row, index) => <p key={index} className="project-new__failed">{row.handle ? `@${row.handle}: ` : ''}{row.message}</p>)}
-      <small>You can manage people any time from Share in the project.</small>
-      <div className="project-new__actions"><button type="button" className="project-new__primary" onClick={() => setOpen(false)}>Done</button></div>
+      <small>You can manage people any time from People in the project’s settings.</small>
+      <div className="project-new__actions"><Button size="lg" className="project-new__primary" onClick={() => setOpen(false)}>Done</Button></div>
     </div>
   ) : (
     <form className="project-new__form" onSubmit={createProject}>
@@ -265,7 +310,7 @@ export default function ProjectCreateMenu({
       <fieldset className="project-new__group">
         <legend>Who works on it</legend>
         <div className="project-new__sharing" role="radiogroup" aria-label="Collaboration">
-          <button type="button" role="radio" aria-checked={sharing === 'private'} disabled={busyKey != null} onClick={() => setSharing('private')}>
+          <button type="button" role="radio" aria-checked={sharing === 'private'} disabled={busyKey != null} onClick={() => { setSharing('private'); setError('') }}>
             <User size={17} aria-hidden="true" /><span><strong>Just me</strong><small>Private. You can share it later.</small></span>
           </button>
           <button type="button" role="radio" aria-checked={sharing === 'team'} disabled={busyKey != null} onClick={() => setSharing('team')}>
@@ -279,43 +324,45 @@ export default function ProjectCreateMenu({
                   ? 'Choose your @handle in Möbius · You to invite people by their @handle. You can still create a private invite link below.'
                   : 'Sign in to Möbius · You to invite people by their @handle. You can still create a private invite link below.'}</p>
               : <div className="project-new__handles" onClick={event => event.currentTarget.querySelector('input')?.focus()}>
-                  <AtSign size={15} aria-hidden="true" />
-                  {handles.map(handle => (
-                    <span key={handle} className="project-new__chip">@{handle}<button type="button" aria-label={`Remove @${handle}`} onClick={() => setHandles(current => current.filter(item => item !== handle))}><X size={12} /></button></span>
-                  ))}
-                  <input
-                    value={handleDraft}
-                    placeholder={handles.length ? 'Add another' : 'Add people by their Möbius @handle'}
-                    aria-label="Collaborator @handle"
-                    autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={40}
-                    disabled={busyKey != null}
-                    onChange={event => setHandleDraft(event.target.value)}
-                    onKeyDown={event => {
-                      if (['Enter', ',', ' ', 'Tab'].includes(event.key) && handleDraft.trim()) { event.preventDefault(); addHandle() }
-                      if (event.key === 'Backspace' && !handleDraft && handles.length) setHandles(current => current.slice(0, -1))
-                    }}
-                    onBlur={() => { if (handleDraft.trim()) addHandle() }}
-                  />
-                </div>}
-            <label className="project-new__check">
-              <input type="checkbox" checked={wantLink} disabled={busyKey != null} onChange={event => setWantLink(event.target.checked)} />
+                <AtSign size={15} aria-hidden="true" />
+                {handles.map(handle => (
+                  <span key={handle} className="project-new__chip">@{handle}<button type="button" aria-label={`Remove @${handle}`} onClick={() => setHandles(current => current.filter(item => item !== handle))}><X size={12} /></button></span>
+                ))}
+                <input
+                  value={handleDraft}
+                  placeholder={handles.length ? 'Add another' : 'Add people by their Möbius @handle'}
+                  aria-label="Collaborator @handle"
+                  autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={40}
+                  disabled={busyKey != null}
+                  onChange={event => setHandleDraft(event.target.value)}
+                  onKeyDown={event => {
+                    if (['Enter', ',', ' ', 'Tab'].includes(event.key) && handleDraft.trim()) { event.preventDefault(); addHandle() }
+                    if (event.key === 'Backspace' && !handleDraft && handles.length) setHandles(current => current.slice(0, -1))
+                  }}
+                  onBlur={() => { if (handleDraft.trim()) addHandle() }}
+                />
+              </div>}
+            <div className="project-new__check">
               <Link2 size={15} aria-hidden="true" />
-              <span>{handleInviteBlock ? 'Create' : 'Also create'} a private invite link <small>for someone without Möbius · works once, 7 days</small></span>
-            </label>
+              <span id="project-new-link-label">{handleInviteBlock ? 'Create' : 'Also create'} a private invite link <small>for someone without Möbius · works once, 7 days</small></span>
+              <Switch className="settings-switch" aria-labelledby="project-new-link-label" checked={wantLink} disabled={busyKey != null} onCheckedChange={setWantLink} />
+            </div>
           </div>
         )}
       </fieldset>
 
+      {error && <p role="alert" className="project-new__error">{error}</p>}
       <div className="project-new__actions">
         <div className="project-new__imports">
           {onImportGithub && <button type="button" disabled={busyKey != null} onClick={() => { setView('github'); setError('') }}><Folder width={15} height={15} aria-hidden="true" /> From GitHub</button>}
+          {onImportFiles && <button type="button" disabled={busyKey != null} onClick={() => { setView('computer'); setError(''); setPicked(null); setProjectName('') }}><Upload width={14} height={14} aria-hidden="true" /> From your computer</button>}
           {onImportSource && <button type="button" disabled={busyKey != null} onClick={() => void openSources()}><Folder width={15} height={15} aria-hidden="true" /> Add existing work</button>}
         </div>
-        <button type="submit" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
+        <Button type="submit" size="lg" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
           {busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
             : sharing === 'team' && ((!handleInviteBlock && (handles.length || handleDraft.trim())) || wantLink) ? 'Create and invite' : 'Create project'}
-        </button>
+        </Button>
       </div>
     </form>
   )
@@ -339,7 +386,7 @@ export default function ProjectCreateMenu({
         <div className="project-new__overlay" onPointerDown={event => { if (event.target === event.currentTarget) closeDialog() }}>
           <section ref={cardRef} className="project-new" role="dialog" aria-modal="true" aria-labelledby="project-new-title" tabIndex={-1}>
             <header className="project-new__head">
-              <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'sources' ? 'Add existing work' : 'Import from GitHub'}</h2>
+              <h2 id="project-new-title">{view === 'types' ? (summary ? 'Project created' : 'New project') : view === 'sources' ? 'Add existing work' : view === 'computer' ? 'Import from your computer' : 'Import from GitHub'}</h2>
               <button type="button" className="project-new__close" aria-label="Close" disabled={busyKey != null} onClick={closeDialog}><X size={18} /></button>
             </header>
             <div className="project-new__body">
@@ -365,7 +412,27 @@ export default function ProjectCreateMenu({
                 {!sourcesLoading && artifactSources.length === 0 && appSources.length === 0 && !error && !sourcesQuery.error && <p className="project-create-menu__state">{sources?.management === 'linked' ? 'No standalone builder work to add. Work already in Projects is hidden.' : 'Add to Projects will be available after the pending server update.'}</p>}
               </div>
             )}
-          </div> : <form className="project-create-menu__import" onSubmit={importRepository}>
+          </div> : view === 'computer' ? <form className="project-create-menu__import" onSubmit={importPicked}>
+            <button type="button" className="project-create-menu__back" onClick={() => { setView('types'); setError(''); setPicked(null) }}><ArrowLeft width={16} height={16} /> New project</button>
+            <div className="project-create-menu__pick">
+              <button ref={firstItemRef} type="button" disabled={busyKey != null} onClick={() => folderInputRef.current?.click()}><Folder width={16} height={16} aria-hidden="true" /> Choose a folder</button>
+              <button type="button" disabled={busyKey != null} onClick={() => zipInputRef.current?.click()}><Upload width={16} height={16} aria-hidden="true" /> Choose a .zip file</button>
+              <input ref={folderInputRef} type="file" hidden multiple webkitdirectory="" directory="" onChange={pickFolder} />
+              <input ref={zipInputRef} type="file" hidden accept=".zip,application/zip" onChange={pickZip} />
+            </div>
+            {picked && (
+              <p className={`project-create-menu__picked${picked.problem ? ' project-create-menu__picked--problem' : ''}`} role="status">
+                <strong>{picked.source}</strong>
+                <span>{picked.problem || `${picked.files.length.toLocaleString()} ${picked.files.length === 1 ? 'file' : 'files'} · ${picked.bytes < 1048576 ? `${Math.max(1, Math.ceil(picked.bytes / 1024))} KB` : `${(picked.bytes / 1048576).toFixed(1)} MB`}${picked.ignored ? ` · ${picked.ignored} skipped (.git, node_modules, system files)` : ''}`}</span>
+              </p>
+            )}
+            {picked && !picked.problem && <label>Project name
+              <input value={projectName} onChange={event => setProjectName(event.target.value)} placeholder={picked.rootName} maxLength={256} disabled={busyKey != null} />
+            </label>}
+            {progress && <div className="project-create-menu__progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done} aria-label="Import progress"><span style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} /></div>}
+            <p className="project-create-menu__privacy">Files are copied into a new private project. Nothing on your computer changes.</p>
+            <button type="submit" className="project-create-menu__submit" disabled={busyKey != null || !picked || !!picked.problem}>{progress ? `Importing ${progress.done} of ${progress.total}…` : 'Import project'}</button>
+          </form> : <form className="project-create-menu__import" onSubmit={importRepository}>
             <button type="button" className="project-create-menu__back" onClick={() => { setView('types'); setError('') }}><ArrowLeft width={16} height={16} /> New project</button>
             <label>Repository
               <input ref={firstItemRef} value={repository} onChange={event => setRepository(event.target.value)} placeholder="owner/repository" autoComplete="off" disabled={busyKey != null} />
@@ -376,11 +443,11 @@ export default function ProjectCreateMenu({
             <p className="project-create-menu__privacy">Imports a private local copy. Nothing is pushed or published.</p>
             <button type="submit" className="project-create-menu__submit" disabled={busyKey != null || !repository.trim()}>{busyKey ? 'Importing…' : 'Import repository'}</button>
           </form>}</div>}
-              {(error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <button type="button" onClick={() => void openSources()}>Try again</button>}</div>}
+              {!(view === 'types' && !summary) && (error || (view === 'sources' && sourcesQuery.error)) && <div role="alert" className="project-create-menu__error"><p>{error || sourcesQuery.error?.message}</p>{view === 'sources' && <button type="button" onClick={() => void openSources()}>Try again</button>}</div>}
             </div>
           </section>
         </div>,
-        document.body,
+        windowHost,
       )}
     </div>
   )

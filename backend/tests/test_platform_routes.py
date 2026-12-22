@@ -8,7 +8,7 @@ an apparently successful empty review or up-to-date status.
 
 from pathlib import Path
 
-from app import deployment_control
+from app import deployment_control, platform_update, platform_version
 from app.config import get_settings
 from app.platform_activation import classify_activation
 
@@ -709,7 +709,7 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   first = client.get("/api/platform/auto-update", headers=auth).json()
   assert first["schedule"]["enabled"] is False
   assert first["next_run"] is None
-  assert len(first["activity_by_hour"]) == 24
+  assert "activity_by_hour" not in first
 
   saved = client.put("/api/platform/auto-update", headers=auth, json={
     **first["schedule"], "enabled": True, "timezone": "Europe/Berlin",
@@ -717,6 +717,24 @@ def test_automatic_updates_are_off_until_the_owner_saves_a_schedule(
   assert saved.status_code == 200
   assert saved.json()["schedule"]["enabled"] is True
   assert saved.json()["next_run"] is not None
+
+
+def test_a_form_that_still_declines_a_choice_cannot_turn_the_schedule_on(
+  client, auth, tmp_path, monkeypatch,
+):
+  # A tab still running the old Settings sends the choices it offered; an
+  # owner's "wait for me" never saves a schedule that now does both.
+  monkeypatch.setattr(
+    "app.platform_auto_update.STATE_PATH", tmp_path / "auto-update.json",
+  )
+  response = client.put("/api/platform/auto-update", headers=auth, json={
+    "enabled": True, "frequency": "daily", "timezone": "Europe/Berlin",
+    "container": "ask", "on_conflict": "stop",
+  })
+
+  assert response.status_code == 200
+  assert response.json()["schedule"]["enabled"] is False
+  assert response.json()["next_run"] is None
 
 
 def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_path, monkeypatch):
@@ -727,3 +745,111 @@ def test_automatic_update_schedule_rejects_unknown_choices(client, auth, tmp_pat
     "enabled": True, "timezone": "Mars/Olympus",
   })
   assert response.status_code == 422
+
+
+def test_release_channel_is_main_until_the_owner_chooses(client, auth, tmp_path, monkeypatch):
+  monkeypatch.setattr("app.platform_channel.STATE_PATH", tmp_path / "channel.json")
+  chosen = []
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.set_release_channel", chosen.append,
+  )
+  assert client.get("/api/platform/channel").status_code == 401
+  assert client.put("/api/platform/channel", json={"channel": "stable"}).status_code == 401
+
+  assert client.get("/api/platform/channel", headers=auth).json() == {"channel": "main"}
+
+  saved = client.put("/api/platform/channel", headers=auth, json={"channel": "stable"})
+
+  assert saved.status_code == 200
+  assert saved.json() == {"channel": "stable"}
+  assert chosen == ["stable"]
+  unknown = client.put("/api/platform/channel", headers=auth, json={"channel": "beta"})
+  assert unknown.status_code == 422
+  assert chosen == ["stable"]
+
+  # A record that cannot be read names no channel; choosing again repairs it.
+  (tmp_path / "channel.json").write_text("not json")
+  assert client.get("/api/platform/channel", headers=auth).json() == {"channel": None}
+
+
+def test_a_refused_channel_switch_says_why(client, auth, monkeypatch):
+  def refuse(_channel):
+    raise platform_update.PlatformUpdateError("channel_switch_update_in_progress")
+
+  monkeypatch.setattr("app.routes.platform.platform_update.set_release_channel", refuse)
+
+  response = client.put("/api/platform/channel", headers=auth, json={"channel": "stable"})
+
+  assert response.status_code == 409
+  assert response.json()["detail"] == {
+    "code": "channel_switch_update_in_progress",
+    "message": (
+      "An update is in progress. Finish or cancel it before changing the release channel."
+    ),
+  }
+
+
+
+_SHA = "a" * 40
+
+
+def test_version_requires_owner_and_returns_the_view(client, auth, monkeypatch):
+  view = {
+    "channel": "stable", "stable_available": True, "waiting": None,
+    "stable_release": {"sha": _SHA, "version": "v1.0.0"},
+    "running": {"sha": _SHA, "committed_at": None, "version": "v1.0.0", "behind": 0},
+    "local": {"head_sha": "b" * 40, "comparison_sha": _SHA, "tree_sha": "c" * 40,
+              "commits": 2, "files": 3, "insertions": 4, "deletions": 1, "left_out": ["child/"]},
+    "local_unavailable": None,
+  }
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", lambda: view)
+
+  assert client.get("/api/platform/version").status_code == 401
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 200
+  assert response.json() == view
+
+
+def test_an_unreadable_version_is_an_explicit_failure(client, auth, monkeypatch):
+  def fail():
+    raise RuntimeError("git is unavailable")
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_view", fail)
+
+  response = client.get("/api/platform/version", headers=auth)
+
+  assert response.status_code == 503
+  assert response.json()["detail"]["code"] == "platform_version_unavailable"
+
+
+def test_version_diff_is_bound_to_the_summary_it_shows(client, auth, monkeypatch):
+  asked = []
+
+  def diff(*, head, comparison, tree):
+    asked.append((head, comparison, tree))
+    if head != _SHA or tree != _TREE:
+      raise platform_version.VersionSnapshotChanged
+    return {"head_sha": head, "comparison_sha": comparison, "tree_sha": tree, "files": [],
+            "files_truncated": False, "left_out": [], "diff": "", "diff_truncated": False}
+
+  monkeypatch.setattr("app.routes.platform.platform_version.version_diff", diff)
+  url = "/api/platform/version/diff"
+  _TREE = "c" * 40
+  summary = {"head": _SHA, "comparison": _SHA, "tree": _TREE}
+
+  assert client.get(url, params=summary).status_code == 401
+  assert client.get(url, headers=auth, params={**summary, "head": "main"}).status_code == 422
+  assert client.get(url, headers=auth, params={"head": _SHA, "comparison": _SHA}).status_code == 422
+  assert asked == []
+  shown = client.get(url, headers=auth, params=summary)
+  assert shown.status_code == 200 and shown.json()["tree_sha"] == _TREE
+
+  moved = client.get(url, headers=auth, params={**summary, "tree": "d" * 40})
+
+  assert moved.status_code == 409
+  # Settings reads the summary again itself, so the sentence asks nothing of
+  # the owner.
+  assert moved.json()["detail"] == {
+    "code": "version_changed", "message": "Möbius changed since these changes were read.",
+  }

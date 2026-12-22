@@ -67,7 +67,10 @@ DEFAULT_THEME = """\
   /* Accent palette. --accent is the brand mark (KEEP the purple) and
      the all-purpose accent for dots, borders, focus rings and washes;
      --accent-dim is allowed to be translucent because it's used as a
-     glow, not as a fill. Text and button fills use the roles below. */
+     glow, not as a fill. Button fills use the roles below. The shell's
+     chrome uses the neutral roles by default: its text, labels and links
+     take --text / --muted (a link is marked by an underline), and accent
+     is reserved for small marks. */
   --accent: #8b6cf7;
   --accent-hover: #7c5ce6;
   --accent-dim: rgba(139, 108, 247, 0.14);
@@ -87,7 +90,9 @@ DEFAULT_THEME = """\
   --warning: #d8922f;
 
   /* Text-safe roles: >= 4.5:1 on --bg, --surface and --surface-2 of
-     this mode. Use for links, status labels and any small coloured text. */
+     this mode. The status roles serve status labels. --accent-text is
+     kept for existing themes, apps and icons; the shell's own text and
+     links default to --text (links underlined). */
   --accent-text: #957cf8;
   --danger-text: #f87171;
   --green-text: #10b981;
@@ -104,6 +109,26 @@ DEFAULT_THEME = """\
      warning base colour: the same orange in both modes, so the light theme's
      darker, text-safe warning never turns the bar brown. */
   --warning-fill: #d8922f;
+
+  /* Neutral roles: purple marks a detail, never an area. Buttons, selected
+     rows and the main action of a screen are painted from the theme's own
+     neutrals, so they follow any palette and both modes without a value per
+     mode. --btn-fill is the usual primary button (with a --btn-edge hairline
+     and a bold --text label), --sel-fill a selected row, tab or chip (always
+     paired with weight or a check mark, never colour alone), --hover-wash a
+     hover tint, --focus-edge the border and 1px ring of a focused field
+     (>= 3:1 on --bg in both shipped modes; only ~2.3:1 against the resting
+     --border in light mode, hence the ring), and --strong-fill/--strong-fg
+     an inverted circle for a screen's one main action. --accent stays for small marks:
+     unread dots, count badges, progress, spinners, focus rings and the brand. */
+  --btn-fill: var(--surface-2);
+  --btn-fill-hover: color-mix(in srgb, var(--surface-2) 88%, var(--text));
+  --btn-edge: color-mix(in srgb, var(--text) 12%, transparent);
+  --sel-fill: var(--surface-2);
+  --hover-wash: color-mix(in srgb, var(--text) 6%, transparent);
+  --focus-edge: color-mix(in srgb, var(--text) 40%, var(--border));
+  --strong-fill: var(--text);
+  --strong-fg: var(--bg);
 
   /* Typography: each platform's own UI font (San Francisco on Apple, Segoe UI
      on Windows, Roboto on Android), so one face covers every script; code keeps
@@ -136,12 +161,26 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
-  return _effective_css(_theme_source(data_dir))
+  source = _theme_source(data_dir)
+  custom = _custom_css(data_dir, source if source is not None else DEFAULT_THEME,
+                       _theme_mode_for(data_dir, source))
+  return _effective_css(source, custom)
 
 
-def _effective_css(source: str | None) -> str:
-  """The served CSS for a `_theme_source` result."""
+def _effective_css(source: str | None, custom: str = "") -> str:
+  """The served CSS for a `_theme_source` result, with the Settings
+  customization rule (`theme_custom.css_for`) laid over it when there is one."""
+  if custom:
+    return _ensure_core_vars((source if source is not None else DEFAULT_THEME) + custom)
   return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
+
+
+def _custom_css(data_dir: str, source: str, mode: str) -> str:
+  """The customization rule for `source` in `mode`, or "" when none is saved."""
+  from app import theme_custom
+
+  values = theme_custom.read(data_dir)
+  return theme_custom.css_for(values, source, mode) if values else ""
 
 
 def _read_theme_source(data_dir: str) -> str | None:
@@ -699,7 +738,10 @@ def _contrasting_accent_fg(accent: str | None) -> str | None:
 # 3:1 is enough, but small text on a surface and labels on a button fill
 # need 4.5:1.  Each base therefore has a text role and (except --warning,
 # which is itself text-safe) a derived fill role.  --warning-fill is a fixed
-# default instead, not derived from --warning (see DEFAULT_THEME).  The
+# default instead, not derived from --warning (see DEFAULT_THEME).  Because
+# light --warning is darkened to read as text, everything warning-coloured that
+# is not text (a wash, border, bar, dot or diamond) paints with --warning-fill,
+# the same amber in both modes, and text keeps --warning-text.  The
 # shipped values live in
 # DEFAULT_THEME / _LIGHT_DEFAULTS; `theme_role_vars` fills in roles a theme
 # omitted, deriving them from the theme's own base when it is custom.
@@ -1459,6 +1501,12 @@ _STRUCTURAL_KEYS = frozenset(
   ("--bg", "--surface", "--surface-2", "--border", "--border-light", "--text", "--muted"),
 )
 _TYPOGRAPHY_KEYS = ("--font", "--mono")
+# The neutral roles are expressions over the base colours, the same in both
+# modes, so the generated block paints them and a toggle never writes them.
+_NEUTRAL_ROLE_KEYS = frozenset((
+  "--btn-fill", "--btn-fill-hover", "--btn-edge", "--sel-fill", "--hover-wash",
+  "--focus-edge", "--strong-fill", "--strong-fg",
+))
 # The roles plus --accent-fg: painted by the generated block, never written
 # back unless the owner chose a value of their own.
 _DERIVED_KEYS = _ROLE_KEYS | {"--accent-fg"}
@@ -1468,7 +1516,7 @@ def _base_colors(mode: str) -> dict[str, str]:
   """The base colours a toggle writes for `mode`, in DEFAULT_THEME order."""
   return {
     key: value for key, value in _shipped_palette(mode).items()
-    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS
+    if key not in _DERIVED_KEYS and key not in _TYPOGRAPHY_KEYS and key not in _NEUTRAL_ROLE_KEYS
   }
 
 
@@ -1582,12 +1630,18 @@ def _other_mode(mode: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _toggle_preview(css: str, mode: str) -> tuple[str, str, str]:
+def _toggle_preview(css: str, mode: str, custom: str = "") -> tuple[str, str, str]:
   """(css, bg, mode) of the theme the switch would save. Rebuilding it costs
   far more than serving the theme, so the one current preview is kept until
-  the effective theme changes."""
+  the effective theme changes. `custom` is the saved customization (JSON):
+  its rule is worked out again for the other mode."""
   new_mode = _other_mode(mode)
-  preview = _served_theme(toggled_theme_css(css, mode, new_mode))
+  toggled = toggled_theme_css(css, mode, new_mode)
+  if custom:
+    from app import theme_custom
+
+    toggled += theme_custom.css_for(json.loads(custom), toggled, new_mode)
+  preview = _served_theme(toggled)
   return preview["css"], preview["bg"], new_mode
 
 
@@ -1598,7 +1652,10 @@ def theme_with_toggle(data_dir: str) -> dict:
   bundle = load_effective_theme(data_dir)
   data = theme_data(data_dir, bundle)
   try:
-    css, bg, mode = _toggle_preview(bundle.source, bundle.mode)
+    from app import theme_custom
+
+    custom = json.dumps(theme_custom.read(data_dir), sort_keys=True)
+    css, bg, mode = _toggle_preview(bundle.source, bundle.mode, custom if custom != "{}" else "")
   except UnreadableThemeCss:
     return data  # the switch will refuse with its reason
   except Exception:
@@ -1710,6 +1767,7 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
   key = (
     _stat_key(theme_path),
     _stat_key(mode_path),
+    _stat_key(base / "customization.json"),
     _stat_key(frame_path) if frame_path else (0, 0),
   )
   cached = _EFFECTIVE_THEME_MEMO.get(data_dir)
@@ -1718,9 +1776,9 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
 
   saved_source = _theme_source(data_dir)
   source = saved_source if saved_source is not None else DEFAULT_THEME
-  css = _effective_css(saved_source)
-  bg = _theme_bg(css)
   mode = _theme_mode_for(data_dir, saved_source)
+  css = _effective_css(saved_source, _custom_css(data_dir, source, mode))
+  bg = _theme_bg(css)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""

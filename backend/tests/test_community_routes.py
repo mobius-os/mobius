@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from contextlib import asynccontextmanager
 import io
@@ -469,6 +470,9 @@ async def test_publish_uses_local_github_token_and_sends_only_public_proof(monke
     raise AssertionError((method, path, body, allow_not_found))
 
   async def fake_broker(method, path, **kwargs):
+    if path == "/v1/community/publications":
+      # A first listing: no previous release to continue.
+      return {"items": [], "next_offset": None}, 200, {}
     assert (method, path) == ("GET", "/identity")
     return {
       "issuer": "https://www.mobius.you",
@@ -568,7 +572,7 @@ async def test_local_publish_rejects_an_incomplete_listing_before_github_writes(
   assert source_called is False
 
 
-def _ready_listing_files(license: str) -> list[dict[str, str]]:
+def _ready_listing_files(license: str, **fields) -> list[dict[str, str]]:
   manifest = {
     "id": "pocket-list",
     "name": "Pocket List",
@@ -582,9 +586,10 @@ def _ready_listing_files(license: str) -> list[dict[str, str]]:
       "description": "A calm list for the things that matter.",
       "screenshots": [{"src": "static/store/screen.png", "alt": "Three items."}],
     },
+    **fields,
   }
   return [
-    {"path": path, "content_base64": base64.b64encode(content).decode()}
+    {"path": path, "mode": "100644", "content_base64": base64.b64encode(content).decode()}
     for path, content in (
       ("mobius.json", json.dumps(manifest).encode()),
       ("index.jsx", b"export default function App() { return null }"),
@@ -665,6 +670,393 @@ async def test_local_publish_keeps_another_free_license_only_for_a_listed_app(
     assert raised.value.detail["code"] == "listing_incomplete"
   assert asked[0] == "/identity"
   assert len(asked) == (1 if publications is None else 3)
+
+
+_NO_PAYOUTS = {"allowed": False, "code": "payouts_required", "message": "Set up payouts first."}
+_CAN_BE_PAID = {"allowed": True}
+
+
+class _SourceStarted(Exception):
+  """The publish reached its first GitHub write."""
+
+
+def _payments_app(
+  monkeypatch, answers: list, permissions=None, *, main=None, stop=True, events=None,
+  name="pocket-list",
+):
+  """Publish an app with payments; each payout check takes the next answer.
+
+  An answer of None is a check that failed. ``main`` is what GitHub already
+  has: None for no repository, "" for one without commits, else the message of
+  its latest commit, in the repository ``name``. The first write raises
+  ``_SourceStarted`` unless ``stop`` is false.
+  ``events`` collects the payout checks and GitHub calls in order.
+  Returns the Host's admission replies to queue (an exception is raised, else
+  returned).
+  """
+  host: list = []
+  events = [] if events is None else events
+
+  async def fake_broker(method, path, **_kwargs):
+    if path == "/identity":
+      return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    assert (method, path) == ("GET", "/v1/community/payments")
+    events.append("payout check")
+    answer = answers.pop(0)
+    if answer is None:
+      raise community.CommunityBrokerError(502, "central identity request failed")
+    return answer, 200, {}
+
+  @asynccontextmanager
+  async def no_lock(_):
+    yield
+
+  @asynccontextmanager
+  async def github_client(_token):
+    yield object()
+
+  async def fake_github(_client, method, path, **_kwargs):
+    events.append("read" if method == "GET" else "write")
+    repo = {"full_name": f"octo-owner/{name}", "private": False, "owner": {"id": 77}}
+    if method != "GET":
+      if stop:
+        raise _SourceStarted
+      return repo if path == "/user/repos" else {
+        "sha": "c" * 40, "commit": {"sha": "d" * 40},
+      }, 201
+    if path == "/user":
+      return {"id": 77, "login": "octo-owner"}, 200
+    if path == f"/repos/octo-owner/{name}":
+      return (None, 404) if main is None else (repo, 200)
+    if path.endswith("/git/ref/heads/main"):
+      return ({"object": {"sha": "c" * 40}}, 200) if main else (None, 404)
+    assert path.endswith("/commits/" + "c" * 40)
+    return {"commit": {"message": main}}, 200
+
+  async def fake_prepare(body, key, *, local_app_id=""):
+    return {"github": {"commit_sha": "f" * 40}, "local_app_id": local_app_id}, key
+
+  async def fake_host(*_args, **_kwargs):
+    reply = host.pop(0)
+    if isinstance(reply, Exception):
+      raise reply
+    return reply
+
+  monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
+  monkeypatch.setattr(community.community_broker, "request", fake_broker)
+  monkeypatch.setattr(community.fs_locks, "source_dir_lock", no_lock)
+  monkeypatch.setattr(
+    community, "build_public_snapshot",
+    lambda _: ("a" * 40, _ready_listing_files(
+      "MIT", permissions=permissions or {"take_payments": True},
+    )),
+  )
+  monkeypatch.setattr(community.github_app_source, "github_api_client", github_client)
+  monkeypatch.setattr(community.github_app_source, "github_json", fake_github)
+  monkeypatch.setattr(community, "_prepare_existing_github_revision", fake_prepare)
+  monkeypatch.setattr(community, "_request", fake_host)
+  return host
+
+
+def _publish_payments_app(db, key: str, name: str = "pocket-list"):
+  return community.publish_local_app_to_github(
+    community.PublishLocalGitHubAppIn(
+      app_id=42, repository_name=name, confirm_source_public=True,
+    ),
+    db,
+    None,
+    f"store:publish-local:payments-{key}",
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("permissions", "answer", "status", "code"),
+  [
+    # Free to install, but people can pay inside it.
+    ({"take_payments": True}, _NO_PAYOUTS, 400, "payouts_required"),
+    ({"spend_credits": ["maker/prompts"]}, _NO_PAYOUTS, 400, "payouts_required"),
+    ({"check_credits_charges": ["prompts"]}, _NO_PAYOUTS, 400, "payouts_required"),
+    # No answer is not a yes: the source must not become public on a guess.
+    ({"take_payments": True}, None, 503, "payments_unchecked"),
+    ({"take_payments": True}, {}, 503, "payments_unchecked"),
+    ({"take_payments": True}, _CAN_BE_PAID, None, None),
+    # An app without payments never asks.
+    ({"take_payments": False, "spend_credits": []}, "unasked", None, None),
+  ],
+)
+async def test_an_app_with_payments_goes_public_only_for_a_creator_who_can_be_paid(
+  monkeypatch, db, permissions, answer, status, code,
+):
+  _local_app(db)
+  _payments_app(monkeypatch, [] if answer == "unasked" else [answer], permissions)
+
+  if status is None:
+    with pytest.raises(_SourceStarted):
+      await _publish_payments_app(db, "0001")
+    return
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+  assert raised.value.status_code == status
+  assert raised.value.detail["code"] == code
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
+@pytest.mark.asyncio
+async def test_a_publish_that_waited_its_turn_uses_the_payout_answer_of_that_moment(
+  monkeypatch, db,
+):
+  _local_app(db)
+  answers = [_CAN_BE_PAID]
+  _payments_app(monkeypatch, answers)
+  async with community._publication_lock("app:42:pocket-list"):
+    queued = asyncio.create_task(_publish_payments_app(db, "0001"))
+    for _ in range(200):
+      await asyncio.sleep(0.005)
+      if community._publication_lock("app:42:pocket-list")._waiters:
+        break
+    else:
+      raise AssertionError("the publish never waited for the lock")
+    answers[:] = [_NO_PAYOUTS]
+  with pytest.raises(HTTPException) as raised:
+    await queued
+  assert raised.value.detail["code"] == "payouts_required"
+
+
+_MANAGED = github_app_source.repository_marker(
+  issuer="https://www.mobius.you", subject="user_owner",
+  repository="octo-owner/pocket-list", local_app_id="app:42:pocket-list",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main", [None, "", f"Previous release\n\n{_MANAGED}"])
+async def test_the_payout_check_is_the_last_thing_before_the_first_github_write(
+  monkeypatch, db, main,
+):
+  _local_app(db)
+  events: list = []
+  host = _payments_app(monkeypatch, [_CAN_BE_PAID], main=main, stop=False, events=events)
+  host[:] = [SimpleNamespace(status_code=201, headers={})]
+  await _publish_payments_app(db, "0001")
+  first_write = events.index("write")
+  assert events[first_write - 1] == "payout check"
+  assert events.count("payout check") == 1
+  assert "read" not in events[first_write:]
+
+  _payments_app(monkeypatch, [_NO_PAYOUTS], main=main, events=(refused := []))
+  community_publish._journal_path("app:42:pocket-list").unlink()
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0002")
+  assert raised.value.detail["code"] == "payouts_required"
+  assert "write" not in refused
+
+
+@pytest.mark.asyncio
+async def test_a_version_github_already_has_is_recovered_without_a_payout_check(
+  monkeypatch, db,
+):
+  """GitHub took the push, but its answer was lost before the journal was saved."""
+  _local_app(db)
+  release = github_app_source.release_marker(
+    repository_marker=_MANAGED, accepted_commit="a" * 40,
+  )
+  events: list = []
+  host = _payments_app(
+    monkeypatch, [], main=f"Publish\n\n{_MANAGED}\n{release}", events=events,
+  )
+  host[:] = [HTTPException(
+    409, {"code": "payouts_required", "message": "Set up payouts first."},
+  )]
+
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+
+  assert set(events) == {"read"}
+  # The Store's own answer, about source it knows is public.
+  assert raised.value.detail["publication"]["status"] == "listing_pending"
+  journal = community.read_publication_journal("app:42:pocket-list")
+  assert journal.source_commit_sha == "c" * 40
+
+
+def _preview_payments_app(monkeypatch, db, accepted_commit: str = "a" * 40):
+  monkeypatch.setattr(
+    community, "read_public_snapshot",
+    lambda _: (
+      accepted_commit, _ready_listing_files("MIT", permissions={"take_payments": True}), [],
+    ),
+  )
+  monkeypatch.setattr(
+    community.store_listing_source, "note_what_saving_fixes", lambda *_: None,
+  )
+  return community.preview_local_app_publication(42, db, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["pocket-list", "chosen-by-hand"])
+async def test_a_publish_whose_reply_was_lost_can_be_finished_while_payouts_are_unknown(
+  monkeypatch, db, name,
+):
+  """Nothing here remembers the send, only GitHub, under whatever name was chosen."""
+  app = _local_app(db)
+  local_app_id = community._local_app_id(app)
+  managed = github_app_source.repository_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository=f"octo-owner/{name}", local_app_id=local_app_id,
+  )
+  release = github_app_source.release_marker(
+    repository_marker=managed, accepted_commit="a" * 40,
+  )
+  events: list = []
+  host = _payments_app(
+    monkeypatch, [None], main=f"Publish\n\n{managed}\n{release}", events=events, name=name,
+  )
+  preview = await _preview_payments_app(monkeypatch, db)
+  assert preview["ready"] is True and preview["listing"]
+  assert preview["checklist"][0]["code"] == "payments_unchecked"
+  assert preview["checklist"][0]["done"] is False
+
+  events.clear()
+  host[:] = [SimpleNamespace(status_code=201, headers={})]
+  assert (await _publish_payments_app(db, "0002", name)).status_code == 201
+  assert set(events) == {"read"}
+
+
+def _find_payments_app(db, name: str = "pocket-list"):
+  return community.find_published_source(
+    community.FindPublishedSourceIn(app_id=42, repository_name=name), db, None,
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["pocket-list", "chosen-by-hand"])
+async def test_a_publish_whose_reply_was_lost_can_be_found_after_a_payout_refusal(
+  monkeypatch, db, name,
+):
+  app = _local_app(db)
+  managed = github_app_source.repository_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository=f"octo-owner/{name}", local_app_id=community._local_app_id(app),
+  )
+  release = github_app_source.release_marker(
+    repository_marker=managed, accepted_commit="a" * 40,
+  )
+  events: list = []
+  # The only payout question is the first preview's: finding it asks nothing,
+  # and any call to the Store would find no reply.
+  _payments_app(
+    monkeypatch, [_NO_PAYOUTS], main=f"Publish\n\n{managed}\n{release}", events=events, name=name,
+  )
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is False
+
+  events.clear()
+  for _ in range(2):
+    answer = await _find_payments_app(db, name)
+    assert answer["found"] is True
+    assert answer["publication"]["status"] == "listing_pending"
+    assert answer["publication"]["repository_url"] == f"https://github.com/octo-owner/{name}"
+    assert answer["publication"]["commit_sha"] == "c" * 40
+  assert set(events) == {"read"}
+  # The listing opens again, so its owner can finish it once the Store allows it.
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main", [
+  None, "", f"Previous release\n\n{_MANAGED}", "Someone else's code",
+])
+async def test_looking_for_a_revision_github_does_not_have_changes_nothing(
+  monkeypatch, db, main,
+):
+  _local_app(db)
+  monkeypatch.setattr(github_app_source, "accepted_history_contains", lambda *_: False)
+  events: list = []
+  _payments_app(monkeypatch, [], main=main, events=events)
+  assert await _find_payments_app(db) == {"found": False}
+  assert set(events) == {"read"}
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [_NO_PAYOUTS, None])
+async def test_a_listing_on_offer_with_payouts_unknown_still_writes_nothing_without_a_yes(
+  monkeypatch, db, answer,
+):
+  _local_app(db)
+  events: list = []
+  _payments_app(monkeypatch, [None, answer], events=events)
+  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
+  with pytest.raises(HTTPException) as raised:
+    await _publish_payments_app(db, "0001")
+  assert raised.value.detail["code"] == (
+    "payments_unchecked" if answer is None else "payouts_required"
+  )
+  assert "write" not in events
+  assert community.read_publication_journal("app:42:pocket-list") is None
+
+
+@pytest.mark.asyncio
+async def test_a_payout_check_never_hides_source_that_is_already_public(monkeypatch, db):
+  _local_app(db)
+  # Only the first publish may ask: a second question would find no answer.
+  host = _payments_app(
+    monkeypatch, [_CAN_BE_PAID], stop=False,
+  )
+  refused = HTTPException(409, {"code": "payouts_required", "message": "Set up payouts first."})
+  host[:] = [refused, refused, SimpleNamespace(status_code=201, headers={})]
+
+  for key in ("0001", "0002"):
+    with pytest.raises(HTTPException) as raised:
+      await _publish_payments_app(db, key)
+    assert raised.value.detail["code"] == "payouts_required"
+    assert raised.value.detail["retryable"] is True
+    assert raised.value.detail["publication"]["status"] == "listing_pending"
+    assert raised.value.detail["publication"]["repository_url"] == (
+      "https://github.com/octo-owner/pocket-list"
+    )
+  assert (await _publish_payments_app(db, "0003")).status_code == 201
+  saved = await _publish_payments_app(db, "0004")
+  assert saved.status_code == 200
+  assert json.loads(saved.body)["status"] == "live"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("answer", "public_commit", "code"),
+  [
+    (_NO_PAYOUTS, None, "payouts_required"),
+    (_CAN_BE_PAID, None, None),
+    # Unknown shows as unknown; publishing asks again before anything is public.
+    (None, None, "payments_unchecked"),
+    # This very version is public already: opening it waits for no answer.
+    ("unasked", "a" * 40, None),
+    (_NO_PAYOUTS, "b" * 40, "payouts_required"),
+  ],
+)
+async def test_publication_preview_says_why_an_app_with_payments_cannot_be_listed(
+  monkeypatch, db, answer, public_commit, code,
+):
+  _local_app(db)
+  _payments_app(monkeypatch, [] if answer == "unasked" else [answer])
+  if public_commit is not None:
+    community_publish.write_publication_journal(community.new_publication_journal(
+      local_app_id="app:42:pocket-list", accepted_commit=public_commit,
+      repository_name="pocket-list", repository="octo-owner/pocket-list",
+      source_commit_sha="c" * 40,
+    ))
+
+  preview = await _preview_payments_app(monkeypatch, db)
+
+  assert preview["ready"] is (code != "payouts_required")
+  payments = [item for item in preview["checklist"] if item["id"] == "payments"]
+  assert [(item["code"], item["done"], item["automatic"]) for item in payments] == (
+    [] if code is None else [(code, False, True)]
+  )
+
+
+def test_a_payout_refusal_keeps_the_same_version_publishable():
+  for code in ("creator_market_disabled", "payouts_required", "payouts_unavailable"):
+    assert community._retryable_admission(409, code)
 
 
 @pytest.mark.asyncio
@@ -1462,3 +1854,334 @@ def test_existing_github_revisions_must_use_the_root_manifest():
     community.ExistingGitHubRevisionIn(
       **body, manifest_path="apps/pocket-list/mobius.json",
     )
+
+
+# A listing's previous release: proof commit PROOF on its own branch, whose
+# single parent SOURCE holds the same tree. NEW is the commit being published.
+_PREVIOUS_PROOF = "1" * 40
+_PREVIOUS_SOURCE = "2" * 40
+_NEW_SOURCE = "a" * 40
+
+
+def _history_publish_fakes(
+  monkeypatch, *, compare_status, publications=None, existing_proof=None,
+):
+  """Fake broker and GitHub around one republish of an existing listing.
+
+  ``compare_status`` is GitHub's compare verdict from the previous source to
+  the new commit; None models unrelated histories (GitHub answers 404).
+  """
+  github_calls = []
+  captured = {}
+
+  class Client:
+    async def __aenter__(self):
+      return self
+
+    async def __aexit__(self, *_):
+      return None
+
+  async def fake_github(client, method, path, *, body=None, allow_not_found=False):
+    github_calls.append((method, path, body))
+    if path == "/user":
+      return {"id": 77, "login": "octo-owner"}, 200
+    if path == "/repos/octo-owner/pocket-list":
+      return {
+        "full_name": "octo-owner/pocket-list", "private": False,
+        "owner": {"id": 77},
+      }, 200
+    if method == "GET" and path.endswith("/git/commits/" + _NEW_SOURCE):
+      return {"tree": {"sha": "b" * 40}}, 200
+    if method == "GET" and path.endswith("/git/commits/" + _PREVIOUS_PROOF):
+      return {
+        "tree": {"sha": "9" * 40}, "parents": [{"sha": _PREVIOUS_SOURCE}],
+      }, 200
+    if method == "GET" and path.endswith("/git/commits/" + _PREVIOUS_SOURCE):
+      return {"tree": {"sha": "9" * 40}, "parents": []}, 200
+    if "/compare/" in path:
+      assert allow_not_found
+      assert f"/compare/{_PREVIOUS_SOURCE}...{_NEW_SOURCE}" in path
+      if compare_status is None:
+        return None, 404
+      return {"status": compare_status}, 200
+    if "/git/ref/heads/" in path:
+      if existing_proof is None:
+        return None, 404
+      return {"object": {"sha": "e" * 40}}, 200
+    if method == "GET" and path.endswith("/commits/" + "e" * 40):
+      return {
+        "commit": {"message": existing_proof},
+        "parents": [{"sha": _NEW_SOURCE}],
+      }, 200
+    if path.endswith("/git/commits") and method == "POST":
+      return {"sha": "c" * 40}, 201
+    if path.endswith("/git/refs") and method == "POST":
+      return {"ref": body["ref"]}, 201
+    raise AssertionError((method, path, body, allow_not_found))
+
+  async def fake_broker(method, path, **kwargs):
+    if path == "/identity":
+      return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    assert (method, path) == ("GET", "/v1/community/publications")
+    if isinstance(publications, Exception):
+      raise publications
+    return {
+      "items": publications if publications is not None else [{
+        "local_app_id": "app:42:pocket-list",
+        "status": "live",
+        "repository": "Octo-Owner/Pocket-List",
+        "commit_sha": _PREVIOUS_PROOF,
+        "revision_id": "rev_1",
+      }],
+      "next_offset": None,
+    }, 200, {}
+
+  async def fake_request(method, path, **kwargs):
+    captured.update(method=method, path=path, **kwargs)
+    return SimpleNamespace(status_code=201)
+
+  monkeypatch.setattr(community.github_auth, "get_token", lambda: "local-only-token")
+  monkeypatch.setattr(community.community_broker, "request", fake_broker)
+  monkeypatch.setattr(github_app_source.httpx, "AsyncClient", lambda **kwargs: Client())
+  monkeypatch.setattr(github_app_source, "github_json", fake_github)
+  monkeypatch.setattr(community, "_request", fake_request)
+  return github_calls, captured
+
+
+def _republish(reason=None):
+  return community._publish_existing_github_revision(
+    community.ExistingGitHubRevisionIn(
+      repository="octo-owner/pocket-list",
+      commit_sha=_NEW_SOURCE,
+      public_identity="github",
+      history_restart_reason=reason,
+    ),
+    "store:publish:0000000000000002",
+  )
+
+
+def _proof_writes(github_calls):
+  commits = [body for method, path, body in github_calls
+             if method == "POST" and path.endswith("/git/commits")]
+  refs = [body for method, path, body in github_calls
+          if method == "POST" and path.endswith("/git/refs")]
+  return commits, refs
+
+
+@pytest.mark.asyncio
+async def test_republish_refuses_an_undeclared_history_restart(monkeypatch):
+  """A release that does not descend from the listing's previous one would
+  break every existing install's update, so it is never published silently."""
+  github_calls, captured = _history_publish_fakes(monkeypatch, compare_status=None)
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 409
+  assert raised.value.detail["code"] == "release_history_restarted"
+  assert raised.value.detail["retryable"] is False
+  assert "history restart" in raised.value.detail["message"]
+  assert _proof_writes(github_calls) == ([], [])
+  assert captured == {}
+
+
+@pytest.mark.asyncio
+async def test_republish_refuses_a_release_behind_the_previous_one(monkeypatch):
+  github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="behind")
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.detail["code"] == "release_history_restarted"
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_declared_history_restart_marks_its_own_release_proof(monkeypatch):
+  github_calls, captured = _history_publish_fakes(monkeypatch, compare_status=None)
+
+  response = await _republish("Removed private data\nfrom old commits")
+
+  assert response.status_code == 201
+  (commit,), (ref,) = _proof_writes(github_calls)
+  lines = commit["message"].splitlines()
+  marker = lines.index("[mobius-store-history-restart]")
+  # The publisher's reason is one line: it can never forge further lines.
+  assert lines[marker + 1] == "Reason: Removed private data from old commits"
+  assert "[mobius-store-proof:" in commit["message"]
+  assert commit["parents"] == [_NEW_SOURCE]
+  assert ref["ref"].startswith("refs/heads/mobius-release-")
+  assert ref["ref"].endswith("-restart")
+  assert captured["body"]["ownership_proof"]["parent_sha"] == _NEW_SOURCE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "Not a restart"])
+async def test_continuing_release_is_published_unmarked(monkeypatch, reason):
+  """Continuity is checked from the previous proof's parent; a declared
+  reason is ignored when the history did not actually restart."""
+  github_calls, captured = _history_publish_fakes(monkeypatch, compare_status="ahead")
+
+  response = await _republish(reason)
+
+  assert response.status_code == 201
+  (commit,), (ref,) = _proof_writes(github_calls)
+  assert "[mobius-store-history-restart]" not in commit["message"]
+  assert not ref["ref"].endswith("-restart")
+  assert captured["body"]["github"]["commit_sha"] == "c" * 40
+
+
+@pytest.mark.asyncio
+async def test_first_listing_needs_no_history_check(monkeypatch):
+  github_calls, _ = _history_publish_fakes(
+    monkeypatch, compare_status=None,
+    publications=[{
+      "status": "live", "repository": "octo-owner/another-app",
+      "commit_sha": _PREVIOUS_PROOF,
+    }],
+  )
+
+  response = await _republish()
+
+  assert response.status_code == 201
+  assert not any("/compare/" in path for _, path, _ in github_calls)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_previous_release_fails_closed_and_retryable(monkeypatch):
+  github_calls, _ = _history_publish_fakes(
+    monkeypatch, compare_status="ahead",
+    publications=community.CommunityBrokerError(503, "down"),
+  )
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 503
+  assert raised.value.detail["code"] == "release_history_unavailable"
+  assert raised.value.detail["retryable"] is True
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("existing", "reused"), [
+  ("[mobius-store-history-restart]\nReason: first reason", True),
+  ("", False),
+])
+async def test_restart_proof_branch_is_reused_only_when_it_declares_one(
+  monkeypatch, existing, reused,
+):
+  """A retried declared restart reuses its own proof (keeping the reason it
+  was first declared with); a plain proof never stands in for one."""
+  marker = community._release_proof_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository="octo-owner/pocket-list", parent_sha=_NEW_SOURCE,
+    manifest_path="mobius.json",
+  )
+  github_calls, captured = _history_publish_fakes(
+    monkeypatch, compare_status=None,
+    existing_proof=f"Möbius App Store release proof\n\n{marker}\n\n{existing}",
+  )
+
+  if reused:
+    response = await _republish("second reason")
+    assert response.status_code == 201
+    assert captured["body"]["github"]["commit_sha"] == "e" * 40
+  else:
+    with pytest.raises(HTTPException) as raised:
+      await _republish("second reason")
+    assert raised.value.status_code == 409
+  assert _proof_writes(github_calls) == ([], [])
+
+
+def test_history_restart_reason_is_trimmed_and_bounded():
+  body = community.ExistingGitHubRevisionIn(
+    repository="octo-owner/pocket-list", commit_sha=_NEW_SOURCE,
+    history_restart_reason="  Removed a leaked key  ",
+  )
+  assert body.history_restart_reason == "Removed a leaked key"
+  for invalid in ("   ", "x" * 501):
+    with pytest.raises(ValueError):
+      community.ExistingGitHubRevisionIn(
+        repository="octo-owner/pocket-list", commit_sha=_NEW_SOURCE,
+        history_restart_reason=invalid,
+      )
+
+
+@pytest.mark.asyncio
+async def test_publication_pages_that_do_not_advance_fail_closed(monkeypatch):
+  github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="ahead")
+
+  async def stuck_broker(method, path, **kwargs):
+    if path == "/identity":
+      return {"issuer": "https://www.mobius.you", "subject": "user_owner"}, 200, {}
+    return {"items": [], "next_offset": kwargs["params"]["offset"]}, 200, {}
+
+  monkeypatch.setattr(community.community_broker, "request", stuck_broker)
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 503
+  assert raised.value.detail["code"] == "release_history_unavailable"
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_github_failing_the_continuity_check_is_retryable(monkeypatch):
+  github_calls, _ = _history_publish_fakes(monkeypatch, compare_status="ahead")
+  answer = github_app_source.github_json
+
+  async def compare_fails(client, method, path, **kwargs):
+    if "/compare/" in path:
+      raise HTTPException(502, "Server Error")
+    return await answer(client, method, path, **kwargs)
+
+  monkeypatch.setattr(github_app_source, "github_json", compare_fails)
+
+  with pytest.raises(HTTPException) as raised:
+    await _republish()
+
+  assert raised.value.status_code == 503
+  assert raised.value.detail["code"] == "release_history_unavailable"
+  assert raised.value.detail["retryable"] is True
+  assert _proof_writes(github_calls) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_retried_restart_already_live_reuses_its_restart_proof(monkeypatch):
+  """The first attempt went live but its answer was lost: the live release is
+  now that restart proof, which the same commit continues. The retry keeps the
+  restart form, so it names the same proof commit again."""
+  restart_proof = "e" * 40
+  marker = community._release_proof_marker(
+    issuer="https://www.mobius.you", subject="user_owner",
+    repository="octo-owner/pocket-list", parent_sha=_NEW_SOURCE,
+    manifest_path="mobius.json",
+  )
+  github_calls, captured = _history_publish_fakes(
+    monkeypatch, compare_status=None,
+    publications=[{
+      "status": "live", "repository": "octo-owner/pocket-list",
+      "commit_sha": restart_proof,
+    }],
+    existing_proof=(
+      f"Möbius App Store release proof\n\n{marker}\n\n"
+      "[mobius-store-history-restart]\nReason: first reason"
+    ),
+  )
+  answer = github_app_source.github_json
+
+  async def with_live_restart_proof(client, method, path, **kwargs):
+    if method == "GET" and path.endswith("/git/commits/" + restart_proof):
+      return {"tree": {"sha": "b" * 40}, "parents": [{"sha": _NEW_SOURCE}]}, 200
+    return await answer(client, method, path, **kwargs)
+
+  monkeypatch.setattr(github_app_source, "github_json", with_live_restart_proof)
+
+  response = await _republish("first reason")
+
+  assert response.status_code == 201
+  assert captured["body"]["github"]["commit_sha"] == restart_proof
+  assert _proof_writes(github_calls) == ([], [])
+  assert any(path.endswith("-restart") for _, path, _ in github_calls)

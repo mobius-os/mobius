@@ -9,6 +9,7 @@ import {
   goalMessageObjectiveFromText, goalPresentationFromRuntime, goalTaskDisplayStatus,
   normalizeGoalPresentation, progressRailViewModel, visibleGoalTasks,
 } from '../goalProgress.js'
+import { runtimeTranscriptReconcile } from '../chatRuntimeState.js'
 const chatView = readFileSync(new URL('../ChatView.jsx', import.meta.url), 'utf8')
 const streamConnection = readFileSync(new URL('../useStreamConnection.js', import.meta.url), 'utf8')
 const progressRail = readFileSync(new URL('../ProgressRail.jsx', import.meta.url), 'utf8')
@@ -164,8 +165,8 @@ test('ChatView retains settled goals independently of transport liveness', () =>
   )
   assert.match(
     chatView,
-    /if \(endingGoal \|\| \(pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
-    'the existing authoritative refresh owns completed versus paused Goal status',
+    /if \(!handlingStopRef\.current\s*&& \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\)\) \{\s*fetchMessages\(\{ force: true, authoritative: true \}\)/,
+    'the existing authoritative refresh owns completed versus paused Goal status, except while a Stop runs: it pauses the Goal itself',
   )
   assert.match(
     chatView,
@@ -336,6 +337,11 @@ test('the goal rail confirms and clears directly, sourced domain-neutrally', () 
     /\.chat__progress-step--completed\s*\{\s*color: var\(--muted\)/,
     'completed Goal status should stay visually neutral',
   )
+  assert.match(chatCss, /\n\.chat__progress-step \{[^}]*font-weight: 600;/,
+    'every milestone shares one weight, so a label keeps its width when it becomes current')
+  assert.doesNotMatch(chatCss, /\.chat__progress-step--(current|completed)\s*\{[^}]*font-weight/)
+  assert.match(chatCss, /\n\.chat__progress-step--button \{[^}]*font: inherit;[^}]*font-weight: 600;/,
+    'a milestone rendered as one button keeps the shared weight after its font reset')
   assert.doesNotMatch(progressRail, /chat__progress-toggle-mark/,
     'the whole goal label should expand naturally without a disclosure arrow')
 })
@@ -361,9 +367,11 @@ function invalidationHarness({ running = false } = {}) {
     externalReconcileInFlightRef: { current: false }, externalClaimedRunRef: { current: false },
     sendingRef: { current: running }, isStreamingRef: { current: running },
     localStartRequestRef: { current: null }, fetchGenRef: { current: 0 }, chatId: 'owner',
+    handlingStopRef: { current: false },
     chatRunSignalDelta, invalidateSharedRuntimeRead: () => {},
     readRuntime: async () => {}, readDetail: async () => {},
     refreshRuntimeState: (...args) => state.readRuntime(...args),
+    reconcileRuntimeState: (...args) => state.readRuntime(...args),
     fetchMessages: (...args) => state.readDetail(...args),
   }
   const drain = new Function('state', `const { ${Object.keys(state).join(', ')} } = state; return ${callback}`)(state)
@@ -420,7 +428,7 @@ test('idle invalidation re-downloads the transcript only when the runtime read c
 
 // Runs the real refreshRuntimeState against a fake server, so the drain sees
 // the same transcript proof the mounted chat would.
-function runtimeRefreshHarness(owner, server) {
+function runtimeRefreshHarness(owner, server, overrides = {}) {
   const callback = chatView.match(/const refreshRuntimeState = useCallback\((async \(\{ shared = false \} = \{\}\) => \{[\s\S]*?\n  \}), \[/)[1]
   const noop = () => {}
   const harness = { cache: chatDetailCacheValue(server.detail()), detailReads: 0 }
@@ -435,6 +443,7 @@ function runtimeRefreshHarness(owner, server) {
     sharedRuntimeRead: (_chatId, read) => read(), inspectRuntimeSnapshot: () => ({ adopt: true, settled: null }),
     shouldAdoptRuntimeAssistantOwner: () => false, shouldRecoverSettledRuntime: () => false,
     shouldRetireSettledRunMarker: () => false, shouldRefetchTranscriptForRuntime,
+    liveStreamAssistantOwner: () => null,
     queryClient: { getQueryData: () => harness.cache }, chatMessagesQueryKey: chatId => ['chat', chatId],
     goalPresentationFromRuntime, normalizeBackgroundHelpers: value => value,
     hasPendingQuestionMessage: () => true, pendingQueue: { hydrate: noop },
@@ -444,7 +453,11 @@ function runtimeRefreshHarness(owner, server) {
     setSending: noop, setServerRunningLocalState: noop, setGoalPresentationLocalState: noop,
     setLiveQuestionId: noop, applyOwnerProjection: noop, ownerRequestsOf: () => [], setArmedWaits: noop, setServerHandoff: noop,
     setChatCompacting: noop, setBackgroundHelpers: noop,
+    runtimeTranscriptReconcile, hasUnloadedNewerRef: { current: false },
+    latestDeferredRef: { current: false },
+    ...overrides,
   }
+  harness.scope = scope
   harness.refreshRuntimeState = new Function(...Object.keys(scope), `return ${callback}`)(...Object.values(scope))
   owner.state.readRuntime = harness.refreshRuntimeState
   owner.state.readDetail = async () => {
@@ -491,6 +504,52 @@ test('an idle Wait cancelled with an unchanged transcript still refreshes its ca
   await owner.drain()
   assert.equal(harness.detailReads, 1, 'the runtime proof reads the page once, and the drain trusts it')
   assert.deepEqual(harness.cache.messages[0].wait_summaries, [{ id: 'ci-wait', status: 'cancelled' }])
+})
+
+test('a window detached from the latest message settles a run that finished unseen without reading the transcript', async () => {
+  const owner = invalidationHarness({ running: true })
+  owner.state.isStreamingRef.current = false
+  const server = {
+    running: true, updatedAt: '2026-11-04T10:00:00',
+    detail() {
+      return { ...this.runtime(), offset: 0, total: 1,
+        messages: [{ role: 'assistant', id: 'answer', content: 'Working.' }] }
+    },
+    runtime() {
+      return { running: this.running, updated_at: this.updatedAt, run_id: 'run-1',
+        pending_messages: [] }
+    },
+  }
+  const calls = { sending: [], serverRunning: [], hydrated: 0, transcriptReads: 0 }
+  const latestDeferredRef = { current: false }
+  const harness = runtimeRefreshHarness(owner, server, {
+    hasUnloadedNewerRef: { current: true },
+    latestDeferredRef,
+    setSending: value => calls.sending.push(value),
+    setServerRunningLocalState: value => calls.serverRunning.push(value),
+    pendingQueue: { hydrate: () => { calls.hydrated++ } },
+    // ChatView's fetchMessages defers every read while the window is detached.
+    fetchMessages: async () => {
+      calls.transcriptReads++
+      latestDeferredRef.current = true
+      return undefined
+    },
+  })
+  // The run finishes; this view never receives the finish event, so the
+  // fallback poll's idle runtime read is the first to disprove the cache.
+  server.running = false
+  server.updatedAt = '2026-11-04T10:05:00'
+  const runtime = await harness.refreshRuntimeState()
+  assert.equal(runtime?.transcriptCurrent, false, 'the transcript is still behind')
+  assert.equal(calls.transcriptReads, 0, 'the reader stays on the detached window')
+  assert.equal(latestDeferredRef.current, true, 'attaching reads the transcript once')
+  assert.deepEqual(calls.sending, [false], 'Stop clears')
+  assert.deepEqual(calls.serverRunning, [false])
+  assert.equal(calls.hydrated, 1, 'the queue is published')
+  // Repeated polls keep the composer settled the same way.
+  await harness.refreshRuntimeState()
+  assert.deepEqual(calls.sending, [false, false])
+  assert.equal(calls.transcriptReads, 0)
 })
 
 test('nested live invalidations arriving during a read drain again and keep the same Goal attached', async () => {

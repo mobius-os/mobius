@@ -168,18 +168,17 @@ def arm(
     return ArmOutcome("already_armed", current)
   path.parent.mkdir(parents=True, exist_ok=True)
   _unlink_quietly(partial)
-  # A wrongly sized reserve counts as free space for this decision: it is
-  # released below before the new one is allocated.
-  free = int(disk_usage(path.parent).free) + current
+  # Stage the replacement beside the old reserve. If there is not enough
+  # room, retain the smaller reserve rather than briefly holding nothing.
+  free = int(disk_usage(path.parent).free)
   if free < target_bytes:
     return ArmOutcome("no_room", current, f"{free} bytes free")
-  _unlink_quietly(path)
 
   allocate = fallocate or _libc_fallocate()
   try:
     fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
   except OSError as exc:
-    return ArmOutcome("failed", 0, f"open: {exc}")
+    return ArmOutcome("failed", current, f"open: {exc}")
   try:
     try:
       result = allocate(fd, target_bytes) if allocate else errno.ENOSYS
@@ -198,15 +197,15 @@ def arm(
     if not holds(allocated, target_bytes):
       _unlink_quietly(partial)
       return ArmOutcome(
-        "unsupported", 0,
+        "unsupported", current,
         f"filesystem shows {allocated} of {target_bytes} bytes allocated",
       )
     os.replace(partial, path)
   except OSError as exc:
     _unlink_quietly(partial)
     if exc.errno == errno.ENOSPC:
-      return ArmOutcome("no_room", 0, "disk filled while arming")
-    return ArmOutcome("failed", 0, str(exc))
+      return ArmOutcome("no_room", current, "disk filled while arming")
+    return ArmOutcome("failed", current, str(exc))
   return ArmOutcome("armed", allocated)
 
 

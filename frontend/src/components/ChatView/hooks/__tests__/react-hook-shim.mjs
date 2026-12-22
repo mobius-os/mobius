@@ -41,6 +41,18 @@ export function __setRerender(fn) {
   _rerender = fn
 }
 
+// Context without a component tree: a hook driven by renderHook sits under
+// no provider, so it reads the context's default value.
+export function createContext(defaultValue) {
+  const context = { _defaultValue: defaultValue }
+  context.Provider = ({ children }) => children
+  return context
+}
+
+export function useContext(context) {
+  return context?._defaultValue
+}
+
 export function useState(initial) {
   const i = _slotIndex++
   if (_slots[i] === undefined) {
@@ -79,6 +91,14 @@ export function useRef(initial) {
     _slots[i] = { current: initial }
   }
   return _slots[i]
+}
+
+// A stable id per hook slot, as React's useId gives one per component.
+let idCounter = 0
+export function useId() {
+  const ref = useRef(null)
+  if (ref.current == null) ref.current = `:shim${(idCounter += 1)}:`
+  return ref.current
 }
 
 export function useCallback(fn, deps) {
@@ -167,17 +187,20 @@ export function useEffect(fn, deps) {
 }
 
 function _flushEffects() {
-  // Drain in registration order. Effects that call setState would
+  // React completes the cleanup pass for all changed layout effects before
+  // running any of their new setups. Interleaving each cleanup/setup masks
+  // handoff races when an earlier effect needs a later effect's old bridge.
+  // Effects that call setState would
   // re-trigger _rerender → run → another flush; the hooks tested here
   // only mutate refs or re-set the same state inside effects, so the
   // recursion concern is theoretical. If you hit it, gate _flushEffects
   // behind a depth counter or move setState callers to
   // useEffect-with-deferred-flush.
   const toRun = _pendingEffects.splice(0)
-  for (const { slot, fn } of toRun) {
-    // Tear down the previous subscription before re-establishing it, so a
-    // re-fire cannot leave two live observers behind (React's order too).
+  for (const { slot } of toRun) {
     if (typeof slot.cleanup === 'function') slot.cleanup()
+  }
+  for (const { slot, fn } of toRun) {
     const cleanup = fn()
     slot.cleanup = typeof cleanup === 'function' ? cleanup : null
   }

@@ -1,6 +1,7 @@
 {
   "scripts": {
     "probe:font-handoff": "node backend/scripts/probe-font-handoff.mjs",
+    "smoke:owner-questions": "node backend/scripts/smoke-owner-questions.mjs",
     "test:e2e-harness": "node --test tests/*.test.mjs",
     "test:packager": "node --test scripts/package-static-app.test.mjs"
   },

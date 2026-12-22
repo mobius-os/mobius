@@ -812,6 +812,80 @@ def test_fetch_and_promote_rejects_store_release_proof_rollback(tmp_path):
   assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == proof_v2
 
 
+def _restarted_release(fixture, branch, message):
+  """A publisher's rewritten history: a parentless root on its own branch."""
+  env = app_git._git_env(fixture)
+  subprocess.run(
+    ["git", "-C", str(fixture), "checkout", "-q", "--orphan", branch],
+    check=True, env=env,
+  )
+  (fixture / "index.jsx").write_text("export default () => 'v2 scrubbed'\n")
+  subprocess.run(
+    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+     "-C", str(fixture), "commit", "-qam", message],
+    check=True, env=env,
+  )
+  return subprocess.run(
+    ["git", "-C", str(fixture), "rev-parse", "HEAD"],
+    check=True, capture_output=True, text=True, env=env,
+  ).stdout.strip()
+
+
+@pytest.mark.parametrize(("message", "declared", "reason"), [
+  (
+    "Scrubbed\n\n" + app_git.history_restart_message("Removed private data"),
+    True, "Removed private data",
+  ),
+  ("Scrubbed without a declaration", False, None),
+])
+def test_promote_reports_a_history_restart_with_its_declared_reason(
+  tmp_path, message, declared, reason,
+):
+  """A release on new, unrelated history is a restart the owner must accept;
+  promotion names it, with the publisher's declared reason, and moves nothing."""
+  fixture = tmp_path / "fixture"
+  bare = tmp_path / "fixture.git"
+  subprocess.run(["git", "init", "-q", "-b", "main", str(fixture)], check=True)
+  (fixture / "index.jsx").write_text("export default () => 'v1'\n")
+  _commit_all(fixture, "v1")
+  restarted = _restarted_release(fixture, "rewritten", message)
+  subprocess.run(
+    ["git", "clone", "-q", "--bare", str(fixture), str(bare)], check=True,
+    env=app_git._git_env(fixture),
+  )
+  source_dir = tmp_path / "source"
+  source_dir.mkdir()
+  _clone(source_dir, bare.as_uri(), "main")
+  app_git.align_local_to_upstream(source_dir)
+  previous = app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH)
+  fetched = _fetch(source_dir, "rewritten")
+  assert fetched == restarted
+
+  assert app_git.upstream_history_restart(source_dir, previous, fetched) == (
+    app_git.HistoryRestart(declared=declared, reason=reason)
+  )
+  with pytest.raises(app_git.UpstreamHistoryRestarted) as raised:
+    app_git.promote_upstream(source_dir, fetched)
+  assert raised.value.previous_sha == previous
+  assert raised.value.fetched_sha == restarted
+  assert raised.value.restart == app_git.HistoryRestart(declared, reason)
+  assert app_git.head_sha(source_dir, app_git.UPSTREAM_BRANCH) == previous
+
+
+def test_history_restart_reason_stays_one_line():
+  block = app_git.history_restart_message("leaked\nReason: forged\x00 key")
+  assert block.splitlines() == [
+    app_git.HISTORY_RESTART_MARKER, "Reason: leaked Reason: forged key",
+  ]
+  assert app_git.declared_history_restart(f"proof\n\n{block}").reason == (
+    "leaked Reason: forged key"
+  )
+  assert app_git.declared_history_restart("proof") == app_git.HistoryRestart(False)
+  # Any commit can carry the marker, so a hand-written reason is folded too.
+  hand_written = f"x\n{app_git.HISTORY_RESTART_MARKER}\nReason: a\u202e\tb  c"
+  assert app_git.declared_history_restart(hand_written).reason == "a b c"
+
+
 def test_fetch_and_promote_rejects_unrelated_origin_without_moving_ref(tmp_path):
   """A synthetic app that accidentally has an origin remote must not have its
   installer-owned upstream branch moved onto unrelated real-repo history."""
@@ -2214,6 +2288,7 @@ def test_explicit_base_materializes_delete_modify_conflict(tmp_path):
   )
 
   assert conflicts == ["retired.js"]
+  assert (repo / "retired.js").read_text() == "export const value = 'upstream'\n"
   assert app_git.has_unresolved_conflicts(repo) is True
   assert (repo / ".git" / "MERGE_HEAD").exists()
   assert not (repo / "obsolete.svg").exists()
@@ -5055,3 +5130,101 @@ def test_boot_sweep_removes_unfinished_transfers(tmp_path, monkeypatch):
   (root / "fetch-leftover" / "objects").mkdir(parents=True)
   startup._sweep_git_transfers(None)
   assert not root.exists()
+
+
+def test_editable_merge_preserves_preview_rename_mode_and_binary_decisions(tmp_path):
+  repo = tmp_path / "app"
+  app_git.ensure_repo(repo)
+  original = {
+    "renamed": b"one\ntwo\nthree\nfour\nfive\n",
+    "split": b"different contents\n",
+    "script": b"echo base\n",
+    "binary\rfile": b"base\0",
+  }
+  def release(files, version):
+    return app_git.record_upstream(repo, files, "https://x/mobius.json", version)
+
+  base = release(original, "1")
+  app_git.align_local_to_upstream(repo)
+  (repo / "renamed").rename(repo / "new name")
+  (repo / "split").rename(repo / "local")
+  (repo / "script").chmod(0o755)
+  (repo / "binary\rfile").write_bytes(b"local\0")
+  local = app_git.commit_local(repo, "Rename files and make script executable")
+  incoming = {**original, "renamed": original["renamed"] + b"six\n",
+              "script": b"echo incoming\n", "binary\rfile": b"incoming\0"}
+  incoming["remote"] = incoming.pop("split")
+  target = release(incoming, "2")
+
+  expected = {"binary\rfile", "split", "local", "remote"}
+  preview = app_git.merge_refs(repo, local, target, merge_base=base)
+  assert set(preview.conflict_paths) == expected
+  assert set(app_git.start_conflict_merge(repo, merge_base=base)) == expected
+  assert (repo / "new name").read_bytes() == incoming["renamed"]
+  assert (repo / "script").read_bytes() == incoming["script"]
+  assert (repo / "script").stat().st_mode & stat.S_IXUSR
+  for stage, contents in enumerate((b"base\0", b"local\0", b"incoming\0"), start=1):
+    assert subprocess.check_output(["git", "-C", repo, "show", f":{stage}:binary\rfile"]) == contents
+  assert app_git.abort_in_progress_merge(repo)
+  assert (repo / "new name").read_bytes() == original["renamed"]
+  assert not (repo / "remote").exists()
+
+
+def _released_app(tmp_path, files):
+  repo = tmp_path / "app"
+  app_git.ensure_repo(repo)
+  base = app_git.record_upstream(repo, files, "https://x/mobius.json", "1")
+  app_git.align_local_to_upstream(repo)
+  return repo, base
+
+
+def test_directory_rename_split_is_a_pathless_conflict_not_an_error(tmp_path):
+  # Git reports a conflict with no unmerged entries when a directory is
+  # renamed to two places and upstream adds a file inside it.
+  repo, base = _released_app(tmp_path, {"a/x": b"x\n", "a/y": b"y\n"})
+  (repo / "b").mkdir()
+  (repo / "c").mkdir()
+  (repo / "a" / "x").rename(repo / "b" / "x")
+  (repo / "a" / "y").rename(repo / "c" / "y")
+  local = app_git.commit_local(repo, "Split a directory")
+  target = app_git.record_upstream(
+    repo, {"a/x": b"x\n", "a/y": b"y\n", "a/z": b"z\n"}, "https://x/mobius.json", "2",
+  )
+
+  preview = app_git.merge_refs(repo, local, target, merge_base=base)
+  assert preview.status == "conflict"
+  assert preview.conflict_paths == []
+  assert app_git.start_conflict_merge(repo, merge_base=base) == []
+  assert not app_git.merge_in_progress(repo)
+  assert app_git.head_sha(repo, app_git.LOCAL_BRANCH) == local
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_editable_merge_parks_a_file_against_a_symlink_or_directory(tmp_path, kind):
+  repo, base = _released_app(tmp_path, {"entry": b"base\n", "keep": b"keep\n"})
+  (repo / "entry").unlink()
+  if kind == "symlink":
+    (repo / "entry").symlink_to("keep")
+  else:
+    (repo / "entry").mkdir()
+    (repo / "entry" / "inner").write_bytes(b"inner\n")
+  local = app_git.commit_local(repo, f"Replace entry with a {kind}")
+  target = app_git.record_upstream(
+    repo, {"entry": b"incoming\n", "keep": b"keep\n"}, "https://x/mobius.json", "2",
+  )
+
+  preview = app_git.merge_refs(repo, local, target, merge_base=base)
+  assert preview.status == "conflict" and preview.conflict_paths
+  paths = app_git.start_conflict_merge(repo, merge_base=base)
+  assert sorted(paths) == sorted(preview.conflict_paths)
+  unmerged = subprocess.check_output(
+    ["git", "-C", repo, "ls-files", "-u", "-z"],
+  ).decode().split("\0")
+  assert {row.split("\t", 1)[1] for row in unmerged if row} == set(paths)
+  if kind == "directory":
+    assert (repo / "entry" / "inner").read_bytes() == b"inner\n"
+  else:
+    assert os.readlink(repo / "entry") == "keep"
+  assert app_git.abort_in_progress_merge(repo)
+  assert not app_git.merge_in_progress(repo)
+  assert app_git.head_sha(repo, app_git.LOCAL_BRANCH) == local

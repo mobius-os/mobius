@@ -5,7 +5,6 @@ import { api, BASE, jsonOrThrow } from '../../api/client.js'
 import { projectQueries } from '../../hooks/queries.js'
 import {
   artifactEntryPath,
-  artifactPreviewRevision,
   artifactPreviewKind,
   artifactStatus,
   artifactStatusPill,
@@ -13,6 +12,7 @@ import {
   isBuilding,
   normalizeArtifacts,
 } from '../../lib/projectArtifacts.js'
+import { pinnedPreviewRevision } from '../../lib/projectArtifactViews.js'
 import ProjectPdfPreview from './ProjectPdfPreview.jsx'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
 import { assembleProjectHtmlPreview } from '../../lib/projectPreview.js'
@@ -26,7 +26,8 @@ import './ArtifactViewerControls.css'
 // renders in a sandboxed iframe with NO allow-same-origin (its JS can never
 // read the parent token); PDFs render through pdfjs; images use a private
 // object URL. The preview hot-swaps when a build finishes, and the viewer
-// offers a back bar whenever its host provides project navigation.
+// offers a back bar whenever its host provides project navigation. Full screen
+// shows the result alone on the whole screen; Escape returns.
 export default function ArtifactWorkspace({ projectId, project, onOpenApp, artifactId, projectName, onOpenProject, readOnly = false, allowOpenInNewTab = false }) {
   const artifactsQuery = useQuery({
     queryKey: projectQueries.keys.artifacts(projectId),
@@ -55,15 +56,9 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   const [busy, setBusy] = useState(false)
   const pill = artifactStatusPill(artifact, { building: busy })
   const [error, setError] = useState('')
-  const successfulPreviewRevision = artifactPreviewRevision(artifact)
-  const previewVersionRef = useRef('')
-  // Keep the last successful output mounted while its replacement builds.
-  // The next durable completion revision replaces it even if the transient
-  // building state was coalesced out of the query stream.
-  if (successfulPreviewRevision) {
-    previewVersionRef.current = successfulPreviewRevision
-  }
-  const previewVersion = previewVersionRef.current
+  const surfaceRef = useRef(null)
+  const [canFullscreen] = useState(() => typeof document !== 'undefined' && !!document.fullscreenEnabled)
+  const previewVersion = usePinnedPreviewRevision(artifact)
 
   async function build() {
     if (busy || isBuilding(artifact)) return
@@ -87,30 +82,35 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
     </div></section>
   }
   if (artifactsQuery.isLoading) {
-    return <section className="artifact-workspace" aria-busy="true"><p className="projects-empty" role="status">Loading Result…</p></section>
+    return <section className="artifact-workspace" aria-busy="true"><p className="projects-empty" role="status">Loading artifact…</p></section>
   }
   if (!artifact) {
     return (
       <section className="artifact-workspace">
         <div className="projects-empty" role="alert">
-          <p>This Result is no longer available.</p>
+          <p>This artifact is no longer available.</p>
           {onOpenProject && <button type="button" onClick={onOpenProject}>Back to project</button>}
         </div>
       </section>
     )
   }
 
-  // Rebuild and Open in new tab sit beside the status in the header; a surface
-  // without a header shows them as their own strip.
-  const resultActions = hasOutput && ['pdf', 'html'].includes(preview) && (!readOnly || (preview === 'html' && allowOpenInNewTab)) && (
-    <div className="artifact-viewer__actions" role="toolbar" aria-label="Result actions">
-      {!readOnly && <button type="button" disabled={busy || isBuilding(artifact)} onClick={build}>{busy || isBuilding(artifact) ? 'Building…' : 'Rebuild'}</button>}
-      {preview === 'html' && allowOpenInNewTab && <a href={`${BASE}/shell/?${new URLSearchParams({ project: projectId, result: artifactId })}`} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
+  // Rebuild, Open in new tab and Full screen sit beside the status in the
+  // header; a surface without a header shows them as their own strip.
+  const viewable = hasOutput && !!entryPath && ['html', 'pdf', 'image'].includes(preview)
+  const rebuild = hasOutput && ['pdf', 'html'].includes(preview) && !readOnly
+  const openInNewTab = hasOutput && preview === 'html' && allowOpenInNewTab
+  const fullscreen = viewable && canFullscreen
+  const resultActions = (rebuild || openInNewTab || fullscreen) && (
+    <div className="artifact-viewer__actions" role="toolbar" aria-label="Artifact actions">
+      {rebuild && <button type="button" disabled={busy || isBuilding(artifact)} onClick={build}>{busy || isBuilding(artifact) ? 'Building…' : 'Rebuild'}</button>}
+      {openInNewTab && <a href={`${BASE}/shell/?${new URLSearchParams({ project: projectId, result: artifactId })}`} target="_blank" rel="noopener noreferrer">Open in new tab</a>}
+      {fullscreen && <button type="button" onClick={() => void surfaceRef.current?.requestFullscreen?.().catch(() => {})}>Full screen</button>}
     </div>
   )
 
   return (
-    <section className="artifact-workspace" aria-label={`${name} Result`}>
+    <section className="artifact-workspace" aria-label={`${name} artifact`}>
       {onOpenProject && <header className="artifact-workspace__header">
         <button type="button" className="project-icon-button" aria-label="Back to project" title={projectName ? `Back to ${projectName}` : 'Back to project'} onClick={onOpenProject}><ArrowLeft width={18} height={18} /></button>
         <ArtifactIdentityIcon artifact={artifact} size={34} />
@@ -124,28 +124,56 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 
       {error && <p className="projects-error" role="alert">{error}</p>}
 
-      {hasOutput && status === 'error' && <p className="projects-error" role="status">The latest build failed. Showing the last successful Result.</p>}
-      {!onOpenProject && resultActions}
-      <div className="artifact-workspace__surface">
+      {hasOutput && status === 'error' && <p className="projects-error" role="status">The latest build failed. Showing the last successful artifact.</p>}
+      {!onOpenProject && (
+        <div className="artifact-workspace__bar">
+          <ArtifactIdentityIcon artifact={artifact} size={20} />
+          <strong className="artifact-workspace__bar-name">{name}</strong>
+          <span className={`artifact-pill artifact-pill--${pill.variant}`} role="status">{pill.label}</span>
+          {resultActions}
+        </div>
+      )}
+      <div className="artifact-workspace__surface" ref={surfaceRef}>
         {!hasOutput ? (
           <div className="project-document__empty" role="status">
             <Hammer width={42} height={42} aria-hidden="true" />
-            <h2>{status === 'building' ? 'Building your Result…' : 'Nothing built yet'}</h2>
-            <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this Result to see it here.'}</p>
+            <h2>{status === 'building' ? 'Building your artifact…' : 'Nothing built yet'}</h2>
+            <p>{status === 'building' ? 'The preview will appear here when it is ready.' : status === 'error' ? 'The last build failed. Fix the source and build again.' : 'Build this artifact to see it here.'}</p>
             {!readOnly && <button type="button" className="project-build-button" disabled={busy || status === 'building'} onClick={build}><Hammer width={16} height={16} aria-hidden="true" /><span>Build</span></button>}
           </div>
-        ) : !entryPath || !['html', 'pdf', 'image'].includes(preview) ? (
-          <div className="project-document__empty" role="alert"><h2>Result declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>
-        ) : preview === 'pdf' ? (
-          <PdfPreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : preview === 'image' ? (
-          <ImagePreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : preview === 'html' ? (
-          <WebsitePreview projectId={projectId} artifactId={artifactId} sourcePath={artifact.source || entryPath} entryPath={entryPath} version={previewVersion} name={name} />
-        ) : null}
+        ) : !viewable ? (
+          <div className="project-document__empty" role="alert"><h2>Artifact declaration unavailable</h2><p>This Project does not declare how to open its built output.</p></div>
+        ) : (
+          <ResultPreview projectId={projectId} artifact={artifact} version={previewVersion} />
+        )}
       </div>
     </section>
   )
+}
+
+// A result's built output: a website, a PDF or an image. The viewer shows it
+// with its controls; a `thumbnail` shows only the page, takes no input, may
+// not go full screen and never stores what its page writes.
+// The output revision a preview shows: the last successful build, kept
+// mounted while its replacement builds or after a failed build. The next
+// durable completion revision replaces it even if the transient building
+// state was coalesced out of the query stream.
+export function usePinnedPreviewRevision(artifact) {
+  const shownRef = useRef('')
+  shownRef.current = pinnedPreviewRevision(shownRef.current, artifact)
+  return shownRef.current
+}
+
+export function ResultPreview({ projectId, artifact, version, thumbnail = false }) {
+  const artifactId = artifact.id
+  const entryPath = artifactEntryPath(artifact)
+  const name = artifact.name || artifactId
+  const preview = artifactPreviewKind(artifact)
+  if (!entryPath) return null
+  if (preview === 'pdf') return <PdfPreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={version} name={name} thumbnail={thumbnail} />
+  if (preview === 'image') return <ImagePreview projectId={projectId} artifactId={artifactId} entryPath={entryPath} version={version} name={name} />
+  if (preview === 'html') return <WebsitePreview projectId={projectId} artifactId={artifactId} sourcePath={artifact.source || entryPath} entryPath={entryPath} version={version} name={name} thumbnail={thumbnail} />
+  return null
 }
 
 // The static-site preview. The shell fetches the built output over the
@@ -156,7 +184,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
 // the owner token). Uninlined/remote refs are CSP-blocked so a missing local
 // dependency stays visible rather than silently loading. A superseded fetch is
 // aborted; `version` re-assembles after a rebuild (the hot-swap).
-function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name }) {
+function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version, name, thumbnail }) {
   const [doc, setDoc] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -171,7 +199,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
       try {
         const res = await api.projects.artifactOutput(projectId, artifactId, entry, { signal: controller.signal })
         if (!active) return
-        if (!res.ok) throw new Error(`The Result could not be loaded (${res.status}).`)
+        if (!res.ok) throw new Error(`The artifact could not be loaded (${res.status}).`)
         const html = await res.text()
         const loadText = async (path) => {
           const dep = await api.projects.artifactOutput(projectId, artifactId, path, { signal: controller.signal })
@@ -194,7 +222,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
         const assembled = await assembleProjectHtmlPreview(html, entry, loadText, loadDataUri)
         if (active) setDoc(assembled)
       } catch (cause) {
-        if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The Result could not be loaded.')
+        if (active && cause?.name !== 'AbortError') setError(cause?.message || 'The artifact could not be loaded.')
       } finally {
         if (active) setLoading(false)
       }
@@ -202,15 +230,15 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
     return () => { active = false; controller.abort() }
   }, [projectId, artifactId, entry, version, reload])
 
-  if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this Result</h2><p>{error}</p></div>
-  if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading Result…</p></div>
+  if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load this artifact</h2><p>{error}</p></div>
+  if (loading && !doc) return <div className="project-document__empty" role="status"><p>Loading artifact…</p></div>
   return (
     <div className="artifact-viewer__website">
-      <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
+      {!thumbnail && <div className="artifact-viewer__actions" role="toolbar" aria-label="Website preview controls">
         <button type="button" onClick={() => setReload(value => value + 1)}>Reload</button>
         <button type="button" aria-pressed={width === 'phone'} onClick={() => setWidth('phone')}>Phone</button>
         <button type="button" aria-pressed={width === 'desktop'} onClick={() => setWidth('desktop')}>Desktop</button>
-      </div>
+      </div>}
       <div className={`artifact-preview artifact-preview--${width}`}>
         <ProjectPreviewFrame
           key={`${artifactId}:${version}:${reload}`}
@@ -219,6 +247,8 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
           title={`${name} preview`}
           className="artifact-preview__frame"
           srcDoc={doc}
+          allowFullscreen={!thumbnail}
+          readOnlyStorage={thumbnail}
         />
       </div>
     </div>
@@ -228,7 +258,7 @@ function WebsitePreview({ projectId, artifactId, sourcePath, entryPath, version,
 // The PDF preview: fetch compiled bytes through the authenticated output route
 // (pdfjs cannot send the Bearer itself) and render via pdfjs.
 // A superseded fetch is aborted; `version` re-fetches after a rebuild.
-function PdfPreview({ projectId, artifactId, entryPath, version, name }) {
+function PdfPreview({ projectId, artifactId, entryPath, version, name, thumbnail }) {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -254,8 +284,9 @@ function PdfPreview({ projectId, artifactId, entryPath, version, name }) {
 
   if (error) return <div className="project-document__empty" role="alert"><h2>Couldn’t load the document</h2><p>{error}</p></div>
   if (loading && !data) return <div className="project-document__empty" role="status"><p>Rendering document…</p></div>
+  if (thumbnail) return <ProjectPdfPreview data={data} title="Artifact document" defaultFit="page" />
   const defaultFit = typeof window !== 'undefined' && window.matchMedia?.('(max-width: 700px)').matches ? 'width' : 'page'
-  return <ProjectPdfPreview data={data} title="Result document" defaultFit={defaultFit} controls
+  return <ProjectPdfPreview data={data} title="Artifact document" defaultFit={defaultFit} controls
     onDownload={() => saveBlobAs(new Blob([data], { type: 'application/pdf' }), entryPath.split('/').pop() || `${name}.pdf`)} />
 }
 

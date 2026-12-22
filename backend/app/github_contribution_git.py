@@ -490,18 +490,23 @@ def _pre_push_gate(
 
 
 def _gh(cwd: Path, *args: str, check: bool = True,
-        input_text: str | None = None) -> subprocess.CompletedProcess:
+        input_text: str | None = None,
+        workdir: Path | None = None) -> subprocess.CompletedProcess:
   """Run gh with the token, never in a contribution checkout.
 
   Every call names its repository (-R or an API path), so gh runs in an
   empty directory. Only a ``ServerRepo`` is used as gh's directory: the
   in-repo fork command needs one whose origin is upstream. Any other
   ``cwd`` is ignored; it keeps the ``gh(cwd, *args)`` shape the review
-  modules share.
+  modules share. ``workdir`` is a server-owned folder holding the files a
+  command names relative to itself (``--attach ./shot.png``).
   """
   if isinstance(cwd, ServerRepo):
     return _run_cmd(["gh", *args], cwd=cwd, check=check, input_text=input_text,
                     env=_git_env(cwd, network=True))
+  if workdir is not None:
+    return _run_cmd(["gh", *args], cwd=workdir, check=check, input_text=input_text,
+                    env=_git_env(workdir, network=True))
   with tempfile.TemporaryDirectory(prefix="gh-", dir=scratch_root()) as empty:
     return _run_cmd(["gh", *args], cwd=Path(empty), check=check, input_text=input_text,
                     env=_git_env(Path(empty), network=True))

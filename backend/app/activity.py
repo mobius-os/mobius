@@ -38,8 +38,13 @@ read both):
   {"ev":"provider_switch","ts", "chat_id", "provider", "from_provider"}
   {"ev":"chat_log_read",  "ts", "app_id", "scope", "count"}  # app read redacted logs
   {"ev":"slug_collision", "ts", "requested_slug", "assigned_slug", "source"}
+  {"ev":"silent_chat_note", "ts", "chat_id", "run_id", "provider", "applied":int,
+                           "failures":[{"outcome":"malformed|shown|refused","reason"}]}
+                           # one per model run that keeps a chat note (app.silent_chat_note)
   {"ev":"owner_grant",   "ts", "app_id", "action", "outcome":"minted|consumed|refused", "by"?}
                            # the owner's confirmation of one action (owner_grants.py); never the request itself
+  {"ev":"app_connection", "ts", "app_id", "slug", "action":"allowed|withdrawn", "connection"}
+                           # one optional owner connection allowed or withdrawn for an app (app_connections.py)
 
 `app_id` may be 0 / null for platform-level events (the bootstrap store
 install has no numeric id when it fires; an `app_error` with NO `app_id`
@@ -75,6 +80,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -152,23 +158,9 @@ def _active_file_started(path: Path) -> datetime | None:
   across writes. Returns None if the file is empty/unreadable/header-less,
   in which case the caller skips rotation (nothing to rotate yet)."""
   try:
-    with path.open("r", encoding="utf-8") as f:
-      for line in f:
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          ev = json.loads(line)
-        except json.JSONDecodeError:
-          continue
-        ts = ev.get("ts")
-        if not isinstance(ts, str):
-          continue
-        try:
-          dt = datetime.fromisoformat(ts)
-        except ValueError:
-          continue
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    with _open_source(path) as source:
+      for _, timestamp in _yield_events_from_source(path, source):
+        return timestamp
   except OSError:
     return None
   return None
@@ -268,13 +260,14 @@ def log_events(
         size = f.tell()
         if size:
           f.seek(-1, os.SEEK_END)
-          if f.read(1) != b"\n":
+          if f.read(1) not in (b"\n", b"\r"):
             # Repair a partial tail left by a prior interrupted append so the
-            # retried first event starts on a parseable line.
+            # retried first event starts on a parseable line. A bare CR ends a
+            # record for the reader too, so it is a boundary to keep.
             f.seek(0)
             content = f.read()
-            last_newline = content.rfind(b"\n")
-            f.truncate(last_newline + 1 if last_newline >= 0 else 0)
+            last_boundary = max(content.rfind(b"\n"), content.rfind(b"\r"))
+            f.truncate(last_boundary + 1)
             f.seek(0, os.SEEK_END)
         f.write(encoded)
         f.flush()
@@ -519,7 +512,7 @@ def _event_source_snapshot(active: Path):
     with _write_lock:
       for path in _candidate_files(active):
         try:
-          source = stack.enter_context(path.open("r", encoding="utf-8"))
+          source = stack.enter_context(_open_source(path))
         except OSError as exc:
           log.warning("activity log snapshot open failed for %s: %s", path, exc)
           continue
@@ -529,19 +522,41 @@ def _event_source_snapshot(active: Path):
     stack.close()
 
 
+def _open_source(path: Path):
+  """Opens one log file for streaming records.
+
+  Universal newlines keep the boundaries the log has always had (LF, CR and
+  CRLF) and read one record at a time, so a long CR-delimited prefix is never
+  held whole. Invalid UTF-8 decodes to surrogate escapes instead of raising,
+  so one bad byte cannot end the stream; `_records` drops that record.
+  """
+  return path.open("r", encoding="utf-8", errors="surrogateescape")
+
+
+_SURROGATE_ESCAPE = re.compile("[\udc80-\udcff]")
+
+
+def _records(source):
+  """Yields non-blank records from a source opened by `_open_source`,
+  skipping any record that held invalid UTF-8."""
+  for line in source:
+    record = line.strip()
+    if record and not _SURROGATE_ESCAPE.search(record):
+      yield record
+
+
 def _yield_events_from_source(path: Path, source):
   """Iterates parsed event dicts from one JSONL file. Malformed lines
   are skipped silently — the log is sidecar data, not a database, and
   a single bad line must not block the rest from reaching the consumer.
   Missing `ts` or non-string `ts` likewise drops the line."""
   try:
-    for line in source:
-      line = line.strip()
-      if not line:
-        continue
+    for record in _records(source):
       try:
-        ev = json.loads(line)
-      except json.JSONDecodeError:
+        ev = json.loads(record)
+      except ValueError:
+        continue
+      if not isinstance(ev, dict):
         continue
       ts_str = ev.get("ts")
       if not isinstance(ts_str, str):

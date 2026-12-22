@@ -1,23 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
+import { useEffect, useRef, useState } from 'react'
 import LogOut from 'lucide-react/dist/esm/icons/log-out.mjs'
 import Users from 'lucide-react/dist/esm/icons/users.mjs'
 import {
   api, BASE, clearEphemeralAuthSession, jsonOrThrow, setEphemeralAuthSession,
 } from '../../api/client.js'
-import { buildProjectFileArtifact, queueArtifactBuildsAfterSourceChange } from '../../lib/projectArtifacts.js'
-import ArtifactWorkspace from './ArtifactWorkspace.jsx'
-import ProjectThemeResource from './ProjectThemeResource.jsx'
-import { linkedProjectAppId } from '../../lib/appSourceProject.js'
-import ProjectArtifacts from './ProjectArtifacts.jsx'
-import ProjectFinder from './ProjectFinder.jsx'
-import { GuestChatList, GuestChatPane } from './GuestChats.jsx'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
+import { cancelConfirmDialog, confirmDialog } from '../../lib/confirmDialog.js'
+import {
+  adoptRenewedToken, enterGuestSession, forgetGuestSession, guestSession, inviteDigest, openGuestSession,
+  projectForInvite, RENEW_CHECK_MS, renewalDue,
+} from '../../lib/projectGuestSession.js'
+import { unsavedKnowledgeSnapshot } from '../../lib/unsavedKnowledge.js'
+import SharedProjectWorkspace from './SharedProjectWorkspace.jsx'
 import './Projects.css'
 import './ProjectShare.css'
-
-const ROLE_LEVEL = { viewer: 0, editor: 1, maintainer: 2, owner: 3 }
 
 function routeProjectId() {
   try {
@@ -30,24 +25,79 @@ function routeProjectId() {
   }
 }
 
-function sessionKey(projectId) {
-  return `mobius:project-session:${projectId}`
-}
-
 // A member's own Möbius opens their accepted project as
-// `/shared/project/<id>#access=<token>`. Move that pass into this tab's
-// session at once so it leaves the address bar and history.
+// `/shared/project/<id>#access=<token>`. Keep that pass at once so it
+// leaves the address bar and history; this tab works with it whether or not
+// the browser could keep it. '' when none was handed over.
 function adoptHandedAccess(projectId) {
   try {
     const match = /^#access=([A-Za-z0-9._-]{20,4096})$/.exec(window.location.hash)
-    if (!projectId || !match) return
-    sessionStorage.setItem(sessionKey(projectId), match[1])
+    if (!projectId || !match) return ''
+    enterGuestSession(projectId, { token: match[1] })
     window.history.replaceState(null, '', window.location.pathname + window.location.search)
-  } catch { /* the tab falls back to the ordinary expired-session screen */ }
+    return match[1]
+  } catch {
+    return ''
+  }
 }
 
-function initials(name) {
-  return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
+// What renewing the pass came to: `{ token }`, a fresh one while the
+// membership lasts; `{ ended: true }` once the session has ended (the request
+// layer has then reported it); or `{}` when the owner's Möbius gave no usable
+// answer in time, and the pass in hand goes on working.
+async function renewal(projectId) {
+  try {
+    const response = await api.projects.renewMemberAccess(projectId)
+    const fresh = response.ok ? (await response.json())?.access_token : ''
+    return typeof fresh === 'string' && fresh ? { token: fresh } : {}
+  } catch (cause) {
+    return cause?.message === 'EMBED_AUTH_EXPIRED' ? { ended: true } : {}
+  }
+}
+
+// How one attempt to leave with the pass `pass` holds ended: 'left' once
+// the owner's Möbius confirms the membership ended; 'ended' when it refused
+// this pass, as it does after an earlier attempt whose answer was lost (the
+// request layer has then reported that the session ended); 'replaced' when
+// it refused the pass sent and the page has renewed it since, so only the
+// current pass can answer; 'unknown' otherwise (no answer in time, or a
+// refusal that does not show the pass was replaced), so the membership may
+// or may not have ended.
+async function leaveOutcome(pass) {
+  const sent = pass.current.token
+  try {
+    const response = await api.projects.leaveProject(pass.current.projectId)
+    if (response.ok) return 'left'
+    const renewed = !!pass.current.token && pass.current.token !== sent
+    return response.status === 401 && renewed ? 'replaced' : 'unknown'
+  } catch (cause) {
+    return cause?.message === 'EMBED_AUTH_EXPIRED' ? 'ended' : 'unknown'
+  }
+}
+
+// The pass a tab works with: it renews, forgets or leaves only that one.
+// `renewedAt` is when it was issued or last renewed (0: not known), and
+// `triedAt` when renewing it was last attempted.
+function holdPass(pass, projectId, token, renewedAt = 0) {
+  pass.current = { projectId, token, renewedAt, triedAt: 0 }
+  setEphemeralAuthSession(token, null)
+}
+
+// The session is over (ended, or left): an answer still on its way for the
+// pass, a renewal's or Leave's, finds no pass to go on with.
+function endPass(pass) {
+  pass.current = { ...pass.current, token: '' }
+}
+
+// Renew the pass a tab holds; true once the session has ended.
+async function renewHeldPass(pass) {
+  const held = pass.current
+  held.triedAt = Date.now()
+  const outcome = await renewal(held.projectId)
+  if (outcome.token && pass.current === held) {
+    holdPass(pass, held.projectId, adoptRenewedToken(held.projectId, held.token, outcome.token), Date.now())
+  }
+  return !!outcome.ended
 }
 
 function releaseSplash() {
@@ -58,127 +108,115 @@ function releaseSplash() {
   window.setTimeout(() => splash.remove(), 400)
 }
 
+// The text a guest had not saved when their session ended, to copy before it
+// is gone. Read-only: nothing here reads or writes the project.
+export function UnsavedTextToCopy({ drafts, onDone }) {
+  const [copied, setCopied] = useState('')
+  async function copy(entry) {
+    try { await navigator.clipboard.writeText(entry.text); setCopied(entry.path) } catch { setCopied('') }
+  }
+  return (
+    <section className="project-share__unsaved" aria-labelledby="project-share-unsaved-title">
+      <h2 id="project-share-unsaved-title">Your unsaved text</h2>
+      <p>This wasn’t saved before your access ended. Copy anything you want to keep: it’s gone once you leave this page.</p>
+      {drafts.map(entry => (
+        <div key={entry.path} className="project-share__unsaved-item">
+          <label htmlFor={`unsaved-${entry.path}`}>{entry.label} <code>{entry.path}</code></label>
+          <textarea id={`unsaved-${entry.path}`} readOnly rows={6} value={entry.text} onFocus={event => event.target.select()} />
+          <button type="button" onClick={() => void copy(entry)}>{copied === entry.path ? 'Copied' : 'Copy'}</button>
+        </div>
+      ))}
+      <button type="button" className="project-share__unsaved-done" onClick={onDone}>Done</button>
+    </section>
+  )
+}
+
 export default function ProjectShare() {
-  const queryClient = useQueryClient()
-  const initialProjectId = routeProjectId()
+  // Read once: the page rewrites its own address as it opens a project.
+  const [initialProjectId] = useState(routeProjectId)
   const [phase, setPhase] = useState('boot')
   const [projectId, setProjectId] = useState(initialProjectId)
   const [projectSeed, setProjectSeed] = useState(null)
   const [displayName, setDisplayName] = useState('')
   const [error, setError] = useState('')
   const [joining, setJoining] = useState(false)
-  const [artifactId, setArtifactId] = useState('')
-  const [openChat, setOpenChat] = useState(null)
+  // Unsaved Knowledge text the guest had typed when their session ended:
+  // the end screen shows it to copy, with no project data or access.
+  const [leftBehind, setLeftBehind] = useState([])
+  // The pass this tab works with (`holdPass`).
+  const pass = useRef({ projectId: '', token: '', renewedAt: 0, triedAt: 0 })
+  const leaving = useRef(false)
 
   useEffect(() => {
-    if (initialProjectId) {
-      adoptHandedAccess(initialProjectId)
-      let token = ''
-      try { token = sessionStorage.getItem(sessionKey(initialProjectId)) || '' } catch { /* ignore */ }
-      if (token) {
-        setEphemeralAuthSession(token, null)
-        setPhase('workspace')
+    let cancelled = false
+    async function open() {
+      let id = initialProjectId
+      let chosen = ''
+      if (id) {
+        chosen = adoptHandedAccess(id)
       } else {
-        setPhase('expired')
+        // The invitation works once: opened again in the browser that
+        // used it, it returns to its project.
+        const secret = window.location.hash.replace(/^#/, '')
+        id = secret ? projectForInvite(await inviteDigest(secret)) : ''
+        if (cancelled) return
+        if (!id) { setPhase('invite'); return }
+        window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(id)}`)
+        setProjectId(id)
+        chosen = guestSession(id)?.token || ''
       }
-    } else {
-      setPhase('invite')
+      const token = openGuestSession(id, chosen)
+      if (!token) { setPhase('expired'); return }
+      holdPass(pass, id, token)
+      if (await renewHeldPass(pass) || cancelled) return
+      setPhase('workspace')
     }
+    void open()
     releaseSplash()
+    return () => { cancelled = true }
   }, [initialProjectId])
 
   useEffect(() => {
+    if (phase !== 'workspace') return undefined
+    let renewing = false
+    async function refresh() {
+      if (renewing || document.visibilityState === 'hidden' || !renewalDue(pass.current, Date.now())) return
+      renewing = true
+      await renewHeldPass(pass)
+      renewing = false
+    }
+    const timer = window.setInterval(refresh, RENEW_CHECK_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [phase])
+
+  useEffect(() => {
     const expired = () => {
-      if (projectId) {
-        try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
-      }
+      forgetGuestSession(pass.current.projectId, pass.current.token)
+      endPass(pass)
+      // A Leave still asking has nothing left to ask about.
+      if (leaving.current) cancelConfirmDialog()
+      // Taken before the project's screen goes, while its drafts still exist,
+      // and only once: every request that meets the ended session reports it,
+      // and a later report comes after the screen (and its drafts) are gone.
+      setLeftBehind(current => (current.length ? current : unsavedKnowledgeSnapshot()))
       setPhase('expired')
     }
     window.addEventListener('mobius:ephemeral-auth-expired', expired)
     return () => window.removeEventListener('mobius:ephemeral-auth-expired', expired)
-  }, [projectId])
+  }, [])
 
-  const projectQuery = useQuery({
-    queryKey: ['shared-project', projectId],
-    queryFn: async () => jsonOrThrow(await api.projects.detail(projectId), 'Project failed:'),
-    enabled: phase === 'workspace' && !!projectId,
-    initialData: projectSeed || undefined,
-  })
-  const collaborationQuery = useQuery({
-    queryKey: ['shared-project', projectId, 'collaboration'],
-    queryFn: async () => jsonOrThrow(
-      await api.projects.collaboration(projectId), 'Project access failed:',
-    ),
-    enabled: phase === 'workspace' && !!projectId,
-    refetchInterval: 10_000,
-  })
-  const refetchCollaboration = collaborationQuery.refetch
-  const claimsQuery = useQuery({
-    queryKey: ['shared-project', projectId, 'work-claims'],
-    queryFn: async () => jsonOrThrow(
-      await api.projects.workClaims(projectId), 'Active work failed:',
-    ),
-    enabled: phase === 'workspace' && !!projectId,
-    refetchInterval: 5_000,
-  })
-
+  // The unsaved text lives only in this tab now: closing or reloading it asks.
+  const holdingText = leftBehind.length > 0
   useEffect(() => {
-    if (phase !== 'workspace' || !projectId) return undefined
-    let active = true
-    const beat = async () => {
-      try {
-        await api.projects.heartbeat(projectId)
-        if (active) refetchCollaboration()
-      } catch { /* the next real request owns auth/error feedback */ }
-    }
-    void beat()
-    const timer = window.setInterval(beat, 25_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [phase, projectId, refetchCollaboration])
-
-  const project = projectQuery.data
-  const collaboration = collaborationQuery.data || {}
-  const role = collaboration.role || 'viewer'
-  const canEdit = ROLE_LEVEL[role] >= ROLE_LEVEL.editor
-  const canCommit = ROLE_LEVEL[role] >= ROLE_LEVEL.maintainer
-  const members = collaboration.members || []
-  const claims = claimsQuery.data?.claims || []
-  const claimsByActor = new Map(claims.map(claim => [String(claim.actor_key), claim]))
-  const online = members.filter(member => member.online).length
-  const fileSource = useMemo(() => ({
-    id: `shared:${projectId}:${role}`,
-    readOnly: !canEdit,
-    liveSync: true,
-    filesKey: nextPath => ['shared-project', projectId, 'files', nextPath],
-    gitStatusKey: () => ['shared-project', projectId, 'git', 'status'],
-    gitDiffKey: nextPath => ['shared-project', projectId, 'git', 'diff', nextPath],
-    files: (nextPath, options) => api.projects.files(projectId, nextPath, options),
-    gitStatus: options => api.projects.gitStatus(projectId, options),
-    gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
-    ...(canCommit ? {
-      initGit: () => api.projects.initGit(projectId),
-      commitGit: payload => api.projects.commitGit(projectId, payload),
-    } : {}),
-    readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
-    changes: (after, options) => api.projects.changes(projectId, after, options),
-    claimWork: payload => api.projects.claimWork(projectId, payload),
-    releaseWork: () => api.projects.releaseWork(projectId),
-    ...(canEdit ? {
-      writeFile: (nextPath, content, expectedRevision) => (
-        api.projects.writeFile(projectId, nextPath, content, expectedRevision)
-      ),
-      writeBytes: (nextPath, bytes, expectedRevision) => (
-        api.projects.writeBytes(projectId, nextPath, bytes, expectedRevision)
-      ),
-      createFolder: nextPath => api.projects.createFolder(projectId, nextPath),
-      deleteFile: nextPath => api.projects.deleteFile(projectId, nextPath),
-      move: payload => api.projects.move(projectId, payload),
-    } : {}),
-    invalidate: client => Promise.all([
-      client.invalidateQueries({ queryKey: ['shared-project', projectId, 'files'] }),
-      client.invalidateQueries({ queryKey: ['shared-project', projectId, 'git'] }),
-    ]),
-  }), [projectId, role, canEdit, canCommit])
+    if (!holdingText) return undefined
+    const onBeforeUnload = event => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [holdingText])
 
   async function join(event) {
     event.preventDefault()
@@ -190,8 +228,8 @@ export default function ProjectShare() {
       const payload = await jsonOrThrow(await api.projects.redeemInvite({
         invite: secret, display_name: name,
       }), 'Invitation failed:')
-      setEphemeralAuthSession(payload.access_token, null)
-      try { sessionStorage.setItem(sessionKey(payload.project.id), payload.access_token) } catch { /* tab remains usable */ }
+      enterGuestSession(payload.project.id, { token: payload.access_token, invite: await inviteDigest(secret) })
+      holdPass(pass, payload.project.id, payload.access_token, Date.now())
       setProjectId(payload.project.id)
       setProjectSeed(payload.project)
       window.history.replaceState(null, '', `${BASE}/shared/project/${encodeURIComponent(payload.project.id)}`)
@@ -201,10 +239,40 @@ export default function ProjectShare() {
     } finally { setJoining(false) }
   }
 
-  function leave() {
-    try { sessionStorage.removeItem(sessionKey(projectId)) } catch { /* ignore */ }
-    clearEphemeralAuthSession()
-    setPhase('expired')
+  // An invitation opens once, so leaving asks first. Leaving ends the
+  // membership on the owner's Möbius, not only in this browser: the guest
+  // stays signed in until it confirms, and one Leave runs at a time.
+  async function leave() {
+    if (leaving.current) return
+    leaving.current = true
+    try {
+      if (!(await confirmDialog({
+        title: 'Leave this project?',
+        message: 'You’ll need a new invitation to come back. Chats you haven’t shared are deleted.',
+        confirmLabel: 'Leave',
+        tone: 'danger',
+      }))) return
+      const id = pass.current.projectId
+      for (;;) {
+        const outcome = await leaveOutcome(pass)
+        if (outcome === 'left') break
+        // The session ended while leaving waited: the end screen says so.
+        if (outcome === 'ended' || !pass.current.token) return
+        if (outcome === 'replaced') continue
+        if (!(await confirmDialog({
+          title: 'Couldn’t confirm you left',
+          message: 'You’re still signed in here. Check your connection and try again.',
+          confirmLabel: 'Try again',
+        })) || !pass.current.token) return
+      }
+      // The pass held now: a renewal may have replaced it while leaving.
+      forgetGuestSession(id, pass.current.token)
+      endPass(pass)
+      clearEphemeralAuthSession()
+      setPhase('left')
+    } finally {
+      leaving.current = false
+    }
   }
 
   if (phase === 'boot') return <div className="project-share project-share--center" aria-busy="true" />
@@ -214,7 +282,7 @@ export default function ProjectShare() {
         <span className="project-share__mark"><Users size={22} /></span>
         <p>Private project invitation</p>
         <h1 id="project-share-join-title">Work together, right here</h1>
-        <span>Your access is limited to the project in this invitation. The owner can change your role or remove access at any time.</span>
+        <span>Your access is limited to the project in this invitation. The owner can remove your access at any time.</span>
         <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
           <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />
@@ -224,76 +292,22 @@ export default function ProjectShare() {
       </section>
     </main>
   )
-  if (phase === 'expired') return (
+  if (phase === 'expired' || phase === 'left') return (
     <main className="project-share project-share--center">
       <section className="project-share__join" role="alert">
         <span className="project-share__mark"><Users size={22} /></span>
-        <p>Project access</p><h1>This session has ended</h1>
+        <p>Project access</p><h1>{phase === 'left' ? 'You left this project' : 'This session has ended'}</h1>
         <span>Ask the project owner for a new invitation if you still need access.</span>
       </section>
+      {leftBehind.length > 0 && <UnsavedTextToCopy drafts={leftBehind} onDone={() => setLeftBehind([])} />}
     </main>
   )
 
-  async function buildFileAsArtifact(path, builder) {
-    if (!canEdit) return
-    try {
-      const id = await buildProjectFileArtifact(api.projects, jsonOrThrow, projectId, path, builder)
-      await queryClient.invalidateQueries({ queryKey: ['projects', 'artifacts', projectId] })
-      setArtifactId(id)
-    } catch (cause) {
-      setError(cause?.message || 'Could not build that file.')
-    }
-  }
-
-  async function rebuildRegisteredArtifacts() {
-    if (!canEdit) return
-    const artifacts = await jsonOrThrow(
-      await api.projects.artifacts(projectId),
-      'Artifact refresh failed:',
-    )
-    const outcomes = await queueArtifactBuildsAfterSourceChange(
-      artifacts,
-      async artifactId => jsonOrThrow(
-        await api.projects.buildArtifact(projectId, artifactId), 'Build failed:',
-      ),
-    )
-    await queryClient.invalidateQueries({ queryKey: ['projects', 'artifacts', projectId] })
-    const failed = outcomes.find(outcome => outcome.status === 'rejected')
-    if (failed) throw failed.reason
-  }
-
-  if (projectQuery.isLoading || collaborationQuery.isLoading) return <div className="project-share project-share--center"><p role="status">Opening project…</p></div>
-  if (!project || projectQuery.isError || collaborationQuery.isError) return <div className="project-share project-share--center"><section className="project-share__join" role="alert"><h1>Couldn’t open this project</h1><span>{projectQuery.error?.message || collaborationQuery.error?.message || 'Try the invitation again.'}</span></section></div>
-
   return (
-    <main className="project-share">
-      <header className="project-share__header">
-        <ProjectIdentityIcon project={project} size={36} />
-        <div><strong>{project.name}</strong><small>{role} · {online} online</small></div>
-        <button type="button" onClick={leave}><LogOut size={16} /><span>Leave</span></button>
-      </header>
-      <div className="project-share__workspace">
-        {openChat ? <GuestChatPane projectId={projectId} chat={openChat} canWrite={canEdit} onBack={() => setOpenChat(null)} onError={setError} /> : artifactId ? <ArtifactWorkspace projectId={projectId} artifactId={artifactId} projectName={project.name} readOnly={!canEdit} canShareApp={false} onOpenProject={() => setArtifactId('')} /> : <ProjectFinder
-          projectId={projectId}
-          projectName={project.name}
-          artifactTypes={project.template?.artifact_types}
-          fileSource={fileSource}
-          onBuildFile={canEdit ? buildFileAsArtifact : undefined}
-          excludedBuilders={linkedProjectAppId(project) ? ['app'] : []}
-          sourceDescription={linkedProjectAppId(project) ? 'These are the app’s linked files. Save your edits for the owner to build and update.' : undefined}
-          onSourceChanged={canEdit && !linkedProjectAppId(project) ? rebuildRegisteredArtifacts : undefined}
-          overview={<div className="project-share__overview">
-            {linkedProjectAppId(project)
-              ? <p className="project-source-notice">You’re editing the app’s shared source. The owner builds and updates the running app. Private app data is not shared here.</p>
-              : <section><div className="project-share__section-head"><h2>Results</h2></div><ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} /></section>}
-            {linkedProjectAppId(project) && project.artifacts?.length > 0 && <ProjectArtifacts projectId={projectId} onOpen={setArtifactId} canBuild={canEdit} />}
-            <GuestChatList projectId={projectId} canStart={canEdit} onOpen={setOpenChat} onError={setError} />
-            <ProjectThemeResource projectId={projectId} linkedApp={!!linkedProjectAppId(project)} />
-            <section><div className="project-share__section-head"><h2>People</h2><span>{online} online</span></div><div className="project-share__people">{members.map(member => { const claim = claimsByActor.get(member.id === 'owner' ? 'owner' : `member:${member.id}`); return <div key={member.id}><span>{initials(member.display_name)}</span><strong>{member.you ? `${member.display_name} · You` : member.display_name}</strong><small>{claim?.summary || `${member.role}${member.online ? ' · online' : ''}`}</small></div> })}{claims.filter(claim => claim.actor_kind === 'agent').map(claim => <div key={claim.id}><span>AI</span><strong>{claim.display_name}</strong><small>{claim.summary}</small></div>)}</div></section>
-          </div>}
-        />}
-      </div>
-      {error && <div className="project-share__toast" role="alert"><button type="button" aria-label="Dismiss" onClick={() => setError('')}><ArrowLeft size={14} /></button>{error}</div>}
-    </main>
+    <SharedProjectWorkspace
+      projectId={projectId}
+      projectSeed={projectSeed}
+      exit={{ label: 'Leave', icon: LogOut, onClick: leave }}
+    />
   )
 }

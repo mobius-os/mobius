@@ -585,6 +585,17 @@ _commands: dict[str, dict[str, _ActiveCommand]] = {}
 _host_id_by_token_hash: dict[str, str] = {}
 
 
+def live_activity() -> dict[str, int]:
+  """Runner streams held open now, and commands still running on paired machines."""
+  return {
+    "streams": len(_channels),
+    "commands_in_flight": sum(
+      command.result is None
+      for commands in _commands.values() for command in commands.values()
+    ),
+  }
+
+
 def _runner_capabilities(host: dict | None) -> set[str]:
   raw = (host or {}).get("runner_capabilities")
   return set(raw) & _RUNNER_CAPABILITIES if isinstance(raw, list) else set()

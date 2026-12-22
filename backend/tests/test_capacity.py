@@ -133,6 +133,54 @@ def test_data_domains_includes_large_operational_trees(tmp_path):
     assert domains[domain]["bytes"] >= payload.stat().st_blocks * 512
 
 
+def test_incomplete_du_totals_are_not_ranked(tmp_path, monkeypatch):
+  class IncompleteDu:
+    returncode = 1
+
+    def communicate(self, timeout):
+      return f"4096\t{tmp_path}\n", None
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", lambda *a, **kw: IncompleteDu())
+  sizes = capacity._du_domain_sizes({"logs": tmp_path})
+  assert sizes["logs"]["bytes"] == 4096
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+  assert sizes["logs"]["truncated"]
+
+
+def test_absent_domains_do_not_start_du_without_operands(tmp_path, monkeypatch):
+  def unexpected(*args, **kwargs):
+    pytest.fail("No roots to measure")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  sizes = capacity._du_domain_sizes({"logs": tmp_path / "absent"})
+  assert not sizes["logs"]["truncated"]
+  assert not sizes["logs"]["exists"]
+
+
+def test_unreadable_subtree_is_not_a_complete_empty_total(tmp_path, monkeypatch):
+  def fail(path):
+    raise OSError("read failed")
+
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "scandir", fail)
+    result = capacity._dir_size(tmp_path)
+  assert result["truncated"]
+
+
+def test_unreadable_database_is_not_a_missing_sidecar(tmp_path, monkeypatch):
+  db = tmp_path / "db"
+  real_stat = type(db).stat
+
+  def read(path, *args, **kwargs):
+    if path == db:
+      raise OSError("stat failed")
+    return real_stat(path, *args, **kwargs)
+
+  monkeypatch.setattr(type(db), "stat", read)
+  assert capacity._files_size([db])["truncated"]
+  assert not capacity._files_size([tmp_path / "db-wal"])["truncated"]
+
+
 def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   tmp_path, monkeypatch,
 ):
@@ -144,6 +192,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   class TimedOutDu:
     def __init__(self, *_args, **_kwargs):
       self.killed = False
+      self.returncode = None
 
     def communicate(self, timeout=None):
       if timeout is not None:
@@ -152,6 +201,7 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
 
     def kill(self):
       self.killed = True
+      self.returncode = -9
 
   monkeypatch.setattr(capacity.subprocess, "Popen", TimedOutDu)
 
@@ -161,6 +211,147 @@ def test_du_domain_sizes_marks_only_unfinished_paths_truncated(
   assert result["first"]["truncated"] is False
   assert result["second"]["truncated"] is True
   assert result["second"]["timed_out"] is True
+
+
+def test_du_failure_before_the_timeout_kill_is_not_a_complete_total(
+  tmp_path, monkeypatch,
+):
+  # The budget expired, but du had already exited on its own read error.
+  readable = tmp_path / "readable"
+  denied = tmp_path / "denied"
+  readable.mkdir()
+  denied.mkdir()
+
+  class FailedBeforeKill:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      self.returncode = 1
+      return f"8192\t{readable}\n4096\t{denied}\n", ""
+
+    def kill(self):
+      pass  # the child has already exited
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", FailedBeforeKill)
+  sizes = capacity._du_domain_sizes({"readable": readable, "denied": denied})
+  assert sizes["readable"]["truncated"] and sizes["denied"]["truncated"]
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_du_error_report_before_a_timeout_kill_is_not_complete(
+  tmp_path, monkeypatch,
+):
+  # du reported a read error, printed that root's subtotal, then was killed.
+  first = tmp_path / "first"
+  second = tmp_path / "second"
+  first.mkdir()
+  second.mkdir()
+
+  class ErrorThenKilled:
+    returncode = None
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      if timeout is not None:
+        raise capacity.subprocess.TimeoutExpired("du", timeout)
+      return f"4096\t{first}\n", "du: cannot read directory: Permission denied\n"
+
+    def kill(self):
+      self.returncode = -9
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", ErrorThenKilled)
+  sizes = capacity._du_domain_sizes({"first": first, "second": second})
+  assert sizes["first"]["truncated"] is True
+
+
+def test_root_created_during_du_is_not_a_complete_zero(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  contributions = tmp_path / "contributions"
+  logs.mkdir()
+
+  class AppearsDuringScan:
+    returncode = 0
+
+    def __init__(self, argv, **_kwargs):
+      assert str(contributions) not in argv
+
+    def communicate(self, timeout=None):
+      contributions.mkdir()  # staged tree moved in while du ran
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", AppearsDuringScan)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": contributions})
+  assert sizes["logs"]["truncated"] is False
+  assert sizes["contributions"]["truncated"] is True
+  assert sizes["contributions"]["exists"] is True
+  assert "largest use" not in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_root_still_absent_after_du_keeps_ranking(tmp_path, monkeypatch):
+  logs = tmp_path / "logs"
+  logs.mkdir()
+
+  class Du:
+    returncode = 0
+
+    def __init__(self, *_args, **_kwargs):
+      pass
+
+    def communicate(self, timeout=None):
+      return f"1048576\t{logs}\n", ""
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", Du)
+  sizes = capacity._du_domain_sizes({"logs": logs, "contributions": tmp_path / "gone"})
+  assert sizes["contributions"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert "largest use is logs" in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_regular_file_at_a_domain_root_is_measured_and_ranked(tmp_path):
+  (tmp_path / "work").write_bytes(b"w" * (2 * MIB))
+  (tmp_path / "logs").mkdir()
+  (tmp_path / "logs" / "payload").write_bytes(b"l" * MIB)
+  sizes = capacity._du_domain_sizes(
+    {"work": tmp_path / "work", "logs": tmp_path / "logs"},
+  )
+  assert sizes["work"]["exists"] is True
+  assert sizes["work"]["truncated"] is False
+  assert sizes["work"]["bytes"] >= 2 * MIB
+  assert "largest use is work" in capacity_history.alert_body({"domains": sizes}, None)
+
+
+def test_dir_size_measures_a_regular_file_root(tmp_path):
+  root = tmp_path / "work"
+  root.write_bytes(b"w" * 4096)
+  assert capacity._dir_size(root) == {
+    "exists": True, "bytes": root.stat().st_blocks * 512, "entries": 1,
+    "truncated": False,
+  }
+
+
+def test_symlink_domain_root_stays_an_unfollowed_absent_zero(tmp_path, monkeypatch):
+  target = tmp_path / "target"
+  target.mkdir()
+  (target / "payload").write_bytes(b"x" * MIB)
+  link = tmp_path / "work"
+  link.symlink_to(target)
+
+  def unexpected(*args, **kwargs):
+    pytest.fail("A symlink root must not be passed to du")
+
+  monkeypatch.setattr(capacity.subprocess, "Popen", unexpected)
+  assert capacity._du_domain_sizes({"work": link})["work"] == {
+    "exists": False, "bytes": 0, "entries": None, "truncated": False,
+  }
+  assert capacity._dir_size(link)["bytes"] == 0
 
 
 # --- capacity.py: snapshot ---------------------------------------------------
@@ -193,14 +384,36 @@ def test_capacity_snapshot_reports_mounts_and_tier():
   assert "domains" not in snap
 
 
-def test_capacity_snapshot_include_domains_uses_injected_reader():
-  reader = _fake_status({"/": 20 * GIB, "/data": 40 * GIB})
-  snap = capacity.capacity_snapshot(
-    "/data", include_domains=True, status_reader=reader,
-    domains_reader=lambda _dd: {"chats": {"bytes": 123, "exists": True}},
-  )
-  assert snap["domains"] == {"chats": {"bytes": 123, "exists": True}}
-  assert snap["alert_tier"] is None  # 40 GiB free
+def test_capacity_snapshot_tiers_a_separate_full_system_disk(monkeypatch):
+  # A system disk at 0 bytes free failed helper startup while /data looked
+  # healthy; the snapshot must name that, not just the data volume.
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: False)
+  reader = _fake_status({"/": 0, "/data": 40 * GIB})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["alert_tier"] is None
+  assert snap["system_alert_tier"] == "critical"
+
+
+def test_capacity_snapshot_leaves_a_system_disk_on_the_same_device_to_the_data_tier(
+  monkeypatch,
+):
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: True)
+  reader = _fake_status({"/": 0, "/data": 40 * GIB})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["system_alert_tier"] is None
+
+
+def test_capacity_snapshot_leaves_an_overlay_root_on_the_data_disk_to_the_data_tier(
+  monkeypatch,
+):
+  # Docker's default layout: an overlay root and a named /data volume differ
+  # in device id but both report the host's root disk. One low disk must not
+  # raise two alerts that contradict each other.
+  monkeypatch.setattr(capacity, "_same_filesystem", lambda *_a: False)
+  reader = _fake_status({"/": int(1.5 * GIB), "/data": int(1.5 * GIB) - 1024})
+  snap = capacity.capacity_snapshot("/data", status_reader=reader)
+  assert snap["alert_tier"] == "critical"
+  assert snap["system_alert_tier"] is None
 
 
 # --- capacity_history.py: ring ----------------------------------------------
@@ -329,16 +542,23 @@ def test_alert_state_roundtrip(tmp_path):
 # --- capacity_monitor.py: one full tick, storm-suppressed --------------------
 
 
-def _snap(free):
+def _snap(free, system_free=20 * GIB):
   return {
     "captured_at": "t",
-    "mounts": {"host_root": {"free_bytes": 20 * GIB}, "data": {"free_bytes": free}},
+    "mounts": {
+      "host_root": {"free_bytes": system_free, "total_bytes": 150 * GIB},
+      "data": {"free_bytes": free},
+    },
     "data_free_bytes": free,
     "data_total_bytes": 45 * GIB,
     "alert_tier": capacity.data_alert_tier(free),
+    "system_alert_tier": capacity.data_alert_tier(system_free, 150 * GIB),
     "alert_ladder": {},
-    "domains": {"provider_telemetry_codex": {"bytes": 3 * GIB}},
   }
+
+
+def _folders(_data_dir):
+  return {"provider_telemetry_codex": {"bytes": 3 * GIB}}
 
 
 def test_run_capacity_tick_alerts_on_escalation_only(tmp_path):
@@ -350,7 +570,8 @@ def test_run_capacity_tick_alerts_on_escalation_only(tmp_path):
   def tick(free):
     return capacity_monitor.run_capacity_tick(
       str(tmp_path),
-      snapshot_fn=lambda _dd, include_domains=True: _snap(free),
+      snapshot_fn=lambda _dd: _snap(free),
+      domains_reader=_folders,
       notify=lambda **kw: calls.append(kw),
       day="20260901",
     )
@@ -385,7 +606,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
 
   first = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.5 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.5 * GIB)),
+    domains_reader=_folders,
     notify=failed_delivery,
     day="20260901",
   )
@@ -395,7 +617,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
   delivered = []
   second = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.4 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.4 * GIB)),
+    domains_reader=_folders,
     notify=lambda **kwargs: delivered.append(kwargs),
     day="20260901",
   )
@@ -407,7 +630,8 @@ def test_failed_alert_delivery_retries_same_tier_on_next_tick(tmp_path):
 
   third = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(1.3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(1.3 * GIB)),
+    domains_reader=_folders,
     notify=lambda **kwargs: delivered.append(kwargs),
     day="20260901",
   )
@@ -420,13 +644,15 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
 
   first = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
   second = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
@@ -434,14 +660,93 @@ def test_async_alert_stays_pending_until_durable_delivery_is_acknowledged(tmp_pa
   assert second["alerted"] is True
   assert first["delivered"] is second["delivered"] is False
 
-  capacity_monitor.record_alert_delivery(str(tmp_path), "warning")
+  capacity_monitor.record_alert_delivery(str(tmp_path), second["tiers"])
   after_ack = capacity_monitor.run_capacity_tick(
     str(tmp_path),
-    snapshot_fn=lambda _dd, include_domains=True: _snap(int(3 * GIB)),
+    snapshot_fn=lambda _dd: _snap(int(3 * GIB)),
+    domains_reader=_folders,
     notify=None,
     day="20260901",
   )
   assert after_ack["alerted"] is False
+
+
+def test_system_disk_escalation_warns_even_when_data_already_announced_that_tier(
+  tmp_path,
+):
+  from app import capacity_monitor
+
+  calls = []
+
+  def tick(free, system_free):
+    return capacity_monitor.run_capacity_tick(
+      str(tmp_path),
+      snapshot_fn=lambda _dd: _snap(free, system_free),
+      notify=lambda **kw: calls.append(kw),
+      day="20261207",
+    )
+
+  assert tick(3 * GIB, 20 * GIB)["alerted"] is True   # data warning
+  system = tick(3 * GIB, 3 * GIB)                      # system reaches warning too
+  assert system["alerted"] is True
+  assert calls[-1]["notification_id"] == "capacity-system-warning-20261207"
+  assert calls[-1]["notification_id"] != calls[0]["notification_id"]
+  body = calls[-1]["body"]
+  assert "system disk" in body
+  assert "chats are not paused and nothing is deleted" in body
+
+  assert tick(3 * GIB, int(2.9 * GIB))["alerted"] is False  # same tiers: quiet
+  assert len(calls) == 2
+
+
+def test_system_disk_alone_low_does_not_claim_data_storage_is_low(tmp_path):
+  from app import capacity_monitor
+
+  result = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  assert result["alerted"] is True
+  assert result["notification_id"] == "capacity-system-critical-20261207"
+  assert result["body"].startswith("The system disk")
+  assert "Chats pause automatically" not in result["body"]
+
+
+def test_alert_state_written_before_system_disk_watching_still_suppresses(tmp_path):
+  from app import capacity_monitor
+
+  capacity_history.save_alert_state(tmp_path, {"tier": "warning"})
+  result = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd: _snap(3 * GIB),
+    notify=None,
+    day="20261207",
+  )
+  assert result["alerted"] is False
+
+
+def test_data_recovery_does_not_hide_a_pending_system_disk_alert(tmp_path):
+  from app import capacity_monitor
+
+  capacity_history.save_alert_state(tmp_path, {"tier": "critical"})
+  pending = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  again = capacity_monitor.run_capacity_tick(
+    str(tmp_path),
+    snapshot_fn=lambda _dd: _snap(40 * GIB, 0),
+    notify=None,
+    day="20261207",
+  )
+  assert pending["alerted"] is again["alerted"] is True
+  state = capacity_history.load_alert_state(tmp_path)
+  assert state["tier"] is None  # data recovery re-armed
+  assert state.get("system_tier") is None  # undelivered system alert still pending
 
 
 # --- operator endpoint ------------------------------------------------------
@@ -455,5 +760,34 @@ def test_debug_capacity_endpoint(client, auth):
   assert set(body["mounts"]) == {"host_root", "data"}
   assert "alert_ladder" in body
   assert "domains" in body  # refresh=1 forces the domain walk
+  assert body["domains_status"]["state"] == "measured"
   # Operator-scoped: unauthenticated is rejected.
   assert client.get("/api/debug/capacity").status_code == 401
+
+
+@pytest.mark.parametrize("missing", ["data", "system"])
+@pytest.mark.parametrize("other_escalates", [False, True])
+def test_unreadable_volume_does_not_rearm_a_delivered_warning(
+  tmp_path, missing, other_escalates,
+):
+  from app import capacity_monitor
+
+  def tick(watched, other, day):
+    free, system = (watched, other) if missing == "data" else (other, watched)
+    result = capacity_monitor.run_capacity_tick(
+      str(tmp_path),
+      snapshot_fn=lambda _: _snap(free, system),
+      domains_reader=_folders,
+      day=day,
+    )
+    if result["alerted"]:
+      capacity_monitor.record_alert_delivery(str(tmp_path), result["tiers"])
+    return result["alerted"]
+
+  low, healthy = 3 * GIB, 20 * GIB
+  other = low if other_escalates else healthy
+  assert tick(low, healthy, "20261201")
+  assert tick(None, other, "20261202") is other_escalates
+  assert not tick(low, other, "20261203")
+  assert not tick(healthy, other, "20261203")
+  assert tick(low, other, "20261204")

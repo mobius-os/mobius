@@ -11,6 +11,8 @@ import {
   fetchGoogleConnection,
   signInCompleted,
 } from '../../lib/googleConnection.js'
+import GoogleEmailStyle from './GoogleEmailStyle.jsx'
+import Button from '../ui/Button.jsx'
 
 // Google's brand mark; the icon set has no honest equivalent.
 function GoogleMark() {
@@ -228,7 +230,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
       : connected ? (status.account || 'Connected')
         : signedOut ? 'Signed out' : 'Not connected'
   const badge = status && !query.isError && !connected
-    ? <span className="settings-badge settings-badge--accent settings-badge--plain">{signedOut ? 'Sign in' : 'Connect'}</span>
+    ? <Button as="span" variant="outline" size="sm" className="settings-item__cta">{signedOut ? 'Sign in' : 'Connect'}</Button>
     : null
   const note = message ? <p className="settings-message settings-message--error" role="status">{message}</p> : null
 
@@ -305,6 +307,7 @@ export default function GoogleConnection({ active = true, expanded, onToggle, on
           <button type="button" className="settings__btn settings__btn--sm settings__btn--danger" disabled={busy} onClick={() => setConfirmDisconnect(true)}>Disconnect…</button>
         </div>
         {note}
+        {status.services.some(service => service.key === 'gmail' && service.connected) ? <GoogleEmailStyle active={active} /> : null}
       </div>
     )
   }

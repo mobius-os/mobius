@@ -518,6 +518,41 @@ def test_chat_wait_condition_owner_migration_is_additive_and_idempotent(tmp_path
   assert "condition_owner" in columns
 
 
+def test_app_badge_kind_migration_keeps_existing_counts_unread(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'badge-kind.db'}")
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE app_badge_state (app_id INTEGER PRIMARY KEY, "
+      "count INTEGER NOT NULL, revision INTEGER)"
+    ))
+    conn.execute(text("INSERT INTO app_badge_state VALUES (7, 3, 12)"))
+
+  migrations._add_app_badge_kind(eng)
+  migrations._add_app_badge_kind(eng)
+
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT count, revision, kind FROM app_badge_state WHERE app_id = 7"
+    )).one() == (3, 12, "unread")
+
+
+def test_runtime_models_migration_starts_empty_and_preserves_rows_on_replay(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'runtime-models.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO apps (id) VALUES (7)"))
+
+  migrations._add_app_runtime_models(eng)
+  stored = '[{"id": "ft-existing", "label": "Existing"}]'
+  with eng.begin() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() is None
+    conn.execute(text("UPDATE apps SET runtime_models = :rows WHERE id = 7"), {"rows": stored})
+
+  migrations._add_app_runtime_models(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text("SELECT runtime_models FROM apps WHERE id = 7")).scalar_one() == stored
+
+
 def test_chat_wait_condition_owner_migration_adds_nullable_column(tmp_path):
   eng = create_engine(f"sqlite:///{tmp_path / 'wait-condition-owner.db'}")
   _create_schema_with_historical_goal_snapshots(eng)
@@ -1954,8 +1989,111 @@ def test_run_migrations_records_an_inspectable_append_only_history(tmp_path):
     "0123_app_chat_list_covering_index",
     "0123_retire_transcript_mirror",
     "0124_received_invite_remote_project",
+    "0125_project_member_relay",
+    "0126_delegation_stop_boundary",
+    "0127_delegation_stop_resume",
+    "0128_text_sessions",
+    "0129_one_member_role",
+    "0130_peer_note_project_audience",
+    "0131_chat_run_end_index",
+    "0132_owner_input_muted_revision",
+    "0133_owner_block_site",
+    "0134_close_legacy_owner_cards",
+    "0122_chat_run_lifecycle_snapshot_index",
+    "0135_app_badge_kind",
+    "0136_app_runtime_models",
+    "0138_app_source_reviews",
+    "0137_bound_remote_project_access",
+    "0140_bind_agent_relay_grants_to_invites",
+    "0139_retire_saved_copy_sessions",
+    "0141_credits_stable_installations",
   ]
   assert second == first
+
+
+def test_one_member_role_moves_viewers_editors_and_open_invites_to_maintainer(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'one-role.db'}")
+  migrations._one_member_role(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      conn.execute(text(f"CREATE TABLE {table} (id VARCHAR(8) PRIMARY KEY, role VARCHAR(16))"))
+      conn.execute(text(
+        f"INSERT INTO {table} (id, role) VALUES "
+        "('v', 'viewer'), ('e', 'editor'), ('m', 'maintainer')"
+      ))
+  migrations._one_member_role(eng)
+  migrations._one_member_role(eng)
+  with eng.connect() as conn:
+    for table in ("project_members", "project_invites"):
+      roles = conn.execute(text(f"SELECT role FROM {table}")).scalars().all()
+      assert roles == ["maintainer"] * 3
+
+
+def test_app_sources_of_projects_ever_shared_start_out_needing_review(tmp_path, monkeypatch):
+  monkeypatch.setenv("DATA_DIR", str(tmp_path))
+  eng = create_engine(f"sqlite:///{tmp_path / 'source-reviews.db'}")
+  migrations._add_app_source_reviews(eng)  # no project tables yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE projects (id VARCHAR(8) PRIMARY KEY, root_path VARCHAR(512))"))
+    conn.execute(text("CREATE TABLE project_members (id VARCHAR(8) PRIMARY KEY, project_id VARCHAR(8))"))
+    conn.execute(text(
+      "INSERT INTO projects (id, root_path) VALUES ('left', 'apps/clock'), "
+      f"('absolute', '{tmp_path}/apps/notes'), ('private', 'apps/timer'), ('folder', 'projects/plain')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_members (id, project_id) VALUES ('a', 'left'), ('b', 'left'), "
+      "('c', 'absolute'), ('d', 'folder')"
+    ))
+  migrations._add_app_source_reviews(eng)
+  migrations._add_app_source_reviews(eng)
+  with eng.connect() as conn:
+    sources = conn.execute(text("SELECT source_dir FROM app_source_reviews ORDER BY source_dir")).scalars().all()
+  assert sources == [str(tmp_path.resolve() / "apps" / name) for name in ("clock", "notes")]
+
+
+def test_peer_note_project_audience_is_added_once_and_older_notes_keep_none(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'audience.db'}")
+  migrations._add_peer_note_project_audience(eng)  # no table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE agent_coordination_messages (id VARCHAR(64) PRIMARY KEY)"))
+    conn.execute(text("INSERT INTO agent_coordination_messages (id) VALUES ('old')"))
+  migrations._add_peer_note_project_audience(eng)
+  migrations._add_peer_note_project_audience(eng)
+  with eng.connect() as conn:
+    assert conn.execute(text(
+      "SELECT audience_project_id FROM agent_coordination_messages"
+    )).scalars().all() == [None]
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_delegation_stop_boundary_exists_after_fresh_and_frozen_upgrade(tmp_path, start):
+  """A helper recorded before Stop boundaries existed has none: nothing fences it."""
+  db_path = tmp_path / "stop-boundary-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+    before = create_engine(f"sqlite:///{db_path}")
+    assert "stop_boundary_run_id" not in {
+      column["name"] for column in inspect(before).get_columns("delegations")
+    }
+    before.dispose()
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  run_migrations(eng)
+  migrations._add_delegation_stop_boundary(eng)  # Idempotent on a crash retry.
+  migrations._add_delegation_stop_resume(eng)
+
+  assert {"0126_delegation_stop_boundary", "0127_delegation_stop_resume"} <= {
+    row["version"] for row in schema_migration_history(eng)
+  }
+  assert migrations.mapped_schema_gaps(eng) == []
+  columns = {
+    column["name"]: column for column in inspect(eng).get_columns("delegations")
+  }
+  for name in ("stop_boundary_run_id", "stop_resume_question_id"):
+    assert columns[name]["nullable"] is True
+    assert columns[name]["default"] is None
+  eng.dispose()
 
 
 def _insert_bare_apps(eng, ids):
@@ -2150,6 +2288,65 @@ def test_app_chat_list_index_covers_the_list_after_fresh_and_frozen_upgrade(
       "WHERE created_by_app_id = 7 AND deleted_at IS NULL"
     )).all()
   assert any("COVERING INDEX ix_chats_app_list" in row[-1] for row in plan), plan
+  eng.dispose()
+
+
+@pytest.mark.parametrize("start", ["fresh", "schema_0013"])
+def test_retired_live_copies_stay_for_the_previous_release_after_upgrade(
+  tmp_path, monkeypatch, start,
+):
+  """The previous release still maps the live copies' tables and the
+  invitation's ``live_copy`` flag, and refuses to serve without them. This
+  release no longer maps them but must leave them, rows and all, so the
+  owner can roll back; its own writes still fill the flag's default."""
+  db_path = tmp_path / "live-copies-boot.db"
+  if start == "schema_0013":
+    with sqlite3.connect(db_path) as connection:
+      connection.executescript(PREVIOUS_RELEASE_SCHEMA.read_text(encoding="utf-8"))
+  eng = create_engine(f"sqlite:///{db_path}")
+  models.Base.metadata.create_all(bind=eng)
+  # The previous release's ledger ends before 0125; its 0113 adds the flag.
+  previous = len(_migration_versions_before("0125_project_member_relay"))
+  monkeypatch.setattr(migrations, "_SCHEMA_MIGRATIONS", migrations._SCHEMA_MIGRATIONS[:previous])
+  run_migrations(eng)
+  monkeypatch.undo()
+  with eng.begin() as conn:  # What the previous release's create_all made.
+    conn.execute(text(
+      "CREATE TABLE project_live_copies (project_id VARCHAR(64) PRIMARY KEY "
+      "REFERENCES projects (id) ON DELETE CASCADE, invite_id VARCHAR(64), "
+      "from_handle VARCHAR(32) NOT NULL, remote_host VARCHAR(253) NOT NULL, "
+      "remote_project_id VARCHAR(64) NOT NULL, cursor INTEGER, state VARCHAR(16) NOT NULL, "
+      "detail VARCHAR(300), last_synced_at DATETIME, created_at DATETIME NOT NULL)"
+    ))
+    conn.execute(text(
+      "CREATE TABLE project_live_copy_files (project_id VARCHAR(64) NOT NULL "
+      "REFERENCES project_live_copies (project_id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64) NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_live_copies (project_id, from_handle, remote_host, remote_project_id, "
+      "state, created_at) VALUES ('copy', 'ana', 'ana.example', 'garden', 'syncing', '2026-01-01')"
+    ))
+    conn.execute(text(
+      "INSERT INTO project_live_copy_files (project_id, path, revision) VALUES ('copy', 'a.txt', :r)"
+    ), {"r": "0" * 64})
+
+  models.Base.metadata.create_all(bind=eng)  # This release's next boot.
+  run_migrations(eng)
+
+  assert migrations.mapped_schema_gaps(eng) == []
+  assert {"project_live_copies", "project_live_copy_files"} <= set(inspect(eng).get_table_names())
+  assert "live_copy" in {c["name"] for c in inspect(eng).get_columns("received_project_invites")}
+  with eng.begin() as conn:
+    assert conn.execute(text("SELECT count(*) FROM project_live_copy_files")).scalar() == 1
+    conn.execute(text(
+      "INSERT INTO received_project_invites (id, delivery_key, from_handle, from_host, "
+      "project_name, role, received_at, expires_at, status) VALUES ('new', 'k', 'ana', "
+      "'ana.example', 'Garden', 'editor', '2026-01-01', '2026-02-01', 'pending')"
+    ))
+    assert conn.execute(text(
+      "SELECT live_copy FROM received_project_invites WHERE id = 'new'"
+    )).scalar() == 0
   eng.dispose()
 
 
@@ -5233,3 +5430,30 @@ def test_embed_delegation_lineage_columns_added_idempotently(tmp_path):
     )).one()
   assert tuple(row) == (None, None, None, None)
   eng.dispose()
+
+def test_sleep_meter_turn_end_index_upgrades_an_existing_runs_table(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'old-runs.db'}")
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE chat_runs (id TEXT PRIMARY KEY, ended_at DATETIME)"))
+  migrations._index_chat_run_end_time(eng)
+  migrations._index_chat_run_end_time(eng)
+  with eng.connect() as conn:
+    plan = conn.execute(text(
+      "EXPLAIN QUERY PLAN SELECT ended_at FROM chat_runs WHERE ended_at <= :end "
+      "ORDER BY ended_at DESC LIMIT 1"
+    ), {"end": "2026-12-10"}).one()
+  assert "ix_chat_runs_ended_at" in plan[-1]
+
+
+def test_credits_stable_installations_records_only_installations_present_at_upgrade(tmp_path):
+  eng = create_engine(f"sqlite:///{tmp_path / 'credits-stable.db'}")
+  migrations._record_credits_stable_installations(eng)  # no apps table yet: nothing to do
+  with eng.begin() as conn:
+    conn.execute(text("CREATE TABLE apps (id INTEGER PRIMARY KEY, install_id VARCHAR(32))"))
+    conn.execute(text("INSERT INTO apps (id, install_id) VALUES (1, 'a1'), (2, NULL), (3, 'c3')"))
+  migrations._record_credits_stable_installations(eng)
+  migrations._record_credits_stable_installations(eng)  # idempotent retry
+  with eng.connect() as conn:
+    rows = conn.execute(text(
+      "SELECT install_id, app_id FROM credits_stable_installations ORDER BY app_id")).all()
+  assert [tuple(row) for row in rows] == [("a1", 1), ("c3", 3)]

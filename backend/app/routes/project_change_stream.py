@@ -18,6 +18,9 @@ Protocol (JSON text frames):
   whenever the log moves past the cursor. Clients keep the highest cursor
   and ignore entries at or below it, so a duplicate or reordered frame
   changes nothing; ``truncated`` asks for a full refresh as with polling.
+- server: ``{"type": "touched", "topics": [...]}`` when something other
+  than files changed (``project_feed.TOPICS``: chats, members, results), so
+  the client reads those again. A hint only; nothing is lost without it.
 - server: ``{"type": "ping"}`` every ``PING_S`` so proxies keep it open.
 - server closes with ``CLOSE_ACCESS_ENDED`` when access ends (membership
   removed, token revoked, project deleted), ``CLOSE_UNAUTHORIZED`` for a bad
@@ -62,6 +65,11 @@ CLOSE_ACCESS_ENDED = 4403
 CLOSE_TOO_MANY = 4429
 
 _open: dict[tuple[str, str], int] = {}
+
+
+def open_stream_count() -> int:
+  """How many change-stream WebSockets are open right now, across everyone."""
+  return sum(_open.values())
 
 
 def _origin_allowed(websocket: WebSocket) -> bool:
@@ -116,7 +124,7 @@ async def project_change_stream(websocket: WebSocket, project_id: str) -> None:
     return
   _open[key] = _open.get(key, 0) + 1
   try:
-    with project_feed.Follow(project_id) as follow:
+    with project_feed.Follow(project_id, topics=True) as follow:
       await _serve(websocket, follow, token, project_id, page)
   except WebSocketDisconnect:
     pass
@@ -151,6 +159,10 @@ async def _serve(websocket: WebSocket, follow: project_feed.Follow, token: str, 
       if page["changes"] or page["truncated"]:
         await websocket.send_text(json.dumps({"type": "changes", **page}, default=str))
         cursor = page["cursor"]
+        last_sent = loop.time()
+      topics = follow.take_topics()
+      if topics:
+        await websocket.send_text(json.dumps({"type": "touched", "topics": topics}))
         last_sent = loop.time()
       elif loop.time() - last_sent >= PING_S:
         await websocket.send_text('{"type":"ping"}')

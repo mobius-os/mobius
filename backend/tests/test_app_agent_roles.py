@@ -78,7 +78,7 @@ def _agent_row(declaration=None, **kwargs):
     ({**_role("admin"), "allow_tools": []}, "admin scope omits it"),
     (_role("edit", reason=""), "agent.reason"),
     (_role("edit", reason="x" * 81), "agent.reason"),
-    ({**_role("edit"), "extra": True}, "scope, allow_tools, reason and connections"),
+    ({**_role("edit"), "extra": True}, "scope, allow_tools, reason, connections and optional_connections"),
   ],
 )
 def test_a_malformed_agent_declaration_is_refused_with_its_reason(declaration, problem):

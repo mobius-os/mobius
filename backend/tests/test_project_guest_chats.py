@@ -7,6 +7,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 from app import models
+from tests._member_roles import set_member_role
 
 
 def _member(client, auth, role="editor", name="Sam", project=None):
@@ -15,11 +16,12 @@ def _member(client, auth, role="editor", name="Sam", project=None):
       "/api/projects", headers=auth, json={"name": "Shared", "template_id": "blank"},
     ).json()["id"]
   invite = client.post(
-    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name, "role": role},
+    f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": name},
   ).json()
   body = client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": name,
   }).json()
+  set_member_role(body["member_id"], role)
   return project, body["member_id"], {"Authorization": f"Bearer {body['access_token']}"}
 
 
@@ -77,6 +79,18 @@ def test_a_member_opens_their_own_chat_in_the_ordinary_embedded_chat(client, aut
   other = _start(client, project, sam)
   assert other["id"] != chat["id"]
   assert client.get(f"/api/chats/{other['id']}", headers=headers).status_code == 403
+
+
+def test_a_members_list_says_which_chats_they_never_wrote_in(client, auth, db):
+  # The member's sidebar leaves untouched blanks out, as the Möbius sidebar does.
+  project, _member_id, sam = _member(client, auth)
+  used = _start(client, project, sam)
+  assert used["has_messages"] is False
+  _used(db, used["id"])
+  blank = _start(client, project, sam)
+  assert blank["id"] != used["id"]
+  listed = {row["id"]: row["has_messages"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()}
+  assert listed == {used["id"]: True, blank["id"]: False}
 
 
 def test_a_members_chat_is_private_until_shared_and_then_read_only(client, auth):
@@ -168,18 +182,16 @@ def test_a_members_questions_never_notify_the_owner(client, auth, db):
   assert db.query(models.Notification).count() == before
 
 
-def test_a_viewer_reads_shared_chats_but_cannot_start_or_write(client, auth):
-  project, sam_id, sam = _member(client, auth)
+def test_a_legacy_viewer_reads_shared_chats_but_cannot_start_one(client, auth):
+  project, _sam_id, _sam = _member(client, auth)
   _project, _viewer_id, viewer = _member(client, auth, role="viewer", name="Vi", project=project)
   assert client.post(f"/api/projects/{project}/guest-chats", headers=viewer).status_code == 403
 
-  chat = _start(client, project, sam)
-  _session, headers = _open(client, project, chat["id"], sam)
-  # Demoted to viewer: their open session stops writing; reopening reads only.
-  assert client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"}).status_code == 200
-  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
-  reopened, _headers = _open(client, project, chat["id"], sam, instance="guest-instance-0002")
-  assert reopened["role"] == "reader"
+
+def test_members_have_no_roles_to_change(client, auth):
+  project, sam_id, _sam = _member(client, auth)
+  changed = client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"})
+  assert changed.status_code in (404, 405)
 
 
 def test_removing_a_member_ends_their_sessions_and_private_chats(client, auth, db):
@@ -196,6 +208,23 @@ def test_removing_a_member_ends_their_sessions_and_private_chats(client, auth, d
   db.expire_all()
   assert db.get(models.Chat, private["id"]).deleted_at is not None
   # What they shared stays readable to the others.
+  assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=kim).json()] == [shared["id"]]
+
+
+def test_leaving_ends_a_members_sessions_and_private_chats_as_removal_does(client, auth, db):
+  project, sam_id, sam = _member(client, auth, name="Sam")
+  _project, _kim_id, kim = _member(client, auth, name="Kim", project=project)
+  private = _start(client, project, sam)
+  _used(db, private["id"])
+  shared = _start(client, project, sam)
+  _share(client, project, shared["id"], sam)
+  _session, headers = _open(client, project, private["id"], sam)
+
+  assert client.post(f"/api/projects/{project}/member-access/leave", headers=sam).status_code == 204
+  assert client.get(f"/api/chats/{private['id']}", headers=headers).status_code in (403, 404)
+  db.expire_all()
+  assert db.get(models.ProjectMember, sam_id).revoked_at is not None
+  assert db.get(models.Chat, private["id"]).deleted_at is not None
   assert [c["id"] for c in client.get(f"/api/projects/{project}/guest-chats", headers=kim).json()] == [shared["id"]]
 
 
@@ -392,7 +421,7 @@ def test_deleting_and_recovering_a_project_tells_the_owner_only_of_her_own_chats
   assert again.status_code == 200 and again.json()["id"] == own
 
 
-def test_a_demoted_or_removed_members_unpublished_edits_never_land(client, auth, db):
+def test_a_removed_members_unpublished_edits_never_land(client, auth, db):
   from app import agent_workspaces
   from app.routes.projects import _project_root
   project, sam_id, sam = _member(client, auth, name="Sam")
@@ -413,15 +442,12 @@ def test_a_demoted_or_removed_members_unpublished_edits_never_land(client, auth,
   asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
 
-  # Denied: edits made before a demotion or removal stay in the copy.
-  (sam_ws.folder / "notes.md").write_text("plan\nsam was here\nafter demotion\n")
+  # Denied: edits made before a removal stay in the copy.
   (kim_ws.folder / "notes.md").write_text("plan\nkim after removal\n")
-  assert client.patch(f"/api/projects/{project}/members/{sam_id}", headers=auth, json={"role": "viewer"}).status_code == 200
   assert client.delete(f"/api/projects/{project}/members/{kim_id}", headers=auth).status_code == 204
-  asyncio.run(agent_workspaces.step(sam_ws, take_in=False))
   asyncio.run(agent_workspaces.step(kim_ws, take_in=False))
   assert (root / "notes.md").read_text() == "plan\nsam was here\n"
-  assert (sam_ws.folder / "notes.md").read_text().endswith("after demotion\n")
+  assert (kim_ws.folder / "notes.md").read_text() == "plan\nkim after removal\n"
   db.expire_all()
   actors = {row.actor_key for row in db.query(models.ProjectChange).filter_by(project_id=project)}
   assert f"member:{kim_id}" not in actors
@@ -456,3 +482,176 @@ def test_the_owners_search_never_finds_a_members_chat(client, auth, db):
   found = {row["chat_id"] if "chat_id" in row else row["id"] for row in client.get("/api/chats/search?q=zucchini", headers=auth).json()}
   assert owner_chat in found
   assert member_chat["id"] not in found
+
+
+def test_a_member_renames_their_own_chat_and_only_theirs(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  _project, _kim_id, kim = _member(client, auth, name="Kim", project=project)
+  chat = _start(client, project, sam)
+  _share(client, project, chat["id"], sam)
+  renamed = client.patch(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam, json={"title": " Beds "})
+  assert renamed.status_code == 200, renamed.text
+  assert (renamed.json()["title"], renamed.json()["shared"]) == ("Beds", True)
+  db.expire_all()
+  # A name the author chose is kept: the agent no longer retitles it.
+  assert db.get(models.Chat, chat["id"]).title_locked is True
+  assert client.patch(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=kim, json={"title": "Mine"}).status_code == 404
+
+
+def test_the_owner_shares_her_chat_and_members_only_read_it(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  own = _owner_chat(db, project)
+  assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
+  [row] = client.get(f"/api/projects/{project}/chats", headers=auth).json()
+  assert row["shared"] is False
+  # A member cannot share it, and cannot open it before she does.
+  assert client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=sam, json={"shared": True}).status_code in (401, 403)
+  refused = client.post(
+    f"/api/projects/{project}/guest-chats/{own}/embed-capability",
+    headers=sam, json={"instance_id": "sam-instance-00001"},
+  )
+  assert refused.status_code == 404
+
+  shared = client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
+  assert shared.status_code == 200, shared.text
+  assert shared.json()["shared"] is True
+  # The project itself reports it too, so the owner's sidebar offers Stop sharing.
+  detail = client.get(f"/api/projects/{project}", headers=auth).json()
+  assert [c["shared"] for c in detail["chats"] if c["id"] == own] == [True]
+  assert client.get(f"/api/projects/{project}/chats", headers=auth).json()[0]["shared"] is True
+  [listed] = client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()
+  assert (listed["id"], listed["mine"], listed["shared"]) == (own, False, True)
+
+  session, headers = _open(client, project, own, sam, instance="sam-instance-00001")
+  assert session["role"] == "reader"
+  assert set(session["operations"]) == {"chat:read", "chat:stream", "chat:media"}
+  assert client.get(f"/api/chats/{own}", headers=headers).status_code == 200
+  assert client.post(f"/api/chats/{own}/messages", headers=headers, json={"content": "hi"}).status_code == 403
+  # A member can neither rename, share nor delete the owner's chat.
+  assert client.patch(f"/api/projects/{project}/guest-chats/{own}", headers=sam, json={"title": "x"}).status_code == 404
+  assert client.delete(f"/api/projects/{project}/guest-chats/{own}", headers=sam).status_code == 404
+
+  # Unsharing ends the reader's open session and the row leaves their list.
+  client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": False})
+  assert client.get(f"/api/chats/{own}", headers=headers).status_code == 403
+  assert client.get(f"/api/projects/{project}/guest-chats", headers=sam).json() == []
+
+
+def test_a_chat_in_a_shared_project_cannot_be_filed_elsewhere(client, auth, db):
+  # Its history holds what members wrote and it runs in the project's agent
+  # room, so, as with taking it out, it stays in that project.
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  own = _owner_chat(db, project)
+  client.put(f"/api/projects/{project}/chats/{own}/sharing", headers=auth, json={"shared": True})
+  other = client.post("/api/projects", headers=auth, json={"name": "Other", "template_id": "blank"}).json()["id"]
+
+  moved = client.put(f"/api/projects/{other}/chats/{own}/link", headers=auth)
+  assert moved.status_code == 409, moved.text
+  db.expire_all()
+  assert db.get(models.Chat, own).project_id == project
+  assert [row["id"] for row in client.get(f"/api/projects/{project}/guest-chats", headers=sam).json()] == [own]
+
+
+def test_filing_a_chat_elsewhere_ends_its_old_share(client, auth, db):
+  # A share was a decision about the source project's members: the
+  # destination's members see the chat only if the owner shares it there.
+  source = client.post("/api/projects", headers=auth, json={"name": "Source", "template_id": "blank"}).json()["id"]
+  own = _owner_chat(db, source)
+  db.add(models.ProjectSharedChat(chat_id=own))
+  db.commit()
+  destination, _kim_id, kim = _member(client, auth, name="Kim")
+
+  moved = client.put(f"/api/projects/{destination}/chats/{own}/link", headers=auth)
+  assert moved.status_code == 200, moved.text
+  assert moved.json()["shared"] is False
+  db.expire_all()
+  assert db.get(models.ProjectSharedChat, own) is None
+  assert client.get(f"/api/projects/{destination}/guest-chats", headers=kim).json() == []
+  refused = client.post(
+    f"/api/projects/{destination}/guest-chats/{own}/embed-capability",
+    headers=kim, json={"instance_id": "kim-instance-00001"},
+  )
+  assert refused.status_code == 404
+
+
+def _owner_open(client, project, chat_id, auth, instance="owner-reader-00001"):
+  minted = client.post(
+    f"/api/projects/{project}/member-chats/{chat_id}/embed-capability",
+    headers=auth, json={"instance_id": instance},
+  )
+  if minted.status_code != 200:
+    return minted, None
+  exchanged = client.post(
+    "/api/app-chat-embeds/session", json={"instance_id": instance},
+    headers={"Authorization": f"Bearer {minted.json()['capability']}"},
+  )
+  assert exchanged.status_code == 200, exchanged.text
+  session = exchanged.json()
+  return session, {"Authorization": f"Bearer {session['token']}", "X-Mobius-Embed-Instance": instance}
+
+
+def test_the_owner_reads_a_members_shared_chat_and_never_a_private_one(client, auth, db):
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  chat = _start(client, project, sam)
+  # Private: not listed, and no reader grant.
+  assert client.get(f"/api/projects/{project}/member-chats", headers=auth).json() == []
+  refused, _ = _owner_open(client, project, chat["id"], auth)
+  assert refused.status_code == 404
+  # A member may not use the owner's list.
+  assert client.get(f"/api/projects/{project}/member-chats", headers=sam).status_code in (401, 403)
+
+  _share(client, project, chat["id"], sam)
+  [listed] = client.get(f"/api/projects/{project}/member-chats", headers=auth).json()
+  assert (listed["id"], listed["author"], listed["mine"]) == (chat["id"], "Sam", False)
+  session, headers = _owner_open(client, project, chat["id"], auth)
+  assert (session["role"], session["app_id"]) == ("reader", None)
+  assert set(session["operations"]) == {"chat:read", "chat:stream", "chat:media"}
+  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 200
+  assert client.post(f"/api/chats/{chat['id']}/messages", headers=headers, json={"content": "hi"}).status_code == 403
+  # Her ordinary token still finds no such chat: only the reader view reads it.
+  assert client.get(f"/api/chats/{chat['id']}", headers=auth).status_code == 404
+  # The session reaches only that chat, never the member's private ones.
+  _used(db, chat["id"])
+  other = _start(client, project, sam)
+  assert other["id"] != chat["id"]
+  assert client.get(f"/api/chats/{other['id']}", headers=headers).status_code == 403
+
+  # Unsharing ends her view at once.
+  _share(client, project, chat["id"], sam, shared=False)
+  assert client.get(f"/api/chats/{chat['id']}", headers=headers).status_code == 403
+  assert client.get(f"/api/projects/{project}/member-chats", headers=auth).json() == []
+
+
+def test_members_hear_when_the_owner_renames_deletes_or_recovers_a_chat_she_shared(client, auth, db, monkeypatch):
+  from app import project_feed
+  project, _sam_id, _sam = _member(client, auth, name="Sam")
+  shared = _owner_chat(db, project)
+  private = _owner_chat(db, project)
+  client.put(f"/api/projects/{project}/chats/{shared}/sharing", headers=auth, json={"shared": True})
+  touched = []
+  monkeypatch.setattr(project_feed, "touch", lambda project_id, *topics: touched.append((project_id, topics)))
+
+  assert client.patch(f"/api/chats/{shared}", headers=auth, json={"title": "Renamed"}).status_code == 200
+  assert touched == [(project, ("chats",))]
+  touched.clear()
+  assert client.delete(f"/api/chats/{shared}", headers=auth).status_code == 204
+  assert touched == [(project, ("chats",))]
+  touched.clear()
+  assert client.post(f"/api/chats/{shared}/recover", headers=auth).status_code == 200
+  assert touched == [(project, ("chats",))]
+
+  # A chat she never shared is not the members' business.
+  touched.clear()
+  assert client.patch(f"/api/chats/{private}", headers=auth, json={"title": "Mine"}).status_code == 200
+  assert client.delete(f"/api/chats/{private}", headers=auth).status_code == 204
+  assert touched == []
+
+
+def test_a_member_deleting_their_own_chat_tells_the_project_once(client, auth, monkeypatch):
+  from app import project_feed
+  project, _sam_id, sam = _member(client, auth, name="Sam")
+  chat = _start(client, project, sam)
+  touched = []
+  monkeypatch.setattr(project_feed, "touch", lambda project_id, *topics: touched.append((project_id, topics)))
+  assert client.delete(f"/api/projects/{project}/guest-chats/{chat['id']}", headers=sam).status_code == 204
+  assert touched == [(project, ("chats",))]

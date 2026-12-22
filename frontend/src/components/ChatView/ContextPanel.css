@@ -260,10 +260,10 @@
 .ctx__compact {
   min-height: 40px;
   padding: 0 16px;
-  border: 1px solid var(--accent-fill, var(--accent));
+  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   border-radius: 10px;
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -273,6 +273,12 @@
    narrow-width rule below never applies. */
 @media (pointer: coarse) {
   .ctx__compact { min-height: 44px; }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctx__compact:hover:not(:disabled) {
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  }
 }
 
 .ctx__compact:focus-visible,

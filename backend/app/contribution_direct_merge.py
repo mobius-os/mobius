@@ -39,6 +39,8 @@ QUEUE_CHOOSES_METHOD = ("This repository merges through a merge queue, which cho
                         "itself. Merge without choosing one.")
 UNFINISHED = ("An earlier merge of this exact version is not confirmed yet, so it was not sent again. "
               "Check the pull request on GitHub.")
+BASE_MOVED = ("The target branch moved since this version was reviewed, so it was not merged. "
+              "It needs a fresh review against the new base.")
 ALREADY_ATTEMPTED = ("An earlier review already attempted this exact merge. "
                      "Follow its saved result; no request was repeated.")
 # Unlike a refusal, an unconfirmed write may have been applied: say so, never retry it.
@@ -116,6 +118,16 @@ def _read_mergeable_pull(gh, cwd, body) -> tuple[dict, dict, dict, dict, dict]:
   return target, repo, pull, checks, facts
 
 
+def merge_identity(gh, cwd, target: dict, method: str | None) -> tuple[dict, dict]:
+  """What an approval made on a later turn names: the pull request, the method sent (None: the queue)
+  and the connected GitHub account; and that account."""
+  try:
+    actor = _read_object(gh, cwd, "user")
+  except _READ_FAILURES as exc:
+    raise HTTPException(404, UNREADABLE) from exc
+  return {"repo": target["repo"], "pr_id": target["pr_id"], "method": method, "actor_id": actor.get("id")}, actor
+
+
 def _method_to_send(requested: str | None, repo: dict, checks: dict) -> str | None:
   """The method for the merge call, or None when the repository's merge queue chooses it."""
   if checks["isMergeQueueEnabled"]:
@@ -172,15 +184,22 @@ def _settle(db, owner_id: int, target: dict, result) -> None:
   db.commit()
 
 
-async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id) -> dict:
+async def _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity, expected_base_sha) -> dict:
   authorize()
   async with _github_connection_transaction():
     target, repo, pull, checks, facts = await asyncio.to_thread(_read_mergeable_pull, gh, cwd, body)  # unsettled: read-only (GitHub pull request, reviews, checks and base tip)
+    if expected_base_sha is not None and target["base_sha"] != expected_base_sha:
+      raise HTTPException(409, BASE_MOVED)
+    method = _method_to_send(body.method, repo, checks)
+    if expected_identity is not None:
+      identity, _actor = await asyncio.to_thread(merge_identity, gh, cwd, target, method)  # unsettled: read-only (connected GitHub account)
+      if identity != expected_identity:
+        raise HTTPException(409, "The repository, pull request, merge method or connected GitHub account changed. "
+                                 "Nothing was sent.")
     # The agent job is local, so GitHub's reads cannot show it change: ask for it now, after every wait,
     # and keep review admission out until the merge is sent.
     async with pr_job() as job_now:
       _require_clear(target, repo, pull, checks, {**facts, "job": job_now()})
-      method = _method_to_send(body.method, repo, checks)
       _arm(db, owner_id, target)
       # A caller cancelled during the write still gets the answer recorded: a refusal
       # frees the key, a confirmed write ends it, and only silence keeps the fence.
@@ -199,7 +218,8 @@ def _refusal_summary(exc: HTTPException) -> str:
   return f"HTTP {exc.status_code}, {detail}"
 
 
-async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_job) -> dict:
+async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_job, expected_identity=None,
+                           expected_base_sha=None) -> dict:
   """Merge or enqueue the exact head the owner named, once, and report what GitHub confirmed.
 
   `body` carries repo, number, head_sha and an optional method. `authorize`
@@ -207,13 +227,17 @@ async def merge_exact_pull(gh, cwd, body, authorize, db, owner_id: int, *, pr_jo
   before any GitHub call and again right before the write. `db` and `owner_id`
   hold the saved attempt; `pr_job` opens the PR's agent job as it is at the
   merge guard (the PR machine's job fact), holding review admission until the
-  merge is sent. Raises HTTPException: 404 when GitHub cannot be read, 409 for
-  a refusal that changed nothing and 502 when the write's outcome is
-  unconfirmed. Logs one line per attempt.
+  merge is sent. An approval spent on a later turn passes the
+  `expected_identity` (merge_identity) it was shown and is refused when GitHub
+  now names another. A merge whose authority is a review of one target-branch
+  tip passes it as `expected_base_sha`, and is refused once the branch moved.
+  Raises HTTPException: 404 when GitHub cannot be read, 409 for a refusal that
+  changed nothing and 502 when the write's outcome is unconfirmed. Logs one
+  line per attempt.
   """
   outcome = "ended without an answer; GitHub may or may not have applied it"
   try:
-    answer = await _merge(gh, cwd, body, authorize, pr_job, db, owner_id)
+    answer = await _merge(gh, cwd, body, authorize, pr_job, db, owner_id, expected_identity, expected_base_sha)
     outcome = answer["state"]
     return answer
   except HTTPException as exc:

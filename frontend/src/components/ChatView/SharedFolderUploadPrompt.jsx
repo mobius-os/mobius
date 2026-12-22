@@ -42,7 +42,7 @@ function UploadChoices({ canRemember, size, onShare, onUploadAnyway }) {
         <span className="qcard__opt-body">
           <span className="qcard__opt-label">Share the folder</span>
           <span className="qcard__opt-desc">
-            {canRemember
+            Suggested · {canRemember
               ? 'Pick the folder that holds them. Read only.'
               : 'Pick the folder that holds them. Read only, for this visit.'}
           </span>

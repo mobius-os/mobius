@@ -8,10 +8,6 @@ since through ``merge_lines`` (``project_mutations``):
 - edits to the same lines, two different insertions at the same place, or a
   version that is not text are a clash (``None``), for the caller to keep
   both versions and decide.
-
-``merge_text`` is the variant that never clashes: where both sides changed
-the same lines, ``ours`` wins (a live copy keeping its own side of a file too
-large to report as a clash).
 """
 
 from __future__ import annotations
@@ -106,6 +102,10 @@ def merge3(base: bytes, ours: bytes, theirs: bytes) -> bytes | None:
   merged = list(lines)
   for first, last, new in sorted(edits, key=lambda edit: (edit[0], edit[1] != edit[0], edit[1]), reverse=True):
     merged[first:last] = list(new)
+  # An edit removed the last newline while the other side appended a
+  # line. Joining these bytes would silently turn two lines into one.
+  if any(not line.endswith((b"\n", b"\r")) for line in merged[:-1]):
+    return None
   if _counted_twice(lines, ours.splitlines(keepends=True), theirs.splitlines(keepends=True), merged):
     # Both sides made the same change but their diffs placed it differently,
     # so it would land twice (or a line both removed would go twice): git's
@@ -164,19 +164,3 @@ def _counted_twice(base: list[bytes], ours: list[bytes], theirs: list[bytes], me
       return True
   return False
 
-
-def merge_text(base: bytes, ours: bytes, theirs: bytes) -> bytes:
-  """Combine two edits of one file made since ``base``.
-
-  Lines only one side changed take that side's version; lines both sides
-  changed take ``ours``. Anything that is not text keeps ``ours`` whole."""
-  if ours == theirs or theirs == base:
-    return ours
-  if ours == base:
-    return theirs
-  if not (is_text(base) and is_text(ours) and is_text(theirs)):
-    return ours
-  result = _merge_file(base, ours, theirs, "--ours")
-  # With --ours every overlap resolves to our side, so a non-negative exit is
-  # a complete merge; a negative one means git itself failed.
-  return result.stdout if result.returncode >= 0 else ours

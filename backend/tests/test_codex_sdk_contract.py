@@ -434,7 +434,7 @@ def test_reasoning_effort_enum_tolerates_unknown_efforts():
   pytest.importorskip("openai_codex")
   from openai_codex.types import ReasoningEffort
 
-  for value in ("high", "xhigh", "max", "ultra", "some-future-effort"):
+  for value in ("high", "xhigh", "max", "ultra", "persistent", "some-future-effort"):
     assert ReasoningEffort(value).value == value
 
 

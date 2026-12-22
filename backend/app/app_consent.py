@@ -524,13 +524,18 @@ def accepted_rows(app: models.App) -> dict[str, dict[str, Any]] | None:
     stored = rows_from_contract(
       record["contract"], project_builders=bool(record.get("project_builders")),
     )
-  return {
+  accepted = {
     r["id"]: {
       "rank": int(r.get("rank") or 1), "scope": set(r.get("scope") or []),
       "limits": dict(r.get("limits") or {}),
     }
     for r in stored
   }
+  if "agent_connections" in accepted:
+    # A connection the owner turned off one by one is no longer accepted, so
+    # an update that asks for it outright again asks the owner again.
+    accepted["agent_connections"]["scope"] -= _withdrawn(app)
+  return accepted
 
 
 def _covered(row: dict[str, Any], accepted: dict[str, dict[str, Any]]) -> bool:
@@ -667,30 +672,237 @@ def _agent_update(
   }
 
 
-def build_request(db: Session, app: models.App) -> dict[str, Any]:
-  """What the popup shows: only the rows not yet accepted, with context."""
+def creator_review_targets(app: models.App) -> list[str]:
+  """The ``seller:`` creators this review names, whose labels the service supplies."""
+  return sorted({
+    target for row in needed_rows(app) if row["id"] == "spend_credits"
+    for target in row.get("scope", []) if target.startswith("seller:")
+  })
+
+
+def _review_digest(rows: list[dict[str, Any]], labels: dict | None) -> str:
+  scope = request_digest(rows)
+  if not labels:
+    return scope
+  # The stable grant survives later renames, but this answer attests to the
+  # credits wallets and service shown on this review.
+  message = json.dumps([scope, sorted(labels.items())], separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def _bind_review(app: models.App, contract: str) -> str:
+  """Bind the full contract and wallet labels to this particular update.
+
+  The owner sees only the additions. Pin the earlier acceptance as well:
+  a revocation, replacement or new answer must never expand an old review.
+  Context notes and wording are not permissions.
+  """
+  message = json.dumps([
+    app.install_id, app.package_id, app.token_nonce, app.accepted_consent,
+    contract, request_digest(needed_rows(app)),
+  ], sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(message.encode()).hexdigest()
+
+
+def accept_review(app: models.App, digest: str, *, creator_labels: dict) -> bool:
+  """Verify the owner's review on the locked installation before accepting."""
+  contract = _review_digest(current_rows(app), creator_labels)
+  if not app.install_id or digest != _bind_review(app, contract):
+    return False
+  return accept(app, contract, creator_labels=creator_labels)
+
+
+def _creator_names(row: dict[str, Any], labels: dict) -> dict[str, Any]:
+  """A ``spend_credits`` row naming each creator by its trusted wallet label.
+
+  A ``seller:`` creator missing from ``labels`` could not be checked at the
+  credits service, so it is named as unverified, never by anything the app
+  sent.
+  """
+  names = []
+  for target in row["scope"]:
+    priced_app = target.partition("/")[2]
+    if target in labels:
+      alias, host, _pairing = labels[target]
+      names.append(f"the credits wallet @{alias} on {host} ({priced_app})")
+    elif target.startswith("seller:"):
+      names.append(f"a creator not yet verified ({priced_app})")
+    elif target.startswith("*/"):
+      names.append(_payee(target))
+    else:
+      names.append(f"{target} (legacy handle; not eligible for listing-bound Pay)")
+  return {**row, "text": "Its service can request Pay for: " + ", ".join(names) + "."}
+
+
+def build_request(db: Session, app: models.App, *, creator_labels: dict | None = None,
+                  creator_issue: dict | None = None) -> dict[str, Any]:
+  """What the popup shows: only the rows not yet accepted, with context.
+
+  ``creator_labels`` (``credits_client.creator_review_labels``) names each
+  ``seller:`` creator by the credits wallet the paired service knows now.
+  ``creator_issue`` (``{code, message}``) says why they could not be read:
+  the review still shows, as ``blocked``, and cannot be accepted until the
+  creators can be checked again.
+  """
   held = _holders(db, app)
+  rows = [
+    _agent_update(row, accepted_rows(app)) if row.get("group")
+    else {**row, "note": _note(row, held)}
+    for row in needed_rows(app)
+  ]
+  if creator_review_targets(app):
+    rows = [_creator_names(row, creator_labels or {}) if row["id"] == "spend_credits" else row
+            for row in rows]
   return {
     "app_id": app.id,
     "app_name": app.name,
     "app_description": app.description,
-    "digest": request_digest(current_rows(app)),
+    "digest": _bind_review(app, _review_digest(current_rows(app), creator_labels)),
     "is_update": accepted_rows(app) is not None,
-    "rows": [
-      _agent_update(row, accepted_rows(app)) if row.get("group")
-      else {**row, "note": _note(row, held)}
-      for row in needed_rows(app)
-    ],
+    "rows": rows,
     "baseline": BASELINE,
+    **({"blocked": creator_issue} if creator_issue else {}),
   }
 
 
-def accept(app: models.App, digest: str, *, via: str = "owner") -> bool:
-  """Record acceptance if the digest still names the app's current request."""
+def accept(app: models.App, digest: str, *, via: str = "owner",
+           creator_labels: dict | None = None) -> bool:
+  """Record a matching contract. Owner answers go through ``accept_review``
+  first to check the installation and the permissions already granted.
+
+  The owner's one-by-one answers about optional connections survive it, except
+  for a connection the request now asks for outright: accepting the request
+  answers that one. An optional connection allowed only because an earlier
+  version asked for it outright keeps that yes as its own answer, since the
+  new record no longer holds the row it came from.
+
+  A review naming ``seller:`` creators needs ``creator_labels`` for exactly
+  those creators, read again now: a wallet alias or service changed since the
+  review was shown changes the digest, so the owner reviews the new label."""
   rows = current_rows(app)
-  if digest != request_digest(rows):
+  if set(creator_labels or {}) != set(creator_review_targets(app)):
     return False
-  app.accepted_consent = _record(rows, via)
+  if digest != _review_digest(rows, creator_labels):
+    return False
+  answers = _answers(app)
+  inherited = {
+    name: {"allowed": True, "rev": 0}
+    for name in granted_connections(app) if name not in answers
+  }
+  record = _record(rows, via)
+  required = next((set(r.get("scope") or ()) for r in rows if r["id"] == "agent_connections"), set())
+  kept = {name: answer for name, answer in {**inherited, **answers}.items() if name not in required}
+  app.accepted_consent = {**record, "connection_answers": kept} if kept else record
+  return True
+
+
+def locked_app(db: Session, app_id: int) -> models.App | None:
+  """The live app, read inside a write transaction that holds until the caller commits.
+
+  Every change to ``accepted_consent`` (accepting, revoking, allowing or
+  withdrawing one connection) replaces the whole record, so each one reads
+  and writes it here: two overlapping changes then apply one after the other,
+  and neither can bring back what the other just took away. The caller
+  re-checks what it relies on (install, acceptance, declaration) on this row.
+  """
+  from sqlalchemy import text
+
+  db.commit()  # ends the request's earlier implicit transaction
+  query = db.query(models.App).filter(
+    models.App.id == app_id, models.App.deleted_at.is_(None)).populate_existing()
+  if db.get_bind().dialect.name == "sqlite":
+    # BEGIN IMMEDIATE takes SQLite's write lock before the read.
+    db.execute(text("BEGIN IMMEDIATE"))
+    return query.first()
+  return query.with_for_update().first()
+
+
+# --- optional connections ------------------------------------------------------
+#
+# ``agent.optional_connections`` names owner connections an app's agents may
+# use only once the owner allows each one, when the feature that needs it is
+# switched on, so they are never a row of the first-open request and never make
+# the app dormant. The owner's answers are stored on the acceptance record
+# beside the rows, one per connection (``connection_answers``: allowed or
+# withdrawn, and a revision that every answer advances), so revoking the app's
+# access or reinstalling it forgets them too, and each one is carried across a
+# Store update on its own.
+
+
+def optional_connections(app: Any) -> tuple[str, ...]:
+  """The connections the app may ask for one at a time (Admin apps only)."""
+  from app.agent_roles import role_from_contract
+
+  role = role_from_contract(getattr(app, "capability_contract", None))
+  return role.optional_connections if role is not None and not role.confined else ()
+
+
+def _answers(app: Any) -> dict[str, dict[str, Any]]:
+  """The owner's one-by-one answers, by connection name."""
+  record = getattr(app, "accepted_consent", None)
+  stored = record.get("connection_answers") if isinstance(record, dict) else None
+  if not isinstance(stored, dict):
+    return {}
+  return {
+    name: {"allowed": answer["allowed"], "rev": answer.get("rev", 0)}
+    for name, answer in stored.items()
+    if isinstance(name, str) and isinstance(answer, dict)
+    and isinstance(answer.get("allowed"), bool) and isinstance(answer.get("rev", 0), int)
+  }
+
+
+def _withdrawn(app: Any) -> set[str]:
+  return {name for name, answer in _answers(app).items() if not answer["allowed"]}
+
+
+def granted_connections(app: Any) -> tuple[str, ...]:
+  """The optional connections the owner allowed, among those still declared.
+
+  Each one follows the owner's own answer about it. One never answered one by
+  one counts as allowed when an earlier version declared it outright and the
+  owner accepted that, so moving it to ``optional_connections`` asks nothing
+  again."""
+  declared = optional_connections(app)
+  if not isinstance(getattr(app, "accepted_consent", None), dict) or not declared:
+    return ()
+  answers = _answers(app)
+  outright = (accepted_rows(app) or {}).get("agent_connections", {}).get("scope", set())
+  return tuple(
+    name for name in declared
+    if (answers[name]["allowed"] if name in answers else name in outright)
+  )
+
+
+def connection_generation(app: Any, name: str) -> str:
+  """Names the state an owner's confirmation to allow ``name`` was given in.
+
+  It changes when the app's acceptance changes (revoked, accepted again) and
+  with every answer about ``name``, so a confirmation not yet spent is good
+  only for the state it was given in: after the connection is withdrawn, or
+  the app's access is taken back and accepted again, a new enable needs a
+  fresh confirmation."""
+  return hashlib.sha256(json.dumps(
+    {"session": session_id(app), "answer": _answers(app).get(name)},
+    sort_keys=True, separators=(",", ":"),
+  ).encode()).hexdigest()
+
+
+def set_connection(app: models.App, name: str, allowed: bool) -> bool:
+  """Allow or withdraw one optional connection; False if the app does not declare it.
+
+  A never-answered Store app has no acceptance to add it to: the caller
+  refuses first (``dormant``). The answer is kept even when it matches the
+  fallback, so a later Store update that moves the connection never reads an
+  older answer in its place."""
+  if name not in optional_connections(app):
+    return False
+  answers = _answers(app)
+  rev = answers.get(name, {}).get("rev", 0) + 1
+  record = app.accepted_consent if isinstance(app.accepted_consent, dict) else {}
+  app.accepted_consent = {
+    **record,
+    "connection_answers": {**answers, name: {"allowed": allowed, "rev": rev}},
+  }
   return True
 
 

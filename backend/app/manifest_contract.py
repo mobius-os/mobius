@@ -37,8 +37,11 @@ BOOLEAN_PERMISSIONS = (
 # ``"<seller handle>/<app>"`` entries naming the creators' priced apps.
 # ``"*/<app>"`` names every creator's app of that name: a marketplace pays
 # whichever creator listed what its buyer chose, so it cannot name them.
+# ``"seller:<authority>.<id>/<app>"`` names one creator by its durable id at one
+# credits service, so listing-bound Pay keeps paying them across a rename.
 SPEND_CREDITS_TARGET = re.compile(
-  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39}|seller:[0-9a-f]{32}\.[0-9a-f]{8}-[0-9a-f]{4}-"
+  r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 )
 SPEND_CREDITS_MAX = 16
 # The owner's own priced apps whose sales an app's service may check by charge
@@ -51,6 +54,11 @@ SKILLS_COUNT_MAX = 5
 # the Codex engine; `anthropic_messages` runs on the Claude engine through the
 # local model relay (see MODEL-PROVIDERS.md).
 MODEL_PROVIDER_PROTOCOLS = ("responses", "anthropic_messages", "gemini")
+# Bound on a provider's manifest `models`, and on the owner's chosen list that
+# replaces it (`model_provider.chosen_models`). Rows an opted-in app adds at runtime
+# (`model_provider.runtime_models`) have their own bound in
+# app.app_runtime_models and pass the same row rules (`validate_model_rows`).
+MANIFEST_MODELS_MAX = 32
 MANIFEST_MAX_BYTES = 64 * 1024
 # The one size bound for an app package: every file its manifest declares
 # (entry, job, source files, static assets, storage seeds, icon), summed per
@@ -683,6 +691,90 @@ def validate_agent_tools(tools, *, has_service: bool) -> None:
       )
 
 
+# An owner-chosen model list lives in one file at the top of the app's storage.
+CHOSEN_MODELS_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.json")
+
+
+def validate_model_rows(
+  entries: list, *, protocol: str, subject: str, reserved: frozenset[str] = frozenset(),
+) -> set[str]:
+  """Validate a provider's model rows; return their ids.
+
+  The one row contract for manifest-declared models, the owner's chosen list
+  and the rows an opted-in app adds at runtime. ``reserved`` ids (the
+  manifest's own models, for runtime rows) count as already taken. Counting
+  rows is the caller's: the sources have different bounds.
+  """
+  # A declared effort must survive every launch path on the protocol's
+  # engine: Responses-only values cannot be sent to Claude or dropped by
+  # its helper/compaction dispatchers.
+  messages = protocol == "anthropic_messages"
+  allowed_efforts = (
+    {"low", "medium", "high", "max"}
+    if messages
+    else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+  )
+  ids: set[str] = set()
+  for index, entry in enumerate(entries):
+    if not isinstance(entry, Mapping) or set(entry) - {"id", "label", "effort_levels", "context_window", "input_modalities", "auto_compact_token_limit"} or not {"id", "label"}.issubset(entry):
+      _fail(f"{subject}[{index}] has invalid fields.")
+    model_id = entry["id"]
+    if not isinstance(model_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model_id) or model_id in ids or model_id in reserved:
+      _fail(f"{subject} ids must be unique, bounded wire IDs.")
+    ids.add(model_id)
+    if not isinstance(entry["label"], str) or not 1 <= len(entry["label"].strip()) <= 100:
+      _fail(f"{subject} labels must be 1–100 characters.")
+    efforts = entry.get("effort_levels")
+    # On the Claude engine an empty list means the model takes no effort,
+    # so the owner's default effort is not sent (Responses has `none`).
+    # Unique values from the protocol's vocabulary bound the list's length.
+    if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages)
+        or not all(isinstance(value, str) and value in allowed_efforts for value in efforts)
+        or len(set(efforts)) != len(efforts)):
+      _fail(f"{subject} effort_levels contains unsupported or duplicate values.")
+    window = entry.get("context_window")
+    if window is not None and (isinstance(window, bool) or not isinstance(window, int) or not 1024 <= window <= 10_000_000):
+      _fail(f"{subject} context_window must be an integer between 1024 and 10000000.")
+    modalities = entry.get("input_modalities")
+    if modalities is not None and (not isinstance(modalities, list)
+        or modalities not in (["text"], ["text", "image"])):
+      _fail(f"{subject} input_modalities must be text or text and image.")
+    compact = entry.get("auto_compact_token_limit")
+    if compact is not None and (isinstance(compact, bool) or not isinstance(compact, int)
+        or not 1024 <= compact <= (window or 10_000_000)):
+      _fail(f"{subject} auto_compact_token_limit must fit its context window.")
+  return ids
+
+
+def validate_provider_models(
+  entries: object, default_model: object, protocol: str,
+  *, subject: str = "Manifest `model_provider.models`",
+) -> None:
+  """One rule set for a provider's whole model list, wherever it comes from.
+
+  The reviewed manifest and the owner's chosen list (read at runtime from app
+  storage) replace each other in the same pickers, engine catalogues and
+  relay, so they share the manifest's bound, row rules and default check.
+  Raises ManifestContractError.
+  """
+  if not isinstance(entries, list) or not 1 <= len(entries) <= MANIFEST_MODELS_MAX:
+    _fail(f"{subject} must contain 1–{MANIFEST_MODELS_MAX} models.")
+  ids = validate_model_rows(entries, protocol=protocol, subject=subject)
+  if default_model not in ids:
+    _fail("Manifest `model_provider.default_model` must name a declared model.")
+
+
+def canonical_model_row(entry: Mapping) -> dict:
+  """A valid model row with each optional field given as ``null`` left out.
+
+  The row rules accept ``null`` for an optional field, but every reader takes
+  its default only for a missing key (``row.get("effort_levels", ...)``), so
+  a stored or served ``null`` would reach them as a value. Claude's explicit
+  empty ``effort_levels`` (no effort) is a value and stays.
+  """
+  return {key: value for key, value in entry.items() if value is not None}
+
+
 def validate_manifest_contract(manifest) -> None:
   """Validate every manifest shape/path rule enforced before installation."""
   if not isinstance(manifest, Mapping):
@@ -712,10 +804,15 @@ def validate_manifest_contract(manifest) -> None:
     expected = {"name", "base_url", "models", "default_model"}
     expected |= {"transport"} if broker else {"secret_name"}
     # App-secret providers may name their wire protocol; omission means the
-    # original OpenAI Responses contract.
-    optional = set() if broker else {"protocol"}
+    # original OpenAI Responses contract. `runtime_models: true` lets the app
+    # add and remove further models of this same provider while installed.
+    # `chosen_models` names the app-storage file holding the owner's own pick
+    # from the provider's catalogue (MODEL-PROVIDERS.md, Owner-chosen models).
+    optional = set() if broker else {"protocol", "runtime_models", "chosen_models"}
     if not expected <= set(model_provider) <= expected | optional:
       _fail("Manifest `model_provider` has invalid fields for its transport.")
+    if not isinstance(model_provider.get("runtime_models", False), bool):
+      _fail("Manifest `model_provider.runtime_models` must be true or false.")
     if model_provider.get("protocol", "responses") not in MODEL_PROVIDER_PROTOCOLS:
       _fail("Manifest `model_provider.protocol` must be `responses`, `anthropic_messages` or `gemini`.")
     if not isinstance(model_provider["name"], str) or not 1 <= len(model_provider["name"].strip()) <= 80:
@@ -733,48 +830,13 @@ def validate_manifest_contract(manifest) -> None:
       secret_name = model_provider["secret_name"]
       if not isinstance(secret_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", secret_name):
         _fail("Manifest `model_provider.secret_name` must name the key the app asks for.")
-    # A declared effort must survive every launch path on the protocol's
-    # engine: Responses-only values cannot be sent to Claude or dropped by
-    # its helper/compaction dispatchers.
-    messages = model_provider.get("protocol") == "anthropic_messages"
-    allowed_efforts = (
-      {"low", "medium", "high", "max"}
-      if messages
-      else {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    chosen = model_provider.get("chosen_models")
+    if chosen is not None and (not isinstance(chosen, str) or not CHOSEN_MODELS_FILE.fullmatch(chosen)):
+      _fail("Manifest `model_provider.chosen_models` must name a `.json` file at the top of the app's storage.")
+    validate_provider_models(
+      model_provider["models"], model_provider["default_model"],
+      model_provider.get("protocol", "responses"),
     )
-    entries = model_provider["models"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 32:
-      _fail("Manifest `model_provider.models` must contain 1–32 models.")
-    ids = set()
-    for index, entry in enumerate(entries):
-      if not isinstance(entry, Mapping) or set(entry) - {"id", "label", "effort_levels", "context_window", "input_modalities", "auto_compact_token_limit"} or not {"id", "label"}.issubset(entry):
-        _fail(f"Manifest `model_provider.models[{index}]` has invalid fields.")
-      model_id = entry["id"]
-      if not isinstance(model_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model_id) or model_id in ids:
-        _fail("Manifest model ids must be unique, bounded wire IDs.")
-      ids.add(model_id)
-      if not isinstance(entry["label"], str) or not 1 <= len(entry["label"].strip()) <= 100:
-        _fail("Manifest model labels must be 1–100 characters.")
-      efforts = entry.get("effort_levels")
-      # On the Claude engine an empty list means the model takes no effort,
-      # so the owner's default effort is not sent (Responses has `none`).
-      if efforts is not None and (not isinstance(efforts, list) or (not efforts and not messages) or len(efforts) > 8
-          or not all(isinstance(value, str) and value in allowed_efforts for value in efforts)
-          or len(set(efforts)) != len(efforts)):
-        _fail("Manifest model effort_levels contains unsupported or duplicate values.")
-      window = entry.get("context_window")
-      if window is not None and (isinstance(window, bool) or not isinstance(window, int) or not 1024 <= window <= 10_000_000):
-        _fail("Manifest model context_window must be an integer between 1024 and 10000000.")
-      modalities = entry.get("input_modalities")
-      if modalities is not None and (not isinstance(modalities, list)
-          or modalities not in (["text"], ["text", "image"])):
-        _fail("Manifest model input_modalities must be text or text and image.")
-      compact = entry.get("auto_compact_token_limit")
-      if compact is not None and (isinstance(compact, bool) or not isinstance(compact, int)
-          or not 1024 <= compact <= (window or 10_000_000)):
-        _fail("Manifest model auto_compact_token_limit must fit its context window.")
-    if model_provider["default_model"] not in ids:
-      _fail("Manifest `model_provider.default_model` must name a declared model.")
   package_id = manifest.get("package_id")
   if package_id is not None and (
     not isinstance(package_id, str)

@@ -10,7 +10,7 @@ const vite = await createSsrRenderServer({
   plugins: [{
     name: 'owner-card-hooks', enforce: 'pre',
     transform(source, id) {
-      if (/\/(QuestionCard\.jsx|useFileUpload\.js|OwnerRequestsPanel\.jsx|SecureInputCard\.jsx|ownerAnswerFiles\.jsx)$/.test(id)) {
+      if (/\/(QuestionCard\.jsx|useFileUpload\.js|OwnerRequestsPanel\.jsx|SecureInputCard\.jsx|ownerAnswerFiles\.jsx|disclosureState\.js)$/.test(id)) {
         return source
           .replaceAll("from 'react'", "from 'owner-card-hooks'")
           .replaceAll("from '../../api/client.js'", "from 'owner-card-api'")
@@ -31,6 +31,7 @@ const vite = await createSsrRenderServer({
             savedState: (...args) => call('savedState', args),
           } }
           export const BASE = ''
+          export const apiUrl = path => path
           export const getAuthHeaders = () => ({})
           export const getAuthSessionCacheKey = () => 'owner'
           export const chatPath = chatId => '/chats/' + encodeURIComponent(chatId)

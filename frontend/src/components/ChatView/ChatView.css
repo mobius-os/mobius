@@ -29,8 +29,8 @@
    ║      padding would drift the logo every keystroke.         ║
    ║                                                            ║
    ║   4. Pill + + button are a UNIFIED PAIR:                   ║
-   ║        - Same background: the page colour at 60%           ║
-   ║          (--composer-backdrop-color).                      ║
+   ║        - Same background: --composer-fill (index.css),     ║
+   ║          the selected drawer row's pigment.                ║
    ║        - Same backdrop-filter: blur(16px), none from       ║
    ║          1024px (desktop: tint only).                      ║
    ║          Write only the standard property: the build       ║
@@ -38,26 +38,20 @@
    ║          after it would replace the standard one (Chrome   ║
    ║          ignores it).                                      ║
    ║        - Pill min-height 48px === + button 48×48.          ║
-   ║        - Same hairline border-color.                       ║
+   ║        - Same transparent border; the rim is the lift's    ║
+   ║          inset edge (--lift-edge).                         ║
    ║      Touching one without the other breaks the visual      ║
    ║      pairing — they read as one composer surface.          ║
    ║      The material is the same for an empty field, a        ║
    ║      draft and an expanded multi-line draft.               ║
    ║                                                            ║
-   ║   5. Active `+` (popover open) is PURPLE FROSTED GLASS:    ║
-   ║      `color-mix(srgb, --accent 75%, transparent)` — not    ║
-   ║      a flat solid. The 75% lets the backdrop-blur still    ║
-   ║      show through, so the active state is the same         ║
-   ║      material as the resting state, just tinted. The       ║
-   ║      `!important` on background-color is belt-and-         ║
-   ║      suspenders against `:hover` lingering on touch tap.   ║
+   ║   5. Both float on ONE lift: --lift-edge plus one soft     ║
+   ║      exterior shadow of one colour, neutral at rest.       ║
    ║                                                            ║
-   ║   6. ONE focus halo, on `.chat__pill:focus-within` only:   ║
-   ║      `box-shadow: 0 0 0 3px var(--accent-dim)`. The +      ║
-   ║      button gets NO halo. Two halos read as a broken       ║
-   ║      double outline. (Restored exactly from commit         ║
-   ║      be32e58 after two iterations adding overcomplicated   ║
-   ║      multi-layer glows.)                                   ║
+   ║   6. Focus tints only that shadow, never the fill or the   ║
+   ║      border: the focused field, or Brain while its         ║
+   ║      picker is open or keyboard-focused. Never both.       ║
+   ║      Buttons keep a separate keyboard-only outline.        ║
    ║                                                            ║
    ║   7. `data-composer-tall` marks heights above 45px.        ║
    ║      (not 30, not 50). 31 ≈ single line, 55 ≈ two lines,   ║
@@ -124,7 +118,12 @@
   height: 100%;
   background: var(--bg); /* CONTRACT: opaque app-wide fill — must hide content beneath */
   position: relative;
+  /* Clipped, never scrolled: the scroller below is 32px wider to keep its
+     scrollbar out of view, and a hidden overflow still scrolls by script
+     (anything scrolled into view centred), which slid the whole chat 32px
+     left with nothing to bring it back. `hidden` is the fallback. */
   overflow: hidden;
+  overflow: clip;
 }
 
 /* An external Explorer/Finder drag claims the whole conversation, rather than
@@ -139,16 +138,16 @@
   pointer-events: none;
   border: 2px dashed color-mix(in srgb, var(--accent) 72%, transparent);
   border-radius: 18px;
-  background: color-mix(in srgb, var(--accent) 9%, var(--bg));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
+  /* The chat dims behind the dashed purple line; the line is the signal. */
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
 }
 
 .chat__file-drop-card {
   padding: 10px 16px;
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-light));
+  border: 1px solid var(--border);
   border-radius: 999px;
   color: var(--text);
-  background: color-mix(in srgb, var(--surface) 92%, var(--accent));
+  background: var(--surface);
   box-shadow: 0 8px 28px color-mix(in srgb, #000 18%, transparent);
   font-size: 14px;
   font-weight: 600;
@@ -196,7 +195,7 @@
 .chat__list {
   list-style: none;
   width: 100%;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Bottom padding clears the absolutely-positioned `.chat__foot`.
      Tracks the foot's measured height via the `--composer-h` CSS
@@ -206,7 +205,9 @@
      plus a small breathing-room margin so chips/queue tray growing
      the foot keeps the last message clear of the pill. Fallback
      80px is for the first paint before the RO fires. */
-  padding: 8px 6px calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 16px);
+  /* Match the send pin's top inset in the scroll-owning chat. Otherwise a
+     short first turn can scroll just to travel between these two insets. */
+  padding: var(--chat-list-top-inset, 8px) 6px calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 16px);
   display: flex;
   flex-direction: column;
   /* The conversation gap between speakers. */
@@ -241,7 +242,7 @@
   text-align: center;
   padding: 72px 24px 24px;
   gap: 12px;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Lift the empty-state cluster (logo + title + sub) ~5% above
      the visual centerline so it doesn't feel buried by the
@@ -366,14 +367,14 @@
 }
 .chat__quick-action-chip:hover {
   background: var(--surface-2, var(--surface));
-  border-color: var(--accent-dim, var(--accent));
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 .chat__quick-action-chip:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 .chat__quick-action-chip:active {
-  background: var(--accent-dim, color-mix(in srgb, var(--accent) 12%, transparent));
+  background: var(--sel-fill, var(--surface-2));
 }
 
 /* ── Messages ──────────────────────────────────────── */
@@ -612,6 +613,7 @@
 .chat__msg-copy:active,
 .chat__msg-branch:active { transform: scale(0.94); }
 .chat__msg-branch--busy { opacity: 0.4; cursor: progress; }
+.chat__msg-copy:disabled { opacity: 0.45; cursor: default; }
 .chat__msg-copy--copied { color: var(--accent); opacity: 1; }
 .chat__msg-copy--failed { color: var(--danger); opacity: 1; }
 .chat__msg-copy:focus-visible,
@@ -621,7 +623,7 @@
   opacity: 1;
 }
 @media (hover: hover) and (pointer: fine) {
-  .chat__msg-copy:hover,
+  .chat__msg-copy:not(:disabled):hover,
   .chat__msg-branch:hover {
     background: var(--surface-2); /* CONTRACT: secondary opaque fill */
     color: var(--text);
@@ -726,27 +728,29 @@
 /* ── Bubble content ────────────────────────────────── */
 
 .chat__text {
-  font-size: 15px;
+  /* Settings → Customization "Large text" sets the scale (theme_custom.py). */
+  font-size: calc(15px * var(--m-chat-text-scale, 1));
   line-height: 1.7;
   word-break: break-word;
 }
 
 /* Keep desktop drafting and reading at one regular type size. The desktop
-   density transform renders 16px source text at 14px; phone and embeds keep
-   their existing metrics. */
+   density transform renders 16px source text at 14px; phone and app embeds
+   keep their existing metrics. A project's embedded chat (ChatEmbed) reads as
+   the owner's project chats do, so these rules include it. */
 @media (min-width: 1024px) {
-  .chat:not(.chat-embed *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
     --reading-leading: 1.625;
-    font-size: 16px;
+    font-size: calc(16px * var(--m-chat-text-scale, 1));
     line-height: var(--reading-leading);
     font-weight: 400;
   }
-  .chat:not(.chat-embed *) .chat__text--user { --reading-leading: calc(20 / 14); }
-  .chat:not(.chat-embed *) .chat__input { --reading-leading: calc(24 / 14); }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__text--user { --reading-leading: calc(20 / 14); }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__input { --reading-leading: calc(24 / 14); }
 }
 
-/* Bubble layout only — background/color/box-shadow live in index.css
-   (gradient + accent-dim halo) so the visual treatment is owned in
+/* Bubble layout only — background/color/box-shadow live in index.css (the
+   neutral, raised --surface-2 bubble) so the visual treatment is owned in
    one place. Do NOT re-declare those here. */
 .chat__text--user {
   padding: 11px 16px;
@@ -788,9 +792,9 @@
   display: inline-block;
   margin-right: 9px;
   padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--accent-fg) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent-fg) 14%, transparent);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
   font-size: 10px;
   font-weight: 750;
   line-height: 1.55;
@@ -809,16 +813,14 @@
    `block.type === 'error'` branch + useStreamConnection's 'error'
    event handler — both push the `{type: 'error', message}` shape
    so the visual stays consistent across promote). Full-width, no
-   bubble background, red bar + label so users can tell at a glance
-   that the agent didn't say this — the system did. */
+   bubble background; the shared Notice (ui/Notice.css) draws the tone's
+   icon, outline, wash and title so users can tell at a glance that the
+   agent didn't say this — the system did. */
 .chat__text--error {
-  --lifecycle-tone: var(--danger);
+  --lifecycle-tone: var(--notice-tone, var(--danger));
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
   gap: 0 10px;
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border-light));
-  border-radius: 12px;
   padding: 10px 12px;
   color: var(--text);
   font-size: 13px;
@@ -836,6 +838,9 @@
    model-busy and refusal cards all carry an expandable "Technical details",
    so a centred icon would move when it opens. */
 .chat__text--error > .chat__lifecycle-icon { height: 18px; }
+/* Card titles are mostly lowercase, so a glyph centred on the 18px title line
+   reads high: draw it 1px lower. A paint offset only; the card keeps its height. */
+.chat__text--error > .chat__lifecycle-icon svg { translate: 0 1px; }
 /* A plain error's head row is 24px tall when it carries the copy button,
    so the icon box takes that height and sits on the title's centre. */
 .chat__text--error:has(.chat__error-head .chat__msg-copy) > .chat__lifecycle-icon { height: 24px; }
@@ -852,17 +857,21 @@
   display: block;
   font-size: 13px;
   font-weight: 600;
-  color: var(--danger);
+  color: var(--notice-ink, var(--danger));
 }
 /* Provider-limit park (design §2.4): a rate-limit note is a WAIT state, not a
-   failure, so soften the danger tint toward the neutral accent and let the
-   reset time + Resume-now button carry the card. Declared after
+   failure, so it is a plain card with a neutral edge; its small purple icon
+   (the lifecycle tone) is what sets a calm pause apart from a red error, and
+   the reset time + Resume-now button carry the card. Declared after
    .chat__text--error so the override wins (the element carries both classes). */
 .chat__text--parked {
-  --lifecycle-tone: var(--accent);
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-light));
+  --lifecycle-tone: var(--notice-tone, var(--accent));
 }
+/* A status card's title takes its tone (Notice's text-safe ink); the
+   explanation under it reads as plain text. */
+.m-notice .chat__recovery-title { color: var(--notice-ink, var(--text)); }
+.m-notice .chat__recovery-copy { color: var(--text); }
+.m-notice .chat__error-head { margin-bottom: 0; }
 .chat__recovery-title {
   color: var(--text);
   font-size: 13px;
@@ -870,7 +879,7 @@
   line-height: 1.4;
 }
 .chat__recovery-title--paused {
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
 }
 .chat__recovery-copy {
   margin-top: 4px;
@@ -916,10 +925,10 @@
 .chat__recovery-action {
   min-height: 44px;
   padding: 8px 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border-light));
+  border: 1px solid var(--btn-edge, color-mix(in srgb, var(--text) 12%, transparent));
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 16%, var(--surface));
-  color: var(--accent-text, var(--accent));
+  background: var(--btn-fill, var(--surface-2));
+  color: var(--text);
   font: inherit;
   font-size: 13px;
   font-weight: 650;
@@ -927,8 +936,8 @@
   transition: background 0.15s, border-color 0.15s, transform 0.08s;
 }
 .chat__recovery-action:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 26%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--border-light));
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  border-color: color-mix(in srgb, var(--text) 22%, transparent);
 }
 .chat__recovery-action:active:not(:disabled) { transform: scale(0.97); }
 .chat__recovery-action--quiet {
@@ -951,7 +960,9 @@
   font-size: 12px;
 }
 
-/* Keep Settings' black/purple semantics at a compact chat-menu scale.
+/* Keep Settings' switch semantics at a compact chat-menu scale: "on" is an
+   ink track (--text) with a --bg knob, so the knob position and the fill say
+   on/off without colour; disabled-on is a mid grey that reads as asleep.
    Tailwind's unlayered button reset otherwise wins over the SDK component
    layer and erases the track, leaving only a floating white thumb. */
 .chat-policy-switch {
@@ -961,9 +972,9 @@
   --switch-thumb-offset: 2px;
   --switch-track-color: var(--border);
   --switch-track-color-hover: var(--surface-2);
-  --switch-track-color-checked: var(--accent);
+  --switch-track-color-checked: var(--text);
   --switch-track-color-disabled: var(--surface);
-  --switch-track-color-checked-disabled: var(--accent-dim);
+  --switch-track-color-checked-disabled: color-mix(in srgb, var(--text) 30%, var(--surface));
   --color-ring: var(--accent);
 }
 
@@ -972,6 +983,7 @@
   border-radius: var(--radius-full, 9999px);
 }
 .chat-policy-switch button[role="switch"][data-state="checked"] {
+  --switch-thumb-color: var(--bg);
   background: var(--switch-track-color-checked);
 }
 .chat-policy-switch button[role="switch"][data-disabled] {
@@ -987,18 +999,10 @@
   max-width: 100%;
   margin-top: 8px;
 }
-/* The retry is the main action of a paused card: a solid fill, with the
-   outlined "Switch provider" beside it and the quiet auto-continue choice
-   under both. The container query lets the pair share a narrow card's width. */
-.chat__resume {
-  border-color: var(--accent-fill, var(--accent));
-  background: var(--accent-fill, var(--accent));
-  color: var(--accent-fg);
-}
-.chat__resume:hover:not(:disabled) {
-  border-color: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
-  background: var(--accent-fill-hover, var(--accent-hover, var(--accent)));
-}
+/* The retry is the main action of a paused card: the recovery action's
+   neutral fill and bold label, with the outlined "Switch provider" beside it
+   and the quiet auto-continue choice under both. The container query lets
+   the pair share a narrow card's width. */
 .chat__recovery-actionbar {
   container-type: inline-size;
   display: grid;
@@ -1020,7 +1024,22 @@
     grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
+  /* The third choice is a button like the other two, so it spans the card. */
+  .chat__recovery-action--auto { margin-top: 6px; }
 }
+/* A queued retry (automatic park): a full-width card like a marker, the
+   three choices on one row 16px apart (they wrap on a phone), details last. */
+.chat__text--queued { width: 100%; align-self: stretch; box-sizing: border-box; }
+.chat__text--queued .chat__recovery-actionbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.chat__text--queued .chat__recovery-actions--pair { display: contents; }
+.chat__text--queued .chat__recovery-actionbar .chat__recovery-action--auto { font-weight: 500; }
+.chat__text--queued .chat__recovery-actionbar { margin-top: 10px; padding: 2px; }
+.chat__text--queued .chat__recovery-details { margin-top: 0; }
 .chat__recovery-action--outline {
   border-color: var(--border);
   background: transparent;
@@ -1092,7 +1111,7 @@
   gap: 8px;
   box-sizing: border-box;
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto 6px;
   padding: 4px 10px;
   font-size: 12px;
@@ -1140,8 +1159,8 @@
    assistant's output instead of shrinking to a narrow secondary column. */
 @media (min-width: 720px) {
   .chat__tools {
-    width: min(100%, 720px);
-    max-width: min(100%, 720px);
+    width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
+    max-width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   }
 }
 
@@ -1294,13 +1313,13 @@
 @media (hover: hover) and (pointer: fine) {
   .chat__memory-note:not(.chat__memory-note--static):hover,
   .chat__app-activity-resource:not(.chat__app-activity-resource--static):hover {
-    background: color-mix(in srgb, var(--accent-dim) 30%, transparent);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 
 .chat__memory-note:not(.chat__memory-note--static):active,
 .chat__app-activity-resource:not(.chat__app-activity-resource--static):active {
-  background: color-mix(in srgb, var(--accent-dim) 46%, transparent);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .chat__memory-state,
@@ -1418,22 +1437,19 @@
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 9.5px;
-  font-weight: 680;
+  font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--muted);
   background: color-mix(in srgb, var(--muted) 15%, transparent);
 }
 
+/* Kinds are grey tags with bright text; only a blocker keeps a colour. */
 .chat__peer-kind--request,
-.chat__peer-kind--finding {
-  color: color-mix(in srgb, var(--accent) 82%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 42%, transparent);
-}
-
+.chat__peer-kind--finding,
 .chat__peer-kind--handoff {
-  color: color-mix(in srgb, var(--accent) 60%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 30%, transparent);
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .chat__peer-kind--blocker {
@@ -1463,14 +1479,17 @@
   overflow-wrap: anywhere;
 }
 
+/* Running versus done is carried by the running spinner and the done mark,
+   not by colour: the running card is the opaque card with the neutral edge,
+   the finished one a hairline on the page. */
 .chat__tool--running {
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--accent, var(--border-light)); /* CONTRACT: vivid accent line; falls back to hairline if accent unset */
+  border: 1px solid var(--border); /* CONTRACT: neutral card edge; the purple spinner marks it running */
 }
 
 .chat__tool--done {
-  background: color-mix(in srgb, var(--accent) 5%, transparent); /* CONTRACT: 5% accent tint — must sit on the opaque message-list fill beneath, NOT used as a standalone surface */
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border-light)); /* CONTRACT: 1px line mixing accent with hairline */
+  background: transparent; /* CONTRACT: no fill — the finished card sits on the opaque message-list fill beneath */
+  border: 1px solid var(--border-light); /* CONTRACT: 1px hairline */
 }
 
 /* A lone activity is already one disclosure row; putting a card boundary
@@ -1761,7 +1780,7 @@
   font: 500 11px/1.2 var(--font, system-ui, sans-serif);
 }
 
-.chat__tool-copy--copied { color: var(--accent); }
+.chat__tool-copy--copied { color: var(--text); }
 .chat__tool-copy--failed { color: var(--danger); }
 .chat__tool-copy:disabled { cursor: default; opacity: 0.45; }
 .chat__tool-copy:focus-visible {
@@ -1821,13 +1840,14 @@
 
 @media (hover: hover) {
   .chat__source-chip:hover {
-    background: color-mix(in srgb, var(--accent-dim) 42%, var(--surface-2));
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--border-light));
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+    border-color: var(--border);
   }
 }
 
 .chat__source-chip:active {
-  background: var(--accent-dim);
+  background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
 }
 
 .chat__source-icon {
@@ -1839,9 +1859,9 @@
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  color: color-mix(in srgb, var(--accent) 88%, var(--text));
-  background: color-mix(in srgb, var(--accent-dim) 82%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
@@ -1857,7 +1877,7 @@
   width: 16px;
   height: 16px;
   object-fit: contain;
-  background: color-mix(in srgb, var(--accent-dim) 82%, var(--surface));
+  background: var(--surface);
   opacity: 0;
 }
 
@@ -2430,16 +2450,16 @@
 
 @media (min-width: 1024px) {
   /* The prose gutter, not a wider transcript, sets command-row alignment. */
-  .chat:not(.chat-embed *) .chat__tools { padding-left: 8px; }
-  .chat:not(.chat-embed *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__tools { padding-left: 8px; }
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-header, .chat__tool--compact .chat__tool-header) {
     min-height: 36px;
     gap: 8px;
   }
-  .chat:not(.chat-embed *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-icon, .chat__tool--compact .chat__tool-icon) {
     position: relative;
     top: 1px;
   }
-  .chat:not(.chat-embed *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__activity-label, .chat__tool--compact .chat__tool-name) {
     font: 400 16px/1.5 var(--font);
   }
 }
@@ -2464,10 +2484,10 @@
 
 /* A marker is a product/system moment ("the chat was summarized", "the turn
    was interrupted"), not a tool call — so it gets a labeled card instead of
-   the generic tool block or a chat bubble. The accent tint marks it as
-   Möbius-authored without shouting; it sits a touch lower-key than an active
-   tool block (4% vs 5%) and uses the regular text font rather than --mono so
-   it reads as prose, not output. Shared shell in MarkerCard.jsx; renamed 1:1
+   the generic tool block or a chat bubble. A plain card with a neutral edge
+   and the small purple lifecycle icon marks it as Möbius-authored without
+   shouting; it uses the regular text font rather than --mono so it reads as
+   prose, not output. Shared shell in MarkerCard.jsx; renamed 1:1
    from the old `.chat__compaction*` selectors (compaction is the first
    marker, so its look is the default). */
 .chat__marker {
@@ -2475,8 +2495,8 @@
   min-width: 0;
   align-self: stretch;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-light)); /* CONTRACT: accent-tinted hairline framing the marker card */
-  background: color-mix(in srgb, var(--accent) 4%, transparent); /* CONTRACT: faint accent tint — sits on the opaque message-list fill beneath, not a standalone surface */
+  border: 1px solid var(--border); /* CONTRACT: neutral edge framing the marker card */
+  background: var(--surface); /* CONTRACT: opaque card fill; the lifecycle icon carries the accent */
   overflow: hidden;
 }
 
@@ -2516,15 +2536,27 @@
    toggle, so it should not read as interactive. */
 .chat__marker-header--static { cursor: default; }
 
-.chat__marker-header:focus-visible {
+/* The keyboard ring is drawn on the card, not the header: the card clips its
+   content, so a ring on the header was cut at the rounded corners. A press
+   with the mouse (data-pointer, set by MarkerCard) keeps it off until Tab. */
+/* !important and the doubled class: the theme draws one !important ring on
+   every :focus-visible, which would otherwise stay on the clipped header. */
+.chat__marker > .chat__marker-header.chat__marker-header:focus-visible { outline: none !important; }
+.chat__marker:has(> .chat__marker-header:focus-visible:not([data-pointer])) {
   outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
+/* Room for the chevron and icon: the theme's lane padding left 5px (nested)
+   and 0 on the right, so the chevron touched the edge. */
+.chat__marker > .chat__marker-header { padding-inline: 10px !important; }
 
+/* The context line sits beside the title when both fit on one line and wraps
+   under it when they do not, so a short event stays one row tall. */
 .chat__marker-label {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 8px;
   min-width: 0;
   flex: 1;
 }
@@ -2549,7 +2581,7 @@
   font-size: 13px;
   color: var(--text); /* CONTRACT: high-contrast briefing prose on opaque fill */
   line-height: 1.5;
-  border-top: 1px solid color-mix(in srgb, var(--accent) 14%, var(--border-light)); /* CONTRACT: hairline divider between header and expanded body */
+  border-top: 1px solid var(--border-light); /* CONTRACT: hairline divider between header and expanded body */
   margin-top: 2px;
   max-height: 360px;
   overflow-y: auto;
@@ -2661,8 +2693,9 @@
 /* In the embedded composer the app sheet owns the safe area (see the
    `.chat-embed .chat` rule), so there is no device gesture strip to fill and
    the shorter, flat-bottomed foot doesn't want the tall fade. Keep it subtle:
-   just enough to soften content under the pill. */
-.chat-embed .chat__foot::before {
+   just enough to soften content under the pill. A project's chat fills the
+   member's tab as the owner's fills the shell, so it keeps the owner's foot. */
+.chat-embed:not(.chat-embed--project) .chat__foot::before {
   top: -44px;
 }
 
@@ -2711,9 +2744,10 @@
    and the bottom padding flat so the pill sits flush in the embed
    (and the iOS tuck in the base rule can't shift it). The bottom gap is
    zeroed at its one source, so the foot, its fade and blur, and the list's
-   clearance all agree on the flush edge. */
-.chat-embed .chat { --chat-foot-safe-bottom: 0px; }
-.chat-embed .chat__foot {
+   clearance all agree on the flush edge. A project's chat is not in an app
+   sheet: like the owner's, its foot keeps the desktop gutter and safe area. */
+.chat-embed:not(.chat-embed--project) .chat { --chat-foot-safe-bottom: 0px; }
+.chat-embed:not(.chat-embed--project) .chat__foot {
   padding-bottom: 8px;
   /* The fade starts at the field's bottom edge, so its room is this same
      gutter; without it the desktop 20px room would start the fade 12px inside
@@ -2724,7 +2758,7 @@
 /* The form is a transparent shell. File chips render above the
    input row when present; the `+` button and pill share the row. */
 .chat__form {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -2784,7 +2818,7 @@
 }
 
 .chat__history-strip--warn {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-light));
+  border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, var(--border-light));
 }
 
 .chat__history-strip-text {
@@ -2814,8 +2848,8 @@
   max-width: 45%;
   padding: 1px 9px;
   border-radius: 999px;
-  color: var(--accent-text, var(--accent));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text);
+  background: var(--sel-fill, var(--surface-2));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2879,19 +2913,46 @@
 
 /* The pill: a frosted surface over the chat. ~48px tall to match a
    WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
-/* One material for the field and Brain button: the page colour at 60% over a
-   16px blur, in both themes, the same when the field is empty and while typing.
-   The blur must be strong enough to dissolve the chat text behind into an even
-   wash: a light blur leaves that text as a smeared ghost that makes the Brain
-   glyph, the placeholder and typed words look blurred themselves. */
+/* One material for the field and Brain button: a see-through tint of the
+   page colour over a hairline blur, in both themes, the same when the field
+   is empty and while typing. The chat text that scrolls behind the field
+   stays readable: the tint dims it and the blur only softens its edges, so
+   the placeholder and typed words still stand in front of it.
+   Both float on one lift: the shared raised edge plus one exterior shadow.
+   Focus changes only the shadow's pigment, from a neutral tone to a soft
+   accent at the same perceptual lightness, so the lift does not sink when
+   the hue changes. */
 .chat__input-row {
-  --composer-backdrop-color: color-mix(in srgb, var(--bg) 60%, transparent);
-  --composer-backdrop-blur: 16px;
+  --composer-backdrop-blur: 0.5px;
+  /* The theme's shadow pigment: neutral grey on white, black on a dark page,
+     so neither the resting nor the focused lift glows in dark mode. */
+  --composer-shadow-tone: var(--lift-shadow-tone);
+  --composer-focus-color: color-mix(in srgb, var(--composer-shadow-tone), var(--accent) 25%);
+}
+@supports (color: oklch(from white l 0.087 295)) {
+  .chat__input-row {
+    /* The tone is neutral, so a small oklab mix takes the accent's hue while
+       keeping the tone's lightness; the chroma is then set to a soft tint. */
+    --composer-focus-color: oklch(from color-mix(in oklab, var(--composer-shadow-tone) 95%, var(--accent)) l 0.087 h);
+  }
 }
 .chat__pill,
 .chat__plus {
-  background-color: var(--composer-backdrop-color);
+  --composer-shadow-color: var(--composer-shadow-tone);
+  /* The page colour, not the raised grey of a selected drawer row: over a
+     black page a grey film would light the text behind instead of dimming it. */
+  --composer-fill: color-mix(in srgb, var(--bg) 60%, transparent);
+  background-color: var(--composer-fill);
   backdrop-filter: blur(var(--composer-backdrop-blur));
+  border-color: transparent;
+  box-shadow: var(--lift-edge), 0 2px 14px color-mix(in srgb, var(--composer-shadow-color) 21%, transparent);
+}
+/* While the owner types (focus or a draft) the field thickens to 88% of the page
+   colour, so the typed words stand clearly in front of the chat text behind,
+   which still shows faintly. At rest it stays the 60% see-through tint. The
+   Brain button keeps the rest material. */
+.chat__pill:is(:focus-within, :not(:has(.cm-placeholder))) {
+  --composer-fill: color-mix(in srgb, var(--bg) 88%, transparent);
 }
 /* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
    owner found the blur too opaque on desktop, and Chrome painted blurred
@@ -2924,7 +2985,9 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  border: var(--pill-border) solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
+  /* Keep the old hairline's geometry; the lift's inset edge draws the rim. */
+  border-width: var(--pill-border);
+  border-style: solid;
   border-radius: 24px;
   padding: var(--pill-pad);
   min-height: 48px;
@@ -2940,13 +3003,17 @@
 [data-composer-tall] .chat__steer,
 [data-composer-tall] .chat__mic { align-self: flex-end; }
 
-/* Focus halo — exact restore of the be32e58 rule that was on the
-   old `.chat__form`: a single 3px translucent-accent ring around
-   the focused composer. Same shape, just now on `.chat__pill`
-   since the form is transparent in this redesign. */
-.chat__pill:focus-within {
-  border-color: var(--accent); /* CONTRACT: vivid accent line */
-  box-shadow: 0 0 0 3px var(--accent-dim); /* CONTRACT: translucent accent glow — focus ring */
+/* Opening Brain can leave the editor focused to keep the mobile keyboard.
+   Give the tint to Brain only while it is open or has keyboard focus, so
+   the field and Brain are never tinted together. */
+.chat__input-row:not(:has(.chat__plus:is(.chat__plus--active, :focus-visible))) .chat__pill:focus-within,
+.chat__plus:is(.chat__plus--active, :focus-visible) {
+  --composer-shadow-color: var(--composer-focus-color);
+}
+
+@media (forced-colors: active) {
+  .chat__pill:focus-within { outline: 1px solid Highlight; }
+  .chat__plus.chat__plus--active { border-color: Highlight; }
 }
 
 .chat__input {
@@ -2954,7 +3021,7 @@
   background: none;
   border: none;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
-  font-size: 16px;    /* iOS Safari no-zoom threshold — keep at 16px */
+  font-size: calc(16px * var(--m-chat-text-scale, 1));    /* iOS Safari no-zoom threshold — never below 16px */
   font-weight: 400;
   line-height: 1.45;
   resize: none;
@@ -2987,7 +3054,7 @@
      which makes the highlight render as a sharp square INSIDE
      the rounded pill — looks like a "faint square background"
      against the pill surface. The pill itself already provides
-     the focus ring via :focus-within. */
+     the focus treatment via :focus-within. */
   -webkit-tap-highlight-color: transparent;
 }
 
@@ -3007,10 +3074,10 @@
 .chat__input:disabled { opacity: 0.5; }
 
 /* Suppress the global textarea:focus-visible outline (index.css) on
-   the chat input specifically. The .chat__pill:focus-within box-shadow
-   already provides a fully-visible, theme-aware keyboard focus ring
-   around the pill; the inner 2px outline draws a sharp rectangle
-   inside the rounded pill glow and looks like a purple square. Keep
+   the chat input specifically. The .chat__pill:focus-within shadow
+   already tints the whole pill with the accent while it is focused;
+   the inner 2px outline draws a sharp rectangle inside the rounded
+   pill and looks like a purple square. Keep
    the global rule for Setup/Login/Settings inputs that don't have
    their own focus-within container. */
 .chat__input:focus-visible { outline: none; }
@@ -3018,6 +3085,15 @@
 /* Send / Stop / Steer / Mic all live in one stable action slot. The modifiers
    below change semantic color, but the circular shell never changes size or
    box model, so Send→Stop→Steer swaps don't feel like a different control. */
+/* In dark mode the Brain and the idle mic share one soft light grey, so the
+   composer's quiet controls read as one set. Light mode keeps each control's
+   own role colour. The send arrow keeps --accent-fg, the theme's contrast
+   colour for its accent disc. Defined on :root so the walkthrough's copies of
+   these controls resolve it too. */
+:root {
+  --composer-ink: color-mix(in srgb, var(--text) 84%, var(--bg));
+}
+
 .chat__action {
   flex-shrink: 0;
   width: 40px;
@@ -3164,7 +3240,7 @@
    the whole conversation rather than the queued tray. Its parent stack owns
    the absolute position; this lane only orders nearby floating controls. */
 .chat__offscreen-nudges {
-  width: min(100%, 720px);
+  width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   margin: 0 auto;
   pointer-events: none;
 }
@@ -3179,7 +3255,7 @@
   border: 1px solid var(--accent); /* CONTRACT: vivid accent line */
   background: color-mix(in srgb, var(--accent) 16%, color-mix(in srgb, var(--surface) 78%, transparent));
   backdrop-filter: blur(16px) saturate(140%);
-  color: var(--accent-text, var(--accent)); /* CONTRACT: text-safe accent text */
+  color: var(--text); /* CONTRACT: theme text on the accent-tinted pill */
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
@@ -3217,8 +3293,7 @@
   margin: 0 auto;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
-  background: color-mix(in srgb, var(--surface) 45%, transparent);
-  backdrop-filter: blur(12px) saturate(140%);
+  background: var(--surface);
   color: color-mix(in srgb, var(--text) 78%, transparent);
   cursor: pointer;
   /* Same entrance + press behavior as the nudges (no fill mode — a filled
@@ -3227,16 +3302,21 @@
   transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.08s;
 }
 .chat__jump-latest:hover {
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  background: var(--surface-2, var(--surface));
   border-color: var(--border);
   color: var(--text);
 }
 .chat__jump-latest:active { transform: scale(0.96); }
+/* After the base rule so it wins at equal specificity: a touch screen gets the
+   full 44px target. */
+@media (pointer: coarse) {
+  .chat__jump-latest { width: 44px; height: 44px; }
+}
 
 /* ── Voice input ──────────────────────────────────── */
 .chat__mic {
   background: transparent;
-  color: var(--muted); /* CONTRACT: low-contrast text on opaque fill */
+  color: light-dark(var(--muted), var(--composer-ink)); /* CONTRACT: low-contrast text on opaque fill */
 }
 .chat__mic:hover { color: var(--text); /* CONTRACT: high-contrast text on opaque fill */ }
 
@@ -3250,7 +3330,6 @@
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 20%, transparent); }
   50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 0%, transparent); }
 }
-
 
 /* Row aligns children to the BOTTOM so the brain button stays 48×48
    pinned at the bottom-left when the pill grows multi-line. Without
@@ -3338,7 +3417,6 @@
   pointer-events: none;
 }
 
-
 @keyframes composer-icon-presence-reduced {
   0%, 92% {
     opacity: 1;
@@ -3356,71 +3434,44 @@
   }
 }
 
-/* Brain button: 48×48, matched 1:1 to the pill's min-height — same
-   surface, blur and hairline border so
-   the two read as a unified pair. When the popover opens, the
-   accent border marks the active state without obscuring the gauge. */
+/* Brain button: 48×48, matched 1:1 to the pill's min-height, with the
+   pill's fill, blur and lift so the two read as a unified pair. While the
+   popover is open only the lift's pigment changes (see .chat__pill above),
+   so the gauge stays legible on the same quiet surface. */
 .chat__plus {
   width: 48px;
   height: 48px;
   border-radius: 50%;
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
+  border-width: 1px;
+  border-style: solid;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+  transition: background-color 0.15s, box-shadow 0.15s;
   flex-shrink: 0;
 }
-
-.chat__plus:hover {
-  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
-  color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
+@media (hover: hover) {
+  .chat__plus:not(.chat__plus--active):hover {
+    background-color: color-mix(in srgb, var(--composer-fill), var(--text) 6%);
+  }
 }
 
-/* Keyboard-only focus ring on the brain button. No :focus rule (pointer
-   focus must not show a ring — the one-halo invariant). :focus-visible
-   fires only for keyboard navigation. When the popover is active the
-   accent fill already signals the state, so we suppress the ring on
-   --active to avoid a second concentric halo on top of the accent fill. */
+/* Keyboard-only focus ring on the brain button. No :focus rule: pointer
+   focus must not show a ring. :focus-visible fires only for keyboard
+   navigation. */
 .chat__plus:focus { outline: none; }
 .chat__plus:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chat__plus.chat__plus--active:focus-visible { outline: none; }
 
-/* Active state: PURPLE FROSTED GLASS — translucent accent fill so
-   the same backdrop-blur the pill uses shows through, but tinted
-   the platform accent. The double `.chat__plus.chat__plus--active`
-   selector bumps specificity so this wins over any :hover state
-   lingering from a touch tap; `!important` on background-color is
-   belt-and-suspenders against any cascade additions. */
-.chat__plus.chat__plus--active {
-  background-color: color-mix(in srgb, var(--accent) 75%, transparent) !important;
-  background-image: none;
-  border-color: var(--accent);
-  color: var(--accent-fg);
-  /* Keep the .chat__plus see-through background (frosted on phones)
-     instead of a flat opaque purple disc. */
-  box-shadow: none;
-}
-
-/* Keep the solid gauge fills legible while the popover is open. A purple
-   active disc would swallow the left half, so the brain uses a quieter
-   selected surface and the existing accent border for open state. */
+/* The Brain's two gauges: provider allowance used (left), context used (right). */
 :root {
   --brain-provider: light-dark(var(--accent), color-mix(in srgb, var(--accent) 78%, white));
   --brain-context: light-dark(#c65e43, #ff9879);
 }
 
-.chat__plus.chat__brain-usage {
+.chat__brain-usage {
   align-self: flex-end;
-  color: var(--shell-secondary-ink);
-}
-.chat__brain-usage:focus { outline: none; }
-.chat__brain-usage:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.chat__plus.chat__brain-usage.chat__plus--active {
-  background-color: color-mix(in srgb, var(--surface-2) 82%, transparent) !important;
-  border-color: var(--accent);
-  color: var(--shell-secondary-ink);
+  color: light-dark(var(--text), var(--composer-ink));
 }
 
 /* ── Composer popover (Attach + Model picker) ────────── */
@@ -3429,28 +3480,26 @@
    screen so a downward popover would clip. `bottom: calc(100% + 8px)`
    anchors the panel's bottom edge 8px above the trigger. Aligned to
    the LEFT edge of the trigger so the panel doesn't drift off-screen
-   on narrow viewports; the panel is 296px wide which fits even at
+   on narrow viewports; the panel is 320px wide which fits even at
    the 360px mobile baseline. */
 .composer-popover {
+  --own-menu-radius: 14px;
+  --own-menu-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
-  width: 296px;
+  width: 320px;
   /* FALLBACK ONLY — the real cap is an inline `max-height` measured in
      ComposerPopover.jsx from the space above the trigger inside
      `visualViewport`, and it wins over this rule. `dvh` cannot do the job:
      iOS Safari does NOT shrink the layout viewport (so not `dvh`/`vh`) for
      the soft keyboard, so a dvh-derived cap let the panel's top — the
-     Attach files row — render above the top of the screen, unreachable,
+     Files or photos row — render above the top of the screen, unreachable,
      whenever the keyboard was up. See composerPopoverHeight.js. This value
      covers the frame before the measurement lands and non-visualViewport
      environments (jsdom, very old browsers). */
   max-height: min(50dvh, 420px);
-  overflow-y: auto;
-  background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  border-radius: 14px;
-  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
+  overflow-y: auto; /* CONTRACT: opaque card/panel fill, sits on --bg */ /* CONTRACT: subtle 1px hairline on opaque fill */
   padding: 6px;
   z-index: 50;
   /* Touch-scroll inside the popover should not bubble up and close
@@ -3460,7 +3509,7 @@
 }
 
 [data-theme="light"] .composer-popover {
-  box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
+  --own-menu-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
 }
 
 .composer-popover__section {
@@ -3484,8 +3533,8 @@
   border-top: 1px solid var(--border-light);
 }
 
-/* Generic popover row — used by the Attach files entry. Same
-   geometry as `.csp-row` in ChatSettingsPanel so the two sections
+/* Generic popover row — used by the Files or photos entry. Same
+   geometry as the model rows (ui/ModelOption.css) so the two sections
    align visually. */
 .composer-popover__row {
   display: flex;
@@ -3495,7 +3544,6 @@
   padding: 8px 10px;
   border: 0;
   background: none;
-  border-radius: 8px;
   cursor: pointer;
   font: inherit;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
@@ -3548,7 +3596,7 @@
 
 @media (max-width: 480px) {
   .composer-popover {
-    width: min(296px, calc(100vw - 18px));
+    width: min(320px, calc(100vw - 18px));
     padding: 4px;
   }
 
@@ -3641,6 +3689,14 @@
     + var(--composer-stack-chrome)
   );
 }
+/* Desktop drafting uses 16px × 24/14 leading, not the phone's 16px × 1.45.
+   Reserve the lines CodeMirror actually paints, rather than only a box tall
+   enough for six phone lines. */
+@media (min-width: 1024px) {
+  .chat:is(:not(.chat-embed *), .chat-embed--project *) .chat__pill--with-attach {
+    --composer-text-floor: calc(6 * 16px * 24 / 14 + 8px);
+  }
+}
 /* Keep the text row's alignment independent of the attachment tray;
    data-composer-tall already anchors multi-line actions at the bottom of the row. */
 .chat__pill--with-attach .chat__input-line {
@@ -3670,12 +3726,10 @@
   flex-shrink: 0;
 }
 
-/* File card: 96×96 square, matching the image card 1:1 so a mixed
-   row of files and images reads as a uniform grid. Badge top-left,
-   filename below as a 2-line caption (clamped). Width is the same
-   as the image, so long names truncate — the badge already
-   communicates the file's type and the agent receives the full
-   name regardless of what we display. */
+/* Full-size file cards match the 96×96 image card. As room shrinks, trade
+   height for width so the compact card can still show its filename. The 100%
+   cap keeps that width inside the tray: a percentage is ignored for intrinsic
+   sizing, so a wide compact card never widens a shrink-wrapped pill. */
 .chat__attach-card--file {
   display: flex;
   flex-direction: column;
@@ -3685,7 +3739,14 @@
   background: var(--surface-2); /* CONTRACT: opaque hover/raised fill, slightly above --surface */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
   border-radius: 14px;
-  width: var(--composer-attach-card, var(--attach-card, 96px));
+  width: min(
+    clamp(
+      var(--attach-card),
+      calc(2 * var(--attach-card) - var(--composer-attach-card, var(--attach-card))),
+      168px
+    ),
+    100%
+  );
   height: var(--composer-attach-card, var(--attach-card, 96px));
   overflow: hidden;
   container-type: size;
@@ -3798,20 +3859,29 @@
   word-break: break-all;
 }
 
-/* A card that gives room back to the conversation becomes a compact file
-   badge rather than clipping two lines of filename into an unreadable sliver.
-   Image cards need no variant: their thumbnail already scales with the box. */
+/* Compact files put the name on one line beside the remove control. The type
+   icon yields its room to the filename; images still scale as thumbnails. */
 @container (max-height: 63px) {
-  .chat__attach-card-icon {
-    width: 20px;
-    height: 24px;
-    font-size: 7px;
+  .chat__attach-card-icon { display: none; }
+  .chat__attach-card-name {
+    position: absolute;
+    top: 50%;
+    left: 6px;
+    right: 28px;
+    transform: translateY(-50%);
+    display: block;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
-  .chat__attach-card-icon::after {
-    width: 6px;
-    height: 6px;
+  /* The upload spinner leads the line, so the name starts after it. */
+  .chat__attach-card--file .chat__attach-card-spin {
+    top: 50%;
+    bottom: auto;
+    transform: translateY(-50%);
   }
-  .chat__attach-card-name { display: none; }
+  .chat__attach-card--file:has(> .chat__attach-card-spin) .chat__attach-card-name {
+    left: 24px;
+  }
 }
 
 /* The remove × sits INSIDE the card corner — the pill's rounded
@@ -4267,7 +4337,7 @@
    transform/opacity ONLY — the foot's ResizeObserver publishes --composer-h off
    its height, so a height animation would fight the composer clearance. */
 .chat__progress-rail {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-wrap: wrap;
@@ -4300,6 +4370,7 @@
   min-width: 0;
   max-width: 100%;
   color: var(--muted); /* CONTRACT: low-contrast text — earlier phases read as dim history */
+  font-weight: 600; /* Keep milestone labels the same width as the current step. */
 }
 
 .chat__progress-step-label {
@@ -4319,6 +4390,7 @@
   border-radius: 7px;
   background: transparent;
   font: inherit;
+  font-weight: 600; /* The font shorthand would reset the shared milestone weight. */
   text-align: left;
   justify-content: space-between;
   -webkit-tap-highlight-color: transparent;
@@ -4344,9 +4416,18 @@
   overflow-wrap: anywhere;
 }
 
+/* A long Goal (a pasted brief, say) opens to about eight lines and scrolls
+   inside itself, so the open label never covers the transcript up to the top. */
+.chat__foot .chat__progress-step--expanded .chat__progress-step-label {
+  max-height: min(10.4em, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
 /* Milestones separate with a small neutral "›" (text-first — the dots were
    retired 2026-07-17, owner spec); the most recent phase carries the eye with
-   full-contrast weight. */
+   full-contrast ink. */
 .chat__progress-step + .chat__progress-step::before {
   content: "›";
   color: var(--muted);
@@ -4356,7 +4437,6 @@
 
 .chat__progress-step--current {
   color: var(--text); /* CONTRACT: high-contrast text on the current milestone */
-  font-weight: 600;
 }
 
 .chat__progress-step--completed {
@@ -4486,7 +4566,7 @@
 /* Composer draft echo of the goal visual — same frosted card as the rail, shown
    while a `/goal ` draft is still being typed so the goal stays visible. */
 .chat__goal-draft {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   align-items: center;
@@ -4508,7 +4588,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 15%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 10px;
   font-weight: 750;
   letter-spacing: 0.055em;
@@ -4529,7 +4609,7 @@
 
 /* Waiting uses the same bordered surface as the Goal panel. */
 .chat__waits {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-direction: column;
@@ -4547,7 +4627,7 @@
 }
 
 .chat__wait-card--expanded {
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-light));
+  border-color: var(--border);
   background: var(--surface);
 }
 
@@ -4687,6 +4767,23 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex-shrink: 0;
 }
 
+/* An open wait taller than the stack keeps its own line (what it waits for, the
+   chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
+   hidden, so the card does not become the scroller the line sticks to. Only in
+   the ungrouped stack (cards are its direct children): in the grouped list the
+   Handoffs summary is the line pinned on top, and a wait line pinned beside it
+   would paint over its collapse control. */
+.chat__foot .chat__waits > .chat__wait-card--expanded {
+  overflow: clip;
+}
+
+.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+}
+
 /* The handoff stack sits over the scrolling transcript beside the composer,
    so it is an opaque card like the queue tray: nothing behind may read
    through it. */
@@ -4753,7 +4850,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font: inherit;
   cursor: pointer;
 }
@@ -4787,8 +4886,16 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   margin: 0;
 }
 
+/* An openable helper row is a button with its own hover/focus wash: it bleeds
+   past the card padding so the wash and ring sit inside the card edge. */
+.chat__helper-list .chat__subagent--openable {
+  width: calc(100% + 12px);
+  margin: 0 -4px 0 -8px;
+  padding: 2px 9px 2px 8px;
+}
+
 .chat__helper-list-note {
-  margin: 2px 0 2px 16px;
+  margin: 4px 0 2px 16px;
   color: var(--muted);
   font-size: 11px;
 }
@@ -4865,8 +4972,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 @media (hover: hover) and (pointer: fine) {
   .chat__archived-restore:hover {
-    border-color: color-mix(in srgb, var(--accent) 40%, var(--border-light));
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
+    border-color: var(--border);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
   }
 }
 
@@ -4893,9 +5000,9 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 
 @media (hover: hover) and (pointer: fine) {
   .chat__wait-cancel:hover {
-    border-color: color-mix(in srgb, var(--accent) 35%, var(--border-light));
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-    color: var(--accent-text, var(--accent));
+    border-color: var(--border);
+    background: var(--hover-wash, color-mix(in srgb, var(--text) 6%, transparent));
+    color: var(--text);
   }
 }
 
@@ -4998,6 +5105,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   width: 16px;
   height: 16px;
 }
+/* The flag of a Goal card and the clock of a Wait card are identity marks,
+   not status: they take the 14px size of the card's own chevron, one step
+   below the 16px status glyphs, and keep the 28px slot. */
+.chat__goal-history > .chat__lifecycle-icon svg,
+.chat__goal-history-summary > .chat__lifecycle-icon svg {
+  width: 14px;
+  height: 14px;
+}
 .chat__lifecycle-icon svg,
 .chat__lifecycle-outcome {
   display: block;
@@ -5068,6 +5183,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   color: var(--muted);
 }
 
+/* Live tasks read in full-strength text; the running one is marked by its
+   purple ring, not a tinted row (purple marks a detail, never an area). */
 .chat__goal-task--running,
 .chat__goal-task--starting,
 .chat__goal-task--resuming,
@@ -5075,7 +5192,6 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__goal-task--ready,
 .chat__goal-task--verify {
   color: var(--text);
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 
 .chat__goal-task-marker {
@@ -5084,7 +5200,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   justify-content: center;
   width: 12px;
   height: 12px;
-  margin-top: 1px;
+  /* Centred on the first line of the step title. */
+  margin-top: 3px;
   border: 1.5px solid color-mix(in srgb, currentColor 58%, transparent);
   border-radius: 50%;
 }
@@ -5159,7 +5276,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   /* Same column as the composer/rail/CTA (720px) — the tray previously sat
      48px wider than the pill it feeds (owner catch, 2026-07-17). */
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
@@ -5341,8 +5458,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
    the owner can see where the edit will land, and its pencil becomes Stop
    editing, which hands the chat box back to the draft without saving. */
 .queued__row--in-composer {
-  background: color-mix(in srgb, var(--accent) 8%, var(--surface)); /* CONTRACT: accent wash on opaque fill */
-  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
+  background: var(--sel-fill, var(--surface-2)); /* CONTRACT: selected neutral fill on opaque surface */
+  box-shadow: inset 2px 0 0 var(--text);
 }
 
 .queued__in-composer {
@@ -5356,7 +5473,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   font: inherit;
   font-size: 11.5px;
   line-height: 1.2;
-  color: var(--accent-text, var(--accent)); /* CONTRACT: accent text on the tinted row */
+  color: var(--text); /* CONTRACT: theme text on the tinted row */
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s, border-color 0.15s;
@@ -5365,7 +5482,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   cursor: default;
 }
 .queued__in-composer:not(:disabled):active {
-  background: color-mix(in srgb, var(--accent) 20%, var(--surface)); /* CONTRACT: press fill, as the other queued actions give on touch */
+  background: color-mix(in srgb, var(--text) 14%, var(--surface-2)); /* CONTRACT: neutral press fill, as the other queued actions give on touch */
 }
 .queued__in-composer:focus-visible {
   outline: none;
@@ -5425,7 +5542,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   }
 
   .queued__row--in-composer:hover {
-    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    background: var(--sel-fill, var(--surface-2));
   }
 
   /* Every action lights a fill of its own: a colour change alone left Edit
@@ -5438,8 +5555,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   }
 
   .queued__in-composer:not(:disabled):hover {
-    background: color-mix(in srgb, var(--accent) 20%, var(--surface)); /* CONTRACT: accent wash on opaque fill, clear of the row's own */
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border-light));
+    background: color-mix(in srgb, var(--text) 9%, var(--surface-2)); /* CONTRACT: neutral raised fill on opaque surface */
+    border-color: color-mix(in srgb, var(--text) 22%, var(--border-light));
   }
 
   .queued__steer:not(:disabled):hover {
@@ -5513,12 +5630,12 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
 .chat__peer-time { flex: none; font: 400 11px/1.4 var(--font); color: var(--muted); font-variant-numeric: tabular-nums; }
 .chat__peer-delivery { margin: 0; color: var(--muted); font-size: 12px; }
 .chat__peer-links { display: flex; flex-wrap: wrap; gap: 8px; }
-.chat__peer-links a { color: var(--accent-text, var(--accent)); text-underline-offset: 3px; overflow-wrap: anywhere; }
+.chat__peer-links a { color: inherit; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .chat__peer-link-button {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent-text, var(--accent)); /* CONTRACT: link-coloured action beside the chat link */
+  color: inherit; /* CONTRACT: underlined text action beside the chat link, never accent-coloured */
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 3px;
@@ -5579,7 +5696,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   text-underline-offset: 3px;
   overflow-wrap: anywhere;
 }
-.chat__dependency-link:hover { color: var(--accent-text, var(--accent)); }
+.chat__dependency-link:hover { text-decoration-thickness: 2px; }
 .chat__dependency-backlinks a:focus-visible,
 .chat__dependency-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 2px; }
 .chat__dependency-history-detail { margin: 6px 0 0 38px; font-size: 12px; }
@@ -5636,7 +5753,6 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   outline-offset: 2px;
 }
 
-
 /* Handoffs exit at the viewport bottom, behind stationary input. The chat's
    overflow clips the transform; layout and transcript clearance stay fixed. */
 .chat__foot {
@@ -5650,7 +5766,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   flex-direction: column;
   gap: var(--chat-foot-card-gap);
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   transform: translateY(var(--foot-hide));
 }
@@ -5658,3 +5774,227 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
 .chat__foot .chat__foot-handoffs > * { width: 100%; margin-bottom: 0; }
 .chat__foot .chat__foot-handoffs[inert],
 .chat__foot .chat__foot-handoffs[inert] * { pointer-events: none; }
+
+/* Phone: a pending limit keeps its whole line (no ellipsis), the state words
+   sit under it, and View recovery shares the row instead of taking its own. */
+@media (max-width: 560px) {
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :not(.chat__wait-line):not(.chat__wait-action) {
+    grid-column: 1 / -1;
+  }
+  .chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 5px 8px 5px 0; } /* outranks the :root:root spacing-token rule */
+  .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel { padding-inline: 8px; }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { gap: 8px; padding-right: 4px; }
+  .chat__handoffs .chat__wait-summary { flex-wrap: wrap; }
+  .chat__handoffs .chat__wait-text {
+    flex: 1 1 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .chat__handoffs .chat__wait-meta {
+    order: 1;
+    flex-basis: 100%;
+    margin-left: 28px;
+    white-space: normal;
+  }
+  /* The last transcript card sits closer to the status bar above the composer. */
+  .chat__list:has(.chat__recovery-actionbar) {
+    padding-bottom: calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 4px);
+  }
+}
+
+/* Phone only: Auto-continue is a button like its pair; wider screens keep the quiet text choice. */
+@media (max-width: 560px) {
+  .chat__recovery-action--auto {
+    width: 100%;
+    padding-inline: 14px;
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .chat__recovery-action--auto:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--text) 30%, var(--border));
+    background: var(--surface-2);
+    color: var(--text);
+  }
+}
+
+/* PR 1.6 · One clear wait story.
+   A finished wait is history, not a new event: one quiet line (what happened ·
+   what was watched · how long) instead of a bordered card per wait. */
+/* :root matches the theme's own surface rule for receipts, so a theme that
+   paints card surfaces still leaves this line quiet. */
+:root .chat__wait-history:has(> .chat__goal-history-copy) {
+  align-items: start;
+  gap: 4px;
+  padding: 2px 0;
+  border-color: transparent;
+  background-color: transparent;
+}
+.chat__wait-history > .chat__goal-history-copy {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  padding-top: 4px;
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--muted);
+  font-weight: 500;
+}
+/* The same tone as the clock beside it, in every theme. */
+.chat__wait-history--attention > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--lifecycle-tone);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective {
+  font-weight: 500;
+}
+/* The dot closes the line it follows, so a wrapped line never starts with one. */
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective:has(+ .chat__goal-history-meta)::after {
+  content: ' ·';
+  color: var(--muted);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-meta {
+  font-size: 12px;
+}
+
+/* A provider-limit card (.chat__text--limit, never a storage or other
+   pause) has one obvious next step: Try now is the filled action, Switch
+   provider the outlined one, auto-continue a quiet text choice on every
+   screen. */
+.chat__text--limit .chat__resume {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+.chat__text--limit .chat__resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 86%, var(--bg));
+}
+.chat__text--limit .chat__recovery-action--auto,
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) {
+  width: auto;
+  margin-top: 0;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+}
+.chat__text--limit .chat__recovery-action--auto { color: var(--muted); }
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) { color: var(--text); }
+
+/* Technical details starts on the same edge as the title above it: the
+   disclosure chevron follows the label instead of pushing it in. */
+.chat__recovery-details summary {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+/* The next retry of a queued card: the one time to watch, large, with the
+   auto-continue policy that acts on it at the other end of the same panel. */
+.chat__retry-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.chat__retry-next-when {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.chat__retry-next-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.chat__retry-next-time {
+  color: var(--text);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.chat__retry-next-clock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+.chat__retry-next-left {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+/* Auto-continue is the same switch as the chat menu's "Automatically
+   continue after usage limits", its label beside it; the row is the 44px
+   hit area (the label toggles the switch too). */
+.chat__retry-auto {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+/* The label fills the row, so a tap anywhere on its 44px height toggles
+   the switch; it is not focusable, so the switch stays the one tab stop. */
+.chat__retry-auto > label {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-height: 44px;
+  cursor: pointer;
+  font-size: 13px;
+}
+/* The time already waited, from the parked message to the next retry. */
+.chat__retry-progress {
+  flex: 1 0 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat__retry-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+  transform-origin: left center;
+  transition: transform 600ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat__retry-progress > span { transition: none; }
+}
+/* Try now and Switch provider share one width, the wider label's. */
+.chat__text--limit .chat__recovery-actions--pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chat__text--limit .chat__recovery-actions--pair > * {
+  width: 100%;
+  justify-content: center;
+}
+.chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
+.chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 12px; }
+
+/* A finished wait under a provider-limit card keeps the 12px the card
+   keeps from the reply above it. */
+:root .chat__text--limit + .chat__wait-history { margin-top: 0; }
+
+/* On a phone the retry panel gives back a little padding. */
+@media (max-width: 600px) {
+  :root .chat__text--limit .chat__retry-next { padding: 10px 12px; }
+  :root .chat__text--limit .chat__retry-next-time { font-size: 26px; }
+}

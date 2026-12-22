@@ -22,7 +22,13 @@ export class MobiusAccessError extends Error {
 // never performs those itself; it only links there.
 export const ACCOUNT_CONFIRM_CODE = 'confirm_on_account'
 
-const HANDLE = /^[a-z0-9_]{3,30}$/
+// Any handle mobius.you may hold: exactly one of the two rules it has issued
+// handles under, never a mix of their characters. Older handles are 3–30
+// letters, numbers or underscores; current ones are the new-handle rule below.
+const HANDLE = /^(?:[a-z0-9_]{3,30}|[a-z0-9][a-z0-9-]{1,28}[a-z0-9])$/
+// What mobius.you accepts for a new handle: 3–30 letters or numbers, with
+// hyphens only between them.
+const NEW_HANDLE = /^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])$/
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const RAILWAY_INSTANCE_ID = /^mob_[A-Za-z0-9_-]{3,80}$/
 const ACCOUNT_MODES = ['signed_out', 'linked', 'managed']
@@ -37,6 +43,29 @@ const DELETE_CONFIRMATION_FALLBACK = (
 )
 
 export const HANDLE_PATTERN = HANDLE
+export const NEW_HANDLE_PATTERN = NEW_HANDLE
+export const NEW_HANDLE_HINT = 'Use 3–30 letters or numbers, with hyphens only between them.'
+// Keeps only characters a new handle can contain, as the owner types.
+export const cleanHandleInput = text => text.toLowerCase().replace(/[^a-z0-9-]/g, '')
+
+/**
+ * A typed @handle to invite, normalised, as `{ handle }`, or `{ error }` with
+ * the reason it can't be one. `{}` means the box is empty. Callers check this
+ * before creating anything, so a malformed handle never leaves a project
+ * behind with a failed invitation.
+ */
+export function inviteHandle(raw, ownHandle = '') {
+  const typed = String(raw || '').trim()
+  const handle = typed.toLowerCase().replace(/^@/, '')
+  if (!handle) return {}
+  if (!HANDLE.test(handle)) {
+    return { error: `“${typed}” isn't a Möbius @handle: 3–30 letters or numbers, with hyphens only between them (older handles may use _).` }
+  }
+  // The send route refuses the owner's own handle (400); this is the one
+  // remaining case the client can see.
+  if (ownHandle && handle === String(ownHandle).toLowerCase()) return { error: 'That’s your own @handle.' }
+  return { handle }
+}
 export const AVATAR_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024
 
@@ -441,6 +470,19 @@ function deploymentOrigin(value) {
 }
 
 /**
+ * The mobius.you a deployment card was created on: 'production' or 'staging'
+ * for a developer's Möbius with a staging setup, null everywhere else, so
+ * ordinary owners see no tag. The positive signal is a Railway project: the
+ * launcher makes one for every deployment it creates, and a Möbius it only
+ * records (a self-hosted account link, or a workspace registered from a
+ * developer's other launcher) has none, so its origin is unknown and it gets
+ * no tag. Being listed by the launcher in use proves nothing by itself.
+ */
+export function deploymentEnvironment(card, launcherSide) {
+  return launcherSide?.available && card.railway?.railway_url ? launcherSide.side : null
+}
+
+/**
  * One card per deployment: the bridge's deployments (this one first), each
  * matched to its Railway instance by id or https origin, then any Railway
  * instance the bridge did not list.
@@ -473,8 +515,7 @@ export function resourceSummary(resources) {
   return [
     resources.cpu ? `${resources.cpu} vCPU` : 'Plan CPU limit',
     resources.memory_mb ? `${resources.memory_mb} MB RAM` : 'Plan RAM limit',
-    resources.volume_size_mb ? `${resources.volume_size_mb} MB storage` : '',
-  ].filter(Boolean).join(' · ')
+  ].join(' · ')
 }
 
 function shortText(value, max) {
@@ -504,6 +545,13 @@ export function parseDeploymentMetrics(value) {
 export function meterPercent(value) {
   const parsed = parseFloat(String(value ?? '').replace('%', ''))
   return Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : 0
+}
+
+/** A meter needs both a positive capacity and a known utilization. */
+export function deploymentMeterPercent(percent, limit) {
+  const maximum = Number.parseFloat(String(limit || '').replace(/,/g, ''))
+  const ratio = Number.parseFloat(String(percent ?? '').replace('%', ''))
+  return Number.isFinite(maximum) && maximum > 0 && Number.isFinite(ratio) ? meterPercent(percent) : null
 }
 
 // ── Requests ──────────────────────────────────────────────────────────────

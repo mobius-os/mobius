@@ -480,6 +480,22 @@ def presented_goal_rows(
   return _goal_rows_for_physical(db, physical) if physical is not None else None
 
 
+def goal_handoff_candidate_chat_ids(db: Session) -> set[str]:
+  """Every chat that could present a deferred or dependency Goal handoff.
+
+  A superset of the chats ``presented_deferred_goals`` and
+  ``presented_dependency_goals`` can answer for, read from the few stopped or
+  dependency-owning Goals, so a caller can find them without naming every chat.
+  """
+  from app.goal_dependencies import outstanding_dependencies
+  owned = outstanding_dependencies(db).with_entities(models.GoalDependency.waiting_goal_id)
+  rows = db.query(models.ChatGoal.chat_id).filter(
+    (models.ChatGoal.status == "stopped")
+    | (models.ChatGoal.id.in_(owned) & models.ChatGoal.status.in_(("open", "stopped"))),
+  ).distinct().all()
+  return {str(row[0]) for row in rows}
+
+
 def presented_deferred_goals(db: Session, chat_ids) -> dict[str, dict]:
   """Tiny batch hold projection: no plans, transcripts, or per-chat reads.
 
@@ -825,11 +841,19 @@ def _goal_presentation(
       presentation.update(pause_reason="deferred", hold_reason=hold["reason"])
     else:
       presentation["pause_reason"] = hold["actor"] if hold else "unknown"
-  from app.chat_handoffs import goal_handoffs
-  native = goal_handoffs(db, root, include_foreign_context=include_foreign_context)
+  from app.chat_handoffs import dependency_handoffs, goal_handoffs
+  if root.status == "open":
+    native = goal_handoffs(db, root, include_foreign_context=include_foreign_context)
+    dependencies = native.dependencies
+  else:
+    # _goal_handoff never reads a closed or held Goal's native progress, so
+    # each finished Goal on a chat page skips those chat-wide reads. Build
+    # the full goal_handoffs here if a closed Goal ever presents them.
+    native = None
+    dependencies = dependency_handoffs(db, root, include_foreign_context=include_foreign_context)
   presentation["handoff"] = _goal_handoff(db, physical, root, native=native)
-  if native.dependencies:
-    presentation["dependencies"] = [item.view() for item in native.dependencies]
+  if dependencies:
+    presentation["dependencies"] = [item.view() for item in dependencies]
   from app.goal_dependencies import goal_dependency_history
   history = goal_dependency_history(db, root, include_foreign_context=include_foreign_context)
   if history:

@@ -3,8 +3,9 @@
 Two kinds of stream outlive the request that authorized them: brokered MCP
 exchanges and shared-browser event streams (chat, notifications, app events).
 Their access depends on a few kinds of rows: a connection (enabled, healthy,
-same generation), the owner's sign-in epoch, one browser grant and, for a
-browser stream, one browser session, plus the owner's mobius.you account link
+same generation), an app's grant of it to its chats, the owner's sign-in
+epoch, one browser grant and, for a browser stream, one browser session,
+plus the owner's mobius.you account link
 that an account grant is bound to. Polling those rows per open stream costs
 database queries on the event loop, so instead every committed session write
 that touches one of those tables advances one in-process revision. An open
@@ -28,8 +29,11 @@ from app import commit_watch, models
 from app.browser_access import BrowserAccessGrant, BrowserAccessSession
 
 # Every table an access check passed to ``until_revoked`` reads must be listed
-# here, or a change to it would go unseen until the slow safety recheck.
+# here, or a change to it would go unseen until the slow safety recheck. The
+# broker's app-grant check also reads the app chat, but only fields fixed when
+# the chat is created (its app and its access), so chats are not listed.
 ACCESS_TABLES = frozenset({
+  models.App.__tablename__,
   models.Connector.__tablename__,
   models.Owner.__tablename__,
   BrowserAccessGrant.__tablename__,

@@ -415,6 +415,128 @@ def test_the_script_and_backend_requirement_judgments_agree():
       ), (spec, installed)
 
 
+def test_the_script_and_backend_name_the_same_official_branches():
+  from app import app_git
+
+  assert upgrade.OFFICIAL_HISTORY_REFS == app_git.OFFICIAL_HISTORY_REFS
+
+
+_CHANNEL_RECORDS = (
+  None, '{"channel": "main"}', '{"channel": "stable"}',
+  "not json", "[]", '{"channel": "beta"}', "{}",
+)
+
+
+def test_the_script_and_backend_read_the_same_channel_record_alike(tmp_path, monkeypatch):
+  from app import platform_channel
+
+  # conftest points the backend's record into the test directory, so the
+  # path it ships with is read from a fresh copy of the module.
+  spec = importlib.util.spec_from_file_location("shipped_channel", platform_channel.__file__)
+  shipped = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(shipped)
+  assert Path("/data") / upgrade.CHANNEL_RECORD == shipped.STATE_PATH
+
+  monkeypatch.setattr(upgrade, "DATA", tmp_path)
+  record = tmp_path / upgrade.CHANNEL_RECORD
+  for content in _CHANNEL_RECORDS:
+    if content is not None:
+      record.write_text(content)
+    assert upgrade.follows_main() == (platform_channel.read_channel(record) == "main"), content
+
+
+@pytest.mark.parametrize("record", ['{"channel": "stable"}', "not json"])
+def test_refuses_an_installation_that_does_not_follow_main(install, capsys, record):
+  """Settings installs another release next there, or none: a container moved
+  to a release of main could lack that release's packages."""
+  (install["data"] / upgrade.CHANNEL_RECORD).write_text(record)
+
+  assert upgrade.main(["--check"]) == 1
+  assert upgrade.main([]) == 1
+  assert upgrade.main(["--target", install["new"], "--allow-package-loss"]) == 1
+
+  assert "does not follow the Main release channel" in capsys.readouterr().err
+  assert not _request(install).exists()
+
+
+def test_an_installation_that_chose_main_is_upgraded_as_one_that_never_chose(install):
+  (install["data"] / upgrade.CHANNEL_RECORD).write_text('{"channel": "main"}')
+
+  assert upgrade.main([]) == 0
+  assert json.loads(_request(install).read_text())["expected_sha"] == install["new"]
+
+
+def _stable_release(install) -> str:
+  """A stable release shipping ``new`` over the installed release, with main
+  already on other packages; not yet fetched as ``origin/stable``."""
+  platform = install["platform"]
+  _git(platform, "reset", "-q", "--hard", install["new"])
+  ahead = _commit(platform, "main-moves-on", lock="pkg==5\n", bridge=True)
+  _git(platform, "reset", "-q", "--hard", install["old"])
+  _git(platform, "update-ref", "refs/remotes/origin/main", ahead)
+  return _git(
+    platform, "commit-tree", f"{install['new']}^{{tree}}",
+    "-p", install["old"], "-p", install["new"], "-m", "stable release",
+  )
+
+
+@pytest.mark.parametrize("stable_fetched", [False, True])
+def test_a_stable_release_is_not_a_target_while_settings_installs_main(
+  install, capsys, stable_fetched,
+):
+  """Settings installs origin/main once the container is replaced, and this
+  release's image lacks the packages main has moved on to."""
+  release = _stable_release(install)
+  lock = "backend/requirements.lock"
+  assert upgrade.resolve_blob(release, lock) != upgrade.resolve_blob(
+    "refs/remotes/origin/main", lock,
+  )
+  if stable_fetched:
+    _git(install["platform"], "update-ref", "refs/remotes/origin/stable", release)
+
+  for request in (["--check"], []):
+    assert upgrade.main([*request, "--target", release]) == 1
+    assert "not part of the fetched official history" in capsys.readouterr().err
+  assert not _request(install).exists()
+
+
+def test_a_fetched_stable_branch_does_not_make_an_unrelated_commit_official(install, capsys):
+  release = _stable_release(install)
+  platform = install["platform"]
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+  _git(platform, "reset", "-q", "--hard", install["new"])
+  unrelated = _commit(platform, "feature-work", bridge=True)
+  _git(platform, "reset", "-q", "--hard", install["old"])
+
+  assert upgrade.main(["--target", unrelated]) == 1
+  assert "not part of the fetched official history" in capsys.readouterr().err
+  assert not _request(install).exists()
+
+
+def test_packages_only_a_fetched_stable_release_declares_are_that_release_s(install, capsys):
+  """The source serves a stable release whose packages main never declared.
+  Until stable is fetched they read as a local declaration the owner may
+  give up; after that they are an official release's, which no override
+  covers."""
+  platform = install["platform"]
+  _git(platform, "merge", "-q", "--no-ff", "--no-commit", install["new"])
+  release = _commit(platform, "stable-release", lock="pkg==7\n")
+  assert _git(platform, "show", "-s", "--format=%P", release).split() == [
+    install["old"], install["new"],
+  ]
+
+  assert upgrade.main(["--check"]) == 1
+  assert f"revert local commit {release[:7]}" in capsys.readouterr().err
+  assert upgrade.main(["--check", "--allow-package-loss"]) == 0
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+
+  assert upgrade.main(["--check", "--allow-package-loss"]) == 1
+  assert (
+    f"they come from release {release[:12]}, so choose a target that includes it"
+  ) in capsys.readouterr().err
+
+
 def test_a_direct_requirement_the_target_keeps_as_a_dependency_is_allowed(install):
   """The image installs the lock, not requirements.txt: a package the target
   stops listing directly but still locks as a dependency is not lost."""

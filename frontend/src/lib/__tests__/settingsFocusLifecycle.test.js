@@ -180,3 +180,39 @@ test('a models request lands on AI providers when the provider list cannot be re
   assert.deepEqual(focused, ['ai-providers'])
   view.unmount()
 })
+
+for (const section of ['github', 'google']) {
+  test(`every ${section} request reopens its panel, even while the last highlight still shows`, t => {
+    const { runFrames } = stubAnimationFrames(t)
+    const node = { scrollIntoView() {}, focus() {} }
+    let attention = ''
+    let panelOpen = false
+    const arrivals = []
+    const view = renderHook(({ focusTarget }) => {
+      const setupFocusRefs = useRef({})
+      setupFocusRefs.current = { [section]: node }
+      useSettingsFocus({ focusTarget, providerReady: true, detailPage: null, setDetailPage: () => {},
+        setupFocusRefs,
+        setAttentionSection: next => { attention = typeof next === 'function' ? next(attention) : next },
+        onArrive: arrived => { arrivals.push(arrived); panelOpen = true } })
+    }, { focusTarget: null })
+    const first = settingsFocusRequest(section, {}, 1)
+    view.rerender({ focusTarget: first })
+    runFrames()
+    assert.equal(panelOpen, true)
+    assert.equal(attention, section)
+    // Re-rendering the same request does not open the panel again.
+    panelOpen = false
+    view.rerender({ focusTarget: first })
+    runFrames()
+    assert.equal(panelOpen, false)
+    // The owner collapsed it; a fresh request arrives before the highlight clears.
+    const second = settingsFocusRequest(section, {}, 2)
+    view.rerender({ focusTarget: second })
+    runFrames()
+    assert.equal(attention, section)
+    assert.equal(panelOpen, true)
+    assert.deepEqual(arrivals, [section, section])
+    view.unmount()
+  })
+}

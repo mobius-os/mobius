@@ -160,6 +160,9 @@ function sanitizeTab(raw) {
   if (raw.kind === 'artifact') {
     return tabModel.parseArtifactTabId(raw.id) ? tabModel.makeTab('artifact', raw.id) : null
   }
+  if (raw.kind === 'remote-chat') {
+    return tabModel.parseRemoteChatTabId(raw.id) ? tabModel.makeTab('remote-chat', raw.id) : null
+  }
   if (raw.kind !== 'chat' && raw.kind !== 'app' && raw.kind !== 'project') return null
   if (raw.kind === 'app' && !Number.isFinite(Number(raw.id))) return null
   if (raw.kind === 'chat' && !isShellLinkId(String(raw.id))) return null
@@ -205,6 +208,9 @@ function sanitizeSingleScreen(raw) {
   }
   if (raw.kind === 'artifact' && tabModel.parseArtifactTabId(raw.id)) {
     return { kind: 'artifact', id: String(raw.id) }
+  }
+  if (raw.kind === 'remote-chat' && tabModel.parseRemoteChatTabId(raw.id)) {
+    return { kind: 'remote-chat', id: String(raw.id) }
   }
   return null
 }
@@ -580,6 +586,7 @@ export function singleScreenKey(ws) {
   if (slot.kind === 'projects') return tabModel.PROJECTS_TAB_KEY
   if (slot.kind === 'project') return `project:${slot.id}`
   if (slot.kind === 'artifact') return `artifact:${slot.id}`
+  if (slot.kind === 'remote-chat') return `remote-chat:${slot.id}`
   return null
 }
 
@@ -629,6 +636,7 @@ function focusedSlotSeed(ws) {
   if (tab.kind === 'projects') return tabModel.projectsTab()
   if (tab.kind === 'project') return { kind: 'project', id: String(tab.id) }
   if (tab.kind === 'artifact') return { kind: 'artifact', id: String(tab.id) }
+  if (tab.kind === 'remote-chat') return { kind: 'remote-chat', id: String(tab.id) }
   return null
 }
 
@@ -675,6 +683,16 @@ export function paneOf(ws, tabKey) {
   return null
 }
 
+// The route of a remote project's chat tab (tabModel.remoteChatTab).
+function remoteChatRoute(tabId, paneId) {
+  const parsed = tabModel.parseRemoteChatTabId(tabId)
+  return {
+    view: 'remote-chat', chatId: null, appId: null,
+    projectId: parsed ? parsed.projectId : null,
+    remoteChatRef: String(tabId), paneId,
+  }
+}
+
 // The legacy `{view, chatId, appId, paneId}` route describing the FOCUSED pane's
 // active tab — the projection `useNavigation` derives its compatibility triple
 // from (design §1 ownership boundary). Numeric app conversion goes through
@@ -705,6 +723,7 @@ export function focusedContentRoute(ws) {
           artifactRef: String(tab.id), paneId,
         }
       }
+      if (tab.kind === 'remote-chat') return remoteChatRoute(tab.id, paneId)
       const { view, opts } = tabModel.tabNavTarget(tab)
       if (view === 'canvas') return { view: 'canvas', chatId: null, appId: opts.appId, paneId }
       return { view: 'chat', chatId: opts.chatId, appId: null, paneId }
@@ -739,6 +758,7 @@ export function singleScreenRoute(ws) {
       artifactRef: String(slot.id), paneId,
     }
   }
+  if (slot && slot.kind === 'remote-chat') return remoteChatRoute(slot.id, paneId)
   if (slot && slot.kind === 'app') {
     const appId = Number(slot.id)
     if (Number.isFinite(appId)) return { view: 'canvas', chatId: null, appId, paneId }
@@ -802,6 +822,7 @@ function routeItemKey(route) {
   if (route.view === 'projects') return tabModel.PROJECTS_TAB_KEY
   if (route.view === 'project' && route.projectId != null) return `project:${route.projectId}`
   if (route.view === 'artifact' && route.artifactRef != null) return `artifact:${route.artifactRef}`
+  if (route.view === 'remote-chat' && route.remoteChatRef != null) return `remote-chat:${route.remoteChatRef}`
   if (route.view === 'canvas' && route.appId != null) return `app:${route.appId}`
   if (route.view === 'chat' && !route.homeSeed && route.chatId != null) return `chat:${route.chatId}`
   return null
@@ -996,6 +1017,7 @@ export function closeProjectTabs(ws, projectId) {
   const target = String(projectId)
   const belongsToProject = (tab) => {
     if (tab?.kind === 'project') return String(tab.id) === target
+    if (tab?.kind === 'remote-chat') return tabModel.parseRemoteChatTabId(tab.id)?.projectId === target
     if (tab?.kind !== 'artifact') return false
     return tabModel.parseArtifactTabId(tab.id)?.projectId === target
   }

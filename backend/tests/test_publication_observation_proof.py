@@ -494,6 +494,30 @@ def test_screenshot_body_mismatch_or_missing_witness_never_settles(monkeypatch, 
   assert proof.observe_publication_effect(record, attempt)["outcome"] == expected
 
 
+NATIVE_URL = "https://github.com/user-attachments/assets/00000001-0000-0000-0000-000000000000"
+
+
+def test_native_attachment_edit_settles_only_from_its_exact_substituted_body(monkeypatch):
+  """gh's own URL substitution in the live body is the witness; old text may be sent again."""
+  record, attempt = fixture("pr_update", "pr_ambiguous")
+  record["plan"].update(body_draft=RAW_BODY, screenshots=[SHOT])
+  record["plan"]["pr_metadata"]["old_body"] = "Old body"
+  attempt["effective_request"].update(action="native_attach_pr", number=7,
+                                      url="https://github.com/owner/repo/pull/7")
+  github_reads(monkeypatch, body="Old body")
+  assert proof.observe_publication_effect(record, attempt)["outcome"] == "pending"
+  for other in (RAW_BODY.replace("screenshot:after.png", "./after.png"),
+                RAW_BODY.replace("screenshot:after.png", "https://example.com/after.png"),
+                RAW_BODY.replace("screenshot:after.png", NATIVE_URL) + " edited"):
+    github_reads(monkeypatch, body=other)
+    assert proof.observe_publication_effect(record, attempt)["outcome"] == "changed"
+  github_reads(monkeypatch, body=RAW_BODY.replace("screenshot:after.png", NATIVE_URL))
+  settled = proof.observe_publication_effect(record, attempt)
+  assert settled["outcome"] == "settled"
+  assert settled["result"]["last_submit_screenshots"] == {
+    "repo": "owner/repo", "native": True, "urls": {"after.png": NATIVE_URL}}
+
+
 @pytest.mark.parametrize("phase", ["push_pending", "push_ambiguous", "branch_published"])
 @pytest.mark.parametrize("remote,expected", [
   ({"list_rows": []}, "pending"),

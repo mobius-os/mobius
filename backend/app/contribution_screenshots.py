@@ -1,17 +1,21 @@
 """Screenshots a prepared pull request publishes alongside its description.
 
-GitHub has no API for description attachments, so a visible change's
-before/after images are hosted on a ``mobius-screenshots`` branch of the
-owner's own repository and linked from the description. The owner approves
+Public and owner-private repositories use a ``mobius-screenshots`` branch of
+the owner's own repository. An update to an already-open PR into a private
+repository the owner does not own instead uses GitHub CLI's native
+``pr edit --attach`` against the base repository; a new PR there still refuses
+screenshots rather than make a private fork their host. The owner approves
 the images together with the text: staging copies each file next to the
 record under its SHA-256 and lists ``{name, sha256, size, alt}`` in
 ``plan.screenshots``, which the publication approval digest and the
 review-verdict reset already cover. The reviewed description refers to each
 image as ``(screenshot:NAME)``.
 
-Send uploads the exact approved bytes before anything else becomes public,
-and only then replaces each reference with its commit-pinned URL. A failed
-upload stops Send before the branch is pushed.
+For branch assets, Send uploads the exact approved bytes before pushing code,
+then replaces each reference with a commit-pinned URL. For native attachments,
+the reviewed branch is pushed first; the existing PR receives one guarded
+body-and-attachment edit, followed by exact-body and byte readback. A partial
+or unknown native outcome is never replayed automatically.
 
 A public repository's images are linked by their anonymous raw URLs, proved
 with an anonymous read. GitHub shows a private repository's images only to
@@ -73,6 +77,7 @@ _CODE = re.compile(
 )
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+NATIVE_URL = r"https://github\.com/user-attachments/assets/[0-9a-fA-F-]{36}"
 # raw.githubusercontent.com serves a new commit within seconds, but not always
 # on the first request. Bounded, and only for a commit this Send just pushed.
 _PROOF_ATTEMPTS = 6
@@ -188,6 +193,54 @@ def check_references(entries: list[dict], body: str) -> None:
       "Each attached screenshot must appear in the description as "
       "![description](screenshot:NAME). Not shown: " + ", ".join(unused) + "."
     )
+
+
+def native_body(body: str, entries: list[dict], urls: dict[str, str] | None = None) -> str:
+  """Resolve reviewed references to ``./NAME`` for ``gh --attach``, or to
+  the native asset URLs GitHub gave them."""
+  check_references(entries, body)
+  if urls is not None and (
+    set(urls) != {entry["name"] for entry in entries}
+    or not all(isinstance(url, str) and re.fullmatch(NATIVE_URL, url) for url in urls.values())
+  ):
+    raise _refuse("The native screenshot witness is incomplete.")
+
+  def replace(text: str) -> str:
+    return _REFERENCE.sub(
+      lambda match: "](" + (
+        urls[match.group(1)] if urls is not None else f"./{match.group(1)}"
+      ) + ")", text,
+    )
+
+  return _outside_code(body, replace)
+
+
+def native_urls(body: str, live_body: str, entries: list[dict]) -> dict[str, str] | None:
+  """Each image's native URL when ``live_body`` is exactly the reviewed body
+  with gh's substitution of its ``./NAME`` references, else None."""
+  local = native_body(body, entries)
+  attached = {entry["name"] for entry in entries}
+  pattern = []
+  names: dict[str, int] = {}
+  cursor = 0
+  markers = re.compile(r"\]\(\./([a-z0-9][a-z0-9-]{0,60}\.png)\)")
+  for match in markers.finditer(local):
+    name = match.group(1)
+    if name not in attached:
+      continue
+    pattern.append(re.escape(local[cursor:match.start()]))
+    if name not in names:
+      names[name] = len(names)
+      pattern.append(r"\]\((?P<u" + str(names[name]) + ">" + NATIVE_URL + r")\)")
+    else:
+      pattern.append(r"\]\((?P=u" + str(names[name]) + r")\)")
+    cursor = match.end()
+  pattern.append(re.escape(local[cursor:]))
+  found = re.fullmatch("".join(pattern), live_body)
+  if found is None or set(names) != attached:
+    return None
+  urls = {name: found.group(f"u{index}") for name, index in names.items()}
+  return urls if native_body(body, entries, urls) == live_body else None
 
 
 def _readable_source(path: Path) -> Path | None:

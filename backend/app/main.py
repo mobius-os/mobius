@@ -61,6 +61,7 @@ from app.frontend_assets import (
   resolve_frontend_dir,
 )
 from app.managed_paths import SERVED_STATIC_DIR
+from app.boot_timing import BootStopwatch
 from app.memory_observability import record_memory_checkpoint
 from app.net_utils import rate_limit_client
 from app.runtime_provenance import (
@@ -78,7 +79,9 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
-from app.storage_io import ParentIsFile, atomic_write
+from app.project_names import NameRefused
+from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
+from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
 from app import activity, launcher_side, models, stall_recorder, tracing
 # providers and push are on the agent's write surface; deferred into
@@ -89,6 +92,7 @@ from app.routes import (
   admin_router, agent_coordination_router, apps_router, app_services_router,
   app_consent_router,
   agent_gateway_router,
+  agent_relay_router,
   app_agent_router,
   app_tools_router,
   auth_router, browser_access_router,
@@ -99,12 +103,13 @@ from app.routes import (
   model_relay_router,
   connectors_router, connectors_public_router,
   google_connection_router,
+  google_email_style_router,
   connector_confirmations_router,
   community_router,
   private_shares_router,
   private_invites_router,
   contribution_relay_router,
-  contribution_reviews_router, owner_grants_router,
+  contribution_reviews_router, owner_grants_router, standing_pull_grants_router,
   chat_waits_router,
   debug_router, memory_router, delegations_router, fs_router, goal_plans_router, github_router,
   github_access_router,
@@ -133,12 +138,13 @@ from app.routes import (
   project_handle_invites_router,
   project_clashes_router,
   project_agent_router,
-  live_copy_source_router,
+  project_agent_relay_router,
   project_member_access_router,
   remote_projects_router,
+  remote_project_chats_router,
   project_change_stream_router,
+  project_documents_router,
   project_guest_chats_router,
-  live_copies_router,
   connect_offers_router,
   shared_apps_router,
   router_import_failures,
@@ -307,9 +313,13 @@ def _assert_provider_defaults(provider_names) -> None:
 
 @asynccontextmanager
 async def lifespan(app):
+  stopwatch = BootStopwatch.started_in_this_process()
   _log = logging.getLogger(__name__)
   install_platform_warning_log()
   record_memory_checkpoint("lifespan_start")
+  # Project changes committed from worker threads are delivered on this loop.
+  from app import project_feed
+  project_feed.bind_loop(asyncio.get_running_loop())
   # Before anything is spawned: no agent or tool may inherit server secrets.
   from app.config import withhold_server_secrets_from_children
   withhold_server_secrets_from_children()
@@ -336,13 +346,16 @@ async def lifespan(app):
     install_pm_commit_launcher=_install_pm_commit_launcher,
     assert_provider_defaults=_assert_provider_defaults,
     logger=_log,
+    stopwatch=stopwatch,
   )
+  stopwatch.lap("prepare process")
   database_boot = await run_startup_plan(startup_context)
   _set_database_boot_state(database_boot)
   if database_boot.serviceable:
     # A database that failed its boot check is left untouched for Recovery.
     from app.database import open_wal_anchor
     open_wal_anchor()
+  stopwatch.lap("open database anchor")
   from app.runtime_supervisors import RuntimeSupervisors
   supervisors = RuntimeSupervisors(
     settings=settings,
@@ -353,6 +366,7 @@ async def lifespan(app):
   app.state.runtime_supervisors = supervisors
   await supervisors.start_process_services()
   record_memory_checkpoint("startup_frontend_watcher_started")
+  stopwatch.lap("start process services")
   if database_boot.serviceable:
     await supervisors.start_database_services()
     # Like cron mutation and restoration, the retry never runs in the test
@@ -362,8 +376,10 @@ async def lifespan(app):
       and os.environ.get("MOBIUS_TEST_RUNTIME") != "1"
     ):
       supervisors.retry_bootstrap_apps(startup_context.bootstrap_retry)
+    stopwatch.lap("start database services")
     from app.saved_secure_inputs import recover_interrupted
     await recover_interrupted()
+    stopwatch.lap("recover interrupted secure inputs")
     from app.startup import _capture_platform_activation_snapshot
     try:
       _capture_platform_activation_snapshot(startup_context)
@@ -374,8 +390,15 @@ async def lifespan(app):
         "platform restart receipt could not be recorded: %s", exc,
         exc_info=True,
       )
+    stopwatch.lap("record ready boot snapshot")
     record_memory_checkpoint("startup_ready")
     supervisors.reclaim_boot_file_cache()
+  stopwatch.finish(
+    settings.data_dir,
+    boot_id=_BOOT_ID,
+    outcome="ready" if database_boot.serviceable else "degraded",
+    failed_tasks=startup_context.failed_tasks,
+  )
   from app import app_setup
   # Like cron mutation, restoration never runs inside the test runtime (its
   # readiness probe would reach other tests' HTTP doubles); its own tests
@@ -409,6 +432,13 @@ async def lifespan(app):
       await helper_hosts.MANAGER.close_all()
     except Exception as exc:
       _log.error("helper host shutdown failed: %s", exc, exc_info=True)
+    try:
+      from app import claude_warm
+      kept = claude_warm.POOL.evict_all("shutdown")
+      if kept:
+        await asyncio.wait(kept, timeout=10)
+    except Exception as exc:
+      _log.error("kept Claude process shutdown failed: %s", exc, exc_info=True)
     # Supervisors stop before the persistence actor they monitor.
     await supervisors.stop()
     # Do not leave a stopped owner published after lifespan exits. Re-entering
@@ -468,6 +498,66 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(NameRefused)
+async def _name_refused_handler(_request: Request, exc: NameRefused):
+  return JSONResponse(
+    status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}},
+  )
+
+
+@app.exception_handler(ChangedMeanwhile)
+async def _changed_meanwhile_handler(_request: Request, exc: ChangedMeanwhile):
+  # A direct write (an agent's or the terminal's) changed a file while a
+  # changeset was landing: everything was put back, nothing written over.
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "changed_meanwhile", "message": f"{exc}. Nothing was changed; try again."}},
+  )
+
+
+@app.exception_handler(RollbackIncomplete)
+async def _rollback_incomplete_handler(_request: Request, exc: RollbackIncomplete):
+  # A failed changeset that could not be wholly undone: every file not put
+  # back is named, and its earlier version is kept. Something new in a
+  # file's place stays; a full disk still says so.
+  from app.routes.projects import DISK_FULL, is_disk_full
+  kept = "The earlier version is kept on the server for 7 days."
+  if is_disk_full(exc.cause):
+    return JSONResponse(status_code=507, content={"detail": {
+      "code": "disk_full",
+      "message": f"{DISK_FULL} {', '.join(exc.paths)} could not be put back as it was. {kept}",
+      "paths": exc.paths,
+    }})
+  changed = [path for path in exc.paths if path in exc.taken_over]
+  lost = [path for path in exc.paths if path not in exc.taken_over]
+  parts = ([f"{', '.join(changed)} changed meanwhile"] if changed else []) + (
+    [f"{', '.join(lost)} could not be put back"] if lost else [])
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {
+      "code": "rollback_incomplete",
+      "message": f"This change failed and could not be fully undone: {'; '.join(parts)}. {kept}",
+      "paths": exc.paths,
+    }},
+  )
+
+
+@app.exception_handler(ParentFolderMissing)
+async def _parent_folder_missing_handler(_request: Request, exc: ParentFolderMissing):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "parent_folder_missing", "message": str(exc), "source": exc.source}},
+  )
+
+
+@app.exception_handler(SourceChanged)
+async def _source_changed_handler(_request: Request, exc: SourceChanged):
+  return JSONResponse(
+    status_code=409,
+    content={"detail": {"code": "source_changed", "message": str(exc)}},
   )
 
 
@@ -555,9 +645,6 @@ _CONTENT_SECURITY_POLICY = b"content-security-policy"
 _OPAQUE_STATIC_EMBED_PREFIX = "/app-embeds/by-id/"
 _PUBLISHED_SITE_PREFIX = "/sites/"
 _APP_FRAME_PATH = re.compile(r"^/api/apps/[^/]+/frame$")
-_ARTIFACT_OUTPUT_PATH = re.compile(
-  r"^/api/projects/[^/]+/artifacts/[^/]+/output/"
-)
 # App service responses are app-authored documents. They keep scripts, like a
 # published site, but only inside an opaque origin.
 _APP_SERVICE_PATH = re.compile(r"^/api/(?:(?:app-)?services|apps/[^/]+/service)/")
@@ -669,25 +756,6 @@ def _app_frame_csp_for_scope(scope) -> str:
 _PUBLISHED_SITE_CSP = PUBLISHED_SITE_CSP
 
 
-# A built website artifact renders in a sandboxed iframe (sandbox="allow-scripts"
-# WITHOUT allow-same-origin), so its document JS cannot reach the shell origin's
-# localStorage/cookies/owner token. This per-namespace policy is that document's
-# isolation boundary. It is set HERE rather than on the route because this
-# middleware is authoritative for CSP — it strips any route-set value — so the
-# only place a route's intended policy can actually reach the wire is this
-# namespace table. Kept exactly as the Projects build spec defines it; it also
-# covers sibling output files (assets, the compiled PDF pdfjs fetches), which a
-# stricter-than-shell policy does not harm. (Known limitation: for a sandboxed
-# opaque-origin document, WebKit does not match `'self'` against the delivering
-# origin — the same gotcha the app-frame policy names an absolute origin for —
-# so a Safari-hosted website may fail to load its own relative subresources
-# under this exact policy.)
-_ARTIFACT_OUTPUT_CSP = (
-  "default-src 'self'; img-src 'self' data:; font-src 'self' data:; "
-  "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
-  "frame-ancestors 'self'"
-)
-
 # The default for every response outside a namespace lane that is not platform
 # code (see serves_platform_code): a sandbox without allow-scripts or
 # allow-same-origin. Images, media, and plain documents still display when
@@ -734,7 +802,6 @@ class _SecurityHeadersMiddleware:
     published_site = path.startswith(_PUBLISHED_SITE_PREFIX)
     chat_embed = path == "/shell/embed/chat"
     app_frame = bool(_APP_FRAME_PATH.fullmatch(path))
-    artifact_output = bool(_ARTIFACT_OUTPUT_PATH.match(path))
     service_surface = _is_public_service_surface(scope)
     response_headers = list(_SECURITY_HEADERS)
     replaced_header_names = _SECURITY_HEADER_NAMES
@@ -755,8 +822,6 @@ class _SecurityHeadersMiddleware:
         # Decided when the response starts: the frame route names the app's
         # accepted direct origins in the scope while it handles the request.
         csp = None
-      elif artifact_output:
-        csp = _ARTIFACT_OUTPUT_CSP
       elif _APP_SERVICE_PATH.match(path):
         csp = _PUBLISHED_SITE_CSP
       replaced_header_names = replaced_header_names | {
@@ -1042,14 +1107,15 @@ app.add_middleware(
   # A key borrow (/api/keys/use) relays the site's download and rate-limit
   # headers (routes/keys.py _RELAYED_RESPONSE_HEADERS; CORS has no prefixes,
   # so each family member is named), X-Vault-Denied (the vault, not the site,
-  # refused the request) and X-Vault-Location (where a site's redirect points,
-  # never followed for the app).
+  # refused the request), X-Vault-Location (where a site's redirect points,
+  # never followed for the app), and X-Vault-Kept / X-Vault-Keep-Refused (the
+  # key an answer's fields were kept in, or why they couldn't be).
   expose_headers=[
     "ETag", "X-Recovery-Notification-Id",
     "Content-Disposition", "Retry-After",
     "RateLimit", "RateLimit-Policy", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset",
     "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
-    "X-Vault-Denied", "X-Vault-Location",
+    "X-Vault-Denied", "X-Vault-Location", "X-Vault-Kept", "X-Vault-Keep-Refused",
   ],
 )
 
@@ -1192,12 +1258,13 @@ app.include_router(project_copies_router)
 app.include_router(project_handle_invites_router)
 app.include_router(project_clashes_router)
 app.include_router(project_agent_router)
-app.include_router(live_copy_source_router)
+app.include_router(project_agent_relay_router)
 app.include_router(project_member_access_router)
 app.include_router(remote_projects_router)
+app.include_router(remote_project_chats_router)
 app.include_router(project_change_stream_router)
+app.include_router(project_documents_router)
 app.include_router(project_guest_chats_router)
-app.include_router(live_copies_router)
 app.include_router(connect_offers_router)
 app.include_router(shared_apps_router)
 app.include_router(chat_router)
@@ -1210,6 +1277,7 @@ app.include_router(model_relay_router)
 app.include_router(agent_coordination_router)
 app.include_router(app_tools_router)
 app.include_router(agent_gateway_router)
+app.include_router(agent_relay_router)
 app.include_router(app_agent_router)
 app.include_router(delegations_router)
 app.include_router(chat_waits_router)
@@ -1221,6 +1289,7 @@ app.include_router(chat_logs_router)
 app.include_router(connectors_router)
 app.include_router(connectors_public_router)
 app.include_router(google_connection_router)
+app.include_router(google_email_style_router)
 app.include_router(connector_confirmations_router)
 app.include_router(app_chat_router)
 app.include_router(notify_router)
@@ -1251,6 +1320,7 @@ app.include_router(media_router)
 # an owner action at /contributions/{app_id}/pulls/<action> as a record named "pulls".
 app.include_router(contribution_reviews_router)
 app.include_router(owner_grants_router)
+app.include_router(standing_pull_grants_router)
 app.include_router(github_router)
 app.include_router(github_access_router)
 app.include_router(reviewer_router)
@@ -2154,6 +2224,14 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
       bg = get_bg_color(settings.data_dir)
       manifest["background_color"] = bg
       manifest["theme_color"] = bg
+      # The icons are painted onto this same background (app/shell_icon.py);
+      # a background-specific URL lets an installed app notice a new icon.
+      from app.shell_icon import icon_version
+      version = icon_version(bg)
+      for icon in manifest.get("icons") or []:
+        src = icon.get("src")
+        if isinstance(src, str) and "?" not in src:
+          icon["src"] = f"{src}?bg={version}"
       return JSONResponse(
         manifest,
         media_type="application/manifest+json",
@@ -2172,6 +2250,20 @@ if _baked_dir.is_dir() or _live_dir.is_dir():
         # addressed; the meta theme-color sync it tried is already covered.
         headers={"Cache-Control": "no-cache, must-revalidate"},
       )
+
+    from app.shell_icon import MARK_PATH, THEMED_ICON_SIZES, themed_icon_png
+    if path in THEMED_ICON_SIZES:
+      mark = _contained_file(static_dir, MARK_PATH)
+      themed = await run_in_threadpool(
+        themed_icon_png, mark, path, get_bg_color(settings.data_dir),
+      )
+      if themed is not None:
+        # Revalidate like the manifest: the bytes follow the theme.
+        return Response(
+          themed,
+          media_type="image/png",
+          headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     file = _contained_file(static_dir, path)
     if file is None and static_dir != _baked_dir and path != "index.html":

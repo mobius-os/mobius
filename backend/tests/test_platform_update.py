@@ -29,6 +29,7 @@ import os
 import uuid
 import select
 import signal
+import shutil
 import subprocess
 import stat
 import sys
@@ -2772,12 +2773,13 @@ def test_reconcile_pins_upstream_hook_source_before_unlock(monkeypatch, tmp_path
     events.append("unlocked")
 
   def fake_reconcile(
-    repo_path, *, target_ref, fetch_remote, progress,
+    repo_path, *, target_ref, fetch_remote, deepen, progress,
   ):
     assert events == ["locked"]
     assert repo_path == repo
     assert target_ref == pu.DEFAULT_TARGET_REF
     assert fetch_remote is True
+    assert deepen is True
     assert progress is None
     return pu.ReconcileResult("up_to_date", "pre", "pre", "target")
 
@@ -3162,6 +3164,66 @@ def test_platform_conflict_resolver_message_points_at_the_parked_worktree():
   assert "A plain restart never swaps in an update that needs a new image" in content
 
 
+def test_the_agents_stop_brief_holds_whether_or_not_a_run_is_still_waiting():
+  brief = pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS
+  # It never promises a run that may be gone, and it points to Settings.
+  assert "will finish it" not in brief and "is waiting" not in brief
+  assert "automatic updates were turned off" in brief and "Finish update" in brief
+
+
+def test_release_contains_follows_ancestry_and_fails_closed(tmp_path):
+  def git(*args):
+    return subprocess.run(
+      ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+      check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+  git("init", "-q", "-b", "main")
+  git("commit", "-q", "--allow-empty", "-m", "one")
+  first = git("rev-parse", "HEAD")
+  git("commit", "-q", "--allow-empty", "-m", "two")
+  second = git("rev-parse", "HEAD")
+
+  assert pu.release_contains(first, second, tmp_path)
+  assert pu.release_contains(first, first, tmp_path)
+  assert not pu.release_contains(second, first, tmp_path)
+  assert not pu.release_contains("f" * 40, second, tmp_path)
+  assert not pu.release_contains(None, second, tmp_path)
+  assert not pu.release_contains(first, None, tmp_path)
+
+
+def test_an_agent_an_automatic_update_waits_on_prepares_and_stops():
+  parked = {
+    "mode": "net", "worktree": "/data/platform/.git/mobius-overlay-candidate",
+    "served": "c" * 40, "stage": "committed", "paths": ["backend/app/main.py"],
+  }
+
+  manual = pu._platform_conflict_resolver_message("a" * 40, ["backend/app/main.py"], parked)
+  automatic = pu._platform_conflict_resolver_message(
+    "a" * 40, ["backend/app/main.py"], parked, automatic=True,
+  )
+
+  # Fix with an agent is unchanged: the agent finishes the update itself.
+  assert manual.endswith(pu.FINISH_UPDATE_INSTRUCTIONS)
+  # A scheduled run finishes it by the owner's choices instead.
+  assert automatic.endswith(pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS)
+  assert "finish this same update yourself" not in automatic
+  assert automatic.replace(pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS, "") == manual.replace(
+    pu.FINISH_UPDATE_INSTRUCTIONS, "",
+  )
+
+
+def test_resuming_an_agent_an_automatic_update_waits_on_keeps_it_preparing_only(monkeypatch):
+  flag = {"upstream": "a" * 40, "paths": ["backend/app/main.py"], "overlay": {
+    "mode": "net", "worktree": "/w", "served": "c" * 40, "stage": "committed",
+  }}
+  monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: target == "a" * 40)
+  assert pu.AUTOMATIC_UPDATE_STOP_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+
+  monkeypatch.setattr(pu, "_automatic_run_awaits_agent", lambda target: False)
+  assert pu.FINISH_UPDATE_INSTRUCTIONS in pu._platform_conflict_resolver_resume_message(flag)
+
+
 @pytest.fixture
 def parked_resolution():
   return {
@@ -3196,24 +3258,54 @@ def test_resolver_omits_two_sided_review_for_a_flag_without_snapshots(
 def test_resolver_reviews_both_exact_inputs_including_saved_working_edits(
   parked_resolution, stage, replay,
 ):
-  parked = {**parked_resolution, "stage": stage, "replay": replay}
+  parked = {
+    **parked_resolution, "stage": stage, "replay": replay, "merged": "f" * 40,
+  }
   source = parked["pre"] if stage == "working" else parked["served"]
   content = pu._platform_conflict_resolver_message("e" * 40, [], parked)
 
-  assert f"git diff {parked['base']} {source} --" in content
-  assert f"git diff {parked['base']} {parked['right']} --" in content
-  assert f"git diff --cached {source} --" in content
-  assert f"git diff --cached {parked['right']} --" in content
+  assert f"git diff {parked['base']} {source} -- <file>" in content
+  assert f"git diff {parked['base']} {parked['right']} -- <file>" in content
+  assert f"git diff --cached {source} -- <file>" in content
+  assert f"git diff --cached {parked['right']} -- <file>" in content
+  assert f"git diff --cached --name-status {parked['merged']} --" in content
+  assert "a rename Git followed" in content
+  assert "compare it with both inputs" in content
+  assert "only if it has no conflict markers" in content
   assert "PR status is not evidence" in content
   assert "tests from both input snapshots" in content
   assert "ask the owner about genuinely incompatible behavior" in content
   assert "tests belong with the side" not in content
 
 
+def test_resolver_never_reads_whole_side_diffs(parked_resolution):
+  """Git already merged everything but the marked files; repeating each
+  side's whole change floods the resolver's context (tens of thousands of
+  lines for a three-file conflict)."""
+  parked = {**parked_resolution, "merged": "f" * 40}
+  content = pu._platform_conflict_resolver_message("e" * 40, ["x.py"], parked)
+
+  diffs = [part for part in content.split("`") if part.startswith("git diff ")]
+  assert diffs and all(
+    part.endswith("-- <file>") or "--name-status" in part for part in diffs
+  )
+
+
+def test_resolver_skips_the_beyond_merge_check_without_a_recorded_merge(
+  parked_resolution,
+):
+  content = pu._platform_conflict_resolver_message("e" * 40, [], parked_resolution)
+
+  assert "git diff --cached" in content and "-- <file>" in content
+  assert "--name-status" not in content
+  assert "tests from both input snapshots" in content
+
+
 def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
-  """Selecting a whole side (including its tests) looks green in that side's
-  diff. The other frozen input reveals the lost contract even after fetching
-  a newer release which contains the local feature."""
+  """Selecting a whole side (including its tests) passes that side's own
+  tests. The check against Git's merge lists the other side's dropped test
+  by name, even after fetching a newer release which contains the local
+  feature, without either side's whole diff."""
   origin, platform = clone_env
   code = "backend/app/foo.py"
   local_test = "backend/tests/test_native_steering.py"
@@ -3232,9 +3324,18 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   message = pu._platform_conflict_resolver_message(
     target, result.conflict_paths, result.overlay,
   )
-  commands = [part.split() for part in message.split("`")
+  assert result.conflict_paths == [code]
+  commands = [part.replace("<file>", code).split() for part in message.split("`")
               if part.startswith("git diff ")]
-  assert len(commands) == 4
+  assert len(commands) == 5
+  local_side, incoming_side, answer_vs_local, answer_vs_incoming, beyond_merge = commands
+  merged = result.overlay["merged"]
+  # Kept reachable while it waits, like the parked incoming side: no commit
+  # holds this tree, so without the ref Git's own collection would delete it
+  # and every check below would fail with "bad object".
+  assert _git(platform, "rev-parse", pu._CONFLICT_MERGED_REF).stdout.strip() == merged
+  _git(platform, "reflog", "expire", "--expire=now", "--all")
+  _git(platform, "gc", "--prune=now")
 
   # The next release is now published; it must not replace either review input.
   newer = _advance_origin(origin, edits={
@@ -3242,30 +3343,33 @@ def test_two_sided_review_exposes_lost_local_or_incoming_contracts(clone_env):
   })
   pu._fetch(platform)
   assert newer not in message
-  for command, contract in zip(commands[:2], (local_contract, incoming_contract)):
-    diff = _git(candidate, *command[1:]).stdout
-    assert contract.strip() in diff.replace("+", "")
+  assert "'native'" in _git(candidate, *local_side[1:]).stdout
+  assert "'interrupt'" in _git(candidate, *incoming_side[1:]).stdout
+
+  def listed() -> str:
+    return _git(candidate, *beyond_merge[1:]).stdout
 
   # Choosing upstream loses native steering AND the test that would catch it.
   _git(candidate, "read-tree", "--reset", "-u", target)
-  local_diff = _git(candidate, *commands[2][1:]).stdout
-  assert "-assert VALUE[0] == 'native'" in local_diff
-  assert "deleted file mode" in local_diff
-  assert _git(candidate, *commands[3][1:]).stdout == ""
+  assert f"D\t{local_test}" in listed()
+  # Inside the marked file, the per-file check shows local's change undone.
+  assert "-VALUE = ('native', False)" in _git(candidate, *answer_vs_local[1:]).stdout
+  assert _git(candidate, *answer_vs_incoming[1:]).stdout == ""
+  restore = next(part for part in message.split("`") if part.startswith("git restore "))
+  _git(candidate, *restore.replace("<file>", local_test).split()[1:])
+  assert (candidate / local_test).read_text() == local_contract
+  assert local_test not in listed()
 
   # Choosing local instead loses the incoming protection and its test.
   _git(candidate, "read-tree", "--reset", "-u", source)
-  incoming_diff = _git(candidate, *commands[3][1:]).stdout
-  assert "-assert VALUE[1] is True" in incoming_diff
-  assert "deleted file mode" in incoming_diff
-  assert _git(candidate, *commands[2][1:]).stdout == ""
+  assert f"D\t{incoming_test}" in listed()
 
-  # One implementation can satisfy both contracts, without chasing newer.
+  # One implementation can satisfy both contracts, without chasing newer;
+  # then only the marked file is listed.
   (candidate / code).write_text("VALUE = ('native', True)\n")
   (candidate / incoming_test).write_text(incoming_contract)
   _git(candidate, "add", code, incoming_test)
-  for command in commands[2:]:
-    assert "deleted file mode" not in _git(candidate, *command[1:]).stdout
+  assert listed().strip() == f"M\t{code}"
   assert pu.continue_platform_overlay_update(platform) == "prepared"
   assert pu.read_prepared_update()["target"] == target
   assert _served_sha(platform) == source
@@ -5027,6 +5131,7 @@ def test_hash_only_lock_update_needs_no_image_from_preview_to_boot(
   plan.pop("repo")
   record = pu.prepare_reviewed_update(**plan, repo=platform)
   assert record["requires_image"] is False
+  assert pu.restart_swaps_prepared_update()
 
   # The outgoing server swaps it in and the same image boots the new source.
   assert pu.swap_in_prepared_update(cutover=True, repo=platform) is True
@@ -6702,6 +6807,98 @@ def _prepare_package_update(platform: Path, origin: Path) -> dict:
   return record
 
 
+def test_a_restart_installs_a_prepared_image_update_once_its_image_runs(clone_env):
+  """Until its image runs, a replacement is owed and a restart installs
+  nothing. Once it runs, the next boot swaps the update in."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+
+  assert not pu.restart_swaps_prepared_update()
+  _boot_image(record["target"])
+  assert pu.restart_swaps_prepared_update()
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+
+
+def test_a_work_branch_checked_out_after_admission_leaves_the_update_waiting(
+  clone_env,
+):
+  """The branch can change after restart admission (during the drain, or
+  before a replaced container boots). The image's boot then serves the source
+  as it is and keeps the update prepared, instead of refusing every boot; back
+  on main, the next restart installs it with the late work.
+
+  The served source is the previous release, on the new image. It reads only
+  the rollback receipt the boot leaves (target, then the owner's sentence), so
+  it shows the update as needing repair with the switch-back instruction
+  instead of offering Restart to finish forever."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  before = _served_sha(platform)
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert _served_sha(platform) == before
+  assert pu.read_prepared_update()["state"] == "prepared"
+  assert pu.unfinished_update(platform)["action"] == "restart"
+  assert pu.restart_swaps_prepared_update()
+  # The receipt's format is the contract every earlier release reads.
+  assert pu.ROLLED_BACK_FLAG.read_text() == (
+    f"{record['target']}\n{pu._HELD_FOR_WORK_BRANCH}"
+  )
+  status = pu.platform_status(platform)
+  assert status["state"] == "rolled_back"
+  assert status["rollback_error"] == pu._HELD_FOR_WORK_BRANCH
+  assert "switch it back to main" in status["rollback_error"]
+  # Every boot on the branch says the same, once.
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu._read_rolled_back_flag()["error"] == pu._HELD_FOR_WORK_BRANCH
+
+  _git(platform, "checkout", "-q", pu.LOCAL_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "replayed"
+  _assert_update_active_with_late_work(platform, record["target"])
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+
+def test_a_boot_clears_only_its_own_work_branch_receipt(clone_env):
+  """Without a held update the boot drops the branch receipt, and never the
+  receipt of an update that failed its startup check."""
+  _origin, platform = clone_env
+  pu._write_rolled_back_flag("a" * 40, pu._HELD_FOR_WORK_BRANCH)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert not pu.ROLLED_BACK_FLAG.exists()
+
+  pu._write_rolled_back_flag("a" * 40, pu._FAILED_STARTUP_CHECK)
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu._read_rolled_back_flag()["error"] == pu._FAILED_STARTUP_CHECK
+
+
+def test_a_damaged_receipt_never_stops_a_boot(clone_env):
+  """Tidying the receipt is only a notice: a boot with nothing to install
+  starts whatever sits at the receipt's path, and leaves it as it is."""
+  _origin, platform = clone_env
+  for damaged in (b"\xff\xfe not text", b"a" * 40 + b"\n" + b"x" * 4096):
+    pu.ROLLED_BACK_FLAG.write_bytes(damaged)
+    assert pu.settle_prepared_update_for_this_image(platform) == "none"
+    assert pu.ROLLED_BACK_FLAG.read_bytes() == damaged
+  pu.ROLLED_BACK_FLAG.unlink()
+  pu.ROLLED_BACK_FLAG.mkdir()
+  assert pu.settle_prepared_update_for_this_image(platform) == "none"
+  assert pu.ROLLED_BACK_FLAG.is_dir()
+
+
+def test_a_held_update_still_boots_when_its_receipt_cannot_be_written(clone_env):
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _boot_image(record["target"])
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  pu.ROLLED_BACK_FLAG.mkdir()
+
+  assert pu.settle_prepared_update_for_this_image(platform) == "waiting"
+  assert pu.read_prepared_update()["state"] == "prepared"
+
+
 def _assert_update_active_with_late_work(platform: Path, target: str) -> None:
   assert pu._is_ancestor(platform, target, _served_sha(platform))
   assert (platform / "backend/requirements.lock").read_text() == "new-package==1\n"
@@ -7448,6 +7645,59 @@ def test_a_local_package_gap_names_the_local_commit_and_never_refuses(clone_env,
   assert gap["fix"] == {"action": "revert_local_declaration", "commit": local}
   assert [item["kind"] for item in gap["packages"]] == ["missing"]
   assert pu.settle_prepared_update_for_this_image(platform) == "none"
+
+
+def test_a_stable_release_s_packages_are_official_only_once_stable_is_fetched(
+  clone_env, monkeypatch,
+):
+  """A stable release is a merge commit main's history lacks: until the
+  stable ref is fetched its packages read as a local declaration, and after
+  that an image lacking them is refused like any other official release's."""
+  origin, platform = clone_env
+  _with_python_inputs(platform, origin)
+  image = _served_sha(platform)
+  image_lock = (platform / "backend/requirements.lock").read_bytes()
+  shipped = _advance_origin(origin, edits={
+    "backend/requirements.lock": "fastapi==1\nstable-added==1\n",
+  })
+  _git(platform, "fetch", "-q", "origin", shipped)
+  _git(platform, "merge", "-q", "--no-ff", "-m", "stable release", shipped)
+  release = _served_sha(platform)
+  assert _parents(platform) == [image, shipped]
+  pu._set_upstream(platform, release)
+  _boot_image(image)
+  _record_image_inputs(platform, image_lock)
+  monkeypatch.setattr(pu, "_installed_version", {"fastapi": "1"}.get)
+
+  gap = pu.python_package_gap(platform)
+  assert gap["origin"] == "local" and gap["blocking"] is False
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", release)
+
+  gap = pu.python_package_gap(platform)
+  assert gap["origin"] == "official_newer" and gap["declared_by"] == release
+  assert gap["fix"] == {"action": "replace_container", "target_sha": release}
+  assert gap["blocking"] is True
+
+
+def test_restart_blocker_is_recomputed_once_stable_is_fetched(clone_env, monkeypatch):
+  from app import restart_util
+
+  _origin, platform = clone_env
+  verdicts = []
+  monkeypatch.setattr(
+    restart_util, "image_package_verdict",
+    lambda root: verdicts.append(root) or (True, None, True),
+  )
+  pu._RESTART_BLOCKER_CACHE.clear()
+
+  pu.restart_blocker(platform)
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 1
+
+  _git(platform, "update-ref", "refs/remotes/origin/stable", "HEAD")
+  pu.restart_blocker(platform)
+  assert len(verdicts) == 2
 
 
 def test_status_reports_the_verdict_restart_admission_acts_on(clone_env, monkeypatch):
@@ -9611,8 +9861,7 @@ def test_retired_copies_leave_only_the_residual_conflict_for_the_resolver(clone_
   # The resolver reviews against the candidate's local side, not the served
   # commit that still carries the set-aside draft.
   message = pu._platform_conflict_resolver_message(target, res.conflict_paths, parked)
-  assert f"`git diff --cached {parked['left']} --`" in message
-  assert f"`git diff {parked['base']} {parked['left']} --`" in message
+  assert f"`git diff {parked['base']} {parked['left']} -- <file>`" in message
   assert served not in message
   worktree = Path(parked["worktree"])
   assert (worktree / "backend/app/foo.py").read_text() == _FOO_MERGED
@@ -9727,6 +9976,507 @@ def test_status_overlay_follows_a_newly_recorded_merge_witness(clone_env):
     platform, plan_id=fresh["plan_id"],
     current_sha=fresh["current_sha"], target_sha=fresh["target_sha"],
   )
+
+
+_STABLE_REF = "refs/remotes/origin/stable"
+
+
+def _unfetched_stable_release_keeping_a_merged_copy(platform: Path, origin: Path) -> str:
+  """Local main is a stable release (the installed release, then the main
+  commit it ships) that carries the reviewed bytes of pull request #77 and is
+  marked ``owner-choice:local``; main then merged a rewritten #77. Nothing is
+  fetched as ``origin/stable`` yet, so the release reads as local work."""
+  shipped = _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
+  pu._fetch(platform)
+  _git(platform, "merge", "-q", "--no-ff", "--no-commit", shipped)
+  release = _local_commit(platform, edits={"backend/app/foo.py": _FOO_DRAFT},
+                          msg="stable release")
+  assert _parents(platform)[1] == shipped
+  app_git.mark_overlay_disposition(platform, release, "owner-choice:local")
+  merge = _advance_origin(origin, edits={"backend/app/foo.py": _FOO_MERGED},
+                          msg="Rewrite foo (#77)")
+  pu._fetch(platform)
+  app_git.record_merged_contribution(
+    platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
+    head_sha=release, merge_sha=merge, paths=["backend/app/foo.py"],
+  )
+  return release
+
+
+def _reviewed_plan(preview: dict) -> dict:
+  """What the owner posts back: the plan, plus the image a Stable review named."""
+  keys = ("plan_id", "current_sha", "target_sha", *(
+    ("image_digest",) if preview.get("image_digest") else ()
+  ))
+  return {key: preview[key] for key in keys}
+
+
+def test_a_stable_branch_fetched_after_review_makes_the_reviewed_plan_stale(clone_env):
+  """The stable tip decides which local commits are official, so it changes
+  what the planner sets aside without moving the local tip or the release."""
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert reviewed["conflict_paths"] == ["backend/app/foo.py"]
+  assert reviewed["retired_paths"] == []
+
+  _git(platform, "update-ref", _STABLE_REF, release)
+
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["conflict_paths"] == []
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/foo.py"]
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  # Prepare would now take the release's bytes where Review showed a conflict.
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+    pu.prepare_reviewed_update(**_reviewed_plan(reviewed), repo=platform)
+  assert (platform / "backend/app/foo.py").read_text() == _FOO_DRAFT
+  assert not pu.CONFLICT_FLAG.exists()
+
+  record = pu.prepare_reviewed_update(**_reviewed_plan(fresh), repo=platform)
+  assert record["state"] == "prepared"
+  assert _git(
+    platform, "show", f"{record['prepared']}:backend/app/foo.py",
+  ).stdout == _FOO_MERGED
+
+
+def test_status_overlay_follows_a_newly_fetched_stable_branch(clone_env):
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  assert pu.platform_status(platform)["local_overlay"]["retirable"]["files"] == 0
+
+  _git(platform, "update-ref", _STABLE_REF, release)
+
+  assert pu.platform_status(platform)["local_overlay"]["retirable"] == {
+    "files": 1, "prs": [77],
+  }
+
+
+def test_evidence_that_arrives_while_review_plans_makes_that_review_stale(
+  clone_env, monkeypatch,
+):
+  """Review reads the plan's evidence before it plans, so the id can only be
+  older than the plan it shows, which Apply refuses, and never newer."""
+  origin, platform = clone_env
+  release = _unfetched_stable_release_keeping_a_merged_copy(platform, origin)
+  planned = pu._final_tree_merge
+
+  def plan_then_fetch_stable(*args, **kwargs):
+    merged = planned(*args, **kwargs)
+    _git(platform, "update-ref", _STABLE_REF, release)
+    return merged
+
+  monkeypatch.setattr(pu, "_final_tree_merge", plan_then_fetch_stable)
+  reviewed = pu.platform_update_preview(platform)
+  monkeypatch.setattr(pu, "_final_tree_merge", planned)
+
+  assert reviewed["conflict_paths"] == ["backend/app/foo.py"]
+  with pytest.raises(pu.PlatformUpdateError, match="update_plan_invalid"):
+    pu.prepare_reviewed_update(**_reviewed_plan(reviewed), repo=platform)
+
+
+_LOCAL_HUNK = "LINE_A = 'LOCAL'"
+_MERGED_HUNK = "LINE_C = 300"
+_WORKING_EDIT = "VALUE = 'working edit'\n"
+
+
+def _origin_stable_release(
+  origin: Path, onto: str, ref: str, *, edits: dict | None = None,
+) -> str:
+  """Origin's own stable release: ``onto``, then main's tip, stored at ``ref``.
+
+  Built and pushed from origin's working clone, so no Git command that could
+  record a remote-tracking ref (a push does, and Git 2.56 records one even
+  for a push to a URL) runs in the install under test."""
+  work = origin.parent / "origin-work"
+  _git(work, "checkout", "-q", "--detach", onto)
+  _git(work, "merge", "-q", "--no-ff", "--no-commit", "main")
+  for rel, content in (edits or {}).items():
+    (work / rel).write_text(content)
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "stable release")
+  release = _git(work, "rev-parse", "HEAD").stdout.strip()
+  _git(work, "push", "-q", "origin", f"HEAD:{ref}")
+  _git(work, "checkout", "-q", "main")
+  return release
+
+
+def _shallow_install_on_a_stable_release_origin_publishes_later(
+  tmp_path: Path, origin: Path, *, track_all_branches: bool,
+) -> Path:
+  """A one-commit-deep install serving a stable release (the installed
+  release, then the main commit it ships) that keeps a local hunk, marked
+  ``owner-choice:local`` and witnessed as pull request #77's reviewed bytes.
+  Main merged #77 without that hunk, the owner has an uncommitted edit, and
+  origin publishes the release as ``stable`` only now: fetching every branch
+  brings it in, fetching main does not."""
+  installed = _advance_origin(origin, edits={"backend/app/installed.py": "INSTALLED = 1\n"})
+  platform = tmp_path / "shallow"
+  _git(
+    tmp_path, "clone", "-q", "--depth", "1",
+    *(["--no-single-branch"] if track_all_branches else []),
+    f"file://{origin}", str(platform),
+  )
+  _git(platform, "branch", "-f", "upstream", "HEAD")
+  _write_frontend_build(platform)
+  _advance_origin(origin, edits={"backend/app/shipped.py": "SHIPPED = 1\n"})
+  # The install takes the release from a ref that is no branch, as an update
+  # to an exact release does, while origin has no stable branch at all.
+  release = _origin_stable_release(origin, installed, "refs/releases/next", edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", _LOCAL_HUNK),
+  })
+  _git(platform, "fetch", "-q", "origin", "refs/releases/next")
+  _git(platform, "merge", "-q", "--ff-only", release)
+  app_git.mark_overlay_disposition(platform, release, "owner-choice:local")
+  merge = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", _MERGED_HUNK),
+  }, msg="Rewrite main (#77)")
+  pu._fetch(platform)
+  app_git.record_merged_contribution(
+    platform, number=77, repo_slug=app_git.PLATFORM_RELEASE_REPO,
+    head_sha=release, merge_sha=merge, paths=["backend/app/main.py"],
+  )
+  _git(origin, "update-ref", "refs/heads/stable", release)
+  (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
+  assert pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
+  return platform
+
+
+def _fetch_a_newer_stable_release_one_commit_deep(platform: Path, origin: Path) -> str:
+  """Origin publishes a newer stable release on top of the one the install
+  serves, and the install fetches it one commit deep: it knows the stable
+  tip but cannot see that the tip contains its own release."""
+  newer = _origin_stable_release(origin, _served_sha(platform), "refs/heads/stable")
+  _git(
+    platform, "fetch", "-q", "--depth", "1", "origin",
+    f"+refs/heads/stable:{_STABLE_REF}",
+  )
+  assert pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF) == newer
+  assert _parents(origin, newer)[0] == _served_sha(platform)
+  assert _parents(platform, newer) == []
+  return newer
+
+
+def _checkout_state(platform: Path) -> dict:
+  """Everything of the owner's a refused Apply must leave as it was: HEAD and
+  whether it is attached, the index, working files, flags, and every local
+  ref (branches, notes, witnesses and recovery refs)."""
+  return {
+    "head": _git(platform, "rev-parse", "HEAD", "main").stdout,
+    "attached": _git(platform, "symbolic-ref", "-q", "HEAD", check=False).stdout,
+    "index": _git(platform, "ls-files", "--stage").stdout,
+    "status": _git(platform, "status", "--porcelain", "--untracked-files=all").stdout,
+    "unstaged": _git(platform, "diff").stdout,
+    "staged": _git(platform, "diff", "--cached").stdout,
+    "refs": _git(
+      platform, "for-each-ref", "--format=%(refname) %(objectname)",
+      "refs/heads", "refs/mobius", "refs/notes",
+    ).stdout,
+    "flags": [flag.exists() for flag in (
+      pu.CONFLICT_FLAG, pu.ROLLED_BACK_FLAG, pu.RECONCILE_PRE_FLAG,
+    )],
+  }
+
+
+def _shallow_install_behind_main_that_knows_stable(
+  tmp_path: Path, origin: Path,
+) -> tuple[Path, str]:
+  """A one-commit-deep install with no local commits, one release behind
+  main, that fetched origin's stable branch one commit deep. Returns the
+  install and the release main is at."""
+  installed = _advance_origin(origin, edits={"backend/app/installed.py": "INSTALLED = 1\n"})
+  platform = tmp_path / "shallow"
+  _git(tmp_path, "clone", "-q", "--depth", "1", f"file://{origin}", str(platform))
+  _git(platform, "branch", "-f", "upstream", "HEAD")
+  _write_frontend_build(platform)
+  _git(origin, "update-ref", "refs/heads/stable", installed)
+  _git(
+    platform, "fetch", "-q", "--depth", "1", "origin",
+    f"+refs/heads/stable:{_STABLE_REF}",
+  )
+  target = _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_C = 3", _MERGED_HUNK),
+  })
+  pu._fetch(platform)
+  assert pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF) == installed
+  assert pu._is_ancestor(platform, installed, target)
+  return platform, target
+
+
+async def _refused_as_stale_with_the_checkout_untouched(platform: Path) -> None:
+  reviewed = pu.platform_update_preview(platform)
+  before = _checkout_state(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^update_plan_stale$"):
+    await pu.apply_platform_update(
+      SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+    )
+
+  assert not pu._is_shallow(platform)
+  assert _checkout_state(platform) == before
+  assert before["flags"] == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_fetches_stable_is_stale_and_changes_nothing(
+  clone_env, tmp_path,
+):
+  """Apply deepens a diverged shallow checkout after it validated the plan.
+  On a checkout that tracks every branch that fetch brings in stable, which
+  would retire the local hunk Review showed as kept."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=True,
+  )
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  before = _checkout_state(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^update_plan_stale$"):
+    await pu.apply_platform_update(
+      SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+    )
+
+  assert pu._rev(platform, _STABLE_REF)
+  assert _checkout_state(platform) == before
+  assert before["flags"] == [False, False, False]
+  assert _LOCAL_HUNK in (platform / "backend/app/main.py").read_text()
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+  assert pu.platform_update_progress()["error"] == "update_plan_stale"
+  # The fresh Review shows what the update now sets aside.
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/main.py"]
+
+
+@pytest.mark.parametrize("track_all_branches", [False, True])
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_reveals_stable_s_history_is_stale_and_changes_nothing(
+  clone_env, tmp_path, track_all_branches,
+):
+  """The stable tip is known but fetched one commit deep. Deepening moves no
+  ref, yet shows that stable contains the release the install serves, which
+  would retire the local hunk Review showed as kept."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=track_all_branches,
+  )
+  newer = _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  before = _checkout_state(platform)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^update_plan_stale$"):
+    await pu.apply_platform_update(
+      SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+    )
+
+  assert not pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF) == newer
+  assert _checkout_state(platform) == before
+  assert before["flags"] == [False, False, False]
+  assert _LOCAL_HUNK in (platform / "backend/app/main.py").read_text()
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+  fresh = pu.platform_update_preview(platform)
+  assert fresh["plan_id"] != reviewed["plan_id"]
+  assert [item["path"] for item in fresh["retired_paths"]] == ["backend/app/main.py"]
+
+
+@pytest.mark.asyncio
+async def test_a_stale_refusal_leaves_a_staged_only_version_in_the_live_index(
+  clone_env, tmp_path,
+):
+  """The refusal is decided before the pass carries working edits, so a
+  version that exists only in the index is neither unstaged nor moved to a
+  recovery ref."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  _git(platform, "add", "backend/app/foo.py")
+  (platform / "backend/app/foo.py").write_text("VALUE = 'edited after staging'\n")
+
+  await _refused_as_stale_with_the_checkout_untouched(platform)
+
+  assert _git(platform, "show", ":backend/app/foo.py").stdout == _WORKING_EDIT
+  assert _git(
+    platform, "for-each-ref", "--format=%(refname)", pu._SET_ASIDE_PREFIX,
+  ).stdout == ""
+
+
+@pytest.mark.asyncio
+async def test_a_stale_refusal_leaves_a_detached_head_detached(clone_env, tmp_path):
+  """The refusal is decided before the pass moves the branch onto a detached
+  HEAD."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  _git(platform, "checkout", "-q", "--detach")
+  assert pu._head_detached(platform)
+
+  await _refused_as_stale_with_the_checkout_untouched(platform)
+
+  assert pu._head_detached(platform)
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_with_only_uncommitted_edits_deepens_before_it_carries_them(
+  clone_env, tmp_path,
+):
+  """The committed tip could fast-forward, but the pass carries the edit and
+  would then deepen: the deepening and its refusal come first."""
+  origin, _platform = clone_env
+  platform, _target = _shallow_install_behind_main_that_knows_stable(tmp_path, origin)
+  (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
+
+  await _refused_as_stale_with_the_checkout_untouched(platform)
+
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_clean_fast_forward_on_a_shallow_checkout_does_not_deepen(
+  clone_env, tmp_path, monkeypatch,
+):
+  """A clean install is not deepened merely for being behind, so knowing
+  stable does not make its ordinary update stale."""
+  origin, _platform = clone_env
+  platform, target = _shallow_install_behind_main_that_knows_stable(tmp_path, origin)
+  reviewed = pu.platform_update_preview(platform)
+
+  def fail_unshallow(_repo):
+    raise AssertionError("a provable fast-forward must not fetch full history")
+
+  monkeypatch.setattr(pu, "_fetch_unshallow", fail_unshallow)
+
+  await pu.apply_platform_update(
+    SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+  )
+
+  assert _served_sha(platform) == target and pu._is_shallow(platform)
+
+
+def test_the_preflight_deepens_exactly_where_the_pass_itself_would(
+  clone_env, tmp_path, monkeypatch,
+):
+  origin, _platform = clone_env
+  platform, target = _shallow_install_behind_main_that_knows_stable(tmp_path, origin)
+  served = _served_sha(platform)
+
+  assert not pu._pass_would_deepen(platform, served, target)  # clean fast-forward
+  assert not pu._pass_would_deepen(platform, target, served)  # already contained
+  (platform / "backend/app/foo.py").write_text(_WORKING_EDIT)
+  assert pu._pass_would_deepen(platform, served, target)  # edits to carry
+  _git(platform, "checkout", "-q", "--", "backend/app/foo.py")
+  local = _local_commit(platform, edits={"backend/app/local.py": "LOCAL = 1\n"})
+  assert pu._pass_would_deepen(platform, local, target)  # diverged
+  monkeypatch.setattr(pu, "_parked_overlay_for", lambda repo, tip: {"served": tip})
+  assert not pu._pass_would_deepen(platform, local, target)  # a merge is parked
+  monkeypatch.undo()
+  pu._fetch_unshallow(platform)
+  assert not pu._pass_would_deepen(platform, local, target)  # history is complete
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_whose_deepening_fails_plans_with_the_history_it_reviewed(
+  clone_env, tmp_path, monkeypatch,
+):
+  """Offline, the checkout stays as shallow as Review saw it, so the plan the
+  owner reviewed is the plan Apply computes: nothing went stale."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+  attempts = []
+  monkeypatch.setattr(pu, "_fetch_unshallow", attempts.append)
+
+  await pu.apply_platform_update(
+    SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+  )
+
+  # One attempt, before the pass: a reviewed pass fetches nothing itself.
+  assert attempts == [platform] and pu._is_shallow(platform)
+  assert pu._is_ancestor(platform, reviewed["target_sha"], "main")
+  main_py = (platform / "backend/app/main.py").read_text()
+  assert _LOCAL_HUNK in main_py and _MERGED_HUNK in main_py
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+def test_status_overlay_is_recomputed_when_a_shallow_checkout_that_knows_stable_deepens(
+  clone_env, tmp_path, monkeypatch,
+):
+  """Polling must not recompute the summary, and deepening must: it changes
+  which local commits stable is seen to contain without moving a ref."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  _fetch_a_newer_stable_release_one_commit_deep(platform, origin)
+  computed = []
+  compute = pu._compute_overlay_summary
+  monkeypatch.setattr(
+    pu, "_compute_overlay_summary",
+    lambda *args: computed.append(args) or compute(*args),
+  )
+
+  for _poll in range(2):
+    overlay = pu.platform_status(platform)["local_overlay"]
+    assert overlay["retirable"] == {"files": 0, "prs": []}
+  assert len(computed) == 1
+
+  pu._fetch_unshallow(platform)
+
+  assert pu.platform_status(platform)["local_overlay"]["retirable"] == {
+    "files": 1, "prs": [77],
+  }
+  assert len(computed) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_apply_that_deepens_a_main_only_checkout_still_applies(
+  clone_env, tmp_path,
+):
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=False,
+  )
+  reviewed = pu.platform_update_preview(platform)
+  assert (reviewed["conflict_paths"], reviewed["retired_paths"]) == ([], [])
+
+  await pu.apply_platform_update(
+    SimpleNamespace(), **_reviewed_plan(reviewed), repo=platform,
+  )
+
+  assert not pu._is_shallow(platform) and not pu._rev(platform, _STABLE_REF)
+  assert pu._is_ancestor(platform, reviewed["target_sha"], "main")
+  main_py = (platform / "backend/app/main.py").read_text()
+  assert _LOCAL_HUNK in main_py and _MERGED_HUNK in main_py
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
+
+
+def test_an_unreviewed_reconcile_whose_deepening_fetches_stable_still_proceeds(
+  clone_env, tmp_path,
+):
+  """No owner reviewed a plan here, so there is none to go stale: the pass
+  plans with the history it just fetched."""
+  origin, _platform = clone_env
+  platform = _shallow_install_on_a_stable_release_origin_publishes_later(
+    tmp_path, origin, track_all_branches=True,
+  )
+
+  res = pu.reconcile_clone(platform, fetch_remote=False)
+
+  assert res.status == "updated", res
+  assert not pu._is_shallow(platform) and pu._rev(platform, _STABLE_REF)
+  assert [item.path for item in res.reconciliation.retired_paths] == [
+    "backend/app/main.py",
+  ]
+  assert (platform / "backend/app/foo.py").read_text() == _WORKING_EDIT
 
 
 # --- A stalled update is surfaced and resumable ------------------------------
@@ -10980,3 +11730,268 @@ def test_confirmed_resolver_archive_retries_after_activation_clears(
   assert chat.archived_at is not None
   assert db.get(models.Chat, chat.id).deleted_at is None
   assert not marker.exists()
+
+
+def test_status_filing_skips_a_busy_reconcile_then_files_on_a_later_read(
+  clone_env, db, chat,
+):
+  """Status files the resolver only under the reconcile lock, which every
+  binding writer holds, and never waits for it: while another reconcile
+  holds it, the binding stays and the next status read files the chat."""
+  _origin, platform = clone_env
+  target = pu.recorded_upstream_sha(platform)
+  marker = pu._completed_resolver_path(platform)
+  marker.write_text(json.dumps({"target": target, "chat_id": chat.id}))
+  pu._write_activation_marker(target, [], upstream_sha=target)
+
+  with pu._reconcile_flock():
+    busy = pu.platform_status(platform)
+  db.refresh(chat)
+  assert not busy["activation"]["required_actions"]
+  assert chat.archived_at is None and marker.exists()
+
+  pu.platform_status(platform)
+  db.refresh(chat)
+  assert chat.archived_at is not None and not marker.exists()
+
+
+_BLOB = bytes(range(256)) * 40
+
+
+def _binary_rename_conflict(clone_env):
+  """Upstream renames a binary and edits it; local edits it under the old name."""
+  origin, platform = clone_env
+  work = origin.parent / "origin-work"
+  _git(work, "pull", "-q", "origin", "main")
+  (work / "assets").mkdir(exist_ok=True)
+  (work / "assets/logo.bin").write_bytes(_BLOB)
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "add binary")
+  _git(work, "push", "-q", "origin", "main")
+  _git(platform, "pull", "-q", "--ff-only", "origin", "main")
+  (platform / "assets/logo.bin").write_bytes(b"LOCAL" + _BLOB[5:])
+  _git(platform, "add", "-A")
+  _git(platform, "commit", "-q", "-m", "local binary edit")
+  _git(work, "pull", "-q", "origin", "main")
+  _git(work, "mv", "assets/logo.bin", "assets/brand.bin")
+  (work / "assets/brand.bin").write_bytes(_BLOB[:-8] + b"INCOMING")
+  _git(work, "add", "-A")
+  _git(work, "commit", "-q", "-m", "rename and edit binary")
+  _git(work, "push", "-q", "origin", "main")
+  return pu.reconcile_clone(platform)
+
+
+def test_resolver_names_a_conflict_git_recorded_that_the_candidate_did_not_mark(
+  clone_env,
+):
+  """A rename plus an edit of a binary can be marked under the old name while
+  Git's merge conflicts at the new one and keeps one side's bytes there with
+  no markers. Dropping the old name then matches Git's merge exactly, so the
+  beyond-merge list is empty and only the recorded conflict path shows that
+  the incoming edit is gone. Which name the candidate marks depends on the
+  Git version, so the flag is set to the old-name marking this test is about."""
+  result = _binary_rename_conflict(clone_env)
+  assert result.status == "conflict"
+  parked = {**result.overlay, "paths": ["assets/logo.bin"]}
+  assert parked["merged_conflicts"]
+  assert set(parked["merged_conflicts"]) <= {"assets/logo.bin", "assets/brand.bin"}
+  parked["merged_conflicts"] = ["assets/brand.bin"]
+
+  message = pu._platform_conflict_resolver_message(
+    "e" * 40, ["assets/logo.bin"], parked,
+  )
+  assert "`assets/brand.bin`" in message
+  assert "old and the new name" in message
+  assert "Git's merge did not record a conflict there" in message
+
+  # The lossy answer is Git's merge as recorded: local's bytes at the new
+  # name, the old name gone, no markers anywhere.
+  candidate = Path(parked["worktree"])
+  _git(candidate, "read-tree", "--reset", "-u", parked["merged"])
+  beyond = _git(candidate, "diff", "--cached", "--name-status", parked["merged"], "--")
+  assert beyond.stdout == ""
+  # Only the review of the recorded conflict path shows the incoming edit gone.
+  per_file = [
+    part.replace("<file>", "assets/brand.bin")
+    for part in message.split("`")
+    if part.startswith(f"git diff --cached {parked['right']} ")
+  ]
+  assert per_file and _git(candidate, *per_file[0].split()[1:]).stdout
+
+
+def test_resolver_adds_no_recorded_conflict_paragraph_when_all_are_marked(
+  parked_resolution,
+):
+  parked = {
+    **parked_resolution, "merged": "f" * 40, "paths": ["x.py"],
+    "merged_conflicts": ["x.py"],
+  }
+  content = pu._platform_conflict_resolver_message("e" * 40, ["x.py"], parked)
+
+  assert "also recorded a conflict" not in content
+
+
+
+# A work branch left checked out in the served clone: the swap that installs a
+# prepared update only accepts ``main``, and for an image update it runs after
+# the container was replaced, so every boot of the new image refused. Starting
+# the update must refuse instead, while nothing has changed.
+
+
+def _offered_update_on_a_work_branch(clone_env) -> tuple[Path, str, str]:
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  return platform, current, target
+
+
+def test_reviewing_an_update_on_a_work_branch_says_to_return_to_main(clone_env):
+  platform, _current, _target = _offered_update_on_a_work_branch(clone_env)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.platform_update_preview(platform)
+
+
+def test_starting_an_update_on_a_work_branch_refuses_with_nothing_changed(clone_env):
+  platform, current, target = _offered_update_on_a_work_branch(clone_env)
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "feat/work-in-progress"
+  assert _served_sha(platform) == current
+  assert _git(platform, "rev-parse", "main").stdout.strip() == current
+
+
+def test_starting_an_update_on_an_unborn_work_branch_refuses(clone_env):
+  """An orphan branch has no commit, so ``rev-parse --abbrev-ref HEAD`` prints
+  ``HEAD`` for it just as for a detached checkout. It is still a work branch."""
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--orphan", "feat/fresh-start")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "symbolic-ref", "HEAD").stdout.strip() == "refs/heads/feat/fresh-start"
+  assert _git(platform, "rev-parse", "main").stdout.strip() == current
+
+
+def test_a_prepared_image_update_is_not_dispatched_from_a_work_branch(clone_env):
+  """Prepared on main, then a work branch at the same commit is checked out:
+  the replacement is refused before it is bound or published, and Finish says
+  why, with the prepared update left as it was."""
+  origin, platform = clone_env
+  record = _prepare_package_update(platform, origin)
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+  published = []
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.prepared_update_preview(platform)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_source_off_main"):
+    pu.bind_update_operation(
+      record["target"], {"controller": "host", "id": "f" * 32}, repo=platform,
+      publish=lambda: published.append(True),
+    )
+
+  assert published == []
+  assert pu.read_prepared_update() == record
+
+  _git(platform, "checkout", "-q", "main")
+  assert pu.prepared_update_preview(platform)["operation"] == "finish"
+
+
+def test_a_work_branch_does_not_block_review_when_nothing_is_offered(clone_env):
+  _origin, platform = clone_env
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "-b", "feat/work-in-progress")
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["actionable"] is False
+
+
+def test_a_detached_checkout_can_still_review_an_update(clone_env):
+  """The updater reattaches a detached HEAD to main itself."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+
+  preview = pu.platform_update_preview(platform)
+
+  assert preview["available"] is True and preview["actionable"] is True
+
+
+def test_a_detached_checkout_refuses_while_main_is_held_by_another_worktree(clone_env):
+  """Git refuses to reattach main here while another worktree has it, even
+  one whose folder is gone but not yet pruned: refuse before anything moves."""
+  origin, platform = clone_env
+  current = _served_sha(platform)
+  target = _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / "main-elsewhere"
+  _git(platform, "worktree", "add", "-q", str(elsewhere), "main")
+
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
+    pu.prepare_reviewed_update(
+      plan_id=pu._update_plan_id(current, target),
+      current_sha=current, target_sha=target, repo=platform,
+    )
+  assert pu.read_prepared_update() is None
+  assert _git(platform, "rev-parse", "HEAD").stdout.strip() == current
+
+  shutil.rmtree(elsewhere)
+  with pytest.raises(pu.PlatformUpdateError, match="platform_main_held_elsewhere"):
+    pu.platform_update_preview(platform)
+
+  _git(platform, "worktree", "prune")
+  assert pu.platform_update_preview(platform)["actionable"] is True
+
+
+def test_a_worktree_path_that_is_not_text_does_not_block_a_detached_update(clone_env):
+  """Worktree paths are raw bytes: an unrelated worktree in a folder whose name
+  is not valid UTF-8 must neither break the check nor count as holding main."""
+  origin, platform = clone_env
+  _advance_origin(origin, edits={"backend/app/foo.py": "VALUE = 'new'\n"})
+  _git(platform, "fetch", "origin")
+  _git(platform, "checkout", "-q", "--detach")
+  elsewhere = platform.parent / os.fsdecode(b"not-text-\xff")
+  _git(platform, "worktree", "add", "-q", "--detach", str(elsewhere))
+
+  assert pu.platform_update_preview(platform)["actionable"] is True
+
+
+def test_the_work_branch_refusal_tells_the_owner_how_to_recover():
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_source_off_main"))
+
+  assert detail["code"] == "platform_source_off_main"
+  assert "main" in detail["message"] and "kept" in detail["message"]
+
+
+def test_the_held_main_refusal_does_not_tell_the_owner_to_switch_the_source():
+  """A detached served checkout must stay detached: the updater reattaches it
+  and keeps its commits, while a hand-made switch would leave them on no
+  branch. The fix is to free main in the other working copy."""
+  from app.routes.platform import _plan_error_detail
+
+  detail = _plan_error_detail(pu.PlatformUpdateError("platform_main_held_elsewhere"))
+
+  assert detail["code"] == "platform_main_held_elsewhere"
+  assert detail["message"] == pu.MAIN_HELD_ELSEWHERE_MESSAGE
+  assert "free main" in detail["message"] and "switch" not in detail["message"]

@@ -118,3 +118,17 @@ test('an ignored click says why and which button to tap again; a counted one say
   assert.equal(again.guard().early, null)
   again.hook.unmount()
 })
+
+test('a press begun on a card that is then replaced by a new one never answers the new one', () => {
+  // An ask for a fresh value whose snapshot changed is a new form
+  // (requestFormKey), so the refreshed card wears a new guard, even when it
+  // is the same size and its Save sits under the same pointer.
+  const old = guardShownAt()
+  const awake = old.shown + 1_100
+  old.guard().cardProps.onPointerDownCapture(press(awake))
+  old.hook.unmount()
+  now = awake + 20
+  const fresh = renderHook(() => useKeyAnswerGuard({ enabled: true }))
+  assert.equal(fresh.result.current.counts(click(awake + 60)), false)
+  fresh.unmount()
+})

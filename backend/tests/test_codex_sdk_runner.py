@@ -1351,9 +1351,12 @@ def test_legacy_active_goal_is_retired_before_resume(monkeypatch):
     async def __aexit__(self, _exc_type, _exc, _tb):
       return None
 
-    async def thread_resume(self, thread_id, **_kwargs):
+    async def thread_resume(self, thread_id, **kwargs):
       assert self._client.clear_calls == [thread_id]
       assert self._client.register_calls == []
+      # Möbius uses only the resumed handle, so it never asks Codex to
+      # serialize the thread's past turns.
+      assert kwargs["include_turns"] is False
       return thread
 
   monkeypatch.setattr(

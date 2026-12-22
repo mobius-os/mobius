@@ -323,6 +323,16 @@ def test_check_only_park_does_not_invent_a_provider_reset(reason):
   assert "resets_at" not in pause
 
 
+def test_park_note_records_when_the_wait_began():
+  # The card's retry bar starts at the park, not at the reply's admission:
+  # a long reply followed by a short wait must not open the bar nearly full.
+  before = datetime.now(UTC)
+  pause = chat_mod._park_event("waiting", NOW, "usage_limit")["pause"]
+  parked_at = datetime.fromisoformat(pause["parked_at"])
+  assert parked_at.tzinfo is not None
+  assert before <= parked_at <= datetime.now(UTC)
+
+
 def test_unknown_limit_reset_stays_unknown_with_fallback_retry():
   sink = _Sink()
   kwargs = chat_mod._park_exit(sink, {"api_error_status": 429}, None)
@@ -2944,7 +2954,8 @@ def test_post_promote_process_death_recovers_as_manual_resume_boundary():
   state = _chat_row(cid)
   assert state["running_status"] is None
   assert state["pending"] == []
-  assert _run_row(park_token)["status"] == "completed"
+  # No turn ended at this promotion: the parked run it replaced is superseded.
+  assert _run_row(park_token)["status"] == "interrupted"
   assert _run_row(promoted_token)["status"] == "interrupted"
   tail_blocks = state["messages"][-1].get("blocks") or []
   assert any(block.get("resumable") for block in tail_blocks)

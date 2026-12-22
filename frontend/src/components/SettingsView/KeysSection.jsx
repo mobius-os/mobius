@@ -6,17 +6,19 @@ import { useEffect, useId, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Alert } from '@openai/apps-sdk-ui/components/Alert'
 import {
-  ChevronDown, EditPencil, Eye, EyeOff, Globe, Key, Lock, Plus, ShieldLock, Sparkles, Trash, X,
+  ChevronDown, EditPencil, Eye, EyeOff, Globe, Key, Lock, Mail, Plus, ShieldLock, Sparkles, Trash, X,
 } from '@openai/apps-sdk-ui/components/Icon'
 import { Switch } from '@openai/apps-sdk-ui/components/Switch'
+import '../ui/Switch.css'
 import { api, isSharedBrowserAuth, jsonOrThrow } from '../../api/client.js'
 import {
   BEARER, relativeTime, savedByApp, replaceWarning, siteLine, sentToLine, usedByLine, lastUseByCaller, usedByRows, newKeyName, requestFormKey, shownRequests, requestAppName, requestAppPaused, usageWhat,
-  REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState,
+  REQUESTS_SHOWN, VAULT_DOWN, keyParts, partLabel, signInState, deniedGroupNote, deniedRow,
+  forgotWithoutReset, offersSetUp, recoveryRow, resetCodeDigits, resetCodeError,
 } from '../../lib/keysSettingsText.js'
 import { keyFileDropProps } from '../../lib/keyFileDrop.js'
 import KeyRequest from './KeyRequest.jsx'
-import { KEYS_QUERY, useAppNames, useKeyUsage, useKeys } from './keysQueries.js'
+import { KEYS_QUERY, RECOVERY_QUERY, useAppNames, useKeyUsage, useKeys, useVaultRecovery } from './keysQueries.js'
 import './KeysSection.css'
 import { settingsKeyRequests } from '../../lib/keyRequestPlaces.js'
 
@@ -168,6 +170,7 @@ export function RequestChat({ request, onOpenChat }) {
 /** The Keys page: requests waiting here, your keys, and the ones you said no to. */
 export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
   const keysQuery = useKeys()
+  const recoveryQuery = useVaultRecovery({ enabled: Boolean(keysQuery.data?.available) })
   const { names } = useAppNames()
   const queryClient = useQueryClient()
   const [showAll, setShowAll] = useState(false)
@@ -199,6 +202,7 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
                   names={names}
                   lockSet={Boolean(data?.lock?.password_set)}
                   onAnswered={refresh}
+                  onStale={refresh}
                 />
                 <RequestChat request={request} onOpenChat={onOpenChat} />
               </div>
@@ -250,10 +254,17 @@ export function KeysPage({ onOpenKey, onAddKey, onOpenChat }) {
         </Group>
       )}
 
-      {data?.available && data.lock && <VaultPassword lock={data.lock} anyLocked={keys.some(key => key.locked)} onSaved={refresh} />}
+      {data?.available && data.lock && (
+        <VaultPassword
+          lock={data.lock}
+          anyLocked={keys.some(key => key.locked)}
+          recovery={recoveryQuery.data || (recoveryQuery.error ? { available: false, enabled: false, reason: 'unavailable' } : null)}
+          onSaved={refresh}
+        />
+      )}
 
       {data?.available && denied.length > 0 && (
-        <Group title="You said no" desc="These can't ask for the key again until you let them.">
+        <Group title="You said no" desc={deniedGroupNote(denied)}>
           <div className="settings-list">
             {denied.map(request => (
               <DeniedRequest key={request.id} request={request} names={names} onAnswered={refresh} />
@@ -277,14 +288,15 @@ function DeniedRequest({ request, names, onAnswered }) {
     }
   }
   const who = requestAppName(request, names)
+  const row = deniedRow(request)
   return (
     <div className="settings-item">
       <span className="settings-item__body">
         <span className="settings-item__title">{who}</span>
-        <span className="settings-item__sub settings-item__sub--wrap">Asked to use {request.key}</span>
+        <span className="settings-item__sub settings-item__sub--wrap">{row.line}</span>
       </span>
       <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={forget} disabled={busy}>
-        Let it ask again
+        {row.action}
       </button>
     </div>
   )
@@ -937,27 +949,40 @@ function PasswordInput({ id, value, onChange, label, autoFocus, autoComplete = '
 }
 
 /**
- * The Keys page's vault password row: set it once, change it with the
- * current one. Without the current one it can be replaced only while no key
- * is locked (the vault refuses otherwise), which is how a forgotten password
- * is reset after deleting the locked keys.
+ * The Keys page's vault password row: set it once, then change it with the
+ * current one (the same lock, so locked keys and email reset carry on).
+ * Without the current one the owner may explicitly replace the lock, only
+ * while no key is locked (the vault refuses otherwise). Email reset is
+ * always on where this Möbius can keep it: the server sets it up with
+ * whichever password is saved here, so there is nothing to choose. A
+ * forgotten password is reset from the Keys gate by a code mobius.you emails.
  */
-function VaultPassword({ lock, anyLocked, onSaved }) {
-  const [open, setOpen] = useState(false)
+export function VaultPassword({ lock, anyLocked, recovery, onSaved, initialMode = null }) {
+  const queryClient = useQueryClient()
+  // null, or the open form: 'set' (the first password), 'change' or 'replace'.
+  const [mode, setMode] = useState(initialMode)
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [again, setAgain] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const needsCurrent = lock.password_set && anyLocked
+  const replacing = mode === 'replace'
   const short = next.length > 0 && next.length < lock.min_password
   const mismatch = again.length > 0 && again !== next
+  // The saved password sets email reset up wherever this Möbius can keep it.
+  const resettable = Boolean(recovery?.enabled || recovery?.available)
 
   function close() {
-    setOpen(false)
+    setMode(null)
     setCurrent('')
     setNext('')
     setAgain('')
+    setError('')
+  }
+
+  function switchTo(nextMode) {
+    setMode(nextMode)
+    setCurrent('')
     setError('')
   }
 
@@ -966,9 +991,13 @@ function VaultPassword({ lock, anyLocked, onSaved }) {
     setBusy(true)
     setError('')
     try {
-      await jsonOrThrow(await api.keys.setPassword({
-        password: next, ...(lock.password_set && current ? { current_password: current } : {}),
-      }), 'Vault password')
+      const body = mode === 'change' ? { password: next, current_password: current }
+        : replacing ? { password: next, replace: true }
+          : { password: next }
+      await jsonOrThrow(await api.keys.setPassword(body), 'Vault password')
+      // The server sets email reset up with the new password; the status
+      // read waits for it.
+      queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
       close()
       onSaved()
     } catch (err) {
@@ -991,22 +1020,33 @@ function VaultPassword({ lock, anyLocked, onSaved }) {
                 : 'Set one and every new key starts locked.'}
             </span>
           </span>
-          {!open && (
-            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setOpen(true)}>
+          {!mode && (
+            <button
+              type="button"
+              className="settings__btn settings__btn--outline settings__btn--sm"
+              onClick={() => setMode(lock.password_set ? 'change' : 'set')}
+            >
               {lock.password_set ? 'Change' : 'Set password'}
             </button>
           )}
         </div>
-        {open && (
+        {mode && (
           <form className="settings-item-panel settings-keys-form" onSubmit={submit} autoComplete="off">
-            {lock.password_set && (
+            {replacing && (
+              <p className="settings-field__hint settings-field__hint--error" role="note">
+                A new lock replaces this one, without your current password. No key is locked now, so none is lost.
+              </p>
+            )}
+            {mode === 'change' && (
               <PasswordInput value={current} onChange={setCurrent} label="Current password" autoFocus />
             )}
-            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus={!lock.password_set} />
+            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus={mode !== 'change'} />
             <PasswordInput value={again} onChange={setAgain} label="New password again" autoComplete="new-password" />
             <p className="settings-field__hint" role="note">
               At least {lock.min_password} characters; a few unrelated words work well.
-              If you forget it, locked keys can't be opened again: you'd delete them and add them anew.
+              {resettable
+                ? ' If you forget it, a code emailed to you sets a new one.'
+                : ' If you forget it, locked keys can’t be opened again: you’d delete them and add them anew.'}
             </p>
             {short && <p className="settings-field__hint settings-field__hint--error">Use at least {lock.min_password} characters.</p>}
             {mismatch && <p className="settings-field__hint settings-field__hint--error">The two passwords don't match.</p>}
@@ -1014,17 +1054,101 @@ function VaultPassword({ lock, anyLocked, onSaved }) {
             <div className="settings-actions">
               <button
                 type="submit"
-                className="settings__btn settings__btn--sm"
-                disabled={busy || short || !next || again !== next || (needsCurrent && !current)}
+                className={`settings__btn settings__btn--sm${replacing ? ' settings__btn--danger' : ''}`}
+                disabled={busy || short || !next || again !== next || (mode === 'change' && !current)}
               >
-                {busy ? 'Saving…' : 'Save password'}
+                {busy ? 'Saving…' : replacing ? 'Replace the lock' : 'Save password'}
               </button>
               <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={close} disabled={busy}>Cancel</button>
+              {mode === 'change' && !anyLocked && (
+                <button type="button" className="settings-link" onClick={() => switchTo('replace')} disabled={busy}>
+                  Forgot it? Replace the lock
+                </button>
+              )}
+              {replacing && (
+                <button type="button" className="settings-link" onClick={() => switchTo('change')} disabled={busy}>
+                  I know the current password
+                </button>
+              )}
             </div>
           </form>
         )}
+        {lock.password_set && <EmailResetRow recovery={recovery} />}
       </div>
     </Group>
+  )
+}
+
+/**
+ * The Keys page's Email reset row. Email reset is always on where this
+ * Möbius can keep it, so there is no Turn off: the row says it is on, or
+ * offers Set up now when the account was out of reach the last time the
+ * vault password set it up. On means the vault keeps one share of a
+ * recovery key and the owner's mobius.you account the other.
+ */
+export function EmailResetRow({ recovery, initialOpen = false }) {
+  const queryClient = useQueryClient()
+  const [settingUp, setSettingUp] = useState(initialOpen)
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const passwordId = useId()
+  const { title, sub } = recoveryRow(recovery)
+
+  function close() {
+    setSettingUp(false)
+    setPassword('')
+    setError('')
+  }
+
+  async function submit(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const answer = await jsonOrThrow(await api.keys.turnOnRecovery(password), 'Email reset')
+      queryClient.setQueryData(RECOVERY_QUERY, answer)
+      close()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <div className="settings-item">
+        <span className="settings-item__icon" aria-hidden="true"><Mail {...ICON} /></span>
+        <span className="settings-item__body">
+          <span className="settings-item__title">{title}</span>
+          <span className="settings-item__sub settings-item__sub--wrap">{sub}</span>
+        </span>
+        {!settingUp && offersSetUp(recovery) && (
+          <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={() => setSettingUp(true)}>
+            Set up now
+          </button>
+        )}
+      </div>
+      {settingUp && (
+        <form className="settings-item-panel settings-keys-form" onSubmit={submit} autoComplete="off">
+          <label className="settings-field" htmlFor={passwordId}>
+            <span className="settings-field__label">Vault password</span>
+            <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" autoFocus />
+            <span className="settings-field__hint">
+              Your Möbius account keeps half of a reset key; this Möbius keeps the other half. Neither opens a locked key alone.
+            </span>
+          </label>
+          {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+          <div className="settings-actions">
+            <button type="submit" className="settings__btn settings__btn--sm" disabled={busy || !password}>
+              {busy ? 'Checking…' : 'Set up email reset'}
+            </button>
+            <button type="button" className="settings__btn settings__btn--outline settings__btn--sm" onClick={close} disabled={busy}>Cancel</button>
+          </div>
+        </form>
+      )}
+    </>
   )
 }
 
@@ -1167,13 +1291,17 @@ export function closeKeysPages() {
  */
 export function KeysGate({ children }) {
   const keysQuery = useKeys()
+  const queryClient = useQueryClient()
   const [, setOpenedAt] = useState(0)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [forgot, setForgot] = useState(false)
   const passwordId = useId()
   const gated = Boolean(keysQuery.data?.lock?.password_set)
   const open = keysPagesOpen(keysQuery.data)
+  const recoveryQuery = useVaultRecovery({ enabled: gated && !open && !isSharedBrowserAuth() })
+  const recovery = recoveryQuery.data || (recoveryQuery.error ? { available: false, enabled: false, reason: 'unavailable' } : null)
 
   useEffect(() => {
     if (!gated || !open) return undefined
@@ -1185,20 +1313,54 @@ export function KeysGate({ children }) {
   if (isSharedBrowserAuth() || open) return children
   if (keysQuery.isPending) return null
 
+  function openKeys() {
+    keysOpenUntil = Date.now() + KEYS_OPEN_MS
+    setPassword('')
+    setForgot(false)
+    setOpenedAt(Date.now())
+    // The password may just have set email reset up.
+    queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
+  }
+
   async function submit(event) {
     event.preventDefault()
     setBusy(true)
     setError('')
     try {
       await jsonOrThrow(await api.keys.checkPassword(password), 'Vault password')
-      keysOpenUntil = Date.now() + KEYS_OPEN_MS
-      setPassword('')
-      setOpenedAt(Date.now())
+      openKeys()
     } catch (err) {
       setError(err.message)
     } finally {
       setBusy(false)
     }
+  }
+
+  if (forgot && !recovery?.enabled) {
+    return (
+      <NoEmailReset
+        recovery={recovery}
+        onBack={() => setForgot(false)}
+        onRetry={() => recoveryQuery.refetch()}
+        checking={recoveryQuery.isFetching}
+      />
+    )
+  }
+
+  if (forgot) {
+    return (
+      <ForgotPassword
+        recovery={recovery}
+        minPassword={keysQuery.data?.lock?.min_password || 10}
+        onCancel={() => setForgot(false)}
+        onDone={() => {
+          // Proven by the emailed code and the new password just typed.
+          openKeys()
+          queryClient.invalidateQueries({ queryKey: KEYS_QUERY })
+          queryClient.invalidateQueries({ queryKey: RECOVERY_QUERY })
+        }}
+      />
+    )
   }
 
   return (
@@ -1212,10 +1374,205 @@ export function KeysGate({ children }) {
           <PasswordInput id={passwordId} value={password} onChange={setPassword} label="Vault password" autoFocus />
         </label>
         {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
-        <div className="settings-actions">
+        <div className="settings-actions settings-keys-gate__actions">
           <button type="submit" className="settings__btn" disabled={busy || !password}>
             {busy ? 'Checking…' : 'Open Keys'}
           </button>
+          <button type="button" className="settings-link" onClick={() => { setError(''); setForgot(true) }}>
+            Forgot your password?
+          </button>
+        </div>
+      </div>
+    </form>
+  )
+}
+
+/**
+ * Forgot your password? where no code can be sent: email reset isn't set up
+ * on this vault yet (it sets itself up at the next password), this Möbius
+ * can't keep it, or the account is out of reach for now.
+ */
+export function NoEmailReset({ recovery, onBack, onRetry, checking = false }) {
+  const { lede, sub, retry } = forgotWithoutReset(recovery)
+  return (
+    <div className="settings-keys-page">
+      <div className="settings-card settings-keys-form settings-keys-form--card">
+        <p className="settings-group__desc settings-keys-gate__lede">
+          <Mail {...BUTTON_ICON} /> <span>{lede}</span>
+        </p>
+        <p className="settings-field__hint">{sub}</p>
+        <div className="settings-actions settings-keys-gate__actions">
+          {retry && (
+            <button type="button" className="settings__btn" onClick={onRetry} disabled={checking}>
+              {checking ? 'Checking…' : 'Try again'}
+            </button>
+          )}
+          <button type="button" className={`settings__btn${retry ? ' settings__btn--outline' : ''}`} onClick={onBack}>
+            Back
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Forgot your password? Three steps: a code mobius.you emails, that code
+ * (checked by the account without spending it, so a typo is caught before
+ * anything else is asked), then the new password typed twice. The vault sets
+ * it with the share the code releases, so every locked key stays locked and
+ * opens with the new one. Agents never reach it: the routes answer only the
+ * owner's own session.
+ */
+export function ForgotPassword({
+  recovery, minPassword, onCancel, onDone, initialSent = null, initialChecked = null, initialDone = null,
+}) {
+  const [sent, setSent] = useState(initialSent)
+  // The account's answer to the code: the password step shows once it is in.
+  const [checked, setChecked] = useState(initialChecked)
+  const [done, setDone] = useState(initialDone)
+  const [code, setCode] = useState('')
+  const [next, setNext] = useState('')
+  const [again, setAgain] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const codeId = useId()
+  const hint = sent?.email_hint || recovery?.email_hint || 'your Möbius account’s email'
+  const digits = resetCodeDigits(code)
+  const codeReady = /^[0-9]{8}$/.test(digits)
+  const short = next.length > 0 && next.length < minPassword
+  const mismatch = again.length > 0 && again !== next
+
+  async function run(step) {
+    setBusy(true)
+    setError('')
+    try {
+      await step()
+    } catch (err) {
+      setError(resetCodeError(err))
+      if (err.code === 'too_many_attempts') setCode('')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const sendCode = () => run(async () => {
+    setSent(await jsonOrThrow(await api.keys.sendResetCode(), 'Reset code'))
+    setChecked(null)
+    setCode('')
+  })
+
+  const checkCode = () => run(async () => {
+    setChecked(await jsonOrThrow(await api.keys.checkResetCode(digits), 'Reset code'))
+  })
+
+  const reset = () => run(async () => {
+    try {
+      const answer = await jsonOrThrow(await api.keys.resetPassword(digits, next), 'Reset password')
+      setNext('')
+      setAgain('')
+      if (answer.recovery_enabled) onDone()
+      else setDone(answer)
+    } catch (err) {
+      // The code ran out meanwhile: back to it, keeping what was typed.
+      if (err.code === 'wrong_code' || err.code === 'too_many_attempts') setChecked(null)
+      throw err
+    }
+  })
+
+  function submit(event) {
+    event.preventDefault()
+    if (!sent) return sendCode()
+    if (!checked) return checkCode()
+    return reset()
+  }
+
+  if (done) {
+    return (
+      <div className="settings-keys-page">
+        <div className="settings-card settings-keys-form settings-keys-form--card">
+          <p className="settings-group__desc settings-keys-gate__lede">
+            <ShieldLock {...BUTTON_ICON} /> Your vault password is reset, and your locked keys open with the new one.
+          </p>
+          <p className="settings-field__hint">
+            Email reset isn’t set up again yet. It sets itself up the next time you open Keys with your password.
+          </p>
+          <div className="settings-actions">
+            <button type="button" className="settings__btn" onClick={onDone}>Open Keys</button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  const minutes = Math.round((sent?.expires_in || 900) / 60)
+  let lede = `We'll email a code to ${hint}. With it you set a new vault password; your locked keys stay locked and open with the new one.`
+  if (checked) {
+    lede = checked.checked === false
+      ? 'Now choose a new vault password. Your locked keys stay locked and open with it.'
+      : 'Code accepted. Choose a new vault password; your locked keys stay locked and open with it.'
+  } else if (sent) {
+    lede = sent.delayed
+      ? `Your code is on its way to ${hint}, but the email is taking longer than usual. It works for ${minutes} minutes from when you asked; if it doesn't arrive, ask for a new one.`
+      : `We sent an 8-digit code to ${hint}. It works for ${minutes} minutes.`
+  }
+
+  return (
+    <form className="settings-keys-page" onSubmit={submit} autoComplete="off">
+      <div className="settings-card settings-keys-form settings-keys-form--card">
+        <p className="settings-group__desc settings-keys-gate__lede">
+          {checked ? <ShieldLock {...BUTTON_ICON} /> : <Mail {...BUTTON_ICON} />}
+          <span>{lede}</span>
+        </p>
+        {sent && !checked && (
+          <label className="settings-field" htmlFor={codeId}>
+            <span className="settings-field__label">Code from the email</span>
+            <input
+              id={codeId}
+              className="settings-input settings-keys-code"
+              value={code}
+              onChange={e => setCode(e.target.value)}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={12}
+              placeholder="1234 5678"
+              spellCheck={false}
+              autoFocus
+            />
+          </label>
+        )}
+        {checked && (
+          <>
+            <PasswordInput value={next} onChange={setNext} label="New password" autoComplete="new-password" autoFocus />
+            <PasswordInput value={again} onChange={setAgain} label="New password again" autoComplete="new-password" />
+            <p className="settings-field__hint" role="note">At least {minPassword} characters; a few unrelated words work well.</p>
+            {short && <p className="settings-field__hint settings-field__hint--error">Use at least {minPassword} characters.</p>}
+            {mismatch && <p className="settings-field__hint settings-field__hint--error">The two passwords don't match.</p>}
+          </>
+        )}
+        {error && <p className="settings-message settings-message--error" role="alert">{error}</p>}
+        <div className="settings-actions settings-keys-gate__actions">
+          {!sent && (
+            <button type="submit" className="settings__btn" disabled={busy}>
+              {busy ? 'Sending…' : 'Send code'}
+            </button>
+          )}
+          {sent && !checked && (
+            <>
+              <button type="submit" className="settings__btn" disabled={busy || !codeReady}>
+                {busy ? 'Checking…' : 'Continue'}
+              </button>
+              <button type="button" className="settings__btn settings__btn--outline" onClick={sendCode} disabled={busy}>
+                Send a new code
+              </button>
+            </>
+          )}
+          {checked && (
+            <button type="submit" className="settings__btn" disabled={busy || short || !next || again !== next}>
+              {busy ? 'Resetting…' : 'Reset password'}
+            </button>
+          )}
+          <button type="button" className="settings-link" onClick={onCancel} disabled={busy}>Back</button>
         </div>
       </div>
     </form>

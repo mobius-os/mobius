@@ -31,7 +31,9 @@ from app.deps import (
   get_principal,
   reject_cross_site,
 )
+from app.federation_transport import pin_request
 from app.generated_files import chat_folder
+from app.net_utils import pinned_client
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent-gateway", tags=["agent-gateway"])
@@ -76,21 +78,28 @@ async def _relay(
   path: str,
   removed: list[str],
 ):
-  client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=20))
+  timeout = httpx.Timeout(600, connect=20)
+  if upstream.pinned:
+    # A guest's relay: the address checked in ``agent_gateway._guest_relay``,
+    # with no ambient proxy, redirect or cookie.
+    client = pinned_client(timeout=timeout, trust_env=False)
+  else:
+    client = httpx.AsyncClient(timeout=timeout)
+  request = client.build_request(
+    "POST", upstream.url, headers=upstream.headers, content=body
+  )
+  if upstream.host_header and upstream.sni_hostname:
+    pin_request(request, upstream.host_header, upstream.sni_hostname)
   try:
-    reply = await client.send(
-      client.build_request(
-        "POST", upstream.url, headers=upstream.headers, content=body
-      ),
-      stream=True,
-    )
+    reply = await client.send(request, stream=True)
   except httpx.HTTPError as exc:
     await client.aclose()
-    return _error(
-      agent_gateway.GatewayError(
-        502, f"The AI provider is unreachable ({type(exc).__name__})."
-      )
+    message = (
+      agent_gateway.RELAY_UNREACHABLE
+      if upstream.pinned
+      else f"The AI provider is unreachable ({type(exc).__name__})."
     )
+    return _error(agent_gateway.GatewayError(502, message))
   log.info(
     "agent gateway app=%s provider=%s path=%s status=%s removed_tools=%s",
     key.app_id,

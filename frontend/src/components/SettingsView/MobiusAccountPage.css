@@ -18,14 +18,16 @@
   text-decoration: none;
   white-space: nowrap;
 }
-.mobius-account a.settings__btn:not(.settings__btn--outline):not(.settings__btn--danger) { color: var(--accent-fg); }
+.mobius-account a.settings__btn:not(.settings__btn--outline):not(.settings__btn--danger) { color: var(--text); }
 .mobius-account__btn svg { flex: none; }
 
 .mobius-account__text-btn {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
   font: inherit;
   cursor: pointer;
 }
@@ -84,7 +86,7 @@
   color: var(--muted);
   font-size: 14px;
 }
-.mobius-account__field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mobius-account__field:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .mobius-account__field.is-invalid { border-color: color-mix(in srgb, var(--danger) 60%, var(--border)); }
 .mobius-account__field input,
 .mobius-account__input {
@@ -107,7 +109,7 @@
   background: var(--bg, var(--surface));
   font-size: 14px;
 }
-.mobius-account__input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+.mobius-account__input:focus { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 
 .mobius-account__hint {
   margin: 6px 0 0;
@@ -140,14 +142,12 @@
   background: rgb(0 0 0 / 45%);
 }
 .mobius-account__dialog {
+  --own-dialog-radius: 14px;
+  --own-dialog-shadow: 0 18px 48px rgb(0 0 0 / 22%);
   box-sizing: border-box;
   width: min(420px, 100%);
   padding: 20px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--surface);
   color: var(--text);
-  box-shadow: 0 18px 48px rgb(0 0 0 / 22%);
 }
 .mobius-account__dialog-head {
   display: flex;
@@ -175,41 +175,70 @@
 .mobius-account__rates-unit { margin: 12px 0 0; font-size: 12px; }
 
 /* ── Deployments ─────────────────────────────────────────────────────── */
-.mobius-account__deploy-mark { background: var(--surface-2); padding: 6px; }
+.mobius-account__deploy-mark { background: var(--surface-2); padding: var(--m-space-2, 8px); }
 .mobius-account__deploy-mark img { object-fit: contain; }
-.mobius-account__here { color: var(--accent-text, var(--accent)); font-weight: 500; }
-.mobius-account__live { display: inline-flex; align-items: center; gap: 6px; }
-.mobius-account__deploy-panel { display: grid; gap: 14px; padding-left: 62px; }
-.mobius-account__deploy-panel > .settings-item-panel__text { margin: 0; }
+.mobius-account__here { color: var(--muted); font-weight: var(--m-weight-regular, 400); }
+.mobius-account__live { display: inline-flex; align-items: center; gap: var(--m-space-2, 8px); }
+.mobius-account__deployment .settings-item { align-items: flex-start; }
+.mobius-account__deployment .settings-item__body { min-width: 0; }
+.mobius-account__deployment .settings-item__title { overflow-wrap: anywhere; }
+.mobius-account__deploy-panel { display: grid; gap: var(--m-space-4, 16px); padding: 0 var(--m-space-4, 16px) var(--m-space-4, 16px); }
+.mobius-account__deploy-panel > .settings-item-panel__text { margin: 0; color: var(--muted); }
+/* Developer instances only: the mobius.you each deployment was created on. Staging
+   uses the shell's STAGING amber as an outline with no tint, which keeps the 12 px
+   label above 4.5:1 in the light theme; production stays quiet. The border keeps
+   the tag outlined in forced-colors mode, and the word itself carries the meaning. */
+.mobius-account__env { border: 1px solid color-mix(in srgb, var(--muted) 45%, transparent); background: transparent; color: var(--muted); }
+.mobius-account__env--staging {
+  border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 55%, transparent);
+  color: var(--warning-text, color-mix(in srgb, var(--warning) 70%, var(--text)));
+}
 .mobius-account__danger-text { color: var(--danger-text, var(--danger)) !important; }
-.mobius-account__metrics { display: grid; gap: 10px; }
-.mobius-account__runtime {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  color: var(--muted);
-  font-size: 12px;
-}
-.mobius-account__meters {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px 18px;
-}
+.mobius-account__metrics { display: grid; gap: var(--m-space-4, 16px); min-width: 0; }
+.mobius-account__runtime { display: flex; flex-wrap: wrap; gap: var(--m-space-2, 8px) var(--m-space-3, 12px); margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: var(--m-text-secondary, 12px); }
+.mobius-account__meters { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--m-space-3, 12px); min-width: 0; }
+.mobius-account__meters h3 { margin: 0; color: var(--text); font-size: var(--m-text-body, 14px); font-weight: var(--m-weight-semibold, 600); }
+.mobius-account__deployment .settings-meter__label { gap: var(--m-space-2, 8px); align-items: baseline; }
+.mobius-account__deployment .settings-meter__value { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.mobius-account__deployment .settings-meter__track { height: var(--m-space-1, 4px); }
 .mobius-account__meter-limit { color: var(--muted); }
-.mobius-account__cost { display: grid; gap: 4px; }
-.mobius-account__cost .settings-item-panel__text { margin: 0; font-size: 12px; }
-.mobius-account__resources {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.45;
+.mobius-account__cost { display: grid; gap: var(--m-space-1, 4px); color: var(--muted); font-variant-numeric: tabular-nums; }
+.mobius-account__cost-heading, .mobius-account__cost .settings-item-panel__text { margin: 0; font-size: var(--m-text-secondary, 12px); }
+.mobius-account__resources { display: grid; gap: var(--m-space-2, 8px); color: var(--muted); font-size: var(--m-text-row, 13px); }
+.mobius-account__resources strong { color: var(--text); font-weight: var(--m-weight-medium, 500); }
+.mobius-account__resources ul { display: flex; flex-wrap: wrap; gap: var(--m-space-2, 8px); margin: 0; padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+.mobius-account__resources li { padding: var(--m-space-2, 8px); border-radius: var(--m-radius-control, 8px); background: var(--surface-2); }
+.mobius-account__deploy-actions { display: flex; flex-wrap: wrap; gap: var(--m-space-2, 8px); }
+.mobius-account__deploy-actions > .mobius-account__btn { flex: 1 1 auto; justify-content: center; min-height: var(--m-control-lg, 44px); }
+.mobius-account__more { display: flex; align-items: center; justify-content: center; gap: var(--m-space-2, 8px); flex: 0 0 auto; font: inherit; font-size: 14px; font-weight: 500; box-sizing: border-box; min-width: var(--m-control-lg, 44px); padding-inline: 12px; white-space: nowrap; min-height: var(--m-control-lg, 44px); border: 1px solid var(--border); border-radius: var(--m-radius-control, 8px); background: transparent; color: var(--text); cursor: pointer; }
+.mobius-account__more:focus-visible, .mobius-account__menu-row:focus-visible, .mobius-account__menu-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The menu is a native popover: top layer, Escape, light dismiss and focus return come with it.
+   Desktop anchors it under its own More button; a phone gets the Update schedule bottom sheet. */
+.mobius-account__deployment-menu-items { box-sizing: border-box; margin: 0; min-width: 220px; width: max-content; max-width: calc(100vw - var(--m-space-6, 24px)); padding: var(--m-space-2, 8px); border: 1px solid var(--border); border-radius: var(--m-radius-card, 12px); background: var(--bg); color: var(--text); overflow: auto; overscroll-behavior: contain; }
+.mobius-account__deployment-menu-items:popover-open { display: grid; gap: var(--m-space-1, 4px); }
+.mobius-account__deployment-menu-items::backdrop { background: transparent; }
+@supports (position-area: bottom) {
+  .mobius-account__deployment-menu-items { inset: auto; position-area: bottom span-left; margin-top: 6px; margin-bottom: 6px; position-try-fallbacks: flip-block; }
 }
-.mobius-account__resources strong { color: var(--text); font-weight: 500; }
+.mobius-account__menu-handle { display: none; }
+.mobius-account__menu-row { display: flex; align-items: center; justify-content: flex-start; gap: var(--m-space-3, 12px); box-sizing: border-box; width: 100%; min-height: var(--m-control-lg, 44px); padding: 0 var(--m-space-3, 12px); border: 0; border-radius: var(--m-radius-control, 8px); background: transparent; color: var(--text); font: inherit; font-size: 14px; font-weight: 500; text-align: left; text-decoration: none; cursor: pointer; }
+.mobius-account__menu-row svg { flex: none; }
+.mobius-account__menu-row .mobius-account__out { margin-left: auto; color: var(--muted); }
+.mobius-account__menu-row--danger { color: var(--danger-text, var(--danger)); }
+.mobius-account__menu-row:disabled { opacity: 0.6; cursor: default; }
+@media (hover: hover) and (pointer: fine) { .mobius-account__menu-row:not(:disabled):hover { background: var(--surface-2); } }
+@media (max-width: 520px) {
+  .mobius-account__deployment-menu-items::backdrop { background: color-mix(in srgb, var(--bg) 60%, transparent); }
+  .mobius-account__deployment-menu-items { inset: auto 0 0 0; position-area: none; width: auto; min-width: 0; max-width: none; max-height: calc(100dvh - var(--m-space-6, 24px) - env(safe-area-inset-top, 0px)); margin: 0; padding: 0 max(var(--m-space-4, 16px), env(safe-area-inset-right, 0px)) max(var(--m-space-6, 24px), env(safe-area-inset-bottom, 0px)) max(var(--m-space-4, 16px), env(safe-area-inset-left, 0px)); border-width: 1px 0 0; border-radius: var(--m-radius-sheet, 16px) var(--m-radius-sheet, 16px) 0 0; }
+  .mobius-account__menu-handle { display: block; width: 100%; min-height: var(--m-control-lg, 44px); padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+  .mobius-account__menu-handle span { display: block; width: var(--m-space-8, 32px); height: var(--m-space-1, 4px); margin: auto; border-radius: var(--m-radius-pill, 999px); background: currentColor; }
+}
+@media (max-width: 520px) and (prefers-reduced-motion: no-preference) {
+  .mobius-account__deployment-menu-items { transition: translate 0.2s ease-out, overlay 0.2s allow-discrete, display 0.2s allow-discrete; }
+  .mobius-account__deployment-menu-items:not(:popover-open) { translate: 0 100%; }
+  @starting-style { .mobius-account__deployment-menu-items:popover-open { translate: 0 100%; } }
+}
+.mobius-account__deployment-danger { border-top: 1px solid var(--border); padding-top: var(--m-space-2, 8px); }
 .mobius-account__rename { display: grid; gap: 10px; max-width: 420px; }
 .mobius-account__handoff {
   display: flex;
@@ -234,14 +263,17 @@
 @keyframes mobius-account-pulse { 50% { opacity: 0.55; } }
 
 @container settings (max-width: 400px) {
-  .mobius-account__deploy-panel { padding-left: 14px; }
-  .mobius-account__meters { grid-template-columns: minmax(0, 1fr); }
+  /* A tagged card puts its tags on a second line under the name, so the name keeps its width. */
+  .mobius-account__row--tagged { flex-wrap: wrap; }
+  .mobius-account__row--tagged .settings-item__trail { flex: 1 1 100%; flex-wrap: wrap; margin-left: 46px; }
+  /* The more-actions button lines up with the other full-width buttons. */
+  .mobius-account__more { width: 100%; }
   .mobius-account__claim-row { flex-direction: column; align-items: stretch; }
   .mobius-account__claim-row .mobius-account__field { flex: none; max-width: none; }
   .mobius-account__overlay { align-items: flex-end; padding: 0; }
   .mobius-account__dialog {
     width: 100%;
-    border-radius: 16px 16px 0 0;
+    border-radius: var(--m-radius-sheet, 16px) var(--m-radius-sheet, 16px) 0 0;
     border-bottom: 0;
     padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
   }

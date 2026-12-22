@@ -294,12 +294,14 @@ def _scope_membership(
   """Return scope members; ``limit=None`` is the authorization path."""
   delegation_by_chat: dict[str, models.Delegation] = {}
   if scope.kind == "project":
-    # Members' own chats are private to them: never the owner's agents' peers.
-    from app import project_guest_chats
-    query = project_guest_chats.exclude(db.query(models.Chat.id).filter(
+    # Everyone's agents in the project know of each other and may leave each
+    # other notes, the owner's and every member's alike.
+    # A note is collaboration data, never an order, and its body is all that
+    # crosses: no chat's conversation is shown to another.
+    query = db.query(models.Chat.id).filter(
       models.Chat.project_id == scope.id,
       models.Chat.deleted_at.is_(None),
-    )).order_by(models.Chat.id.asc())
+    ).order_by(models.Chat.id.asc())
     if limit is not None:
       query = query.limit(limit)
     base_ids = [str(value) for (value,) in query.all()]
@@ -346,12 +348,13 @@ _LIVE_RUN_STATUSES = frozenset({
 })
 
 
-def finished_helper_reach(parent_chat_id: str, name: str) -> str:
-  """How to reach a finished helper: only its parent can start its turn."""
+def finished_helper_reach(parent_chat_id: str, name: str | None) -> str:
+  """How to reach a finished helper: only its parent can start its turn.
+  ``name`` is None for a helper whose name the sender may not read."""
+  follow_up = "" if name is None else f" with message_agent(helper={name!r})"
   return (
     f"finished helper: it reads notes only when its parent {parent_chat_id} "
-    f"follows up with message_agent(helper={name!r}); send your note to that "
-    "parent instead"
+    f"follows up{follow_up}; send your note to that parent instead"
   )
 
 
@@ -378,15 +381,116 @@ def _delegation_status(
   }.get(str(run.status), str(run.status))
 
 
+def person_of(db: Session, chat_id: str) -> str:
+  """Whose agent a chat is: ``owner`` or ``member:<id>`` (a member's helper
+  counts as theirs)."""
+  from app import project_guest_chats
+  seen = set()
+  while chat_id and chat_id not in seen:
+    seen.add(chat_id)
+    member = project_guest_chats.member_of(db, chat_id)
+    if member is not None:
+      return f"member:{member.id}"
+    parent = db.query(models.Delegation.parent_chat_id).filter(
+      models.Delegation.child_chat_id == chat_id,
+    ).first()
+    chat_id = str(parent[0]) if parent else ""
+  return "owner"
+
+
+def _delegations_above(
+  db: Session, chat_ids,
+) -> dict[str, models.Delegation]:
+  """Each chat's Delegation chain up to its top-level chat."""
+  found: dict[str, models.Delegation] = {}
+  frontier = set(chat_ids)
+  while frontier:
+    parents = set()
+    for batch in _batches(frontier):
+      for row in db.query(models.Delegation).filter(
+        models.Delegation.child_chat_id.in_(batch),
+      ).all():
+        found.setdefault(str(row.child_chat_id), row)
+        parents.add(str(row.parent_chat_id))
+    frontier = parents - found.keys()
+  return found
+
+
+def _root(chat_id: str, delegation_by_chat: dict[str, models.Delegation]) -> str:
+  """The top-level chat a helper (or the chat itself) belongs to."""
+  seen = set()
+  while chat_id in delegation_by_chat and chat_id not in seen:
+    seen.add(chat_id)
+    chat_id = str(delegation_by_chat[chat_id].parent_chat_id)
+  return chat_id
+
+
+def _hidden_from(
+  db: Session,
+  viewer: str,
+  chat_ids: list[str],
+  delegation_by_chat: dict[str, models.Delegation],
+) -> set[str]:
+  """The chats (and their helpers) that do not exist to ``viewer``
+  (``person_of``): another person's chat nobody shared
+  (``project_guest_chats``)."""
+  from app import project_guest_chats
+
+  roots = {chat_id: _root(chat_id, delegation_by_chat) for chat_id in chat_ids}
+  if not roots:
+    return set()
+  guests = {
+    str(row.chat_id): row for row in db.query(models.ProjectGuestChat).filter(
+      models.ProjectGuestChat.chat_id.in_(set(roots.values())),
+    ).all()
+  }
+  shared = project_guest_chats.owner_shared_ids(db, set(roots.values())) | {
+    chat_id for chat_id, row in guests.items() if row.shared_at is not None
+  }
+  return {
+    chat_id for chat_id, top in roots.items()
+    if top not in shared and viewer != (
+      f"member:{guests[top].member_id}" if top in guests else "owner"
+    )
+  }
+
+
+def private_names(db: Session, reader_chat_id: str, chat_ids) -> dict[str, str]:
+  """Of ``chat_ids``, each chat that does not exist to the person whose agent
+  ``reader_chat_id`` is (``_hidden_from``), mapped to the only name that
+  person may read: "an agent of" its author. A note's sender or recipient
+  is named through this, so sending a note never reveals a hidden title."""
+  ids = [
+    str(chat_id) for chat_id in dict.fromkeys(chat_ids)
+    if chat_id and str(chat_id) != reader_chat_id
+  ]
+  if not ids:
+    return {}
+  above = _delegations_above(db, ids)
+  hidden = _hidden_from(db, person_of(db, reader_chat_id), ids, above)
+  people = _people_of(db, list(hidden), above) if hidden else {}
+  return {
+    chat_id: f"an agent of {people.get(chat_id, 'the owner')}"
+    for chat_id in hidden
+  }
+
+
 def scope_participants(
   db: Session,
   scope: CoordinationScope,
   current_chat_id: str | None = None,
   *,
-  limit: int = MAX_PEERS,
+  limit: int | None = MAX_PEERS,
   alive_chat_ids: frozenset[str] | None = None,
+  viewer: str | None = None,
 ) -> list[dict[str, Any]]:
   """Project a bounded affinity roster without exposing peer transcripts.
+  ``limit=None`` lists every member, for a caller that pages the result.
+
+  In a Project, ``viewer`` (``person_of``) is the person the roster is for:
+  another person's unshared chat is listed only as "an agent of" them, so
+  it stays addressable without its title or Goal. None is the owner's
+  instance-wide view.
 
   A caller in a worker thread passes ``alive_chat_ids`` captured on the event
   loop, so the thread never reads the loop-owned runner registry.
@@ -409,6 +513,11 @@ def scope_participants(
     ).all()
   }
   runs = _latest_runs(db, chat_ids)
+  people = _people_of(db, chat_ids, delegation_by_chat) if scope.kind == "project" else {}
+  hidden = (
+    _hidden_from(db, viewer, chat_ids, delegation_by_chat)
+    if scope.kind == "project" and viewer is not None else set()
+  )
   result = []
   for chat_id in chat_ids:
     chat = chats.get(chat_id)
@@ -437,6 +546,8 @@ def scope_participants(
       # A helper's name is the address agents use with message_agent; its
       # title is what the owner reads.
       "name": name,
+      # Whose agent it is, in a project: the owner's, or a member's by name.
+      **({"person": people.get(chat_id, "owner")} if scope.kind == "project" else {}),
       "title": title,
       "role": role,
       "provider": provider,
@@ -450,6 +561,11 @@ def scope_participants(
       "started_at": run.started_at.isoformat() if run and run.started_at else None,
       "ended_at": run.ended_at.isoformat() if run and run.ended_at else None,
     })
+    if chat_id in hidden:
+      result[-1].update(
+        name=f"an agent of {people.get(chat_id, 'the owner')}",
+        title=None, goal=None, reach=None, private=True,
+      )
   return sorted(
     result,
     key=lambda peer: (
@@ -458,7 +574,24 @@ def scope_participants(
       0 if peer["role"] == "lead" else 1,
       str(peer["name"]).lower(),
     ),
-  )[:max(1, min(int(limit), MAX_PEERS))]
+  )[:None if limit is None else max(1, min(int(limit), MAX_PEERS))]
+
+
+def _people_of(
+  db: Session,
+  chat_ids: list[str],
+  delegation_by_chat: dict[str, models.Delegation],
+) -> dict[str, str]:
+  """Each project member's chat (or helper of one, at any depth) mapped to
+  the member's name; the owner's chats are left out."""
+  roots = {chat_id: _root(chat_id, delegation_by_chat) for chat_id in chat_ids}
+  rows = db.query(models.ProjectGuestChat.chat_id, models.ProjectMember.display_name).join(
+    models.ProjectMember, models.ProjectMember.id == models.ProjectGuestChat.member_id,
+  ).filter(models.ProjectGuestChat.chat_id.in_(set(roots.values()))).all()
+  people = {str(chat_id): f"member {name}" for chat_id, name in rows}
+  return {
+    chat_id: people[top] for chat_id, top in roots.items() if top in people
+  }
 
 
 def _agent_chat_ids(
@@ -685,11 +818,22 @@ def peer_roster(
   limit: int = MAX_PEERS,
   after_id: str | None = None,
   include_global_goals: bool = False,
+  scope_only: bool = False,
+  viewer: str | None = None,
 ) -> PeerPage:
   """Every addressable peer: the current scope's agents, every running chat,
-  recently active chats and the parents of listed helpers."""
+  recently active chats and the parents of listed helpers.
+
+  ``scope_only`` keeps the roster to the scope's own agents. A Project's
+  shared screen and its confined agents use it: outside chats' titles,
+  status and Goals belong to the owner's instance-wide view alone.
+  ``viewer`` is ``scope_participants``'s.
+  """
+  # Scope-only pages every eligible member below; cutting the scope's chats
+  # first would drop real agents behind chats that never ran.
   scope_rows = scope_participants(
-    db, scope, current_chat_id=current_chat_id, limit=MAX_PEERS,
+    db, scope, current_chat_id=current_chat_id,
+    limit=None if scope_only else MAX_PEERS, viewer=viewer,
   )
   scope_chat_ids = {str(peer["id"]) for peer in scope_rows}
   scope_agent_ids = _agent_chat_ids(db, scope_chat_ids)
@@ -705,14 +849,24 @@ def peer_roster(
   merged = {str(peer["id"]): peer for peer in scope_rows}
   for peer in live_rows:
     existing = merged.get(str(peer["id"]))
-    if existing is not None and peer.get("goal") is None:
-      peer["goal"] = existing.get("goal")
-    merged[str(peer["id"])] = peer
-  for peer in _idle_peers(
-    db, merged, current_chat_id=current_chat_id,
-    include_global_goals=include_global_goals,
-  ):
-    merged[str(peer["id"])] = peer
+    if existing is not None:
+      # A scope member that is running: its live state overlays the scope
+      # row, which keeps who it belongs to and its role in the scope.
+      existing.update(
+        status=peer["status"], online=peer["online"],
+        started_at=peer["started_at"], ended_at=None,
+        goal=None if existing.get("private") else (
+          peer.get("goal") or existing.get("goal")
+        ),
+      )
+    elif not scope_only:
+      merged[str(peer["id"])] = peer
+  if not scope_only:
+    for peer in _idle_peers(
+      db, merged, current_chat_id=current_chat_id,
+      include_global_goals=include_global_goals,
+    ):
+      merged[str(peer["id"])] = peer
   ordered = sorted(
     merged.values(),
     key=lambda peer: (
@@ -935,15 +1089,20 @@ def _names_for(db: Session, chat_ids: list[str]) -> dict[str, str]:
 
 
 def serialize_messages(
-  db: Session, rows: list[Any],
+  db: Session, rows: list[Any], *, reader_chat_id: str | None = None,
 ) -> list[dict[str, Any]]:
+  """Notes with their ends' names. ``reader_chat_id`` is the chat the notes
+  are shown to (its agent, or its embed): another person's unshared chat is
+  named to it only as theirs (``private_names``)."""
   names = _message_names(db, rows)
+  if reader_chat_id is not None:
+    names.update(private_names(db, reader_chat_id, names))
   return [serialize_message(row, names) for row in rows]
 
 
 _MODEL_PEER_KEYS = (
-  "id", "name", "title", "role", "provider", "parent_chat_id", "status", "reach",
-  "online", "is_current", "scope_member", "goal",
+  "id", "name", "title", "person", "role", "provider", "parent_chat_id", "status",
+  "reach", "online", "is_current", "scope_member", "goal", "private",
 )
 _MODEL_MESSAGE_KEYS = (
   "id", "kind", "sender_chat_id", "sender_name", "recipient_chat_id",
@@ -994,7 +1153,7 @@ def peer_message_for_chat(
   )).first()
   if row is None:
     return None
-  return serialize_messages(db, [row])[0]
+  return serialize_messages(db, [row], reader_chat_id=chat_id)[0]
 
 
 def _utf8_page(page: bytes, *, at_end: bool) -> tuple[str, int]:
@@ -1035,7 +1194,9 @@ def peer_message_page_for_agent(
   body, used = _utf8_page(page, at_end=offset + len(page) >= row.total_bytes)
   end = offset + used
   values = {key: getattr(row, key) for key in row._fields if key not in ("page", "total_bytes")}
-  message = model_message(serialize_messages(db, [SimpleNamespace(**values, body=body)])[0])
+  message = model_message(serialize_messages(
+    db, [SimpleNamespace(**values, body=body)], reader_chat_id=chat_id,
+  )[0])
   return {**message, "offset": offset, "total_bytes": row.total_bytes,
           "next_offset": end if end < row.total_bytes else None}
 
@@ -1100,7 +1261,7 @@ def visible_peer_messages(
     _oldest_message_rows(query, limit=limit)
     if oldest_first else _recent_message_rows(query, limit=limit)
   )
-  return serialize_messages(db, rows)
+  return serialize_messages(db, rows, reader_chat_id=chat_id)
 
 
 def _peer_carrier_cursor(
@@ -1296,6 +1457,7 @@ def agent_context_snapshot(
     participants = scope_participants(
       db, scope, current_chat_id=chat_id, limit=MAX_CONTEXT_PEERS + 2,
       alive_chat_ids=alive_chat_ids,
+      viewer=person_of(db, chat_id) if scope.kind == "project" else None,
     )
   collaborators = [
     model_peer(peer, include_ended_at=True)
@@ -1379,9 +1541,12 @@ def agent_network_snapshot(
   *,
   peer_limit: int = MAX_PEERS,
   peer_after: str | None = None,
+  scope_only: bool = False,
 ) -> dict[str, Any] | None:
   """Run-bound global peer discovery in the model-facing shape; mailbox
-  delivery is a separate path."""
+  delivery is a separate path. A confined agent passes ``scope_only``: it
+  discovers only its own scope's agents. In a Project an agent sees what its
+  person would (``scope_participants``)."""
   scope = scope_for_chat(db, chat_id, physical_run_id)
   if scope is None:
     return None
@@ -1392,6 +1557,8 @@ def agent_network_snapshot(
     limit=peer_limit,
     after_id=peer_after,
     include_global_goals=False,
+    scope_only=scope_only,
+    viewer=person_of(db, chat_id) if scope.kind == "project" else None,
   )
   return {
     "scope": {"kind": scope.kind, "id": scope.id},
@@ -1434,6 +1601,7 @@ def chat_message_history(
   Historical logical runs retain the chat's delegation broadcast affinities.
   Project broadcasts follow the same current-membership visibility as agent
   context; this is accessible mail, not a claim that a model read each note.
+  Note ends are named as this chat's activity names them (``private_names``).
   """
   message = models.AgentCoordinationMessage
   query = chat_message_history_query(db, chat_id)
@@ -1454,7 +1622,7 @@ def chat_message_history(
   rows = with_note_heads(query).order_by(
     message.created_at.desc(), message.id.desc(),
   ).limit(limit + 1).all()
-  messages = serialize_messages(db, rows[:limit])
+  messages = serialize_messages(db, rows[:limit], reader_chat_id=chat_id)
   from app.activity_position import attach_activity_positions
   projected = [{"id": f"peer:{item['id']}"} for item in messages]
   attach_activity_positions(db, chat_id, projected)
@@ -1534,6 +1702,101 @@ def owner_project_snapshot(
       db, scope, member_ids=member_ids, limit=message_limit,
     ),
   )
+
+
+def project_activity_snapshot(
+  db: Session,
+  project_id: str,
+  *,
+  viewer: str,
+  message_limit: int = 50,
+) -> dict[str, Any]:
+  """What a Project's shared screen shows ``viewer`` (``person_of``): the
+  project's own agents and the notes among them, nothing from outside.
+
+  Unlike ``owner_project_snapshot`` it lists no running or recent chat outside
+  the project, and of the direct notes only those between two of its agents,
+  so a note to or from an unrelated chat never appears here. Another
+  person's unshared chat is only "an agent of" them (``scope_participants``),
+  and no note it sent or received is shown until it is shared, even once
+  it is deleted.
+  """
+  scope = scope_for_project(db, project_id)
+  page = peer_roster(
+    db, scope, current_chat_id=None, limit=MAX_PEERS, scope_only=True,
+    viewer=viewer,
+  )
+  member_ids = set(_scope_membership(db, scope, limit=None)[0])
+  message = models.AgentCoordinationMessage
+  # Only a note sent within this Project: its chats' earlier workspace mail
+  # (from before they were filed here) keeps its original audience.
+  within_project = and_(
+    message.to_chat_id.is_not(None),
+    message.audience_project_id == scope.id,
+  )
+  query = db.query(message).filter(or_(
+    and_(
+      message.room_kind == scope.kind,
+      message.room_id == scope.id,
+      or_(
+        message.to_chat_id.is_(None),
+        message.to_chat_id.in_(member_ids) if member_ids else False,
+      ),
+    ),
+    within_project,
+  ))
+  # Visibility is resolved for every note end, not only the live roster: a
+  # retained note of a deleted (or since moved) unshared chat stays hidden.
+  # These reads need not share a snapshot, so the page is read again until
+  # every end of every row it returns has been checked: a note committed
+  # after the first read never brings in an unchecked chat.
+  checked = {
+    str(value)
+    for pair in query.with_entities(message.from_chat_id, message.to_chat_id).distinct()
+    for value in pair if value
+  }
+  hidden = _hidden_from(db, viewer, list(checked), _delegations_above(db, checked))
+  while True:
+    visible = query.filter(
+      ~message.from_chat_id.in_(hidden),
+      or_(message.to_chat_id.is_(None), ~message.to_chat_id.in_(hidden)),
+    ) if hidden else query
+    rows = _recent_message_rows(visible, limit=message_limit)
+    unchecked = {
+      str(value) for row in rows
+      for value in (row.from_chat_id, row.to_chat_id) if value
+    } - checked
+    if not unchecked:
+      break
+    checked |= unchecked
+    newly_hidden = _hidden_from(
+      db, viewer, list(unchecked), _delegations_above(db, unchecked),
+    )
+    if not newly_hidden:
+      break
+    hidden |= newly_hidden
+  return _snapshot_payload(
+    scope,
+    self_chat_id=None,
+    peers=page.peers,
+    scope_peer_ids=page.scope_peer_ids,
+    peer_total=page.total,
+    online_peer_total=page.online_total,
+    next_peer_cursor=page.next_cursor,
+    messages=serialize_messages(db, rows),
+  )
+
+
+def scope_recipients_outside(
+  db: Session, sender_chat_id: str, sender_run_id: str | None,
+  recipients: list[str],
+) -> list[str]:
+  """Recipients outside the sender's own coordination scope."""
+  scope = scope_for_chat(db, sender_chat_id, sender_run_id)
+  if scope is None:
+    return list(recipients)
+  members = set(_scope_membership(db, scope, limit=None)[0])
+  return [chat_id for chat_id in recipients if chat_id not in members]
 
 
 def embedded_chat_snapshot(
@@ -1745,6 +2008,7 @@ def _persist_send(
   delivery: str,
   body: str,
   send_id: str | None,
+  audience_project_id: str | None = None,
 ) -> list[dict[str, Any]]:
   clean_body = _clean_message(kind, body)
   clean_delivery = _clean_delivery(delivery, broadcast=broadcast)
@@ -1761,7 +2025,9 @@ def _persist_send(
     body=clean_body,
   )
   if retry is not None:
-    return _retried(serialize_messages(db, retry))
+    return _retried(serialize_messages(
+      db, retry, reader_chat_id=sender_chat_id,
+    ))
 
   resolved_send_id = requested_send_id or str(uuid.uuid4())
   targets: list[str | None] = [None] if broadcast else recipients
@@ -1782,6 +2048,7 @@ def _persist_send(
       delivery=clean_delivery,
       body="",
       body_id=shared.id,
+      audience_project_id=audience_project_id,
     )
     for target in targets
   ]
@@ -1817,7 +2084,9 @@ def _persist_send(
       body=clean_body,
     )
     if retry is not None:
-      return _retried(serialize_messages(db, retry))
+      return _retried(serialize_messages(
+        db, retry, reader_chat_id=sender_chat_id,
+      ))
     raise
   except Exception:
     db.rollback()
@@ -1828,7 +2097,7 @@ def _persist_send(
     recipients=recipients,
     broadcast=broadcast,
   )
-  return serialize_messages(db, sent)
+  return serialize_messages(db, sent, reader_chat_id=sender_chat_id)
 
 
 def send_scope_message(
@@ -1959,6 +2228,42 @@ def note_owner_message_to_parent(
   )
 
 
+def _unaddressable_recipients_message(
+  db: Session, sender_chat_id: str, missing: list[str],
+) -> str:
+  """Refuse unknown recipients, naming the peer chat id of a helper reference.
+
+  Agents often pass their own helper's name or helper_id, which address the
+  helper tools; peer notes take the helper's chat id instead.
+  """
+  message = "A recipient is not an addressable Möbius peer."
+  helpers: dict[str, str] = {}
+  for batch in _batches(missing):
+    rows = db.query(
+      models.Delegation.id, models.Delegation.task_key,
+      models.Delegation.child_chat_id,
+    ).filter(
+      models.Delegation.parent_chat_id == sender_chat_id,
+      or_(
+        models.Delegation.id.in_(batch),
+        models.Delegation.task_key.in_(batch),
+      ),
+    ).order_by(models.Delegation.created_at.desc()).all()
+    for row in rows:  # newest first, as the helper tools resolve names
+      for reference in (row.id, row.task_key):
+        if reference in batch:
+          helpers.setdefault(reference, row.child_chat_id)
+  if not helpers:
+    return message
+  hints = ", ".join(
+    f"{reference} -> {chat_id}" for reference, chat_id in helpers.items()
+  )
+  return (
+    f"{message} Helper names and helper_id are not peer ids; use the "
+    f"helper's peer_chat_id instead ({hints})."
+  )
+
+
 def send_agent_message(
   *,
   owner_id: int,
@@ -2005,7 +2310,10 @@ def send_agent_message(
       raise ValueError("An agent cannot send a peer note to itself.")
     addressable = _agent_chat_ids(db, set(unique_recipients))
     if addressable != set(unique_recipients):
-      raise ValueError("A recipient is not an addressable Möbius peer.")
+      raise ValueError(_unaddressable_recipients_message(
+        db, sender_chat_id,
+        [value for value in unique_recipients if value not in addressable],
+      ))
     network = CoordinationScope(
       kind="workspace", id=str(owner_id), root_chat_id=sender_chat_id,
     )
@@ -2020,7 +2328,19 @@ def send_agent_message(
       delivery=delivery,
       body=body,
       send_id=send_id,
+      audience_project_id=_project_audience(db, scope, unique_recipients),
     )
+
+
+def _project_audience(
+  db: Session, scope: CoordinationScope, recipients: list[str],
+) -> str | None:
+  """The Project a direct note is sent within: the sender's, when every
+  recipient is one of its agents too."""
+  if scope.kind != "project" or not recipients:
+    return None
+  members = set(_scope_membership(db, scope, limit=None)[0])
+  return scope.id if set(recipients) <= members else None
 
 
 def send_work_claim_transfer_notice(
@@ -2066,6 +2386,8 @@ async def deliver_work_claim_revocation(
     acknowledge_transfer_notice, stage_retire_obsolete_transfer_notices,
   )
 
+  # Issues an UPDATE only when this claim has an obsolete notice; with none,
+  # the commit just ends the read and the refresh below reads current state.
   stage_retire_obsolete_transfer_notices(db, claim_id=notice.claim_id)
   db.commit()
   db.refresh(notice)
@@ -2091,8 +2413,13 @@ async def deliver_work_claim_revocation(
   return delivered
 
 
-async def recover_work_claim_revocations() -> None:
-  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+def _retire_and_list_pending_transfer_notices() -> list[tuple[str, int]]:
+  """One worker-owned unit of work: retire obsolete notices, list the rest.
+
+  An idle sweep only reads: each retirement updates only when it matches an
+  unresolved notice. Each sweep re-derives this from durable rows, so skipping
+  the write never hides a notice from the next one.
+  """
   from app.agent_work_claims import (
     pending_transfer_notices, stage_retire_obsolete_transfer_notices,
   )
@@ -2101,8 +2428,16 @@ async def recover_work_claim_revocations() -> None:
   with SessionLocal() as db:
     stage_retire_obsolete_transfer_notices(db)
     db.commit()
-    identities = [(row.claim_id, row.revision)
-                  for row in pending_transfer_notices(db).all()]
+    return [(row.claim_id, row.revision)
+            for row in pending_transfer_notices(db).all()]
+
+
+async def recover_work_claim_revocations() -> None:
+  """The existing runtime sweep repairs crashes before peer persistence/delivery."""
+  from app.database import SessionLocal
+  from app.settled import run_settled
+
+  identities = await run_settled(_retire_and_list_pending_transfer_notices)
   for identity in identities:
     try:
       with SessionLocal() as db:
@@ -2373,10 +2708,12 @@ def _has_undelivered_interrupt(
   return query.first() is not None
 
 
-def unreachable_for_interrupt(db: Session, chat_ids: list[str]) -> dict[str, str]:
+def unreachable_for_interrupt(
+  db: Session, chat_ids: list[str], *, nameless: frozenset[str] = frozenset(),
+) -> dict[str, str]:
   """Recorded reasons nothing will read a note soon, for an interrupt: a chat
   whose latest run failed can still be woken under its paused Goal."""
-  reasons = unreachable_reasons(db, chat_ids)
+  reasons = unreachable_reasons(db, chat_ids, nameless=nameless)
   for chat_id in list(reasons):
     if reasons[chat_id] != "the chat is deleted" and paused_goal_run(db, chat_id) is not None:
       del reasons[chat_id]
@@ -2409,7 +2746,9 @@ async def _wake_idle_recipient(
       # again (a retried send) never wakes the same note twice.
       if not _has_undelivered_interrupt(db, chat_id, chat=chat):
         return False
-      sender = db.query(models.Chat.title).filter(
+      sender = private_names(db, chat_id, [sender_chat_id]).get(
+        sender_chat_id,
+      ) or db.query(models.Chat.title).filter(
         models.Chat.id == sender_chat_id,
       ).scalar() or sender_chat_id
       provider = chat.provider or "claude"
@@ -2431,19 +2770,23 @@ async def _wake_idle_recipient(
 
 
 def unreachable_reasons(
-  db: Session, chat_ids: list[str] | set[str],
+  db: Session, chat_ids: list[str] | set[str], *,
+  nameless: frozenset[str] = frozenset(),
 ) -> dict[str, str]:
   """Name recipients that recorded facts say will not read mail soon.
 
   Only durable state counts, never elapsed time: a deleted chat, a latest
   physical run that failed, one stopped before its provider turn began, or a
   helper whose turn is over (only its parent's message_agent starts another;
-  the reason names that parent). A running, parked, resuming, or idle
-  top-level chat is queued for its next turn.
+  the reason names that parent, and the helper's name unless it is in
+  ``nameless``). A running, parked, resuming, or idle top-level chat is
+  queued for its next turn.
   """
   if len(chat_ids) > _ID_BATCH:
     return {key: reason for batch in _batches(chat_ids)
-            for key, reason in unreachable_reasons(db, batch).items()}
+            for key, reason in unreachable_reasons(
+              db, batch, nameless=nameless,
+            ).items()}
   if not chat_ids:
     return {}
   ids = list(dict.fromkeys(chat_ids))
@@ -2475,17 +2818,23 @@ def unreachable_reasons(
       continue
     if run.status in _LIVE_RUN_STATUSES:
       continue
-    reach = finished_helper_reach(str(row.parent_chat_id), str(row.task_key))
+    reach = finished_helper_reach(
+      str(row.parent_chat_id),
+      None if chat_id in nameless else str(row.task_key),
+    )
     reasons[chat_id] = f"{reasons[chat_id]}; {reach}" if chat_id in reasons else reach
   return reasons
 
 
 def classify_undelivered(
   chat_ids: list[str], *, interrupt: bool = False,
+  sender_chat_id: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
   """Split undelivered recipients into queued and (reasoned) unreachable.
 
   For an interrupt, a recipient its wake can still reach is not unreachable.
+  A reason never names a helper hidden from ``sender_chat_id``
+  (``private_names``).
   """
   if not chat_ids:
     return [], {}
@@ -2493,7 +2842,12 @@ def classify_undelivered(
 
   try:
     with SessionLocal() as db:
-      reasons = (unreachable_for_interrupt if interrupt else unreachable_reasons)(db, chat_ids)
+      nameless = frozenset(
+        private_names(db, sender_chat_id, chat_ids) if sender_chat_id else ()
+      )
+      reasons = (unreachable_for_interrupt if interrupt else unreachable_reasons)(
+        db, chat_ids, nameless=nameless,
+      )
   except Exception:
     # Reporting must never fail a committed send; queued is the safe claim.
     log.warning("peer reachability check failed", exc_info=True)
@@ -2548,7 +2902,9 @@ async def deliver_peer_recipients(
       woken.append(chat_id)
       continue
     undelivered.append(chat_id)
-  queued, reasons = classify_undelivered(undelivered)
+  queued, reasons = classify_undelivered(
+    undelivered, sender_chat_id=sender_chat_id,
+  )
   return PeerDeliveryResult(
     steered=steered, woken=woken, queued=queued,
     unreachable=[chat_id for chat_id in undelivered if chat_id in reasons],
@@ -2564,21 +2920,28 @@ async def settle_claims_with_owner(chat_id: str) -> None:
   reconciliation. No follower chat-wide interrupt is sent. Failure leaves
   durable outcomes for the next supervisor pass, never a false receipt.
   """
-  from app.agent_work_claims import (
-    stage_settle_claims_with_owner,
-  )
-  from app.database import SessionLocal
+  from app.goal_dependencies import deliver_pending_dependencies
+  from app.settled import run_settled
 
   try:
-    with SessionLocal() as db:
-      if stage_settle_claims_with_owner(db, chat_id):
-        db.commit()
-      else:
-        db.rollback()
-      from app.goal_dependencies import deliver_pending_dependencies
-      await deliver_pending_dependencies()
+    # The repair commits in its worker before the nudge reads it; a cancelled
+    # caller waits for that commit rather than abandoning it mid-thread.
+    await run_settled(_stage_and_commit_claims_with_owner, chat_id)
+    await deliver_pending_dependencies()
   except Exception:
     log.warning("claim settlement failed chat=%s", chat_id, exc_info=True)
+
+
+def _stage_and_commit_claims_with_owner(chat_id: str) -> None:
+  """``settle_claims_with_owner``'s write, in a session its worker owns."""
+  from app.agent_work_claims import stage_settle_claims_with_owner
+  from app.database import SessionLocal
+
+  with SessionLocal() as db:
+    if stage_settle_claims_with_owner(db, chat_id):
+      db.commit()
+    else:
+      db.rollback()
 
 
 _SETTLEMENT_TASKS: set[asyncio.Task] = set()

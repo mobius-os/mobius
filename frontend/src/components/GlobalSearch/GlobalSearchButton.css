@@ -1,3 +1,5 @@
+/* Header search button. The dialog's styles live in GlobalSearch.css and load with it. */
+
 .global-search-button {
   position: relative;
   display: inline-flex;

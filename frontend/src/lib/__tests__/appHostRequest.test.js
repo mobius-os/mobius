@@ -86,6 +86,18 @@ test('open-chat accepts only navigation to Changes, never a preparation or send 
   })
 })
 
+test('open-chat keeps a read-only preview only when nothing needs the full chat', () => {
+  assert.deepEqual(appHostRequest({ type: 'moebius:open-chat', chatId: 'resolver', preview: true }), {
+    type: 'moebius:open-chat', chatId: 'resolver', preview: true, draft: '',
+  })
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: 'resolver', preview: 'yes' }).preview, undefined)
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: 'resolver', preview: true, draft: 'note' }).preview, undefined)
+  assert.equal(appHostRequest({ type: 'moebius:open-chat', chatId: 'resolver', preview: true, view: 'changes' }).preview, undefined)
+  assert.equal(appHostRequest({
+    type: 'moebius:open-existing-chat', chatId: 'resolver', requestId: 'open-chat:abc:1', preview: true,
+  }).preview, true)
+})
+
 test('source import requests retain only the bounded source identity, never a chosen import kind', () => {
   const result = appHostRequest({ type: 'moebius:projects', requestId: 'projects:abc:1', action: 'import-source', sourceId: 'a'.repeat(200), kind: 'app', token: 'secret' })
   assert.equal(result.sourceId.length, 128)

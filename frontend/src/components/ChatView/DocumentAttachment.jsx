@@ -1,7 +1,7 @@
 /* Real document thumbnails that unfold into a reader without leaving the chat. */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Download } from '@openai/apps-sdk-ui/components/Icon'
-import { BASE, apiFetch } from '../../api/client.js'
+import { apiUrl, apiFetch } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
 import { saveFileAs } from '../../lib/saveFile.js'
 import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
@@ -13,7 +13,7 @@ const filePath = (chatId, name) =>
 async function freshFileUrl(chatId, name, preview = false) {
   const token = await mediaTokenParam(chatId)
   if (!token) throw new Error('File access unavailable')
-  return `${BASE}/api${filePath(chatId, name)}${token}${preview ? '&preview=true' : ''}`
+  return `${apiUrl(`/api${filePath(chatId, name)}`)}${token}${preview ? '&preview=true' : ''}`
 }
 
 function useCardVisibility(ref) {

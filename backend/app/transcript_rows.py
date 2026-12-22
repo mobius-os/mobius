@@ -325,6 +325,17 @@ def reverse_iter(db, chat) -> Iterator[tuple[int, object]]:
   return _stream(db, _flushed(db, chat), descending=True)
 
 
+def last_assistant(db, chat):
+  """The chat's newest assistant body, or None, reading only that one row.
+
+  Walking `reverse_iter` for this decodes the whole transcript first (the ORM
+  buffers every row), which a list that asks it of many chats cannot afford.
+  """
+  return db.execute(select(_M.body).where(
+    _M.chat_id == _flushed(db, chat), _M.role == "assistant",
+  ).order_by(_M.seq.desc()).limit(1)).scalar()
+
+
 def read_all(db, chat) -> list:
   return [body for _seq, body in _stream(db, _flushed(db, chat))]
 
@@ -414,13 +425,61 @@ def _metadata(db, chat_id: str) -> list[dict]:
     if flags & GOAL_COMPLETION:
       goal_rows.append(seq)
     result.append(_coordinates(message_id, client_id, role, ts, flags))
-  if goal_rows:
-    # Goal placement needs those rows' blocks; only they are decoded.
-    for seq, body in db.execute(select(_M.seq, _M.body).where(
-      _M.chat_id == chat_id, _M.seq.in_(goal_rows),
-    )).tuples():
-      result[seq]["blocks"] = body.get("blocks", []) if isinstance(body, dict) else []
+  for seq in goal_rows:
+    # Goal placement may need those rows' blocks; only they carry them.
+    result[seq]["blocks"] = GoalCompletionBlocks(db, chat_id, seq)
   return result
+
+
+class GoalCompletionBlocks(Sequence):
+  """A Goal-completion row's ``blocks``, decoded the first time they are read.
+
+  Only Goal placement reads them, and only for a finished Goal without an
+  immutable outcome position (the legacy receipt search). These rows hold a
+  Goal turn's whole reply, often hundreds of KB each, so decoding all of them
+  on every chat open cost more than the coordinates themselves. The read uses
+  the caller's session, so a pinned read snapshot covers it too, and the value
+  is exactly what an eager decode of the same row attaches.
+  """
+
+  __slots__ = ("_db", "_chat_id", "_seq", "_blocks", "loaded")
+  __hash__ = None
+
+  def __init__(self, db, chat_id: str, seq: int):
+    self._db, self._chat_id, self._seq = db, chat_id, seq
+    self._blocks, self.loaded = None, False
+
+  def value(self):
+    if not self.loaded:
+      body = self._db.execute(select(_M.body).where(
+        _M.chat_id == self._chat_id, _M.seq == self._seq,
+      )).scalar()
+      self._blocks = body.get("blocks", []) if isinstance(body, dict) else []
+      self.loaded = True
+    return self._blocks
+
+  def __bool__(self):
+    return bool(self.value())
+
+  def __len__(self):
+    return len(self.value())
+
+  def __getitem__(self, index):
+    return self.value()[index]
+
+  def __iter__(self):
+    return iter(self.value())
+
+  def __reversed__(self):
+    return reversed(self.value())
+
+  def __eq__(self, other):
+    if isinstance(other, GoalCompletionBlocks):
+      other = other.value()
+    return self.value() == other
+
+  def __repr__(self):
+    return repr(self.value())
 
 
 def chats_with_flag(flag: int):

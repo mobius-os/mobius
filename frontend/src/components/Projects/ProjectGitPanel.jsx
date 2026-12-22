@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowDown from 'lucide-react/dist/esm/icons/arrow-down.mjs'
 import ArrowUp from 'lucide-react/dist/esm/icons/arrow-up.mjs'
@@ -8,19 +7,16 @@ import ExternalLink from 'lucide-react/dist/esm/icons/external-link.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Github from 'lucide-react/dist/esm/icons/folder-git-2.mjs'
 import RefreshCw from 'lucide-react/dist/esm/icons/refresh-cw.mjs'
-import X from 'lucide-react/dist/esm/icons/x.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
-import useDialogFocus from '../../hooks/useDialogFocus.js'
 import { remoteSyncActions, remoteSyncPresentation } from '../../lib/projectGit.js'
 import { prepareProjectContribution } from '../../lib/projectContribution.js'
 import { linkedProjectAppId } from '../../lib/appSourceProject.js'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import Spinner from '../ui/Spinner.jsx'
 import './ProjectGitPanel.css'
 
+// Project settings' Version control section. `onClose` leaves settings once a
+// contribution chat has opened beside it.
 export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
-  const cardRef = useRef(null)
-  const closeRef = useRef(null)
   const preparationIntent = useRef(null)
   const queryClient = useQueryClient()
   const [repository, setRepository] = useState('')
@@ -28,7 +24,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [pushReview, setPushReview] = useState(false)
-  useDialogFocus({ containerRef: cardRef, initialFocusRef: closeRef, onClose })
 
   const statusQuery = useQuery({
     queryKey: ['projects', 'git', project.id, 'remote'],
@@ -113,15 +108,8 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
     } finally { setBusy('') }
   }
 
-  return createPortal((
-    <div className="project-git__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onClose?.() }}>
-      <aside ref={cardRef} className="project-git" role="dialog" aria-modal="true" aria-labelledby="project-git-title" tabIndex={-1}>
-        <header className="project-git__head">
-          <ProjectIdentityIcon project={project} size={38} />
-          <div><p>Version control</p><h2 id="project-git-title">GitHub · {project.name}</h2></div>
-          <button ref={closeRef} type="button" aria-label="Close GitHub panel" onClick={onClose}><X size={18} /></button>
-        </header>
-
+  return (
+    <div className="project-git">
         <div className="project-git__body">
           {statusQuery.isLoading ? <p className="project-git__empty" role="status">Reading project history…</p> : statusQuery.isError ? <div className="project-git__empty" role="alert"><p>{statusQuery.error?.message || 'GitHub status is unavailable.'}</p><button type="button" onClick={() => statusQuery.refetch()}>Try again</button></div> : <>
             <section className={`project-git__summary is-${summary.tone}`}>
@@ -175,7 +163,6 @@ export default function ProjectGitPanel({ project, onClose, onOpenChat }) {
           {notice && <p className="project-git__notice" role="status">{notice}</p>}
           {error && <p className="projects-error" role="alert">{error}</p>}
         </div>
-      </aside>
     </div>
-  ), document.body)
+  )
 }

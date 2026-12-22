@@ -32,6 +32,7 @@ from app.chat_writer import (
   await_ack,
   get_writer,
 )
+from app.chat_turn_tasks import spawn_chat_turn
 from app.chat_visibility import coerce_agent_settings
 from app.database import SessionLocal
 
@@ -126,20 +127,17 @@ async def start_programmatic_chat_turn(
       return False
 
     create_broadcast(chat_id)
-    run_coro = None
     try:
-      run_coro = run_chat(
+      # spawn_chat_turn owns the coroutine, closing it if scheduling raises.
+      spawn_chat_turn(run_chat(
         result["history"],
         chat_id=chat_id,
         session_id=result["session_id"],
         provider_id=result["provider"],
         run_gen=start_gen,
         run_token=run_token,
-      )
-      asyncio.create_task(run_coro)
+      ), chat_id=chat_id)
     except BaseException:
-      if run_coro is not None:
-        run_coro.close()
       # No task or SSE subscriber owns this programmatic broadcast yet, so
       # remove it instead of publishing the continuation path's terminal pair.
       remove_broadcast(chat_id)
@@ -183,6 +181,7 @@ async def start_programmatic_chat_continuation(
   lock here, preserving the canonical transition -> queue lock order.
   """
   from app import chat_queue, models, schemas
+  from app.continuations import HELPER_ANSWER_REASON
   from app.chat import (
     _schedule_continuation,
     discard_starting,
@@ -225,9 +224,14 @@ async def start_programmatic_chat_continuation(
             ).first()
             # Fresh machine work cannot release an owner-input, usage, or
             # manual restart hold. An already committed continuation keeps
-            # its idempotent attachment/recovery path below.
+            # its idempotent attachment/recovery path below. A parent's answer
+            # is the one explicit resume that starts here: it alone passes a
+            # Stop boundary, and its recovery below is not fresh work.
             if existing is None and programmatic_start_blocker(
               db, chat_id, activation_wait_id=activation_wait_id,
+              explicit_helper_answer=(
+                message_kind == "continuation" and reason == HELPER_ANSWER_REASON
+              ),
             ):
               return False
             if existing is not None:

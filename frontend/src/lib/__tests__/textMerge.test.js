@@ -1,0 +1,77 @@
+/* Shared Projects files combine everyone's edits; nothing waits as a draft. */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { diffLines, lineEdits, mergeText, splitLines } from '../textMerge.js'
+
+const base = 'a\nb\nc\nd\ne\n'
+
+test('lines keep their endings so joining reproduces the text exactly', () => {
+  for (const text of ['', 'one', 'one\n', 'a\n\nb', '\n\n']) assert.equal(splitLines(text).join(''), text)
+})
+
+test('edits to different lines are both kept', () => {
+  const mine = 'a\nB\nc\nd\ne\n'
+  const theirs = 'a\nb\nc\nD\ne\n'
+  assert.deepEqual(mergeText(base, mine, theirs), { text: 'a\nB\nc\nD\ne\n', clashes: [] })
+})
+
+test('edits on neighbouring lines are both kept', () => {
+  const merged = mergeText(base, 'a\nB\nc\nd\ne\n', 'a\nb\nC\nd\ne\n')
+  assert.equal(merged.text, 'a\nB\nC\nd\ne\n')
+  assert.deepEqual(merged.clashes, [])
+})
+
+test('their additions arrive around my edit', () => {
+  const merged = mergeText(base, 'a\nb\nc!\nd\ne\n', 'import x\na\nb\nc\nd\ne\nend\n')
+  assert.equal(merged.text, 'import x\na\nb\nc!\nd\ne\nend\n')
+})
+
+test('the same line changed by both keeps my newer typing and reports theirs', () => {
+  const merged = mergeText(base, 'a\nb\nmine\nd\ne\n', 'a\nb\ntheirs\nd\ne\n')
+  assert.equal(merged.text, 'a\nb\nmine\nd\ne\n')
+  assert.deepEqual(merged.clashes, [{ line: 2, mine: 'mine\n', theirs: 'theirs\n' }])
+})
+
+test('identical changes on both sides are not a clash', () => {
+  assert.deepEqual(mergeText(base, 'a\nX\nc\nd\ne\n', 'a\nX\nc\nd\ne\n').clashes, [])
+})
+
+test('when only one side changed, that side is the result', () => {
+  assert.equal(mergeText(base, base, 'z\n').text, 'z\n')
+  assert.equal(mergeText(base, 'z\n', base).text, 'z\n')
+})
+
+test('their deletion elsewhere combines with my edit', () => {
+  const merged = mergeText(base, 'a\nb\nc\nd\nE\n', 'b\nc\nd\ne\n')
+  assert.equal(merged.text, 'b\nc\nd\nE\n')
+})
+
+test('diff describes a minimal change', () => {
+  assert.deepEqual(diffLines(splitLines(base), splitLines('a\nb\nX\nd\ne\n')), [{ start: 2, end: 3, lines: ['X\n'] }])
+})
+
+test('editor edits change only the lines that differ', () => {
+  const current = 'one\ntwo\nthree\n'
+  const next = 'zero\none\ntwo\nTHREE\n'
+  const edits = lineEdits(current, next)
+  assert.deepEqual(edits, [
+    { from: 0, to: 0, insert: 'zero\n' },
+    { from: 8, to: 14, insert: 'THREE\n' },
+  ])
+  let text = current
+  for (const edit of [...edits].reverse()) text = text.slice(0, edit.from) + edit.insert + text.slice(edit.to)
+  assert.equal(text, next)
+})
+
+test('random edits always merge back to a text containing both sides when apart', () => {
+  const lines = Array.from({ length: 60 }, (_, i) => `line ${i}\n`)
+  for (let round = 0; round < 50; round += 1) {
+    const mineAt = round % 25
+    const theirsAt = 30 + (round % 25)
+    const mine = lines.map((line, i) => (i === mineAt ? `mine ${round}\n` : line)).join('')
+    const theirs = lines.map((line, i) => (i === theirsAt ? `theirs ${round}\n` : line)).join('')
+    const merged = mergeText(lines.join(''), mine, theirs)
+    assert.ok(merged.text.includes(`mine ${round}\n`) && merged.text.includes(`theirs ${round}\n`))
+    assert.equal(merged.clashes.length, 0)
+  }
+})

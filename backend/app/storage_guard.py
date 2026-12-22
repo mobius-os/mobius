@@ -10,7 +10,8 @@ only if the previous one was not enough (thresholds from resource_pressure):
 
 * below *constrained*: reclaim what Möbius already treats as disposable
   (agent scratch and shared projects' agent copies idle past scratch's
-  ordinary retention, provider session logs past theirs), once per episode;
+  ordinary retention, provider session logs past theirs), once per episode,
+  retrying only a part that failed, at most once a minute;
 * below *critical*: stop the commands agent runs and app jobs started and
   pause their turns into a durable storage wait that resumes by itself,
   except turns the owner continued anyway from that wait; reclaim once more,
@@ -43,6 +44,8 @@ from app.resource_pressure import MIB, disk_status
 
 log = logging.getLogger(__name__)
 
+RECLAIM_COMPONENTS = frozenset({"scratch", "workspaces", "sessions"})
+
 # One statvfs per tick costs microseconds. Under pressure the guard looks
 # every second: below the critical line a fast writer would otherwise have
 # several seconds to consume the remaining headroom.
@@ -52,6 +55,9 @@ PRESSURE_TICK_SECS = 1.0
 # that cannot hold a reserve yet is not rewritten every tick. A filesystem that
 # cannot hold one at all is not retried while this process runs.
 ARM_RETRY_SECS = 600.0
+# A reclaim component that did not complete is retried at most this often in
+# one pressure episode; a lasting failure must not rescan every tick.
+RECLAIM_RETRY_SECS = 60.0
 # Below the exhausted line a continued turn's commands are stopped while free
 # space keeps falling. The turn's own transcript and the database still write
 # a little every tick; a drop smaller than this between ticks is that, not a
@@ -117,7 +123,7 @@ class GuardEffects:
   """What the guard does to the world. Tests substitute fakes."""
 
   disk_usage: Callable[[str | Path], Any] = shutil.disk_usage
-  reclaim: Callable[[str, str], Awaitable[int]] | None = None
+  reclaim: Callable[[str, str, frozenset[str]], Awaitable[ReclaimOutcome]] | None = None
   stop_agent_commands: Callable[[frozenset[str]], int] | None = None
   pause_live_turns: Callable[[frozenset[str]], Awaitable[int]] | None = None
   notify: Callable[[str, str], Awaitable[None]] | None = None
@@ -126,7 +132,19 @@ class GuardEffects:
   reserve_held: Callable[[str | Path], int] = disk_reserve.held_bytes
 
 
-async def _reclaim_disposable(data_dir: str, tier: str) -> int:
+@dataclass(frozen=True)
+class ReclaimOutcome:
+  reclaimed_bytes: int
+  completed: frozenset[str]
+
+  @property
+  def state(self) -> str:
+    return "complete" if self.completed == RECLAIM_COMPONENTS else "partial" if self.completed else "failed"
+
+
+async def _reclaim_disposable(
+  data_dir: str, tier: str, skip: frozenset[str] = frozenset(),
+) -> ReclaimOutcome:
   """Delete only what existing retention already treats as disposable.
 
   At the ``constrained`` tier scratch keeps its ordinary day of idle
@@ -143,25 +161,38 @@ async def _reclaim_disposable(data_dir: str, tier: str) -> int:
     START_RACE_GRACE_SECONDS if tier == "critical" else IDLE_RETENTION_SECONDS
   )
   reclaimed = 0
+  completed = set(skip)
   try:
-    scratch = await sweep_idle_scratch(idle_seconds=idle_seconds)
-    reclaimed += int(scratch.get("bytes") or 0)
+    if "scratch" not in skip:
+      scratch = await sweep_idle_scratch(idle_seconds=idle_seconds)
+      reclaimed += int(scratch.get("bytes") or 0)
+      if not int(scratch.get("errors") or 0):
+        completed.add("scratch")
   except Exception:
     log.warning("storage guard: scratch reclaim failed", exc_info=True)
   try:
-    # Shared projects' agent copies no run is using; the next run makes a
-    # fresh one (agent_workspaces).
-    from app.agent_workspaces import reclaim_idle
-    reclaimed += await reclaim_idle(idle_seconds)
+    if "workspaces" not in skip:
+      # Shared projects' agent copies no run is using; the next run makes a
+      # fresh one (agent_workspaces).
+      from app.agent_workspaces import reclaim_idle
+      reclaimed += await reclaim_idle(idle_seconds)
+      completed.add("workspaces")
   except Exception:
     log.warning("storage guard: agent workspace reclaim failed", exc_info=True)
   try:
-    sessions = await asyncio.to_thread(sweep_stale_provider_sessions, data_dir)
-    reclaimed += int(sessions.get("reclaimed_bytes") or 0)
-    reclaimed += int(sessions.get("store_reclaimed_bytes") or 0)
+    if "sessions" not in skip:
+      sessions = await asyncio.to_thread(sweep_stale_provider_sessions, data_dir)
+      reclaimed += int(sessions.get("reclaimed_bytes") or 0)
+      reclaimed += int(sessions.get("store_reclaimed_bytes") or 0)
+      # Store compaction is optional upkeep. Only the bounded rollout-file
+      # pass determines whether this retention component completed.
+      if (sessions.get("status") != "skipped_active"
+          and not int(sessions.get("errors") or 0)
+          and not sessions.get("truncated")):
+        completed.add("sessions")
   except Exception:
     log.warning("storage guard: provider session reclaim failed", exc_info=True)
-  return reclaimed
+  return ReclaimOutcome(reclaimed, frozenset(completed))
 
 
 def _stop_agent_commands(spare_markers: frozenset[str]) -> int:
@@ -229,8 +260,10 @@ class StorageGuard:
     self.data_dir = str(data_dir)
     self.effects = effects or default_effects()
     self.clock = clock
-    # Reclaim tiers already run this episode; see _reclaim_disposable.
-    self._reclaimed: set[str] = set()
+    # Per tier, the reclaim components completed this episode and when an
+    # incomplete reclaim may run again; see _reclaim_disposable.
+    self._reclaim_completed: dict[str, frozenset[str]] = {}
+    self._next_reclaim: dict[str, float] = {}
     # Free bytes right after the previous tick's own actions, to tell a
     # volume still filling from one a cleanup is emptying.
     self._last_free: int | None = None
@@ -276,7 +309,8 @@ class StorageGuard:
     level, free, disk, total = self._measure()
     outcome = TickOutcome(level=level, free_bytes=free)
     if level == "normal":
-      self._reclaimed.clear()
+      self._reclaim_completed.clear()
+      self._next_reclaim.clear()
       self._noticed.clear()
       # Arming may fall back to writing incompressible bytes (seconds on a
       # slow disk), so it never runs on the event loop.
@@ -309,10 +343,24 @@ class StorageGuard:
           )
 
     tier = "critical" if pressed else "constrained"
-    if tier not in self._reclaimed and self.effects.reclaim is not None:
+    done = self._reclaim_completed.get(tier, frozenset())
+    now = self.clock()
+    if (done != RECLAIM_COMPONENTS and now >= self._next_reclaim.get(tier, 0.0)
+        and self.effects.reclaim is not None):
+      # A failed component is retried after RECLAIM_RETRY_SECS. Completed
+      # components are skipped, so no completed destructive sweep repeats.
+      try:
+        result = await self.effects.reclaim(self.data_dir, tier, done)
+      except Exception:
+        log.warning("storage guard: reclaim failed tier=%s", tier, exc_info=True)
+        result = ReclaimOutcome(0, done)
+      outcome.reclaimed_bytes = result.reclaimed_bytes
       # The critical sweep covers everything the constrained one would delete.
-      self._reclaimed.update(("constrained", tier))
-      outcome.reclaimed_bytes = await self.effects.reclaim(self.data_dir, tier)
+      for covered in ((tier, "constrained") if tier == "critical" else (tier,)):
+        self._reclaim_completed[covered] = (
+          self._reclaim_completed.get(covered, frozenset()) | result.completed
+        )
+        self._next_reclaim[covered] = now + RECLAIM_RETRY_SECS
       if outcome.reclaimed_bytes:
         log.info(
           "storage guard reclaimed %d MiB of disposable data",
@@ -384,7 +432,7 @@ class StorageGuard:
       math.inf if result.state == "unsupported" else now + ARM_RETRY_SECS
     )
     self.reserve_state, self.reserve_detail = (
-      "unavailable" if result.state == "unsupported" else "released",
+      ("reduced" if result.held_bytes else "unavailable" if result.state == "unsupported" else "released"),
       result.detail,
     )
     log.warning(
@@ -466,13 +514,15 @@ def start_guard(data_dir: str | Path) -> StorageGuard:
 def reserve_report(data_dir: str | Path) -> dict[str, Any]:
   """The recovery reserve as the capacity status shows it.
 
-  ``armed`` while the file holds its space; otherwise ``unavailable`` when the
-  filesystem cannot hold one (with the reason) or ``released``.
+  ``armed`` only at target size; ``reduced`` when a resize failed but the old
+  reserve remains, otherwise ``unavailable`` or ``released``.
   """
   held = disk_reserve.held_bytes(data_dir)
-  if held:
-    return {"state": "armed", "held_bytes": held, "detail": ""}
   guard = _guard
+  if held:
+    state = "reduced" if guard is not None and guard.reserve_state == "reduced" else "armed"
+    return {"state": state, "held_bytes": held,
+            "detail": guard.reserve_detail if state == "reduced" else ""}
   unavailable = guard is not None and guard.reserve_state == "unavailable"
   return {
     "state": "unavailable" if unavailable else "released",

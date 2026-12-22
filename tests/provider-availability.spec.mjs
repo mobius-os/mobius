@@ -71,14 +71,14 @@ test('picker exposes configured providers without leaking unavailable registry r
   expect(chat?.id).toBeTruthy()
   await openPicker(page, chat.id)
 
-  const configuredRows = page.locator('button.csp-row__model-button:not([disabled])')
+  const configuredRows = page.locator('button.model-option__button:not([disabled])')
     .filter({ hasText: 'OpenAI Codex' })
   await expect(configuredRows).toHaveCount(2)
 
   // If Claude happens to be the owner's saved provider, its one selected row
   // may remain for context. The other registry rows must stay hidden and the
   // retained row must be disabled and clearly marked unavailable.
-  const unavailableRows = page.locator('button.csp-row__model-button').filter({ hasText: 'Claude Code' })
+  const unavailableRows = page.locator('button.model-option__button').filter({ hasText: 'Claude Code' })
   const unavailableCount = await unavailableRows.count()
   expect(unavailableCount).toBeLessThanOrEqual(1)
   if (unavailableCount === 1) {
@@ -150,7 +150,7 @@ test('model and effort choices stay interactive while saves remain ordered', asy
 
   await openPicker(page, chat.id)
 
-  const rows = page.locator('button.csp-row__model-button').filter({ hasText: providerLabel })
+  const rows = page.locator('button.model-option__button').filter({ hasText: providerLabel })
   await expect(rows).toHaveCount(3)
   const first = rows.filter({ hasText: 'Test model 1' })
   const second = rows.filter({ hasText: 'Test model 2' })
@@ -186,8 +186,13 @@ test('model and effort choices stay interactive while saves remain ordered', asy
   // Even a same-provider pick carries discovery's ownership. A cold server
   // catalog or stale picker must not turn a newer model into a split pair.
   expect(startedProviders.slice(0, 2)).toEqual([provider, provider])
-  expect(startedSettings[2].model).toBeUndefined()
+  // The effort save also commits the drafted model with its provider, so an
+  // earlier model pick whose PATCH failed is saved by a later effort pick.
+  // It must carry the newest pick, never the older model held in flight.
+  expect(startedProviders[2]).toBe(provider)
+  expect(startedSettings[2].model).toBe(modelIds[1])
   expect(startedSettings[2].effort).toBeTruthy()
+  expect(startedSettings[2].effort_by_provider?.[provider]).toBe(startedSettings[2].effort)
   await expect(second).toHaveAttribute('aria-pressed', 'true')
   await expect(alternateEffort).toHaveAttribute('aria-checked', 'true')
 })

@@ -2,8 +2,9 @@
  * ComposerPopover — the brain button in the chat composer and the popover
  * it opens. Four sections in one popover:
  *
- *   1. Attach files — calls `onAttachClick` (parent owns the hidden
- *      <input type="file"> so it can clear .value after each pick).
+ *   1. Files or photos — calls `onAttachClick` (parent owns the hidden
+ *      <input type="file"> so it can clear .value after each pick); beside
+ *      it, Slash commands (`onSlashCommandsClick`) opens the command menu.
  *   2. Apps built here and artifacts touched by this chat.
  *   3. Model / effort / summary / automation — renders
  *      <ChatSettingsPanel> when a chatInfo is available; omitted on a fresh
@@ -21,7 +22,7 @@
  *
  * A draft-first New Chat mounts this canonical control immediately. Actions
  * that need the row defer their reads through `chatReady`; local draft actions
- * such as Attach files remain available throughout allocation.
+ * such as Files or photos remain available throughout allocation.
  *
  * Soft-keyboard contract: opening or using this popover preserves whether the
  * owning textarea was focused. The brain trigger suppresses native button focus
@@ -34,7 +35,7 @@
  * the defensive next-frame blur for Android's occasional focus restoration.
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Code,
@@ -45,8 +46,7 @@ import {
 import ChatAgentNetwork from './ChatAgentNetwork.jsx'
 import BrainUsageIcon from './BrainUsageIcon.jsx'
 import AppIcon from '../AppIcon.jsx'
-import ChatSettingsPanel from './ChatSettingsPanel.jsx'
-import { providerSetupHandlers } from './ModelPickerRow.jsx'
+import { providerSetupHandlers } from './providerSetupLinks.js'
 import ArtifactPickerSection from './ArtifactPickerSection.jsx'
 import {
   chatArtifactPickerItems,
@@ -54,7 +54,7 @@ import {
 } from './chatArtifacts.js'
 import { api, apiFetch } from '../../api/client.js'
 import { chatAppArtifactQueries, chatQueries } from '../../hooks/queries.js'
-import { measurePopoverMaxHeight } from './composerPopoverHeight.js'
+import { usePopoverMaxHeight } from './composerPopoverHeight.js'
 import { focusComposerElement } from './composerFocusPolicy.js'
 import useModelSelectionPopover from './hooks/useModelSelectionPopover.js'
 import useComposerPopoverClose from './hooks/useComposerPopoverClose.js'
@@ -73,11 +73,17 @@ import { formatUsageMenuText } from './chatUsageFormat.js'
 import { useChatChanges } from './useChatChanges.js'
 import './ChatWork.css'
 
+// The picker is not part of the chat's first paint; opening the Brain menu
+// is the first point at which its model catalogue and controls are needed.
+const ChatSettingsPanel = lazy(() => import('./ChatSettingsPanel.jsx'))
+
 export default function ComposerPopover({
   chatInfo,
+  showPicker = true,
   chatId,
   chatReady = true,
   onAttachClick,
+  onSlashCommandsClick,
   onChangeChatInfo,
   onOpenProviderSettings,
   // Live-derived in the parent: `chatInfo.has_assistant_turns` is
@@ -88,6 +94,7 @@ export default function ComposerPopover({
   // flag with a `messages.some(m => m.role === 'assistant')`
   // check and passes the result down.
   hasAssistantTurns,
+  canHandoff,
   autoResumeEnabled,
   autoResumeSaving,
   autoResumeError,
@@ -128,12 +135,21 @@ export default function ComposerPopover({
   // AFTER React commits — on iOS Safari the focus state can shift
   // between the click handler and the post-commit effect, leaving
   // the ref stale. Sync capture in onClick is reliable.
-  const { open, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
+  const { open, selectingModel, setOpen, wasInputFocusedRef } = useModelSelectionPopover(
     modelSelectionRequest,
     composerInputRef,
   )
+  // After a reply, changing providers requires a handoff, not just a settings save.
+  let recoveryScope = null
+  if (selectingModel && (embedded || !showPicker)) {
+    const currentOnly = !showPicker || chatInfo?.provider_switch_locked
+      || (hasAssistantTurns && !canHandoff)
+    recoveryScope = currentOnly ? 'current' : 'all'
+  }
+  // Each context row is offered by the chat's owner (ChatView), which leaves
+  // out what an embedded chat's session may not read.
   const usageQuery = chatQueries.usage.useQuery(chatId, {
-    enabled: Boolean(open && !embedded && chatReady && chatId && onOpenUsage),
+    enabled: Boolean(open && chatReady && chatId && onOpenUsage),
   })
   const usageSummary = formatUsageMenuText(usageQuery.data?.totals, usageQuery.data?.coverage)
   const artifactsQuery = useQuery({
@@ -204,47 +220,13 @@ export default function ComposerPopover({
   // the chat pane (which clips with `overflow: hidden`) and the keyboard-shrunk
   // visible viewport. See composerPopoverHeight.js for why CSS viewport units
   // can't express either boundary.
-  const [maxHeight, setMaxHeight] = useState(null)
+  const maxHeight = usePopoverMaxHeight(triggerRef, open)
 
   function preservePickerInputFocus(event) {
     event.preventDefault()
     if (!wasInputFocusedRef.current) return
     requestAnimationFrame(() => focusComposerElement(composerInputRef?.current))
   }
-
-  useLayoutEffect(() => {
-    if (!open) return
-    const measure = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      setMaxHeight(measurePopoverMaxHeight(trigger))
-    }
-    measure()
-    // The keyboard animates in/out, and iOS scrolls the layout viewport during
-    // that animation, so re-measure on every viewport event for as long as the
-    // panel is open rather than trusting the open-time measurement.
-    window.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('resize', measure)
-    window.visualViewport?.addEventListener('scroll', measure)
-    // Observe BOTH owners of the available room. The form can grow, while the
-    // chat pane can shrink without changing the form's size. In particular,
-    // useShellVisualViewport fits the shell on the next animation frame, after
-    // this viewport listener has measured the old layout. Observing only the
-    // form leaves the old cap in place and clips the panel's first controls.
-    const resizeObserver = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(measure)
-      : null
-    const form = triggerRef.current?.closest('.chat__form')
-    if (form) resizeObserver?.observe(form)
-    const chat = triggerRef.current?.closest('.chat')
-    if (chat) resizeObserver?.observe(chat)
-    return () => {
-      window.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('resize', measure)
-      window.visualViewport?.removeEventListener('scroll', measure)
-      resizeObserver?.disconnect()
-    }
-  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -293,6 +275,12 @@ export default function ComposerPopover({
       focusComposerElement(composerInputRef?.current)
     }
     onAttachClick()
+  }
+
+  function handleSlashCommands() {
+    if (!onSlashCommandsClick) return
+    setOpen(false)
+    onSlashCommandsClick()
   }
 
   function handleOpenInspector() {
@@ -367,7 +355,7 @@ export default function ComposerPopover({
       setIconDropQueue([])
       acknowledgeUnseenAppUpdates(appTouches)
     }
-    setOpen(current => !current)
+    setOpen(!open)
     if (!wasFocused && el) {
       requestAnimationFrame(() => {
         if (document.activeElement === el) el.blur()
@@ -434,20 +422,29 @@ export default function ComposerPopover({
           style={maxHeight !== null ? { maxHeight: `${maxHeight}px` } : undefined}
         >
           <div className="composer-popover__section">
-            {onAttachClick && (
-              <button
-                type="button"
-                className="composer-popover__row"
-                onClick={handleAttach}
-              >
-                <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
-                <span className="composer-popover__row-main">
-                  <span className="composer-popover__row-title">Attach files</span>
-                  <span className="composer-popover__row-sub">
-                    Images, PDFs, code
-                  </span>
-                </span>
-              </button>
+            {(onAttachClick || onSlashCommandsClick) && (
+              <div className="composer-popover__quick-row">
+                {onAttachClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleAttach}
+                  >
+                    <span className="composer-popover__row-icon"><Paperclip width={20} height={20} /></span>
+                    <span className="composer-popover__row-title">Files or photos</span>
+                  </button>
+                )}
+                {onSlashCommandsClick && (
+                  <button
+                    type="button"
+                    className="composer-popover__row composer-popover__quick"
+                    onClick={handleSlashCommands}
+                  >
+                    <span className="composer-popover__row-icon composer-popover__slash-glyph" aria-hidden="true">/</span>
+                    <span className="composer-popover__row-title">Slash commands</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
           {!embedded && artifactsAppId && artifactsQuery.isError && !artifactItems.length && (
@@ -475,29 +472,37 @@ export default function ComposerPopover({
               onOpenArtifact={handleOpenArtifactItem}
             />
           )}
-          {chatReady && chatInfo && chatId && (
+          {chatReady && chatInfo && chatId && (showPicker || selectingModel) && (
             <div className="composer-popover__section composer-popover__section--picker">
-              <ChatSettingsPanel
-                chatId={chatId}
-                chat={chatInfo}
-                provider={chatInfo.provider}
-                effective={resolvedChatSettings(chatInfo)}
-                hasAssistantTurns={hasAssistantTurns}
-                autoResumeEnabled={autoResumeEnabled}
-                autoResumeSaving={autoResumeSaving}
-                autoResumeError={autoResumeError}
-                onAutoResumeChange={onAutoResumeChange}
-                onChange={onChangeChatInfo}
-                {...providerSetupHandlers({
-                  embedded,
-                  onOpenProviderSettings,
-                  onOpenApp: onOpenAppArtifact,
-                  close: () => setOpen(false),
-                })}
-                providerSwitchState={providerSwitchState}
-                settingsSaveTailRef={settingsSaveTailRef}
-                providerUsage={providerUsage}
-              />
+              <Suspense fallback={
+                <div className="composer-popover__row" role="status">Loading chat settings…</div>
+              }>
+                <ChatSettingsPanel
+                  chatId={chatId}
+                  chat={chatInfo}
+                  provider={chatInfo.provider}
+                  effective={resolvedChatSettings(chatInfo)}
+                  hasAssistantTurns={hasAssistantTurns}
+                  autoResumeEnabled={autoResumeEnabled}
+                  autoResumeSaving={autoResumeSaving}
+                  autoResumeError={autoResumeError}
+                  onAutoResumeChange={onAutoResumeChange}
+                  recoveryScope={recoveryScope}
+                  onChange={recoveryScope ? change => {
+                    onChangeChatInfo(change)
+                    if (change.effective?.model) setOpen(false)
+                  } : onChangeChatInfo}
+                  {...providerSetupHandlers({
+                    embedded,
+                    onOpenProviderSettings,
+                    onOpenApp: onOpenAppArtifact,
+                    close: () => setOpen(false),
+                  })}
+                  providerSwitchState={providerSwitchState}
+                  settingsSaveTailRef={settingsSaveTailRef}
+                  providerUsage={providerUsage}
+                />
+              </Suspense>
             </div>
           )}
           {!embedded && onOpenChanges && (
@@ -524,7 +529,7 @@ export default function ComposerPopover({
             </div>
           )}
           {!embedded && chatReady && chatId && <ChatAgentNetwork chatId={chatId} onOpen={() => { setOpen(false); onOpenNetwork?.() }} />}
-          {!embedded && (onOpenUsage || onOpenSummary || onOpenInspector) && (
+          {(onOpenUsage || onOpenSummary || onOpenInspector) && (
           <div className="composer-popover__section composer-popover__section--context">
             {onOpenUsage && (
               <button
@@ -557,7 +562,7 @@ export default function ComposerPopover({
                 <span className="composer-popover__row-main">
                   <span className="composer-popover__row-title">Chat summary</span>
                   <span className="composer-popover__row-sub">
-                    Name, summary, full digest
+                    Name, summary, journal
                   </span>
                 </span>
               </button>

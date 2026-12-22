@@ -1136,6 +1136,19 @@ def _wait_carrier_can_schedule(carrier: models.ChatRun) -> bool:
   return carrier.status == "running" and carrier.provider_execution_admitted is False
 
 
+def has_automatically_resumable_wait(db: Session) -> bool:
+  """Whether a fired result can still wake its chat without owner action."""
+  owed = db.query(models.ChatWait).join(
+    models.Chat, models.Chat.id == models.ChatWait.chat_id,
+  ).filter(_FIRED_UNDELIVERED, models.Chat.deleted_at.is_(None))
+  for row in owed.yield_per(32):
+    if row.kind != "platform_activation" and wait_delivery_blocker(db, row):
+      continue
+    if not wait_resume_blocker(db, row):
+      return True
+  return False
+
+
 async def _deliver_resume(row_id: str) -> bool:
   """Deliver one met/expired wait's resume to its chat and stamp the latch."""
   import app.chat_queue as chat_queue
@@ -1170,7 +1183,8 @@ async def _deliver_resume(row_id: str) -> bool:
     chat_id = row.chat_id
     outcome = _OUTCOMES[row.status]
     activation = row.kind == "platform_activation"
-    if not activation and _closed_wait_goal(db, row):
+    blocker = None if activation else wait_delivery_blocker(db, row)
+    if blocker == "goal_closed":
       goal = db.get(models.ChatGoal, row.goal_id)
       disposition = (
         "retired_by_goal_outcome" if goal is not None and goal.chat_id == row.chat_id
@@ -1182,7 +1196,7 @@ async def _deliver_resume(row_id: str) -> bool:
                 models.ChatWait.result_disposed_at: now_naive_utc()}, synchronize_session=False)
       db.commit()
       return False
-    if not activation and _held_wait_goal(db, row):
+    if blocker == "goal_held":
       return False
     if activation:
       from app.platform_restart import activation_notice
@@ -1399,6 +1413,18 @@ async def sweep_due_waits(*, force_kind: str | None = None) -> int:
   return delivered
 
 
+def _activation_verdict(row_id: str) -> tuple[str, str] | None:
+  from app.database import SessionLocal
+  from app.platform_restart import activation_wait_verdict
+
+  with SessionLocal() as db:
+    current = db.query(models.ChatWait).filter(
+      models.ChatWait.id == row_id,
+      models.ChatWait.status == "armed",
+    ).first()
+    return None if current is None else activation_wait_verdict(db, current)
+
+
 async def _check_one(row_id: str) -> bool:
   """Record one check durably; return whether its result is ready for delivery."""
   from app.database import SessionLocal
@@ -1424,15 +1450,11 @@ async def _check_one(row_id: str) -> bool:
     met = due_at is not None and now >= due_at
     check_failed = False
   elif kind == "platform_activation":
-    with SessionLocal() as db:
-      current = db.query(models.ChatWait).filter(
-        models.ChatWait.id == row_id,
-        models.ChatWait.status == "armed",
-      ).first()
-      if current is None:
-        return False
-      from app.platform_restart import activation_wait_verdict
-      verdict, output = activation_wait_verdict(db, current)
+    # A met verdict compares the served tree with git; keep it off the loop.
+    checked = await asyncio.to_thread(_activation_verdict, row_id)
+    if checked is None:
+      return False
+    verdict, output = checked
     met = verdict == "met"
     check_failed = verdict == "failed"
     exit_code = 0 if met else (2 if check_failed else 1)

@@ -23,11 +23,24 @@ from app.config import get_settings
 log = logging.getLogger(__name__)
 
 
+_BAKED_RUNNER = Path("/app/scripts/app-job-runner.py")
+
+
+def _live_runner() -> Path:
+  return Path(__file__).resolve().parent.parent / "scripts" / "app-job-runner.py"
+
+
 def runner_script() -> Path:
-  live = Path(__file__).resolve().parent.parent / "scripts" / "app-job-runner.py"
+  live = _live_runner()
   if live.is_file():
     return live
-  return Path("/app/scripts/app-job-runner.py")
+  return _BAKED_RUNNER
+
+
+def installed_runner_paths() -> frozenset[str]:
+  """The two places the app-job runner can be installed: the live platform copy
+  and the one baked into the image. A crontab line may name either."""
+  return frozenset({str(_live_runner()), str(_BAKED_RUNNER)})
 
 
 def runner_command(

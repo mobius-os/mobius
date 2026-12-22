@@ -165,7 +165,7 @@ for (const openFirst of [true, false]) {
     // Attach row after visiting the end of a long model/settings list.
     await panel.evaluate(menu => { menu.scrollTop = menu.scrollHeight })
     await panel.evaluate(menu => { menu.scrollTop = 0 })
-    await expect(panel.getByRole('button', { name: /Attach files/ })).toBeInViewport()
+    await expect(panel.getByRole('button', { name: /Files or photos/ })).toBeInViewport()
 
     // A pane-only resize has no viewport event and still changes the room.
     await painted.locator('.chat').evaluate(chat => { chat.style.height = '330px' })

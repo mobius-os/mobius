@@ -3,7 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QueryClient } from '@tanstack/react-query'
 import { api } from '../../../api/client.js'
-import { fetchFreshShellList } from '../shellListReconciliation.js'
+import { chatIdsToReconcileAfterReconnect, fetchFreshShellList } from '../shellListReconciliation.js'
+import { withProjectChatsOnScreen } from '../workspaceView.js'
 import {
   applyAppActivityEvent,
   applyAppActivitySeenEvent,
@@ -23,9 +24,9 @@ function freshReader(t, queryClient, fetch, kind = 'chats') {
 
 test('fresh chat reconciliation requests live-only truth and replaces the old cached row', async t => {
   const client = new QueryClient()
-  client.setQueryData(['chats'], [{ pending_question_id: 'answered' }])
+  client.setQueryData(['chats'], [{ id: 'asked', pending_question_id: 'answered' }])
   let options
-  const fresh = freshReader(t, client, async value => { options = value; return [{ pending_question_id: null }] })
+  const fresh = freshReader(t, client, async value => { options = value; return [{ id: 'asked', pending_question_id: null }] })
   try {
     await fresh()
     assert.equal(options.cache, 'no-store')
@@ -181,4 +182,20 @@ test('app_activity_seen clears the cached dot and stops a delayed older event re
     assert.equal(applyAppActivityEvent(client, appQueries.keys.all, activityEvent({ unseenActivityVersion: 5 }), seen), true)
     assert.equal(client.getQueryData(appQueries.keys.all)[0].unseen_activity_version, 5)
   } finally { client.clear() }
+})
+
+test('after a reconnect, the chat in front of a project catches up even when it is not running', () => {
+  // A run started and finished in the project chat while the stream was down.
+  const rows = [
+    { id: 'project-chat', running: false },
+    { id: 'hidden-idle', running: false },
+    { id: 'hidden-running', running: true },
+    { id: 'local-start', running: false },
+  ]
+  const onScreenChatIds = withProjectChatsOnScreen(new Set(['local-start']), ['project-chat'])
+  assert.deepEqual(chatIdsToReconcileAfterReconnect(rows, {
+    onScreenChatIds,
+    // A mounted stream still owns this start; re-reading it could retire the send.
+    locallyOwnedChatIds: new Set(['local-start']),
+  }), ['project-chat', 'hidden-running'])
 })

@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 import hashlib
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session
 
 from app import (
-  fs_locks, github_app_source, github_auth, models, settled, store_listing_source,
+  app_git, fs_locks, github_app_source, github_auth, models, settled, store_listing_source,
 )
 from app.community_broker import (
   COMMUNITY_PREFIX,
@@ -26,6 +28,7 @@ from app.community_broker import (
   community_broker,
 )
 from app.community_publish import (
+  PAYMENTS_UNCHECKED,
   CommunityPublicationJournal,
   CommunityPublicationError,
   build_public_snapshot,
@@ -36,6 +39,7 @@ from app.community_publish import (
   new_publication_journal,
   public_store_listing,
   store_listing_review,
+  takes_payments,
   read_public_snapshot,
   public_store_asset,
   read_public_store_asset_bytes,
@@ -59,6 +63,10 @@ _RETRYABLE_ADMISSION_CODES = {
   "request_in_progress",
   "rate_limited",
   "temporarily_unavailable",
+  # The same version is listed once its creator can be paid.
+  "creator_market_disabled",
+  "payouts_required",
+  "payouts_unavailable",
 }
 _publication_locks: "WeakValueDictionary[str, asyncio.Lock]" = WeakValueDictionary()
 
@@ -99,12 +107,15 @@ def _store_owner_control(
   return owner
 
 
-class PublishLocalGitHubAppIn(BaseModel):
+class FindPublishedSourceIn(BaseModel):
   app_id: int = Field(gt=0)
   repository_name: str = Field(
     min_length=1, max_length=100,
     pattern=r"^[A-Za-z0-9_.-]+$",
   )
+
+
+class PublishLocalGitHubAppIn(FindPublishedSourceIn):
   confirm_source_public: Literal[True]
   public_identity: Literal["github"] = "github"
 
@@ -119,6 +130,17 @@ class ExistingGitHubRevisionIn(BaseModel):
   manifest_path: Literal["mobius.json"] = "mobius.json"
   public_identity: _PUBLIC_IDENTITY = "anonymous"
   contribution_id: str = Field(default="", max_length=200)
+  # Declares that this release deliberately restarts the app's published
+  # history (for example after removing private data). Only consulted when
+  # the commit really does not continue the previous release; see
+  # `_require_release_continuity`.
+  history_restart_reason: Annotated[
+    str,
+    StringConstraints(
+      strip_whitespace=True, min_length=1,
+      max_length=app_git.HISTORY_RESTART_REASON_MAX,
+    ),
+  ] | None = None
 
 
 class ReviewIn(BaseModel):
@@ -349,6 +371,39 @@ async def _listed_in_store(app: models.App, files: list[dict[str, str]]) -> bool
       return True
     offset = payload.get("next_offset")
   return False
+
+
+async def _payments_refusal(
+  files: list[dict[str, str]],
+) -> CommunityPublicationError | None:
+  """Why the Store will not list this app with payments in it, or None.
+
+  Asked before the source goes to GitHub, because the Host refuses such a
+  listing only once the source is already public. No answer is a refusal of
+  its own (``payments_unchecked``): an app with payments then waits rather
+  than becoming public on a guess. A listing's preview says so too, but keeps
+  publishing on offer: only that can tell whether GitHub already has the
+  revision, and it asks again before it writes.
+  """
+  if not takes_payments(files):
+    return None
+  try:
+    answer, _, _ = await community_broker.request("GET", f"{COMMUNITY_PREFIX}/payments")
+  except CommunityBrokerError:
+    answer = None
+  allowed = answer.get("allowed") if isinstance(answer, dict) else None
+  if allowed is True:
+    return None
+  if allowed is not False:
+    return CommunityPublicationError(
+      "Möbius couldn't check whether you can be paid, which an app with payments "
+      "needs before it can be published. Try again in a few minutes.",
+      PAYMENTS_UNCHECKED, 503,
+    )
+  return CommunityPublicationError(
+    str(answer.get("message") or "Your apps can't take payments yet.")[:400],
+    str(answer.get("code") or "payouts_required")[:128],
+  )
 
 
 def _publication_journal(
@@ -596,25 +651,7 @@ async def publish_local_app_to_github(
   so a reload or retry can finish the listing without repeating publication.
   """
   _idempotency(idempotency_key)
-  app = (
-    db.query(models.App)
-    .filter(models.App.id == body.app_id, models.App.deleted_at.is_(None))
-    .first()
-  )
-  if app is None:
-    raise HTTPException(404, "App not found.")
-  token = github_auth.get_token()
-  if not token:
-    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
-  try:
-    identity, _, _ = await community_broker.request("GET", "/identity")
-  except CommunityBrokerError as exc:
-    raise _broker_error(exc) from exc
-  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
-  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
-  if not issuer or not subject:
-    raise HTTPException(409, "Link a Möbius identity before publishing.")
-
+  app, token, issuer, subject = await _local_publisher(db, body.app_id)
   try:
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
@@ -624,6 +661,15 @@ async def publish_local_app_to_github(
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
     ) from exc
+
+  async def require_payments_allowed() -> None:
+    # Asked right before the first GitHub write: an earlier answer may no longer
+    # hold, and nothing takes the source back once it is public.
+    refusal = await _payments_refusal(files)
+    if refusal is not None:
+      raise HTTPException(
+        refusal.status_code, {"code": refusal.code, "message": refusal.detail},
+      )
 
   local_app_id = _local_app_id(app)
   async with _publication_lock(local_app_id):
@@ -671,6 +717,7 @@ async def publish_local_app_to_github(
         repository_name=body.repository_name,
         accepted_commit=accepted_commit,
         files=files,
+        before_first_write=require_payments_allowed,
       )
       journal = new_publication_journal(
         local_app_id=local_app_id,
@@ -730,6 +777,104 @@ async def publish_local_app_to_github(
   return response
 
 
+class _SourceNotOnGitHub(Exception):
+  """Looking for a revision reached the point where only a push would go on."""
+
+
+@router.post(
+  "/publications/github/find",
+  dependencies=[Depends(reject_cross_site)],
+)
+async def find_published_source(
+  body: FindPublishedSourceIn,
+  db: Session = Depends(get_db),
+  _: models.Owner = Depends(store_github_owner_control),
+) -> dict[str, Any]:
+  """Look for the accepted revision on GitHub under the name the owner gives.
+
+  A push can reach GitHub while its reply is lost, so nothing here records that
+  the source is public. Publishing would find it again, but publishing is not
+  offered while the Store refuses the app's payments. This only reads GitHub,
+  needs no payout answer and never asks the Store to list anything: a revision
+  it finds is recorded as waiting for its listing, like any other publication
+  whose source is public.
+  """
+  app, token, issuer, subject = await _local_publisher(db, body.app_id)
+  try:
+    async with fs_locks.source_dir_lock(str(app.source_dir)):
+      accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
+  except CommunityPublicationError as exc:
+    raise HTTPException(
+      exc.status_code, {"code": exc.code, "message": exc.detail},
+    ) from exc
+
+  async def only_look() -> None:
+    raise _SourceNotOnGitHub
+
+  local_app_id = _local_app_id(app)
+  async with _publication_lock(local_app_id):
+    repository_name = body.repository_name.casefold()
+    journal = _publication_journal(
+      local_app_id=local_app_id,
+      accepted_commit=accepted_commit,
+      repository_name=repository_name,
+    )
+    if journal is None:
+      try:
+        repository, source_commit_sha = await _publish_local_source(
+          app=app,
+          token=token,
+          issuer=issuer,
+          subject=subject,
+          local_app_id=local_app_id,
+          repository_name=body.repository_name,
+          accepted_commit=accepted_commit,
+          files=files,
+          before_first_write=only_look,
+        )
+      except _SourceNotOnGitHub:
+        return {"found": False}
+      except HTTPException as exc:
+        # The name belongs to a repository that is not this app's.
+        if exc.status_code == 409:
+          return {"found": False}
+        raise
+      journal = new_publication_journal(
+        local_app_id=local_app_id,
+        accepted_commit=accepted_commit,
+        repository_name=repository_name,
+        repository=repository,
+        source_commit_sha=source_commit_sha,
+      )
+      _record_source_public(journal)
+    return {"found": True, "publication": _journal_projection(journal)}
+
+
+async def _local_publisher(
+  db: Session, app_id: int,
+) -> tuple[models.App, str, str, str]:
+  """The app, the GitHub token and the linked identity a publication needs."""
+  app = (
+    db.query(models.App)
+    .filter(models.App.id == app_id, models.App.deleted_at.is_(None))
+    .first()
+  )
+  if app is None:
+    raise HTTPException(404, "App not found.")
+  token = github_auth.get_token()
+  if not token:
+    raise HTTPException(401, "Connect GitHub in Contribute before publishing.")
+  try:
+    identity, _, _ = await community_broker.request("GET", "/identity")
+  except CommunityBrokerError as exc:
+    raise _broker_error(exc) from exc
+  issuer = str(identity.get("issuer") or "") if isinstance(identity, dict) else ""
+  subject = str(identity.get("subject") or "") if isinstance(identity, dict) else ""
+  if not issuer or not subject:
+    raise HTTPException(409, "Link a Möbius identity before publishing.")
+  return app, token, issuer, subject
+
+
 async def _publish_local_source(
   *,
   app: models.App,
@@ -740,8 +885,14 @@ async def _publish_local_source(
   repository_name: str,
   accepted_commit: str,
   files: list[dict[str, str]],
+  before_first_write: Callable[[], Awaitable[None]],
 ) -> tuple[str, str]:
-  """Publish one accepted source tree, or reuse its managed GitHub commit."""
+  """Publish one accepted source tree, or reuse its managed GitHub commit.
+
+  The caller holds the app's publication lock. A revision that is already on
+  GitHub is found first; otherwise ``before_first_write`` decides whether
+  anything is sent (see ``push_accepted_source``).
+  """
   async with github_app_source.github_api_client(token) as github:
     user, _ = await github_app_source.github_json(github, "GET", "/user")
     pushed = await github_app_source.push_accepted_source(
@@ -758,6 +909,7 @@ async def _publish_local_source(
       local_app_id=local_app_id,
       accepted_commit=accepted_commit,
       files=files,
+      before_first_write=before_first_write,
     )
   return pushed.repository, pushed.commit_sha
 
@@ -791,10 +943,18 @@ async def preview_local_app_publication(
       # Without the Store's answer, the License item says what a new
       # listing needs; publishing asks again.
       listed = False
+    payments_refusal = None
+    # A revision that is already public waits for no answer: publishing it again
+    # only finishes its listing.
+    if takes_payments(files):
+      journal = read_publication_journal(_local_app_id(app))
+      if journal is None or journal.accepted_commit != accepted_commit:
+        payments_refusal = await _payments_refusal(files)
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(
       store_listing_review, files, problems, listed=listed,
+      payments_refusal=payments_refusal,
     )
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       await settled.run_settled(
@@ -935,7 +1095,33 @@ async def _prepare_existing_github_revision(
       issuer=issuer, subject=subject, repository=canonical_repo,
       parent_sha=parent_sha, manifest_path=body.manifest_path,
     )
-    branch = "mobius-release-" + marker[-17:-1]
+    # A declared restart gets its own proof branch: proofs are immutable and a
+    # plain proof of the same commit may already back an earlier revision, so
+    # neither form ever replaces the other. Retrying either form reuses its
+    # own branch; a retried restart keeps the reason it was first declared
+    # with. The Host-checked proof marker is the same for both.
+    plain_branch = "mobius-release-" + marker[-17:-1]
+    restarts_history = await _require_release_continuity(
+      client, canonical_repo, parent_sha,
+      restart_reason=body.history_restart_reason,
+    )
+    if not restarts_history and body.history_restart_reason:
+      # A declared restart whose first attempt went live before its answer
+      # was lost now continues its own proof: retry it in the same form, so
+      # the idempotent publish names the same proof commit again.
+      _, restart_status = await github_app_source.github_json(
+        client, "GET",
+        f"/repos/{encoded_repo}/git/ref/heads/"
+        + quote(plain_branch + "-restart", safe=""),
+        allow_not_found=True,
+      )
+      restarts_history = restart_status != 404
+    branch = plain_branch + ("-restart" if restarts_history else "")
+    proof_message = f"Möbius App Store release proof\n\n{marker}"
+    if restarts_history:
+      proof_message += "\n\n" + app_git.history_restart_message(
+        body.history_restart_reason or "",
+      )
     ref_path = f"/repos/{encoded_repo}/git/ref/heads/{quote(branch, safe='')}"
     ref, ref_status = await github_app_source.github_json(
       client, "GET", ref_path, allow_not_found=True,
@@ -944,7 +1130,7 @@ async def _prepare_existing_github_revision(
       proof_commit, _ = await github_app_source.github_json(
         client, "POST", f"/repos/{encoded_repo}/git/commits",
         body={
-          "message": f"Möbius App Store release proof\n\n{marker}",
+          "message": proof_message,
           "tree": tree_sha,
           "parents": [parent_sha],
         },
@@ -961,12 +1147,19 @@ async def _prepare_existing_github_revision(
       proof_commit, _ = await github_app_source.github_json(
         client, "GET", f"/repos/{encoded_repo}/commits/{proof_sha}",
       )
-      proof_message = str((proof_commit.get("commit") or {}).get("message") or "")
+      existing_message = str(
+        (proof_commit.get("commit") or {}).get("message") or "",
+      )
       proof_parents = {
         str(item.get("sha") or "").lower()
         for item in (proof_commit.get("parents") or []) if isinstance(item, dict)
       }
-      if marker not in proof_message or parent_sha not in proof_parents:
+      if (
+        marker not in existing_message
+        or parent_sha not in proof_parents
+        or app_git.declared_history_restart(existing_message).declared
+        != restarts_history
+      ):
         raise HTTPException(
           409, "The existing Möbius release proof branch does not match this revision.",
         )
@@ -986,6 +1179,149 @@ async def _prepare_existing_github_revision(
   if local_app_id:
     payload["local_app_id"] = local_app_id
   return payload, key
+
+
+_HISTORY_UNVERIFIED = {
+  "code": "release_history_unavailable",
+  "message": (
+    "Möbius couldn't confirm that this release continues the app's published "
+    "history, so it wasn't published. Try again in a moment."
+  ),
+  "retryable": True,
+}
+
+
+async def _previous_release_commits(repository: str) -> set[str]:
+  """The commits this publisher's live listings of ``repository`` pin now.
+
+  Read from the identity broker's publication records, every page of them.
+  Anything unreadable fails closed: a release is never published unchecked
+  because the previous one could not be looked up.
+  """
+  commits: set[str] = set()
+  offset: int | None = 0
+  while offset is not None:
+    # A page that does not move forward, or one past the cap, would leave the
+    # answer incomplete.
+    if offset > 10_000:
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    try:
+      payload, _, _ = await community_broker.request(
+        "GET", f"{COMMUNITY_PREFIX}/publications",
+        params={"limit": 100, "offset": offset},
+      )
+    except CommunityBrokerError as exc:
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED)) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    for item in payload["items"]:
+      if not isinstance(item, dict):
+        continue
+      commit = str(item.get("commit_sha") or "").lower()
+      if (
+        str(item.get("status") or "").casefold() == "live"
+        and str(item.get("repository") or "").casefold() == repository.casefold()
+        and re.fullmatch(r"[0-9a-f]{40}", commit)
+      ):
+        commits.add(commit)
+    next_offset = payload.get("next_offset")
+    if next_offset is not None and (
+      not isinstance(next_offset, int) or next_offset <= offset
+    ):
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED))
+    offset = next_offset
+  return commits
+
+
+async def _github_commit(
+  client: httpx.AsyncClient, encoded_repo: str, sha: str,
+) -> dict[str, Any] | None:
+  commit, _ = await github_app_source.github_json(
+    client, "GET", f"/repos/{encoded_repo}/git/commits/{sha}",
+    allow_not_found=True,
+  )
+  return commit
+
+
+async def _release_continues_on_github(
+  client: httpx.AsyncClient, encoded_repo: str, previous: str, commit: str,
+) -> bool:
+  """GitHub's answer to ``app_git._release_continues``, the installs' test.
+
+  A Store release is a content-free proof commit whose single parent holds
+  its tree; the next release descends from that parent, so the parent stands
+  in for the proof. A previous release GitHub no longer has (its history was
+  rewritten and its proof branch deleted) cannot be continued.
+  """
+  if previous == commit:
+    return True
+  released = await _github_commit(client, encoded_repo, previous)
+  if released is None:
+    return False
+  base = previous
+  parents = [
+    str(item.get("sha") or "").lower()
+    for item in (released.get("parents") or []) if isinstance(item, dict)
+  ]
+  if len(parents) == 1:
+    parent = await _github_commit(client, encoded_repo, parents[0])
+    released_tree = str((released.get("tree") or {}).get("sha") or "")
+    if parent is not None and released_tree and released_tree == str(
+      (parent.get("tree") or {}).get("sha") or "",
+    ):
+      base = parents[0]
+  if base == commit:
+    return True
+  # GitHub answers 404 for histories with no common ancestor.
+  compared, status = await github_app_source.github_json(
+    client, "GET", f"/repos/{encoded_repo}/compare/{base}...{commit}?per_page=1",
+    allow_not_found=True,
+  )
+  return status != 404 and str((compared or {}).get("status") or "") in {
+    "ahead", "identical",
+  }
+
+
+async def _require_release_continuity(
+  client: httpx.AsyncClient, repository: str, commit: str,
+  *, restart_reason: str | None,
+) -> bool:
+  """Refuse a release existing installs cannot follow, unless declared.
+
+  Installs advance only along the app's published history
+  (``app_git.promote_upstream``). A release that does not descend from the
+  previous one, such as one force-pushed after rewriting history, would make
+  every existing install's update fail, so it is published only when the
+  publisher declares the restart and why; installs then show that reason and
+  let each owner choose. Returns whether this release restarts the history:
+  a first listing, or a release that continues it, never does, whatever the
+  request declares.
+  """
+  encoded_repo = quote(repository, safe="/")
+  for previous in sorted(await _previous_release_commits(repository)):
+    try:
+      continues = await _release_continues_on_github(
+        client, encoded_repo, previous, commit,
+      )
+    except (HTTPException, httpx.HTTPError) as exc:
+      # GitHub failing to answer is not an answer: never publish unchecked.
+      raise HTTPException(503, dict(_HISTORY_UNVERIFIED)) from exc
+    if continues:
+      continue
+    if restart_reason:
+      return True
+    raise HTTPException(409, {
+      "code": "release_history_restarted",
+      "message": (
+        "This release does not continue the app's published history, so "
+        "existing installs can't update to it automatically. If the history "
+        "was rewritten on purpose (for example to remove private data), "
+        "publish again and declare a history restart with a short reason; "
+        "each owner then sees that reason and chooses whether to update."
+      ),
+      "retryable": False,
+    })
+  return False
 
 
 async def _publish_existing_github_revision(

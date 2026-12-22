@@ -16,9 +16,7 @@
     max(16px, env(safe-area-inset-left));
   overflow: hidden;
   overscroll-behavior: contain;
-  background:
-    radial-gradient(circle at 50% -12%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 46%),
-    var(--bg);
+  background: var(--bg);
   color: var(--text);
 }
 
@@ -42,7 +40,7 @@
 .global-search__title {
   margin: 0;
   font-size: 21px;
-  font-weight: 680;
+  font-weight: 700;
   letter-spacing: -0.015em;
 }
 
@@ -87,8 +85,8 @@
 }
 
 .global-search__input-wrap:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-dim), 0 12px 34px rgba(0, 0, 0, 0.14);
+  border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border)));
+  box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))), 0 12px 34px rgba(0, 0, 0, 0.14);
 }
 
 .global-search__input-wrap > svg { flex: none; }
@@ -143,8 +141,8 @@
   place-items: center;
   margin-bottom: 6px;
   border-radius: 18px;
-  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  color: var(--accent);
+  background: var(--surface-2);
+  color: var(--muted);
 }
 
 .global-search__empty h3 {
@@ -254,8 +252,10 @@
   border-top: 1px solid var(--border-light);
 }
 
+/* The selected fill plus the thin purple bar: the bar is a detail that marks
+   the place, the fill keeps the row apart without relying on colour. */
 .global-search__result--selected {
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface-2));
+  background: var(--sel-fill, var(--surface-2));
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
@@ -392,10 +392,10 @@
     height: min(720px, 100%);
     padding: 20px 22px 22px;
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: 18px;
-    background: color-mix(in srgb, var(--bg) 96%, var(--surface));
-    box-shadow: 0 24px 72px rgba(0, 0, 0, 0.32);
+    border: 1px solid var(--m-dialog-line, var(--border));
+    border-radius: var(--m-radius-dialog, 18px);
+    background: var(--m-dialog-fill, color-mix(in srgb, var(--bg) 96%, var(--surface)));
+    box-shadow: var(--m-dialog-shadow, 0 24px 72px rgba(0, 0, 0, 0.32));
   }
 }
 

@@ -108,7 +108,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 58%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--surface) 94%, transparent);
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font: inherit;
   font-size: 12px;
   font-weight: 680;
@@ -218,6 +218,17 @@
   border-radius: 4px;
 }
 
+/* The logo and wordmark as one object for the navigation tap pulse. */
+.shell__brand-mark {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  pointer-events: none;
+  /* Keep the pivot at the mark's centre even when the desktop rail adds or
+     removes the wordmark. The button and its focus ring never scale. */
+  transform-origin: 14px center;
+}
+
 .shell__logo {
   width: 28px;
   height: 28px;
@@ -230,7 +241,7 @@
      Reduced-motion drops the twist to instant (below). */
   rotate: var(--logo-twist, 0deg);
   scale: calc(1 - var(--hold-progress, 0) * 0.16);
-  transition: rotate 300ms cubic-bezier(0.34, 1.4, 0.64, 1), scale 160ms ease;
+  transition: rotate 300ms cubic-bezier(0.22, 1, 0.36, 1), scale 160ms ease;
   /* The mark is decorative — the BUTTON owns every pointer event. Making the img
      pointer-inert stops the browser from treating it as a long-pressable image, so
      a builder-mode hold can never raise the native image callout / preview sheet
@@ -263,8 +274,8 @@
   flex: none;
   padding: 2px 7px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning-fill, var(--warning)) 55%, transparent);
+  background: color-mix(in srgb, var(--warning-fill, var(--warning)) 16%, transparent);
   color: var(--warning-text, color-mix(in srgb, var(--warning) 70%, var(--text)));
   font-size: 11px;
   font-weight: 600;
@@ -272,7 +283,6 @@
   letter-spacing: 0.02em;
   text-transform: uppercase;
 }
-
 
 /* ── Immersive mode (moebius:immersive, .pm/128) ───── */
 
@@ -667,6 +677,46 @@
   display: inline-block;
   min-width: max-content;
 }
+/* A clipped title fades out over its last 16px instead of being cut. Only titles
+   measured as clipped carry it, so short titles keep their last letter crisp. */
+@property --tab-fade {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 16px;
+}
+.shell__tab-text[data-clipped="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--tab-fade)), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - var(--tab-fade)), transparent);
+}
+/* Mouse hover on any clipped title: after 300ms it slides to its end at a calm
+   40px/s (duration set from the measured distance) and the fade leaves with it,
+   so the last letters are readable. On leave it eases back in 200ms. Touch and
+   reduced motion keep the title still (the native tooltip carries the full name). */
+.shell__tab-text-inner,
+.shell__tab-text[data-clipped="true"] {
+  transition:
+    transform var(--tab-return-duration, 200ms) cubic-bezier(0.4, 0, 0.2, 1),
+    --tab-fade var(--tab-return-duration, 200ms) cubic-bezier(0.4, 0, 0.2, 1);
+}
+/* A finished one-shot cycle leaves no animation behind (the title already rests
+   at its start), so hover can never restart it and leaving never replays it. */
+.shell__tab .shell__tab-open .shell__tab-text[data-cycled="true"],
+.shell__tab .shell__tab-open .shell__tab-text[data-cycled="true"] .shell__tab-text-inner {
+  animation: none !important;
+}
+/* Hover waits for a pending or running cycle (data-overflow without data-hover-ready,
+   set two frames after the cycle's animation is removed so the transition starts)
+   instead of cutting into it, so there is never a jump. */
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-hover-ready="true"]) .shell__tab-text-inner {
+    transform: translate3d(var(--tab-hover-shift), 0, 0);
+    transition: transform var(--tab-hover-duration) linear 300ms;
+  }
+  .shell__tab-open:hover .shell__tab-text[data-clipped="true"]:is(:not([data-overflow="true"]), [data-hover-ready="true"]) {
+    --tab-fade: 0px;
+    transition: --tab-fade var(--tab-hover-duration) linear 300ms;
+  }
+}
 /* Only the newly-active title in the focused strip makes one bounded reveal.
    It rests at the beginning, travels far enough to expose the tail, rests there,
    then returns to the beginning and stays idle. Other panes never start competing
@@ -678,7 +728,19 @@
 .workspace__strip--focused
   .shell__tab--active .shell__tab-text[data-overflow="true"]
   .shell__tab-text-inner {
-  animation: shell-tab-title-cycle var(--tab-title-duration) linear 700ms 1 both;
+  animation: shell-tab-title-cycle var(--tab-title-duration) linear 700ms 1 backwards;
+}
+/* The active cycle's fade follows it: gone while the tail is shown. */
+.shell__tabstrip:not(.workspace__strip)
+  .shell__tab--active .shell__tab-text[data-overflow="true"],
+.workspace__strip--focused
+  .shell__tab--active .shell__tab-text[data-overflow="true"] {
+  animation: shell-tab-fade-cycle var(--tab-title-duration) linear 700ms 1 backwards;
+}
+@keyframes shell-tab-fade-cycle {
+  0%, 5% { --tab-fade: 16px; }
+  45%, 55% { --tab-fade: 0px; }
+  95%, 100% { --tab-fade: 16px; }
 }
 @keyframes shell-tab-title-cycle {
   0%, 5% { transform: translate3d(0, 0, 0); }
@@ -789,6 +851,18 @@
   container: settings / inline-size;
 }
 
+:is(.shell__settings-view, .shell__app-view):has(> .integrated-chat-layer--dock) {
+  --integrated-chat-dock-width: min(50%, 760px);
+}
+.shell__settings-view:has(> .integrated-chat-layer--dock) > .settings {
+  margin-right: var(--integrated-chat-dock-width);
+}
+/* An app pane docks the preview beside its frame, so the app stays usable and
+   simply reflows narrower. */
+.shell__app-view:has(> .integrated-chat-layer--dock) > .canvas-wrap {
+  width: calc(100% - var(--integrated-chat-dock-width));
+}
+
 .shell__apps-view {
   background: var(--bg);
   container: apps-directory / inline-size;
@@ -850,46 +924,55 @@
   top: 50%;
   width: 44px;
   height: 44px;
-  margin: -24px 0 0 -22px;
+  margin: -22px 0 0 -22px;
   pointer-events: none;
   z-index: 0;
   animation: shell-flame-kindle 520ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
-/* The bed: a static violet glow, gently breathing in opacity. */
+/* Geometry is concentric with the ring: the box centre is the mark's centre,
+   and the tongues rise from inside the ring's hole and spread evenly over its
+   top edge (never straddling the band, where one side would peek out and the
+   other hide). The bed: a static glow, a circle a few px wider than the 28px
+   mark so its halo is even all round, gently breathing in opacity. */
 .shell__flame::before {
   content: "";
   position: absolute;
-  inset: 8px 6px 4px;
+  inset: 4px;
   border-radius: 50%;
-  background: radial-gradient(ellipse at 50% 60%, var(--flame) 0%, var(--flame-veil) 48%, transparent 72%);
+  background: radial-gradient(circle closest-side, var(--flame) 0%, var(--flame-veil) 68%, transparent 100%);
   animation: shell-flame-breathe 6.2s ease-in-out infinite alternate;
 }
 .shell__flame-tongue {
   position: absolute;
-  bottom: 12px;
+  bottom: 18px;
   width: 9px;
   height: 22px;
   border-radius: 50% 50% 45% 45% / 70% 70% 30% 30%;
   background: radial-gradient(ellipse 50% 60% at 50% 72%, var(--flame-hot) 0%, var(--flame) 45%, var(--flame-veil) 70%, transparent 100%);
+  /* Soft roots: the base fades into the glow, so no rounded tongue bottom
+     shows through the ring's hole. A static mask, so it moves with the
+     tongue's transform and never repaints per frame. */
+  -webkit-mask-image: linear-gradient(to top, transparent, #000 55%);
+  mask-image: linear-gradient(to top, transparent, #000 55%);
   transform-origin: 50% 100%;
   will-change: transform, opacity;
 }
 .shell__flame-tongue:nth-child(1) {
-  left: 8px; height: 27px;
+  left: 11.5px; height: 24px;
   animation: shell-flame-lick-a 3.05s ease-in-out infinite;
 }
 .shell__flame-tongue:nth-child(2) {
-  left: 17px; height: 31px; width: 10px;
+  left: 17px; height: 25px; width: 10px;
   animation: shell-flame-lick-b 4.25s ease-in-out -1s infinite;
 }
 .shell__flame-tongue:nth-child(3) {
-  left: 27px; height: 25px;
+  left: 23.5px; height: 24px;
   animation: shell-flame-lick-c 5.15s ease-in-out -3s infinite;
 }
 .shell__flame-ember {
   position: absolute;
-  left: 24px;
-  bottom: 34px;
+  left: 21px;
+  bottom: 36px;
   width: 2px;
   height: 2px;
   border-radius: 50%;
@@ -1013,49 +1096,28 @@
   from { scale: 0.84; }
   to { scale: 1; }
 }
-/* Navigation tap pulse: the same squeeze-and-spring on every drawer toggle,
-   open and close alike. The mark squeezes; the wordmark follows gently,
-   anchored at the logo side so it never slides. Both leaves stay on their own
-   compositor layer (will-change below): opening mounts the whole drawer in the
-   same frame, and a pulse that needed the main thread froze through that work
-   on a phone, so the text only moved on close. A hold-owned beat or the
-   ignite/snap flourish suppresses the pulse so a builder toggle never
-   double-animates. */
-.shell__logo,
-.shell__wordmark {
+/* Navigation tap pulse: one squeeze-and-spring on the whole brand mark (logo
+   and wordmark together) on every drawer toggle, open and close alike. The
+   mark stays on its own compositor layer (will-change below): opening mounts
+   the whole drawer in the same frame, and a pulse that needed the main thread
+   froze through that work on a phone. A hold-owned beat or the ignite/snap
+   flourish suppresses the pulse so a builder toggle never double-animates. */
+.shell__brand-mark {
   will-change: scale;
 }
-.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__logo {
-  animation: shell-logo-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
 }
-.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__logo {
-  animation: shell-logo-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
+.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__brand-mark {
+  animation: shell-brand-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
 }
-.shell__brand.is-tap-pulse-a:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__wordmark {
-  animation: shell-wordmark-tap-a 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
-}
-.shell__brand.is-tap-pulse-b:not(.is-beat-held):not(.is-igniting):not(.is-snapping) .shell__wordmark {
-  animation: shell-wordmark-tap-b 300ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
-}
-@keyframes shell-logo-tap-a {
-  0% { scale: 1; }
-  30% { scale: 0.86; }
-  68% { scale: 1.05; }
-  100% { scale: 1; }
-}
-@keyframes shell-logo-tap-b {
-  0% { scale: 1; }
-  30% { scale: 0.86; }
-  68% { scale: 1.05; }
-  100% { scale: 1; }
-}
-@keyframes shell-wordmark-tap-a {
+@keyframes shell-brand-tap-a {
   0% { scale: 1; }
   30% { scale: 0.93; }
   68% { scale: 1.025; }
   100% { scale: 1; }
 }
-@keyframes shell-wordmark-tap-b {
+@keyframes shell-brand-tap-b {
   0% { scale: 1; }
   30% { scale: 0.93; }
   68% { scale: 1.025; }
@@ -1104,6 +1166,7 @@
   .shell__logo { transition: none; }
   .shell__wordmark { transition: none; }
   .shell__tab-text-inner { animation: none !important; }
+  .shell__tab-text { animation: none !important; }
   /* No completion motion under reduced motion — the ignite/snap AND the hold's
      descriptor-owned release are both skipped (the toggle commits instantly, so
      is-beat-held is never even emitted; this is the belt-and-braces). The direct
@@ -1114,8 +1177,7 @@
   .shell__brand.is-beat-held-b .shell__logo { animation: none; }
   /* !important: the pulse selectors (several :not() guards) and the per-tongue
      nth-child rules outrank these, and reduced motion must always win. */
-  .shell__brand .shell__logo,
-  .shell__brand .shell__wordmark,
+  .shell__brand .shell__brand-mark,
   .shell__flame,
   .shell__flame::before,
   .shell__flame-tongue { animation: none !important; }
@@ -1213,6 +1275,8 @@
       overflow: hidden;
       font-size: 0;
       border: 0;
+      /* Dot only, the one cue left: the contrast-safe role (5.8:1 on the stock
+         light bar), not the fill amber, which is 2.6:1 there. */
       background: var(--warning);
     }
   }
@@ -1340,5 +1404,106 @@
      Suppress it whenever the bar is hidden, mirroring .shell--barhidden::after. */
   .shell--barhidden::before {
     display: none;
+  }
+}
+
+/* A project in front owns the whole workspace on desktop: its own sidebar
+   takes the place of the Möbius rail and docked sidebar (Shell.jsx
+   projectFocus). The saved sidebar preference is untouched and returns when
+   the project leaves the front. */
+@media (min-width: 1024px) {
+  .shell--project-focus::before,
+  .shell--project-focus .shell__bar,
+  .shell--project-focus .drawer--persistent { display: none; }
+  .shell--project-focus > .shell__tabstrip,
+  .shell--project-focus > .shell__content { margin-left: 0; }
+}
+
+/* A project in front shows only its own tabs: it covers the content area,
+   including where the Möbius tab strips sit, and those strips step aside. */
+.shell--project-open .shell__tabstrip:not(.project-tabs__strip),
+.shell--project-open .workspace__chrome { visibility: hidden; pointer-events: none; }
+.shell__view.shell__project-view--covering {
+  inset: 0;
+  width: auto;
+  height: auto;
+  z-index: 6;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* A project chat tab: the chat view fills the project's page. */
+.shell__project-chat { position: relative; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.shell__project-chat > * { flex: 1 1 auto; min-height: 0; }
+
+/* Phone: inside a project the project's own bar replaces the Möbius bar. The
+   bar keeps only the top safe area; its search and notification panels stay
+   mounted (they are fixed overlays) and sit below the project's bar. */
+.shell--project-phone {
+  --shell-bar-height: 56px;
+}
+.shell--project-phone .shell__bar {
+  height: env(safe-area-inset-top, 0px);
+  min-height: 0;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.shell--project-phone .shell__bar > :not(.shell__bar-actions),
+.shell--project-phone .shell__bar-actions > :not(.notification-center),
+.shell--project-phone .notification-center .global-search-button,
+.shell--project-phone .notification-center .notification-bell {
+  display: none;
+}
+
+/* Settings → Customization sidebar "hidden" / "auto" (Shell.jsx railHidden):
+   the closed sidebar leaves no rail. The workspace takes the full width and a
+   slim handle on the left edge opens it. A peek ("auto") wears the docked
+   look over the content without reserving its width. */
+@media (min-width: 1024px) {
+  .shell--rail-hidden {
+    --desktop-rail-width: 0px;
+  }
+  .shell--rail-hidden::before,
+  .shell--rail-hidden .shell__bar {
+    display: none;
+  }
+  .shell__sidebar-handle {
+    /* Inside the shell like .shell__bar, not a window-scoped overlay. */
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 101;
+    width: 10px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .shell__sidebar-handle::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 3px;
+    width: 4px;
+    height: 40px;
+    margin-top: -20px;
+    border-radius: 2px;
+    background: var(--border);
+    transition: background-color 120ms ease, height 120ms ease;
+  }
+  .shell__sidebar-handle:hover::after,
+  .shell__sidebar-handle:focus-visible::after {
+    background: var(--muted);
+  }
+  .shell__sidebar-handle:focus-visible {
+    outline: none;
+  }
+  .shell--drawer-peek > .shell__tabstrip,
+  .shell--drawer-peek > .shell__content {
+    margin-left: 0;
+  }
+  .shell--drawer-peek::before,
+  .shell--drawer-peek .drawer--persistent {
+    box-shadow: 8px 0 32px color-mix(in srgb, #000 28%, transparent);
   }
 }

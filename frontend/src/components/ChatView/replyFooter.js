@@ -3,6 +3,7 @@
    agent said since the preceding visible owner row). Pure, so ChatView only
    wires its result. */
 import { assistantReplyGroups, presentAssistantActivity, presentAssistantReply } from './assistantReplies.js'
+import { isOwnerUserMessage } from './chatRuntimeState.js'
 import { replyProse } from './messageCopy.js'
 import { assistantReplyRoot } from './steerContinuity.js'
 
@@ -59,19 +60,20 @@ function earlierReplyRows(groups) {
  *    the line stays 'working': removing it first would shorten the chat and,
  *    at the bottom, drop everything above it (the block of open requests the
  *    owner just submitted) until the Thinking row arrives.
- *  An earlier answer is settled unless the running run wrote part of it: a
- *  visible steer ends the answer before it while that run continues, so it
- *  stays working until the run settles.
+ *  An earlier answer is settled unless the running run wrote part of it and
+ *  either no visible owner message follows it or it holds the live reply. `branchReady` says whether Branch
+ *  may continue from it.
  *
  *  Each footer also lists `sourceRows`, the rows of its earlier replies whose
  *  References its last reply shows; `start` is the index of its first row
  *  after the owner's, so a hidden carrier opening it stays with it; and
  *  `truncated` says it may have begun before the loaded page (whose first row
- *  is at `offset`). */
+ *  is at `offset`). With `endsBeforeLatest` (the page stops short of the
+ *  latest message) the stretch reaching the page's end has no footer. */
 export function replyFooters({
   messages, replyGroups, liveIndex = -1, lastVisibleIndex, offset = 0,
   turnStarting = false, settledEnd = null, runningRoot = null, questionPending = false,
-  thinkingShown = false,
+  thinkingShown = false, endsBeforeLatest = false,
 }) {
   let currentGroup = replyGroups.get(liveIndex >= 0 ? liveIndex : lastVisibleIndex)
   if (currentGroup && currentGroup.end < lastVisibleIndex) currentGroup = null
@@ -83,11 +85,33 @@ export function replyFooters({
     const writtenByRun = !!runningRoot && groups.some(item => item.rows.some(
       row => assistantReplyRoot(row.message) === runningRoot))
     const continues = runningRoot ? writtenByRun : questionPending
-    const state = group !== currentGroup ? (writtenByRun ? 'working' : 'settled')
+    let next = group.end + 1
+    while (messages[next]?.hidden) next += 1
+    // A window that stops short of the latest message may cut its last reply
+    // mid-way: it gets no footer until a newer page shows where it ends.
+    if (endsBeforeLatest && next >= messages.length) continue
+    // The live reply is never closed by an owner row after it: a DB refresh
+    // can commit a steer before the stream's cut reaches the socket, and
+    // ChatView keeps the live row in its slot above that steer meanwhile.
+    const holdsLive = liveIndex >= 0 && groups.some(item => item.start <= liveIndex && liveIndex <= item.end)
+    const closedByOwner = !holdsLive && isOwnerUserMessage(messages[next])
+    const state = group !== currentGroup ? (writtenByRun && !closedByOwner ? 'working' : 'settled')
       : !turnStarting ? 'settled'
         : continues || (liveIndex >= 0 && end !== settledEnd) || !thinkingShown ? 'working' : null
+    // The server branches through a section of the running run only once the
+    // steered message that sealed it is saved directly after it
+    // (chat_branches.branch_rows). A section still held live above a steer its
+    // cut has not reached is not sealed yet.
+    const throughId = String(group.rows.at(-1).message.id ?? '')
+    const continuation = `${runningRoot}:assistant:`
+    const ofRun = !!runningRoot && (throughId === runningRoot || throughId.startsWith(`${runningRoot}:`))
+    const knownSection = throughId === runningRoot
+      || (throughId.startsWith(continuation) && /^\d+$/.test(throughId.slice(continuation.length)))
+    const following = messages[group.end + 1]
+    const branchReady = !ofRun || (!holdsLive && knownSection && isOwnerUserMessage(following)
+      && following.steered === true && following.kind == null)
     byGroup.set(group, {
-      group, groups, state, end, start: before + 1,
+      group, groups, state, end, branchReady, start: before + 1,
       truncated: before < 0 && offset > 0,
       sourceRows: earlierReplyRows(groups),
     })
@@ -139,6 +163,12 @@ export function footerCopyParts(footer, { positions, liveQuestionId, ...context 
   return groups && stretchProse(groups, positions, liveQuestionId)
 }
 
+/** Whether Copy waits for the answer's start: it may have begun before the
+ *  loaded page and `startRows` (see useStretchPrefix) is not read yet. */
+export function footerCopyPending(footer, startRows) {
+  return !!footer?.truncated && startRows == null
+}
+
 /** Whether a settled answer offers Copy: the same replies Copy reads (see
  *  stretchReplies), each read by replyProse on its stored rows. Presentation
  *  only joins and regroups a reply's prose, so it cannot decide whether there
@@ -149,7 +179,7 @@ export function footerCopyParts(footer, { positions, liveQuestionId, ...context 
  *  and the open question. */
 const copyableByAnswer = new WeakMap()
 export function footerHasCopy(footer, { startRows = null, messages, liveQuestionId = null } = {}) {
-  if (footer?.state !== 'settled' || (footer.truncated && !startRows)) return false
+  if (footer?.state !== 'settled' || footerCopyPending(footer, startRows)) return false
   const inputs = footer.truncated ? [startRows, ...messages.slice(0, footer.group.end + 1)]
     : footer.groups.map(group => group.presentationRows)
   const prior = copyableByAnswer.get(footer.group.presentationRows)

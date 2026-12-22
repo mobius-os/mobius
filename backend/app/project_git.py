@@ -274,6 +274,87 @@ def commit_project(root: Path, message: str, expected_head: str | None = None) -
   return project_status(root)
 
 
+@dataclass(frozen=True)
+class DiscardStep:
+  """One changed file going back to the last commit: what it holds now and
+  what the commit holds (None where the file is absent), and whether Git's
+  index holds a change of it too."""
+  path: str
+  current: bytes | None
+  committed: bytes | None
+  executable: bool
+  staged: bool
+
+
+def discard_plan(root: Path, paths: list[str], *, max_bytes: int) -> list[DiscardStep]:
+  """What taking changes back to the last commit does for the changed project
+  files among ``paths`` (unchanged paths are ignored). A
+  new file goes away, a removed one comes back, a changed one gets the
+  commit's content. It changes nothing; the caller lands the steps through
+  the project's write path and then ``unstage``s them."""
+  root = root.resolve()
+  context = _discover(root)
+  if context is None:
+    raise GitProjectError("Start versioning before discarding changes.")
+  if context.repo != root:
+    raise GitProjectError("This project is inside a shared repository and cannot discard changes here.")
+  code, _output, _truncated = _run_git(context.repo, "rev-parse", "-q", "--verify", "HEAD^{commit}", limit=512)
+  if code != 0:
+    raise GitProjectError("Commit something first: there is no commit to go back to.")
+  status = project_status(root)
+  if status["truncated"]:
+    raise GitProjectError("This project has too many changes to discard here.")
+  wanted = set(paths)
+  steps = []
+  for row in status["changes"]:
+    path = row["path"]
+    if path not in wanted:
+      continue
+    if row["status"] == "conflict":
+      raise GitProjectError(f"Finish the merge of {path} before discarding its changes.")
+    target = root / path
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+      raise GitProjectError(f"{path} is not a regular file, so it cannot be discarded here.")
+    if target.exists() and target.stat().st_size > max_bytes:
+      raise GitProjectError(f"{path} is too large to discard here.")
+    committed, executable = _committed_file(context, path, max_bytes)
+    current = target.read_bytes() if target.exists() else None
+    steps.append(DiscardStep(path, current, committed, executable, row["staged"]))
+  return steps
+
+
+def _committed_file(context: _GitContext, path: str, max_bytes: int) -> tuple[bytes | None, bool]:
+  """A file's content in HEAD and whether it is executable there; (None,
+  False) when HEAD does not have it."""
+  code, output, _truncated = _run_git(
+    context.repo, "ls-tree", "-z", "-l", "HEAD", "--", f":(literal){path}", limit=4096,
+  )
+  record = output.split(b"\0")[0] if code == 0 else b""
+  if not record:
+    return None, False
+  mode, kind, blob, size = record.split(b"\t", 1)[0].split()
+  if kind != b"blob" or mode not in (b"100644", b"100755"):
+    raise GitProjectError(f"{path} is not a regular file in the last commit, so it cannot be discarded here.")
+  if int(size) > max_bytes:
+    raise GitProjectError(f"{path} is too large to discard here.")
+  code, content, truncated = _run_git(
+    context.repo, "cat-file", "blob", blob.decode("ascii"), limit=max_bytes + 1,
+  )
+  if code != 0 or truncated:
+    raise GitProjectError(f"Git could not read {path} from the last commit.")
+  return content, mode == b"100755"
+
+
+def unstage(root: Path, paths: list[str]) -> None:
+  """Take ``paths`` out of Git's index, back to the last commit's entries,
+  so a discarded file is not left staged."""
+  for start in range(0, len(paths), 100):
+    _run_git_write(
+      root.resolve(), "reset", "-q", "HEAD", "--",
+      *(f":(literal){path}" for path in paths[start:start + 100]),
+    )
+
+
 def _owned_context(root: Path) -> _GitContext:
   root = root.resolve()
   context = _discover(root)
@@ -343,8 +424,8 @@ def _connected_repository(context: "_GitContext") -> str | None:
   return pinned if pinned is not None and repository == pinned else None
 
 
-def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None]:
-  """Return ``(comparison ref, push branch)`` from the branch's upstream config.
+def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str | None, str | None]:
+  """Return ``(comparison ref, display name, push branch)`` from the branch's upstream config.
 
   The push branch is the branch on ``origin`` that Push updates. Git's own
   upstream config names it (``branch.<b>.remote`` and ``branch.<b>.merge``);
@@ -365,7 +446,7 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
       context.repo, "config", "--get", f"branch.{branch}.merge", limit=1024,
     )
     if code == 0:
-      return None, None
+      return None, None, None
     tracking_ref, tracking = f"refs/remotes/origin/{branch}", f"origin/{branch}"
     push_branch: str | None = branch
   elif remote == "origin" and remote_ref.startswith("refs/heads/"):
@@ -375,16 +456,18 @@ def _branch_upstream(context: _GitContext, branch: str) -> tuple[str | None, str
   # A configured upstream that has not been fetched yet still names the push
   # branch; there is just nothing local to compare with until the next fetch.
   if not tracking_ref or not tracking:
-    return None, push_branch
+    return None, None, push_branch
   code, _output, _truncated = _run_git(
     context.repo, "show-ref", "--verify", "--quiet", tracking_ref, limit=128,
   )
-  return (tracking if code == 0 else None), push_branch
+  if code != 0:
+    return None, None, push_branch
+  return tracking_ref, tracking, push_branch
 
 
 def _revision_count(context: _GitContext, revision: str) -> int:
   code, output, _truncated = _run_git(
-    context.repo, "rev-list", "--count", revision, limit=128,
+    context.repo, "rev-list", "--count", revision, "--", limit=128,
   )
   if code != 0:
     return 0
@@ -396,6 +479,12 @@ def _revision_count(context: _GitContext, revision: str) -> int:
 
 def project_remote_status(root: Path) -> dict:
   """Fetch-free, credential-free GitHub synchronization projection."""
+  status, _ref = _remote_status(root)
+  return status
+
+
+def _remote_status(root: Path) -> tuple[dict, str | None]:
+  """Keep the exact ref for Git operations, separate from its display name."""
   root = root.resolve()
   context = _discover(root)
   if context is None or context.repo != root:
@@ -414,31 +503,33 @@ def project_remote_status(root: Path) -> dict:
       "diverged": False,
       "commits": [],
       "dirty": False,
-    }
+    }, None
   branch, head = _branch_and_head(context)
   status = project_status(root)
   repository = _connected_repository(context)
-  upstream, push_branch = _branch_upstream(context, branch) if branch else (None, None)
+  tracking_ref, upstream, push_branch = (
+    _branch_upstream(context, branch) if branch else (None, None, None)
+  )
   ahead = 0
   behind = 0
   commits: list[dict[str, str]] = []
-  if upstream:
+  if tracking_ref:
     code, counts, _truncated = _run_git(
       context.repo, "rev-list", "--left-right", "--count",
-      f"HEAD...{upstream}", limit=128,
+      f"HEAD...{tracking_ref}", "--", limit=128,
     )
     if code == 0:
       try:
         ahead, behind = [int(value) for value in counts.split()[:2]]
       except (TypeError, ValueError):
         ahead = behind = 0
-    revision_range = f"{upstream}..HEAD"
+    revision_range = f"{tracking_ref}..HEAD"
   else:
     ahead = _revision_count(context, "HEAD") if repository else 0
     revision_range = "HEAD"
   if repository and ahead:
     code, output, _truncated = _run_git(
-      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range,
+      context.repo, "log", "-n", "20", "--format=%h%x09%s", revision_range, "--",
       limit=32 * 1024,
     )
     if code == 0:
@@ -461,7 +552,7 @@ def project_remote_status(root: Path) -> dict:
     "diverged": ahead > 0 and behind > 0,
     "commits": commits,
     "dirty": bool(status.get("changes")),
-  }
+  }, tracking_ref
 
 
 def fetch_project(root: Path) -> dict:
@@ -485,14 +576,14 @@ def pull_project(root: Path, expected_head: str | None = None) -> dict:
   if not status["connected"]:
     raise GitProjectError("Connect a GitHub repository before pulling.")
   _fetch_origin(context)
-  status = project_remote_status(root)
+  status, tracking_ref = _remote_status(root)
   if status["diverged"]:
     raise GitProjectError("Local and GitHub history diverged. Review them outside the fast-forward flow.")
   if not status["behind"]:
     return status
-  if not status["upstream"]:
+  if not tracking_ref:
     raise GitProjectError("Choose an upstream branch before pulling.")
-  _run_git_write(context.repo, "merge", "--ff-only", status["upstream"], timeout=60)
+  _run_git_write(context.repo, "merge", "--ff-only", tracking_ref, timeout=60)
   return project_remote_status(root)
 
 
@@ -757,6 +848,20 @@ def _project_relative(
   return path
 
 
+def _hidden_pathspecs(context: _GitContext, visibility: SourceVisibility) -> tuple[str, ...]:
+  """Exclude hidden output from a Git read, so it never spends the read budget.
+
+  Mirrors ``SourceVisibility.hides`` for paths under ``context.scope``.
+  """
+  prefix = "" if context.scope == "." else f"{context.scope}/"
+  glob_prefix = re.sub(r"([*?\[\\])", r"\\\1", prefix)
+  specs = [f":(exclude,literal){prefix}{name}" for name in sorted(visibility.hidden_root_dirs)]
+  for name in sorted(visibility.hidden_dirs):
+    name = re.sub(r"([*?\[\\])", r"\\\1", name)
+    specs += [f":(exclude,glob){glob_prefix}**/{name}", f":(exclude,glob){glob_prefix}**/{name}/**"]
+  return tuple(specs)
+
+
 def _status_name(code: str) -> str:
   if "U" in code or code in {"AA", "DD"}:
     return "conflict"
@@ -770,10 +875,15 @@ def _status_name(code: str) -> str:
 
 
 def _branch_and_head(context: _GitContext) -> tuple[str | None, str | None]:
-  code, output, _truncated = _run_git(
-    context.repo, "symbolic-ref", "--quiet", "--short", "HEAD", limit=512,
+  # --short can return "heads/main" for the branch "main" when a tag
+  # shares its name. Branch configuration uses the literal local name.
+  code, output, truncated = _run_git(
+    context.repo, "symbolic-ref", "--quiet", "HEAD", limit=4096,
   )
-  branch = output.decode("utf-8", "replace").strip() if code == 0 else None
+  ref = output.decode("utf-8", "replace").rstrip("\n")
+  branch = None
+  if code == 0 and not truncated and ref.startswith("refs/heads/"):
+    branch = ref.removeprefix("refs/heads/")
   code, output, _truncated = _run_git(
     context.repo, "rev-parse", "--short=8", "HEAD", limit=512,
   )
@@ -801,7 +911,7 @@ def project_status(
   code, output, truncated = _run_git(
     context.repo,
     "status", "--porcelain=v1", "-z", "--untracked-files=all",
-    "--no-renames", "--", context.scope,
+    "--no-renames", "--", context.scope, *_hidden_pathspecs(context, visibility),
   )
   if code != 0:
     return {
@@ -813,6 +923,8 @@ def project_status(
       "counts": {},
       "truncated": truncated,
     }
+  # Tracked totals come from numstat, but new files require a status entry.
+  incomplete_untracked = truncated
   changes = []
   counts: dict[str, int] = {}
   records = output.split(b"\0")
@@ -836,9 +948,13 @@ def project_status(
       })
     else:
       truncated = True
+      if status == "untracked":
+        incomplete_untracked = True
   changes.sort(key=lambda row: row["path"].lower())
   branch, head = _branch_and_head(context)
   line_stats = _status_line_stats(context, changes, visibility=visibility)
+  if incomplete_untracked:
+    line_stats["truncated"] = True
   return {
     "line_stats": line_stats,
     "available": True,
@@ -851,6 +967,30 @@ def project_status(
   }
 
 
+def _decode_utf8_prefix(content: bytes, limit: int) -> str | None:
+  """Decode at most ``limit`` bytes of UTF-8, or return None when it is not text.
+
+  The limit may end inside a character. That character is left out only when the
+  bytes after the limit complete it validly; any other bad sequence means binary.
+  """
+  head = content[:limit]
+  try:
+    return head.decode("utf-8")
+  except UnicodeDecodeError as error:
+    start = error.start
+  if len(content) <= limit:
+    return None
+  lead = content[start]
+  size = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+  if start + size <= limit:
+    return None
+  try:
+    content[start:start + size].decode("utf-8")
+  except UnicodeDecodeError:
+    return None
+  return head[:start].decode("utf-8")
+
+
 def _untracked_diff(
   target: Path, status: str, *, limit: int | None = None,
 ) -> dict:
@@ -859,19 +999,17 @@ def _untracked_diff(
   read_failed = False
   try:
     if target.is_symlink():
-      content = os.readlink(target).encode()
+      content = os.fsencode(os.readlink(target))
     else:
       with target.open("rb") as stream:
-        content = stream.read(limit + 1)
+        # Three bytes past the limit are enough to validate a character that crosses it.
+        content = stream.read(limit + 3)
   except OSError:
     content = b""
     read_failed = True
   truncated = read_failed or len(content) > limit
+  text = _decode_utf8_prefix(content, limit)
   content = content[:limit]
-  try:
-    text = content.decode("utf-8")
-  except UnicodeDecodeError:
-    text = None
   if text is None or b"\0" in content:
     return {
       "status": status,
@@ -882,10 +1020,12 @@ def _untracked_diff(
       "patch": "",
       "truncated": truncated,
     }
-  count = 0 if not text else len(text.splitlines())
+  # Git counts LF-delimited lines. Other separators are file content.
+  lines = text.removesuffix("\n").split("\n") if text else []
+  count = len(lines)
   return {
     "status": status,
-    "patch_lines": text.splitlines(),
+    "patch_lines": lines,
     "additions": count,
     "deletions": 0,
     "changed_lines": list(range(1, min(count, _LINE_LIMIT) + 1)),
@@ -964,11 +1104,11 @@ def project_file_diff(
       "truncated": True,
     }
   text = output.decode("utf-8", "replace")
-  binary = "Binary files " in text or "GIT binary patch" in text
+  binary = re.search(r"^(?:Binary files .* differ|GIT binary patch)$", text, re.MULTILINE) is not None
   additions = deletions = 0
   changed_lines: list[int] = []
   number = None
-  for line in text.splitlines():
+  for line in text.split("\n"):
     match = _HUNK_RE.match(line)
     if match:
       number = int(match.group("new_start"))
@@ -1015,13 +1155,15 @@ def applied_source_status(
   context = _discover(root)
   if context is None or context.repo != context.root:
     return unknown
-  code, output, truncated = _run_git(
-    root, "diff", "--name-only", "-z", "--no-ext-diff", accepted_commit, "--", ".",
+  # A yes/no answer over visible source only: listing paths could exceed the
+  # read budget. Without renames, a move out of visible source is a deletion.
+  code, _output, truncated = _run_git(
+    root, "diff", "--quiet", "--no-renames", "--no-ext-diff", accepted_commit,
+    "--", ".", *_hidden_pathspecs(context, visibility), limit=4096,
   )
-  if code != 0 or truncated:
+  if code not in (0, 1) or truncated:
     return unknown
-  changed = any(_project_relative(context, path.decode("utf-8", "replace"), visibility=visibility)
-                for path in output.split(b"\0") if path)
+  changed = code == 1
   # Git diff omits new, untracked source files. The existing bounded status read
   # already includes them and applies the Project's source visibility boundary.
   added = any(row["status"] == "untracked" for row in status.get("changes", []))
@@ -1034,7 +1176,8 @@ def _status_line_stats(context, changes, *, visibility: SourceVisibility) -> dic
     context.repo, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "HEAD", "--", context.scope,
   )
   by_path = {}
-  for record in output.split(b"\0"):
+  # Only NUL-terminated paths are complete; a prefix can name another file.
+  for record in output.split(b"\0")[:-1]:
     fields = record.split(b"\t", 2)
     if len(fields) != 3:
       continue

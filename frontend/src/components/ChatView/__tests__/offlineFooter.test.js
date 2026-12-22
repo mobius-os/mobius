@@ -77,8 +77,8 @@ test('desktop pointers keep the composer clear of the screen edge while the embe
   )
   assert.match(
     chatCss,
-    /\.chat-embed \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
-    'the more specific embedded-composer rule keeps its flat 8px gutter',
+    /\.chat-embed:not\(\.chat-embed--project\) \.chat__foot\s*\{[^}]*padding-bottom:\s*8px;/,
+    'the more specific app-embedded composer rule keeps its flat 8px gutter (a project chat keeps the owner\'s)',
   )
 })
 
@@ -268,12 +268,12 @@ test('connection failure preserves the local queue and disables composer steerin
 test('connection status matches the composer column while send failures stay compact', () => {
   assert.match(
     chatCss,
-    /\.connection-status\s*\{[\s\S]*?width:\s*100%;[\s\S]*?max-width:\s*720px;/,
+    /\.connection-status\s*\{[\s\S]*?width:\s*100%;[\s\S]*?max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\);/,
     'connection status should fill the bounded composer column',
   )
   assert.match(
     chatCss,
-    /\.chat__form\s*\{[\s\S]*?max-width:\s*720px;/,
+    /\.chat__form\s*\{[\s\S]*?max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\);/,
     'connection status and composer must share the same maximum width',
   )
   assert.match(

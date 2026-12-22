@@ -329,6 +329,23 @@ def test_typography_is_left_to_the_defaults_unless_declared():
   assert "font-size: 15px;" in kept
 
 
+NEUTRAL_ROLES = ("--btn-fill", "--btn-fill-hover", "--btn-edge", "--sel-fill", "--hover-wash",
+                 "--focus-edge", "--strong-fill", "--strong-fg")
+
+
+def test_neutral_roles_are_painted_not_saved():
+  assert not set(NEUTRAL_ROLES) & (set(DARK) | set(LIGHT))
+  for css, mode in ((theme.DEFAULT_THEME, "dark"), (shipped_css(LIGHT, "light"), "light"),
+                    (CUSTOM_DARK, "dark")):
+    persisted, painted = toggle_once(css, mode)
+    for name in NEUTRAL_ROLES:
+      assert root_var(persisted, name) is None, name
+      assert root_var(painted, name) == theme._shipped_palette("dark")[name], name
+  owned = CUSTOM_DARK.replace("  --accent: #ff00ff;\n", "  --accent: #ff00ff;\n  --btn-fill: #123456;\n")
+  persisted, _ = toggle_once(owned, "dark")
+  assert root_var(persisted, "--btn-fill") == "#123456"
+
+
 def test_unbalanced_braces_are_refused_not_stacked():
   with pytest.raises(theme.UnreadableThemeCss):
     toggle_once(CUSTOM_DARK + ".broken { gap: 1px;\n", "dark")

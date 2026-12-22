@@ -122,6 +122,26 @@ def _assert_path_scope(files: set[str], allowed: set[str], *, target_repo: str |
       _fail("The repair contains a private or unsafe source path.")
 
 
+def checked_scope_extension(target: dict) -> list[str]:
+  """An owner-named addition may contain only canonical, safe test paths."""
+  files = target.get("scope_extension", [])
+  if (not isinstance(files, list) or len(files) > 20
+      or not all(isinstance(name, str) for name in files) or len(set(files)) != len(files)):
+    _fail("The additional test-file scope is invalid.", 422)
+  for name in files:
+    if (not name or "\\" in name
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029" for char in name)
+        or Path(name).as_posix() != name):
+      _fail("Name each additional test file by its canonical source path.", 422)
+    parts = Path(name).parts
+    if not (len(parts) >= 2 and parts[:1] == ("tests",)
+            or len(parts) >= 3 and parts[:2] == ("backend", "tests")):
+      _fail("A repair-scope amendment may add test files only.", 422)
+  if files:
+    _assert_path_scope(set(files), set(files), target_repo=target["repo"])
+  return sorted(files)
+
+
 def _live_head(gh, cwd: Path, target: dict) -> tuple[dict, dict]:
   repo = _read(gh, cwd, f"repos/{target['repo']}")
   pull = _read(gh, cwd, f"repos/{target['repo']}/pulls/{target['number']}")
@@ -279,7 +299,10 @@ def prepare_checkout(gh, cwd: Path, row, target: dict, allowed_files: list[str])
   if (not frozen or len(frozen) != len(allowed_files)
       or not all(isinstance(f, str) for f in allowed_files)):
     _fail("The frozen repair file scope is invalid.", 400)
-  allowed = frozen & current
+  extension = checked_scope_extension(target)
+  if set(extension) & frozen:
+    _fail("The additional test-file scope already belongs to the original grant.", 409)
+  allowed = (frozen & current) | set(extension)
   if not allowed:
     _fail("No approved repair file remains in the current PR file scope.", 409)
   _assert_path_scope(allowed, allowed, target_repo=target["repo"])
@@ -297,7 +320,8 @@ def prepare_checkout(gh, cwd: Path, row, target: dict, allowed_files: list[str])
     _git(checkout, "checkout", "-q", "-b", "mobius-repair", initial)
     return {"checkout": str(checkout), "initial_head_sha": initial,
             "head_repo": slug, "head_repo_id": repo_id, "head_ref": branch,
-            "allowed_files": sorted(allowed), "current_changed_files": sorted(current),
+            "allowed_files": sorted(allowed), "scope_extension": extension,
+            "current_changed_files": sorted(current),
             "target_base_sha": fetch_target_base(gh, cwd, checkout, target)}
   except Exception:
     # A failed preparation has no durable receipt. Leave no half-built agent
@@ -420,13 +444,16 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
   if not isinstance(raw_path, str):
     _fail("The repair checkout path is missing.")
   path = owned_checkout(raw_path)
+  extension = checked_scope_extension(target)
   snapshot_allowed = checkout.get("allowed_files")
   if (not isinstance(snapshot_allowed, list) or not snapshot_allowed or
       not all(isinstance(name, str) for name in snapshot_allowed) or
       len(set(snapshot_allowed)) != len(snapshot_allowed) or
-      allowed_files is not None and not set(snapshot_allowed) <= set(allowed_files)):
+      checkout.get("scope_extension", []) != extension or
+      not set(extension) <= set(snapshot_allowed) or
+      allowed_files is not None and not set(snapshot_allowed) <= (set(allowed_files) | set(extension))):
     _fail("The repair's approved file scope changed.")
-  allowed = set(snapshot_allowed) & _changed_files(gh, cwd, target)
+  allowed = (set(snapshot_allowed) & _changed_files(gh, cwd, target)) | set(extension)
   if not allowed:
     _fail("No approved repair file remains in the current PR file scope.")
   if _git(path, "status", "--porcelain", "--untracked-files=all",
@@ -491,7 +518,7 @@ def validate_repair(gh, cwd: Path, row, target: dict, checkout: dict,
   return {"checkout": str(path), "initial_head_sha": initial,
           "head_sha": head, "head_repo": slug, "head_repo_id": repo_id,
           "head_ref": branch, "files": sorted(historical_paths if merges else paths),
-          "allowed_files": sorted(allowed),
+          "allowed_files": sorted(allowed), "scope_extension": extension,
           **({"merged_base_sha": base} if merges else {}),
           "diff_sha256": hashlib.sha256(diff).hexdigest(),
           "diff_stat": stat.stdout.strip() if stat.returncode == 0 else ""}
@@ -526,9 +553,11 @@ def push_repair(gh, cwd: Path, row, target: dict, validation: dict, *, before_pu
   """
   snapshot = {k: validation[k] for k in
               ("checkout", "initial_head_sha", "head_repo", "head_repo_id", "head_ref", "allowed_files")}
+  snapshot["scope_extension"] = validation.get("scope_extension", [])
   try:
     base_sha = _sha(validation.get("base_sha"))
-    fresh = validate_repair(gh, cwd, row, target, snapshot, base_sha=base_sha)
+    fresh = validate_repair(gh, cwd, row, target, snapshot,
+                            allowed_files=target.get("allowed_files"), base_sha=base_sha)
     if (fresh["head_sha"] != validation.get("head_sha")
         or fresh["diff_sha256"] != validation.get("diff_sha256")):
       _fail("The repair checkout changed after validation.")
@@ -542,7 +571,8 @@ def push_repair(gh, cwd: Path, row, target: dict, validation: dict, *, before_pu
     # Repeat the complete checkout proof after the callback and immediately
     # before public I/O. Do not trust the earlier diff-only validation.
     push_from = owned_checkout(fresh["checkout"])
-    repeated = validate_repair(gh, cwd, row, target, snapshot, base_sha=base_sha)
+    repeated = validate_repair(gh, cwd, row, target, snapshot,
+                               allowed_files=target.get("allowed_files"), base_sha=base_sha)
     if repeated["head_sha"] != fresh["head_sha"] or repeated["diff_sha256"] != fresh["diff_sha256"]:
       _fail("The repair checkout changed before dispatch.")
     # The repeated proof may involve GitHub reads. Neither its old head check

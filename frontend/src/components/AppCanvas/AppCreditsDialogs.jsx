@@ -18,6 +18,7 @@ import {
   armPay, armingWait, paymentAmount, pressCounts, restartArming, startArming,
 } from '../../lib/creditsPayment.js'
 import AppIcon from '../AppIcon.jsx'
+import Button from '../ui/Button.jsx'
 
 function now() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -70,6 +71,21 @@ function CreditsSheetHead({ appId, name, eyebrow, titleId, title }) {
   )
 }
 
+// A vanished question may have been superseded by a settled purchase.
+// Even an older server's suggestion to try again isn't evidence of failure.
+function closedPaymentNotice(payment, refusal) {
+  if (!refusal) return null
+  if (payment.retrying) return {
+    title: 'This retry is no longer waiting',
+    message: 'Check your wallet for the earlier payment.',
+  }
+  if (refusal.failed) return {
+    title: 'This request is no longer open',
+    message: 'Check your wallet for the payment status.',
+  }
+  return refusal
+}
+
 // Every credits charge an app makes waits here for the owner's Pay: nothing
 // leaves their credits until they have seen who is paid, for what, and how much.
 // With `refusal` ({ title, message, failed }, see answerRefusalSheet), the
@@ -86,7 +102,8 @@ export function AppCreditsPaymentDialog({
     containerRef: dialogRef, initialFocusRef: cancelRef, onClose: refusal ? onClose : onCancel,
   })
   const name = appName || payment.app_name || 'This app'
-  const { figure, ceiling } = paymentAmount(payment)
+  const figure = paymentAmount(payment)
+  const notice = closedPaymentNotice(payment, refusal)
   return (
     <div className="canvas-credits" role="dialog" aria-modal="true"
       aria-labelledby={titleId} ref={dialogRef} tabIndex={-1}
@@ -94,7 +111,7 @@ export function AppCreditsPaymentDialog({
       <section className="app-consent canvas-credits__sheet">
         <CreditsSheetHead appId={appId} name={name} titleId={titleId}
           eyebrow="Credits payment"
-          title={refusal ? refusal.title : 'Confirm your purchase'} />
+          title={notice?.title || 'Confirm your purchase'} />
         <div className="canvas-credits__amount">
           <span className="canvas-credits__figure">{figure}</span>
           <span className="canvas-credits__unit">in credits</span>
@@ -103,43 +120,43 @@ export function AppCreditsPaymentDialog({
           <li className="app-consent__row">
             <div>
               <strong>{payment.description || payment.action}</strong>
-              <span>By @{payment.seller} · in {name}</span>
+              {/* A listing-bound payment names the seller's credits wallet,
+                  which is not their mobius.you directory handle. */}
+              <span>{payment.listing_id ? 'Credits wallet' : 'By'} @{payment.seller} · in {name}</span>
             </div>
           </li>
-          <li className="app-consent__row">
-            <div>
-              <strong>Möbius credits</strong>
-              <span>Taken from your Möbius credits balance.</span>
-            </div>
-          </li>
+          {!notice && (
+            <li className="app-consent__row">
+              <div>
+                <strong>Möbius credits</strong>
+                <span>Taken from your Möbius credits balance.</span>
+              </div>
+            </li>
+          )}
         </ul>
-        {refusal ? (
+        {notice ? (
           <>
-            <p className={refusal.failed ? 'app-consent__error' : 'app-consent__meta'}
-              role="alert">{refusal.message}</p>
+            <p className="app-consent__meta" role="alert">{notice.message}</p>
             <div className="app-consent__actions">
-              <button type="button" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</button>
+              <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef} onClick={onClose}>Close</Button>
             </div>
           </>
         ) : (
           <>
-            {ceiling && (
-              <p className="app-consent__meta">
-                If the creator’s price rises first, {name} pays at most {ceiling} in credits.
-              </p>
-            )}
-            <p className="app-consent__meta">Nothing is paid until you confirm.</p>
+            <p className="app-consent__meta">{payment.retrying
+              ? 'An earlier payment may still go through. Cancel stops this retry, not the earlier payment.'
+              : 'Nothing is paid until you confirm.'}</p>
             {error && <p className="app-consent__error" role="alert">{error}</p>}
             <div className="app-consent__actions">
-              <button type="button" className="app-consent__btn" ref={cancelRef}
-                onClick={onCancel} disabled={busy}>Cancel</button>
+              <Button variant="outline" size="lg" className="app-consent__btn" ref={cancelRef}
+                onClick={onCancel} disabled={busy}>Cancel</Button>
               {/* Off while arming without `disabled`, which would swallow the
                   presses that must restart the wait. */}
-              <button type="button" className="app-consent__btn app-consent__btn--primary"
+              <Button size="lg" className="app-consent__btn"
                 onPointerDown={pay.onPointerDown} onClick={pay.onClick}
                 disabled={busy} aria-disabled={pay.armed ? undefined : true}>
                 {busy ? 'Paying…' : `Pay ${figure} in credits`}
-              </button>
+              </Button>
             </div>
           </>
         )}

@@ -156,14 +156,14 @@ test('a ten-question block renders every prompt and preserves every saved reply'
   }
 })
 
-test('a written Restart card uses its displayed action list for choice instructions', () => {
+test('a legacy Restart card shows its displayed action list and no reply field', () => {
   const html = renderToStaticMarkup(createElement(QuestionCard, {
     chatId: 'filtered-restart', questionId: 'filtered-restart-q',
     platformAction: { type: 'restart', version: 2, status: 'awaiting_owner', restart_option_id: 'restart' },
     questions: [{ question: 'Restart?', options: [{ id: 'retired', label: 'Retired action' }] }],
   }))
   assert.doesNotMatch(html, /qcard__hint|qcard__opts|Retired action/)
-  assert.match(html, /Or tell me what you’d like to do instead…/)
+  assert.doesNotMatch(html, /textarea|Or tell me what you’d like to do instead…/)
 })
 
 test('question option explanations remain selectable without choosing them', () => {
@@ -195,16 +195,16 @@ test('unanswered question cards do not have a stale gray state', () => {
     'answered cards and cards this mount has shown answerable keep their controls')
   assert.match(component, /\{!completedAction && showsAnswerControls && \([\s\S]*<button[\s\S]*className=\{?[`"]qcard__submit/,
     'submit button should remain in place after an answer is submitted')
-  assert.match(component, /let submitLabel = writtenRestartAction \? 'Continue' : 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
-    'the retained submit button should explain pending and answered states without rewriting legacy Restart cards')
-  assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && \(\s*<div className="qcard__hint"/,
+  assert.match(component, /let submitLabel = 'Submit'[\s\S]*if \(answered\) submitLabel = 'Submitted'[\s\S]*if \(submitting\) submitLabel = 'Submitting…'/,
+    'the retained submit button should explain pending and answered states')
+  assert.match(component, /\{!completedAction && showsAnswerControls && hasOptions && (?:showsChoiceHint && )?\(\s*<div className="qcard__hint"/,
     'selection hints should stay in place after submission only when there are choices')
   assert.doesNotMatch(component, /qcard__opt--other/,
     'a custom answer should be a direct writing surface, not an Other option')
   assert.match(component, /const writtenAnswer = writtenRestartResponse \|\| !hasOptions[\s\S]*?unmatchedAnswers\.join\(', '\)[\s\S]*?<CustomAnswerArea[\s\S]*?answered=\{selectionLocked\}[\s\S]*?value=\{selectionLocked[\s\S]*?writtenAnswer/,
     'the custom answer should stay mounted and retain submitted custom text, including a written Restart response that matches an option label')
-  assert.match(component, /writtenRestartAction[\s\S]*\? 'Or tell me what you’d like to do instead…'/,
-    'a version-2 Restart card should replace Not now with a written response')
+  assert.doesNotMatch(component, /Or tell me what you’d like to do instead…/,
+    'a legacy Restart card takes no written response')
   assert.match(component, /writtenRestartAction[\s\S]*options\.filter\(opt => opt\.id === platformAction\.restart_option_id\)/,
     'only a version-2 Restart card should show just its exact Restart now option')
   assert.match(component, /rows=\{1\}/,
@@ -255,10 +255,26 @@ test('question card css has no stale styling hook', () => {
     'expiration status styling should not come back')
   assert.match(css, /\.qcard__input:disabled,\s*\.qcard__input\[readonly\]\s*\{[\s\S]*?color:\s*var\(--muted\);[\s\S]*?-webkit-text-fill-color:\s*var\(--muted\);[\s\S]*?\}/,
     'a submitted custom answer should visibly gray out in every browser')
-  assert.match(css, /\.qcard__input\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*38px;[\s\S]*?font-size:\s*13px;[\s\S]*?field-sizing:\s*content;[\s\S]*?max-height:\s*180px;[\s\S]*?overflow-y:\s*auto;[\s\S]*?resize:\s*none;/,
+  assert.match(css, /\.qcard__input\s*\{[\s\S]*?width:\s*100%;[\s\S]*?min-height:\s*38px;[\s\S]*?font-size:\s*13px;[\s\S]*?field-sizing:\s*content;[\s\S]*?max-height:\s*calc\(var\(--qcard-input-edge\) \* 2 \+ 1\.45em \* 8\);[\s\S]*?overflow-y:\s*auto;[\s\S]*?resize:\s*none;/,
     'the custom answer should expand inline to a bounded, internally scrollable height')
   assert.match(css, /\.qcard__submit-error\s*\{/,
     'a failed answer should keep its retry notice attached to the card')
+})
+
+test('a long custom answer scrolls in whole lines between steady margins', () => {
+  const panelCss = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
+  // Padding sits inside the scrolling area: once the reply overflows, the top
+  // margin scrolls away and clips a line against the divider. The margins are
+  // a transparent border instead, outside the scroll, and the cap is whole lines.
+  assert.match(css, /\.qcard__input\s*\{[\s\S]*?padding:\s*0 11px;[\s\S]*?border:\s*solid transparent;[\s\S]*?border-width:\s*var\(--qcard-input-edge\) 0;/)
+  assert.match(panelCss, /\.qcard\.owner-requests \.qcard__input \{[^}]*--qcard-input-edge:\s*11px;[^}]*max-height:\s*calc\(var\(--qcard-input-edge\) \* 2 \+ 1\.6em \* 7\);[^}]*padding:\s*0;[^}]*line-height:\s*1\.6;/)
+  assert.match(component, /function resizeCustomAnswer\(textarea\) \{[^}]*autoGrowTextarea\(textarea\)/,
+    'the measured fallback follows the stylesheet cap rather than a copied number')
+})
+
+test('a typed reply keeps its underline once sent', () => {
+  const panelCss = readFileSync(new URL('../OwnerRequestsPanel.css', import.meta.url), 'utf8')
+  assert.match(panelCss, /\.qcard\.owner-requests \.qcard__composer:focus-within,\s*\.qcard\.owner-requests \.qcard__composer\.qcard__composer--active \{\s*box-shadow: inset 0 -2px 0 var\(--accent\);/)
 })
 
 test('multiple questions read as one compact decision panel', () => {
@@ -348,16 +364,15 @@ test('a pending question exposes Stop instead of an impossible steer', () => {
 
 test('question submission labels distinguish local delivery from a committed answer', () => {
   const local = { chatId: 'labels', body: { question_id: 'labels-q', answers: { 'Next?': 'Yes' } } }
-  for (const [records, answeredMap, label, platformAction] of [
+  for (const [records, answeredMap, label] of [
     [[], undefined, 'Submit'],
     [[local], undefined, 'Queued on this device'],
     [[{ ...local, deliveryOutcome: 'delivered' }], undefined, 'Confirming answer…'],
     [[local], { 'Next?': 'Yes' }, 'Submitted'],
-    [[], undefined, 'Continue', { type: 'restart', version: 2, status: 'pending', restart_option_id: 'yes' }],
   ]) {
     const html = renderToStaticMarkup(createElement(LocalAnswersContext.Provider, { value: records },
       createElement(QuestionCard, {
-        chatId: 'labels', questionId: 'labels-q', answeredMap, platformAction,
+        chatId: 'labels', questionId: 'labels-q', answeredMap,
         questions: [{ id: 'next', question: 'Next?', options: [{ id: 'yes', label: 'Yes' }] }],
       })))
     assert.match(html, new RegExp(`>${label}</button>`))

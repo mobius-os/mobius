@@ -13,9 +13,9 @@ import usePopoverDismiss from './usePopoverDismiss.js'
 import './Projects.css'
 
 const SORTS = [
-  { key: 'activity', label: 'Recent activity' },
   { key: 'name', label: 'Name' },
   { key: 'created', label: 'Date created' },
+  { key: 'activity', label: 'Recent activity' },
 ]
 const SORT_STORAGE_KEY = 'mobius.projects.sort'
 
@@ -68,10 +68,12 @@ export default function ProjectsDirectory({
   onCreate,
   onImportGithub,
   onImportSource,
+  onImportFiles,
   onRename,
   onColor,
   onPin,
   onDelete,
+  onOpenRemote,
 }) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState(readSort)
@@ -117,10 +119,10 @@ export default function ProjectsDirectory({
                 </label>
               )}
               {projects.length > 1 && <ProjectSortMenu sort={sort} onChange={chooseSort} />}
-              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} className="projects-add-menu" />
+              <ProjectCreateMenu showLabel templates={templates} onCreate={onCreate} onImportGithub={onImportGithub} onImportSource={onImportSource} onImportFiles={onImportFiles} className="projects-add-menu" />
             </div>
           </header>
-          <ProjectInvitations />
+          <ProjectInvitations onOpenRemote={onOpenRemote} />
           {status === 'loading' ? (
             <p className="projects-empty" role="status">Loading projects…</p>
           ) : status === 'error' ? (
@@ -131,7 +133,7 @@ export default function ProjectsDirectory({
           ) : projects.length === 0 ? (
             <div className="projects-empty">
               <ProjectTypeIcon value="blank" size={42} strokeWidth={1.4} aria-hidden="true" />
-              <h2>A place to make something.</h2><p>Start with a template, then use project chats to shape it. Files and results stay together.</p>
+              <h2>A place to make something.</h2><p>Start with a template, then use project chats to shape it. Files and artifacts stay together.</p>
               <button type="button" onClick={() => onCreate?.(templates[0] || { key: 'blank', name: 'Blank project' })}>Create a project</button>
             </div>
           ) : visible.length === 0 ? (

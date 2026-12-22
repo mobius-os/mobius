@@ -7971,6 +7971,570 @@ def _add_received_invite_remote_project(eng) -> None:
       ))
 
 
+def _add_project_member_relay(eng) -> None:
+  """A project member may name their own Möbius as the model relay for
+  their runs: where it relays and the secret it gave this one
+  (``agent_relay``). Older rows: none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_members" not in set(inspector.get_table_names()):
+    return
+  have = {c["name"] for c in inspector.get_columns("project_members")}
+  with eng.begin() as conn:
+    if "relay_url" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_url VARCHAR(512)"))
+    if "relay_secret_sealed" not in have:
+      conn.execute(text("ALTER TABLE project_members ADD COLUMN relay_secret_sealed TEXT"))
+
+
+def _add_delegation_stop_boundary(eng) -> None:
+  """Helpers recorded before Stop boundaries existed have none."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_boundary_run_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_boundary_run_id VARCHAR(64)"
+      ))
+
+
+def _add_delegation_stop_resume(eng) -> None:
+  """No answer recorded before this column existed resumes a stopped helper."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "delegations" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("delegations")}
+  if "stop_resume_question_id" not in columns:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE delegations ADD COLUMN stop_resume_question_id VARCHAR(64)"
+      ))
+
+
+def _add_text_sessions(eng) -> None:
+  """Co-editing sessions keep their accepted typing and where they last wrote
+  the file, so a restart loses nothing (``text_sessions``)."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "projects" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_checkpoints ("
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, revision VARCHAR(64), version INTEGER NOT NULL, "
+      "updated_at DATETIME NOT NULL, PRIMARY KEY (project_id, path))"
+    ))
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS text_session_updates ("
+      "id INTEGER NOT NULL PRIMARY KEY, "
+      "project_id VARCHAR(64) NOT NULL REFERENCES projects(id) ON DELETE CASCADE, "
+      "path VARCHAR(2048) NOT NULL, version INTEGER NOT NULL, client_id VARCHAR(64) NOT NULL, "
+      "changes TEXT NOT NULL, actor_key VARCHAR(72) NOT NULL, display_name VARCHAR(256) NOT NULL, "
+      "created_at DATETIME NOT NULL, "
+      "CONSTRAINT uq_text_session_update_version UNIQUE (project_id, path, version))"
+    ))
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_text_session_updates_project_id "
+      "ON text_session_updates (project_id)"
+    ))
+
+
+def _one_member_role(eng) -> None:
+  """Every member of a shared project is one kind of member, stored as
+  ``maintainer`` (routes/projects ``MEMBER_ROLE``): viewer and editor members,
+  and invitations not yet used, move to it. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  with eng.begin() as conn:
+    for table in ("project_members", "project_invites"):
+      if table in tables:
+        conn.execute(text(
+          f"UPDATE {table} SET role = 'maintainer' WHERE role IN ('viewer', 'editor')"
+        ))
+
+
+def _add_peer_note_project_audience(eng) -> None:
+  """A direct peer note records the Project it was sent within; notes sent
+  before keep none and stay out of shared Project views. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "agent_coordination_messages" not in set(inspector.get_table_names()):
+    return
+  columns = {c["name"] for c in inspector.get_columns("agent_coordination_messages")}
+  if "audience_project_id" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "ALTER TABLE agent_coordination_messages ADD COLUMN audience_project_id VARCHAR(64)"
+    ))
+
+
+def _index_chat_run_end_time(eng) -> None:
+  """Find the most recent turn end without scanning the full history."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if not inspector.has_table("chat_runs"):
+    return
+  if "ended_at" not in {col["name"] for col in inspector.get_columns("chat_runs")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_runs_ended_at ON chat_runs (ended_at)"))
+
+
+def _add_chat_run_lifecycle_snapshot_index(eng) -> None:
+  """Let boot compare chat runs with their lifecycle cursor without row reads.
+
+  ``agent_lifecycle.reconcile_run_updates`` scans every ``chat_runs`` row for
+  five small columns that SQLite stores after the row's large ``usage_json``,
+  so a cold restart read each row and its overflow pages (about 4,500 pages,
+  seconds on a small volume). This covering index holds exactly those columns
+  and the run id, so the scan reads only the index. The overflow layout is
+  SQLite's; other databases need no such index, and a schema lacking a column
+  skips it.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if eng.dialect.name != "sqlite":
+    return
+  inspector = sa_inspect(eng)
+  if "chat_runs" not in inspector.get_table_names():
+    return
+  columns = {c["name"] for c in inspector.get_columns("chat_runs")}
+  if not {"id", "chat_id", "provider", "status", "started_at", "ended_at"} <= columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE INDEX IF NOT EXISTS ix_chat_runs_lifecycle_snapshot "
+      "ON chat_runs (id, chat_id, provider, status, started_at, ended_at)"
+    ))
+
+
+def _add_owner_input_muted_revision(eng) -> None:
+  """Move the owner's mute out of the shown spec into its own column.
+
+  A mute was ``shown_spec_json._muted_revision``; the projection matched it
+  against ``shown_revision`` in Python after loading every shown spec. The
+  column keeps the same value, so a request muted before this migration stays
+  muted at the revision it was muted at, and every reader filters it in SQL.
+  The old key is left in the JSON, unread.
+
+  The copy runs only in the pass that adds the column (SQLite DDL commits
+  with it). A database that already has the column has been copied, or was
+  created with it, so a later pass never mutes again what the owner unmuted.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "owner_input_requests" not in set(sa_inspect(eng).get_table_names()):
+    return
+  columns = {column["name"] for column in sa_inspect(eng).get_columns("owner_input_requests")}
+  if "muted_revision" in columns:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE owner_input_requests ADD COLUMN muted_revision INTEGER"))
+    if "shown_spec_json" not in columns:
+      return
+    rows = conn.execute(text(
+      "SELECT id, shown_spec_json FROM owner_input_requests "
+      "WHERE status = 'open' AND shown_spec_json IS NOT NULL"
+    )).all()
+    for request_id, raw in rows:
+      spec = raw
+      if isinstance(raw, (str, bytes)):
+        try:
+          spec = json.loads(raw)
+        except ValueError:
+          continue
+      muted = spec.get("_muted_revision") if isinstance(spec, dict) else None
+      if isinstance(muted, int) and not isinstance(muted, bool):
+        conn.execute(text(
+          "UPDATE owner_input_requests SET muted_revision = :muted WHERE id = :id"
+        ), {"muted": muted, "id": request_id})
+
+
+def _backfill_owner_block_site(eng) -> None:
+  """Set each chat's owner-block site to its latest run that no longer runs.
+
+  ``chats.owner_block_run_id`` used to move only when a turn end showed a new
+  request; it is now the latest reply root that no longer grows, which every
+  run moves when it stops running (owner_input_requests.block_site). A chat
+  with such a run (finished or parked) gets its latest one; a chat without
+  one keeps its value. A changed site bumps the projection
+  clock, so a view holding the old site at the same version takes the new.
+  Idempotent: a second pass finds every site already current.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chats", "chat_runs"} <= tables:
+    return
+  if "owner_block_run_id" not in {column["name"] for column in sa_inspect(eng).get_columns("chats")}:
+    return
+  with eng.begin() as conn:
+    rows = conn.execute(text(
+      "SELECT c.id, ("
+      " SELECT r.id FROM chat_runs r WHERE r.chat_id = c.id"
+      " AND r.status != 'running'"
+      " ORDER BY r.started_at DESC, r.ended_at DESC, r.rowid DESC LIMIT 1"
+      ") AS site FROM chats c"
+    )).all()
+    for chat_id, site in rows:
+      if site is None:
+        continue
+      conn.execute(text(
+        "UPDATE chats SET owner_block_run_id = :site,"
+        " owner_requests_version = COALESCE(owner_requests_version, 0) + 1"
+        " WHERE id = :id AND (owner_block_run_id IS NULL OR owner_block_run_id != :site)"
+      ), {"site": site, "id": chat_id})
+
+
+def _close_legacy_owner_cards(eng) -> dict[str, int]:
+  """Close every saved legacy Restart card the removed settle paths could act on.
+
+  Earlier releases asked for a restart with a transcript card (a ``question``
+  block whose ``platform_action`` is ``{"type": "restart"}``), settled by its
+  own press and written-reply paths. Restarts are owner requests now and no
+  code creates such a card; this closes the ones still open so those paths
+  can go. Old transcripts keep every card, read-only:
+
+  - an unanswered card still offering Restart now (``awaiting_owner``) becomes
+    ``expired``: nothing was restarted from it. Its unpressed wait that is
+    still armed is withdrawn; one that already saw its ready boot is still
+    owed to the agent and is left to its own delivery;
+  - a pressed (``restart_requested``) or deferred (``deferred``) card whose
+    wait no longer runs gets the outcome its wait reached (``activated`` or
+    ``activation_uncertain``; ``expired`` for a deferred one), so it stops
+    reading as in progress. While its wait still runs, the ready boot that
+    settles the wait moves it, as before;
+  - a chat whose ``pending_question_id`` names such a card is released.
+
+  Key-request, vault and folder-delete cards and native questions carry no
+  ``platform_action`` and are never touched. Cards are found through their
+  activation waits (every card was saved with one) and the chats' pending
+  questions, and only their assistant rows that carry a ``platform_action``
+  are read. Runs after 0123 retired ``chats.messages``, so only message rows
+  are rewritten. Idempotent: a closed card matches nothing. Plain SQL, never
+  the ORM.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  counts = {"cards_closed": 0, "chats_released": 0, "waits_withdrawn": 0}
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if not {"chats", "chat_waits", "chat_messages"} <= tables:
+    return counts
+  chat_columns = {c["name"] for c in inspector.get_columns("chats")}
+  has_live = "chat_live_assistants" in tables
+  has_version = "owner_requests_version" in chat_columns
+  now = datetime.now(UTC).replace(tzinfo=None)
+
+  def parsed(value):
+    if isinstance(value, (bytes, str)):
+      try:
+        return json.loads(value)
+      except ValueError:
+        return None
+    return value
+
+  def restart_card(block) -> bool:
+    action = block.get("platform_action") if isinstance(block, dict) else None
+    return (block.get("type") == "question" and isinstance(action, dict)
+            and action.get("type") == "restart")
+
+  with eng.begin() as conn:
+    candidates: dict[str, set[str]] = {}
+    for chat_id, question_id in conn.execute(text(
+      "SELECT chat_id, linked_question_id FROM chat_waits "
+      "WHERE kind = 'platform_activation' AND linked_question_id IS NOT NULL"
+    )):
+      candidates.setdefault(chat_id, set()).add(question_id)
+    pending = dict(conn.execute(text(
+      "SELECT id, pending_question_id FROM chats WHERE pending_question_id IS NOT NULL"
+    )).all())
+    for chat_id, question_id in pending.items():
+      candidates.setdefault(chat_id, set()).add(question_id)
+    waits = {row["id"]: row for row in conn.execute(text(
+      "SELECT id, chat_id, status, action_approved_at, resume_delivered_at, result_disposition "
+      "FROM chat_waits WHERE kind = 'platform_activation'"
+    )).mappings()}
+
+    def close(block, chat_id: str) -> bool:
+      """Settle one card in place; True when it changed."""
+      action = block["platform_action"]
+      status = action.get("status")
+      wait = waits.get(action.get("wait_id"))
+      if wait is not None and wait["chat_id"] != chat_id:
+        wait = None
+      running = (wait is not None and wait["resume_delivered_at"] is None
+                 and wait["result_disposition"] is None and wait["status"] != "cancelled")
+      if not block.get("answers") and status in (None, "awaiting_owner"):
+        if running and wait["status"] == "armed" and wait["action_approved_at"] is None:
+          conn.execute(text(
+            "UPDATE chat_waits SET status = 'cancelled', cancelled_at = :now, "
+            "result_disposition = 'withdrawn', result_disposed_at = :now "
+            "WHERE id = :id AND result_disposition IS NULL AND resume_delivered_at IS NULL"
+          ), {"now": now, "id": wait["id"]})
+          waits[wait["id"]] = {**wait, "status": "cancelled", "result_disposition": "withdrawn"}
+          counts["waits_withdrawn"] += 1
+        action["status"] = "expired"
+      elif status == "restart_requested" and not running:
+        action["status"] = ("activated" if wait is not None and wait["status"] == "met"
+                            else "activation_uncertain")
+      elif status == "deferred" and not running:
+        action["status"] = "expired"
+      else:
+        return False
+      return True
+
+    def close_in(blocks, chat_id: str, ids: set[str], found: set[str]) -> int:
+      """Close the matching cards among ``blocks``; collect every card's id."""
+      closed = 0
+      for block in blocks if isinstance(blocks, list) else []:
+        if isinstance(block, dict) and restart_card(block):
+          found.add(block.get("question_id"))
+          if block.get("question_id") in ids and close(block, chat_id):
+            closed += 1
+      return closed
+
+    def assistant_blocks(message):
+      if isinstance(message, dict) and message.get("role") == "assistant":
+        return message.get("blocks")
+      return None
+
+    for chat_id, ids in candidates.items():
+      found: set[str] = set()
+      for seq, raw in conn.execute(text(
+        "SELECT seq, body FROM chat_messages WHERE chat_id = :id AND role = 'assistant' "
+        "AND body LIKE '%\"platform_action\"%' ORDER BY seq"
+      ), {"id": chat_id}).all():
+        message = parsed(raw)
+        closed = close_in(assistant_blocks(message), chat_id, ids, found)
+        if closed:
+          conn.execute(text(
+            "UPDATE chat_messages SET body = :body WHERE chat_id = :id AND seq = :seq"
+          ), {"body": json.dumps(message), "id": chat_id, "seq": seq})
+          counts["cards_closed"] += closed
+      if has_live:
+        snapshot = parsed(conn.execute(text(
+          "SELECT snapshot FROM chat_live_assistants WHERE chat_id = :id"
+        ), {"id": chat_id}).scalar())
+        if isinstance(snapshot, dict) and close_in(snapshot.get("blocks"), chat_id, ids, set()):
+          conn.execute(text("UPDATE chat_live_assistants SET snapshot = :snapshot WHERE chat_id = :id"),
+                       {"snapshot": json.dumps(snapshot), "id": chat_id})
+      if pending.get(chat_id) in found:
+        conn.execute(text(
+          "UPDATE chats SET pending_question_id = NULL"
+          + (", owner_requests_version = COALESCE(owner_requests_version, 0) + 1" if has_version else "")
+          + " WHERE id = :id AND pending_question_id = :qid"
+        ), {"id": chat_id, "qid": pending[chat_id]})
+        counts["chats_released"] += 1
+  return counts
+
+
+def _add_app_badge_kind(eng) -> None:
+  """Say what an app's sidebar count means; every existing count is unread,
+  which is all a badge could mean before."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "app_badge_state" not in inspector.get_table_names():
+    return
+  if "kind" not in {c["name"] for c in inspector.get_columns("app_badge_state")}:
+    with eng.begin() as conn:
+      conn.execute(text(
+        "ALTER TABLE app_badge_state ADD COLUMN kind VARCHAR NOT NULL DEFAULT 'unread'"
+      ))
+
+
+def _add_app_runtime_models(eng) -> None:
+  """Model rows an app adds to its accepted model provider while installed
+  (app_runtime_models.py). Existing apps start with none. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "apps" not in set(inspector.get_table_names()):
+    return
+  if "runtime_models" in {c["name"] for c in inspector.get_columns("apps")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE apps ADD COLUMN runtime_models JSON"))
+
+
+def _add_app_source_reviews(eng) -> None:
+  """App source folders whose next build the owner reviews first
+  (``app_source_review``). Every app source a project with members (now or
+  before) works on starts out needing it: edits made there before this
+  table were never noted. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if not {"projects", "project_members"} <= set(sa_inspect(eng).get_table_names()):
+    return
+  data_dir = Path(os.environ.get("DATA_DIR", "/data")).resolve()
+  apps_root = data_dir / "apps"
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS app_source_reviews ("
+      "source_dir VARCHAR(512) NOT NULL PRIMARY KEY, changed_at DATETIME NOT NULL)"
+    ))
+    shared = conn.execute(text(
+      "SELECT DISTINCT projects.root_path FROM projects "
+      "JOIN project_members ON project_members.project_id = projects.id"
+    )).scalars().all()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    for stored in shared:
+      root = Path(stored)
+      root = (root if root.is_absolute() else data_dir / root).resolve()
+      if root.parent == apps_root and not root.name.isdigit() and not root.name.startswith("."):
+        conn.execute(text(
+          "INSERT OR IGNORE INTO app_source_reviews (source_dir, changed_at) VALUES (:source, :at)"
+        ), {"source": str(root), "at": now})
+
+
+def _bound_remote_project_access(eng) -> None:
+  """Access to a remote project is kept here for at most 31 days from when
+  it is stored, whatever its host says (``remote_project_access``). Access
+  stored before that may say longer, or never end: bound it once, from now,
+  as if just stored. A model relay grant needs current access
+  (``agent_relay.grant_current``), so a row the host stretched keeps one open
+  no longer than any other, without a check that moves with the clock.
+  Idempotent: a bounded row stays within a later bound."""
+  from datetime import timedelta
+
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "received_project_invites" not in set(sa_inspect(eng).get_table_names()):
+    return
+  limit = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=31)
+  with eng.begin() as conn:
+    conn.execute(text(
+      "UPDATE received_project_invites SET access_expires_at = :limit "
+      "WHERE status = 'accepted' AND remote_project = :remote "
+      "AND (access_expires_at IS NULL OR access_expires_at > :limit)"
+    ), {"limit": limit, "remote": True})
+
+
+def _bind_agent_relay_grants_to_invites(eng) -> None:
+  """A model relay grant belongs to the accepted invitation whose membership
+  registered it (``agent_relay``). Grants made before that was kept are bound
+  to their project's latest accepted invitation, the membership a rejoin
+  left current; a grant with none stays unbound, which keeps nothing open.
+  Idempotent: only unbound grants are bound."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  tables = set(inspector.get_table_names())
+  if not {"agent_relay_grants", "received_project_invites"} <= tables:
+    return
+  with eng.begin() as conn:
+    if "invite_id" not in {c["name"] for c in inspector.get_columns("agent_relay_grants")}:
+      conn.execute(text("ALTER TABLE agent_relay_grants ADD COLUMN invite_id VARCHAR(64)"))
+    conn.execute(text(
+      "UPDATE agent_relay_grants SET invite_id = ("
+      "SELECT i.id FROM received_project_invites i "
+      "WHERE i.status = 'accepted' AND i.remote_project = :remote "
+      "AND i.from_host = agent_relay_grants.host "
+      "AND i.remote_project_id = agent_relay_grants.remote_project_id "
+      "ORDER BY i.responded_at DESC, i.id DESC LIMIT 1"
+      ") WHERE invite_id IS NULL"
+    ), {"remote": True})
+
+
+def _retire_saved_copy_sessions(eng) -> None:
+  """Never resume or fork provider history that may hold a saved copy's
+  knowledge.
+
+  Before this release a project saved from someone else's shared copy handed
+  its AGENTS.md / CLAUDE.md and skills to every project chat as always-follow
+  instructions, inside the turn text. They are now withheld until the owner
+  reviews them (project_knowledge.from_outside), but a resumed session, or a
+  branch forked from an earlier reply, keeps the earlier block in its own
+  history. Each chat in such a project inherits no provider history on its
+  next turn, by the same rule as session_links.forget_provider_history:
+  every session its links, its run records and its current pointer name is
+  retired (a session known only from a run or the pointer gets a link added
+  already retired, since recording a link is best-effort), and an unstarted
+  branch's deferred fork of another chat's session is dropped. The chat's
+  next turn starts fresh, reseeded from its transcript. The files are not
+  visible here, so a copy that shipped none is included too; that costs one
+  fresh start. A chat taken out of a copy before this upgrade is covered
+  when it is filed into one again
+  (project_knowledge.forget_history_of_filed_chat). Helpers never received
+  the block. Idempotent; chat history is untouched.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+  tables = set(sa_inspect(eng).get_table_names())
+  if not {"chat_session_links", "chats", "chat_runs", "projects"} <= tables:
+    return
+  copy_chats = """
+    SELECT c.id FROM chats c JOIN projects p ON p.id = c.project_id
+    WHERE json_type(p.template_snapshot_json, '$.source_copy') IS NOT NULL
+  """
+  sessions = f"""
+    SELECT c.provider AS provider, c.session_id AS session_id, c.id AS chat_id
+    FROM chats c WHERE c.session_id IS NOT NULL AND c.id IN ({copy_chats})
+    UNION
+    SELECT COALESCE(NULLIF(r.provider, ''), c.provider), r.provider_session_id, r.chat_id
+    FROM chat_runs r JOIN chats c ON c.id = r.chat_id
+    WHERE r.provider_session_id IS NOT NULL AND r.chat_id IN ({copy_chats})
+  """
+  now = datetime.now(UTC).replace(tzinfo=None)
+  with eng.begin() as conn:
+    conn.execute(text(f"""
+      UPDATE chat_session_links SET resume_retired_at = :now
+      WHERE resume_retired_at IS NULL AND (
+        chat_id IN ({copy_chats})
+        OR session_id IN (SELECT session_id FROM ({sessions}))
+      )
+    """), {"now": now})
+    conn.execute(text(f"""
+      INSERT INTO chat_session_links
+        (provider, session_id, chat_id, first_seen_at, last_seen_at, resume_retired_at)
+      SELECT s.provider, s.session_id, MIN(s.chat_id), :now, :now, :now FROM ({sessions}) s
+      WHERE s.provider IS NOT NULL AND s.provider <> '' AND length(s.session_id) <= 128
+        AND NOT EXISTS (
+          SELECT 1 FROM chat_session_links l WHERE l.session_id = s.session_id
+        )
+      GROUP BY s.provider, s.session_id
+    """), {"now": now})
+    conn.execute(text(f"""
+      UPDATE chats SET branch_origin = json_set(branch_origin, '$.fork', NULL)
+      WHERE json_type(branch_origin, '$.fork') = 'object' AND id IN ({copy_chats})
+    """))
+
+
+def _record_credits_stable_installations(eng) -> None:
+  """Record, once, the installations that predate installation-scoped credits keys.
+
+  The stable release paid a local app's calls under its row number. A row
+  number can be reused after purge, so it alone cannot say which installation
+  paid. Only installations present at this upgrade are recorded; a fresh
+  install records none, and nothing installed later is ever added.
+  """
+  from sqlalchemy import inspect as sa_inspect, text
+
+  if "apps" not in sa_inspect(eng).get_table_names():
+    return
+  with eng.begin() as conn:
+    conn.execute(text(
+      "CREATE TABLE IF NOT EXISTS credits_stable_installations ("
+      "install_id VARCHAR(32) NOT NULL PRIMARY KEY, app_id INTEGER NOT NULL)"
+    ))
+    conn.execute(text(
+      "INSERT OR IGNORE INTO credits_stable_installations (install_id, app_id) "
+      "SELECT install_id, id FROM apps WHERE install_id IS NOT NULL"
+    ))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8117,6 +8681,27 @@ _SCHEMA_MIGRATIONS = (
   ("0123_app_chat_list_covering_index", _add_app_chat_list_covering_index),
   ("0123_retire_transcript_mirror", _retire_transcript_mirror),
   ("0124_received_invite_remote_project", _add_received_invite_remote_project),
+  ("0125_project_member_relay", _add_project_member_relay),
+  ("0126_delegation_stop_boundary", _add_delegation_stop_boundary),
+  ("0127_delegation_stop_resume", _add_delegation_stop_resume),
+  ("0128_text_sessions", _add_text_sessions),
+  ("0129_one_member_role", _one_member_role),
+  ("0130_peer_note_project_audience", _add_peer_note_project_audience),
+  ("0131_chat_run_end_index", _index_chat_run_end_time),
+  ("0132_owner_input_muted_revision", _add_owner_input_muted_revision),
+  ("0133_owner_block_site", _backfill_owner_block_site),
+  ("0134_close_legacy_owner_cards", _close_legacy_owner_cards),
+  # Main's 0122 is another migration: this index keeps its own ID (full IDs
+  # are identities, not sequence positions) and is appended after main's
+  # ledger, so it runs once wherever it has not.
+  ("0122_chat_run_lifecycle_snapshot_index", _add_chat_run_lifecycle_snapshot_index),
+  ("0135_app_badge_kind", _add_app_badge_kind),
+  ("0136_app_runtime_models", _add_app_runtime_models),
+  ("0138_app_source_reviews", _add_app_source_reviews),
+  ("0137_bound_remote_project_access", _bound_remote_project_access),
+  ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
+  ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
+  ("0141_credits_stable_installations", _record_credits_stable_installations),
 )
 
 

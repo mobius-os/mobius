@@ -24,6 +24,7 @@ from app.agent_coordination import (
   classify_undelivered,
   peer_message_page_for_agent,
   peer_message_for_chat,
+  person_of,
   send_agent_message,
   deliver_work_claim_revocation,
   visible_peer_messages,
@@ -33,6 +34,7 @@ from app.agent_work_claims import (
   pending_transfer_notices,
   claim_work,
   finish_work,
+  ClaimTextGone,
   read_claim_text,
 )
 from app.context_budget import READ_PAGE_BYTES
@@ -165,6 +167,9 @@ def read_current_work_claim_text(
       db, owner_id=principal.owner.id, chat_id=principal.chat_id,
       work_key=work_key, field=field, digest=digest,
     )
+  except ClaimTextGone as exc:
+    # Typed so an agent reads it as a changed text, not a missing claim.
+    raise HTTPException(404, {"code": "stale", "message": str(exc)}) from exc
   except LookupError as exc:
     raise HTTPException(404, str(exc)) from exc
   except ValueError as exc:
@@ -214,6 +219,8 @@ def current_network(
       principal.run_id,
       peer_limit=peer_limit,
       peer_after=peer_after,
+      # A confined agent discovers only its own project's agents.
+      scope_only=principal.app_agent is not None,
     )
   except ValueError as exc:
     raise HTTPException(422, str(exc)) from exc
@@ -230,6 +237,29 @@ async def send_current_message(
 ):
   if principal.chat_id is None or principal.run_id is None:
     raise HTTPException(403, "Current chat-bound agent run required.")
+  if principal.app_agent is not None and body.recipients and not body.broadcast:
+    outside = await asyncio.to_thread(
+      _recipients_outside_scope, principal.chat_id, principal.run_id,
+      list(body.recipients),
+    )
+    if outside:
+      # A confined agent's notes stay inside its project; reaching any other
+      # chat is the owner's own agents' path.
+      raise HTTPException(422, (
+        "These recipients are not agents on this project: "
+        + ", ".join(outside) + ". Send only to agents your room lists."
+      ))
+  if body.delivery == DELIVERY_INTERRUPT and body.recipients:
+    others = await asyncio.to_thread(
+      _others_people, principal.chat_id, list(body.recipients),
+    )
+    if others:
+      # Waking or steering someone else's agent spends on their behalf: a
+      # note to another person's agent waits for its next turn.
+      raise HTTPException(422, (
+        "An interrupt reaches only agents of the same person. These belong to "
+        "someone else: " + ", ".join(others) + ". Send with delivery next_turn."
+      ))
   # Scope resolution, validation, the write and the inbox prune run in a
   # worker with its own session.
   try:
@@ -264,6 +294,7 @@ async def send_current_message(
   interrupt = body.delivery == DELIVERY_INTERRUPT
   reachable, reasons = await asyncio.to_thread(
     classify_undelivered, recipients, interrupt=interrupt,
+    sender_chat_id=principal.chat_id,
   )
   if interrupt and recipients:
     background_tasks.add_task(
@@ -275,10 +306,11 @@ async def send_current_message(
   # context, plus the exact recipient count and names the owner-visible
   # activity card needs, not the body repeated per recipient. An excerpted
   # body is marked as the owner views mark it (truncated, body_chars), and
-  # send_id lets the owner's timeline join the card to the stored rows.
+  # its send id and run let the owner's timeline join the card to exactly
+  # the stored rows of this send.
   receipt = [context_message(row) for row in rows[:1]]
   for shown, stored in zip(receipt, rows):
-    shown["send_id"] = stored["send_id"]
+    shown.update(send_id=stored["send_id"], sender_run_id=stored["sender_run_id"])
     if shown.get("body") != stored.get("body"):
       shown.update(truncated=True, body_chars=len(stored["body"]))
   result = {
@@ -312,6 +344,26 @@ async def send_current_message(
       "tell the owner."
     )
   return result
+
+
+def _others_people(sender_chat_id: str, recipients: list[str]) -> list[str]:
+  """Recipients whose agents belong to someone other than the sender's."""
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    sender = person_of(db, sender_chat_id)
+    return [chat_id for chat_id in recipients if person_of(db, chat_id) != sender]
+
+
+def _recipients_outside_scope(
+  sender_chat_id: str, sender_run_id: str, recipients: list[str],
+) -> list[str]:
+  from app.agent_coordination import scope_recipients_outside
+  from app.database import SessionLocal
+  with SessionLocal() as db:
+    return scope_recipients_outside(
+      db, sender_chat_id, sender_run_id,
+      list(dict.fromkeys(str(value) for value in recipients)),
+    )
 
 
 # One page of a note, with room in a control-tool result for its footer.

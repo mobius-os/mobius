@@ -26,11 +26,10 @@ DELEGATION_STARTUP_RECOVERY_INTERVAL_SECS = 60.0
 DELEGATION_WAKE_RECOVERY_INTERVAL_SECS = 60.0
 AUTOPILOT_LEASE_RECOVERY_INTERVAL_SECS = 60.0
 REPAIR_CHECKOUT_GC_INTERVAL_SECS = 60 * 60
-# Capacity monitor: sample /data headroom every tick; recompute the (more
-# expensive) per-domain attribution walk only every Nth tick unless pressure is
-# present, so the monitor never amplifies the disk pressure it watches.
+# Capacity monitor: sample /data headroom every tick. The per-folder attribution
+# walk is not on a timer: the tick measures it only while free space is at the
+# notice tier or worse (capacity_attribution), so a healthy disk is never walked.
 CAPACITY_MONITOR_INTERVAL_SECS = 300.0
-CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS = 6
 PROVIDER_SESSION_RETENTION_INTERVAL_SECS = 6 * 60 * 60
 # A Codex-only sweep skipped by an active Codex, or stopped by its store budget,
 # retries this soon; it blocks nothing but Codex launches, and only briefly.
@@ -121,9 +120,9 @@ class RuntimeSupervisors:
         )
       except Exception:
         self.log.debug("boot file cache advice failed", exc_info=True)
-      from app.database import reclaim_startup_database_file_cache
+      from app.database import reclaim_database_file_cache
       try:
-        result = await asyncio.to_thread(reclaim_startup_database_file_cache)
+        result = await asyncio.to_thread(reclaim_database_file_cache)
       except Exception:
         self.log.debug("startup database file cache advice failed", exc_info=True)
         return
@@ -151,6 +150,7 @@ class RuntimeSupervisors:
       "stall-recorder",
       stall_recorder.run(Path(self.settings.data_dir) / "logs"),
     )
+    await self._release_redundant_frontend_dependencies()
     await self._start_frontend_watcher()
     from app.connect_outbound import supervise_outbound_connects
     self._spawn("connect-outbound", supervise_outbound_connects())
@@ -296,6 +296,41 @@ class RuntimeSupervisors:
       return False, "runtime_supervisor_stopped"
     return True, ""
 
+  async def _release_redundant_frontend_dependencies(self) -> None:
+    """Give back the disk a detached, now-redundant node_modules copy holds.
+
+    Runs before the watcher starts and before the first request is served, so
+    no build or update can overlap the swap; the build lease also guards a
+    stray external build. Deleting the moved-aside copy takes seconds, so it
+    continues in the background.
+    """
+    if os.environ.get("MOBIUS_TEST_RUNTIME") == "1":
+      return  # Tests must never rearrange a checkout's installed packages.
+    from app import frontend_dependencies
+    from app.build_admission import BuildLeaseUnavailable, build_lease
+    from app.frontend_watcher import _FRONTEND_DIR
+    from app.platform_update import BAKED_FRONTEND_NODE_MODULES
+
+    try:
+      with build_lease(blocking=False):
+        moved = frontend_dependencies.reattach_baked_node_modules(
+          _FRONTEND_DIR, BAKED_FRONTEND_NODE_MODULES.parent,
+        )
+    except BuildLeaseUnavailable:
+      return  # A build is running; the next boot checks again.
+    except Exception:
+      self.log.warning("frontend node_modules relink failed", exc_info=True)
+      return
+    if moved is not None:
+      self.log.info("frontend node_modules relinked to the image's copy")
+    if moved is not None or frontend_dependencies.retired_node_modules(_FRONTEND_DIR):
+      self._spawn(
+        "frontend-dependencies-cleanup",
+        asyncio.to_thread(
+          frontend_dependencies.delete_retired_node_modules, _FRONTEND_DIR,
+        ),
+      )
+
   async def _start_frontend_watcher(self) -> None:
     try:
       if Path("/data/platform/frontend/src").is_dir():
@@ -317,6 +352,7 @@ class RuntimeSupervisors:
     )
 
     async def wedged_marker_loop():
+      from app.sleep_meter import observe_sleep_state
       while True:
         await asyncio.sleep(60)
         try:
@@ -329,6 +365,9 @@ class RuntimeSupervisors:
           raise
         except Exception as exc:
           self.log.error("wedged-marker sweep failed: %s", exc, exc_info=True)
+        # The sleep meter rides this existing minute tick instead of owning a
+        # timer, and never raises into it.
+        await observe_sleep_state()
 
     async def sweep_reset_parks_once():
       try:
@@ -354,7 +393,7 @@ class RuntimeSupervisors:
 
     async def reset_park_loop():
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       last_sweep = startup_sweep
       try:
         while True:
@@ -397,7 +436,7 @@ class RuntimeSupervisors:
       # makes a declared wait restart-immune.
       from app.chat_waits import sweep_due_waits
       system_broadcast = get_system_broadcast()
-      events = system_broadcast.subscribe()
+      events = system_broadcast.subscribe(internal=True)
       try:
         while True:
           force_kind = None
@@ -570,45 +609,42 @@ class RuntimeSupervisors:
         await asyncio.sleep(60 * 60)
 
     async def capacity_monitor_loop():
-      # Outcome #7: see a full /data COMING, not just when admission refuses
-      # turns. Each tick samples headroom, records the bounded history ring,
-      # forecasts time-to-exhaustion, and pushes ONE owner alert per tier
-      # escalation (storm-suppressed). The blocking snapshot/tick runs off the
-      # event loop; only the async push runs here.
+      # Outcome #7: see a full /data (or a separate full system disk) COMING,
+      # not just when admission refuses turns. Each tick samples headroom,
+      # records the bounded history ring, forecasts time-to-exhaustion, and
+      # pushes ONE owner alert per tier escalation (storm-suppressed). The
+      # blocking snapshot/tick runs off the event loop; only the async push
+      # runs here.
       from app import models, push
       from app.capacity_monitor import (
         record_alert_delivery,
         run_capacity_tick,
       )
       from app.config import get_settings
-      from app.file_cache import reclaim_accumulated_cache
+      from app.idle_cache_sweep import IdleCacheSweeper
 
       data_dir = get_settings().data_dir
 
+      sweeper = IdleCacheSweeper(data_dir)
+
       async def release_accumulated_cache() -> None:
         # Railway meters page cache as memory, and turn-end cleanup waits for
-        # the turn to end; release what long turns keep hot in the meantime.
+        # the turn to end; release what long turns keep hot in the meantime,
+        # and more while the instance is idle. The pass logs itself.
+        from app.runner_registry import registry
+
+        # The registry belongs to this loop: snapshot it before leaving.
+        live_chat_ids = registry.all_alive_chat_ids()
         try:
-          advice = await asyncio.to_thread(reclaim_accumulated_cache, data_dir)
+          await asyncio.to_thread(sweeper.run, live_chat_ids)
         except Exception:
           self.log.debug("periodic file cache advice failed", exc_info=True)
-          return
-        if not advice or not advice["observed_drop_bytes"]:
-          # Silence is the signal that nothing reclaimable accumulated; a pass
-          # that keeps achieving nothing should not read as if it worked.
-          return
-        self.log.info(
-          "periodic file cache advice: container file cache %d -> %d bytes",
-          advice["file_cache_before_bytes"], advice["file_cache_after_bytes"],
-        )
 
       tick = 0
       while True:
         try:
-          include_domains = tick % CAPACITY_MONITOR_DOMAIN_EVERY_N_TICKS == 0
           result = await asyncio.to_thread(
-            run_capacity_tick, data_dir,
-            notify=None, include_domains=include_domains,
+            run_capacity_tick, data_dir, notify=None,
           )
           if result["alerted"] and result["notification_id"]:
             notification_id = result["notification_id"]
@@ -632,11 +668,13 @@ class RuntimeSupervisors:
               ).first() is not None
             if delivered:
               await asyncio.to_thread(
-                record_alert_delivery, data_dir, result["tier"],
+                record_alert_delivery, data_dir, result["tiers"],
               )
+              snapshot = result["snapshot"] or {}
               self.log.warning(
-                "capacity alert tier=%s free=%s", result["tier"],
-                (result["snapshot"] or {}).get("data_free_bytes"),
+                "capacity alert tiers=%s data_free=%s system_free=%s",
+                result["tiers"], snapshot.get("data_free_bytes"),
+                ((snapshot.get("mounts") or {}).get("host_root") or {}).get("free_bytes"),
               )
         except asyncio.CancelledError:
           raise
@@ -739,16 +777,13 @@ class RuntimeSupervisors:
     # period.
     from app.project_versions import supervise as supervise_project_versions
     self._spawn("project-versions", supervise_project_versions())
-    # Live copies of projects shared with this owner sync from boot on. The
-    # test runtime drives passes directly instead of reaching peers.
+    # The test runtime drives these directly instead of reaching peers.
     if os.environ.get("MOBIUS_TEST_RUNTIME") != "1":
-      from app.live_copy_sync import supervise as supervise_live_copies
-      self._spawn("live-copy-sync", supervise_live_copies())
       # Projects opened from another Möbius keep their access fresh.
       from app.remote_project_access import supervise as supervise_remote_access
       self._spawn("remote-project-access", supervise_remote_access())
       # The owner's direct writes to a shared project's folder (a terminal,
-      # an editor, a script) are recorded, kept and reach its copies at once.
+      # an editor, a script) are recorded, kept and reach its members at once.
       from app.project_direct_edits import supervise_shared_projects
       self._spawn("shared-project-direct-edits", supervise_shared_projects())
     self._spawn("repair-checkout-gc", self._repair_checkout_gc_loop())

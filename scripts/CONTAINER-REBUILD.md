@@ -88,6 +88,17 @@ image is healthy.
 
 ## Install
 
+A workspace the Möbius desktop app hosts on the owner's computer is the one
+exception to running the installer by hand. Its private Linux machine (Lima on
+macOS, an arm64 Docker host running the amd64 image under Rosetta) starts the
+tracked `deploy/desktop/compose.yml` from a root-owned checkout the desktop app
+keeps there, and the desktop app runs the installer below inside that machine.
+The installer accepts that host because the running app proves it runs amd64
+images, and the worker pulls each release with `--platform linux/amd64`. After
+the helper is installed the desktop app stops starting the container itself: a
+replaced container belongs to the helper, and raw Compose from the desktop
+unit would only collide with its fixed name.
+
 This controller is the general self-hosted update path; **Connect is not a
 prerequisite and is not part of the replacement protocol**. Connect, SSH, a
 hosting control panel, or an operator's local terminal may be used once to run
@@ -259,8 +270,10 @@ git -C /data/platform show origin/main:scripts/request-container-upgrade.py | py
 
 The script queues the helper for the latest official image (`--target` names an
 exact release instead; `--check` only reports whether it would) after checking,
-under the updater's lock, that the target is an official release that ships this
-bridge and is newer than the running image and the source's official package
+under the updater's lock, that the installation follows the Main release
+channel (the script moves the container to a release of `main`, which Settings
+on another channel would not install next), that the target is an official
+release that ships this bridge and is newer than the running image and the source's official package
 declarations, that the target image still installs every package the source's
 release declares and satisfies every local declaration's version range (every
 declaration of a package must hold, and a dependency line naming no package,
@@ -562,9 +575,10 @@ therefore rerun the installer once before its next replacement.
 
 **Trust.** The worker runs as root on the host, so the authority to publish
 `ghcr.io/mobius-os/mobius:sha-*` becomes authority to publish host-root code on
-self-hosted installations that update. Only a push to `main` publishes (see
-`.github/workflows/main-image.yml`). The worker checks the image's labels
-(revision, source, architecture) for consistency. They are not a cryptographic
+self-hosted installations that update. Only a push to `main` or `stable`
+publishes (see `.github/workflows/main-image.yml`); both are protected branches
+that change only through a checked pull request. The worker checks the image's
+labels (revision, source, architecture) for consistency. They are not a cryptographic
 publisher identity, and it pins the verified image ID rather than the mutable
 tag. The app, even compromised, can only choose among published official SHAs,
 resend or withdraw requests, and consume pull and disk resources. It cannot
@@ -588,10 +602,19 @@ version 2 (`request_versions`); `deployment/self-hosted-helper.required`
 revision 1 asks older installations to reinstall it. Installing the launcher
 once makes later worker changes arrive with updates (see above).
 
+A release on the Stable channel is installed as the image it proved. Its
+request is version 3: version 2 plus `image_digest`, the digest recorded in the
+release's `release.json`. The app sends it only to a helper that advertises
+version 3, and the worker then pulls `ghcr.io/mobius-os/mobius@<digest>` and
+tags it as the commit's image, because the commit's `sha-<sha>` tag can be
+rebuilt after the release's proof.
+
 The worker:
 
-1. checks Docker free space and pulls `ghcr.io/mobius-os/mobius:sha-<sha>`;
-2. verifies the image source, revision, and amd64 architecture;
+1. checks Docker free space and pulls `ghcr.io/mobius-os/mobius:sha-<sha>`
+   (or, for a version 3 request, the image of the request's digest);
+2. verifies the image source, revision, and amd64 architecture (and, for a
+   version 3 request, that the image carries the requested digest);
 3. returns `no_change` without disturbing chats if that exact image is already
    live and its protected runtime comes directly from the image;
 4. opens a root-owned one-boot cutover challenge, then asks the running worker

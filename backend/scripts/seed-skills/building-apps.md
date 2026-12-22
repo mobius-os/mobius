@@ -218,12 +218,26 @@ of the app's source, so it is reviewed, versioned and published with the code:
 - Apply the app so the listing is in its accepted source, then check it with
   `mapi "/api/community/publications/github/preview?app_id=<id>"`. Its
   `checklist` names every unmet item at once, and `ready` is true only when
-  `listing` is exactly what the Store will publish.
+  `listing` is exactly what the Store will publish. A `payments` item is about
+  the owner's own payout setup, not the listing: leave it to them, and never
+  remove an app's payments to clear it. With `ready` true, it only says that
+  this couldn't be checked; publishing asks again. If a publish was cut off and
+  payouts were refused since, the Store's Publish tab can look for the version
+  on GitHub without sending anything.
 - The owner can also write the listing by hand in the Store's Publish tab,
   which saves it into this same source. An older app with no `mobius.json`
   needs an agent to create one first, preserving its existing permissions,
   capabilities, and any schedule; a listing save will not guess that contract.
 - Publishing itself stays the owner's action in the Store.
+- Never rewrite or force-push the history of an app the Store already lists:
+  every install updates only along that history, so a rewritten one stops
+  all their updates. When a rewrite is genuinely required (leaked personal
+  data or a secret), publish the next release declaring a history restart
+  with a short, plain reason (`history_restart_reason`); the Store refuses an
+  undeclared one (`release_history_restarted`), and each install then shows
+  the owner that reason and lets them choose to update. Also delete the
+  repository's old `mobius-release-*` branches that still hold the removed
+  data, and treat a leaked secret as compromised: rotate it.
 
 **Don't hand-bump a version constant in app source.** If an app carries its released version inline (e.g. `const APP_VERSION = '1.2.0'`), leave that line alone — the catalog/installer sets it per release, not your edits. Bumping it locally guarantees a merge conflict on the *next* update: your bump and the new release's bump land on the same line, so every update stops to ask the owner to reconcile a version number. Git already tracks your edits — you never need a version bump to record them. (This is the single most common avoidable update conflict.)
 
@@ -380,6 +394,20 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **A model provider (models in the picker for every chat and agent).**
+  `"model_provider"` declares one HTTPS provider, its vault key and its models;
+  the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
+  `"runtime_models": true` when the app learns of models while running (a
+  fine-tune that finished, a model the owner types in): it then adds or removes
+  them with `PATCH /api/auth/providers/app-<id>/runtime-models`
+  (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
+  (`{"models": [rows]}`), using its own token, without an update. Rows follow
+  the same rules as the manifest's `models`; the endpoint, key and
+  `default_model` stay the declared ones. For a large catalogue where the owner
+  picks the whole list and its default, add `"chosen_models": "<file>.json"`
+  instead and write `{"models": [rows], "default_model": "id"}` to that file
+  through the storage API; a valid list replaces the declared models. Neither
+  flag asks for a new permission in an update review.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then
@@ -836,6 +864,9 @@ Conflict policy for `set()`/`setText()`/`setBlob()` is last-write-wins per path;
 Never put API keys, access tokens, or passwords in `window.mobius.storage`, source files, shared storage, chat, or logs, and never build a field that asks the owner to paste a key into the app. Keys live in the owner's key vault (**Settings › Keys**). The owner and the owner's agents may read them; **an app never receives a value**, not in its frame, service or job. An app borrows a key: it names the key and the destination, and Möbius sends the request with the key added.
 
 1. **Ask once.** `POST /api/keys/requests` with the app's own token. It answers `granted`, `pending` or `denied`, and asking again is how the app checks. Nothing notifies the owner: Möbius asks them in a dialog over your app while they have it open (straight away, or the next time they open it), so ask when the owner does something that needs the key. Describe exactly what the app needs: the sites, methods and paths, and how the key is sent (`inject`: a header, with an optional prefix, or a query parameter; headers sites log as metadata, such as `User-Agent`, are refused). A service that needs more than one token (a username and password, an id plus a secret, a secret in the body) asks for a key of several `parts` (`[{name, label, secret?}]`, names only, never values; the owner pastes each on the card) with a matching `inject`: `{type: basic, username, password}`, or `{type: slots, slots: [...]}` placing parts in header templates (`Token {id}:{secret}`), query parameters or JSON/form body fields. A service that signs requests or mints tokens uses `{type: aws_sigv4, ..., service: s3}` (S3-compatible storage only: S3, R2, B2, MinIO; other AWS APIs are refused) or `{type: jwt_bearer, ...}` (Google service accounts, GitHub Apps), and a user's own sign-in (OAuth 2) uses `{type: oauth2_refresh, ...}` (below); the vault signs and the secret never reaches the app. Mark a key-file part `multiline: true`. Parts proposed as not secret are shown in the clear and not redacted, and the part that is the secret itself is always secret. The exact shapes are in the vault design (KEY_VAULT_DESIGN.md, Keys with several parts). Name exact hosts: a request for `*.example.com` is refused, because on a shared domain (`*.workers.dev`, `*.vercel.app`, `*.supabase.co`) anyone can own a subdomain. Only the owner can allow every subdomain, on the key's page. The owner sees the app's name, your reason, the sites and methods and, for a new key, how it is sent; only what they approve takes effect, and the sites they approve are for your app alone. An app may hold at most ten open requests. If the app already has the key and asks for sites it lacks, the answer stays `granted` for the sites it has, lists the missing ones in `sites_not_allowed`, and reports the owner's answer on them in `sites_request` (`pending` or `denied`); asking again is how the app checks. If the owner switched the app off on the key's page, the answer is `paused` and borrows are refused until they switch it back on; tell the owner rather than asking again.
+
+   **Ask in your own page.** By default the owner answers in a dialog over your app. When your page has a natural place for the question (a setup step that says "add your token"), mark it with an empty block element and `const unmark = window.mobius.keys.showRequestIn(element, 'my-key')` (call `unmark()` when the element goes away). Möbius then draws the same request card, paste field included, in that spot instead of the dialog: it is painted by the shell over your frame, so your app still never sees what the owner types, and the element is given the card's height so your page flows around it (zero while nothing for that key waits). The card is cut to the part of your page the element shows in, so it scrolls out of its scroll container, up or sideways, like the rest of its content; it never runs past the bottom of that part of your page, and a longer form scrolls inside the card (the element still gets the card's whole height, so your layout does not change). An area too short to answer in, even fully in view (under about 200 px, like a small inset scroller), has the request asked in the dialog instead, so give the spot room. A header inside that scroll container (`position: sticky`), or fixed over a scrolling page, must be declared with `scroll-padding-top` on the container (or on `html`) for the card to stay clear of it and its taps; a header outside the scroll container needs nothing. When keyboard focus moves into the card Möbius scrolls your page to it, as for any focused control, respecting the same `scroll-padding`. A spot only places a request you already asked for; a request whose key never had a spot still shows in the dialog. Once you have marked a spot for a key, unmarking it (the owner moved to another page) keeps that key's waiting request out of the dialog until your page marks a spot for it again, so ask only where the owner will come back to answer.
+
 2. **Borrow.** Send the ordinary HTTPS request to `/api/keys/use/<key>/<host>/<path>?<query>` with the app's token. Möbius identifies the app from that token, the vault checks the owner's grant and the sites approved for your app, adds the key, and returns the site's answer. HTTPS on port 443 only. Redirects come back unfollowed: the status is the site's 3xx and its target is in the `X-Vault-Location` header (there is no `Location`, so `fetch` never follows it). An echoed key is redacted. Answers stream back as they arrive, so server events and streamed model output work, though the last few hundred bytes of each piece wait for the next one (that hold-back is what keeps redaction safe), so an event can arrive slightly late. Of the site's answer headers only these reach the app: `Content-Type`, `Content-Language`, `Content-Disposition`, `ETag`, `Last-Modified`, `Expires`, `Vary`, `Retry-After` and the `RateLimit*` and `X-RateLimit-*` families. A service or job reads them all. The app's frame is a separate origin, so its `fetch` reads all but `Vary`, and of the rate-limit families only `RateLimit`, `RateLimit-Policy`, `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`; any other (such as `X-RateLimit-Used`) reads as `null` there. Both read `X-Vault-Location` and `X-Vault-Denied`. A broken-off answer ends as a failed read, never as a short complete one. A borrow ends after 300 seconds. A busy vault answers 429, and so does a borrow while the same app already has 8 running: retry later.
 
 ```jsx
@@ -857,7 +888,9 @@ if (res.headers.get('X-Vault-Denied')) { /* not approved, or wrong site/path */ 
 const forecast = await res.json()
 ```
 
-**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it).
+**A user's sign-in (OAuth 2: Gmail, Calendar, other Google APIs).** Ask for a key of `parts` `client_id` (`secret: false`, required) and `client_secret`, never a refresh token (clients without a secret are not supported), with `inject` `{type: oauth2_refresh, client_id: 'client_id', client_secret: 'client_secret', refresh_token: 'refresh_token', token_endpoint, revoke_endpoint?, client_auth?: 'post'|'basic'}`. The owner pastes the client on the card and approves the endpoints with the sites. Signing in then fills `refresh_token`, inside the vault: the app sends the owner to the provider's consent page itself (from a click, `window.open`; ask for offline access so the provider gives a refresh token), gets the `code` back at a `redirect_uri` registered for the client, and hands it to `POST /api/keys/<key>/oauth2/exchange` `{code, redirect_uri, code_verifier?}`, which answers only `{signed_in, scope, email}`. `GET /api/keys/<key>/oauth2` answers `{signed_in, token_host, client_id}`, and `POST /api/keys/<key>/oauth2/disconnect` signs out (`{signed_in: false, revoked}`). Borrows are sent with an access token the vault renews and caches; the app never sees the client secret, the refresh token or any access token, and can sign in only a key it may already use. A borrow answers 409 with `code: 'not_signed_in'` before anyone signed in, and `code: 'reauth_required'` once the provider refuses the sign-in: show a sign-in button for both. Signing in decides which account the key acts as for everyone who uses it, so the owner is notified, naming your app, whenever it signs the key in or out (never when the vault renews it). An app's frame has no address of its own for the provider's redirect, so Möbius lends one: register `redirect_uri` from `GET /api/keys/oauth2/redirect` (null when this Möbius has no HTTPS address: keep a paste fallback), call `POST /api/keys/<key>/oauth2/start` for `{state, redirect_uri}`, and open the consent page with them; Möbius finishes the sign-in itself at that address (the code never reaches the app), shows a done page that posts `{type: 'mobius-key-sign-in', ok}` to its opener, and the app re-checks `GET /api/keys/<key>/oauth2`.
+
+**Keeping a credential an API creates.** When an API answers with a new secret (Slack's `apps.manifest.create` returns the app's client id and secret), send `X-Vault-Keep: {"name": "...", "parts": [{"name": "client_id", "field": "credentials.client_id", "secret": false}, {"name": "client_secret", "field": "credentials.client_secret"}]}` with that borrow. On a 2xx JSON answer with every field, the vault saves them as your app's own key, each secret reads as `[kept in key vault]` in the answer, and `X-Vault-Kept` names the key (an app-scoped name: read it, never guess it); `X-Vault-Keep-Refused` says why when it couldn't. The kept key has no sites: ask for it with `POST /api/keys/requests` (its `inject`, such as an `oauth2_refresh` recipe, and `sites`, no `parts`) and the owner approves both on one card. Keeping again under the same name replaces the parts and signs the key out.
 
 ```jsx
 const GOOGLE = { type: 'oauth2_refresh', client_id: 'client_id', client_secret: 'client_secret',
@@ -1166,7 +1199,9 @@ await publicWrite(...) // the same request as always
 
 The action ids are `merge`, `open_for_review`, `back_to_draft`, `close`,
 `ask_rereview`, `ask_approval`, `verdict` and `repair` (scope `{run_id}`),
-`follow` (scope `{record_id}`) and `respond_post`. The shell draws its own sheet outside your frame, and the server
+`follow` (scope `{record_id}`), `respond_post`, and `connection` (body
+`{connection}`, for an optional connection; always required, with or
+without `owner_confirm`). The shell draws its own sheet outside your frame, and the server
 writes its words from what it knows, so pass identifiers, never text for the
 owner to read. The promise resolves `true` once the owner tapped Confirm,
 `false` if they cancelled or the frame was hidden, and rejects with the
@@ -1243,7 +1278,9 @@ signs out; signing out also erases positions the phone had not uploaded yet.
 The owner, or an installed Store app with accepted `credits_manage` consent
 (including frames), pairs this Möbius with a credits service using
 `POST /api/identity/credits/pair` `{operator_url, key}`; a Settings connect
-control is planned. Shared-browser guests and delegated helpers cannot pair.
+control is planned. Pairing and the other wallet writes take the owner's own
+input or that accepted grant: never a shared-browser guest, an agent, or an
+app token an agent minted.
 
 `credits_manage` works only for installed Store apps with accepted owner
 consent. An owner-built local app never gets it, even if its `mobius.json`
@@ -1289,14 +1326,37 @@ or a charge: the ledger's currency could not be read, so nothing was asked or
 charged), `key_spend_cap`, or `key_refused` / `invalid_api_key`
 (the credits service refused the key; the owner needs to pair again).
 The key is scoped to your app, so another app's identical key never replays
-your charge.
+your charge. For an unpackaged app the scope is one installation. Keep
+the same key after a package ID is assigned: Möbius checks for a payment
+made by that installation before it became a package. After reinstall, a
+prior installation's use of that key can block payment without returning a
+receipt. Stop and check the wallet rather than starting over. Completed
+package purchases also keep a local duplicate-payment record after removal.
+Use the original credits connection for retries, even after reinstall.
+A later refusal does not establish that the first charge failed. Never
+replace the key. Even after a restart,
+a matching paid call can return its receipt without a new Pay prompt,
+including when you pay by handle. If the call was paid by the stable
+release (`legacy_payment_unverified`), nothing is charged and no receipt is
+returned: stop and tell the owner to check the wallet. Do not retry under a
+new key or deliver paid work. A credits
+service too old to look up bookings answers 409 `credits_service_outdated` for
+every checkout (nothing was asked or charged). After the owner reconnects their wallet, keep
+retrying the same key: a recorded payment returns its receipt, and 409
+`pairing_changed` means it is not in the connected wallet. An overlapping
+retry may also answer 503 `charge_outcome_unknown`: keep the same key.
+For both handle and listing payments, a replay of a fully or partly
+refunded charge answers 409 `charge_reversed`. Do not deliver paid work.
 
 Every charge waits for the owner. The first request answers 409
 `confirmation_required` while Möbius shows the owner who is paid, for what and
-the price; retry the same charge with the same key every few seconds. It
-answers 200 once they press Pay, or 403 `payment_declined` if they cancel.
-A cancel holds: every retry with that key keeps answering `payment_declined`,
-so stop retrying it; a new purchase in your app takes a new key. Payments come
+the price. Pay authorizes at most that quote and only on the credits connection
+that supplied it. Retry the same charge with the same key every few seconds. It
+answers 200 on verified payment. If they cancel before dispatch, stop on
+403 `payment_declined`. Cancel on a retry stops another dispatch but can't
+undo an earlier one. Check again with the same key: a late charge can still
+return 200, a refund 409 `charge_reversed`, and an uncertain outcome 503
+`charge_outcome_unknown`. Never treat that uncertainty as a decline. Payments come
 from credits only; a `method` other than `"credits"` answers 422
 `payment_method_unsupported`. At most five of your app's payments wait at
 once; another answers 429 `too_many_payments_waiting`. The `*` in a
@@ -1307,6 +1367,24 @@ A 200 answer tells your app only about its own charge — the
 earlier identical call — never the owner's balance. A refusal keeps only its
 `code`, `message` and the figures about your call (`required_micro`,
 `price_micro`, `max_price_micro`), never the owner's balance or spend cap.
+
+When the owner's Möbius has listing-bound Pay on (`credits_listing_binding`),
+send the `listing_id` from the price you showed along with the charge, and
+name each creator in `spend_credits` as
+`"seller:<authority>.<seller_ref>/<app>"` (or keep `"*/<app>"`): a handle
+alone no longer pays. `seller_ref` is the creator's credits account id and
+`<authority>` the first 32 hex digits of the SHA-256 of the credits service
+address (lowercase scheme and host, no default port, no trailing slash). A
+charge without `listing_id` then answers only a charge already booked under
+its key, so a retry whose answer was lost still learns it was paid, and
+otherwise 409 `listing_required`; outside that mode a `listing_id` answers 409
+`stable_listing_unavailable`. A retry with `listing_id` after Möbius restarted
+likewise answers the charge already booked for that listing under its key,
+even once the listing is withdrawn, without asking the owner again. A booking
+the service has since reversed answers 409 `charge_reversed`: do not unlock,
+and buy again only with a new key. If that lookup cannot tell, the charge
+answers 503 `charge_outcome_unknown` as above: keep the checkout pending and
+retry with the same key.
 
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:
@@ -1510,6 +1588,9 @@ useEffect(() => {
   app-defined group. Pair it with a scope-specific `persist` key when the app
   wants one remembered chat per domain object, such as one chat per workout
   session.
+- `picker: false` hides the normal model and effort controls. If the server
+  requires a fresh app model choice, the embedded chat offers only that
+  provider's models. The draft stays editable until the user sends it again.
 - **A chat's provider is create-only.** The helper's resume PATCH deliberately
   omits provider changes. Give each provider its own persist key (for example,
   `chat_codex.json` and `chat_claude.json`) and remount on selection rather than
@@ -1538,8 +1619,12 @@ useEffect(() => {
   same-app cron-attributed daily chat resolved from a `meta.json`), pass an explicit
   `chatId` and no `persist` — the helper just mounts it read-through.
   `GET /api/app-chats` lists this app's chats; each entry's `running` says a
-  turn is live and `awaiting_owner` says a question card is waiting, so a list
-  can show status without reading transcripts.
+  turn is live and `awaiting_owner` says the chat waits on its owner (a question
+  is open for them, including one the owner set aside with "Not now"), so a
+  list can show status without reading transcripts and a job can keep a chat
+  alive while it is asked. `needs_owner` says the owner is being asked right
+  now: false once they set the question aside. Show a "needs you" badge from
+  `needs_owner`; decide a chat's lifecycle from `awaiting_owner`.
 - Keep the chat as the interaction surface; it gives the user a persistent
   transcript, normal agent tooling, and follow-up questions in one place.
 
@@ -1599,10 +1684,36 @@ the app's permission popup, and Möbius enforces it outside the agent:
   unless an `admin` declaration names them:
   `"connections": ["google/calendar"]` (each `<manager>/<service>`; Google's
   are `google/gmail`, `google/calendar` and `google/drive`). Its chats, and
-  their helpers, then get only those, while a chat started with narrower
-  `agent_access` gets none. A Store app asks the owner for them, and again
+  their helpers, then get only those, while a chat started with a confined
+  `agent_access` scope gets none. A Store app asks the owner for them, and again
   when an update adds one. A Möbius older than this field refuses the
   manifest.
+- **Ask for a connection when a feature needs it.** A connection only one
+  optional feature uses (email from a chat bridge, meetings) belongs in
+  `"optional_connections": ["google/gmail"]` beside `connections`, never in
+  both. It is not in the first-open popup, never pauses the app, and its chats
+  get it only once the owner allows it, typically on the app's own
+  integrations or settings screen:
+  1. `GET /api/apps/<id>/connections` (the app's token) lists each with
+     `allowed`, `connected` (set up in Möbius at all), `managed_in` and
+     `settings_section` (for "Connect it in Settings › Google").
+  2. To turn one on, ask the shell:
+     `window.mobius.ownerGrant.request('connection', {}, {connection: 'google/gmail'})`
+     (see Owner confirmation below), then
+     `POST /api/apps/<id>/connections` with that same body. Without the
+     owner's tap it is refused `403 owner_grant_required`, whatever the
+     manifest says. The tap is good only for the state it was given in:
+     after the connection is turned off, or the app's access is taken back
+     and accepted again, ask again (an old tap is refused the same way).
+  3. `DELETE /api/apps/<id>/connections` with the body turns it off without
+     asking. It ends at once: running agent turns lose the connection and
+     those that had it stop.
+  A Store update carries each answer on its own: one that moves a connection
+  from `connections` to `optional_connections` keeps the owner's earlier yes,
+  and one that moves a connection the owner turned off back to `connections`
+  asks the owner again. Revoking the app's access or reinstalling it forgets
+  every answer. A Möbius older than this
+  field refuses the manifest.
 - An update that adds reach (Read to Edit, a new tool) asks the owner again;
   one that narrows asks nothing. Removing an accepted scope counts as asking
   for full access. The older `agent_role` field is refused, never ignored.
@@ -1616,13 +1727,22 @@ the app's permission popup, and Möbius enforces it outside the agent:
   the chat is created, and a reused scope asked for different access answers
   409 `access_mismatch`. Use a new scope for new access: a narrower agent
   never inherits a wider chat's transcript.
+- **One chat with fewer connections.** An `admin` app may instead pass
+  `agent_access: {"connections": ["google/calendar"]}`: the chat keeps the
+  app's own access but gets only the named connections, each only while it is
+  declared and (when optional) allowed, and never any other. For example, a
+  chat bridge gives Gmail only to the people the owner chose. Name only
+  connections from `connections` or `optional_connections` (otherwise 422);
+  `[]` gives the chat none. A confined app cannot name any. Start it in the two
+  steps below and check that the response echoes `connections`.
 - **Start a confined chat in two steps.** A Möbius older than this feature
   ignores `agent_access` and runs the chat with the app's own access, and an
   app can be installed on any Möbius version. So `/start` with
   `agent_access` alone would send the first turn at full access there. This
   sequence is required whenever the app may run on an older Möbius:
   1. `POST /api/app-chats` with the `scope` and `agent_access`, and no message.
-  2. Check that the response's `agent_access` has the `scope` you asked for.
+  2. Check that the response's `agent_access` has the `scope` (or
+     `connections`) you asked for.
      **If it is missing or `null`, do not send the turn**: this Möbius cannot
      confine the chat. Tell the requester it needs a Möbius update; never fall
      back to an unconfined chat.
@@ -1792,6 +1912,13 @@ window.parent.postMessage({ type: 'moebius:open-existing-chat', requestId, chatI
 // now, or the chat holds a failed message the owner must resolve first)
 ```
 
+For a chat the owner usually reads rather than continues, such as an update
+resolver your app started, add `preview: true` (without `draft` or
+`view`). The shell then shows a read-only preview inside your app's pane,
+docked beside the app when it is wide or as a sheet when it is narrow, with
+Open chat as the way into the full conversation. Hosts without previews ignore
+the option and open the full chat.
+
 The opaque app document cannot name the shell as a target origin, so raw
 app-to-shell messages use `'*'`. For reply protocols, require
 `event.source === window.parent` plus the exact request/correlation id. These
@@ -1811,8 +1938,18 @@ const reply = await fetch(`/api/apps/${appId}/badge`, {
   headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
   body: JSON.stringify({ count: unreadTotal, revision }),
 })
-// -> { count, revision, applied }: the stored badge and whether this report won
+// -> { count, revision, kind, applied }: the stored badge and whether this report won
 ```
+
+**Kind.** A count that is not unread items, such as updates waiting to be
+installed, sends `kind: 'updates'` with every report (a report without it is
+an unread count). The sidebar then announces it as "3 updates available"
+instead of "3 unread" and keeps the new-activity dot beside the pill, since
+the count says nothing about other new activity. The default `kind` is
+`'unread'`; any other value is refused with 422. A Möbius from before kinds
+ignores the field and shows the count as unread, and its answer has no
+`kind`, so an app can send `kind` without checking the version. A report's
+kind applies with its count: a stale report changes neither.
 
 Report from wherever the count actually changes. If items can arrive while the
 app is closed, report from the app's service or job (with its `APP_TOKEN`), not

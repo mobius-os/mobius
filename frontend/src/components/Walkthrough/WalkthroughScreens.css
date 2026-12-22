@@ -23,12 +23,17 @@
 @keyframes wt-reveal-mask { to { transform: none; } }
 
 /* ---------- shared atoms ---------- */
-.wt-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 16px; border: 1px solid var(--wt-control-border); border-radius: 11px; color: var(--text); background: transparent; font: inherit; font-size: 13px; font-weight: 750; cursor: pointer; transition: filter .2s, transform .15s; }
-.wt-btn:hover:not(:disabled) { filter: brightness(1.1); }
-.wt-btn:active:not(:disabled) { transform: scale(.97); }
-.wt-btn:disabled { opacity: .55; cursor: not-allowed; }
-.wt-btn--primary { border-color: var(--accent-fill); color: var(--accent-fg); background: var(--accent-fill); }
-.wt-link { padding: 6px 4px; border: 0; color: var(--wt-accent-ink); background: none; font: inherit; font-size: 12px; font-weight: 750; cursor: pointer; min-height: 32px; }
+/* Buttons are ui/Button (filled for the step's main action, outline beside
+   it). The walkthrough sets the filled tokens to the strong fill, to match its
+   Continue button, and darkens the outline's edge to its control border. */
+.wt-btn {
+  --btn-fill: var(--strong-fill, var(--text));
+  --btn-fill-hover: color-mix(in srgb, var(--strong-fill, var(--text)) 88%, var(--bg));
+  --btn-edge: var(--strong-fill, var(--text));
+  --btn-ink: var(--strong-fg, var(--bg));
+}
+.wt-btn[data-variant="outline"] { border-color: var(--wt-control-border); }
+.wt-link { padding: 6px 4px; border: 0; color: var(--text); text-decoration: underline; text-underline-offset: 2px; background: none; font: inherit; font-size: 12px; font-weight: 750; cursor: pointer; min-height: 32px; }
 .wt-link:hover { text-decoration: underline; }
 .wt-note, .wt-success { margin: 14px 0 0; padding: 12px 14px; border-radius: 11px; background: color-mix(in srgb, var(--accent) 9%, transparent); font-size: 13px; line-height: 1.5; }
 .wt-success { display: flex; align-items: center; gap: 8px; color: var(--green); background: color-mix(in srgb, var(--green) 10%, transparent); }
@@ -60,7 +65,7 @@
 .wt-btn__brand { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: #fff; }
 .wt-profile__actions--center { justify-content: center; align-items: center; margin-top: 0; }
 .wt-avatar { position: relative; flex: none; width: 84px; height: 84px; }
-.wt-avatar__face { position: relative; display: grid; place-items: center; width: 84px; height: 84px; overflow: hidden; border-radius: 50%; color: var(--wt-accent-ink); background: color-mix(in srgb, var(--accent) 18%, var(--surface)); box-shadow: 0 0 0 2px var(--surface-2), 0 0 0 4px color-mix(in srgb, var(--accent) 60%, transparent); font-size: 30px; font-weight: 800; }
+.wt-avatar__face { position: relative; display: grid; place-items: center; width: 84px; height: 84px; overflow: hidden; border-radius: 50%; color: var(--text); background: color-mix(in srgb, var(--accent) 18%, var(--surface)); box-shadow: 0 0 0 2px var(--surface-2), 0 0 0 4px color-mix(in srgb, var(--accent) 60%, transparent); font-size: 30px; font-weight: 800; }
 .wt-profile--signin .wt-avatar__face { width: 56px; height: 56px; font-size: 22px; flex: none; }
 .wt-avatar__face img { width: 100%; height: 100%; object-fit: cover; }
 .wt-avatar__face.is-busy::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, .28) 50%, transparent 70%) 0 0 / 250% 100%; animation: wt-shimmer 1s linear infinite; }
@@ -68,8 +73,8 @@
 .wt-avatar__edit:hover:not(:disabled) { transform: scale(1.12) rotate(-6deg); }
 .wt-avatar__edit::after { content: ""; position: absolute; inset: -6px; }
 .wt-handle label { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 700; }
-.wt-handle__field { display: flex; align-items: center; gap: 4px; padding: 0 12px; border: 1px solid var(--wt-control-border); border-radius: 12px; color: var(--wt-accent-ink); background: var(--surface); transition: border-color .2s, box-shadow .2s; }
-.wt-handle__field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
+.wt-handle__field { display: flex; align-items: center; gap: 4px; padding: 0 12px; border: 1px solid var(--wt-control-border); border-radius: 12px; color: var(--text); background: var(--surface); transition: border-color .2s, box-shadow .2s; }
+.wt-handle__field:focus-within { border-color: var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); box-shadow: 0 0 0 1px var(--focus-edge, color-mix(in srgb, var(--text) 40%, var(--border))); }
 .wt-handle__field.has-error { border-color: var(--danger); }
 .wt-handle__field input { min-width: 0; flex: 1; padding: 12px 0; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 16px; font-weight: 650; }
 .wt-handle__ok { color: var(--green); font-weight: 800; animation: wt-pop .3s var(--wt-ease); }
@@ -77,7 +82,7 @@
 .wt-claimed > div { min-width: 0; flex: 1; display: grid; }
 .wt-claimed strong { overflow: hidden; font-size: 18px; letter-spacing: -.02em; text-overflow: ellipsis; }
 .wt-claimed span:not(.wt-claimed__badge) { color: var(--muted); font-size: 12px; }
-.wt-claimed__badge { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: 50%; color: var(--accent-fg); background: var(--green-fill); font-size: 13px; font-weight: 800; animation: wt-pop .45s var(--wt-ease); }
+.wt-claimed__badge { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: 50%; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); font-size: 13px; font-weight: 800; animation: wt-pop .45s var(--wt-ease); }
 
 /* ---------- the Möbius chat as both demos draw it ---------- */
 .wt-user { margin-bottom: 14px; align-self: flex-end; max-width: min(85%, 75ch); padding: 11px 16px; border-radius: 18px 18px 5px 18px; font-size: 15px; line-height: 1.7; color: var(--accent-fg); background: var(--accent-fill); box-shadow: 0 2px 14px -4px color-mix(in srgb, var(--accent) 40%, transparent); animation: wt-pop .4s var(--wt-ease) both; }
@@ -121,7 +126,7 @@
 .wt-chatmock__pane { display: flex; flex-direction: column; min-width: 0; background: var(--surface); }
 .wt-chatmock__title { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; animation: wt-pop .4s var(--wt-ease) both; }
 .wt-chatmock__title small { margin-left: auto; color: var(--muted); font-size: 11px; }
-.wt-chatmock__icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--accent-fg); background: var(--green-fill); font-size: 12px; font-weight: 800; }
+.wt-chatmock__icon { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); font-size: 12px; font-weight: 800; }
 .wt-chatmock__empty { margin: auto; padding: 0 18px; color: var(--muted); font-size: 12.5px; line-height: 1.5; text-align: center; }
 .wt-picker { position: absolute; left: 10px; bottom: 62px; z-index: 3; width: min(288px, calc(100% - 20px)); max-height: calc(100% - 56px); overflow: hidden; padding: 6px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: 0 14px 36px rgba(0, 0, 0, .45); animation: wt-pop .35s var(--wt-ease) both; }
 .wt-picker__attach { display: flex; align-items: center; gap: 10px; padding: 8px; border-bottom: 1px solid var(--border); border-radius: 8px; transition: background .25s; }
@@ -268,7 +273,7 @@
 .wt-setup__choices { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .wt-setup__choices button { display: inline-flex; align-items: center; gap: 8px; padding: 9px 13px; border: 1px solid var(--wt-control-border); border-radius: 9px; color: var(--text); background: transparent; font: inherit; font-size: 13px; cursor: pointer; }
 .wt-setup__choices button.is-selected { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
-.wt-setup__tick { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--accent-fg); background: var(--green-fill); }
+.wt-setup__tick { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; color: var(--green-fg, var(--status-fg, var(--accent-fg))); background: var(--green-fill); }
 .wt-setup__form { min-height: 36px; }
 .wt-setup .wt-note, .wt-setup .wt-success { margin-top: 0; }
 

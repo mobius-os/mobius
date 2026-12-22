@@ -409,7 +409,21 @@ def _over(top, backdrop) -> str:
 
 def _composed_states():
   user = _rule("index.css", ".chat__text--user")
-  start, end = _split_args(re.search(r"linear-gradient\((.*)\)", _prop(user, "background")).group(1))[1:3]
+  chat = "components/ChatView/ChatView.css"
+  # Settings' buttons are drawn by the shell's one Button (ui/Button.css).
+  settings_btn = _rule("components/ui/Button.css", ".settings__btn")
+  settings_hover = _rule("components/ui/Button.css",
+                         '.settings__btn:where(:hover:not(:disabled):not([aria-disabled="true"]))')
+  keys_danger = _rule("components/SettingsView/KeysSection.css", ".settings__btn.settings-keys__danger")
+  # The provider sign-in action is the shell's one Button, filled.
+  pa_btn = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
+  amount_on = _rule("components/SettingsView/WalletSection.css", ".settings__btn.credits__amount-choice--on")
+  # A model picker's row (chat and Settings' sheets): ui/ModelOption.css.
+  model_row = _rule("components/ui/ModelOption.css", ".model-option")
+  model_selected = _rule("components/ui/ModelOption.css", ".model-option--selected")
+  model_selected_hover = _rule("components/ui/ModelOption.css", ".model-option--selected:hover")
+  queued_row = _rule(chat, ".queued__row--in-composer")
+  queued_label = _rule(chat, ".queued__in-composer")
   nudge = _rule("components/ChatView/ChatView.css", ".chat__question-nudge,\n.chat__resume-nudge")
   receipt = _rule("components/ChatView/SecureInputCard.css", ".secure-card__receipt")
   reveal = _rule("components/ChatView/SecureInputCard.css", ".secure-card--reveal .secure-card__receipt")
@@ -419,6 +433,14 @@ def _composed_states():
   action = _rule("components/ChatView/markdown/AppBlock.css", ".md-app-block__action")
   primary = _rule("components/Drawer/UninstalledApps.css", ".uninstalled-popover__btn--primary")
   pressed = _rule("components/ChatView/markdown/AppBlock.css", '.md-app-block__action[aria-pressed="true"]')
+  side_primary = _rule("components/ChatView/SideQuestionCard.css", ".side-question__button--primary")
+  update_primary = _rule("components/NotificationsView/NotificationsView.css", ".notifications__update-action--primary")
+  update_badge = _rule("components/NotificationsView/NotificationsView.css", ".notifications__update-badge")
+  install_primary = _rule("components/Drawer/InstallSheet.css", ".is__btn--primary")
+  # The share sheet's main action is the shell's one Button, filled.
+  share_primary = _rule("components/ui/Button.css", ".m-btn,\n.settings__btn")
+  peer_kind = _rule(chat, ".chat__peer-kind--request,\n.chat__peer-kind--finding,\n.chat__peer-kind--handoff")
+  suggested = _rule("components/ChatView/SharedFolderUploadPrompt.css", ".upload-folder-prompt__share")
   badges = [
     (f"app-block {tone} badge", _rule("components/ChatView/markdown/AppBlock.css", f".md-app-block__badge.is-{tone}"))
     for tone in ("success", "attention", "danger", "accent")
@@ -441,8 +463,27 @@ def _composed_states():
     ("secure receipt (danger)",
      _prop(_rule("components/ChatView/SecureInputCard.css", ".secure-card--reveal .secure-card__receipt strong"), "color"),
      _prop(reveal, "background"), "var(--surface)"),
-    ("user bubble start", _prop(user, "color"), start, "var(--bg)"),
-    ("user bubble end", _prop(user, "color"), end, "var(--bg)"),
+    ("user bubble", _prop(user, "color"), _prop(user, "background"), "var(--bg)"),
+    ("settings primary button", _prop(settings_btn, "color"), _prop(settings_btn, "background"), "var(--surface)"),
+    ("settings primary button hover", _prop(settings_btn, "color"), _prop(settings_hover, "background"), "var(--surface)"),
+    ("chosen wallet amount", _prop(amount_on, "color"), _prop(amount_on, "background"), "var(--surface)"),
+    ("chosen wallet amount hover", _prop(amount_on, "color"),
+     _prop(_rule("components/SettingsView/WalletSection.css",
+                 '.settings__btn.credits__amount-choice--on:hover:not(:disabled):not([aria-disabled="true"])'),
+           "background"),
+     "var(--surface)"),
+    ("keys delete-for-good hover", _prop(keys_danger, "color"),
+     _prop(_rule("components/SettingsView/KeysSection.css",
+                 '.settings__btn.settings-keys__danger:hover:not(:disabled):not([aria-disabled="true"])'),
+           "background"),
+     "var(--surface)"),
+    ("provider sign-in primary", _prop(pa_btn, "color"), _prop(pa_btn, "background"), "var(--bg)"),
+    ("provider sign-in primary hover", _prop(pa_btn, "color"),
+     _prop(settings_hover, "background"),
+     "var(--bg)"),
+    ("selected model row", _prop(model_row, "color"), _prop(model_selected, "background"), "var(--surface)"),
+    ("selected model row hover", _prop(model_row, "color"), _prop(model_selected_hover, "background"), "var(--surface)"),
+    ("queued message open in the composer", _prop(queued_label, "color"), _prop(queued_row, "background"), "var(--surface)"),
     ("question submit", _prop(submit, "color"), _prop(submit, "background"), "var(--surface)"),
     ("question submit hover", _prop(submit, "color"),
      _prop(_rule("components/ChatView/QuestionCard.css",
@@ -460,6 +501,19 @@ def _composed_states():
      _prop(_rule("components/Drawer/UninstalledApps.css",
                  ".uninstalled-popover__btn--primary:hover:not(:disabled)"), "background"),
      "var(--surface)"),
+    # The inverted main-action pair (--strong-fill/--strong-fg) on the page.
+    ("main action (strong fill)", "var(--strong-fg)", "var(--strong-fill)", "var(--bg)"),
+    # The neutral primary buttons and grey tags that replaced purple fills.
+    ("side question primary", _prop(side_primary, "color"), _prop(side_primary, "background"), "var(--surface)"),
+    ("side question primary hover", _prop(side_primary, "color"),
+     _prop(_rule("components/ChatView/SideQuestionCard.css", ".side-question__button--primary:hover"), "background"),
+     "var(--surface)"),
+    ("notification update primary", _prop(update_primary, "color"), _prop(update_primary, "background"), "var(--bg)"),
+    ("install sheet primary", _prop(install_primary, "color"), _prop(install_primary, "background"), "var(--surface)"),
+    ("share sheet primary", _prop(share_primary, "color"), _prop(share_primary, "background"), "var(--surface)"),
+    ("peer note kind tag", _prop(peer_kind, "color"), _prop(peer_kind, "background"), "var(--surface)"),
+    ("update badge", _prop(update_badge, "color"), _prop(update_badge, "background"), "var(--bg)"),
+    ("suggested upload choice", "var(--text)", _prop(suggested, "background"), "var(--surface)"),
   ]
 
 

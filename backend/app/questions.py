@@ -100,7 +100,8 @@ def owner_waiting(pending_question_id: str | None, shows_requests: bool, *,
   """Whether a chat waits on its owner, for projections only.
 
   A barring card (`pending_question_id`) always means waiting. Open requests
-  the owner has been shown (`owner_input_requests.waiting_chat_ids`) never bar
+  the owner has been shown (`owner_input_requests.needs_owner_chat_ids` for
+  attention, `owner_waiting_chat_ids` for lifecycle) never bar
   a turn, so they mean waiting only while no turn runs. Admission never reads
   this: its guards read `pending_question_id` alone.
   """

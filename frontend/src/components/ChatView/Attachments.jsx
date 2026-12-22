@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { FileDocument } from '@openai/apps-sdk-ui/components/Icon'
-import { BASE, chatPath } from '../../api/client.js'
+import { apiUrl, chatPath } from '../../api/client.js'
 import { followFreshMediaLink, mediaTokenParam } from '../../api/mediaToken.js'
 import ImagePreviewButton from './ImagePreviewButton.jsx'
 import DocumentAttachment from './DocumentAttachment.jsx'
@@ -47,7 +47,7 @@ export function documentAttachmentIdentity(file, chatId) {
 export function attachmentMediaHref(file, chatId, tokenParam, preview = false) {
   if (!tokenParam || file.pending_upload) return null
   const lane = file.kind === 'generated' ? 'generated-files' : 'uploads'
-  return `${BASE}/api${chatPath(chatId)}/${lane}/${encodeURIComponent(file.name)}${tokenParam}${preview ? '&preview=true' : ''}`
+  return `${apiUrl(`/api${chatPath(chatId)}`)}/${lane}/${encodeURIComponent(file.name)}${tokenParam}${preview ? '&preview=true' : ''}`
 }
 
 export default function Attachments({ attachments, chatId, mediaDimensions, pending = false }) {

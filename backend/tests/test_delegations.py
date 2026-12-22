@@ -3156,7 +3156,9 @@ def test_unadmitted_activity_restart_reschedules_same_physical_turn(
   def capture_task(coro):
     coro.close()
     scheduled.append(run_token)
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", capture_task)
 
@@ -3204,7 +3206,9 @@ def test_wake_recovery_reschedules_an_unadmitted_activity_orphan(
   def capture_task(coro):
     coro.close()
     scheduled.append(run_token)
-    return object()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    return done
 
   monkeypatch.setattr(asyncio, "create_task", capture_task)
 

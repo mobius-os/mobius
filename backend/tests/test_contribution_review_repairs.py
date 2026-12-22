@@ -65,6 +65,36 @@ def test_validate_intersects_frozen_scope_after_pr_file_removed(repair):
   assert result["allowed_files"] == ["owned.py"]
 
 
+def test_validate_allows_only_the_exact_amended_test_file(repair):
+  repo, target, _, snapshot = repair
+  target["scope_extension"] = ["tests/needed.spec.mjs"]
+  snapshot["scope_extension"] = ["tests/needed.spec.mjs"]
+  snapshot["allowed_files"] = ["owned.py", "tests/needed.spec.mjs"]
+  (repo / "tests").mkdir()
+  (repo / "tests" / "needed.spec.mjs").write_text("test('needed', () => {});\n")
+  git(repo, "add", "tests/needed.spec.mjs")
+  git(repo, "commit", "-qm", "approved test repair", "-m", COAUTHOR_TRAILER)
+  result = repairs.validate_repair(None, repo, None, target, snapshot, allowed_files=["owned.py"])
+  assert result["files"] == ["tests/needed.spec.mjs"]
+  assert result["scope_extension"] == ["tests/needed.spec.mjs"]
+  assert set(result["allowed_files"]) == {"owned.py", "tests/needed.spec.mjs"}
+
+
+def test_validate_rejects_stale_checkout_or_unapproved_extra_test(repair):
+  repo, target, _, snapshot = repair
+  target["scope_extension"] = ["tests/needed.spec.mjs"]
+  with pytest.raises(HTTPException, match="approved file scope changed"):
+    repairs.validate_repair(None, repo, None, target, snapshot, allowed_files=["owned.py"])
+  snapshot["scope_extension"] = ["tests/needed.spec.mjs"]
+  snapshot["allowed_files"] = ["owned.py", "tests/needed.spec.mjs"]
+  (repo / "tests").mkdir()
+  (repo / "tests" / "unrelated.spec.mjs").write_text("test('unrelated', () => {});\n")
+  git(repo, "add", "tests/unrelated.spec.mjs")
+  git(repo, "commit", "-qm", "unapproved test", "-m", COAUTHOR_TRAILER)
+  with pytest.raises(HTTPException, match="outside the approved"):
+    repairs.validate_repair(None, repo, None, target, snapshot, allowed_files=["owned.py"])
+
+
 def test_validate_refuses_out_of_scope_file(repair):
   repo, target, _, snapshot = repair
   (repo / "unrelated.py").write_text("new\n")

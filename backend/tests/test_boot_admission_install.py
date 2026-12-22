@@ -1393,11 +1393,15 @@ def test_commit_separates_staging_from_launcher_publication():
 
 
 def test_new_worker_revision_exceeds_every_published_revision():
-    # Unreleased review heads used revisions 12 and 13, and #1806 released 14.
-    # The checkout must be strictly newer, or a host holding that high-water
-    # mark (for example a pending revision-14 candidate) would refuse it.
+    # Unreleased review heads used revisions 12 and 13, #1806 released 14,
+    # #1837 released 15 and #2595 released 16. The checkout must be strictly
+    # newer, or a host holding that high-water mark (for example a pending
+    # revision-16 candidate) would refuse it. Raise `published` when a release
+    # ships a higher revision.
+    published = 16
     text = (ROOT / "scripts/mobius-rebuild-host.py").read_text()
-    assert re.search(r"^WORKER_REVISION = 15$", text, re.M)
+    declared = re.search(r"^WORKER_REVISION = ([0-9]+)$", text, re.M)
+    assert declared and int(declared.group(1)) > published
 
 
 @pytest.mark.parametrize("problem", ["writable", "foreign_owner"])

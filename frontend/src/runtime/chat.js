@@ -22,6 +22,13 @@ import { agentViewport } from '../lib/agentViewport.js'
 const EMBED_NS = 'moebius:chat-embed:'
 const EMBED_INIT = EMBED_NS + 'init'
 const EMBED_GUIDANCE = EMBED_NS + 'guidance'
+const EMBED_DESKTOP = EMBED_NS + 'desktop'
+// A project's chat (lib/chatEmbed.js PROJECT_CHAT_EMBED_ID) is drawn at the
+// shell's size, and the shell is desktop by this WINDOW's width (from 1024px,
+// lib/desktopDensity.js), not the narrower frame's: tell the frame. Apps' chats
+// keep their own frame's sizes and are sent nothing.
+const PROJECT_CHAT_EMBED_ID = 'project-guest'
+const SHELL_DESKTOP_MEDIA = '(min-width: 1024px)'
 const EMBED_READY = EMBED_NS + 'ready'
 const EMBED_MESSAGE_SENT = EMBED_NS + 'message-sent'
 const EMBED_TURN_DONE = EMBED_NS + 'turn-done'
@@ -286,6 +293,8 @@ const EMBED_BOOTSTRAP_TIMEOUT_MS = 15000
 // `embedUrls` lets a host other than an app open existing chats in the same
 // embedded chat: a project member's page mints its grants from the project
 // (``routes/project_guest_chats``). Defaults to the app's own chat routes.
+// An optional `apiRoot(chatId)` resolves where the frame sends its calls
+// instead of `/api`, for a chat that lives on another Möbius.
 const APP_EMBED_URLS = {
   capability: chatId => `/api/app-chats/${encodeURIComponent(chatId)}/embed-capability`,
   sessions: (chatId, instanceId) => (
@@ -642,6 +651,9 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       : ''
     const controlsOn = opts.controls === true || (opts.controls !== false && !!scopeValue)
     let instanceId = `${appId}:${++_embedSeq}:${Date.now()}`
+    const desktopMedia = appId === PROJECT_CHAT_EMBED_ID && typeof window.matchMedia === 'function'
+      ? window.matchMedia(SHELL_DESKTOP_MEDIA)
+      : null
     let hasAuthorizedOnce = false
     let authorizationHandoff = null
     // Sticky 'ready'/'error' so a handler attached after `await chat(...)`
@@ -900,8 +912,11 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       const targetChatId = chatId
       const targetInstanceId = instanceId
       return makeEmbedAuthorizationHandoff({
-        mint: () => mintEmbedCapability(targetChatId, targetInstanceId),
-        post: ({ authorizationId, capability }) => {
+        mint: async () => ({
+          capability: await mintEmbedCapability(targetChatId, targetInstanceId),
+          apiRoot: embedUrls.apiRoot ? await embedUrls.apiRoot(targetChatId) : undefined,
+        }),
+        post: ({ authorizationId, capability: grant }) => {
           if (
             targetFrame !== iframe
             || targetChatId !== chatId
@@ -916,11 +931,13 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
             instanceId: targetInstanceId,
             chatId: targetChatId,
             authorizationId,
-            bootstrapCapability: capability,
+            bootstrapCapability: grant.capability,
             picker: pickerOn,
           }
+          if (grant.apiRoot) msg.apiRoot = grant.apiRoot
           if (quickActions && quickActions.length > 0) msg.quickActions = quickActions
           if (guidance) msg.guidance = guidance
+          if (desktopMedia) msg.desktop = desktopMedia.matches
           targetFrame.contentWindow.postMessage(msg, '*')
         },
         onAttemptError: (error) => {
@@ -949,6 +966,15 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
         instanceId,
         chatId,
         guidance,
+      }, '*')
+    }
+
+    function postDesktop() {
+      if (!iframe.contentWindow) return
+      iframe.contentWindow.postMessage({
+        type: EMBED_DESKTOP,
+        instanceId,
+        desktop: desktopMedia.matches,
       }, '*')
     }
 
@@ -1030,6 +1056,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
     // lost. The child sends it only after installing its INIT listener.
     authorizationHandoff = createAuthorizationHandoff()
     window.addEventListener('message', onMessage)
+    desktopMedia?.addEventListener?.('change', postDesktop)
     frameMount.appendChild(iframe)
     armBootstrapWatchdog()
     if (controlsShell) {
@@ -1059,6 +1086,7 @@ export function makeChat({ appId, getToken, storage, embedUrls = APP_EMBED_URLS 
       },
       destroy() {
         window.removeEventListener('message', onMessage)
+        desktopMedia?.removeEventListener?.('change', postDesktop)
         disarmBootstrapWatchdog()
         authorizationHandoff?.destroy()
         frameReveal?.destroy()

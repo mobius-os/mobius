@@ -227,9 +227,10 @@ def test_call_runs_the_apps_service_with_arguments_and_moment(
     },
     "limited_providers": [],
   }
+  # The agent's chat travels to the invocation's APP_TOKEN, never its stdin.
   assert envelope["actor"] == {
     "scope": "owner", "app_id": None, "app_slug": None,
-    "delegated": False, "access": "write",
+    "delegated": False, "access": "write", "via_agent_chat": "chat-1",
   }
 
 
@@ -269,7 +270,7 @@ def test_call_tells_the_app_a_helper_called_and_whether_it_may_write(
   assert actors == [{
     "scope": "owner", "app_id": None, "app_slug": None,
     "delegated": True, "access": scope,
-    "delegation_id": "helper", "delegation_chat": "child",
+    "delegation_id": "helper", "delegation_chat": "child", "via_agent_chat": "child",
   }]
 
 

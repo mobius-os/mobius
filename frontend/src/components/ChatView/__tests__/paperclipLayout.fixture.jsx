@@ -51,7 +51,7 @@ const detail = chatId => {
     ...chats.find(chat => chat.id === chatId), messages, offset: 0, total: messages.length,
     run_id: null, run_status: null, runtime_revision: 3, active_assistant_message_id: null,
     goal: null, handoff: null, pending_messages: [], pending_question_id: null,
-    waits: [], background_helpers: helper(chatId), owner_requests: withoutRequests ? [] : requestsOf(chatId), running: false,
+    waits: [], background_helpers: helper(chatId), owner_requests: withoutRequests ? [] : requestsOf(chatId), owner_requests_version: 1, owner_block_run_id: null, running: false,
   }
 }
 const runtime = chatId => {

@@ -10,19 +10,28 @@ when they do not.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
+import json
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
-from app import models, project_mutations as pm, project_versions, project_writes
+from app import models, project_member_storage, project_mutations as pm, project_versions, project_writes, storage_io
 
 
 def _rev(text: str) -> str:
   return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _rev_bytes(content: bytes) -> str:
+  return hashlib.sha256(content).hexdigest()
 
 
 def _project(client, auth, name="Shared"):
@@ -34,7 +43,7 @@ def _project(client, auth, name="Shared"):
 def _member(client, auth, project_id, name="Mo"):
   invite = client.post(
     f"/api/projects/{project_id}/invites", headers=auth,
-    json={"invitee_name": name, "role": "editor"},
+    json={"invitee_name": name},
   )
   assert invite.status_code == 200, invite.text
   secret = urlsplit(invite.json()["join_url"]).fragment
@@ -78,6 +87,71 @@ def _apply(db, project_id, *changes, actor="owner", name="Owner"):
 
 
 # -- browser saves stay a strict compare-and-set -------------------------------------
+
+@pytest.mark.parametrize(("other", "blocked"), [
+  ({"from_path": "b.txt", "path": "new.txt"}, "new.txt"),
+  ({"from_path": "a.txt", "path": "another.txt"}, "a.txt"),
+  ({"path": "new.txt"}, "new.txt"),
+  ({"path": "a.txt"}, "a.txt"),
+])
+def test_one_batch_cannot_reuse_either_name_of_a_move(client, auth, db, other, blocked):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  _save(client, auth, project_id, "b.txt", "b", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "move-overlap",
+    "changes": [
+      {"path": "extra.txt", "content": "ZQ=="},
+      {"from_path": "a.txt", "path": "new.txt", "content": "YQ==", "base_revision": _rev("a")},
+      {**other, "content": "Yg=="},
+    ],
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "path_reused"
+  assert response.json()["detail"]["path"] == blocked
+  assert "more than one change" in response.json()["detail"]["message"]
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert (root / "b.txt").read_bytes() == b"b"
+  assert not any((root / p).exists() for p in ("extra.txt", "new.txt", "another.txt"))
+
+
+@pytest.mark.parametrize("changes", [
+  [{"path": "new/child.txt", "content": "Yw=="},
+   {"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")}],
+  [{"from_path": "a.txt", "path": "new", "content": "YQ==", "base_revision": _rev("a")},
+   {"path": "new/child.txt", "content": "Yw=="}],
+  [{"path": "new/child.txt", "content": "Yw=="}, {"path": "new", "content": "Yg=="}],
+])
+def test_one_batch_cannot_write_a_file_where_another_change_puts_a_folder(client, auth, db, changes):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  _save(client, auth, project_id, "a.txt", "a", None)
+  before = len(_rows(db, project_id))
+  response = client.post(f"/api/projects/{project_id}/changeset", headers=auth, json={
+    "txn_id": "file-and-folder", "changes": changes,
+  })
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "path_reused"
+  assert response.json()["detail"]["path"] == "new"
+  assert len(_rows(db, project_id)) == before
+  assert (root / "a.txt").read_bytes() == b"a"
+  assert not os.path.lexists(root / "new")  # no folder left behind to block a retry
+
+
+def test_disjoint_moves_in_one_batch_still_land(client, auth, db):
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  for name in ("a", "b"):
+    _save(client, auth, project_id, name, name, None)
+  _apply(db, project_id, *(pm.Change(path=f"{name}.txt", from_path=name, base_revision=_rev(name),
+                                    content=name.encode()) for name in ("a", "b")))
+  for name in ("a", "b"):
+    assert not (root / name).exists()
+    assert (root / f"{name}.txt").read_text() == name
+
 
 def test_a_save_and_the_version_it_replaced_are_kept_before_it_is_acknowledged(client, auth, db):
   project_id, mo, root = _shared_file(client, auth, db, "first\n")
@@ -167,20 +241,785 @@ def test_deleting_a_file_keeps_it_and_records_what_it_replaced(client, auth, db)
   assert project_versions.read(project_id, _rev("doomed\n")) == b"doomed\n"
 
 
-def test_deleting_a_folder_removes_it_at_once_and_records_one_change(client, auth, db):
-  """A folder delete keeps nothing: kept versions serve combining and
-  rollback of files that still exist, and copying a dependency tree would hold
-  the project's lock and spend disk on a delete."""
+def test_deleting_a_folder_keeps_every_file_in_it_and_records_each_removal(client, auth, db):
+  """A folder delete is a changeset of file deletes: each file (including
+  ones written directly, never through a route) is kept and named by its
+  ``path_deleted`` row, so the version store holds it like a single delete.
+  Only a reinstalled dependency tree is removed without keeping a copy."""
   project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "pages").mkdir(parents=True)
   (root / "web" / "node_modules" / "dep").mkdir(parents=True)
   (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "pages" / "about.md").write_text("written directly\n")
   (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
   response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
   assert response.status_code == 200, response.text
   assert not (root / "web").exists()
-  [*_, last] = _rows(db, project_id)
-  assert (last.kind, last.path) == ("path_deleted", "web")
+  rows = _rows(db, project_id)
+  deleted = {row.path: row.base_revision for row in rows if row.kind == "path_deleted"}
+  assert deleted["web/index.html"] == _rev("<p>hi</p>\n")
+  assert deleted["web/pages/about.md"] == _rev("written directly\n")
+  assert "web" in deleted and (rows[-1].kind, rows[-1].path) == ("path_deleted", "web")
+  assert project_versions.read(project_id, _rev("<p>hi</p>\n")) == b"<p>hi</p>\n"
+  assert project_versions.read(project_id, _rev("written directly\n")) == b"written directly\n"
   assert project_versions.read(project_id, _rev("module.exports = 1\n")) is None
+
+
+def test_a_folder_delete_runs_off_the_event_loop(client, auth, db, monkeypatch):
+  import asyncio
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  on_loop = []
+  real = pm.remove_folder
+
+  def spy(**kwargs):
+    try:
+      asyncio.get_running_loop()
+      on_loop.append(True)
+    except RuntimeError:
+      on_loop.append(False)
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "remove_folder", spy)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 200, response.text
+  assert on_loop == [False]
+
+
+def test_a_member_folder_delete_keeps_a_file_too_large_for_a_version_whole(client, auth, db, monkeypatch):
+  """A file too large for a version goes with its folder, kept whole as a
+  backup its change row names, so nothing a member deletes is lost."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+  assert _original(db, project_id, "media/clip.bin").read_bytes() == b"x" * 64
+
+
+def test_a_member_folder_delete_leaves_a_file_there_is_no_room_to_keep_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["media/clip.bin"], 1)
+  assert not (root / "media" / "notes.md").exists()
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert _originals_kept(project_id) == []
+
+
+def test_the_owner_may_delete_a_folder_holding_a_file_too_large_to_keep(client, auth, db, monkeypatch):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "notes.md").write_text("small\n")
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.delete(f"/api/projects/{project_id}/file?path=media", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not (root / "media").exists()
+  assert project_versions.read(project_id, _rev("small\n")) == b"small\n"
+
+
+def test_a_save_that_would_combine_into_more_than_a_version_is_refused_and_changes_nothing(
+  client, auth, db, monkeypatch,
+):
+  """Combined with what was added to the file since, a save larger than any
+  version is refused, as content that large alone is, rather than failing
+  to keep what it would write."""
+  project_id, _mo, root = _shared_file(client, auth, db, "one\ntwo\n")
+  grown = b"one\ntwo\n" + b"x" * 64 + b"\n"
+  (root / "notes.txt").write_bytes(grown)  # added to directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"one\nTWO\n", base_revision=_rev("one\ntwo\n"),
+  ))
+  assert outcome.result == pm.REFUSED
+  assert (root / "notes.txt").read_bytes() == grown
+
+
+def test_a_member_may_delete_or_replace_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "clip.bin").write_bytes(b"x" * 64)
+  (root / "other.bin").write_bytes(b"z" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  replaced = client.put(
+    f"/api/projects/{project_id}/file?path=clip.bin", headers=mo,
+    json={"content": "y", "expected_revision": hashlib.sha256(b"x" * 64).hexdigest()},
+  )
+  assert replaced.status_code == 200, replaced.text
+  deleted = client.delete(f"/api/projects/{project_id}/file?path=other.bin", headers=mo)
+  assert deleted.status_code == 200, deleted.text
+  assert (root / "clip.bin").read_bytes() == b"y" and not (root / "other.bin").exists()
+  assert _original(db, project_id, "clip.bin").read_bytes() == b"x" * 64
+  assert _original(db, project_id, "other.bin").read_bytes() == b"z" * 64
+
+
+def test_a_member_brings_back_an_edit_over_a_file_too_large_for_a_version_and_it_is_kept_whole(
+  client, auth, db, monkeypatch,
+):
+  from app import edit_clashes
+  project_id, mo, root = _shared_file(client, auth, db, "colour = red\n")
+  _save(client, mo, project_id, "notes.txt", "colour = green\n", _rev("colour = red\n"))
+  _txn, [outcome] = _apply(db, project_id, pm.Change(
+    path="notes.txt", content=b"colour = blue\n", base_revision=_rev("colour = red\n"),
+  ))
+  assert outcome.result == pm.CLASH
+  clash = db.query(models.ProjectEditClash).filter_by(project_id=project_id).one()
+  clash.state = edit_clashes.REPLACED
+  db.commit()
+  (root / "notes.txt").write_bytes(b"x" * 64)  # since grown past a version, directly
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  response = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert response.status_code == 200, response.text
+  assert (root / "notes.txt").read_bytes() == b"colour = green\n"
+  assert _original(db, project_id, "notes.txt").read_bytes() == b"x" * 64
+
+
+def test_a_write_whose_file_grew_past_a_version_after_the_decision_changes_nothing_and_keeps_no_backup(
+  client, auth, db, monkeypatch,
+):
+  """A write lands only over the version its decision saw: a file grown
+  past what a version holds in between (only a direct write can) stops it
+  before anything changes, and the whole copy kept of it is dropped."""
+  project_id, mo, root = _shared_file(client, auth, db, "small\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = project_writes.land_many
+
+  def grow_then_land(writes, *args, **kwargs):
+    (root / "notes.txt").write_bytes(b"x" * 64)
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", grow_then_land)
+  requests = (
+    lambda: client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo),
+    lambda: client.put(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+                       json={"content": "mine\n", "expected_revision": _rev("small\n")}),
+  )
+  for send in requests:
+    (root / "notes.txt").write_text("small\n")
+    response = send()
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "changed_meanwhile"
+    assert (root / "notes.txt").read_bytes() == b"x" * 64
+    assert _originals_kept(project_id) == []
+
+
+def test_a_failed_owner_delete_puts_back_a_file_too_large_to_keep_with_its_mode(client, auth, db, monkeypatch):
+  """A file too large to keep has no version to put back from, so it is set
+  aside until the changeset settles; every file put back keeps its mode."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  (root / "media" / "run.sh").write_text("echo hi\n")
+  (root / "media" / "run.sh").chmod(0o755)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  with pytest.raises(RuntimeError):
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  assert (root / "media" / "clip.bin").read_bytes() == b"x" * 64
+  assert (root / "media" / "run.sh").read_text() == "echo hi\n"
+  assert (root / "media" / "run.sh").stat().st_mode & 0o777 == 0o755
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
+def _replace_directly(path: Path, content: bytes, mode: int = 0o644) -> None:
+  """A direct write (an editor or a terminal): a new file renamed into place."""
+  temp = path.with_name(f".{path.name}.direct")
+  temp.write_bytes(content)
+  temp.chmod(mode)
+  os.replace(temp, path)
+
+
+def _edit_in_place(path: Path, content: bytes) -> None:
+  """A direct write into the file itself: the same file (device and inode),
+  new bytes."""
+  with open(path, "r+b") as handle:
+    handle.truncate(0)
+    handle.write(content)
+
+
+@pytest.mark.parametrize("edit", ["replaced", "in_place"])
+@pytest.mark.parametrize("oversized", [True, False])
+def test_a_failed_save_whose_file_a_later_edit_took_reports_the_original_and_keeps_it(
+  client, auth, db, monkeypatch, oversized, edit,
+):
+  """Undo puts back the original only where the file it wrote still
+  stands, unchanged: the same file with the bytes it wrote. A later direct
+  edit there, a new file renamed into place or the same file written in
+  place, stays, and then the original cannot go back: the changeset fails as
+  ``RollbackIncomplete`` and the original is kept (a file too large for a
+  version, among the large originals; else in the store), never
+  discarded."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  original = b"x" * 64 if oversized else b"the original\n"
+  (root / "clip.bin").write_bytes(original)
+  if oversized:
+    monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def edit_directly_and_fail(*_args, **_kwargs):
+    if edit == "replaced":
+      _replace_directly(root / "clip.bin", b"a later edit\n")
+    else:
+      _edit_in_place(root / "clip.bin", b"a later edit\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", edit_directly_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
+    _apply(db, project_id, pm.Change(path="clip.bin", content=b"the save\n", base_revision=_rev_bytes(original)))
+  assert failed.value.paths == ["clip.bin"]
+  assert (root / "clip.bin").read_bytes() == b"a later edit\n"
+  if oversized:
+    kept = [folder / project_versions.ORIGINAL_NAME for folder in _originals_kept(project_id)]
+    assert [path.read_bytes() for path in kept] == [original]
+  else:
+    assert project_versions.read(project_id, _rev_bytes(original)) == original
+
+
+def test_a_failed_move_leaves_a_distinct_file_with_the_same_bytes_at_its_destination(client, auth, db, monkeypatch):
+  """What undo takes back is the very file the attempt wrote, not any file
+  with the same bytes: another one put at the destination since, here with
+  other permissions, stays."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "a.md").write_text("same\n")
+
+  def copy_directly_and_fail(*_args, **_kwargs):
+    _replace_directly(root / "b.md", b"same\n", mode=0o755)
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", copy_directly_and_fail)
+  with pytest.raises(RuntimeError, match="recording failed"):
+    _apply(db, project_id, pm.Change(path="b.md", content=b"same\n", base_revision=_rev("same\n"), from_path="a.md"))
+  assert (root / "a.md").read_text() == "same\n"
+  assert (root / "b.md").read_text() == "same\n"
+  assert (root / "b.md").stat().st_mode & 0o777 == 0o755
+
+
+def test_a_member_may_not_delete_a_folder_of_more_files_than_the_log_can_name(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db)
+  for name in ("a.md", "b.md", "c.md"):
+    (root / "notes" / name).parent.mkdir(exist_ok=True)
+    (root / "notes" / name).write_text(f"{name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "too_many_to_keep"
+  assert sorted(p.name for p in (root / "notes").iterdir()) == ["a.md", "b.md", "c.md"]
+  assert len(_rows(db, project_id)) == before
+  # The owner's delete of the same folder keeps a copy of each.
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes", headers=auth).status_code == 200
+  assert not (root / "notes").exists()
+  assert project_versions.read(project_id, _rev("c.md\n")) == b"c.md\n"
+
+
+def test_a_folder_delete_keeps_a_file_named_like_a_dependency_folder(client, auth, db):
+  """The dependency exception is for folders: a regular file called
+  ``node_modules`` or ``venv`` is kept and recorded like any other."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "docs").mkdir()
+  (root / "docs" / "venv").write_text("how to set up a venv\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=docs", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / "docs").exists()
+  deleted = {row.path: row.base_revision for row in _rows(db, project_id) if row.kind == "path_deleted"}
+  assert deleted["docs/venv"] == _rev("how to set up a venv\n")
+  assert project_versions.read(project_id, _rev("how to set up a venv\n")) == b"how to set up a venv\n"
+
+
+def test_a_file_added_while_a_folder_is_deleted_stays_and_the_answer_says_so(client, auth, db, monkeypatch):
+  """Only what the scan sorted is removed: a file that appears after it
+  (only a direct write can) stays with its folder, and the answer names it
+  instead of reporting the folder deleted."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm.apply_changes
+
+  def apply_then_add(**kwargs):
+    landed = real(**kwargs)
+    (root / "web" / "new.md").write_text("written meanwhile\n")
+    return landed
+
+  monkeypatch.setattr(pm, "apply_changes", apply_then_add)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/new.md"], 1)
+  assert "web/new.md" in detail["message"]
+  assert (root / "web" / "new.md").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+def _edit_once_after_keeping(monkeypatch, target: Path, text: str) -> None:
+  """A direct write to ``target`` right after the write path kept its copy
+  (and before it removes it): what an agent or the terminal can do, since
+  neither takes the project's locks."""
+  real = project_versions.keep_file
+  done = []
+
+  def keep_then_edit(project_id, path):
+    kept = real(project_id, path)
+    if path == target and not done:
+      done.append(True)
+      target.write_text(text)
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_edit)
+
+
+def test_a_folder_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  """What a delete removes is the version it kept: an edit landing in
+  between stays, untouched, with its folder, and the answer says so."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "notes.md").write_text("first\n")
+  _edit_once_after_keeping(monkeypatch, root / "web" / "notes.md", "edited meanwhile\n")
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"], detail["removed"]) == ("folder_partly_deleted", ["web/notes.md"], 1)
+  assert (root / "web" / "notes.md").read_text() == "edited meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+  assert [row.path for row in _rows(db, project_id) if row.kind == "path_deleted"] == ["web/index.html"]
+
+
+def test_a_file_delete_never_removes_an_edit_made_after_its_copy_was_kept(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  _edit_once_after_keeping(monkeypatch, root / "notes.txt", "edited meanwhile\n")
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_scan_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  """A file changed after the scan, here grown past a version, is left out
+  and stays; the other files and the dependency folders go."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "clip.txt").write_text("small\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = pm.apply_changes
+
+  def grow_then_apply(**kwargs):
+    (root / "web" / "clip.txt").write_bytes(b"x" * 64)  # after the scan, before the decision
+    return real(**kwargs)
+
+  monkeypatch.setattr(pm, "apply_changes", grow_then_apply)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
+
+
+def _attempt_files(project_id) -> list[Path]:
+  """What write attempts left in their folders beside the store."""
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  return [path for path in aside.rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("newcomer", ["folder", "file"])
+def test_a_failed_delete_never_puts_an_original_back_over_what_took_its_place(
+  client, auth, db, monkeypatch, caplog, newcomer,
+):
+  """When a changeset fails and something took a removed file's place
+  meanwhile (a folder, or a file written directly), rollback leaves that
+  newcomer as it is. The original is not thrown away either: it stays in
+  the attempt's folder, named in the log, until the store's sweep removes
+  it after the grace, and the failure says the rollback was incomplete."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    if newcomer == "folder":
+      (root / "media" / "clip.bin").mkdir()
+    else:
+      (root / "media" / "clip.bin").write_text("written meanwhile\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
+    pm.remove_folder(project_id=project_id, root=root, path="media", actor_key="owner", display_name="Owner")
+  assert failed.value.paths == ["media/clip.bin"]
+  if newcomer == "file":
+    assert (root / "media" / "clip.bin").read_text() == "written meanwhile\n"
+  else:
+    assert (root / "media" / "clip.bin").is_dir()
+  [kept] = _attempt_files(project_id)
+  assert kept.read_bytes() == b"x" * 64
+  assert str(kept.parent) in caplog.text
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64
+  project_versions.sweep(now=time.time() + project_versions.UNREFERENCED_GRACE_S + 60)
+  assert not kept.exists()
+
+
+def test_a_folder_delete_whose_rollback_is_incomplete_is_not_started_again(client, auth, db, monkeypatch):
+  """A changeset that met an edit while landing is normally started again;
+  one that could not be wholly put back is reported as it is instead, with
+  what took the original's place left standing."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "a.md").write_text("a\n")
+  (root / "web" / "b.md").write_text("b\n")
+  real_take = project_versions.Attempt.take
+  taken = []
+
+  # Whichever file the scan found first: the folder's order is the file
+  # system's.
+  def take_then_interfere(self, path):
+    slot = real_take(self, path)
+    taken.append(path.name)
+    if len(taken) == 1:
+      path.write_text(f"{path.stem} written meanwhile\n")  # takes the removed file's name
+      other = root / "web" / ({"a.md", "b.md"} - {path.name}).pop()
+      other.write_text(f"{other.stem} edited meanwhile\n")  # and the next removal is stale
+    return slot
+
+  monkeypatch.setattr(project_versions.Attempt, "take", take_then_interfere)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  first, second = taken[0].removesuffix(".md"), taken[1].removesuffix(".md")
+  assert (response.json()["detail"]["code"], response.json()["detail"]["paths"]) == ("rollback_incomplete", [f"web/{first}.md"])
+  assert sorted(taken) == ["a.md", "b.md"]  # one attempt only
+  assert (root / "web" / f"{first}.md").read_text() == f"{first} written meanwhile\n"
+  assert (root / "web" / f"{second}.md").read_text() == f"{second} edited meanwhile\n"
+  assert [path.read_text() for path in _attempt_files(project_id)] == [f"{first}\n"]
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_folder_delete_whose_put_back_fails_reports_the_file_and_is_not_started_again(
+  client, auth, db, monkeypatch,
+):
+  """A file edited after its folder delete kept it, then taken: the changeset
+  stops as changed meanwhile. When that newer file cannot go back (an I/O
+  error), the delete is not started again over the missing file: it answers
+  as incomplete, names the file, removes nothing else, and the newer bytes
+  stay kept."""
+  import errno
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "only.md").write_text("first\n")
+  real_take = project_versions.Attempt.take
+  taken = []
+
+  def edit_then_take(self, path):
+    path.write_text("newer\n")  # edited after it was kept, before it is taken
+    taken.append(path.name)
+    return real_take(self, path)
+
+  def put_back_fails(self, slot, path):
+    raise OSError(errno.EIO, "Input/output error")
+
+  monkeypatch.setattr(project_versions.Attempt, "take", edit_then_take)
+  monkeypatch.setattr(project_versions.Attempt, "put_back", put_back_fails)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["paths"]) == ("rollback_incomplete", ["web/only.md"])
+  assert "could not be put back" in detail["message"]
+  assert taken == ["only.md"]  # one attempt only
+  assert (root / "web").is_dir()  # the folder was not removed after it
+  assert len(_rows(db, project_id)) == before
+  assert [path.read_text() for path in _attempt_files(project_id)] == ["newer\n"]
+
+
+def test_a_later_attempt_never_discards_what_an_earlier_one_could_not_put_back(client, auth, db, monkeypatch):
+  """Each attempt has its own folder, even when a request is retried with
+  the same changeset id: a later attempt that succeeds cleans up only what
+  it took, never the original an earlier attempt still holds."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "old.md").write_text("only copy\n")
+  (root / "other.md").write_text("other\n")
+  real_record = project_writes._record
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "old.md").mkdir()
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key="owner", display_name="Owner", txn_id="one-request",
+      changes=[pm.Change(path="old.md", content=None, base_revision=_rev("only copy\n"))],
+    )
+  monkeypatch.setattr(project_writes, "_record", real_record)
+  pm.apply_changes(
+    project_id=project_id, root=root, actor_key="owner", display_name="Owner", txn_id="one-request",
+    changes=[pm.Change(path="other.md", content=None, base_revision=_rev("other\n"))],
+  )
+  assert not (root / "other.md").exists()
+  assert [path.read_text() for path in _attempt_files(project_id)] == ["only copy\n"]
+
+
+def test_a_delete_never_removes_a_newer_file_than_the_one_it_decided_on(client, auth, db, monkeypatch):
+  """The version a removal was decided on travels to the write: a file
+  edited between the decision and the write (only a direct write can) is
+  neither kept-and-removed nor recorded; it stays as it is."""
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_writes.land_many
+
+  def edit_then_land(writes, *args, **kwargs):
+    (root / "notes.txt").write_text("edited meanwhile\n")
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", edit_then_land)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+  assert len(_rows(db, project_id)) == before
+
+
+def test_a_delete_never_removes_a_folder_put_in_place_of_the_file_it_decided_on(client, auth, db, monkeypatch):
+  """A removal acts only on the regular file it was decided on: a folder
+  put at that path after its copy was kept goes back untouched, with
+  everything in it, and nothing is recorded."""
+  project_id, mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_versions.keep_file
+
+  def keep_then_swap(project, path):
+    kept = real(project, path)
+    if path == root / "notes.txt" and path.is_file():
+      path.unlink()
+      path.mkdir()
+      (path / "inside.md").write_text("not a copy anywhere\n")
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_swap)
+  before = len(_rows(db, project_id))
+  response = client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["code"] == "changed_meanwhile"
+  assert (root / "notes.txt" / "inside.md").read_text() == "not a copy anywhere\n"
+  assert len(_rows(db, project_id)) == before
+  assert _attempt_files(project_id) == []
+
+
+def test_a_failed_move_never_removes_a_file_it_did_not_write_at_its_new_name(client, auth, db, monkeypatch):
+  """Rollback undoes only what landed: a move stopped at its old path
+  (edited meanwhile) never wrote its new name, so a file written there
+  directly in between stays."""
+  project_id, _mo, root = _shared_file(client, auth, db, "first\n")
+  real = project_versions.keep_file
+
+  def keep_then_interfere(project, path):
+    kept = real(project, path)
+    if path == root / "notes.txt" and not (root / "renamed.txt").exists():
+      (root / "renamed.txt").write_text("written directly\n")
+      path.write_text("edited meanwhile\n")
+    return kept
+
+  monkeypatch.setattr(project_versions, "keep_file", keep_then_interfere)
+  with pytest.raises(project_writes.ChangedMeanwhile):
+    pm.apply_changes(
+      project_id=project_id, root=root, actor_key="owner", display_name="Owner",
+      changes=[pm.Change(path="renamed.txt", content=b"first\n", base_revision=_rev("first\n"),
+                         from_path="notes.txt")],
+    )
+  assert (root / "renamed.txt").read_text() == "written directly\n"
+  assert (root / "notes.txt").read_text() == "edited meanwhile\n"
+
+
+def test_a_folder_delete_never_removes_a_file_put_in_place_of_a_dependency_folder(client, auth, db, monkeypatch):
+  """A dependency folder is removed without copies only while it is the
+  folder the scan found: a file put at its path since stays, and the
+  answer says the folder was only partly deleted."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm._remove_files
+
+  def remove_then_swap(*args, **kwargs):
+    removed = real(*args, **kwargs)
+    shutil.rmtree(root / "web" / "node_modules")
+    (root / "web" / "node_modules").write_text("written meanwhile\n")
+    return removed
+
+  monkeypatch.setattr(pm, "_remove_files", remove_then_swap)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])
+  assert (root / "web" / "node_modules").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_selected_dependency_folder_a_file_took_the_place_of_before_the_scan_stays(
+  client, auth, db, monkeypatch, selected,
+):
+  """Between the route's check that the path is a folder and the scan, a
+  file takes the selected dependency folder's place: the scan sees a file,
+  not the folder approved for removal, and leaves it, reporting it."""
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  real = pm._scan_folder
+
+  def swap_then_scan(scan_root, folder):
+    shutil.rmtree(folder)
+    folder.write_text("written meanwhile\n")
+    return real(scan_root, folder)
+
+  monkeypatch.setattr(pm, "_scan_folder", swap_then_scan)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=auth)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", [selected])
+  assert (root / selected).read_text() == "written meanwhile\n"
+
+
+def test_a_listed_dependency_folder_a_file_took_the_place_of_before_its_look_stays(client, auth, db, monkeypatch):
+  """A dependency folder inside the deleted folder, listed as a folder, is a
+  file by the time the scan looks at it: it stays, untouched and reported,
+  while the rest of the folder goes."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real_walk = os.walk
+  swapped = []
+
+  def walk_then_swap(top, *args, **kwargs):
+    for at, dirs, files in real_walk(top, *args, **kwargs):
+      if Path(at) == root / "web" and "node_modules" in dirs and not swapped:
+        shutil.rmtree(root / "web" / "node_modules")
+        (root / "web" / "node_modules").write_text("written meanwhile\n")
+        swapped.append(True)
+      yield at, dirs, files
+
+  monkeypatch.setattr(pm.os, "walk", walk_then_swap)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert swapped
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert (detail["code"], detail["remaining"]) == ("folder_partly_deleted", ["web/node_modules"])
+  assert (root / "web" / "node_modules").read_text() == "written meanwhile\n"
+  assert not (root / "web" / "index.html").exists()
+
+
+@pytest.mark.parametrize("failure", ["raises", "path_taken"])
+def test_a_file_put_in_place_of_a_dependency_folder_that_cannot_go_back_is_kept_and_named(
+  client, auth, db, monkeypatch, failure,
+):
+  """A file put at a dependency folder's path after the scan is taken by the
+  delete, and must go back. When it cannot (the move fails, or something
+  took the path again), it is never discarded with the dependency folders
+  the delete was approved to remove: it stays on the server, the answer
+  names it, and the removals that landed are still reported."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / ".venv").mkdir(parents=True)
+  (root / "web" / ".venv" / "lib.py").write_text("x = 1\n")
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  real = pm._remove_files
+
+  def remove_then_swap(*args, **kwargs):
+    removed = real(*args, **kwargs)
+    shutil.rmtree(root / "web" / "node_modules")
+    (root / "web" / "node_modules").write_text("written meanwhile\n")
+    return removed
+
+  def put_back_fails(self, slot, path):
+    if failure == "raises":
+      raise OSError(5, "Input/output error")
+    return False
+
+  monkeypatch.setattr(pm, "_remove_files", remove_then_swap)
+  monkeypatch.setattr(project_versions.Attempt, "put_back", put_back_fails)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  detail = response.json()["detail"]
+  assert detail["code"] == "folder_partly_deleted"
+  assert detail["stranded"] == ["web/node_modules"]
+  assert "web/node_modules" in detail["message"] and "kept on the server" in detail["message"]
+  assert detail["removed"] == 1
+  assert not (root / "web" / "index.html").exists()
+  # The approved dependency folder is gone; the only copy of the newcomer is kept.
+  assert not (root / "web" / ".venv").exists()
+  kept = [path for path in (project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).rglob("*")
+          if path.is_file() and path.read_text() == "written meanwhile\n"]
+  assert len(kept) == 1
+  assert not any(path.name == "lib.py" for path in kept[0].parent.rglob("*"))
+
+
+def test_a_member_folder_delete_leaves_a_file_that_grew_after_the_decision_and_removes_the_rest(
+  client, auth, db, monkeypatch,
+):
+  """A file that grows past a version after the removals were decided,
+  before the write, stops that attempt with nothing changed; the next one
+  leaves it out, and the rest goes. No whole copy of it is left behind."""
+  project_id, mo, root = _shared_file(client, auth, db)
+  (root / "web" / "node_modules" / "dep").mkdir(parents=True)
+  (root / "web" / "index.html").write_text("<p>hi</p>\n")
+  (root / "web" / "clip.txt").write_text("small\n")
+  (root / "web" / "node_modules" / "dep" / "index.js").write_text("module.exports = 1\n")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 32)
+  real = project_writes.land_many
+
+  def grow_then_land(writes, *args, **kwargs):
+    (root / "web" / "clip.txt").write_bytes(b"x" * 64)
+    return real(writes, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes, "land_many", grow_then_land)
+  response = client.delete(f"/api/projects/{project_id}/file?path=web", headers=mo)
+  assert response.status_code == 409, response.text
+  assert response.json()["detail"]["remaining"] == ["web/clip.txt"]
+  assert (root / "web" / "clip.txt").read_bytes() == b"x" * 64
+  assert not (root / "web" / "index.html").exists() and not (root / "web" / "node_modules").exists()
+  assert _originals_kept(project_id) == []
+
+
+@pytest.mark.parametrize("selected", ["web/node_modules", "web/node_modules/dep"])
+def test_a_dependency_folder_selected_itself_is_removed_without_copies_or_a_count(
+  client, auth, db, monkeypatch, selected,
+):
+  project_id, mo, root = _shared_file(client, auth, db)
+  dep = root / "web" / "node_modules" / "dep"
+  dep.mkdir(parents=True)
+  for name in ("a.js", "b.js", "c.js"):
+    (dep / name).write_text(f"// {name}\n")
+  monkeypatch.setattr(pm, "MEMBER_FOLDER_DELETE_MAX", 2)
+  response = client.delete(f"/api/projects/{project_id}/file?path={selected}", headers=mo)
+  assert response.status_code == 200, response.text
+  assert not (root / selected).exists()
+  assert project_versions.read(project_id, _rev("// a.js\n")) is None
+  rows = _rows(db, project_id)
+  assert [row.path for row in rows if row.kind == "path_deleted"] == [selected]
 
 
 # -- the gate's rule for edits made from an older version ----------------------------
@@ -290,6 +1129,630 @@ def test_a_changeset_whose_record_fails_puts_every_file_back(client, auth, db, m
   assert not (root / "b.txt").exists()
 
 
+# -- files too large for a version: kept whole as a backup -----------------------
+
+def _large_file(db, project_id, monkeypatch, mode=0o644):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  big = b"row,value\n" * 20
+  target = _root(db, project_id) / "data" / "big.csv"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(big)
+  os.chmod(target, mode)
+  return target, big, hashlib.sha256(big).hexdigest()
+
+
+def _original(db, project_id, path, *, nth=-1):
+  """The large original a change row of ``path`` names (the latest by default)."""
+  row = [row for row in _rows(db, project_id) if row.path == path][nth]
+  return project_versions.original_for(project_id, txn_id=row.txn_id, path=row.path, revision=row.base_revision)
+
+
+def _originals_kept(project_id):
+  folder = project_versions._originals(project_id)
+  return sorted(folder.iterdir()) if folder.is_dir() else []
+
+
+def _on_another_volume(monkeypatch, free_bytes):
+  from app import resource_pressure
+
+  def other_volume(*_args, **_kwargs):
+    raise OSError(18, "Invalid cross-device link")
+
+  monkeypatch.setattr(os, "link", other_volume)
+  monkeypatch.setattr(project_versions, "links_into_store", lambda _source: False)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": free_bytes}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def test_an_owner_upload_over_a_large_file_lands_and_keeps_the_original_to_restore(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  response = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  assert response.status_code == 200, response.text
+  assert target.read_bytes() == b"small\n"
+  [*_, last] = _rows(db, project_id)
+  assert (last.kind, last.path, last.base_revision) == ("file_saved", "data/big.csv", big_revision)
+  original = _original(db, project_id, "data/big.csv")
+  assert original.read_bytes() == big and original.stat().st_mode & 0o777 == 0o755
+  project_versions.restore_original(project_id, original, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert target.stat().st_nlink == 1  # the original itself, linked to nothing else
+
+
+def test_deleting_a_large_file_keeps_its_original_even_when_it_must_be_copied(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  response = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  assert response.status_code == 200, response.text
+  assert not target.exists()
+  assert _original(db, project_id, "data/big.csv").read_bytes() == big
+
+
+def test_a_large_file_is_never_replaced_or_removed_without_room_for_its_backup(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  _on_another_volume(monkeypatch, free_bytes=150)
+  saved = client.put(
+    f"/api/projects/{project_id}/file-bytes?path=data/big.csv&force=true", headers=auth, content=b"small\n",
+  )
+  removed = client.delete(f"/api/projects/{project_id}/file?path=data/big.csv", headers=auth)
+  for response in (saved, removed):
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "no_room_for_backup"
+  assert target.read_bytes() == big
+  assert _originals_kept(project_id) == []
+  assert not [row for row in _rows(db, project_id) if row.path == "data/big.csv"]
+
+
+def test_a_failed_changeset_puts_a_replaced_large_file_back_exactly(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, big, big_revision = _large_file(db, project_id, monkeypatch)
+  inode = target.stat().st_ino
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
+  assert target.read_bytes() == big and target.stat().st_ino == inode
+  assert target.stat().st_nlink == 1 and _originals_kept(project_id) == []
+
+
+@pytest.fixture
+def other_filesystem(tmp_path):
+  """A folder on another filesystem than the projects (a real one: renames
+  between them fail with ``EXDEV``), for the version store."""
+  for base in (Path("/dev/shm"), Path(tempfile.gettempdir()), Path("/tmp")):
+    try:
+      if base.is_dir() and os.access(base, os.W_OK) and base.stat().st_dev != tmp_path.stat().st_dev:
+        folder = Path(tempfile.mkdtemp(dir=base, prefix="store-"))
+        break
+    except OSError:
+      continue
+  else:
+    pytest.skip("no second filesystem to keep the store on")
+  yield folder
+  shutil.rmtree(folder, ignore_errors=True)
+
+
+def _store_on(monkeypatch, folder: Path, root: Path) -> None:
+  from app import resource_pressure
+  if folder.stat().st_dev == root.stat().st_dev:
+    pytest.skip("the projects are on the store's other filesystem")
+  monkeypatch.setattr(project_versions, "_store_root", lambda: folder)
+  monkeypatch.setattr(resource_pressure, "disk_status", lambda _data_dir: {
+    "facts": {"free_bytes": 10**9}, "pressure": {"state": "normal", "constrained_below_bytes": 100},
+  })
+
+
+def _fail_recording(monkeypatch):
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+
+
+@pytest.mark.parametrize("large", [True, False])
+def test_a_failed_overwrite_puts_the_original_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, large):
+  # Both ways across: the file the attempt published is taken back on the
+  # project's filesystem, and the original (a large one copied into the
+  # store, or a small one's kept version) comes back from the store's.
+  project_id = _project(client, auth)
+  if large:
+    target, original, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  else:
+    target = _root(db, project_id) / "data" / "run.sh"
+    target.parent.mkdir(exist_ok=True)
+    original = b"echo hi\n"
+    target.write_bytes(original)
+    target.chmod(0o755)
+    revision = _rev_bytes(original)
+  _store_on(monkeypatch, other_filesystem, target)
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path=f"data/{target.name}", content=b"small\n", base_revision=revision))
+  assert target.read_bytes() == original and target.stat().st_mode & 0o777 == 0o755
+  assert sorted(os.listdir(target.parent)) == [target.name]  # nothing left beside it
+  assert _originals_kept(project_id) == []
+  assert not any((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).glob("*"))
+
+
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_failed_delete_or_move_puts_the_file_back_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  source.chmod(0o755)
+  text = source.read_bytes()
+  _store_on(monkeypatch, other_filesystem, root)
+  _fail_recording(monkeypatch)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and source.stat().st_mode & 0o777 == 0o755
+  assert not (root / "moved.txt").exists()
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def _names_taken_beside(monkeypatch, target: Path) -> Path:
+  """Someone else's file holds the first temp name a copy beside ``target``
+  would use: the next random name ``tempfile`` offers there."""
+  import tempfile as tempfile_module
+  theirs = target.with_name(f".{target.name}.aaaaaaaa.tmp")
+  theirs.write_bytes(b"someone else's\n")
+  random_names = tempfile_module._get_candidate_names()
+
+  def names():
+    # The temp file tries the taken name first; the rest are random, as usual.
+    yield "aaaaaaaa"
+    yield from random_names
+
+  monkeypatch.setattr(tempfile_module, "_get_candidate_names", names)
+  return theirs
+
+
+def _held(project_id) -> list[Path]:
+  """What write attempts hold on the projects' volume when the store is on
+  another one: in the hidden folder at the top of the data folder."""
+  from app.config import get_settings
+  holding = Path(get_settings().data_dir).resolve() / project_versions.HOLDING_DIRNAME / project_id
+  return [path for path in holding.rglob("*") if path.is_file()]
+
+
+def test_a_copy_put_back_across_filesystems_is_made_in_the_attempts_own_folder(
+    client, auth, db, monkeypatch, other_filesystem):
+  # The rollback's copy of the original (from the store's filesystem) is
+  # made in the attempt's own folder on the project's filesystem, never
+  # beside the file, and moves in from there.
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  target = root / "data" / "run.sh"
+  target.parent.mkdir(exist_ok=True)
+  target.write_bytes(b"echo hi\n")
+  _store_on(monkeypatch, other_filesystem, target)
+  moved_in, real = [], project_versions._rename_without_replacing
+
+  def watch(source, dest):
+    moved_in.append(Path(source))
+    return real(source, dest)
+
+  monkeypatch.setattr(project_versions, "_rename_without_replacing", watch)
+  _fail_recording(monkeypatch)
+  with pytest.raises(RuntimeError, match="database unavailable"):
+    _apply(db, project_id, pm.Change(path="data/run.sh", content=b"small\n", base_revision=_rev_bytes(b"echo hi\n")))
+  assert target.read_bytes() == b"echo hi\n"
+  assert sorted(os.listdir(target.parent)) == [target.name]
+  assert moved_in and all(root not in source.parents for source in moved_in)
+  assert _held(project_id) == []
+
+
+def test_a_large_original_restored_across_filesystems_never_writes_into_a_file_it_did_not_create(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id = _project(client, auth)
+  target, big, revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  _store_on(monkeypatch, other_filesystem, target)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=revision))
+  original = _original(db, project_id, "data/big.csv")
+  theirs = _names_taken_beside(monkeypatch, target)
+  project_versions.restore_original(project_id, original, target)
+  assert target.read_bytes() == big and target.stat().st_mode & 0o777 == 0o755
+  assert theirs.read_bytes() == b"someone else's\n"
+  assert original.read_bytes() == big  # on another volume, the backup stays
+
+
+def test_an_original_that_cannot_go_back_is_held_outside_the_project_through_renames_until_swept(
+    client, auth, db, monkeypatch, other_filesystem):
+  # A delete whose file could not go back (something took its name) holds
+  # the original in its own folder on the project's filesystem, outside the
+  # project: renaming the folder it came from changes nothing. The sweep
+  # removes it after the grace, and when that removal fails, the next
+  # sweep tries again.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "media").mkdir()
+  (root / "media" / "clip.bin").write_bytes(b"x" * 64)
+  _store_on(monkeypatch, other_filesystem, root)
+
+  def take_the_name_and_fail(*_args, **_kwargs):
+    (root / "media" / "clip.bin").write_text("written meanwhile\n")
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", take_the_name_and_fail)
+  with pytest.raises(project_writes.RollbackIncomplete):
+    _apply(db, project_id, pm.Change(path="media/clip.bin", content=None, base_revision=_rev_bytes(b"x" * 64)))
+  [kept] = _held(project_id)
+  assert kept.read_bytes() == b"x" * 64
+  assert sorted(path.name for path in (root / "media").iterdir()) == ["clip.bin"]
+  (root / "media").rename(root / "assets")
+  project_versions.sweep()
+  assert kept.read_bytes() == b"x" * 64  # within the grace
+  later = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  real, failures = shutil.rmtree, []
+
+  def fail_once(path, *args, **kwargs):
+    if not failures and Path(path).parent.name == project_id:
+      failures.append(path)
+      raise PermissionError("busy")
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", fail_once)
+  project_versions.sweep(now=later)
+  assert failures and kept.read_bytes() == b"x" * 64  # not removed: tried again next time
+  project_versions.sweep(now=later)
+  assert not kept.exists() and _held(project_id) == []
+  assert (root / "assets" / "clip.bin").read_text() == "written meanwhile\n"
+
+
+@pytest.mark.parametrize("store", ["same filesystem", "another filesystem"])
+@pytest.mark.parametrize("change", ["delete", "move"])
+def test_a_check_that_fails_after_a_file_was_taken_puts_it_back(
+    client, auth, db, monkeypatch, request, store, change):
+  # Once a delete or move has taken a file, everything after it (here: the
+  # check of what was taken) failing puts the file back where it was.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  source = root / "notes.txt"
+  text = source.read_bytes()
+  if store == "another filesystem":
+    _store_on(monkeypatch, request.getfixturevalue("other_filesystem"), root)
+  real = project_writes.workspace_files.file_revision
+
+  def unreadable_when_taken(path, *args, **kwargs):
+    if root not in Path(path).parents:
+      raise OSError(5, "Input/output error", str(path))
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_writes.workspace_files, "file_revision", unreadable_when_taken)
+  moved = pm.Change(path="moved.txt", content=text, base_revision=_rev_bytes(text), from_path="notes.txt") \
+    if change == "move" else pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text))
+  with pytest.raises(OSError, match="Input/output error"):
+    _apply(db, project_id, moved)
+  assert source.read_bytes() == text and not (root / "moved.txt").exists()
+  assert _held(project_id) == []
+  assert not list((project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME).rglob("*.txt"))
+
+
+def test_a_file_on_a_volume_with_no_room_outside_the_project_is_never_moved(client, auth, db, monkeypatch):
+  # The project's folder is a volume of its own: the only place on it is
+  # inside the project, so nothing there is moved for a delete (it fails,
+  # and changes nothing) or a folder delete (what it would take stays).
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "web").mkdir()
+  (root / "web" / "link").symlink_to("../notes.txt")
+  real = project_versions._device
+
+  def own_volume(path):
+    found = Path(os.path.realpath(path))
+    return -1 if found == root or root in found.parents else real(path)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  text = (root / "notes.txt").read_bytes()
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, pm.Change(path="notes.txt", content=None, base_revision=_rev_bytes(text)))
+  assert (root / "notes.txt").read_bytes() == text
+  removal = pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert removal.remaining == ["web/link"] and removal.stranded == []
+  assert os.readlink(root / "web" / "link") == "../notes.txt"
+  assert not [name for name in os.listdir(root) if name.startswith(".project")]
+
+
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_volume_with_no_room_outside_the_project_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, other_filesystem, change):
+  # The project's folder is a volume of its own and the store is on another:
+  # nothing the attempt published there could be taken back, so a save, a
+  # new file or a move is refused before anything is written, and so never
+  # left in place by a failed record.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  _store_on(monkeypatch, other_filesystem, root)
+  real = project_versions._device
+
+  def own_volume(folder):
+    found = Path(os.path.realpath(folder))
+    return -1 if found == root or root in found.parents else real(folder)
+
+  monkeypatch.setattr(project_versions, "_device", own_volume)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+
+
+@pytest.mark.parametrize("change", ["overwrite", "create", "move", "large overwrite"])
+def test_a_write_on_a_mount_a_rename_cannot_leave_is_refused_before_it_changes_anything(
+    client, auth, db, monkeypatch, change):
+  # The project's folder is a separate mount of the store's filesystem (a
+  # bind mount): the same device, yet no rename crosses it. Only a real
+  # rename shows that, so the attempt makes one before anything changes,
+  # and the change is refused with nothing written.
+  project_id, _mo, root = _shared_file(client, auth, db)
+  if change == "large overwrite":
+    target, before, revision = _large_file(db, project_id, monkeypatch)
+    path = target.relative_to(root).as_posix()
+  else:
+    target, path = root / "notes.txt", "notes.txt"
+    before = target.read_bytes()
+    revision = _rev_bytes(before)
+  real = os.rename
+
+  def inside(name):
+    found = Path(os.path.realpath(name))
+    return found == root or root in found.parents
+
+  def across_the_mount(source, dest, *args, **kwargs):
+    if inside(source) != inside(Path(dest).parent):
+      raise OSError(18, "Invalid cross-device link", str(dest))
+    return real(source, dest, *args, **kwargs)
+
+  monkeypatch.setattr(os, "rename", across_the_mount)
+  _fail_recording(monkeypatch)
+  rows = len(_rows(db, project_id))
+  changes = {
+    "overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "large overwrite": pm.Change(path=path, content=b"replacement\n", base_revision=revision),
+    "create": pm.Change(path="new/fresh.txt", content=b"fresh\n", base_revision=None),
+    "move": pm.Change(path="moved.txt", content=before, base_revision=revision, from_path=path),
+  }
+  with pytest.raises(OSError, match="no place outside the project"):
+    _apply(db, project_id, changes[change])
+  assert target.read_bytes() == before
+  assert not (root / "new").exists() and not (root / "moved.txt").exists()
+  assert len(_rows(db, project_id)) == rows
+  assert _originals_kept(project_id) == []
+  assert not [name for name in os.listdir(target.parent) if name.endswith(".tmp")]
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def test_deletes_and_moves_land_when_the_store_is_on_another_filesystem(
+    client, auth, db, monkeypatch, other_filesystem):
+  project_id, _mo, root = _shared_file(client, auth, db)
+  (root / "old.md").write_text("old\n")
+  (root / "web").mkdir()
+  (root / "web" / "a.md").write_text("a\n")
+  (root / "web" / "link").symlink_to("a.md")
+  _store_on(monkeypatch, other_filesystem, root)
+  _apply(db, project_id,
+         pm.Change(path="notes.txt", content=None, base_revision=_rev("line 1\nline 2\nline 3\n")),
+         pm.Change(path="new.md", content=b"old\n", base_revision=_rev("old\n"), from_path="old.md"))
+  pm.remove_folder(project_id=project_id, root=root, path="web", actor_key="owner", display_name="Owner")
+  assert not (root / "notes.txt").exists() and not (root / "old.md").exists()
+  assert (root / "new.md").read_text() == "old\n"
+  assert not os.path.lexists(root / "web")
+  assert not [name for name in os.listdir(root) if name.endswith(".tmp")]
+
+
+def test_two_large_files_with_the_same_bytes_are_each_put_back_as_they_were(client, auth, db, monkeypatch):
+  # Each keeps its own original: its own mode, and no link to the other or
+  # to a backup, so editing one later leaves the other alone.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  second = first.with_name("copy.csv")
+  second.write_bytes(big)
+  os.chmod(second, 0o644)
+  inodes = (first.stat().st_ino, second.stat().st_ino)
+
+  def unavailable(*_args, **_kwargs):
+    raise RuntimeError("database unavailable")
+
+  monkeypatch.setattr(project_writes, "_record", unavailable)
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id,
+           pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+           pm.Change(path="data/copy.csv", content=None, base_revision=big_revision))
+  assert (first.stat().st_ino, second.stat().st_ino) == inodes
+  assert [path.stat().st_mode & 0o777 for path in (first, second)] == [0o755, 0o644]
+  assert first.stat().st_nlink == 1 and second.stat().st_nlink == 1
+  with first.open("ab") as handle:
+    handle.write(b"appended\n")
+  assert second.read_bytes() == big
+
+
+def test_each_change_names_its_own_large_original_among_files_with_the_same_bytes(client, auth, db, monkeypatch):
+  # Two files with the same bytes but their own modes, each replaced by its
+  # own change: each change row leads back to its own file's original.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch, mode=0o755)
+  second = first.with_name("copy.csv")
+  second.write_bytes(big)
+  os.chmod(second, 0o644)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision))
+  _apply(db, project_id, pm.Change(path="data/copy.csv", content=b"small too\n", base_revision=big_revision))
+  originals = [_original(db, project_id, path) for path in ("data/big.csv", "data/copy.csv")]
+  assert [original.stat().st_mode & 0o777 for original in originals] == [0o755, 0o644]
+  assert all(original.read_bytes() == big for original in originals)
+  project_versions.restore_original(project_id, originals[0], first)
+  assert first.read_bytes() == big and first.stat().st_mode & 0o777 == 0o755
+
+
+def test_no_room_for_one_large_backup_leaves_that_change_out_and_lands_the_rest(client, auth, db, monkeypatch):
+  # Each backup decides at the moment it takes the space: the first copy
+  # can use the room the second needed.
+  project_id = _project(client, auth)
+  first, big, big_revision = _large_file(db, project_id, monkeypatch)
+  second = first.with_name("other.csv")
+  second.write_bytes(big)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  room = iter([True, False])
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: next(room))
+  _txn, outcomes = _apply(
+    db, project_id,
+    pm.Change(path="data/big.csv", content=b"small\n", base_revision=big_revision),
+    pm.Change(path="data/other.csv", content=b"small too\n", base_revision=big_revision),
+    pm.Change(path="notes.txt", content=b"unrelated\n", base_revision=None),
+  )
+  assert [(o.path, o.result) for o in outcomes] == [
+    ("data/big.csv", pm.APPLIED), ("data/other.csv", pm.NO_ROOM), ("notes.txt", pm.APPLIED)]
+  assert first.read_bytes() == b"small\n" and second.read_bytes() == big
+  assert (_root(db, project_id) / "notes.txt").read_bytes() == b"unrelated\n"
+  assert _original(db, project_id, "data/big.csv").read_bytes() == big and len(_originals_kept(project_id)) == 1
+  assert [row.path for row in _rows(db, project_id)][-2:] == ["data/big.csv", "notes.txt"]
+
+
+def test_a_member_change_left_out_for_want_of_room_counts_as_never_made(client, auth, db, monkeypatch):
+  """What members added is settled on the writes that landed: a removal or
+  replacement left out (no room to keep the large file it replaces) keeps
+  the file's count, while the rest count as usual."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200, None)
+  _save(client, mo, project_id, "also.csv", "a" * 200, None)
+  assert _counted(project_id) == {"mine.csv": 200, "also.csv": 200}
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  _txn, outcomes = _apply(
+    db, project_id,
+    pm.Change(path="mine.csv", content=None, base_revision=_rev("m" * 200)),
+    pm.Change(path="also.csv", content=b"a" * 20, base_revision=_rev("a" * 200)),
+    pm.Change(path="added.txt", content=b"n" * 30, base_revision=None),
+    actor=f"member:{_member_id(db, project_id)}", name="Mo",
+  )
+  assert [(o.path, o.result) for o in outcomes] == [
+    ("mine.csv", pm.NO_ROOM), ("also.csv", pm.NO_ROOM), ("added.txt", pm.APPLIED)]
+  assert (root / "mine.csv").exists() and (root / "also.csv").read_bytes() == b"a" * 200
+  assert _counted(project_id) == {"mine.csv": 200, "also.csv": 200, "added.txt": 30}
+
+
+def test_a_removal_left_out_for_want_of_backup_room_frees_nothing_at_admission(client, auth, db, monkeypatch):
+  """Admission counts only the writes the plan makes: a member's removal
+  left out because there is no room to keep the large file it removes
+  frees nothing, so what it would have freed cannot let the rest in."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200, None)
+  _save(client, mo, project_id, "also.csv", "a" * 200, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 430)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: False)
+  member = f"member:{_member_id(db, project_id)}"
+  changes = (
+    pm.Change(path="mine.csv", content=None, base_revision=_rev("m" * 200)),
+    pm.Change(path="new.txt", content=b"n" * 40, base_revision=None),
+  )
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id, *changes, actor=member, name="Mo")
+  assert refused.value.code == "project_storage_limit"
+  assert (root / "mine.csv").exists() and not (root / "new.txt").exists()
+  assert _counted(project_id) == {"mine.csv": 200, "also.csv": 200}
+  # With room to keep its backup, the removal frees its room, and the
+  # changeset lands within the limit.
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda _size: True)
+  _txn, outcomes = _apply(db, project_id, *changes, actor=member, name="Mo")
+  assert [(o.path, o.result) for o in outcomes] == [("mine.csv", pm.APPLIED), ("new.txt", pm.APPLIED)]
+  assert _counted(project_id) == {"also.csv": 200, "new.txt": 40}
+  assert _original(db, project_id, "mine.csv").read_bytes() == b"m" * 200
+
+
+def test_a_member_change_reserves_the_backup_copy_of_a_large_file_it_replaces(client, auth, db, monkeypatch):
+  """A large original kept as a copy (the store is on another volume) is
+  part of what admission reserves: a member's change whose copy would take
+  the volume into the reserve is refused whole, before anything is kept
+  or written, even where the volume's own low-space line has room."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200_000, None)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+  _on_another_volume(monkeypatch, free_bytes=10**9)
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), needed < 100_000)[1])
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id, pm.Change(path="mine.csv", content=b"s" * 10, base_revision=_rev("m" * 200_000)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert refused.value.code == "storage_low"
+  assert asked and asked[-1] >= 200_000
+  assert (root / "mine.csv").read_text() == "m" * 200_000
+  assert _originals_kept(project_id) == []
+  assert _counted(project_id) == {"mine.csv": 200_000}
+
+
+def test_a_member_change_whose_planned_backup_link_fails_is_refused_whole_and_copies_nothing(client, auth, db, monkeypatch):
+  """On the store's volume a member's plan keeps a large original as a
+  link, which takes no room. Should the link fail as it lands, no copy
+  admission never counted is made in its place: the whole changeset is
+  refused before any file changes."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "mine.csv", "m" * 200, None)
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64)
+
+  def too_many_links(*_args, **_kwargs):
+    raise OSError(31, "Too many links")
+
+  monkeypatch.setattr(os, "link", too_many_links)
+  copies: list[int] = []
+  monkeypatch.setattr(project_versions, "_room_to_copy", lambda size: (copies.append(size), True)[1])
+  recorded = len(_rows(db, project_id))
+  with pytest.raises(project_member_storage.StorageRefused) as refused:
+    _apply(db, project_id,
+           pm.Change(path="mine.csv", content=None, base_revision=_rev("m" * 200)),
+           pm.Change(path="new.txt", content=b"n" * 20, base_revision=None),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert refused.value.code == "storage_low"
+  assert copies == []
+  assert (root / "mine.csv").read_text() == "m" * 200 and not (root / "new.txt").exists()
+  assert _originals_kept(project_id) == []
+  assert _counted(project_id) == {"mine.csv": 200}
+  assert len(_rows(db, project_id)) == recorded
+
+
+def test_large_originals_are_swept_after_the_grace_even_when_a_change_names_them(client, auth, db, monkeypatch):
+  project_id = _project(client, auth)
+  target, _big, old_revision = _large_file(db, project_id, monkeypatch)
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small\n", base_revision=old_revision))
+  target.write_bytes(b"fresh,value\n" * 20)
+  fresh_revision = hashlib.sha256(target.read_bytes()).hexdigest()
+  _apply(db, project_id, pm.Change(path="data/big.csv", content=b"small again\n", base_revision=fresh_revision))
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(_original(db, project_id, "data/big.csv", nth=-2).parent, (long_ago, long_ago))
+  project_versions.sweep()
+  assert _original(db, project_id, "data/big.csv", nth=-2) is None
+  assert _original(db, project_id, "data/big.csv").read_bytes() == b"fresh,value\n" * 20
+
+
 # -- the version store ---------------------------------------------------------------
 
 def test_kept_versions_survive_losing_the_repository(client, auth, db):
@@ -309,6 +1772,64 @@ def test_a_damaged_kept_version_is_never_served_as_the_version_it_names(client, 
   import zlib
   project_versions._blob_path(project_id, revision).write_bytes(zlib.compress(b"tampered\n"))
   assert project_versions.read(project_id, revision) is None
+
+
+@pytest.mark.parametrize("damage", ["truncated", "wrong content"])
+def test_keeping_again_repairs_a_damaged_rollback_copy(client, auth, db, monkeypatch, damage):
+  import zlib
+  project_id = _project(client, auth)
+  root = _root(db, project_id)
+  revision = _save(client, auth, project_id, "notes.txt", "old\n", None)
+  blob = project_versions._blob_path(project_id, revision)
+  blob.write_bytes(blob.read_bytes()[:-2] if damage == "truncated" else zlib.compress(b"other\n"))
+  assert project_versions.read(project_id, revision) is None
+
+  def fail_record(*args):
+    raise RuntimeError("record failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail_record)
+  with pytest.raises(RuntimeError, match="record failed"):
+    _apply(db, project_id, pm.Change("notes.txt", b"new\n", revision))
+  assert (root / "notes.txt").read_bytes() == b"old\n"
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("damage", ["inflates past the limit", "stored copy past the limit"])
+def test_an_oversized_damaged_copy_is_checked_within_one_version_of_memory(client, auth, monkeypatch, damage):
+  import tracemalloc
+  import zlib
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  revision = project_versions.keep(project_id, b"old\n")
+  blob = project_versions._blob_path(project_id, revision)
+  if damage == "inflates past the limit":
+    blob.write_bytes(zlib.compress(bytes(32 * 1024 * 1024), 9))
+  else:
+    blob.write_bytes(os.urandom(8 * 1024 * 1024))
+
+  tracemalloc.start()
+  try:
+    assert project_versions.keep(project_id, b"old\n") == revision
+    peak = tracemalloc.get_traced_memory()[1]
+  finally:
+    tracemalloc.stop()
+  assert peak < 1024 * 1024
+  assert project_versions.read(project_id, revision) == b"old\n"
+
+
+@pytest.mark.parametrize("size", ["empty", "largest"])
+def test_keeping_a_healthy_version_again_reuses_its_copy(client, auth, monkeypatch, size):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 64 * 1024)
+  project_id = _project(client, auth)
+  content = b"" if size == "empty" else os.urandom(project_versions.MAX_VERSION_BYTES)
+  revision = project_versions.keep(project_id, content)
+
+  def no_rewrite(*args, **kwargs):
+    raise AssertionError("a healthy copy was written again")
+
+  monkeypatch.setattr(project_versions.storage_io, "atomic_write", no_rewrite)
+  assert project_versions.keep(project_id, content) == revision
+  assert project_versions.read(project_id, revision) == content
 
 
 def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, auth, db):
@@ -331,6 +1852,69 @@ def test_sweep_keeps_named_and_recent_versions_and_removes_old_orphans(client, a
   assert project_versions.read(project_id, named) == b"named\n"
 
 
+def test_a_sweep_goes_on_when_a_set_aside_folder_disappears_while_it_runs(client, auth, db, monkeypatch):
+  """A changeset that settles removes its set-aside folder without the
+  store's lock: a sweep that listed it carries on with the rest."""
+  import shutil
+  project_id = _project(client, auth)
+  orphan = project_versions.keep(project_id, b"orphan\n")
+  long_ago = time.time() - project_versions.UNREFERENCED_GRACE_S - 60
+  os.utime(project_versions._blob_path(project_id, orphan), (long_ago, long_ago))
+  aside = project_versions._project_dir(project_id) / project_versions.ASIDE_DIRNAME
+  for txn in ("old-a", "old-b"):
+    (aside / txn).mkdir(parents=True)
+    os.utime(aside / txn, (long_ago, long_ago))
+  real = shutil.rmtree
+
+  def settle_everything_else_too(path, *args, **kwargs):
+    if Path(path).parent == aside:
+      real(aside, ignore_errors=True)  # the other changeset settled meanwhile
+      return None
+    return real(path, *args, **kwargs)
+
+  monkeypatch.setattr(project_versions.shutil, "rmtree", settle_everything_else_too)
+  assert project_versions.sweep().removed == 1
+  assert project_versions.read(project_id, orphan) is None
+
+
+@pytest.mark.parametrize("grown", [b"old plus", b"old and still growing"])
+def test_a_growing_file_is_kept_only_up_to_the_limit(tmp_path, monkeypatch, grown):
+  import io
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "growing.txt"
+  target.write_bytes(b"old")
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 8)
+  reads = []
+
+  class Reader(io.BytesIO):
+    def read(self, size=-1):
+      reads.append(size)
+      return super().read(size)
+
+  original = Path.open
+
+  def opened(path, *args, **kwargs):
+    if path == target:
+      return Reader(grown)
+    return original(path, *args, **kwargs)
+
+  monkeypatch.setattr(Path, "open", opened)
+  revision = project_versions.keep_file("growing", target)
+  assert revision == hashlib.sha256(grown).hexdigest()
+  assert reads and all(0 < size <= 128 * 1024 for size in reads)
+  expected = grown if len(grown) <= project_versions.MAX_VERSION_BYTES else None
+  assert project_versions.read("growing", revision) == expected
+
+
+def test_a_file_exactly_at_the_version_limit_is_kept(tmp_path, monkeypatch):
+  monkeypatch.setattr(project_versions, "MAX_VERSION_BYTES", 4)
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  target = tmp_path / "exact.txt"
+  target.write_bytes(b"fits")
+  revision = project_versions.keep_file("exact", target)
+  assert project_versions.read("exact", revision) == b"fits"
+
+
 def test_a_version_named_only_as_a_replaced_base_outlives_the_grace(client, auth, db):
   project_id, _mo, _root_dir = _shared_file(client, auth, db, "base\n")
   _save(client, auth, project_id, "notes.txt", "next\n", _rev("base\n"))
@@ -350,6 +1934,41 @@ def test_keeping_a_version_again_restarts_its_grace(client, auth):
   assert project_versions.read(project_id, revision) == b"reused\n"
 
 
+@pytest.mark.parametrize("failure", ["stat", "remove"])
+def test_failed_project_cleanup_is_not_counted_and_does_not_stop_the_sweep(
+  client, tmp_path, monkeypatch, failure,
+):
+  import shutil
+  monkeypatch.setattr(project_versions, "_store_root", lambda: tmp_path / "versions")
+  first = project_versions._project_dir("first")
+  revision = project_versions.keep("first", b"one")
+  project_versions.keep("second", b"two")
+  unreadable = project_versions._blob_path("first", revision)
+  original_stat, original_remove = Path.stat, shutil.rmtree
+
+  def stat(path, **kwargs):
+    if path == unreadable:
+      raise OSError("read failed")
+    return original_stat(path, **kwargs)
+
+  def remove(path, **kwargs):
+    if path == first:
+      if kwargs.get("ignore_errors"):
+        return
+      raise OSError("remove failed")
+    return original_remove(path, **kwargs)
+
+  if failure == "stat":
+    monkeypatch.setattr(Path, "stat", stat)
+  else:
+    monkeypatch.setattr(shutil, "rmtree", remove)
+  now = time.time() + project_versions.UNREFERENCED_GRACE_S + 60
+  result = project_versions.sweep(now=now)
+  assert result.removed_projects == 1
+  assert first.exists()
+  assert not project_versions._project_dir("second").exists()
+
+
 def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace(client, auth, db):
   project_id = _project(client, auth)
   revision = project_versions.keep(project_id, b"gone\n")
@@ -362,3 +1981,479 @@ def test_versions_of_a_project_deleted_past_recovery_are_removed_after_the_grace
   os.utime(project_versions._blob_path(project_id, revision), (long_ago, long_ago))
   assert project_versions.sweep().removed_projects == 1
   assert not folder.exists()
+
+
+# -- members' writes stay within the room they are given -----------------------------
+
+def _disk_room(monkeypatch, room: bool):
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda _needed: room)
+
+
+def _member_id(db, project_id) -> str:
+  member = db.query(models.ProjectMember).filter_by(project_id=project_id).one()
+  db.rollback()
+  return member.id
+
+
+def _counted(project_id) -> dict:
+  from app.config import get_settings
+  path = Path(get_settings().data_dir) / "project-knowledge" / project_id / "member-bytes.json"
+  return json.loads(path.read_text()) if path.exists() else {}
+
+
+def test_a_member_is_refused_past_the_limit_of_what_members_added(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "x" * 400 + "\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=big.txt", headers=mo,
+    json={"content": "y" * 200, "expected_revision": None},
+  )
+  assert refused.status_code == 413
+  assert refused.json()["detail"]["code"] == "project_storage_limit"
+  assert "Collaborators have added" in refused.json()["detail"]["message"]
+  assert not (root / "big.txt").exists()
+  assert not [row for row in _rows(db, project_id) if row.path == "big.txt"]
+  # A changeset is refused whole.
+  changeset = client.post(f"/api/projects/{project_id}/changeset", headers=mo, json={
+    "txn_id": "txn-limit-1", "changes": [{"path": "big.txt", "content": "eXl5" * 70}],
+  })
+  assert changeset.status_code == 413
+  assert not (root / "big.txt").exists()
+  # Within the limit, and anything that frees room, still lands.
+  _save(client, mo, project_id, "small.txt", "y" * 100, None)
+  _save(client, mo, project_id, "a.txt", "y" * 50, _rev("y" * 200))
+  # The owner is not held to it.
+  _save(client, auth, project_id, "big.txt", "y" * 2000, None)
+  assert (root / "big.txt").read_text() == "y" * 2000
+
+
+def test_the_owners_own_files_never_count_against_members(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "x" * 5000 + "\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  # Her project is far past the limit, and her agents' writes do not count either.
+  pm.apply_changes(
+    project_id=project_id, root=root, actor_key="agent:helper", display_name="Agent",
+    changes=[pm.Change(path="data.bin", content=b"z" * 5000, base_revision=None)],
+  )
+  # A member's edit of her file counts only what it adds.
+  _save(client, mo, project_id, "notes.txt", "x" * 5000 + "\n" + "m" * 100, _rev("x" * 5000 + "\n"))
+  _save(client, mo, project_id, "mine.txt", "y" * 150, None)
+  assert sum(_counted(project_id).values()) == 250
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=more.txt", headers=mo,
+    json={"content": "y" * 100, "expected_revision": None},
+  )
+  assert refused.status_code == 413
+  # Shrinking her file takes members' additions off first.
+  _save(client, mo, project_id, "notes.txt", "x" * 10, _rev("x" * 5000 + "\n" + "m" * 100))
+  _save(client, mo, project_id, "more.txt", "y" * 100, None)
+
+
+def test_what_members_added_is_stored_and_given_back_when_files_go(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 300)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  # Kept on disk, not in memory, so a restart keeps it.
+  assert _counted(project_id) == {"a.txt": 200}
+  # A move takes the count along.
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "d/a.txt"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"d/a.txt": 200}
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=b.txt", headers=mo,
+    json={"content": "y" * 200, "expected_revision": None},
+  ).status_code == 413
+  # The member's removal gives the room back.
+  assert client.delete(f"/api/projects/{project_id}/file?path=d/a.txt", headers=mo).status_code == 200
+  assert _counted(project_id) == {}
+  _save(client, mo, project_id, "b.txt", "y" * 200, None)
+  # So does the owner's, by any route (here her agent, straight in the folder).
+  (root / "b.txt").unlink()
+  _save(client, mo, project_id, "c.txt", "y" * 200, None)
+  assert _counted(project_id) == {"c.txt": 200}
+
+
+def test_a_project_already_over_the_limit_still_takes_a_members_removal(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 400, None)
+  _save(client, mo, project_id, "b.txt", "y" * 400, None)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 10)
+  _save(client, mo, project_id, "a.txt", "z" * 400, _rev("y" * 400))
+  removed = client.delete(f"/api/projects/{project_id}/file?path=b.txt", headers=mo)
+  assert removed.status_code == 200, removed.text
+  assert not (root / "b.txt").exists()
+
+
+def test_members_keep_a_fixed_reserve_free_not_the_volumes_constrained_line(monkeypatch):
+  from types import SimpleNamespace
+
+  def disk(free):
+    return lambda _path: SimpleNamespace(free=free)
+
+  mib = 1024 * 1024
+  assert project_member_storage.MEMBER_DISK_RESERVE_BYTES == 256 * mib
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=disk(266 * mib))
+  assert not project_member_storage.has_room_for(10 * mib + 1, disk_usage=disk(266 * mib))
+  # An 8.8 GB volume with 600 MB free is below its constrained line (a tenth),
+  # yet members may still add to it.
+  assert project_member_storage.has_room_for(100 * mib, disk_usage=disk(600 * mib))
+
+  def unreadable(_path):
+    raise OSError("statvfs failed")
+
+  assert project_member_storage.has_room_for(10 * mib, disk_usage=unreadable)
+
+
+def test_while_the_disk_is_low_a_member_write_is_refused_and_the_owners_lands(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, False)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 413
+  assert refused.json()["detail"]["code"] == "storage_low"
+  assert (root / "notes.txt").read_text() == "one\n"
+  # Handing over a version is refused too: it is kept on the same disk.
+  version = client.put(f"/api/projects/{project_id}/versions/{_rev('orphan')}", headers=mo, content=b"orphan")
+  assert version.status_code == 413
+  assert project_versions.read(project_id, _rev("orphan")) is None
+  assert client.delete(f"/api/projects/{project_id}/file?path=notes.txt", headers=mo).status_code == 200
+  _save(client, auth, project_id, "notes.txt", "owner's\n", None)
+
+
+def test_a_members_typing_refused_for_room_stays_in_the_session(client, auth, db, monkeypatch):
+  from app import text_sessions
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  member = db.query(models.ProjectMember).filter_by(project_id=project_id).one()
+  db.rollback()
+  session = text_sessions.Session(
+    project_id=project_id, root=root, path="notes.txt", text="one\ntwo\n", version=1,
+    checkpoint_revision=_rev("one\n"), checkpoint_version=0, log_from=0,
+    authors={f"member:{member.id}": ["Mo", 1]},
+  )
+  _disk_room(monkeypatch, False)
+  asyncio.run(text_sessions._write_checkpoint(session))
+  assert (root / "notes.txt").read_text() == "one\n"
+  assert session.checkpoint_revision == _rev("one\n")
+  assert session.held["code"] == "storage_low"
+  assert session.authors  # still pending
+
+
+def test_a_full_disk_answers_with_a_clear_error_and_puts_the_file_back(client, auth, db, monkeypatch):
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def full(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", full)
+  for headers in (auth, mo):
+    refused = client.put(
+      f"/api/projects/{project_id}/file?path=notes.txt", headers=headers,
+      json={"content": "two\n", "expected_revision": _rev("one\n")},
+    )
+    assert refused.status_code == 507
+    assert refused.json()["detail"]["code"] == "disk_full"
+    assert "out of disk space" in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "one\n"
+
+
+def test_a_full_database_answers_as_a_full_disk_and_promises_nothing_it_cannot_confirm(client, auth, db, monkeypatch):
+  """SQLite refusing the change row (``SQLITE_FULL``) is a full disk too. The
+  answer does not claim nothing was saved: putting the file back can itself
+  fail for room."""
+  import sqlite3
+  from sqlalchemy.exc import OperationalError
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+
+  def database_full(*_args, **_kwargs):
+    error = sqlite3.OperationalError("database or disk is full")
+    error.sqlite_errorcode = sqlite3.SQLITE_FULL
+    raise OperationalError("INSERT INTO project_changes", {}, error)
+
+  def no_room_to_put_back(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", database_full)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 507, refused.text
+  assert refused.json()["detail"]["code"] == "disk_full"
+  assert "nothing was saved" not in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "one\n"
+  # Put back cannot allocate either (the original is written out again
+  # before it goes back): still the same honest answer, not a 500, and the
+  # file keeps what was written rather than being left empty.
+  monkeypatch.setattr(project_writes.project_versions.Attempt, "write", no_room_to_put_back)
+  refused = client.put(
+    f"/api/projects/{project_id}/file?path=notes.txt", headers=mo,
+    json={"content": "two\n", "expected_revision": _rev("one\n")},
+  )
+  assert refused.status_code == 507, refused.text
+  assert "could not be saved" in refused.json()["detail"]["message"]
+  assert (root / "notes.txt").read_text() == "two\n"
+
+
+def test_a_changeset_cannot_wipe_what_members_added_by_rewriting_a_file_within_it(client, auth, db, monkeypatch):
+  import base64
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  # Removed (or shrunk) and written again in one changeset: the file holds
+  # as much as before, and so does the count.
+  for txn, first in (("txn-rewrite-1", None), ("txn-rewrite-2", base64.b64encode(b"y").decode())):
+    current = (root / "a.txt").read_text()
+    landed = client.post(f"/api/projects/{project_id}/changeset", headers=mo, json={"txn_id": txn, "changes": [
+      {"path": "a.txt", "content": first, "base_revision": _rev(current)},
+      {"path": "a.txt", "content": base64.b64encode(txn.encode() * 20).decode(), "base_revision": _rev(current)},
+    ]})
+    assert landed.status_code == 200, landed.text
+    assert _counted(project_id) == {"a.txt": (root / "a.txt").stat().st_size}
+
+
+def test_a_members_edit_brought_back_after_a_clash_is_counted(client, auth, db, monkeypatch):
+  from app import edit_clashes
+  base = "one\ntwo\nthree\n"
+  project_id, mo, root = _shared_file(client, auth, db, base)
+  _disk_room(monkeypatch, True)
+  monkeypatch.setattr(project_member_storage, "MEMBER_PROJECT_MAX_BYTES", 150)
+  mine = "one\n" + "m" * 100 + "\nthree\n"
+  _save(client, mo, project_id, "notes.txt", mine, _rev(base))
+  # The owner's agent writes the same line from the older version: its edit
+  # lands as the newer one of a clash, and the member's bytes go with it.
+  _apply(db, project_id, pm.Change(path="notes.txt", content=b"one\nTWO\nthree\n", base_revision=_rev(base)),
+         actor="agent:helper", name="Agent")
+  assert sum(_counted(project_id).values()) <= len("one\nTWO\nthree\n")
+  _save(client, mo, project_id, "b.txt", "y" * 100, None)
+  [clash] = db.query(models.ProjectEditClash).filter_by(project_id=project_id).all()
+  clash.state = edit_clashes.REPLACED
+  db.commit()
+  # Bringing the member's edit back adds its 100 bytes again: past the limit.
+  refused = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert refused.status_code == 413, refused.text
+  assert refused.json()["detail"]["code"] == "project_storage_limit"
+  assert (root / "notes.txt").read_text() == "one\nTWO\nthree\n"
+  assert client.delete(f"/api/projects/{project_id}/file?path=b.txt", headers=mo).status_code == 200
+  restored = client.post(f"/api/projects/{project_id}/clashes/{clash.id}", headers=mo, json={"action": "restore"})
+  assert restored.status_code == 200, restored.text
+  assert (root / "notes.txt").read_text() == mine
+  assert sum(_counted(project_id).values()) >= 100
+
+
+def test_a_failed_change_leaves_every_members_count_as_it_was(client, auth, db, monkeypatch):
+  """The count moves with the change: what a change adds is charged before
+  it lands and what it frees only once it has, so a removal, growth or move
+  that fails gives no member's bytes away."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+  assert _counted(project_id) == {"a.txt": 200}
+
+  def fail(*_args, **_kwargs):
+    raise RuntimeError("recording failed")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  stores = []
+  real_store = project_member_storage._store
+  monkeypatch.setattr(project_member_storage, "_store", lambda *args: (stores.append(args[1]), real_store(*args)))
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="a.txt", content=None, base_revision=_rev("y" * 200)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  # A removal stores nothing before it lands.
+  assert stores == []
+  assert (root / "a.txt").exists() and _counted(project_id) == {"a.txt": 200}
+  with pytest.raises(RuntimeError):
+    _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
+           actor=f"member:{_member_id(db, project_id)}", name="Mo")
+  assert _counted(project_id) == {"a.txt": 200}
+  monkeypatch.undo()
+  _disk_room(monkeypatch, True)
+  # A move whose record fails after the file moved: the count is where the file is.
+  from app.routes import projects as project_routes
+  monkeypatch.setattr(project_routes, "_record_project_change", fail)
+  with pytest.raises(RuntimeError):
+    client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "b.txt"})
+  assert (root / "b.txt").exists()
+  assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"b.txt": 200}
+
+
+def test_member_writes_landing_together_share_one_free_space_budget(client, auth, db, monkeypatch):
+  """Admission holds what a write puts on the volume (the file and its kept
+  versions) until it has landed, across every project: two writes cannot
+  each pass on the same free space."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  block = storage_io.BLOCK_BYTES
+  # Room for one block each of a new file, its kept version, the count and
+  # the store folder that version may need.
+  free_above_reserve = 4 * block
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: needed <= free_above_reserve)
+  assert client.put(
+    f"/api/projects/{project_id}/file?path=new.txt", headers=mo,
+    json={"content": "y" * (2 * block + 1), "expected_revision": None},
+  ).status_code == 413
+  _save(client, mo, project_id, "new.txt", "y" * (block - 100), None)
+  with project_member_storage.reserved("member:other", 600):
+    with pytest.raises(project_member_storage.StorageRefused):
+      with project_member_storage.reserved("member:another", free_above_reserve - 500):
+        pass
+    with project_member_storage.reserved("owner", 10_000_000):
+      pass  # the owner is not held to it
+  with project_member_storage.reserved("member:another", free_above_reserve - 500):
+    pass
+  assert project_member_storage._reserved == 0
+
+
+def test_admission_holds_every_byte_landing_puts_on_the_volume(client, auth, db, monkeypatch):
+  """What a member's write is admitted for covers the file, its version
+  compressed (which can be larger than the file), the version it replaces
+  unless already kept, and the count itself. A removal of a kept file needs
+  no room, so members can still make some on a full disk."""
+  import zlib
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), True)[1])
+  noise = os.urandom(20_000)
+  assert project_versions.kept_bytes_at_most(len(noise)) >= len(zlib.compress(noise, 6))
+  _save(client, mo, project_id, "a.txt", "y" * 20_000, None)
+  counts = len(json.dumps({"a.txt": 20_000}))
+  assert asked[-1] >= 2 * 20_000 + counts
+  # The owner's file written straight into the folder was never kept: removing
+  # it keeps it first, and that is held too.
+  (root / "direct.txt").write_bytes(b"d" * 30_000)
+  asked.clear()
+  assert client.delete(f"/api/projects/{project_id}/file?path=direct.txt", headers=mo).status_code == 200
+  assert asked and asked[-1] >= 30_000
+  # A file saved through the write path is kept already: its removal asks for nothing.
+  asked.clear()
+  assert client.delete(f"/api/projects/{project_id}/file?path=a.txt", headers=mo).status_code == 200
+  assert asked == []
+
+
+def _on_volume(project_id: str, root: Path) -> dict[Path, int]:
+  """What each of the project's files, kept versions and folders takes on the volume."""
+  taken: dict[Path, int] = {}
+  for top in (root, project_versions._project_dir(project_id)):
+    for folder, folders, files in os.walk(top):
+      taken.update({Path(folder) / name: storage_io.BLOCK_BYTES for name in folders})
+      taken.update({Path(folder) / name: storage_io.on_volume(os.lstat(Path(folder) / name).st_size) for name in files})
+  return taken
+
+
+def _added(before: dict[Path, int], after: dict[Path, int]) -> int:
+  """What landing added to the volume before freeing anything: every new
+  or grown file and folder."""
+  return sum(size for path, size in after.items() if size > before.get(path, 0))
+
+
+def test_admission_reserves_what_the_landing_plan_puts_on_the_volume(client, auth, db, monkeypatch):
+  """Admission reserves the write path's own plan, not an estimate beside
+  it: every version landing keeps (an empty file's too), each file in whole
+  and each folder it makes. What a member's changeset was admitted for is
+  never less than what landing it adds to the volume."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  asked: list[int] = []
+  monkeypatch.setattr(project_member_storage, "has_room_for", lambda needed: (asked.append(needed), True)[1])
+  member = f"member:{_member_id(db, project_id)}"
+  # Written straight into the folder, so never kept: landing keeps both.
+  (root / "empty.txt").write_bytes(b"")
+  (root / "direct.txt").write_bytes(os.urandom(6000))
+  cases = [
+    [pm.Change(path="empty.txt", content=b"filled", base_revision=_rev(""))],
+    [pm.Change(path="direct.txt", content=None, base_revision=project_versions.revision_of((root / "direct.txt").read_bytes()))],
+    [pm.Change(path="a/b/c/new.txt", content=os.urandom(5000), base_revision=None),
+     pm.Change(path="a/b/other.txt", content=b"", base_revision=None)],
+  ]
+  for changes in cases:
+    before = _on_volume(project_id, root)
+    asked.clear()
+    _apply(db, project_id, *changes, actor=member, name="Mo")
+    added = _added(before, _on_volume(project_id, root))
+    assert added > 0 and asked and asked[-1] >= added, changes
+  # The empty file's version is part of the plan.
+  assert project_versions.read(project_id, _rev("")) == b""
+
+
+def test_a_change_whose_put_back_fails_keeps_the_charge_for_what_the_file_holds(client, auth, db, monkeypatch):
+  """When a failed change cannot put a file back, the file keeps what the
+  member wrote, and so does the count: it is never given back for bytes
+  still on disk."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 200, None)
+
+  def fail(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+  monkeypatch.setattr(project_writes, "_record", fail)
+  monkeypatch.setattr(project_writes.project_versions, "read", lambda *_args: None)  # nothing to put back
+  member = f"member:{_member_id(db, project_id)}"
+  with pytest.raises(project_writes.RollbackIncomplete) as failed:
+    _apply(db, project_id, pm.Change(path="a.txt", content=b"y" * 300, base_revision=_rev("y" * 200)),
+           pm.Change(path="new.txt", content=b"n" * 50, base_revision=None), actor=member, name="Mo")
+  assert failed.value.paths == ["a.txt"] and isinstance(failed.value.cause, OSError)
+  assert (root / "a.txt").stat().st_size == 300
+  # The new file was removed again: only the file left changed keeps its charge.
+  assert not (root / "new.txt").exists()
+  assert _counted(project_id) == {"a.txt": 300}
+
+
+def test_a_move_into_a_path_whose_old_count_was_left_behind_keeps_the_moved_files_count(client, auth, db, monkeypatch):
+  """A count left for a file removed outside the write path cannot take the
+  place of the file moved there: counts are read as the files stand first."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "a.txt", "y" * 100, None)
+  _save(client, mo, project_id, "b.txt", "z", None)
+  (root / "b.txt").unlink()  # straight from the folder: its count stays stored
+  assert _counted(project_id) == {"a.txt": 100, "b.txt": 1}
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "a.txt", "to_path": "b.txt"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"b.txt": 100}
+  # A folder moved onto a path that once held counted files, too.
+  _save(client, mo, project_id, "d/x.txt", "y" * 100, None)
+  _save(client, mo, project_id, "e/x.txt", "z", None)
+  (root / "e" / "x.txt").unlink()
+  (root / "e").rmdir()
+  moved = client.post(f"/api/projects/{project_id}/move", headers=mo, json={"from_path": "d", "to_path": "e"})
+  assert moved.status_code == 200, moved.text
+  assert _counted(project_id) == {"b.txt": 100, "e/x.txt": 100}
+
+
+def test_a_move_the_full_disk_refuses_says_so(client, auth, db, monkeypatch):
+  project_id, _mo, root = _shared_file(client, auth, db, "one\n")
+  real_replace = os.replace
+
+  def full(source, dest):
+    if Path(source).name == "notes.txt":
+      raise OSError(errno.ENOSPC, "No space left on device")
+    return real_replace(source, dest)
+
+  monkeypatch.setattr(os, "replace", full)
+  refused = client.post(f"/api/projects/{project_id}/move", headers=auth, json={"from_path": "notes.txt", "to_path": "b.txt"})
+  assert refused.status_code == 507, refused.text
+  assert refused.json()["detail"]["code"] == "disk_full"
+  assert (root / "notes.txt").exists()
+
+
+
+def test_removing_a_folder_gives_back_what_members_added_in_it(client, auth, db, monkeypatch):
+  """A folder removed whole retires the counts of the files in it, so a
+  file the owner later puts at one of those paths starts uncounted."""
+  project_id, mo, root = _shared_file(client, auth, db, "one\n")
+  _disk_room(monkeypatch, True)
+  _save(client, mo, project_id, "d/x.txt", "y" * 100, None)
+  _save(client, mo, project_id, "keep.txt", "z" * 10, None)
+  assert client.delete(f"/api/projects/{project_id}/file?path=d", headers=auth).status_code == 200
+  assert _counted(project_id) == {"keep.txt": 10}
+  (root / "d").mkdir()
+  (root / "d" / "x.txt").write_text("the owner's own file\n")
+  assert project_member_storage._as_files_stand(root, project_member_storage._stored(project_id)) == {"keep.txt": 10}

@@ -65,6 +65,35 @@ _BLOCKED_NETS = [
   # block the whole prefix.
   ipaddress.ip_network("64:ff9b::/96"),
 ]
+_IPV4_COMPATIBLE = ipaddress.ip_network("::/96")
+
+
+def address_refusal(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+  """Why the server must not connect to ``ip`` for someone else, or None when
+  it is public. The one address policy of ``validate_url_safe`` and the
+  rooms' download exit (``egress_proxy``)."""
+  # An IPv6 that EMBEDS an IPv4 reaches that v4 host but won't match the
+  # IPv4 entries in _BLOCKED_NETS: ::ffff:a.b.c.d (mapped, e.g.
+  # ::ffff:169.254.169.254) and ::a.b.c.d (IPv4-compatible / ::/96, e.g. a
+  # literal [::127.0.0.1] URL). Pull the embedded v4 and check it too.
+  # (Well-known NAT64 64:ff9b::/96 is blocked as a whole prefix above.)
+  candidates = [ip]
+  if ip.version == 6:
+    if ip.ipv4_mapped is not None:
+      candidates.append(ip.ipv4_mapped)
+    elif ip in _IPV4_COMPATIBLE:
+      candidates.append(ipaddress.ip_address(int(ip) & 0xFFFFFFFF))
+  for cand in candidates:
+    # "Public" means every address is globally routable, not merely absent
+    # from today's private-network shortlist. Benchmark, reserved, multicast,
+    # documentation, and future special-use ranges can all be routed inside a
+    # deployment and therefore remain SSRF targets.
+    if not cand.is_global or cand.is_multicast:
+      return f"non-public address {ip}"
+    for net in _BLOCKED_NETS:
+      if cand in net:
+        return f"blocked address {ip} (network {net})"
+  return None
 
 
 def validate_url_safe(url: str) -> tuple[str, str, str]:
@@ -115,34 +144,9 @@ def validate_url_safe(url: str) -> tuple[str, str, str]:
       ip = ipaddress.ip_address(ip_str)
     except ValueError:
       continue
-    # An IPv6 that EMBEDS an IPv4 reaches that v4 host but won't match the
-    # IPv4 entries in _BLOCKED_NETS: ::ffff:a.b.c.d (mapped, e.g.
-    # ::ffff:169.254.169.254) and ::a.b.c.d (IPv4-compatible / ::/96, e.g. a
-    # literal [::127.0.0.1] URL). Pull the embedded v4 and check it too.
-    # (Well-known NAT64 64:ff9b::/96 is blocked as a whole prefix above.)
-    candidates = [ip]
-    if ip.version == 6:
-      if ip.ipv4_mapped is not None:
-        candidates.append(ip.ipv4_mapped)
-      elif ip in ipaddress.ip_network("::/96"):
-        candidates.append(ipaddress.ip_address(int(ip) & 0xFFFFFFFF))
-    for cand in candidates:
-      # "Public URL" means every address is globally routable, not merely
-      # absent from today's private-network shortlist. Benchmark, reserved,
-      # multicast, documentation, and future special-use ranges can all be
-      # routed inside a deployment and therefore remain SSRF targets.
-      if not cand.is_global or cand.is_multicast:
-        raise HTTPException(
-          400,
-          f"URL {host!r} resolves to non-public address {ip}.",
-        )
-      for net in _BLOCKED_NETS:
-        if cand in net:
-          raise HTTPException(
-            400,
-            f"URL {host!r} resolves to blocked address {ip} "
-            f"(network {net}).",
-          )
+    refusal = address_refusal(ip)
+    if refusal is not None:
+      raise HTTPException(400, f"URL {host!r} resolves to {refusal}.")
     # Every resolved address is validated (we raise on the first blocked one),
     # so pinning to the first is safe — the fetched IP can't be an unvalidated
     # one.

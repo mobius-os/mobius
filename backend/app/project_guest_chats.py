@@ -7,7 +7,7 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
 
 - the member opens it in the ordinary embedded chat, through a chat embed
   grant that names them (``routes/project_guest_chats``); to everyone else,
-  the owner and her agents included, it does not exist
+  the owner and her agents included, it does not exist until shared
   (``resource_access.get_active_chat_or_404``, ``exclude``, and
   ``owner_event`` for the owner's live event stream);
 - its agent edits the project, credited to them (``member_of``), so only a
@@ -15,6 +15,11 @@ owner's models; ``models.ProjectGuestChat`` says whose it is:
   while they still may and the project stays confined (``chat.py``);
 - it is private to the member until they share it; then everyone in the
   project may read it, and only its author writes in it (``readable_by``).
+
+The owner may share one of her own project chats the same way
+(``models.ProjectSharedChat``): members then read it, and only she writes in
+it. She reads the chats members shared (``shared_by_members``), never their
+private ones, through a read-only embedded chat of her own.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import chat_writer, models, providers
+from app.chat_visibility import coerce_agent_settings
 from app.config import get_settings
 from app.timeutil import now_naive_utc
 
@@ -86,6 +92,13 @@ def member_of(db: Session, chat_id: str) -> models.ProjectMember | None:
   return db.get(models.ProjectMember, found.member_id) if found is not None else None
 
 
+def pays_own_way(db: Session, chat_id: str) -> bool:
+  """Whether this chat is the own chat of a member who joined by @handle,
+  whose runs their own subscription carries (``agent_relay``)."""
+  member = member_of(db, chat_id)
+  return member is not None and bool(member.handle)
+
+
 def may_write(member: models.ProjectMember) -> bool:
   """Whether the member may write in their own chats: its agent edits the
   project, so only a member who may edit it."""
@@ -110,11 +123,13 @@ def exclude(query):
 
 def readable_by(db: Session, chat_id: str, member: models.ProjectMember) -> str | None:
   """``"author"`` for the member's own live chat, ``"reader"`` for one shared
-  in their project, None otherwise."""
+  in their project (another member's, or the owner's), None otherwise."""
   found = row(db, chat_id)
   chat = db.get(models.Chat, chat_id)
-  if found is None or chat is None or chat.deleted_at is not None or chat.project_id != member.project_id:
+  if chat is None or chat.deleted_at is not None or chat.project_id != member.project_id:
     return None
+  if found is None:
+    return "reader" if owner_shared(db, chat_id) else None
   if found.member_id == member.id:
     return "author"
   return "reader" if found.shared_at is not None else None
@@ -135,17 +150,89 @@ def visible_to(db: Session, member: models.ProjectMember) -> list[tuple[models.C
   ).all()
 
 
+def owner_shared(db: Session, chat_id: str) -> bool:
+  """Whether this is one of the owner's chats she shared with the project."""
+  return db.get(models.ProjectSharedChat, chat_id) is not None
+
+
+def report_listed(db: Session, chat: models.Chat) -> None:
+  """After a committed change to how ``chat`` is listed (its name, or whether
+  it is there at all), tell the project's members if any of them sees it: a
+  member's own chat, or one the owner shared."""
+  if chat.project_id is None:
+    return
+  if row(db, chat.id) is None and not owner_shared(db, chat.id):
+    return
+  from app import project_feed
+  project_feed.touch(str(chat.project_id), "chats")
+
+
+def owner_shared_ids(db: Session, chat_ids) -> set[str]:
+  """Which of these chats the owner shared with the project, in one query."""
+  ids = [str(i) for i in chat_ids]
+  if not ids:
+    return set()
+  return set(db.scalars(select(models.ProjectSharedChat.chat_id).where(
+    models.ProjectSharedChat.chat_id.in_(ids),
+  )))
+
+
+def owner_shared_in(db: Session, project_id: str) -> list[models.Chat]:
+  """The owner's live chats of the project that she shared, most recent first."""
+  return db.query(models.Chat).join(
+    models.ProjectSharedChat, models.ProjectSharedChat.chat_id == models.Chat.id,
+  ).filter(
+    models.Chat.project_id == project_id,
+    models.Chat.deleted_at.is_(None),
+  ).order_by(
+    models.Chat.activity_at.desc(), models.Chat.updated_at.desc(), models.Chat.id.desc(),
+  ).all()
+
+
+def set_owner_shared(db: Session, chat_id: str, shared: bool) -> None:
+  """Share one of the owner's project chats with its members, or stop. The
+  caller commits."""
+  found = db.get(models.ProjectSharedChat, chat_id)
+  if shared and found is None:
+    db.add(models.ProjectSharedChat(chat_id=chat_id))
+  elif not shared and found is not None:
+    db.delete(found)
+
+
+def shared_by_members(db: Session, project_id: str) -> list[tuple[models.Chat, models.ProjectMember]]:
+  """Members' live chats they shared in the project, with whose, most recent
+  first: what the owner may read."""
+  return db.query(models.Chat, models.ProjectMember).join(
+    models.ProjectGuestChat, models.ProjectGuestChat.chat_id == models.Chat.id,
+  ).join(
+    models.ProjectMember, models.ProjectMember.id == models.ProjectGuestChat.member_id,
+  ).filter(
+    models.Chat.project_id == project_id,
+    models.Chat.deleted_at.is_(None),
+    models.ProjectGuestChat.shared_at.isnot(None),
+  ).order_by(
+    models.Chat.activity_at.desc(), models.Chat.updated_at.desc(), models.Chat.id.desc(),
+  ).all()
+
+
 def chats_of(db: Session, member_id: str) -> list[models.ProjectGuestChat]:
   return db.query(models.ProjectGuestChat).filter(models.ProjectGuestChat.member_id == member_id).all()
 
 
-def create(db: Session, project: models.Project, member: models.ProjectMember) -> models.Chat:
-  """A new chat of the member in the project, on the owner's current model
-  choice. The caller commits."""
-  owner = db.query(models.Owner).first()
-  provider, agent_settings = providers.snapshot_owner_chat_choice(
-    get_settings().data_dir, owner.provider if owner else None,
-  )
+def create(
+  db: Session, project: models.Project, member: models.ProjectMember,
+  *, choice: tuple[str, dict] | None = None,
+) -> models.Chat:
+  """A new chat of the member in the project, on ``choice`` (provider and
+  agent settings) or else the owner's current model choice. The caller
+  commits."""
+  if choice is not None:
+    provider, agent_settings = choice
+  else:
+    owner = db.query(models.Owner).first()
+    provider, agent_settings = providers.snapshot_owner_chat_choice(
+      get_settings().data_dir, owner.provider if owner else None,
+    )
   chat = chat_writer.create_chat(
     id=str(uuid.uuid4()),
     title="New chat",
@@ -161,6 +248,25 @@ def create(db: Session, project: models.Project, member: models.ProjectMember) -
   db.flush()
   db.add(models.ProjectGuestChat(chat_id=chat.id, member_id=str(member.id)))
   return chat
+
+
+def on_choice(chat: models.Chat, choice: tuple[str, dict]) -> bool:
+  """Whether ``chat`` already runs on ``choice``'s provider and model."""
+  provider, agent_settings = choice
+  return (
+    (chat.provider or "claude") == provider
+    and coerce_agent_settings(chat.agent_settings_json).get("model") == agent_settings.get("model")
+  )
+
+
+def adopt_choice(chat: models.Chat, choice: tuple[str, dict]) -> None:
+  """Move a chat nobody has written in yet onto ``choice``, as if it had
+  started there: it has no session, so nothing carries over. The caller
+  commits."""
+  provider, agent_settings = choice
+  chat.provider = provider
+  chat.session_id = None
+  chat.agent_settings_json = {**agent_settings, "drawer_hidden": True}
 
 
 def set_shared(db: Session, chat_id: str, shared: bool) -> None:

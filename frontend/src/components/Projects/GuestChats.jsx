@@ -1,95 +1,234 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
-import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
-import { api, BASE, getToken, jsonOrThrow } from '../../api/client.js'
+import User from 'lucide-react/dist/esm/icons/user.mjs'
+import Users from 'lucide-react/dist/esm/icons/users.mjs'
+import { api, apiFetch, BASE, getToken, jsonOrThrow, remoteProjectInvite, remoteProjectPath } from '../../api/client.js'
+import { guestChatsKey, guestChatsQuery, memberChatsKey, memberChatsQuery } from '../../lib/projectGuestChats.js'
 import { makeChat } from '../../runtime/chat.js'
+import { PROJECT_CHAT_EMBED_ID } from '../../lib/chatEmbed.js'
+// The chat pane's own layout (.project-share__chat, .remote-project-chat).
+import './ProjectShare.css'
+import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
+import { ChatRows, chatLabel, copyChatName, useChatRowMenu } from './ProjectChatList.jsx'
+import { confirmDialog } from '../../lib/confirmDialog.js'
 
-// A project member's own assistant chats, and those others shared, on the
-// shared project page. A chat opens in the ordinary embedded chat; its grant
-// comes from the project (routes/project_guest_chats) instead of an app.
+// A project member's own assistant chats, and those others shared. A chat
+// opens in the ordinary embedded chat; its grant comes from the project
+// (routes/project_guest_chats) instead of an app. In a remote project the
+// grant comes through this Möbius like every other project call, and the
+// frame sends its chat calls to the host through routes/remote_project_chats.
 
-function initials(name) {
-  return String(name || '?').trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
-}
-
-function guestChatsKey(projectId) {
-  return ['projects', 'guest-chats', projectId]
-}
-
-function useGuestChats(projectId) {
-  return useQuery({
-    queryKey: guestChatsKey(projectId),
-    queryFn: async () => jsonOrThrow(await api.projects.guestChats(projectId), 'Chats failed:'),
-  })
-}
-
-export function GuestChatList({ projectId, canStart, onOpen, onError }) {
-  const queryClient = useQueryClient()
-  const [starting, setStarting] = useState(false)
-  const chats = useGuestChats(projectId)
-
-  async function start() {
-    setStarting(true)
-    try {
-      const chat = await jsonOrThrow(await api.projects.startGuestChat(projectId), 'New chat failed:')
-      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      onOpen(chat)
-    } catch (cause) {
-      onError(cause?.message || 'Could not start a chat.')
-    } finally {
-      setStarting(false)
-    }
+// `segment`: 'guest-chats' for a member's chats, 'member-chats' for the
+// owner reading a chat a member shared.
+function embedUrlsFor(projectId, segment = 'guest-chats') {
+  const project = `/projects/${encodeURIComponent(projectId)}/${segment}`
+  const invite = remoteProjectInvite(projectId)
+  return {
+    capability: chatId => `${BASE}/api${remoteProjectPath(`${project}/${encodeURIComponent(chatId)}/embed-capability`)}`,
+    sessions: (chatId, instanceId) => (
+      `${BASE}/api${remoteProjectPath(`${project}/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`)}`
+    ),
+    ...(invite ? {
+      apiRoot: async () => {
+        const relay = await jsonOrThrow(
+          await apiFetch(`/remote-project-chats/${encodeURIComponent(invite)}/relay`, { method: 'POST' }),
+          'Chat failed:',
+        )
+        return relay.root
+      },
+    } : {}),
   }
+}
 
-  const rows = chats.data || []
+// The project sidebar's My chats / Shared chats toggle, drawn like the Möbius
+// sidebar's Recents / Archived. `tab` is 'mine' or 'shared'; `extra` sits at
+// the row's end (the owner's Add an existing chat).
+export function ProjectChatTabs({ tab, onTab, extra = null, id }) {
+  const tabs = [['mine', 'My chats', User], ['shared', 'Shared chats', Users]]
   return (
-    <section>
-      <div className="project-share__section-head">
-        <h2>Chats</h2>
-        {canStart && <button type="button" onClick={start} disabled={starting}><Plus size={14} /><span>New chat</span></button>}
+    <div className="project-nav__chats-head">
+      <div
+        className="drawer__label drawer__tabs"
+        role="tablist"
+        aria-label="Chat lists"
+        onKeyDown={event => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+          event.preventDefault()
+          const next = tab === 'mine' ? 'shared' : 'mine'
+          onTab(next)
+          event.currentTarget.querySelector(`[data-list-tab="${next}"]`)?.focus()
+        }}
+      >
+        {tabs.map(([key, label, Icon], index) => (
+          <Fragment key={key}>
+            {index > 0 && <span className="drawer__tab-separator" aria-hidden="true">/</span>}
+            <button
+              type="button"
+              role="tab"
+              id={`${id}-tab-${key}`}
+              data-list-tab={key}
+              className="drawer__tab"
+              aria-selected={tab === key}
+              aria-controls={`${id}-panel`}
+              tabIndex={tab === key ? 0 : -1}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => onTab(key)}
+            >
+              <Icon className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+              {label}
+            </button>
+          </Fragment>
+        ))}
       </div>
-      {rows.length === 0
-        ? <p className="project-source-notice">{canStart ? 'Ask your assistant about this project. Your chats are yours unless you share them.' : 'Chats others share with the project appear here.'}</p>
-        : <div className="project-share__people">{rows.map(chat => (
-          <button type="button" key={chat.id} onClick={() => onOpen(chat)}>
-            <span>{initials(chat.author)}</span>
-            <strong>{chat.title}</strong>
-            <small>{chat.mine ? (chat.shared ? 'You · shared with the project' : 'You · only you see it') : `${chat.author} · shared with the project`}</small>
-          </button>
-        ))}</div>}
-    </section>
+      {extra}
+    </div>
   )
 }
 
-export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
+// Pins are this browser's: they order this person's own sidebar only.
+function pinsKey(projectId) {
+  return `mobius:project-chat-pins:${projectId}`
+}
+
+function readPins(projectId) {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(pinsKey(projectId)) || '[]')
+    return new Set(Array.isArray(saved) ? saved.map(String) : [])
+  } catch {
+    return new Set()
+  }
+}
+
+function usePinnedChats(projectId) {
+  const [pins, setPins] = useState(() => readPins(projectId))
+  useEffect(() => { setPins(readPins(projectId)) }, [projectId])
+  function setPinned(chatId, pinned) {
+    setPins(current => {
+      const next = new Set(current)
+      if (pinned) next.add(String(chatId)); else next.delete(String(chatId))
+      try { window.localStorage.setItem(pinsKey(projectId), JSON.stringify([...next])) } catch { /* pins stay for this visit */ }
+      return next
+    })
+  }
+  return [pins, setPinned]
+}
+
+// Pinned chats lead, in the list's own (most recent first) order.
+function pinnedFirst(chats, pins) {
+  return [...chats.filter(chat => pins.has(String(chat.id))), ...chats.filter(chat => !pins.has(String(chat.id)))]
+}
+
+// A list of shared-project chats drawn like the Möbius sidebar's rows: a
+// member's own (`mine`), or chats others shared, which this person only reads.
+// Right-click, hold, or the menu key opens the sidebar's chat menu: Pin, Copy
+// name, Rename, Share with project (or Stop sharing) and Delete on a member's
+// own chats; Pin and Copy name on others'. `projectId` keys pins and, for a
+// member's own chats, their changes (routes/project_guest_chats).
+export function GuestChatList({ projectId, chats, activeChatId = '', onOpenChat, onError, empty = null }) {
+  const queryClient = useQueryClient()
+  const [renamingId, setRenamingId] = useState(null)
+  const [pins, setPinned] = usePinnedChats(projectId)
+  // Untouched blanks stay out of the list, as in the Möbius sidebar (Start a
+  // chat reopens them), except the one open now.
+  const listed = chats.filter(chat => (
+    chat.has_messages !== false || String(chat.id) === String(activeChatId) || pins.has(String(chat.id))
+  ))
+  const ordered = pinnedFirst(listed, pins)
+  const { menuChat, openMenu, menuProps } = useChatRowMenu(chats)
+
+  async function change(chat, patch) {
+    try {
+      await jsonOrThrow(await api.projects.updateGuestChat(projectId, chat.id, patch), 'Chat change failed:')
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+    } catch (cause) {
+      onError?.(cause?.message || 'Could not change the chat.')
+    }
+  }
+
+  async function remove(chat) {
+    if (!(await confirmDialog({ title: `Delete “${chat.title}”?`, message: 'It can’t be brought back.', confirmLabel: 'Delete', tone: 'danger' }))) return
+    try {
+      const response = await api.projects.deleteGuestChat(projectId, chat.id)
+      if (!response.ok) throw new Error('Could not delete the chat.')
+      // Its tab closes by itself once the chat leaves the list.
+      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+    } catch (cause) {
+      onError?.(cause?.message || 'Could not delete the chat.')
+    }
+  }
+
+  if (!ordered.length) return empty
+
+  const label = chatLabel(menuChat)
+  const own = !!menuChat?.mine
+  const pinned = menuChat ? pins.has(String(menuChat.id)) : false
+  return (
+    <>
+      <ChatRows
+        chats={ordered}
+        activeChatId={activeChatId}
+        renamingId={renamingId}
+        // In My chats a shared chat says so; in Shared chats, whose it is.
+        status={chat => (chat.mine ? (chat.shared ? 'Shared' : null) : chat.author)}
+        onOpenChat={onOpenChat}
+        onOpenMenu={openMenu}
+        onRename={(chat, title) => {
+          setRenamingId(null)
+          if (title.trim() && title.trim() !== chat.title) void change(chat, { title: title.trim() })
+        }}
+        onCancelRename={() => setRenamingId(null)}
+      />
+      <DrawerItemActionMenu
+        {...menuProps}
+        itemKind="chat"
+        itemName={label}
+        pinned={pinned}
+        onPin={() => menuChat && setPinned(menuChat.id, !pinned)}
+        onCopy={() => copyChatName(label, onError)}
+        onRename={own ? () => setRenamingId(String(menuChat.id)) : undefined}
+        shareAction={own ? {
+          label: menuChat.shared ? 'Stop sharing' : 'Share with project',
+          onClick: () => void change(menuChat, { shared: !menuChat.shared }),
+        } : undefined}
+        onDelete={own ? () => void remove(menuChat) : undefined}
+        deleteNote="A deleted chat can’t be brought back."
+      />
+    </>
+  )
+}
+
+// One chat in the embedded chat frame. In a project tab it is the frame alone:
+// the tab names it, and Share and Delete are in its sidebar row's menu. A
+// shell tab of its own (a layout saved before chats opened in the project)
+// keeps a bar with Back and its title.
+//
+// `owner` opens a chat a member shared, for the project's owner to read.
+export function GuestChatPane({ projectId, chat, canWrite, onBack = null, onError, owner = false }) {
   const queryClient = useQueryClient()
   const mountRef = useRef(null)
   const onErrorRef = useRef(onError)
   onErrorRef.current = onError
   // The chat as the list last saw it: the server titles a new chat from its
   // first message and may retitle it when that turn ends, so the list is
-  // refetched on both and the header and Delete prompt follow it.
-  const chats = useGuestChats(projectId)
+  // refetched on both and the header follows it.
+  const chats = useQuery(owner ? memberChatsQuery(projectId) : guestChatsQuery(projectId))
   const current = chats.data?.find(row => row.id === chat.id) || chat
 
   useEffect(() => {
     const mount = mountRef.current
     if (!mount) return undefined
     const embed = makeChat({
-      appId: 'project-guest',
+      appId: PROJECT_CHAT_EMBED_ID,
       getToken: async () => getToken(),
       storage: null,
-      embedUrls: {
-        capability: chatId => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-capability`,
-        sessions: (chatId, instanceId) => `${BASE}/api/projects/${encodeURIComponent(projectId)}/guest-chats/${encodeURIComponent(chatId)}/embed-sessions/${encodeURIComponent(instanceId)}`,
-      },
+      embedUrls: embedUrlsFor(projectId, owner ? 'member-chats' : 'guest-chats'),
     })
     let handle = null
     let gone = false
-    const refreshList = () => queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
+    const refreshList = () => queryClient.invalidateQueries({ queryKey: owner ? memberChatsKey(projectId) : guestChatsKey(projectId) })
     embed({
-      mount, chatId: chat.id, picker: chat.mine && canWrite,
+      mount, chatId: chat.id, picker: !owner && chat.mine && canWrite,
       onMessageSent: refreshList, onTurnDone: refreshList,
     })
       .then(opened => { if (gone) opened.destroy(); else handle = opened })
@@ -98,41 +237,16 @@ export function GuestChatPane({ projectId, chat, canWrite, onBack, onError }) {
       gone = true
       handle?.destroy()
     }
-  }, [queryClient, projectId, chat.id, chat.mine, canWrite])
-
-  async function change(patch) {
-    try {
-      await jsonOrThrow(await api.projects.updateGuestChat(projectId, chat.id, patch), 'Chat change failed:')
-      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-    } catch (cause) {
-      onError(cause?.message || 'Could not change the chat.')
-    }
-  }
-
-  async function remove() {
-    if (!window.confirm(`Delete “${current.title}”? It can’t be brought back.`)) return
-    try {
-      const response = await api.projects.deleteGuestChat(projectId, chat.id)
-      if (!response.ok) throw new Error('Could not delete the chat.')
-      await queryClient.invalidateQueries({ queryKey: guestChatsKey(projectId) })
-      onBack()
-    } catch (cause) {
-      onError(cause?.message || 'Could not delete the chat.')
-    }
-  }
+  }, [queryClient, projectId, chat.id, chat.mine, canWrite, owner])
 
   return (
-    <section className="project-share__chat">
-      <div className="project-share__chat-head">
-        <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
-        <h2>{current.title}</h2>
-        {chat.mine && <>
-          <button type="button" onClick={() => change({ shared: !current.shared })}>
-            {current.shared ? 'Stop sharing' : 'Share with the project'}
-          </button>
-          <button type="button" onClick={remove}>Delete</button>
-        </>}
-      </div>
+    <section className={`project-share__chat${onBack ? '' : ' project-share__chat--bare'}`}>
+      {onBack && (
+        <div className="project-share__chat-head">
+          <button type="button" className="project-share__chat-back" onClick={onBack} aria-label="Back to the project"><ArrowLeft size={17} /></button>
+          <h2>{current.title}</h2>
+        </div>
+      )}
       <div className="project-share__chat-frame" ref={mountRef} />
     </section>
   )

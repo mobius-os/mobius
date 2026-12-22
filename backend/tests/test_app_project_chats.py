@@ -42,10 +42,16 @@ def _take_out(client, auth, project_id, chat_id):
   return client.delete(f"/api/projects/{project_id}/chats/{chat_id}/link", headers=auth)
 
 
-def _apply(client, auth, source: Path, chat_id: str, text: str) -> int:
-  """One chat's update of the app (each update changes its source)."""
+def _apply(client, auth, source: Path, chat_id: str, text: str, *, shared: bool = False) -> int:
+  """One chat's update of the app (each update changes its source). A shared
+  project's source builds once the owner confirms what changed."""
   (source / "index.jsx").write_text(f"export default function App() {{ return <div>{text}</div> }}\n")
-  response = client.post("/api/apps/apply", headers=auth, json={"source_dir": str(source), "chat_id": chat_id})
+  payload = {"source_dir": str(source), "chat_id": chat_id}
+  response = client.post("/api/apps/apply", headers=auth, json=payload)
+  if shared:
+    assert response.json()["detail"]["code"] == "source_review_required", response.text
+    payload["reviewed_tree"] = response.json()["detail"]["tree"]
+    response = client.post("/api/apps/apply", headers=auth, json=payload)
   assert response.status_code == 200, response.text
   return response.json()["app"]["id"]
 
@@ -106,14 +112,14 @@ def test_a_confined_project_files_nothing(client, auth, db):
   _chat(db, "first")
   project = _import(client, auth, _apply(client, auth, source, "first", "one"))
   invite = client.post(f"/api/projects/{project['id']}/invites", headers=auth,
-                       json={"invitee_name": "Sam", "role": "editor"}).json()
+                       json={"invitee_name": "Sam"}).json()
   assert client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
   }).status_code == 200
   _chat(db, "unconfined")
 
   # Its agents run in a room; a chat working on the app stays as it was.
-  _apply(client, auth, source, "unconfined", "two")
+  _apply(client, auth, source, "unconfined", "two", shared=True)
   assert _project_of(db, "unconfined") is None
 
 
@@ -168,7 +174,7 @@ def test_a_shared_projects_chats_stay_in_its_room(client, auth, db):
   _chat(db, "owner-chat")
   project = _import(client, auth, _apply(client, auth, source, "owner-chat", "one"))
   invite = client.post(f"/api/projects/{project['id']}/invites", headers=auth,
-                       json={"invitee_name": "Sam", "role": "editor"}).json()
+                       json={"invitee_name": "Sam"}).json()
   assert client.post("/api/projects/invites/redeem", json={
     "invite": urlsplit(invite["join_url"]).fragment, "display_name": "Sam",
   }).status_code == 200
@@ -232,3 +238,46 @@ def test_making_a_project_files_a_helpers_parent_and_skips_hidden_chats(client, 
   assert _project_of(db, "owner-chat") == project["id"]
   assert _project_of(db, "builder-helper") is None
   assert _project_of(db, "panel-chat") is None
+
+
+def test_an_app_a_builder_names_as_its_source_files_its_chats_under_that_project(client, auth, db):
+  """A builder (Game Studio publishing a game) names its Project in the app's
+  mobius.json as ``source_project``; that Project owns the app, so a chat's
+  first update files it there and the Project lists the app as built from it."""
+  project = client.post("/api/projects", headers=auth, json={"name": "Studio", "template_id": "blank"}).json()
+  source = _source("built-by-studio")
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["source_project"] = project["id"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  _chat(db, "publisher")
+  app_id = _apply(client, auth, source, "publisher", "one")
+  assert _project_of(db, "publisher") == project["id"]
+  app = db.get(models.App, app_id)
+
+
+def test_a_chat_filed_under_a_saved_copy_awaiting_review_does_not_resume_its_history(
+  client, auth, db,
+):
+  """A saved copy's instructions are withheld until the owner reviews them,
+  and a chat's provider history may hold them from before the hold, so a
+  chat its app update files under such a copy starts fresh from its transcript."""
+  from app.session_links import record_session_link, resume_retired
+
+  project = client.post("/api/projects", headers=auth, json={"name": "Saved", "template_id": "blank"}).json()
+  row = db.get(models.Project, project["id"])
+  row.template_snapshot_json = {**(row.template_snapshot_json or {}), "source_copy": {"name": "Saved"}}
+  db.commit()
+  source = _source("from-a-saved-copy")
+  manifest = json.loads((source / "mobius.json").read_text())
+  manifest["source_project"] = project["id"]
+  (source / "mobius.json").write_text(json.dumps(manifest))
+  _chat(db, "earlier-copy-chat")
+  chat = db.get(models.Chat, "earlier-copy-chat")
+  chat.provider, chat.session_id = "claude", "earlier-copy-session"
+  db.commit()
+  record_session_link(db, "claude", "earlier-copy-session", "earlier-copy-chat")
+
+  _apply(client, auth, source, "earlier-copy-chat", "one")
+
+  assert _project_of(db, "earlier-copy-chat") == project["id"]
+  assert resume_retired(db, "earlier-copy-session")

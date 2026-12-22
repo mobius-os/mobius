@@ -81,6 +81,10 @@ def claim_text(value: str | None, work_key: str | None, field: str) -> str | Non
   return excerpt(value, limit, read_full)
 
 
+class ClaimTextGone(LookupError):
+  """The exact text an excerpt's digest named was replaced since it was shown."""
+
+
 def read_claim_text(
   db: Session, *, owner_id: int, chat_id: str, work_key: str, field: str,
   digest: str | None = None,
@@ -116,7 +120,7 @@ def read_claim_text(
       if (isinstance(text, str) and outcome.get("work_key") == key
           and claim_text_digest(text) == digest):
         return text
-  raise LookupError(
+  raise ClaimTextGone(
     f"The {field} that excerpt named is no longer stored: the claim was "
     "updated, transferred or re-acquired since. The excerpt is what remains."
   )
@@ -832,19 +836,31 @@ def _superseded_revocation():
   ).exists()
 
 
-def stage_retire_obsolete_transfer_notices(db: Session, *, claim_id: str | None = None):
-  """Keep obsolete obligations as history, without pretending delivery occurred."""
+def stage_retire_obsolete_transfer_notices(
+  db: Session, *, claim_id: str | None = None,
+) -> None:
+  """Keep obsolete obligations as history, without pretending delivery occurred.
+
+  Each retirement first reads whether its exact predicate (within the claim
+  filter) matches an unresolved notice, and issues its UPDATE only then: an
+  UPDATE that matches nothing still takes SQLite's write lock, and the sweep
+  and every owed notice's retry reach here each pass. The deleted-recipient
+  retirement still runs before, and takes precedence over, the superseded one.
+  """
   query = _unresolved_transfer_notices(db)
   if claim_id is not None:
     query = query.filter(models.AgentWorkClaimRevocation.claim_id == claim_id)
-  query.filter(_deleted_revocation_recipient()).update(
-    {models.AgentWorkClaimRevocation.outcome: "recipient_deleted",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
-  query.filter(_superseded_revocation()).update(
-    {models.AgentWorkClaimRevocation.outcome: "superseded",
-     models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
-  )
+  for predicate, outcome in (
+    (_deleted_revocation_recipient(), "recipient_deleted"),
+    (_superseded_revocation(), "superseded"),
+  ):
+    matching = query.filter(predicate)
+    if not db.query(matching.exists()).scalar():
+      continue
+    matching.update(
+      {models.AgentWorkClaimRevocation.outcome: outcome,
+       models.AgentWorkClaimRevocation.closed_at: now_naive_utc()}, synchronize_session=False,
+    )
 
 
 def pending_transfer_notices(db: Session, *, claim_id: str | None = None):

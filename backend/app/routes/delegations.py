@@ -782,8 +782,8 @@ async def message_delegation(
           status_code=409,
           detail=(
             "The helper is still working. Wait for its result before a follow-up; "
-            "for a decision-changing note now, use send_agent_message(recipients, body) "
-            "with its peer chat id from list_agent_peers."
+            "for a decision-changing note now, use send_agent_message with "
+            f"recipients=[\"{row.child_chat_id}\"] (its peer_chat_id)."
           ),
         )
       if refusal is not None:
@@ -912,21 +912,3 @@ def _question_refusal(
   return HTTPException(
     status_code=status, detail={"code": code, "message": detail, **extra},
   )
-
-async def cancel_active_for_parent(db: Session, parent_chat_id: str) -> list[str]:
-  """Cascade an explicit parent Stop without affecting restart draining."""
-  rows = db.query(models.Delegation).filter(
-    models.Delegation.parent_chat_id == parent_chat_id,
-    models.Delegation.cancelled_at.is_(None),
-  ).all()
-  cancelled: list[str] = []
-  for row in rows:
-    status, _, _ = derived_status(db, row, load_result=False)
-    if status not in ACTIVE_DELEGATION_STATUSES:
-      continue
-    if await cancel_delegation_execution(row.id):
-      cancelled.append(row.id)
-  db.rollback()
-  if cancelled:
-    publish_parent_waiting_changed(parent_chat_id)
-  return cancelled

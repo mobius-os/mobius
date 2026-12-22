@@ -21,6 +21,7 @@ from app.config import get_settings
 from app.routes import project_handle_invites as invites
 from app.routes import remote_projects
 from app.timeutil import now_naive_utc
+from tests._member_roles import set_member_role
 
 HOST = "ana.example"
 
@@ -62,7 +63,7 @@ def _joined(client, auth, db, peers, role="editor"):
   client.put(f"/api/projects/{project['id']}/file", params={"path": "notes.txt"}, headers=auth,
              json={"content": "one\n", "expected_revision": None, "opened_revision": None})
   sent = client.post("/api/project-invites/send", headers=auth, json={
-    "project_id": project["id"], "handle": "@bob", "role": role,
+    "project_id": project["id"], "handle": "@bob",
   })
   assert sent.status_code == 200, sent.text
   invite = client.get("/api/project-invites", headers=auth).json()[0]
@@ -70,6 +71,8 @@ def _joined(client, auth, db, peers, role="editor"):
   accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   member = db.query(models.ProjectMember).filter_by(project_id=project["id"]).one()
+  set_member_role(member.id, role)
+  db.expire_all()
   return {"project": project["id"], "invite": invite["id"], "member": member.id}
 
 

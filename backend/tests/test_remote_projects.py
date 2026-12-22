@@ -15,10 +15,11 @@ import httpx
 import pytest
 
 from app import auth as auth_tokens
-from app import models, remote_project_access
+from app import agent_relay, models, remote_project_access
 from app.config import get_settings
 from app.routes import project_handle_invites as invites
 from app.timeutil import now_naive_utc
+from tests._member_roles import set_member_role
 
 HOST = "ana.example"
 
@@ -51,14 +52,15 @@ def peers(client, monkeypatch):
   monkeypatch.setattr(invites, "owner_handle", own_handle)
   monkeypatch.setattr(invites, "federation_request", federation)
   monkeypatch.setattr(remote_project_access, "federation_request", federation)
+  monkeypatch.setattr(agent_relay, "federation_request", federation)
   invites.inbox_limiter.reset()
   return state
 
 
-def _invite(client, auth, peers, role="editor"):
+def _invite(client, auth, peers):
   project = client.post("/api/projects", headers=auth, json={"name": "Garden", "template_id": "blank"}).json()
   sent = client.post("/api/project-invites/send", headers=auth, json={
-    "project_id": project["id"], "handle": "@bob", "role": role,
+    "project_id": project["id"], "handle": "@bob",
   })
   assert sent.status_code == 200, sent.text
   invite = client.get("/api/project-invites", headers=auth).json()[0]
@@ -69,10 +71,12 @@ def _invite(client, auth, peers, role="editor"):
 @pytest.fixture
 def joined(client, auth, db, peers):
   """Ana's project, accepted by @bob as a viewer."""
-  project, invite = _invite(client, auth, peers, role="viewer")
+  project, invite = _invite(client, auth, peers)
   accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   member = db.query(models.ProjectMember).filter_by(project_id=project["id"]).one()
+  set_member_role(member.id, "viewer")
+  db.expire_all()
   return {"project": project["id"], "invite": invite["id"], "member": member.id, "accepted": accepted.json()}
 
 
@@ -89,9 +93,9 @@ def _expire_in(db, invite_id, delta):
 
 # -- joining ----------------------------------------------------------------------
 
-def test_the_sender_offers_remote_projects_instead_of_live_copies(client, auth, peers):
+def test_the_sender_offers_remote_projects(client, auth, peers):
   _project, invite = _invite(client, auth, peers)
-  assert invite["remote_project"] is True and invite["local_project_id"] is None
+  assert invite["remote_project"] is True
   checks = [path for method, path in peers["calls"] if path.endswith("/check")]
   assert checks
 
@@ -102,15 +106,14 @@ def test_accepting_copies_nothing_and_opens_the_project_where_it_lives(client, a
   accepted = client.post(f"/api/project-invites/{invite['id']}/accept", headers=auth)
   assert accepted.status_code == 200, accepted.text
   body = accepted.json()
-  assert body["local_project_id"] is None and body["remote_project"] is True
+  assert body["remote_project"] is True
+  assert body["remote_project_id"] == project["id"]
   assert body["open_url"].startswith(f"https://{HOST}/shared/project/{project['id']}#access=")
   assert db.query(models.Project).count() == before
-  assert db.query(models.ProjectLiveCopy).count() == 0
-  assert not any(path.endswith("/live-copy/snapshot") for _method, path in peers["calls"])
   opened = client.post(f"/api/project-invites/{invite['id']}/open", headers=auth).json()
-  assert opened["local_project_id"] is None and opened["url"].startswith(f"https://{HOST}/shared/project/")
+  assert opened["url"].startswith(f"https://{HOST}/shared/project/")
   listed = client.get("/api/project-invites", headers=auth).json()[0]
-  assert listed["status"] == "accepted" and listed["local_project_id"] is None
+  assert listed["status"] == "accepted" and listed["remote_project_id"] == project["id"]
 
 
 # -- renewing on the sender's side -----------------------------------------------------
@@ -125,7 +128,7 @@ def test_any_member_who_joined_by_handle_can_renew_their_access(client, auth, db
   assert client.get(f"/api/projects/{joined['project']}", headers=fresh).status_code == 200
 
 
-def test_a_link_guest_a_removed_member_and_an_expired_token_cannot_renew(client, auth, db, joined):
+def test_a_removed_member_and_an_expired_token_cannot_renew(client, auth, db, joined):
   renew = f"/api/projects/{joined['project']}/member-access/renew"
   owner = db.query(models.Owner).first()
   expired = auth_tokens.create_project_collaborator_token(
@@ -133,14 +136,6 @@ def test_a_link_guest_a_removed_member_and_an_expired_token_cannot_renew(client,
     member_id=joined["member"], member_epoch=0, expires_delta=timedelta(seconds=-5),
   )
   assert client.post(renew, headers={"Authorization": f"Bearer {expired}"}).status_code == 401
-  link = client.post(f"/api/projects/{joined['project']}/invites", headers=auth, json={"invitee_name": "Sam", "role": "editor"})
-  assert link.status_code == 200, link.text
-  redeemed = client.post("/api/projects/invites/redeem", json={
-    "invite": urlsplit(link.json()["join_url"]).fragment, "display_name": "Sam",
-  })
-  assert redeemed.status_code == 200, redeemed.text
-  sam = {"Authorization": f"Bearer {redeemed.json()['access_token']}"}
-  assert client.post(renew, headers=sam).status_code == 403
   bob = {"Authorization": f"Bearer {_token(db, joined['invite'])}"}
   client.delete(f"/api/projects/{joined['project']}/members/{joined['member']}", headers=auth)
   assert client.post(renew, headers=bob).status_code == 401

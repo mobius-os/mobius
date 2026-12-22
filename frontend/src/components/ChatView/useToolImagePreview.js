@@ -1,6 +1,6 @@
 /* Resolve and decode a viewed image before its disclosure changes layout. */
 import { useEffect, useRef, useState } from 'react'
-import { BASE } from '../../api/client.js'
+import { apiUrl } from '../../api/client.js'
 import { mediaTokenParam } from '../../api/mediaToken.js'
 import { sameImageReference } from './toolImageResult.js'
 
@@ -27,7 +27,7 @@ async function sourceForReference(reference) {
   const generatedPreview = reference.kind === 'generated'
     ? `&preview=true${reference.expectedSha256 ? `&expected_sha256=${reference.expectedSha256}` : ''}`
     : ''
-  return `${BASE}${path}${tokenParam}${generatedPreview}`
+  return `${apiUrl(path)}${tokenParam}${generatedPreview}`
 }
 
 async function decodeImage(src, assignImage) {

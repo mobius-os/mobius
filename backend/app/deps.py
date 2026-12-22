@@ -107,6 +107,9 @@ class Principal:
   # checked against; None for any other caller and for a token that names no
   # nonce. The key vault matches app callers by it (routes/keys.py).
   app_install_id: str | None = None
+  # The acceptance (``app_consent.session_id``) an app token was admitted
+  # under, for a write that re-checks it on a locked row; None otherwise.
+  app_consent: str | None = None
   scope: str = "owner"
   chat_id: str | None = None
   run_id: str | None = None
@@ -191,6 +194,23 @@ class PublicAppAccess:
     )
 
 
+def chat_embed_owner_reader(grant: models.ChatEmbedGrant) -> bool:
+  """Whether a grant is the owner's own read-only view of a chat a project
+  member shared (``routes/project_guest_chats``): it names neither an app nor
+  a member."""
+  return grant.app_id is None and grant.project_member_id is None
+
+
+def chat_embed_holder_filter(grant: models.ChatEmbedGrant):
+  """The grants held by the same embedder as ``grant``: its app, its member,
+  or the owner's reader view."""
+  if chat_embed_owner_reader(grant):
+    return models.ChatEmbedGrant.app_id.is_(None) & models.ChatEmbedGrant.project_member_id.is_(None)
+  if grant.project_member_id is None:
+    return models.ChatEmbedGrant.app_id == grant.app_id
+  return models.ChatEmbedGrant.project_member_id == grant.project_member_id
+
+
 def chat_embed_grant_is_latest_consumed(
   db: Session,
   grant: models.ChatEmbedGrant | None,
@@ -206,9 +226,7 @@ def chat_embed_grant_is_latest_consumed(
   if grant is None:
     return False
   newer_consumed = db.query(models.ChatEmbedGrant.token_hash).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id
-    if grant.project_member_id is None
-    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
+    chat_embed_holder_filter(grant),
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.id > grant.id,
@@ -227,6 +245,15 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
   ).first()
   if chat is None:
     return False
+  from app import project_guest_chats
+  if chat_embed_owner_reader(grant):
+    # The owner reads a member's chat only while it stays shared, read-only.
+    found = project_guest_chats.row(db, chat.id)
+    project = db.get(models.Project, chat.project_id) if chat.project_id else None
+    return (
+      grant.role == "reader" and found is not None and found.shared_at is not None
+      and project is not None and project.deleted_at is None
+    )
   if grant.project_member_id is None:
     app = db.query(models.App).filter(
       models.App.id == grant.app_id, models.App.deleted_at.is_(None),
@@ -238,7 +265,6 @@ def chat_embed_embedder_live(db: Session, grant: models.ChatEmbedGrant) -> bool:
       and app_consent.session_valid(app, grant.consent_id)
       and chat.created_by_app_id == grant.app_id
     )
-  from app import project_guest_chats
   member = db.get(models.ProjectMember, grant.project_member_id)
   project = db.get(models.Project, member.project_id) if member is not None else None
   if (
@@ -257,7 +283,7 @@ def _embedder_claims_match(payload: dict, grant: models.ChatEmbedGrant) -> bool:
   the session row it points at."""
   app_id = payload.get("app_id")
   app_nonce = payload.get("app_nonce")
-  if grant.project_member_id is not None:
+  if grant.project_member_id is not None or chat_embed_owner_reader(grant):
     return app_id is None and app_nonce is None
   return (
     isinstance(app_id, int) and isinstance(app_nonce, str)
@@ -669,7 +695,7 @@ def _enforce_chat_embed_scope(
     or not chat_embed_grant_is_latest_consumed(db, grant)
   ):
     raise HTTPException(status_code=401, detail="Chat embed session is invalid.")
-  if grant.project_member_id is None:
+  if grant.project_member_id is None and not chat_embed_owner_reader(grant):
     app = db.query(models.App).filter(
       models.App.id == app_id, models.App.deleted_at.is_(None),
     ).first()
@@ -834,6 +860,7 @@ def _generic_principal(owner: models.Owner, payload: dict, db: Session) -> Princ
     app_instance_id=payload.get("app_nonce") if app_id is not None else None,
     # Only a token bound to its installation's nonce names the installation.
     app_install_id=app.install_id if app is not None and payload.get("app_nonce") is not None else None,
+    app_consent=payload.get("consent") if app_id is not None else None,
     scope="app" if app_id is not None else "owner",
     # App tokens retain the initiating helper's restrictions, never its agent
     # identity. Consumers of chat_id/run_id must not mistake an app for it.
@@ -1200,6 +1227,40 @@ def chat_embed_session_is_active(session_id: str | None) -> bool:
     )
   finally:
     db.close()
+
+
+def _embedded_chat_lifecycle(principal: Principal) -> bool:
+  """Whether an embedded chat session may use a chat lifecycle control: only
+  with ``chat:lifecycle``, which only a project member who pays for their own
+  chat holds (``routes/chat_embed.OWN_SUBSCRIPTION_OPERATIONS``). False for
+  any other caller, who passes the owner's own gate instead."""
+  if principal.scope != "chat_embed":
+    return False
+  require_chat_embed_operation(principal, "chat:lifecycle")
+  return True
+
+
+def get_chat_lifecycle_principal(
+  principal: Principal = Depends(get_chat_view_principal),
+) -> Principal:
+  """``get_current_owner_for_lifecycle_control`` for condensing a chat or
+  switching its provider, also admitting that chat's own embedded session when
+  it holds ``chat:lifecycle``. The route binds the session to its one chat
+  (``resource_access.get_active_chat_for_principal``)."""
+  if not _embedded_chat_lifecycle(principal):
+    get_current_owner_for_lifecycle_control(principal)
+  return principal
+
+
+def get_chat_lifecycle_observer(
+  principal: Principal = Depends(get_chat_view_principal),
+) -> Principal:
+  """``get_current_owner_for_full_access_control`` for reading or pausing a
+  chat's condensing, also admitting the session ``get_chat_lifecycle_principal``
+  admits."""
+  if not _embedded_chat_lifecycle(principal):
+    get_current_owner_for_full_access_control(principal)
+  return principal
 
 
 def get_owner_app_or_chat_embed_for_models(
@@ -1607,6 +1668,25 @@ def get_owner_or_app_with_channels_manage(
   )
 
 
+LOCATION_OWNER_ONLY = "Location history belongs to the installation owner."
+
+
+def _require_location_owner(principal: Principal) -> None:
+  """The owner's phone trail is theirs alone, like their own device: never a
+  shared-browser guest or an app, service, agent or helper working for one,
+  whatever workspace access the guest holds."""
+  if acts_for_guest(principal):
+    raise HTTPException(403, LOCATION_OWNER_ONLY)
+
+
+def get_location_owner(principal: Principal = Depends(get_principal)) -> models.Owner:
+  """``get_current_owner`` for the location writes the owner's phone makes:
+  an owner bearer (or the owner's own agent), never an app or a guest."""
+  owner = _owner_principal_or_403(principal)
+  _require_location_owner(principal)
+  return owner
+
+
 def get_owner_or_app_with_location_history_read(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
@@ -1615,8 +1695,10 @@ def get_owner_or_app_with_location_history_read(
 
   Like ``identity_manage``, the grant lives in the accepted capability
   contract, so an app version that stops declaring it loses access on the
-  next request.
+  next request. A guest, or an app working for one, is refused first: the
+  grant lets the owner's apps read the owner's trail, not a guest's.
   """
+  _require_location_owner(principal)
   owner = principal.owner
   if principal.app_id is None:
     return owner
@@ -1659,10 +1741,14 @@ def get_credits_controller(
 ) -> models.Owner:
   """Who may move the owner's credits: pair, buy, fund, publish, withdraw.
 
-  As ``get_credits_reader``, and never a delegated helper either: these are
-  installation-owner controls (``require_installation_owner_control``).
+  The human owner or an app with the accepted Store grant. An agent's owner
+  bearer is not consent, nor is an app bearer that the agent minted from it.
   """
   require_installation_owner_control(principal)
+  if principal.app_id is None:
+    require_owner_input_principal(principal)
+  elif principal.via_agent_chat is not None:
+    raise HTTPException(403, "An agent cannot manage your credits through an app token.")
   return _require_credits_manage(principal, db)
 
 
@@ -1739,6 +1825,18 @@ def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
     return False
   targets = spend_credits_targets(app)
   return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
+def stable_creator_can_be_paid(app: models.App, creator: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay a durable ``seller:`` creator.
+
+  The creator id names one account at one credits service, so a rename never
+  changes who the grant pays. ``"*/<app>"`` covers it as it covers a handle.
+  """
+  if app_consent.dormant(app):
+    return False
+  targets = spend_credits_targets(app)
+  return f"{creator}/{priced_app}" in targets or f"*/{priced_app}" in targets
 
 
 def get_credits_spender(
@@ -1833,7 +1931,7 @@ def get_credits_receipt_reader(
 def get_credits_price_reader(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
-) -> models.Owner:
+) -> models.Owner | models.App:
   """Owner JWT, or a consented Store app's credits-management/spending grant.
 
   A paying app reads the seller's published price to show the owner before it
@@ -1850,7 +1948,7 @@ def get_credits_price_reader(
   if app_consent.gated(app):
     _require_credits_app_consent(app)
   if app_manages_credits(app) or spend_credits_targets(app):
-    return owner
+    return app
   raise HTTPException(
     status_code=403,
     detail="This app needs permissions.spend_credits in its manifest to read credit prices.",

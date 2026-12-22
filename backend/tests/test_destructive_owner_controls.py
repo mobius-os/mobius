@@ -130,9 +130,8 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
   )
   idempotency = {"Idempotency-Key": "owner-control-0001"}
   cases = [
-    ("POST", "/api/projects/missing/invites", {"role": "viewer"}, None),
+    ("POST", "/api/projects/missing/invites", {}, None),
     ("DELETE", "/api/projects/missing/invites/missing", None, None),
-    ("PATCH", "/api/projects/missing/members/missing", {"role": "viewer"}, None),
     ("DELETE", "/api/projects/missing/members/missing", None, None),
     ("POST", "/api/shared-apps/missing/invites", {"role": "viewer"}, None),
     ("DELETE", "/api/shared-apps/missing/invites/missing", None, None),
@@ -158,6 +157,12 @@ def test_real_delegated_bearer_is_rejected_across_owner_control_surface(
         "confirm_source_public": True,
       },
       idempotency,
+    ),
+    (
+      "POST",
+      "/api/community/publications/github/find",
+      {"app_id": 999, "repository_name": "control-test"},
+      None,
     ),
     (
       "POST",

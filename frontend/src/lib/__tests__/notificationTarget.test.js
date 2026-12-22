@@ -119,3 +119,8 @@ test('the Projects list target parses, so a project invitation opens where it wa
   assert.deepEqual(parseNotificationTarget('/shell/?projects=1'), { view: 'projects' })
   assert.equal(parseNotificationTarget('/shell/?projects=yes'), null)
 })
+
+test('a project target parses with the same safe ids, so a notice about it opens it', () => {
+  assert.deepEqual(parseNotificationTarget('/shell/?project=0b1c-2d'), { view: 'project', projectId: '0b1c-2d' })
+  for (const id of ['../x', 'a b', '<x>', '']) assert.equal(parseNotificationTarget(`/shell/?project=${encodeURIComponent(id)}`), null)
+})

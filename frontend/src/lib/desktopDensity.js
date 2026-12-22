@@ -11,10 +11,17 @@
 export const DESKTOP_DENSITY = 0.9
 export const DESKTOP_DENSITY_MEDIA = '(min-width: 1024px)'
 export const DESKTOP_DENSITY_CLASS = 'mobius-desktop-density'
+// Set on <html> ('on' or 'off') by a frame whose desktop decision belongs to
+// the window around it (a project's embedded chat): followDesktopBreakpoint.js.
+export const DESKTOP_DENSITY_FOLLOW_ATTR = 'data-desktop-density'
 
 /** The factor in force for this document right now (1 outside the shell). */
 export function desktopDensityScale(win = typeof window === 'undefined' ? null : window) {
-  if (!win?.document?.documentElement?.classList?.contains(DESKTOP_DENSITY_CLASS)) return 1
+  const root = win?.document?.documentElement
+  if (!root?.classList?.contains(DESKTOP_DENSITY_CLASS)) return 1
+  const followed = root.getAttribute?.(DESKTOP_DENSITY_FOLLOW_ATTR)
+  if (followed === 'on') return DESKTOP_DENSITY
+  if (followed === 'off') return 1
   return win.matchMedia?.(DESKTOP_DENSITY_MEDIA).matches ? DESKTOP_DENSITY : 1
 }
 

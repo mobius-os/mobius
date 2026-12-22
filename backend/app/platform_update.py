@@ -66,7 +66,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Callable, Literal, NotRequired, TypedDict
+from typing import Callable, Literal, NamedTuple, NotRequired, TypedDict
 
 from sqlalchemy.orm import Session
 
@@ -84,8 +84,8 @@ except ImportError:  # only a transitive dependency; pip vendors the same librar
   from pip._vendor.packaging.version import InvalidVersion, Version
 
 from app import (
-  app_git, local_change_tests, platform_activation, removed_references,
-  runtime_provenance,
+  app_git, local_change_tests, platform_activation, platform_channel,
+  removed_references, runtime_provenance,
 )
 from app.platform_activation import PlatformActivationImpact
 from app.restart_util import run_candidate_startup_check
@@ -189,10 +189,27 @@ DEFAULT_TARGET_REF = "origin/main"
 OWNER_UPDATE_FETCH_REFSPEC = (
   "+refs/heads/main:refs/remotes/origin/main"
 )
+# The Stable channel follows finished releases of this branch. Only a check on
+# that channel fetches it; a clone that never followed Stable has no such ref.
+_STABLE_BRANCH_HEAD = "refs/heads/stable"
+_STABLE_BRANCH_REF = "refs/remotes/origin/stable"
+_STABLE_FETCH_REFSPEC = f"+{_STABLE_BRANCH_HEAD}:{_STABLE_BRANCH_REF}"
+# The newest finished Stable release as of the last check on that channel: the
+# Stable counterpart of the fetched ``origin/main``, read fetch-free by status.
+# A check moves it only to a commit it proved, and names that release's
+# version with the one ref it keeps under the prefix.
+_STABLE_RELEASE_REF = "refs/mobius/stable-release"
+_STABLE_VERSION_PREFIX = "refs/mobius/stable-version/"
+# The digest of the image that release proved, as the one ref under the prefix
+# whose name is the digest's hex, pointing at the release commit.
+_STABLE_IMAGE_PREFIX = "refs/mobius/stable-image/"
 # The side a parked conflict merges in may be a synthetic commit (a resolver's
 # earlier answer or a clean committed candidate). Keep the one parked side
 # reachable while it waits; the next park overwrites it.
 _CONFLICT_RIGHT_REF = "refs/mobius/platform-conflict-right"
+# Git's merge of the parked inputs, which the resolver checks its answer
+# against; a tree no commit holds, so it is kept reachable the same way.
+_CONFLICT_MERGED_REF = "refs/mobius/platform-conflict-merged"
 # The local commit chain most recently replaced by a net-tree update.
 _PRE_UPDATE_REF = "refs/mobius/platform-pre-update"
 
@@ -352,6 +369,18 @@ class PlatformUpdateState(str, Enum):
   ROLLED_BACK = "rolled_back"
 
 
+class ReleaseChannelStatus(TypedDict):
+  """The channel this status followed, and why it offers nothing if it waits."""
+
+  # None: the saved choice cannot be read (``followed_channel``).
+  channel: str | None
+  # Stable only: the version name of the newest finished release the last
+  # check proved. It is the followed release unless ``waiting`` says why not.
+  version: str | None
+  # Why no release is offered (``FollowedRelease.waiting``); None otherwise.
+  waiting: str | None
+
+
 class PlatformStatus(TypedDict):
   """Response shape for ``GET /api/platform/status``."""
 
@@ -371,8 +400,9 @@ class PlatformStatus(TypedDict):
   # An available update carries the image's release, so applying it pairs them.
   update_contains_image_release: bool
   # Exact release this response compared with the served source. For a
-  # self-hosted check this is the freshly fetched origin/main; for a managed
-  # deployment it is the verified image release selected by the controller.
+  # self-hosted check this is the release its channel follows (the freshly
+  # fetched origin/main on Main); for a managed deployment it is the verified
+  # image release selected by the controller.
   checked_target_sha: str | None
   # Plain-language alias for the historical ``recorded_upstream_sha`` field.
   # This is the last successfully reconciled release, not the latest fetch.
@@ -422,6 +452,7 @@ class PlatformStatus(TypedDict):
   # (``platformPackageWarning``): a container update for an official-newer
   # gap, reverting the local declaration for a local one.
   restart_blocker: NotRequired[PackageGap | None]
+  release_channel: NotRequired[ReleaseChannelStatus]
 
 
 class PlatformApplyResult(TypedDict):
@@ -490,7 +521,8 @@ class PlatformFileChange(TypedDict):
 class PlatformUpdatePreview(TypedDict):
   """Response shape for ``GET /api/platform/update-preview``.
 
-  The upstream-side changes ``origin/main`` brings relative to the served clone,
+  The upstream-side changes the followed release (``_followed_release``;
+  ``origin/main`` on Main) brings relative to the served clone,
   so the owner can review what a clean Apply would pull BEFORE applying. ``diff``
   is capped at :data:`MAX_PREVIEW_DIFF_CHARS`; ``files``/``commits`` stay small
   and are the compact default the review sheet renders. ``available`` means new
@@ -782,9 +814,11 @@ def _update_plan_id(
 ) -> str:
   """Deterministic identity for the exact local tip + reviewed release pair.
 
-  ``evidence`` is ``app_git.overlay_evidence_fingerprint``: a disposition note
-  or merged-contribution witness written after Review changes what Apply
-  sets aside, so it makes the reviewed plan stale.
+  ``evidence`` is ``_plan_evidence``: a disposition note or
+  merged-contribution witness written after Review, or an official branch
+  fetched or deepened after it, changes what Apply sets aside, and a changed
+  release channel or followed release changes which release Apply may
+  install, so each makes the reviewed plan stale.
   """
   if image_digest:
     material = f"mobius-platform-update-v2\0{current_sha}\0{target_sha}\0{image_digest}"
@@ -795,6 +829,28 @@ def _update_plan_id(
   return hashlib.sha256(material.encode()).hexdigest()
 
 
+def _plan_evidence(repo: Path) -> str:
+  """What a reviewed plan is bound to besides its two commits, and what the
+  status summary is cached on.
+
+  On Main that is ``app_git.overlay_evidence_fingerprint`` alone, so an
+  instance that never chose a channel keeps the plan ids it had. Any other
+  channel adds itself and the release it follows: a plan reviewed before the
+  owner switched, or before a check moved, proved or withdrew the followed
+  release, is stale. Fetch-free.
+  """
+  evidence = app_git.overlay_evidence_fingerprint(repo)
+  channel = followed_channel()
+  if channel == platform_channel.MAIN:
+    return evidence
+  followed = _followed_release(repo)
+  material = "\0".join((
+    evidence, "release-channel", str(channel), str(followed.sha), str(followed.waiting),
+    str(followed.image_digest),
+  ))
+  return hashlib.sha256(material.encode()).hexdigest()
+
+
 def _validate_update_plan(
   repo: Path,
   *,
@@ -802,20 +858,31 @@ def _validate_update_plan(
   current_sha: str,
   target_sha: str,
   image_digest: str | None = None,
-) -> None:
-  """Reject a stale or substituted preview before reconcile mutates the tree."""
+) -> str:
+  """Reject a stale or substituted preview before reconcile mutates the tree.
+
+  Returns the evidence (``_plan_evidence``) the plan was validated against.
+  A caller that fetches afterwards must find that evidence unchanged before
+  it touches the checkout (``_deepen_before_reviewed_pass``).
+  """
   if not re.fullmatch(r"[0-9a-f]{40,64}", current_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if not re.fullmatch(r"[0-9a-f]{40,64}", target_sha or ""):
     raise PlatformUpdateError("update_plan_invalid")
   if image_digest is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
     raise PlatformUpdateError("update_plan_invalid")
+  # The plan for a Stable release names the image that release proved. A plan
+  # without it, or with another, is refused whatever id it carries.
+  proven = release_image_digest(target_sha, repo)
+  if proven and image_digest != proven:
+    raise PlatformUpdateError("update_plan_invalid")
+  evidence = _plan_evidence(repo)
   if plan_id != _update_plan_id(
-    current_sha, target_sha, image_digest,
-    evidence=app_git.overlay_evidence_fingerprint(repo),
+    current_sha, target_sha, image_digest, evidence=evidence,
   ):
     raise PlatformUpdateError("update_plan_invalid")
 
+  require_update_branch(repo)
   local = _local_branch(repo)
   if _rev(repo, local) != current_sha:
     raise PlatformUpdateError("update_plan_stale")
@@ -830,6 +897,7 @@ def _validate_update_plan(
     pending["target_sha"] != target_sha or pending["stage"] == "settling"
   ):
     raise PlatformUpdateError("finish_update_first")
+  return evidence
 
 
 def _scrubbed_git_env(repo: Path) -> dict:
@@ -843,6 +911,7 @@ def _git(
   repo: Path = PLATFORM_REPO,
   check: bool = True,
   timeout: int = _GIT_TIMEOUT,
+  stdin: str | None = None,
 ) -> subprocess.CompletedProcess:
   """Run ``git -C repo <args>`` in text mode under the scrubbed, ceiling-pinned
   env. ``check=False`` lets callers read a non-zero return (a merge-base miss, a
@@ -850,7 +919,7 @@ def _git(
   return subprocess.run(
     ["git", "-C", str(repo), *args],
     capture_output=True, text=True, timeout=timeout, check=check,
-    env=_scrubbed_git_env(repo),
+    env=_scrubbed_git_env(repo), input=stdin,
   )
 
 
@@ -902,6 +971,72 @@ def _head_detached(repo: Path = PLATFORM_REPO) -> bool:
     "rev-parse", "--abbrev-ref", "HEAD", repo=repo, check=False,
   ).stdout.strip()
   return name == "HEAD"
+
+
+# What the owner reads wherever an update refuses because of the served
+# checkout: Settings' review and Apply, Finish, and the rebuild confirmation.
+SOURCE_OFF_MAIN_MESSAGE = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "can't install safely. Ask an agent in chat to switch it back to main "
+  "(your work on that branch is kept), then review the update again."
+)
+# A detached served checkout needs no switch: the updater reattaches it to main
+# and keeps its commits. Switching it by hand would leave them on no branch.
+MAIN_HELD_ELSEWHERE_MESSAGE = (
+  "Möbius's own source can't return to its main branch because another "
+  "working copy has main open, so this update can't install safely. Ask an "
+  "agent in chat to free main in that other copy without discarding its "
+  "changes, then review the update again. Leave Möbius's own source as it "
+  "is: the update moves it back to main and keeps its work."
+)
+SOURCE_REFUSAL_MESSAGES = {
+  "platform_source_off_main": SOURCE_OFF_MAIN_MESSAGE,
+  "platform_main_held_elsewhere": MAIN_HELD_ELSEWHERE_MESSAGE,
+}
+
+
+def require_update_branch(repo: Path = PLATFORM_REPO) -> None:
+  """Refuse to start an update while another branch is checked out.
+
+  The served source has one writable branch, ``LOCAL_BRANCH``. The swap that
+  installs a prepared update carries working edits through
+  ``app_git.commit_local``, which refuses any other branch, and for an image
+  update that swap runs only after the container was replaced: every boot of
+  the new image then refuses until someone checks the branch out again. Refuse
+  while nothing has changed instead. A detached HEAD at a commit is accepted
+  because the updater reattaches it to ``LOCAL_BRANCH`` itself
+  (``_reattach_detached_head``), unless another worktree has that branch
+  checked out: Git then refuses the reattachment, and the refusal has its own
+  code because the remedy is to free that branch, not to switch the served
+  checkout (which would strand its detached commits). The attached branch is read
+  with ``symbolic-ref``: an unborn (orphan) branch is attached too, although
+  ``rev-parse --abbrev-ref`` prints ``HEAD`` for it as for a detached one.
+  """
+  proc = _git("symbolic-ref", "-q", "HEAD", repo=repo, check=False)
+  if proc.returncode == 0:
+    if proc.stdout.strip() == f"refs/heads/{LOCAL_BRANCH}":
+      return
+  elif proc.returncode == 1 and _rev(repo, "HEAD"):
+    if not _branch_held_by_a_worktree(repo, LOCAL_BRANCH):
+      return  # detached at a commit that can be reattached
+    raise PlatformUpdateError("platform_main_held_elsewhere")
+  raise PlatformUpdateError("platform_source_off_main")
+
+
+def _branch_held_by_a_worktree(repo: Path, branch: str) -> bool:
+  """Whether a worktree of ``repo`` has ``branch`` checked out, which makes Git
+  refuse to check it out anywhere else. A worktree whose folder is gone holds
+  it too until it is pruned. An unreadable list counts as held. The list is
+  read as NUL-separated bytes: worktree paths are raw filesystem bytes, which
+  need not decode as text."""
+  proc = subprocess.run(
+    ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"],
+    capture_output=True, check=False, timeout=_GIT_TIMEOUT,
+    env=_scrubbed_git_env(repo),
+  )
+  return proc.returncode != 0 or (
+    b"branch refs/heads/" + os.fsencode(branch) in proc.stdout.split(b"\0")
+  )
 
 
 def _reattach_detached_head(repo: Path, local: str) -> None:
@@ -973,6 +1108,17 @@ def _is_ancestor(
     elif boundary is not None:
       _ancestry_cache[negative_key] = False
   return code == 0
+
+
+def release_contains(ancestor: str | None, descendant: str | None, repo: Path = PLATFORM_REPO) -> bool:
+  """Whether the ``descendant`` release carries ``ancestor`` (equal counts).
+
+  False when either is unknown or a commit is not in this clone, so a caller
+  never treats an unproven release as installed.
+  """
+  if not ancestor or not descendant:
+    return False
+  return ancestor == descendant or _is_ancestor(repo, ancestor, descendant)
 
 
 def _unmerged_paths(repo: Path = PLATFORM_REPO) -> list[str]:
@@ -1126,17 +1272,18 @@ def boot_guard_clean_served_tree(repo: Path = PLATFORM_REPO) -> str:
   return summary
 
 
-def _fetch(
-  repo: Path = PLATFORM_REPO, *, refspec: str | None = None,
-) -> bool:
-  """Bounded ``git fetch`` of main; False (offline, unreachable, or hung) is
-  non-fatal — the caller keeps serving the current clone. An explicit refspec
-  refreshes main even on a clone with stale local fetch settings."""
+def _fetch(repo: Path = PLATFORM_REPO, *refspecs: str) -> bool:
+  """Bounded ``git fetch`` from origin; False (offline, unreachable, or hung) is
+  non-fatal — the caller keeps serving the current clone. Explicit refspecs
+  refresh exactly those refs even on a clone with stale local fetch settings.
+  The refs move together or not at all: a failed update of one (a locked ref)
+  must not leave ``origin/main`` and the Stable refs from different moments,
+  for status and review to read as one official history."""
   try:
-    args = ["fetch", "--no-tags", "origin"]
-    if refspec is not None:
-      args.append(refspec)
-    proc = _git(*args, repo=repo, check=False, timeout=_FETCH_TIMEOUT)
+    proc = _git(
+      "fetch", "--atomic", "--no-tags", "origin", *refspecs,
+      repo=repo, check=False, timeout=_FETCH_TIMEOUT,
+    )
     return proc.returncode == 0
   except (subprocess.TimeoutExpired, OSError):
     return False
@@ -1671,8 +1818,8 @@ def recorded_upstream_sha(repo: Path = PLATFORM_REPO) -> str | None:
   return _rev(repo, UPSTREAM_BRANCH) or None
 
 
-def _latest_known_release(repo: Path) -> str | None:
-  """The newest release this clone knows: ``origin/main`` unless it lags.
+def _latest_main_release(repo: Path) -> str | None:
+  """The newest release of main this clone knows: ``origin/main`` unless it lags.
 
   A reviewed Apply can install an exact target fetched outside the tracking
   ref, leaving ``origin/main`` behind the installed ``upstream`` marker until
@@ -1686,6 +1833,280 @@ def _latest_known_release(repo: Path) -> str | None:
     return installed
   # A missing tracking ref stays unavailable, never "up to date".
   return remote
+
+
+def followed_channel() -> str | None:
+  """The channel whose releases this instance follows; None when the saved
+  choice cannot be read.
+
+  A hosted instance takes its release from the account service, which serves
+  main, whatever a record it carries says.
+  """
+  if platform_activation.deployment_kind() == "railway":
+    return platform_channel.MAIN
+  return platform_channel.read_channel()
+
+
+class FollowedRelease(NamedTuple):
+  """The release this instance follows, as of the last check."""
+
+  # The commit the checkout is compared with. None: this clone knows none.
+  sha: str | None
+  # Why no release is offered: the choice cannot be read
+  # (``channel_record_unreadable``) or, on Stable, ``_stable_wait_reason``.
+  # ``sha`` is then the installed release, so nothing is available and
+  # nothing fails.
+  waiting: str | None = None
+  # On Stable, the digest of the image the release proved; Review, the plan and
+  # the replacement request carry it, so the install is that image and not
+  # whatever its commit tag names later. None on Main and while waiting.
+  image_digest: str | None = None
+
+
+def _followed_release(repo: Path) -> FollowedRelease:
+  """The one answer to "which release does this instance follow". Fetch-free.
+
+  Main follows the newest release of main. Stable follows the newest finished
+  release the last check proved, and only forward: while that release is
+  missing, not on stable or does not carry what is installed, the instance
+  waits on the release it has. It never moves to an older or unrelated one.
+  An unreadable choice waits too, on either channel's releases.
+  """
+  main = _latest_main_release(repo)
+  channel = followed_channel()
+  if channel == platform_channel.MAIN:
+    return FollowedRelease(main)
+  installed = _official_source_within(repo, main)
+  if channel is None:
+    return FollowedRelease(installed, "channel_record_unreadable")
+  release = _rev(repo, _STABLE_RELEASE_REF) or None
+  digest = _stable_release_image_digest(repo)
+  waiting = _stable_wait_reason(repo, release, installed, digest)
+  if waiting:
+    return FollowedRelease(installed, waiting)
+  return FollowedRelease(release, None, digest)
+
+
+class ReleaseBaseline(NamedTuple):
+  """What this instance follows and the official code it runs, for Settings."""
+
+  channel: str | None
+  # ``FollowedRelease.waiting``: why the channel offers nothing now.
+  waiting: str | None
+  # The release the channel follows; None when this clone knows none.
+  followed_sha: str | None
+  # The newest official commit the checkout contains, and its commit time.
+  # Local changes are measured from it, so an update that is only available
+  # never counts as one.
+  installed_sha: str | None
+  installed_committed_at: str | None
+  # The newest finished Stable release the last check proved, and its name.
+  stable_sha: str | None
+  stable_version: str | None
+
+
+def release_baseline(repo: Path = PLATFORM_REPO) -> ReleaseBaseline:
+  """The followed release and the installed official commit. Fetch-free."""
+  with _status_ref_reads():
+    followed = _followed_release(repo)
+    installed = _official_source_within(repo, followed.sha)
+    return ReleaseBaseline(
+      channel=followed_channel(),
+      waiting=followed.waiting,
+      followed_sha=followed.sha,
+      installed_sha=installed,
+      installed_committed_at=_commit_timestamp(repo, installed),
+      stable_sha=_rev(repo, _STABLE_RELEASE_REF) or None,
+      stable_version=_stable_release_version(repo),
+    )
+
+
+def release_image_digest(target_sha: str, repo: Path = PLATFORM_REPO) -> str | None:
+  """The proven image digest the followed Stable release carries, when
+  ``target_sha`` is that release; None on Main and for any other target.
+
+  The one answer Review, Apply and the replacement request share, so a plan
+  that names the followed release must name its image too.
+  """
+  if followed_channel() != platform_channel.STABLE:
+    return None
+  followed = _followed_release(repo)
+  return followed.image_digest if followed.sha == target_sha else None
+
+
+def _stable_wait_reason(
+  repo: Path, release: str | None, installed: str | None, image_digest: str | None,
+) -> str | None:
+  """Why the newest finished Stable release is not offered; None when it is.
+
+  A shallow clone can only add a wait here, never an offer: each test passes
+  on a path Git found, and missing history only hides paths.
+  """
+  if not release:
+    return "no_finished_release"
+  # A release is installed as the image it proved; one whose image is not
+  # recorded has nothing safe to install.
+  if not image_digest:
+    return "release_image_unknown"
+  if not _on_first_parent_chain(repo, release, _rev(repo, _STABLE_BRANCH_REF)):
+    return "release_not_on_stable"
+  # A release that lacks installed official code would pair this source with
+  # an older image: wait for the release that carries it.
+  if not (installed and _is_ancestor(repo, installed, release)):
+    return "installed_not_in_release"
+  return None
+
+
+# Commit ids name their whole history, so a "yes" never changes. A "no" can,
+# once a shallow clone is deepened, and is asked again.
+_first_parent_members: set[tuple[str, str, str]] = set()
+
+
+def _on_first_parent_chain(repo: Path, commit: str, tip: str) -> bool:
+  """Whether ``commit`` was merged into the branch now at ``tip`` as its own
+  commit. A commit a merge only brought along (the main commit a Stable
+  release ships) is in the branch's history but was never the branch itself.
+  ``scripts/stable-release.py`` (``require_on_stable``) releases by this rule."""
+  if not tip:
+    return False
+  key = (str(repo), commit, tip)
+  if key in _first_parent_members:
+    return True
+  chain = _git(
+    "rev-list", "--first-parent", tip, repo=repo, check=False,
+  ).stdout.split()
+  if commit not in chain:
+    return False
+  if len(_first_parent_members) >= _ANCESTRY_CACHE_LIMIT:
+    _first_parent_members.clear()
+  _first_parent_members.add(key)
+  return True
+
+
+def _stable_release_version(repo: Path) -> str | None:
+  """The version name of the release ``_STABLE_RELEASE_REF`` points at."""
+  release = _rev(repo, _STABLE_RELEASE_REF)
+  if not release:
+    return None
+  names = _git(
+    "for-each-ref", "--points-at", release, "--format=%(refname)",
+    _STABLE_VERSION_PREFIX, repo=repo, check=False,
+  ).stdout.split()
+  return names[0].removeprefix(_STABLE_VERSION_PREFIX) if len(names) == 1 else None
+
+
+def _stable_release_image_digest(repo: Path) -> str | None:
+  """The image digest recorded for the release ``_STABLE_RELEASE_REF`` points at."""
+  release = _rev(repo, _STABLE_RELEASE_REF)
+  if not release:
+    return None
+  names = _git(
+    "for-each-ref", "--points-at", release, "--format=%(refname)",
+    _STABLE_IMAGE_PREFIX, repo=repo, check=False,
+  ).stdout.split()
+  if len(names) != 1:
+    return None
+  return "sha256:" + names[0].removeprefix(_STABLE_IMAGE_PREFIX)
+
+
+def _newest_stable_release(repo: Path) -> platform_channel.FinishedRelease | None:
+  """The newest finished Stable release origin can deliver, or None. Moves no ref.
+
+  A tag exists before its release is finished, so the published release file
+  names the release (``platform_channel.latest_finished_release``) and origin
+  proves it: it must have a ``stable`` branch and tag that version on the
+  commit the file records. An origin that lacks either (a mirror that has not
+  caught up, a fork without releases) or tags another commit has no release
+  to follow yet. That is an answer, unlike a lookup or origin that cannot be
+  reached, which fails the check as an unreachable ``main`` does.
+  """
+  try:
+    release = platform_channel.latest_finished_release()
+  except platform_channel.ReleaseLookupError as exc:
+    raise PlatformUpdateError("platform_fetch_failed") from exc
+  if release is None:
+    return None
+  tag = f"refs/tags/{release.version}"
+  try:
+    # The second pattern lists an annotated tag's commit.
+    listing = _git(
+      "ls-remote", "origin", _STABLE_BRANCH_HEAD, tag, f"{tag}^{{}}",
+      repo=repo, check=False, timeout=_FETCH_TIMEOUT,
+    )
+  except (subprocess.TimeoutExpired, OSError) as exc:
+    raise PlatformUpdateError("platform_fetch_failed") from exc
+  if listing.returncode != 0:
+    raise PlatformUpdateError("platform_fetch_failed")
+  refs: dict[str, str] = {}
+  for line in listing.stdout.splitlines():
+    commit, _, ref = line.partition("\t")
+    refs[ref] = commit
+  tagged = refs.get(f"{tag}^{{}}") or refs.get(tag)
+  if _STABLE_BRANCH_HEAD in refs and tagged == release.commit:
+    return release
+  log.warning(
+    "platform: origin cannot deliver release %s (stable branch: %s, tag names %s, "
+    "release file records %s)",
+    release.version, "present" if _STABLE_BRANCH_HEAD in refs else "missing",
+    tagged or "nothing", release.commit,
+  )
+  return None
+
+
+def _stable_release_refspecs(release: platform_channel.FinishedRelease) -> list[str]:
+  return [
+    _STABLE_FETCH_REFSPEC,
+    f"+refs/tags/{release.version}:{_STABLE_VERSION_PREFIX}{release.version}",
+  ]
+
+
+def _record_stable_release(
+  repo: Path, release: platform_channel.FinishedRelease | None,
+) -> None:
+  """Point the clone at the newest finished release a check proved, or at none.
+
+  ``release`` was fetched with ``_stable_release_refspecs``. The fetched tag
+  must still name the commit the release file records, or the release is
+  forgotten like one that was never published. Whether the commit is on
+  ``stable`` and carries what is installed is judged on every read
+  (``_stable_wait_reason``), so status needs no network.
+
+  The release, its image digest and its version name are one decision, made in
+  one Git ref transaction: every ref changes or none does. A ref that cannot be
+  locked (the release ref, or a leftover name) fails the check
+  (``release_record_failed``) with the earlier release, digest and version
+  exactly as they were, still usable together.
+  """
+  named = f"{_STABLE_VERSION_PREFIX}{release.version}" if release else None
+  if named and _rev(repo, named) != release.commit:
+    log.warning("platform: release %s moved while it was fetched", release.version)
+    named = None
+  image = (
+    f"{_STABLE_IMAGE_PREFIX}{release.image_digest.removeprefix('sha256:')}"
+    if named else None
+  )
+  commands = []
+  if named:
+    commands += [
+      f"update {_STABLE_RELEASE_REF} {release.commit}", f"update {image} {release.commit}",
+    ]
+  elif _rev(repo, _STABLE_RELEASE_REF):
+    commands.append(f"delete {_STABLE_RELEASE_REF}")
+  held = _git(
+    "for-each-ref", "--format=%(refname)",
+    _STABLE_VERSION_PREFIX, _STABLE_IMAGE_PREFIX, repo=repo,
+  ).stdout.split()
+  commands += [f"delete {ref}" for ref in held if ref not in (named, image)]
+  if not commands:
+    return
+  try:
+    _git(
+      "update-ref", "--stdin",
+      stdin="start\n" + "".join(f"{line}\n" for line in commands) + "prepare\ncommit\n",
+      repo=repo,
+    )
+  except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+    raise PlatformUpdateError("release_record_failed") from exc
 
 
 def _update_source_tip(repo: Path) -> str:
@@ -1709,7 +2130,7 @@ def applied_release_sha(repo: Path = PLATFORM_REPO) -> str:
   """
   with _reconcile_flock():
     current = _update_source_tip(repo)
-    for candidate in (_latest_known_release(repo), recorded_upstream_sha(repo)):
+    for candidate in (_followed_release(repo).sha, recorded_upstream_sha(repo)):
       if candidate and _is_ancestor(repo, candidate, current):
         # Source that already holds newer official commits (merged outside an
         # update) needs a newer image than this release's; Finish cannot name
@@ -1722,7 +2143,12 @@ def applied_release_sha(repo: Path = PLATFORM_REPO) -> str:
 
 
 def _contained_official_source(repo: Path) -> str | None:
-  """The newest official commit the checkout contains, or None.
+  """The newest official commit the checkout contains, or None."""
+  return _official_source_within(repo, _followed_release(repo).sha)
+
+
+def _official_source_within(repo: Path, known: str | None) -> str | None:
+  """The newest commit of ``known``'s history the checkout contains, or None.
 
   Official history is what the newest known release descends from; its merge
   base with the checkout is the latest official source the checkout holds,
@@ -1733,7 +2159,6 @@ def _contained_official_source(repo: Path) -> str | None:
   head = _rev(repo, "HEAD")
   if not head:
     return None
-  known = _latest_known_release(repo)
   base = _git(
     "merge-base", head, known, repo=repo, check=False,
   ).stdout.strip() if known else ""
@@ -3045,6 +3470,7 @@ def _reconcile_pass(
   *,
   target_ref: str,
   fetch_remote: bool,
+  deepen: bool,
   progress: Callable[[PlatformUpdatePhase], None] | None,
 ) -> ReconcileResult:
   """One reconcile pass; see :func:`reconcile_clone` for the contract."""
@@ -3131,8 +3557,9 @@ def _reconcile_pass(
     # chain, so Git can prove the overwhelmingly common fast-forward directly.
     # Only a shallow clone whose ancestry is still ambiguous needs the expensive
     # full-history fallback before we choose between fast-forward and merge.
+    # ``_pass_would_deepen`` answers this same question before the carry.
     fast_forward = bool(pre) and _is_ancestor(repo, pre, target)
-    if _is_shallow(repo) and not fast_forward:
+    if deepen and _is_shallow(repo) and not fast_forward:
       if progress:
         progress(PlatformUpdatePhase.FETCHING)
       _fetch_unshallow(repo)
@@ -3344,13 +3771,17 @@ def reconcile_clone(
   *,
   target_ref: str = DEFAULT_TARGET_REF,
   fetch_remote: bool = True,
+  deepen: bool = True,
   progress: Callable[[PlatformUpdatePhase], None] | None = None,
 ) -> ReconcileResult:
   """Reconcile the served clone onto ``target_ref``, safely.
 
   Explicit updates only; startup never calls this source-changing path.
   Owner Apply passes a full reviewed oid with ``fetch_remote=False`` so it does
-  not repeat network work or change the selected release. A success that
+  not repeat network work or change the selected release, and
+  ``deepen=False``: it deepened a shallow clone before its final validation
+  (``_deepen_before_reviewed_pass``), so the pass fetches nothing after the
+  plan was validated. A success that
   changes backend code still needs a restart. Never raises for an operational
   failure (offline, conflict, import-broken) — it returns a
   :class:`ReconcileResult` describing the outcome and normally leaves
@@ -3359,7 +3790,7 @@ def reconcile_clone(
   it must not be imported as a settled source.
   """
   result = _reconcile_pass(
-    repo, target_ref=target_ref, fetch_remote=fetch_remote,
+    repo, target_ref=target_ref, fetch_remote=fetch_remote, deepen=deepen,
     progress=progress,
   )
   if result.status == "skipped":
@@ -3553,6 +3984,7 @@ def _park_net_conflict(
     "mode": "net", "worktree": str(worktree), "served": carried.served,
     "pre": carried.pre, "target": target, "paths": paths,
     "stage": stage, "base": base, "right": right, "parked_at": _parked_at(target),
+    **_recorded_merge(repo, source, right, base),
     **_conflict_units(repo, carried.served, target, paths, reconciliation),
   }
   if stage == "committed" and source != carried.served:
@@ -3567,6 +3999,32 @@ def _park_net_conflict(
       repo, base, right, local=source, conflict_paths=paths,
     ),
   )
+
+
+def _recorded_merge(
+  repo: Path, left: str, right: str, base: str | None,
+) -> dict:
+  """What Git's own merge of the parked inputs gave, for the resolver.
+
+  ``merged`` is the tree, markers included; ``merged_conflicts`` names every
+  path Git reports as conflicted. The candidate marks only some of them: a
+  rename plus an edit of a binary is marked under the old name while Git
+  conflicts at the new one, with one side's bytes and no markers.
+
+  The resolver lists what its staged answer changes beyond this tree rather
+  than re-reading both sides' whole diffs: Git already merged the rest, so
+  only the marked files, and anything the answer touched besides them, show.
+  The tree is one no commit holds, so it is kept reachable like the parked
+  incoming side.
+  """
+  try:
+    merged = app_git.merge_refs(repo, left, right, merge_base=base)
+  except RuntimeError:
+    log.warning("platform: could not record Git's merge for the resolver", exc_info=True)
+    return {"merged": None}
+  tree = merged.merged_tree_oid or merged.conflict_tree_oid
+  _git("update-ref", _CONFLICT_MERGED_REF, tree, repo=repo)
+  return {"merged": tree, "merged_conflicts": merged.conflict_paths}
 
 
 def _conflict_units(
@@ -3638,7 +4096,9 @@ def _park_for_repair(
   parked = {
     "mode": "net", "worktree": str(worktree), "served": source, "pre": source,
     "target": target, "paths": paths, "stage": "committed", "base": base,
-    "right": target, "image_digest": image_digest, "parked_at": _parked_at(target),
+    # The candidate ran Git's ordinary merge above, so its own merge base.
+    "right": target, **_recorded_merge(repo, left, target, None),
+    "image_digest": image_digest, "parked_at": _parked_at(target),
     **({"left": left} if left != source else {}),
   }
   _write_conflict_flag(target, paths, overlay=parked)
@@ -4008,6 +4468,18 @@ def _finish_swap(repo: Path, record: PreparedUpdate) -> None:
   _record_update_activation(repo, record["prepared"], record["target"])
 
 
+def restart_swaps_prepared_update() -> bool:
+  """Whether the next restart installs a prepared update: one that needs no new
+  image is swapped in at shutdown (``swap_in_prepared_update``), and one whose
+  image is already running by that image's boot
+  (``settle_prepared_update_for_this_image``)."""
+  record = read_prepared_update()
+  return bool(
+    record is not None and record["state"] == "prepared"
+    and (not record["requires_image"] or frozen_image_sha() == record["target"])
+  )
+
+
 def swap_in_prepared_update(
   *, cutover: bool, repo: Path = PLATFORM_REPO,
 ) -> bool:
@@ -4060,7 +4532,10 @@ def _retire_swap(repo: Path, record: PreparedUpdate) -> None:
 
 
 def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
-  """Archive only after the exact update is confirmed; retain on DB failure."""
+  """Archive only after the exact update is confirmed; retain on DB failure.
+
+  The caller holds the reconcile lock, which every binding writer also holds.
+  """
   try:
     binding = json.loads(_completed_resolver_path(repo).read_text(encoding="utf-8"))
   except (OSError, ValueError):
@@ -4085,6 +4560,27 @@ def _archive_confirmed_update_resolver(repo: Path, target: str) -> None:
     log.warning("platform: confirmed update resolver could not be archived", exc_info=True)
     return
   _completed_resolver_path(repo).unlink(missing_ok=True)
+
+
+def _archive_observed_update_resolver(repo: Path, target: str) -> None:
+  """File the resolver from a status read, under the reconcile lock.
+
+  Status is the only reader that sees host certification clear the last
+  activation step, so no later completion path would file the chat. Without
+  the lock, a reconcile could write the next resolver's binding between this
+  read and the unlink, and the new binding would be lost. Never wait: while
+  another reconcile holds the lock, a later status read files the chat.
+  """
+  if not _completed_resolver_path(repo).exists():
+    return
+  try:
+    with _reconcile_flock(blocking=False):
+      _archive_confirmed_update_resolver(repo, target)
+  except PlatformUpdateError:
+    pass  # A live reconcile holds the lock.
+  except OSError:
+    # Filing is best effort here; a status read must not fail because of it.
+    log.warning("platform: resolver filing could not take the reconcile lock", exc_info=True)
 
 
 def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
@@ -4114,6 +4610,9 @@ def cancel_unfinished_update(repo: Path = PLATFORM_REPO) -> None:
 def bind_update_operation(
   target_sha: str, operation: dict, repo: Path = PLATFORM_REPO,
   *, replacing: dict | None = None,
+  require_followed_release: bool = False,
+  image_digest: str | None = None,
+  publish: Callable[[], None] | None = None,
 ) -> None:
   """Bind the container replacement that is to confirm a prepared update.
 
@@ -4123,6 +4622,16 @@ def bind_update_operation(
   operation, or bound to ``replacing``, a binding the caller observed after
   the controller proved no replacement was running. A concurrent Finish that
   bound first therefore wins, and the other is refused before it publishes.
+
+  This is the admission of a host replacement, one step under the reconcile
+  lock that a Check also holds. ``require_followed_release`` admits only a
+  record that is still the release this instance follows, and only as the one
+  image that ``publish`` will send: ``image_digest`` (None on Main) must be the
+  digest the record was prepared for and the digest the followed release proves
+  now. A Check that withdrew or replaced the release before this lock was
+  taken, or a preparation made again since the caller read its digest, refuses
+  it, and no Check can run until ``publish`` (the request to the host) has been
+  made. If ``publish`` fails, the record is left as it was.
   """
   bound = _valid_operation(operation)
   if bound is None:
@@ -4136,7 +4645,24 @@ def bind_update_operation(
       raise PlatformUpdateError("update_plan_stale")
     if record["operation"] not in (None, bound, _valid_operation(replacing)):
       raise PlatformUpdateError("update_operation_bound")
+    # The swap this replacement leads to needs main; a work branch checked
+    # out since the update was prepared would refuse it on every boot.
+    require_update_branch(repo)
+    if require_followed_release:
+      channel = followed_channel()
+      proven = release_image_digest(target_sha, repo)
+      if (
+        channel is None or not proven == record["image_digest"] == image_digest
+        or (channel == platform_channel.STABLE and proven is None)
+      ):
+        raise PlatformUpdateError("update_plan_stale")
     _write_prepared_update(PreparedUpdate(**{**record, "operation": bound}))
+    if publish is not None:
+      try:
+        publish()
+      except BaseException:
+        _write_prepared_update(record)
+        raise
 
 
 def late_edits_pending() -> bool:
@@ -4258,6 +4784,7 @@ def settle_prepared_update_for_this_image(repo: Path = PLATFORM_REPO) -> str:
   image = frozen_image_sha()
   with _reconcile_flock():
     recovery = boot_guard_clean_served_tree(repo)
+    _release_work_branch_hold()
     outcome = _settle_update_record(repo, image)
     if recovery == "boot_guard[reverted]" and outcome == "waiting":
       outcome = "reverted"
@@ -4287,6 +4814,8 @@ def _settle_update_record(repo: Path, image: str | None) -> str:
   on_image = not record["requires_image"] or image == record["target"]
   if record["state"] == "prepared":
     if record["requires_image"] and on_image:
+      if _work_branch_holds_the_swap(repo, record):
+        return "waiting"
       return activate_prepared_update_for_this_image(repo, record)
     return "waiting"
   if not on_image:
@@ -4449,8 +4978,8 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     clone, and a container-only upgrade fetches nothing), so the image's
     build-recorded lineage (``image_lineage``) also proves the recorded
     release's own declarations are not newer;
-  - declared in the official history (``origin/main``) but never in the
-    image's: a newer official release (``newer``);
+  - declared in the official history (``app_git.official_history``) but never
+    in the image's: a newer official release (``newer``);
   - declared in neither: a local package declaration.
 
   Official history is the proof, not the recorded release marker, which older
@@ -4463,7 +4992,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     return []
   # Absence from history proves nothing in a shallow clone (images seed one),
   # so only a complete clone may call an input local by its absence.
-  official = "" if _is_shallow(repo) else _rev(repo, "refs/remotes/origin/main")
+  official = [] if _is_shallow(repo) else app_git.official_history(repo)
   release = recorded_upstream_sha(repo)
   release_in_image = bool(release) and release in image_lineage()
   unmet = []
@@ -4476,7 +5005,7 @@ def _unmet_python_inputs(repo: Path, image: str | None) -> list[tuple[str, bytes
     if release_in_image and _git_blob(repo, release, path) == served:
       continue
     if official:
-      newer = _declared_in_history(repo, official, path, served)
+      newer = any(_declared_in_history(repo, tip, path, served) for tip in official)
     else:
       newer = bool(release) and _git_blob(repo, release, path) == served
     unmet.append((path, served, newer))
@@ -4508,8 +5037,8 @@ def python_package_gap(
         name=name, declared=spec, installed=installed, kind=kind,
         origin="official_newer" if is_newer else "local",
       )
-  official = _rev(repo, "refs/remotes/origin/main")
-  excluded = ["--not", official] if official else []
+  official = app_git.official_history(repo)
+  excluded = ["--not", *official] if official else []
   local_commit = None
   if local:
     local_commit = _git(
@@ -4518,8 +5047,11 @@ def python_package_gap(
     ).stdout.strip() or None
   if newer:
     path, served = newer[0]
-    declared_by = _commit_declaring(repo, official or "HEAD", path, served)
-    release = _latest_known_release(repo)
+    declared_by = next((
+      commit for tip in official or ["HEAD"]
+      if (commit := _commit_declaring(repo, tip, path, served))
+    ), None)
+    release = _followed_release(repo).sha
     if not (release and all(_git_blob(repo, release, p) == b for p, b in newer)):
       release = declared_by
     fix: dict[str, str | None] = {"action": "replace_container", "target_sha": release}
@@ -4621,7 +5153,10 @@ def restart_blocker(repo: Path = PLATFORM_REPO) -> PackageGap | None:
   )
   key = (
     str(repo), frozen_image_sha(), image_boot_checks_packages(), inputs,
-    _rev(repo, "refs/remotes/origin/main"), recorded_upstream_sha(repo),
+    *(_rev(repo, ref) for ref in app_git.OFFICIAL_HISTORY_REFS),
+    recorded_upstream_sha(repo),
+    # The gap names the followed release as its container target.
+    _followed_release(repo).sha,
     _installed_distributions_stamp(),
   )
   with _RESTART_BLOCKER_LOCK:
@@ -4705,6 +5240,76 @@ def _refresh_trusted_hooks(repo: Path) -> str | None:
   if error == "":
     return "refreshed"
   return f"error:{error}" if error else None
+
+
+# What the served source shows while a work branch holds an image update:
+# written as the rollback receipt, which every release's Settings and
+# scheduled runner already read.
+_HELD_FOR_WORK_BRANCH = (
+  "Möbius's own source is on a work branch instead of main, so this update "
+  "was not installed. Ask an agent in chat to switch it back to main (your "
+  "work on that branch is kept), then restart to finish it."
+)
+
+
+def _work_branch_holds_the_swap(repo: Path, record: PreparedUpdate) -> bool:
+  """Whether this boot must leave a prepared update for a later restart
+  because a work branch is checked out.
+
+  The swap needs ``LOCAL_BRANCH`` (``require_update_branch``). Restart
+  admission refuses while the branch is off it, but the branch can change
+  after admission: during the drain, or before a host-replaced container
+  boots. Refusing here would refuse every boot of this image, so the boot
+  serves the source as it is and the update stays prepared.
+
+  That source is the previous release, which cannot know why its update did
+  not install, and would offer restarting again and again. So the boot also
+  writes the rollback receipt, as a returned update does (``_settle_reverted``):
+  the previous release then shows the update as needing repair, hands the
+  instruction to Ask Möbius, and its scheduled runner reports it. The next
+  boot clears it (``_release_work_branch_hold``) unless the branch still holds
+  the update, and the swap clears it when it installs (``_finish_swap``).
+  """
+  try:
+    require_update_branch(repo)
+  except PlatformUpdateError:
+    log.warning(
+      "platform boot: a work branch is checked out, so the prepared update "
+      "waits for a restart from %s", LOCAL_BRANCH,
+    )
+    try:
+      _write_rolled_back_flag(record["target"], _HELD_FOR_WORK_BRANCH)
+    except OSError:
+      # The receipt only explains the hold; the boot must not fail over it.
+      log.warning("platform boot: could not write the work-branch receipt", exc_info=True)
+    return True
+  return False
+
+
+# The receipt is a commit id, a newline and the sentence; anything larger is
+# not one this boot wrote.
+_HOLD_RECEIPT_LIMIT = 64 + 1 + len(_HELD_FOR_WORK_BRANCH.encode("utf-8"))
+
+
+def _release_work_branch_hold() -> None:
+  """Drop a receipt only ``_work_branch_holds_the_swap`` wrote; a returned
+  update's receipt stays until its own owner clears it.
+
+  Best effort and bounded: this only tidies a notice, and it runs on every
+  boot, so an unreadable, oversized or unknown receipt is left alone and no
+  read, decode or removal error may stop the boot."""
+  try:
+    if not ROLLED_BACK_FLAG.is_file():
+      return
+    with ROLLED_BACK_FLAG.open("rb") as receipt:
+      data = receipt.read(_HOLD_RECEIPT_LIMIT + 1)
+    if len(data) > _HOLD_RECEIPT_LIMIT:
+      return
+    _target, _, error = data.decode("utf-8").partition("\n")
+    if error.strip() == _HELD_FOR_WORK_BRANCH:
+      ROLLED_BACK_FLAG.unlink(missing_ok=True)
+  except (OSError, ValueError):
+    log.warning("platform boot: left the rollback receipt as it is", exc_info=True)
 
 
 def activate_prepared_update_for_this_image(
@@ -5497,6 +6102,68 @@ def _drop_parked_resolution(repo: Path) -> None:
     PREPARED_UPDATE_PATH.unlink(missing_ok=True)
 
 
+def _pass_would_deepen(repo: Path, served: str, target: str) -> bool:
+  """Whether a pass from ``served`` to ``target`` reaches its deepening fetch.
+
+  Answers ``_reconcile_pass``'s own question without writing anything: the
+  pass deepens a shallow clone unless it returns first (the release is already
+  contained, or a merge is parked) or fast-forwards a tip that carries no
+  working edits. The carry commits when ``git status`` lists something,
+  which is asked here read-only; an interrupted merge counts too, since the
+  pass aborts it and carries what is left. Never narrower than the pass: a
+  wrong yes only deepens early, and the one carry a clean status hides, a
+  tracked runtime file leaving the index, needs a local commit that tracks
+  it, which already keeps the tip from fast-forwarding.
+  """
+  if not _is_shallow(repo) or _is_ancestor(repo, target, served):
+    return False
+  if _parked_overlay_for(repo, served) is not None:
+    return False
+  carries = _reconcile_in_progress(repo) or app_git.worktree_dirty(repo)
+  return carries or not _is_ancestor(repo, served, target)
+
+
+def _deepen_before_stable_review(repo: Path, served: str) -> None:
+  """Complete a shallow clone's history before a Stable review binds to it.
+
+  A Stable check fetches ``stable``, so on this channel the clone's shallow
+  boundary is part of every plan's evidence, and image-seeded clones are
+  shallow: a review of one that Apply would deepen
+  (``_deepen_before_reviewed_pass``) would always be refused once as stale.
+  The review asks Apply's own question (``_pass_would_deepen``) and deepens
+  first, so the plan it shows is bound to the history Apply will see. A clean
+  fast-forward is still not deepened. A fetch that fails changes nothing; the
+  review then shows the history it has, and Apply tries again.
+  """
+  if followed_channel() != platform_channel.STABLE:
+    return
+  target = _followed_release(repo).sha
+  if target and _pass_would_deepen(repo, served, target):
+    _fetch_unshallow(repo)
+
+
+def _deepen_before_reviewed_pass(
+  repo: Path, served: str, target: str, evidence: str,
+  progress: Callable[[PlatformUpdatePhase], None] | None,
+) -> None:
+  """Do a reviewed pass's deepening before anything in the checkout moves.
+
+  The fetch follows the clone's own refspec, so it can bring in an official
+  branch the plan was not validated against, and deepening shows more of a
+  known one's history behind the same tip. Either changes ``evidence``: the
+  plan is then stale, and because the pass has not started, HEAD, the index,
+  working files, flags and recovery refs are as the owner left them. A fetch
+  that fails changes nothing, and the pass plans with the history it reviewed.
+  """
+  if not _pass_would_deepen(repo, served, target):
+    return
+  if progress:
+    progress(PlatformUpdatePhase.FETCHING)
+  _fetch_unshallow(repo)
+  if _plan_evidence(repo) != evidence:
+    raise PlatformUpdateError("update_plan_stale")
+
+
 def _reconcile_under_lock(
   repo: Path,
   *,
@@ -5511,15 +6178,18 @@ def _reconcile_under_lock(
   """Serialize source updates with startup recovery using RECONCILE_LOCK.
 
   Owner Apply additionally validates its immutable review plan under the same
-  lock. The lock covers source, dependency installation, the frontend build
-  and rollback; browser progress reads use the durable phase record.
+  lock and does all its fetching before the pass: deepening that changes the
+  evidence the plan was validated against refuses it as stale with the
+  checkout untouched. The lock covers source, dependency installation, the
+  frontend build and rollback; browser progress reads use the durable phase
+  record.
   """
   guard = contextlib.nullcontext() if lock_already_held else _reconcile_flock()
   with guard:
     if plan_id is not None:
       if current_sha is None:
         raise PlatformUpdateError("update_plan_invalid")
-      _validate_update_plan(
+      evidence = _validate_update_plan(
         repo,
         plan_id=plan_id,
         current_sha=current_sha,
@@ -5538,13 +6208,16 @@ def _reconcile_under_lock(
           impact["required_actions"]
         ):
           raise PlatformUpdateError("image_rebuild_required")
+      _deepen_before_reviewed_pass(repo, current_sha, target_ref, evidence, progress)
     result = reconcile_clone(
       repo,
       target_ref=target_ref,
       # A reviewed Apply already proved the immutable object exists. Fetching a
-      # moving remote again adds latency and changes no reviewed decision.
-      # Unreviewed operator calls refresh first; a shallow replay may deepen.
+      # moving remote again adds latency and changes no reviewed decision, and
+      # it deepened above. Unreviewed operator calls refresh first and deepen
+      # a shallow replay in the pass.
       fetch_remote=plan_id is None,
+      deepen=plan_id is None,
       progress=progress,
     )
     # `upstream` is moved only by a successful/contained reconcile to the
@@ -5703,6 +6376,51 @@ def unfinished_update(repo: Path = PLATFORM_REPO) -> UnfinishedUpdate | None:
       cancellable=False,
     )
   return None
+
+
+def _update_in_progress(repo: Path) -> bool:
+  """Whether an update has started and not finished: parked on a conflict,
+  prepared or settling, or a step a scheduled run still waits on."""
+  from app.platform_auto_update import read_state
+
+  return bool(
+    CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)
+    or unfinished_update(repo) or read_state().get("pending")
+  )
+
+
+def set_release_channel(channel: str, repo: Path = PLATFORM_REPO) -> None:
+  """Record the release channel the owner chose, and nothing else.
+
+  Nothing is fetched, installed or removed: the running code stays, and the
+  next check compares it with the new channel's release (forward only, see
+  ``_followed_release``). Refused while an update is in progress, which was
+  reviewed against the other channel's release, while the host helper holds a
+  container replacement (queued, running or needing recovery), and while the
+  updater is at work (a check, a review or an Apply holds its lock). A plan that was only
+  reviewed becomes stale instead (``_plan_evidence``).
+  """
+  # A hosted instance takes its release from the account service, which
+  # serves main only; recording Stable there would promise what it cannot do.
+  if (channel == platform_channel.STABLE
+      and platform_activation.deployment_kind() == "railway"):
+    raise PlatformUpdateError("stable_channel_not_hosted")
+  with contextlib.ExitStack() as held:
+    try:
+      # Held across the write, so no Apply can start between the two.
+      held.enter_context(_reconcile_flock(blocking=False))
+    except PlatformUpdateError as exc:
+      raise PlatformUpdateError("channel_switch_busy") from exc
+    if _update_in_progress(repo):
+      raise PlatformUpdateError("channel_switch_update_in_progress")
+    # A container-only replacement (``scripts/request-container-upgrade.py``)
+    # moves the container to a release of main and records no update here, so
+    # the host helper's own request and status are the only evidence of it.
+    from app import deployment_control  # it imports this module
+
+    if deployment_control.host_replacement_open():
+      raise PlatformUpdateError("channel_switch_replacement_in_progress")
+    platform_channel.write_channel(channel)
 
 
 _UPDATE_STALL_HOURS = 6.0
@@ -5981,8 +6699,8 @@ def park_update_for_agent(
 
 
 # Status is polled; the summary walks local history, so it is recomputed only
-# when the local tip, the installed release, the checked target, or a
-# disposition note or merged-contribution witness moves.
+# when the local tip, the installed release, the checked target, or the
+# evidence a reviewed plan is bound to (``_plan_evidence``) moves.
 _overlay_summary_cache: dict[tuple, dict | None] = {}
 _OVERLAY_SUMMARY_MISS = object()
 _LARGE_OVERLAY_FILES = 100
@@ -6006,9 +6724,7 @@ def local_overlay_summary(
   release = recorded_upstream_sha(repo)
   if not local or not release:
     return None
-  key = (
-    str(repo), local, release, target, app_git.overlay_evidence_fingerprint(repo),
-  )
+  key = (str(repo), local, release, target, _plan_evidence(repo))
   # Another status poll may clear the cache between a check and a read.
   cached = _overlay_summary_cache.get(key, _OVERLAY_SUMMARY_MISS)
   if cached is not _OVERLAY_SUMMARY_MISS:
@@ -6081,7 +6797,8 @@ def platform_status(
   """Compute update availability on demand (no daemon, no polling, no fetch).
 
   Availability is an EXACT ancestry check against the selected release. Generic
-  self-hosted callers use ``origin/main``; managed deployments pass the exact
+  self-hosted callers use the release their channel follows
+  (``_followed_release``; ``origin/main`` on Main); managed deployments pass the exact
   GHCR release SHA so Settings never advertises a Git commit that has no
   deployable image. Conflict and rolled-back states take precedence over a bare
   "available". Nothing here is remembered between reads except facts fixed by
@@ -6091,6 +6808,19 @@ def platform_status(
   """
   with _status_ref_reads():
     return _read_platform_status(repo, target_sha=target_sha)
+
+
+def _release_can_install(repo: Path, followed: FollowedRelease, target: str | None) -> bool:
+  """Whether the followed release can still install a rolled-back ``target``.
+
+  A waiting channel offers nothing. An unrecorded target is judged by the
+  channel alone; a recorded one must be carried by the followed release.
+  """
+  if followed.waiting or not followed.sha:
+    return False
+  if not target or not _rev(repo, target):
+    return True
+  return _is_ancestor(repo, target, followed.sha)
 
 
 def _read_platform_status(
@@ -6107,6 +6837,8 @@ def _read_platform_status(
   conflict = CONFLICT_FLAG.exists() or _reconcile_in_progress(repo)
   rolled_back = ROLLED_BACK_FLAG.exists()
   rollback = _read_rolled_back_flag() if rolled_back else None
+  # A managed deployment names its exact release; no channel is consulted.
+  followed = None if target_sha else _followed_release(repo)
   # A rollback flag is stale once its recorded target is already contained in
   # local main: the failed release (or an equivalent) has since landed, so there
   # is nothing left to repair. Mirror _reconcile_pass and stop projecting "needs
@@ -6114,6 +6846,13 @@ def _read_platform_status(
   # clears. This projection is read-only; check_for_updates removes the file
   # under the reconcile lock.
   if rollback and rollback.get("target") and _is_ancestor(repo, rollback["target"], local):
+    rolled_back = False
+    rollback = None
+  # Nor is a rollback repairable when the release this instance follows now
+  # cannot install its target: after a switch to a channel with no finished
+  # release, or whose release does not carry the failed one, "needs repair"
+  # would offer what Review cannot deliver. The flag stays as history.
+  if rollback and followed and not _release_can_install(repo, followed, rollback.get("target")):
     rolled_back = False
     rollback = None
   activation = _platform_activation_impact(repo, read_host=True)
@@ -6125,9 +6864,17 @@ def _read_platform_status(
   image_build_applied = serves_image_release(
     repo, served_sha, image_sha, activation=activation,
   )
-  target = _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
+  target = followed.sha if followed else _rev(repo, target_sha)
   if not target and not target_sha:
     raise PlatformUpdateError("platform_target_unavailable")
+  channel = followed_channel()
+  release_channel = ReleaseChannelStatus(
+    channel=channel,
+    version=(
+      _stable_release_version(repo) if channel == platform_channel.STABLE else None
+    ),
+    waiting=followed.waiting if followed else None,
+  )
   # Managed deployments may select a verified image release whose Git object
   # is not present in the persistent checkout yet. Preserve that exact selected
   # identity; self-hosted refs use the locally resolved commit.
@@ -6147,7 +6894,7 @@ def _read_platform_status(
   pending = unfinished_update(repo)
   if (pending is None and not activation["required_actions"]
       and read_prepared_update() is None and upstream_sha):
-    _archive_confirmed_update_resolver(repo, upstream_sha)
+    _archive_observed_update_resolver(repo, upstream_sha)
   pinned = pending["target_sha"] if pending else None
   newer_available = bool(
     target and pinned and target != pinned
@@ -6179,6 +6926,7 @@ def _read_platform_status(
       unfinished_update=pending,
       local_overlay=local_overlay_summary(repo, local=local, target=target),
       restart_blocker=blocker,
+      release_channel=release_channel,
       )
 
   # A freshly published GHCR revision may not yet be in this clone's object
@@ -6228,6 +6976,7 @@ def _read_platform_status(
     unfinished_update=pending,
     local_overlay=local_overlay_summary(repo, local=local, target=target),
     restart_blocker=blocker,
+    release_channel=release_channel,
   )
 
 
@@ -6238,9 +6987,10 @@ def check_for_updates(
 ) -> PlatformStatus:
   """Owner-triggered "Check for updates": fetch origin, THEN report availability.
 
-  :func:`platform_status` is deliberately fetch-free — it reads
-  ``origin/main`` left by the last explicit check/update — so this is
-  the one on-demand path that refreshes that ref without waiting for a reboot.
+  :func:`platform_status` is deliberately fetch-free — it reads the refs the
+  last explicit check/update left (``origin/main``, and on the Stable channel
+  the newest finished release) — so this is the one on-demand path that
+  refreshes them without waiting for a reboot.
   A missing clone/origin or failed fetch is an explicit error: returning status
   from a stale remote-tracking ref would tell the owner "No updates found" when
   the service never actually reached upstream. The fetch runs under
@@ -6253,16 +7003,27 @@ def check_for_updates(
   if not _has_origin(repo):
     raise PlatformUpdateError("platform_origin_missing")
   with _reconcile_flock():
+    stable = followed_channel() == platform_channel.STABLE
+    # Asked before anything is fetched: a release that cannot be looked up
+    # fails the check with every ref where it was.
+    release = _newest_stable_release(repo) if stable else None
     # Do not rely on remote.origin.fetch: older single-branch checkouts may
     # have a configured refspec that cannot advance origin/main.
-    if not _fetch(repo, refspec=OWNER_UPDATE_FETCH_REFSPEC):
+    refspecs = [OWNER_UPDATE_FETCH_REFSPEC]
+    if release:
+      refspecs += _stable_release_refspecs(release)
+    if not _fetch(repo, *refspecs):
       raise PlatformUpdateError("platform_fetch_failed")
+    if stable:
+      _record_stable_release(repo, release)
     if target_sha and _rev(repo, target_sha) != target_sha:
       raise PlatformUpdateError("image_release_source_unavailable")
-    target = _latest_known_release(repo)
+    followed = _followed_release(repo)
     local = _local_branch(repo)
-    if target and _is_ancestor(repo, target, local):
-      _set_upstream(repo, target)
+    # A waiting channel names what is installed, not a release that was
+    # reconciled: the marker stays where the last update left it.
+    if followed.sha and not followed.waiting and _is_ancestor(repo, followed.sha, local):
+      _set_upstream(repo, followed.sha)
     # Remove a stale rollback flag whose target already landed, so the owner's
     # explicit check clears the "needs repair" ghost for good (safe under the
     # reconcile lock; a live rollback is always for a not-yet-contained target).
@@ -6335,6 +7096,8 @@ def prepared_update_preview(
   record = read_prepared_update()
   if record is None or record["state"] != "prepared":
     return None
+  # Finish leads to the swap, which needs main: say so before the owner confirms.
+  require_update_branch(repo)
   current = _update_source_tip(repo)
   activation = _with_prepared_image_requirement(
     _incoming_activation_impact(
@@ -6351,7 +7114,7 @@ def prepared_update_preview(
     operation="finish", activation=activation, incoming_activation=activation,
     plan_id=_update_plan_id(
       current, record["target"], record["image_digest"],
-      evidence=app_git.overlay_evidence_fingerprint(repo),
+      evidence=_plan_evidence(repo),
     ),
   )
   local_report = record["local_tests"]
@@ -6455,13 +7218,15 @@ def platform_update_preview(
   image_digest: str | None = None,
 ) -> PlatformUpdatePreview:
   """Read-only preview of the incoming platform update, for the Settings review
-  step before Apply. Generic previews remain fetch-free. When a managed
+  step before Apply. Generic previews remain fetch-free, except that on the
+  Stable channel a shallow clone is deepened first when Apply would deepen it
+  (``_deepen_before_stable_review``). When a managed
   deployment supplies an exact GHCR target, this function may refresh the
   canonical remote ref solely to obtain and verify that immutable source tree;
   it never mutates the served branch or working tree.
 
-  Shows the upstream-side changes ``origin/main`` brings since the shared merge
-  base; local edits are excluded from the public diff. Conflicts are predicted
+  Shows the upstream-side changes the followed release brings since the shared
+  merge base; local edits are excluded from the public diff. Conflicts are predicted
   with the same single final-tree merge Apply performs
   (:func:`_final_tree_merge`), so Review can hand a conflicting update straight
   to an agent instead of letting Apply discover it. Uncommitted edits are left
@@ -6480,6 +7245,10 @@ def platform_update_preview(
       target_sha=target_sha,
       image_digest=image_digest,
     )
+    # Say so at review rather than letting Apply refuse a plan the owner
+    # already approved. Nothing to do leaves a work branch alone.
+    if preview["actionable"]:
+      require_update_branch(repo)
     if "image_rebuild" in preview["activation"]["required_actions"]:
       current, target = preview["current_sha"], preview["target_sha"]
       base = _git(
@@ -6499,20 +7268,30 @@ def _platform_update_preview_unlocked(
 ) -> PlatformUpdatePreview:
   """Build one preview while the reconcile lock holds its source snapshot."""
   local_sha = _update_source_tip(repo)
+  if not target_sha:
+    _deepen_before_stable_review(repo, local_sha)
+  # Read before the merge is planned: evidence written meanwhile then leaves
+  # this preview's id behind the plan it shows, which Apply refuses, instead
+  # of approving a plan the owner never saw.
+  evidence = _plan_evidence(repo)
   if target_sha:
     if not re.fullmatch(r"[0-9a-f]{40}", target_sha):
       raise PlatformUpdateError("image_release_invalid")
     if _rev(repo, target_sha) != target_sha:
-      if not _fetch(repo, refspec=OWNER_UPDATE_FETCH_REFSPEC):
+      if not _fetch(repo, OWNER_UPDATE_FETCH_REFSPEC):
         raise PlatformUpdateError("image_release_source_unavailable")
     if _rev(repo, target_sha) != target_sha:
       raise PlatformUpdateError("image_release_source_unavailable")
   local = local_sha
   target = (
-    _rev(repo, target_sha) if target_sha else _latest_known_release(repo)
+    _rev(repo, target_sha) if target_sha else _followed_release(repo).sha
   ) or None
   if not target:
     raise PlatformUpdateError("platform_target_unavailable")
+  if image_digest is None:
+    # A Stable release is reviewed, finished and retried as the image it
+    # proved, whoever names the target (Review, Finish, the scheduled run).
+    image_digest = release_image_digest(target, repo)
   available = not _is_ancestor(repo, target, local)
   if not available:
     preview = empty_platform_update_preview(
@@ -6526,8 +7305,7 @@ def _platform_update_preview_unlocked(
         actionable=True,
         operation="finish",
         plan_id=_update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
+          local_sha, target, image_digest, evidence=evidence,
         ),
         activation=activation,
       )
@@ -6544,10 +7322,8 @@ def _platform_update_preview_unlocked(
       actionable=True, operation="update",
       current_sha=local_sha, target_sha=target,
       plan_id=(
-        _update_plan_id(
-          local_sha, target, image_digest,
-          evidence=app_git.overlay_evidence_fingerprint(repo),
-        ) if local_sha else None
+        _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+        if local_sha else None
       ),
       image_digest=image_digest,
       activation=incoming_activation,
@@ -6582,10 +7358,8 @@ def _platform_update_preview_unlocked(
     actionable=True, operation="update",
     current_sha=local_sha, target_sha=target,
     plan_id=(
-      _update_plan_id(
-        local_sha, target, image_digest,
-        evidence=app_git.overlay_evidence_fingerprint(repo),
-      ) if local_sha else None
+      _update_plan_id(local_sha, target, image_digest, evidence=evidence)
+      if local_sha else None
     ),
     image_digest=image_digest,
     activation=incoming_activation,
@@ -7229,7 +8003,7 @@ _resolver_creation_lock = asyncio.Lock()
 
 async def create_platform_conflict_resolver_chat(
   db: Session, repo: Path = PLATFORM_REPO, *, replace_chat_id: str | None = None,
-  agent=None,
+  agent=None, automatic: bool | None = None,
 ) -> PlatformConflictResolverChatOut:
   """Create or return the owner-clicked resolver chat for a platform conflict.
 
@@ -7250,18 +8024,21 @@ async def create_platform_conflict_resolver_chat(
       )
 
     conflict_paths = flag.get("paths") or _unmerged_paths(repo)
-    target_sha = flag.get("upstream") or _rev(repo, DEFAULT_TARGET_REF)
+    target_sha = flag.get("upstream") or _followed_release(repo).sha
     parked = flag.get("overlay")
     if not target_sha:
       raise PlatformUpdateError("Platform conflict target is unavailable.")
-    if agent is None:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked,
-      )
-    else:
-      result = await spawn_platform_conflict_chat(
-        db, conflict_paths, target_sha, parked, agent=agent,
-      )
+    # The scheduled run passes True before it records its wait; every other
+    # caller (Settings, boot recovery) reads whether a run waits on this release.
+    if automatic is None:
+      automatic = _automatic_run_awaits_agent(target_sha)
+    # Only set choices are passed, so the manual path calls exactly as before.
+    choices: dict = {"agent": agent} if agent is not None else {}
+    if automatic:
+      choices["automatic"] = True
+    result = await spawn_platform_conflict_chat(
+      db, conflict_paths, target_sha, parked, **choices,
+    )
     if result is None:
       raise PlatformUpdateError("Could not open resolver chat.")
 
@@ -7303,6 +8080,18 @@ async def resume_platform_conflict_resolver(
   return PlatformConflictResolverChatOut(chat_id=chat.id, created=False, started=started)
 
 
+def _automatic_run_awaits_agent(target_sha) -> bool:
+  # Imported here: the automatic update modules import this one.
+  from app.platform_auto_update import automatic_run_awaits_agent
+
+  try:
+    return automatic_run_awaits_agent(target_sha)
+  except Exception:
+    # An unreadable schedule record never blocks the owner's own resolver.
+    log.warning("could not read the automatic update record", exc_info=True)
+    return False
+
+
 def _platform_conflict_resolver_resume_message(flag: dict) -> str:
   """Where the stopped resolution stands, then the same instructions this
   kind of conflict was opened with (``_platform_conflict_resolver_message``):
@@ -7322,6 +8111,7 @@ def _platform_conflict_resolver_resume_message(flag: dict) -> str:
     "can retry or cancel the update in Settings.\n\n"
     + _platform_conflict_resolver_message(
       str(flag.get("upstream") or ""), list(flag.get("paths") or []), overlay,
+      automatic=_automatic_run_awaits_agent(flag.get("upstream")),
     )
   )
 
@@ -7341,6 +8131,18 @@ FINISH_UPDATE_INSTRUCTIONS = (
   "A plain restart never swaps in an update that needs a new image. If it "
   "cannot finish, say exactly why: Settings keeps offering Finish update for "
   "this release until it does, and Cancel update until it is swapped in."
+)
+
+# For an agent a scheduled automatic update is waiting on: that run finishes
+# the update by the owner's Settings choices, so the agent must not.
+AUTOMATIC_UPDATE_STOP_INSTRUCTIONS = (
+  "stop there. A scheduled automatic update started this merge and finishes "
+  "it by the owner's choices in Settings: a restart when no chat is working, "
+  "the container replacement, or Finish update for the owner. Do not request "
+  "a restart and do not POST to `/api/platform/rebuild`. Tell the owner the "
+  "merge is ready and that Settings shows how it finishes: the scheduled "
+  "update, or Restart / Finish update there if automatic updates were "
+  "turned off meanwhile."
 )
 
 
@@ -7390,18 +8192,27 @@ def _platform_conflict_resolver_message(
   target_sha: str,
   conflict_paths: list[str],
   overlay: dict | None = None,
+  *, automatic: bool = False,
 ) -> str:
-  """Instructions bound to the exact release the owner reviewed and applied."""
+  """Instructions bound to the exact release the owner reviewed and applied.
+  ``automatic``: a scheduled run waits on this agent and finishes the update
+  itself, so the agent prepares it and stops."""
   files = ", ".join(conflict_paths) if conflict_paths else "some files"
   review = ""
   # Working-edit conflicts include the saved uncommitted snapshot; the
   # incoming side may already contain the resolved committed changes. A flag
   # written without the fixed snapshots (an older updater) gets no
   # two-sided review text rather than an error.
-  source = right = base = None
+  source = right = base = merged = None
+  unmarked: list[str] = []
   if overlay and overlay.get("mode") == "net":
     source = _parked_left(overlay)
     right, base = overlay.get("right"), overlay.get("base")
+    merged = overlay.get("merged")
+    marked = set(overlay.get("paths") or conflict_paths)
+    unmarked = [
+      path for path in overlay.get("merged_conflicts") or [] if path not in marked
+    ]
   if source and right and base:
     review = (
       "Integrate the intended changes from both fixed snapshots, not a winning "
@@ -7409,13 +8220,17 @@ def _platform_conflict_resolver_message(
       "coherent implementation; ask the owner about genuinely incompatible "
       "behavior, not ordinary code conflicts. PR status is not evidence that "
       "this incoming snapshot contains a replacement.\n\n"
-      "In the candidate, read each side's changes from their common base: "
-      f"`git diff {base} {source} --` (local) and "
-      f"`git diff {base} {right} --` (incoming). After resolving and staging, "
-      "review the complete staged result against BOTH inputs: "
-      f"`git diff --cached {source} --` (what changes locally) and "
-      f"`git diff --cached {right} --` (what changes from incoming). "
-      "Include non-conflicting files and deletions. Use tests from both input "
+      "Git has already merged every other change, so do not read either "
+      "side's whole diff. For each marked file, read what each side changed "
+      f"from their common base: `git diff {base} {source} -- <file>` (local) "
+      f"and `git diff {base} {right} -- <file>` (incoming). When a side's "
+      "change there depends on other files (a renamed function, a new field, "
+      "a migration), find them with `git grep` in the candidate and read "
+      "their side diffs the same way. After resolving and staging, "
+      "check each marked file against both inputs, so neither side's intended "
+      f"change is undone: `git diff --cached {source} -- <file>` (what changes "
+      f"for local) and `git diff --cached {right} -- <file>` (what changes "
+      "for incoming). " + _beyond_git_merge_check(merged, unmarked) + "Use tests from both input "
       "snapshots as evidence of intended behavior; adapt tests when needed "
       "without dropping their protections. Verify the affected contracts from "
       "both sides in the candidate (`scripts/wt-pytest.sh <tests>` for Python; "
@@ -7438,8 +8253,10 @@ def _platform_conflict_resolver_message(
       "and import checks. If `result` is `conflict`, newer live edits "
       "overlap your answer; re-read the CURRENT unmerged paths and fresh "
       "markers in the candidate, then resolve and finish again. When "
-      "it is `updated`, request a restart so the server loads the merged "
-      "edits."
+      "it is `updated`, " + (
+        AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else
+        "request a restart so the server loads the merged edits."
+      )
     )
   if overlay and overlay.get("mode") == "net":
     opening = (
@@ -7466,7 +8283,7 @@ def _platform_conflict_resolver_message(
       "the next boot will, without touching the live checkout. Edits other "
       "chats make meanwhile are not part of this update; they are merged "
       "back after it boots. When `result` is `prepared`, "
-      + FINISH_UPDATE_INSTRUCTIONS
+      + (AUTOMATIC_UPDATE_STOP_INSTRUCTIONS if automatic else FINISH_UPDATE_INSTRUCTIONS)
     )
   return (
     "This platform update conflict was recorded by an older updater "
@@ -7476,6 +8293,40 @@ def _platform_conflict_resolver_message(
     "app.platform_update import abandon_platform_overlay_update as a; "
     "print(a())\"` and ask the owner to review the update again, which "
     "compares the final local and upstream trees once."
+  )
+
+
+def _beyond_git_merge_check(merged: str | None, unmarked: list[str]) -> str:
+  """The short after-resolution check that still catches a lost side: a
+  file Git merged cleanly (often one side's test) that the answer changed or
+  dropped is listed by name. Paths Git itself reported as conflicted but the
+  candidate did not mark (a renamed and edited file's new name) are named
+  too, because the answer can match Git's merge there and still drop a side.
+  A flag from an older updater has no recorded merge, so it gets no check
+  rather than whole-tree diffs."""
+  if not merged:
+    return ""
+  conflicted = (
+    "Git's merge also recorded a conflict, with no markers in the candidate, "
+    f"at: {', '.join(f'`{path}`' for path in unmarked)}. Usually one side "
+    "renamed a file the other edited, or the file is binary, and Git left "
+    "one side's bytes there. Treat each as a marked file, and for a rename "
+    "read the per-file diffs above under both the old and the new name. "
+    "Your answer must carry both sides' changes at the name you keep; "
+    "deleting the old name while leaving Git's bytes at the new one drops "
+    "a side even when nothing is listed beyond Git's merge. "
+  ) if unmarked else ""
+  return (
+    "Then list what your answer changes beyond "
+    f"Git's merge: `git diff --cached --name-status {merged} --`. A path outside "
+    "the marked files may be a dropped test or a rename Git followed. "
+    "Use the same per-file staged diffs above to compare it with both inputs. "
+    "Keep your answer if it preserves both sides' intent. If it does not, "
+    "restore the recorded version only if it has no conflict markers and "
+    "Git's merge did not record a conflict there (a conflicted binary or "
+    "renamed file holds one side's bytes without markers), with "
+    f"`git restore --source {merged} --staged --worktree -- <file>`. "
+    + conflicted
   )
 
 
@@ -7517,7 +8368,7 @@ async def spawn_platform_conflict_chat(
   conflict_paths: list[str],
   target_sha: str,
   overlay: dict | None = None,
-  *, agent=None,
+  *, agent=None, automatic: bool = False,
 ) -> PlatformConflictResolverChatOut | None:
   """Open a visible agent chat to reconcile the new platform version into
   the checked-out working branch — the platform analogue of a per-app
@@ -7540,7 +8391,7 @@ async def spawn_platform_conflict_chat(
   agent_settings = _bg_choice["agent_settings"]
 
   content = _platform_conflict_resolver_message(
-    target_sha, conflict_paths, overlay,
+    target_sha, conflict_paths, overlay, automatic=automatic,
   )
 
   chat_id = str(uuid.uuid4())

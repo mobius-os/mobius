@@ -182,6 +182,14 @@ test('Cmd/Ctrl+Shift+V requests paste without Markdown formatting', () => {
   assert.equal(isPlainTextPasteShortcut({ key: 'v', shiftKey: true }), false)
 })
 
+test("macOS Paste and Match Style (Option+Shift+Cmd+V) also pastes plain text", () => {
+  // Option turns the key into another character; the physical key decides.
+  assert.equal(isPlainTextPasteShortcut({ key: '◊', code: 'KeyV', altKey: true, metaKey: true, shiftKey: true }), true)
+  assert.equal(isPlainTextPasteShortcut({ key: '◊', code: 'KeyV', altKey: true, metaKey: true, shiftKey: false }), false)
+  assert.equal(isPlainTextPasteShortcut({ key: 'k', code: 'KeyV', metaKey: true, shiftKey: true }), false,
+    'without Option the layout key decides, so Dvorak Cmd+Shift+K is not a paste')
+})
+
 
 const chord = (key, overrides = {}) => ({ key, metaKey: true, ...overrides })
 

@@ -60,10 +60,14 @@ const walkthroughCss = readFileSync(
 )
 
 test('the workspace menu avoids an oversized border-and-shadow card', () => {
+  // The shared Menu (ui/Menu.css) draws the 1px edge; the workspace menu only names its own small shadow.
   const rule = css.match(/\.workspace__menu\s*\{[\s\S]*?\}/)?.[0] || ''
-  assert.match(rule, /border:\s*1px/)
-  assert.match(rule, /box-shadow:\s*0 4px 8px/)
-  assert.doesNotMatch(rule, /box-shadow:[^;]*(?:1[6-9]|[2-9]\d)px/)
+  const menu = readFileSync(new URL('../../ui/Menu.css', import.meta.url), 'utf8')
+  const shared = menu.match(/\.m-menu,[\s\S]*?\{[\s\S]*?\}/)?.[0] || ''
+  assert.match(shared, /\.workspace__menu\b/)
+  assert.match(shared, /border:\s*1px/)
+  assert.match(rule, /--own-menu-shadow:\s*0 4px 8px/)
+  assert.doesNotMatch(rule, /(?:box-shadow|--own-menu-shadow):[^;]*(?:1[6-9]|[2-9]\d)px/)
 })
 
 test('the app catalog runs the bounded storage cutover before any app opens', () => {
@@ -138,11 +142,11 @@ test('the canonical workspace snapshot survives a closed PWA relaunch', () => {
   )
 })
 
-test('the drop preview reads as an 18% accent fill with a 2px border and morph', () => {
+test('the drop preview reads as a 2px accent outline over a faint neutral fill, and morphs', () => {
   const rule = css.match(/\.workspace__drop-preview\s*\{[\s\S]*?\}/)?.[0] || ''
   assert.match(rule, /position:\s*fixed/)
   assert.match(rule, /border:\s*2px solid var\(--accent\)/)
-  assert.match(rule, /var\(--accent\)\s*18%/)
+  assert.match(rule, /background:\s*color-mix\(in srgb, var\(--text\) 6%, transparent\)/)
   assert.match(rule, /border-radius:\s*10px/)
   // First-appear fade (60ms) + zone-to-zone morph (90ms cubic-bezier) — the faster
   // morph makes the larger uncapped bands feel even more responsive.
@@ -569,7 +573,7 @@ test('completion feedback (SINGLE PULSE): one completion haptic, NO mid-hold ram
 
 test('ShellBrand shows the Staging badge only on the staging launcher side', () => {
   assert.match(shellBrand, /api\.platform\.launcherSide\(\)[\s\S]*?setOnStaging\(value\?\.side === 'staging'\)/)
-  assert.match(shellBrand, /\{onStaging && \(\s*<span className="shell__launcher-badge"/)
+  assert.match(shellBrand, /\{showWordmark && onStaging && \(\s*<span className="shell__launcher-badge"/)
   // The bar is the size container; with no room for the label (the 58px rail, or a
   // sidebar of 304px or less that would meet search and bell) the pill shrinks to a dot.
   // The query measures the bar's content box (sidebar width minus 25px), so 279px is a 304px sidebar.
@@ -577,6 +581,11 @@ test('ShellBrand shows the Staging badge only on the staging launcher side', () 
   assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*font-size: 0;/)
   // In the rail the dot sits on the logo's corner; in a narrow sidebar it keeps its own slot.
   assert.match(shellCss, /\.shell:not\(\.shell--drawer-docked\) \.shell__launcher-badge \{[^}]*position: absolute;/)
+  // The dot alone is the cue there, so it keeps the contrast-safe warning role
+  // (3:1 against the light bar), not the paler fill amber (Review Bot, #2730).
+  assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*background: var\(--warning\);/)
+  // The badge's text is not in the button's name: the description leads with it.
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
 })
 
 test('ShellBrand isolates gesture state and wires the brand ref + Shift+Enter', () => {
@@ -691,6 +700,14 @@ test('the brand logo img is pointer-inert so a hold never raises the native imag
   assert.match(logoGestureSrc, /\(\(pt === 'touch' \|\| pt === 'pen'\) && fresh\) \|\| pressRef\.current\) e\.preventDefault\(\)/)
 })
 
+test('drawer taps pulse the logo and wordmark as one without scaling the button', () => {
+  assert.match(shellBrand, /<span className="shell__brand-mark">\s*<span className="shell__logo-wrap">[\s\S]*?<\/span>\s*(\{\/\*[\s\S]*?\*\/\}\s*)?\{showWordmark && <span className="shell__wordmark">Möbius<\/span>\}\s*<\/span>/)
+  const pulseRules = shellCss.match(/\.shell__brand\.is-tap-pulse-[ab][^{]+\{/g) || []
+  assert.equal(pulseRules.length, 2, 'both keyframes can restart the shared tap pulse')
+  for (const selector of pulseRules) assert.match(selector, / \.shell__brand-mark \{$/)
+  assert.match(shellBrand, /if \(\/\^shell-brand-tap-\/\.test\(e\.animationName \|\| ''\)\) \{\s*setTapPulse\(''\)/)
+})
+
 test('logo pointer provenance EXPIRES so a keyboard context menu reaches the native menu (finding 5)', () => {
   // The touch/pen provenance justifies suppression only within a short window of the
   // pointerdown that stamped it (POINTER_PROVENANCE_MS) — otherwise a keyboard
@@ -725,7 +742,7 @@ test('the Builder flame is compositor-only and has no perpetual frame loop', () 
   assert.doesNotMatch(shellCss.match(/\.shell__flame[\s\S]*?@keyframes shell-flame-kindle/)?.[0] || '', /filter:|blur\(/)
   // Reduced motion keeps a still flame.
   // !important: the pulse :not() guards and per-tongue nth-child rules outrank it.
-  assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__logo,\s*\.shell__brand \.shell__wordmark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
+  assert.match(shellCss, /prefers-reduced-motion[\s\S]*?\.shell__brand \.shell__brand-mark,\s*\.shell__flame,\s*\.shell__flame::before,\s*\.shell__flame-tongue \{ animation: none !important; \}/)
   assert.match(shellCss, /\.shell__brand--builder \.shell__wordmark\s*\{[\s\S]*?text-shadow:/)
 })
 
@@ -782,7 +799,7 @@ test('the logo keeps the stable "Toggle navigation" name; gesture rides aria-des
   // it); the hold/keyboard path is a supplementary aria-description, and mode state
   // rides a polite live region (not a conflicting aria-pressed).
   assert.match(shellBrand, /aria-label="Toggle navigation"/)
-  assert.match(shellBrand, /aria-description="Hold or press Shift\+Enter for builder mode"/)
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
   assert.match(shellBrand, /role="status" aria-live="polite"/)
   assert.match(shellBrand, /builderModeActive \? 'Builder mode' : 'Single screen'/)
 })
@@ -896,7 +913,7 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
     'long titles must not accelerate through a duration cap')
   assert.match(paneStrip, /const TITLE_CYCLE_MS_PER_PX = 1000 \/ 14\.4/)
   assert.match(paneStrip, /className="shell__tab-text-inner"/)
-  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 both/)?.[0] || ''
+  const cycle = shellCss.match(/\.shell__tabstrip:not\(\.workspace__strip\)[\s\S]*?shell-tab-title-cycle var\(--tab-title-duration\) linear 700ms 1 backwards/)?.[0] || ''
   assert.match(cycle, /\.workspace__strip--focused/)
   assert.doesNotMatch(cycle, /infinite/)
   const keyframes = shellCss.match(/@keyframes shell-tab-title-cycle\s*\{[\s\S]*?\n\}/)?.[0] || ''
@@ -905,6 +922,44 @@ test('an active overflowing chat title cycles once, then becomes idle', () => {
   assert.match(keyframes, /95%, 100% \{ transform: translate3d\(0, 0, 0\)/,
     'the one pass returns to the beginning and rests there')
   assert.match(shellCss, /\.shell__tab-text-inner \{ animation: none !important; \}/)
+})
+
+test('mouse hover slides any clipped tab title to its end; one shared observer keeps the fade current', () => {
+  assert.match(paneStrip, /const TITLE_HOVER_PX_PER_S = 40/)
+  assert.match(paneStrip, /\(shift \/ TITLE_HOVER_PX_PER_S\)\.toFixed\(2\)\}s/,
+    'duration is the measured distance divided by 40px/s')
+  assert.match(paneStrip, /onPointerEnter=\{\(e\) => \{ if \(e\.pointerType === 'mouse'\) measureTitleClip\(titleRef\.current\) \}\}/,
+    'only a mouse pointerenter measures; touch and pen do nothing')
+  const effect = paneStrip.match(/Marks clipped titles so they[\s\S]*?\}, \[label\]\)/)?.[0] || ''
+  assert.match(effect, /measureTitleClip\(titleRef\.current\)/)
+  assert.doesNotMatch(effect, /ResizeObserver/, 'hover adds no observer')
+  // A width change (wider or narrower strip) re-measures without a pointer, so
+  // touch gets a correct fade too, through one observer shared by every title.
+  assert.match(paneStrip, /let titleClipObserver = null/)
+  assert.match(paneStrip, /titleClipObserver \|\|= new ResizeObserver\(entries => \{\s*for \(const entry of entries\) measureTitleClip\(entry\.target\)/)
+  assert.match(paneStrip, /return \(\) => titleClipObserver\.unobserve\(title\)/)
+  assert.match(paneStrip, /useLayoutEffect\(\(\) => watchTitleClip\(titleRef\.current\), \[\]\)/)
+  assert.equal((paneStrip.match(/new ResizeObserver/g) || []).length, 2,
+    'the focused-title cycle observer plus one shared title observer, never one per tab')
+  const hover = shellCss.match(/@media \(hover: hover\) and \(pointer: fine\) and \(prefers-reduced-motion: no-preference\) \{\s*\.shell__tab-open:hover \.shell__tab-text\[data-clipped="true"\][\s\S]*?\n\}/)?.[0] || ''
+  assert.match(hover, /:is\(:not\(\[data-overflow="true"\]\), \[data-hover-ready="true"\]\)/,
+    'hover waits for a pending or running cycle')
+  assert.doesNotMatch(hover, /animation/, 'hover never touches the cycle animation')
+  assert.match(paneStrip, /e\.animationName !== 'shell-tab-title-cycle'\) return/)
+  assert.match(paneStrip, /setAttribute\('data-cycled', 'true'\)\s*requestAnimationFrame\(\(\) => requestAnimationFrame\([\s\S]*?setAttribute\('data-hover-ready', 'true'\)/,
+    'hover is enabled frames after the animation is removed, so the transition starts instead of jumping')
+  assert.match(shellCss, /\[data-cycled="true"\] \.shell__tab-text-inner \{\s*animation: none !important;/,
+    'a finished cycle is removed so it can never restart')
+  assert.match(hover, /transform: translate3d\(var\(--tab-hover-shift\), 0, 0\)/)
+  assert.match(hover, /transition: transform var\(--tab-hover-duration\) linear 300ms/,
+    'slide starts after 300ms at constant speed')
+  assert.match(hover, /--tab-fade: 0px/, 'the edge fade leaves as the end is reached')
+  assert.match(shellCss, /\.shell__tab-text\[data-clipped="true"\] \{\s*-webkit-mask-image: linear-gradient\(to right, #000 calc\(100% - var\(--tab-fade\)\), transparent\)/,
+    'only clipped titles get the 16px edge fade (alpha mask, no colour)')
+  assert.match(shellCss, /initial-value: 16px/)
+  assert.match(shellCss, /transform var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\),\s*--tab-fade var\(--tab-return-duration, 200ms\) cubic-bezier\(0\.4, 0, 0\.2, 1\)/,
+    'leaving returns in about 200ms on a smooth curve, fade on the same one')
+  assert.doesNotMatch(hover, /width|padding|margin/, 'hover never changes tab geometry')
 })
 
 test('tab hover and selection never change a tab\'s size or tint its text', () => {
@@ -1141,7 +1196,7 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   assert.match(drawer, /projectChip \? ' drawer__row--project-owned'/)
   assert.match(
     drawerCss,
-    /\.drawer__row--project-owned\.drawer__row--active\s*\{[\s\S]*?background:\s*var\(--surface-2\)/,
+    /\n\.drawer__row--project-owned\.drawer__row--active \{[^}]*background:\s*var\(--drawer-selected\);\s*background-clip: padding-box;/,
   )
   assert.match(
     drawerCss,
@@ -1149,20 +1204,74 @@ test('a selected project-owned chat Recent includes its project chip in one row 
   )
 })
 
-test('a selected Recent is a bold title on the selected-tab fill, with no accent', () => {
+test('a selected Recent is a full-contrast title on the composer pigment with a one-pixel rim, with no accent or weight change', () => {
   const active = drawerCss.match(/\n\.drawer__item\.drawer__item--active \{[\s\S]*?\n\}/)?.[0] || ''
   assert.match(active, /color: var\(--text\);/)
-  assert.match(active, /font-weight: 600;/)
-  assert.match(active, /background: var\(--surface-2\);/, 'the selected row is visible at a glance')
+  // Selection and unread state change ink, never weight, so a title keeps its width.
+  assert.doesNotMatch(drawerCss, /(drawer__item--active|drawer__row--active|drawer__item-text--unread)[^{]*\{[^}]*font-weight/)
+  // The pigment is the row's own background (the contrast audit reads it
+  // there), clipped to the padding box so the row gutters stay clear.
+  const fill = active.match(/background: var\(--drawer-selected, (.+)\);\s*background-clip: padding-box;/)?.[1]
+  assert.ok(fill, 'the selected row is visible at a glance')
+  // Its fallback is the composer's own recipe, so the audit measures the
+  // pigment that actually paints.
+  const indexCss = readFileSync(new URL('../../../index.css', import.meta.url), 'utf8')
+  assert.equal(fill, indexCss.match(/--composer-fill: ([^;]+);/)?.[1])
+  // The rim traces the padding box's 10px-by-8px corner, so pigment and rim
+  // are one rounded shape.
+  const paint = drawerCss.match(/\.drawer__row--project-owned\.drawer__row--active::before \{([^}]+)\}/)?.[1] || ''
+  assert.match(paint, /inset: 0;/)
+  assert.match(paint, /border-radius: 10px \/ 8px;/)
+  assert.doesNotMatch(paint, /background/, 'the rim never paints a second fill')
+  assert.match(paint, /border: 1px solid var\(--surface-rim\);/)
+  assert.match(paint, /border-top-color: var\(--surface-rim-light\);/)
+  assert.match(drawerCss, /--drawer-selected: var\(--composer-fill\);/)
+  // Transparent top and bottom edges inset every fill, so a selected and a
+  // hovered neighbour keep a gap while the whole row stays the tap target.
+  const row = drawerCss.match(/\n\.drawer__item \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(row, /color: var\(--drawer-row\);/, 'unselected titles sit one step below the selected title')
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{[^}]*--drawer-heading: [^}]*--drawer-row: var\(--shell-secondary-ink\);/,
+    'the project sidebar reuses drawer rows and labels outside .drawer, so it carries the same text levels')
+  assert.match(drawerCss, /\n\.drawer,\n\.project-nav \{\n  --drawer-heading: color-mix\(in srgb, var\(--text\) 74%, var\(--bg\)\);/,
+    'headings derive from the theme\'s own text and page, so they keep its contrast')
+  assert.equal(drawerCss.match(/--drawer-heading:/g)?.length, 1,
+    'one heading level at every width: no fixed-white desktop override')
+  assert.match(drawerCss, /\.drawer__row--project-owned:hover \.drawer__item \{[^}]*color: var\(--text\);/,
+    'a hovered project-owned row brightens its title like any hovered row')
+  assert.match(row, /border: 0 solid transparent;\s*border-block-width: 2px;\s*background-clip: padding-box;/)
+  // The gutters come out of the padding, not on top of it: a pinned row's
+  // 28px icon plus the vertical inset still fits the fixed 40px row slot, and
+  // the desktop override keeps no vertical padding.
+  const px = (re, source = drawerCss) => Number(source.match(re)?.[1])
+  const padBlock = px(/padding: (\d+)px \d+px;/, row)
+  const edge = px(/border-block-width: (\d+)px;/, row)
+  const slot = px(/\n\.drawer__row \{[^}]*height: (\d+)px;/)
+  const icon = px(/\.drawer__app-icon \{[^}]*height: (\d+)px;/)
+  assert.equal(slot, 40)
+  assert.equal(padBlock + edge, 6, 'the fill keeps main\'s 6px inset')
+  assert.ok(icon + 2 * (padBlock + edge) <= slot, `a ${icon}px app icon row fits ${slot}px`)
+  assert.match(drawerCss, /@media \(min-width: 1024px\) \{[\s\S]*?\.drawer__item,\s*\.drawer__item--new \{\s*min-height: 40px;\s*padding: 0 11px;/)
+  // Hover fills set only the colour: the background shorthand would reset the
+  // clip and paint over the gutters.
+  for (const selector of ['.drawer__item:hover', '.drawer__item--new:hover', '.drawer__row--project-owned:not(.drawer__row--active):hover']) {
+    const hover = drawerCss.match(new RegExp(`${selector.replace(/[.()]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] || ''
+    assert.match(hover, /background-color: var\(--surface\);/, selector)
+    assert.doesNotMatch(hover, /background:/, selector)
+  }
   // It is declared after the pointer hover rule with the same specificity, so
-  // hovering the selected row never swaps its fill for the lighter hover.
+  // hovering the selected row never swaps its fill for the hover fill.
   assert.ok(drawerCss.indexOf('\n.drawer__item.drawer__item--active {') > drawerCss.indexOf('.drawer__item:hover {'))
   assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*(accent-dim|var\(--accent)/)
+  // Forced colours paint transparent borders: the gutters are hidden on the
+  // canvas and the forced ::before rim alone marks the selection.
+  assert.match(drawerCss, /@media \(forced-colors: active\) \{\s*\.drawer__item,\s*\.drawer__row--project-owned \{ border-block-color: Canvas; \}/)
+  assert.doesNotMatch(drawerCss, /drawer__row--active[^{]*\{[^}]*outline: 1px solid CanvasText/)
 })
 
-test('the Pinned heading is styled by its own modifier, not by excluding the switch', () => {
-  assert.match(drawer, /className="drawer__label drawer__label--section"/)
-  assert.match(drawerCss, /\.drawer__label\.drawer__label--section \{[^}]*font-size: 13px;[^}]*color: var\(--muted\);/)
+test('the Pinned heading and the Recents switch share one section level without excluding the switch', () => {
+  assert.match(drawer, /id="drawer-pinned-label" className="drawer__label drawer__label--section"/)
+  assert.match(drawer, /className="drawer__label drawer__tabs"/)
+  assert.match(drawerCss, /\n\.drawer__label \{[^}]*font-size: 13px;[^}]*color: var\(--drawer-heading\);/)
   assert.doesNotMatch(drawerCss, /\.drawer__label:not\(\.drawer__tabs\)/)
 })
 
@@ -1585,11 +1694,11 @@ test('round4-3: the null-slot landing is passive and interactive New Chat uses C
     /pendingFiles=\{pendingFiles\}[\s\S]*onAddFiles=\{uploadGate\.addFiles\}[\s\S]*onAttachClick=\{\(\) => attachTriggerRef\.current\?\.\(\)\}/,
     'the canonical draft/file owner is available before allocation')
   assert.match(composerPopover, /\{onAttachClick && \(/,
-    'the canonical New Chat Brain exposes Attach files')
+    'the canonical New Chat Brain exposes Files or photos')
   assert.match(composerPopover, /\{!embedded && onOpenChanges && \(/,
     'the canonical New Chat Brain exposes Changes')
   assert.match(composerPopover,
-    /\{!embedded && \(onOpenUsage \|\| onOpenSummary \|\| onOpenInspector\) && \(/,
+    /\{\(onOpenUsage \|\| onOpenSummary \|\| onOpenInspector\) && \(/,
     'the full canonical option set cannot be stranded behind a temporary composer')
   assert.doesNotMatch(newChatLanding, /ChatInputBar|ComposerPopover|inputRef/,
     'the passive landing must never become a second interactive owner')

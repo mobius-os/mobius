@@ -1,67 +1,23 @@
 // Mounted contract for muting the open question block: the questions stay as
 // they are, only whether they need the owner changes. The real App runs in
 // Chromium against the quiet-turn fake backend (ownerBlockQuiet.fixture.jsx).
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants, mkdir, readFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { readFile, mkdir } from 'node:fs/promises'
+import { join } from 'node:path'
+import { mountedShell, settled, shot } from './ownerMountHarness.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const FIXTURE = '/src/components/ChatView/__tests__/ownerBlockQuiet.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted ChatView tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted mute test.'
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'owner-block-mute-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'), configLoader: 'runner',
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted mute test')
+const { skip } = shell
 
 const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]
 
 async function withPage(viewport, mobile, query, run) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
+  const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
   try {
     const page = await context.newPage()
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-    await page.goto(`${origin}/shell/?chat=quiet${query}`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet${query}`)
     await page.waitForSelector('.owner-requests-row [data-request-id]', { timeout: 60000 })
     return await run(page)
   } finally { await context.close() }
@@ -171,14 +127,14 @@ for (const [device, viewport, mobile] of SIZES) {
       await mkdir(process.env.QA_SHOTS_DIR, { recursive: true })
       const prefix = process.env.QA_SHOTS_PREFIX || 'shot'
       // Where the chat opens (its end), then with the block's top in view.
-      await page.waitForTimeout(300)
+      await settled(page)
       await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-end-${device}.png`) })
       await row.evaluate(node => {
         const scroller = node.closest('.chat__scroll')
         scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -600, bubbles: true }))
         scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 12
       })
-      await page.waitForTimeout(300)
+      await settled(page)
       await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-top-${device}.png`) })
       // Muted, where the build has the control: the same block, the icon on.
       if (await muteButton(page).count()) {
@@ -188,12 +144,12 @@ for (const [device, viewport, mobile] of SIZES) {
           scroller.scrollTop = scroller.scrollHeight
         })
         await page.mouse.move(0, 0)
-        await page.waitForTimeout(300)
+        await settled(page)
         await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-unmuted-${device}.png`) })
         await muteButton(page).click()
         await page.waitForFunction(() => document.querySelector('.owner-requests__mute')?.getAttribute('aria-pressed') === 'true')
         await page.mouse.move(0, 0)
-        await page.waitForTimeout(300)
+        await settled(page)
         await page.screenshot({ path: join(process.env.QA_SHOTS_DIR, `${prefix}-muted-${device}.png`) })
       }
     })
@@ -314,7 +270,7 @@ test('the "Question waiting" nudge is not shown for muted questions (phone)', { 
     await muteButton(page).click()
     await page.waitForFunction(() => document.querySelector('.owner-requests__mute')?.getAttribute('aria-pressed') === 'true')
     await scrollAway()
-    await page.waitForTimeout(800)
+    await settled(page)
     assert.equal(await nudge.count(), 0)
   })
 })

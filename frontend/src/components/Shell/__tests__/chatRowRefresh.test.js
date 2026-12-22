@@ -2,22 +2,23 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createChatRowRefresh } from '../chatRowRefresh.js'
 
-function harness({ fullReadInFlight = () => false } = {}) {
+function harness({ listReadInFlight = () => false } = {}) {
   const timers = []
   const reads = []
   const applied = []
   let refreshedAll = 0
   let started = 0
-  let landed = 0
+  // Each landed list read records the ids it covered, as chatListQuery.js does.
+  const coveredBy = new Map()
   const refresh = createChatRowRefresh({
     readRows: ids => new Promise((resolve, reject) => {
       reads.push({ ids, resolve, reject })
     }),
     applyRows: (ids, rows) => applied.push({ ids, rows }),
     refreshAll: async () => { refreshedAll += 1 },
-    fullReadInFlight,
-    fullReadMark: () => started,
-    fullReadLandedSince: mark => landed > mark,
+    listReadInFlight,
+    listReadMark: () => started,
+    listReadCoveredSince: mark => id => (coveredBy.get(id) ?? 0) > mark,
     schedule: fn => { timers.push(fn); return timers.length },
     unschedule: () => {},
   })
@@ -26,7 +27,9 @@ function harness({ fullReadInFlight = () => false } = {}) {
     refresh, timers, reads, applied, settle,
     fireTimer: () => timers.shift()(),
     startFullRead: () => ++started,
-    landFullRead: read => { landed = Math.max(landed, read) },
+    landFullRead: (read, ids = ['a', 'b', 'c', 'server-created']) => {
+      for (const id of ids) coveredBy.set(id, Math.max(coveredBy.get(id) ?? 0, read))
+    },
     get refreshedAll() { return refreshedAll },
   }
 }
@@ -61,7 +64,7 @@ test('events during a scoped read wait for exactly one follow-up read', async ()
 
 test('a complete read in flight defers the batch until it lands, never starting another', async () => {
   let inFlight = true
-  const h = harness({ fullReadInFlight: () => inFlight })
+  const h = harness({ listReadInFlight: () => inFlight })
   h.refresh.request('a')
   h.fireTimer()
   await h.settle()
@@ -83,6 +86,20 @@ test('a complete read that starts and lands during the scoped read supersedes it
   await h.settle()
   assert.deepEqual(h.applied, [])
   assert.equal(h.refreshedAll, 0)
+})
+
+test('a bounded list read supersedes the scoped answer only for rows it covered', async () => {
+  const h = harness()
+  h.refresh.request('a')
+  h.refresh.request('old')
+  h.fireTimer()
+  h.landFullRead(h.startFullRead(), ['a'])
+  h.reads[0].resolve([{ id: 'a', running: true }, { id: 'old', running: false }])
+  await h.settle()
+  assert.deepEqual(h.applied, [{
+    ids: ['old'],
+    rows: [{ id: 'a', running: true }, { id: 'old', running: false }],
+  }])
 })
 
 test('a complete read that has not landed does not suppress the scoped answer', async () => {

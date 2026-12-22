@@ -7,10 +7,10 @@ forecast (rate-of-change / time-to-exhaustion), and de-duplicated alerting so a
 threshold cross does not storm the owner.
 
 Persistence is a capped JSONL ring under ``{data_dir}/logs`` with high-water
-trim — cheap, restart-durable, no schema migration. Writes are best-effort
-(swallow ``OSError``) and strictly capped, so the monitor can never amplify the
-very pressure it watches by growing an unbounded history during a disk-full
-event. ``oom_diagnostics`` reuses this same ring idiom for OOM events.
+trim (``jsonl_ring``) — cheap, restart-durable, no schema migration. Writes are
+best-effort (swallow ``OSError``) and strictly capped, so the monitor can never
+amplify the very pressure it watches by growing an unbounded history during a
+disk-full event.
 
 Alert suppression is a pure tier-transition rule: notify only when the tier
 ESCALATES (cross-down to a worse tier); the 8/5/2 GiB tier bands give inherent
@@ -24,12 +24,12 @@ from __future__ import annotations
 import json
 import os
 import time
-from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from app.capacity import TIER_RANK
+from app.jsonl_ring import append_capped_jsonl, read_jsonl_records
 
 _HISTORY_HIGH_WATER = 2200
 _HISTORY_TRIM_TARGET = 2000
@@ -53,53 +53,14 @@ def record_sample(data_dir: str | Path, sample: dict[str, Any]) -> bool:
   ``data_free_bytes``. Returns True when the append succeeded, False on any
   OSError (the monitor keeps running regardless).
   """
-  path = _history_path(data_dir)
-  line = json.dumps(sample, separators=(",", ":"), default=str)
-  try:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-      f.write(line + "\n")
-  except OSError:
-    return False
-  # Amortized trim: only rewrite when we cross the high-water mark.
-  try:
-    if _line_count(path) > _HISTORY_HIGH_WATER:
-      _trim(path)
-  except OSError:
-    pass
-  return True
-
-
-def _line_count(path: Path) -> int:
-  with open(path, encoding="utf-8") as f:
-    return sum(1 for _ in f)
-
-
-def _trim(path: Path) -> None:
-  with open(path, encoding="utf-8") as f:
-    retained = deque(f, maxlen=_HISTORY_TRIM_TARGET)
-  staging = path.with_name(f".{path.name}.tmp")
-  with open(staging, "w", encoding="utf-8") as f:
-    f.writelines(retained)
-  os.replace(staging, path)
+  return append_capped_jsonl(
+    _history_path(data_dir), sample,
+    high_water=_HISTORY_HIGH_WATER, trim_target=_HISTORY_TRIM_TARGET,
+  )
 
 
 def load_samples(data_dir: str | Path, *, limit: int | None = None) -> list[dict]:
-  path = _history_path(data_dir)
-  samples: list[dict] = []
-  try:
-    with open(path, encoding="utf-8") as f:
-      for line in f:
-        line = line.strip()
-        if not line:
-          continue
-        try:
-          samples.append(json.loads(line))
-        except ValueError:
-          continue
-  except OSError:
-    return []
-  return samples[-limit:] if limit else samples
+  return read_jsonl_records(_history_path(data_dir), limit=limit)
 
 
 def forecast(
@@ -185,10 +146,43 @@ def evaluate_alert(current_tier: str | None, previous_tier: str | None) -> bool:
   return current_rank > previous_rank
 
 
-def alert_notification_id(tier: str, *, day: str | None = None) -> str:
-  """Deterministic per-tier-per-day id so retries within a day de-duplicate."""
+# Each watched volume's key in the alert state, and the snapshot field holding
+# its current tier. The data volume keeps the original "tier" key so a state
+# file written before the system disk was watched still reads correctly.
+ALERT_VOLUMES: dict[str, str] = {
+  "tier": "alert_tier",
+  "system_tier": "system_alert_tier",
+}
+
+
+def alert_tiers(snapshot: dict[str, Any]) -> dict[str, str | None]:
+  """Every watched volume's current tier, keyed as the alert state keys it."""
+  return {key: snapshot.get(field) for key, field in ALERT_VOLUMES.items()}
+
+
+def escalated_tiers(
+  current: dict[str, str | None], previous: dict[str, Any],
+) -> dict[str, str]:
+  """The volumes whose tier worsened since the last delivered alert."""
+  return {
+    key: tier for key, tier in current.items()
+    if tier and evaluate_alert(tier, previous.get(key))
+  }
+
+
+def alert_notification_id(
+  tier: str | None, *, system_tier: str | None = None, day: str | None = None,
+) -> str:
+  """Deterministic per-volume-tier-per-day id so retries within a day
+  de-duplicate, while the system disk escalating to a tier the data volume
+  already announced today still gets its own notification."""
   day = day or datetime.now(UTC).strftime("%Y%m%d")
-  return f"capacity-{tier}-{day}"
+  parts = ["capacity"]
+  if tier:
+    parts.append(tier)
+  if system_tier:
+    parts += ["system", system_tier]
+  return "-".join([*parts, day])
 
 
 # Hosts quote volume sizes in decimal GB, and owners compare this alert with
@@ -202,7 +196,40 @@ def _size(value: int) -> str:
 
 
 def alert_body(snapshot: dict[str, Any], forecast_result: dict[str, Any] | None) -> str:
-  """The owner-facing alert: how much is left, what happens next, what to do."""
+  """The owner-facing alert: how much is left, what happens next, what to do.
+
+  It describes every watched volume that is low, so an alert raised by one
+  volume still shows the whole picture.
+  """
+  parts: list[str] = []
+  system_low = bool(snapshot.get("system_alert_tier"))
+  if snapshot.get("alert_tier") or not system_low:
+    parts += _data_alert_parts(snapshot, forecast_result)
+  if system_low:
+    parts += _system_alert_parts(snapshot)
+  return " ".join(parts)
+
+
+def _system_alert_parts(snapshot: dict[str, Any]) -> list[str]:
+  root = (snapshot.get("mounts") or {}).get("host_root") or {}
+  free, total = root.get("free_bytes"), root.get("total_bytes")
+  if isinstance(free, int) and isinstance(total, int) and total > 0:
+    left = f"has {_size(free)} of {_size(total)} left"
+  elif isinstance(free, int):
+    left = f"has {_size(free)} left"
+  else:
+    left = "is running low"
+  return [
+    f"The system disk, where temporary files and tools are written, {left}.",
+    "When it fills, agents and tools that need temporary files fail;"
+    " chats are not paused and nothing is deleted.",
+    "Free space on the host or ask Möbius in a chat what is using it.",
+  ]
+
+
+def _data_alert_parts(
+  snapshot: dict[str, Any], forecast_result: dict[str, Any] | None,
+) -> list[str]:
   free = snapshot.get("data_free_bytes")
   total = snapshot.get("data_total_bytes")
   if isinstance(free, int) and isinstance(total, int) and total > 0:
@@ -237,7 +264,7 @@ def alert_body(snapshot: dict[str, Any], forecast_result: dict[str, Any] | None)
   if isinstance(tte, (int, float)) and tte > 0:
     parts.append(f"At the current rate it fills in about {tte / 3600:.1f}h.")
   parts.append("Ask Möbius in a chat to free up space, or grow the volume.")
-  return " ".join(parts)
+  return parts
 
 
 def sample_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -251,4 +278,5 @@ def sample_from_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     "data_total_bytes": snapshot.get("data_total_bytes"),
     "host_root_free_bytes": host_root.get("free_bytes"),
     "alert_tier": snapshot.get("alert_tier"),
+    "system_alert_tier": snapshot.get("system_alert_tier"),
   }

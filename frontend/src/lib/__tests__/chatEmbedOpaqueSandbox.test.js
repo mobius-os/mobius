@@ -46,7 +46,7 @@ test('embed route bypasses IndexedDB-backed query persistence in opaque app fram
 })
 
 test('runtime INIT carries a one-use bootstrap rather than an owner or app token', () => {
-  assert.match(runtimeSource, /bootstrapCapability: capability/)
+  assert.match(runtimeSource, /bootstrapCapability: grant\.capability/)
   assert.match(runtimeSource, /authorizationId/)
   assert.match(runtimeSource, /targetFrame\.contentWindow\.postMessage\(msg, '\*'\)/)
   assert.match(runtimeSource, /e\.source !== iframe\.contentWindow/)
@@ -104,4 +104,25 @@ test('embedded chat never starts the owner app inventory query', () => {
     queriesSource,
     /function useAppsQuery\(\{ reconcile, enabled = true, staleTime \} = \{\}\)[\s\S]*?\n    enabled,\n/,
   )
+})
+
+test('an embedded chat offers condensing and its usage only when its session holds them', () => {
+  const chatViewSource = readFileSync(
+    new URL('../../components/ChatView/ChatView.jsx', import.meta.url),
+    'utf8',
+  )
+  // The server-verified session's operations, never the opener's say-so.
+  assert.match(embedSource, /setOperations\(Array\.isArray\(session\.operations\) \? session\.operations : \[\]\)/)
+  assert.match(embedSource, /readOnly=\{!operations\.includes\('chat:send'\)\}/)
+  assert.match(embedSource, /embedOperations=\{operations\}/)
+  assert.match(chatViewSource, /const canReadUsage = !embedded \|\| Boolean\(embedOperations\?\.includes\('chat:usage'\)\)/)
+  assert.match(chatViewSource, /const canCondense = !embedded \|\| Boolean\(embedOperations\?\.includes\('chat:lifecycle'\)\)/)
+  assert.match(chatViewSource, /useCompactCommands\(\{[\s\S]*?compactionAvailable: canCondense/)
+  assert.match(chatViewSource, /onOpenUsage=\{canReadUsage \?/)
+  // The summary and the agent's context read the owner's system prompt and
+  // other chats: never offered in an embed.
+  assert.match(chatViewSource, /onOpenInspector=\{embedded \? undefined/)
+  assert.match(chatViewSource, /onOpenSummary=\{embedded \? undefined/)
+  assert.match(chatViewSource, /\{!embedded && showInspector && \(/)
+  assert.match(chatViewSource, /\{!embedded && showSummary && \(/)
 })

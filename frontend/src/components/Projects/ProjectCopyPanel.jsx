@@ -6,6 +6,16 @@ import { formatDateTime, parseApiTimestamp } from '../../lib/dateTimeFormat.js'
 import { copyByteLabel, projectCopyRequest, selectedCopyPaths } from '../../lib/projectCopies.js'
 import './ProjectCopy.css'
 
+// Copy links for one project; the Sharing page also reads it for the row's status.
+export function useProjectCopyShares(projectId) {
+  return useQuery({ queryKey: ['project-copy', projectId, 'shares'], queryFn: ({ signal }) => projectCopyRequest(`/projects/${encodeURIComponent(projectId)}/shares`, { signal }), retry: false })
+}
+
+// Links that can still create copies: not stopped and not expired.
+export function activeCopyShareCount(shares) {
+  return (shares || []).filter(share => !share.revoked_at && parseApiTimestamp(share.expires_at) > Date.now()).length
+}
+
 export default function ProjectCopyPanel({ project }) {
   const [selection, setSelection] = useState(null)
   const [created, setCreated] = useState(null)
@@ -15,7 +25,7 @@ export default function ProjectCopyPanel({ project }) {
   const [confirmStop, setConfirmStop] = useState('')
   const prefix = `/projects/${encodeURIComponent(project.id)}`
   const preview = useQuery({ queryKey: ['project-copy', project.id, 'preview'], queryFn: ({ signal }) => projectCopyRequest(`${prefix}/preview`, { signal }), retry: false })
-  const shares = useQuery({ queryKey: ['project-copy', project.id, 'shares'], queryFn: ({ signal }) => projectCopyRequest(`${prefix}/shares`, { signal }), retry: false })
+  const shares = useProjectCopyShares(project.id)
   const files = preview.data?.files || []
   const selected = selectedCopyPaths(selection, preview.data)
   const selectedBytes = files.filter(file => selected.includes(file.path)).reduce((sum, file) => sum + file.size, 0)

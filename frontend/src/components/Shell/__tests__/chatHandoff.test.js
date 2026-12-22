@@ -30,7 +30,7 @@ test('chat display readiness admits only coordinate-complete cached transcripts'
     'only canonical caches containing the durable row may paint or validate',
   )
   assert.match(chatView,
-    /const initialSavedAnchorKey = savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedReadingAnchorHasNestedPart\(chatId\)[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
+    /: savedReadingAnchorHasNestedPart\(chatId\)\s*const initialSavedAnchorKey = handoffMode \? handoffAnchorKey : savedReadingAnchorKey\(chatId\)[\s\S]*const initialCacheEntryState = chatCacheEntryState\([\s\S]*savedCoordinateHasNestedPart[\s\S]*initialCacheEntryState === 'missing'[\s\S]*'cache-validating'/,
     'mount paints a safe cache or mounts an exact-part cache behind validation')
   assert.match(chatView,
     /const activationCacheEntryState = chatCacheEntryState\([\s\S]*const activationShownCacheState = keepsOfflineFrame\s*\? activationLatestCacheState\s*: activationCacheEntryState[\s\S]*setLoading\(activationShownCacheState === 'missing'\)[\s\S]*activationCacheEntryState === 'validating'[\s\S]*'cache-validating'/,
@@ -165,7 +165,7 @@ test('activation presents a confirmed running transcript while stream catch-up r
     'an activation error before ready must not erase the unconsumed saved coordinate')
   assert.match(
     chatView,
-    /setInitialEntryPhase\(attachesToStream \? 'stream-catchup' : 'ready'\)[\s\S]*if \(running\) \{[\s\S]*connectToStream\(false\)/,
+    /setInitialEntryPhase\(settledEntryPhase\(\{\s*attachesToStream,\s*detached: hasUnloadedNewerRef\.current,\s*\}\)\)[\s\S]*if \(running\) \{[\s\S]*if \(attachesToStream\) \{\s*connectToStream\(false\)/,
     'a running persisted frame keeps an explicit reconciliation phase while its stream attaches',
   )
   assert.match(

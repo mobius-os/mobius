@@ -74,7 +74,7 @@
   border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 9%, var(--surface));
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-size: 12px;
   font-weight: 700;
 }
@@ -109,6 +109,31 @@
   line-height: 1.45;
   margin-bottom: 8px;
   color: var(--text);
+}
+
+/* A connected service's card drawn as an owner-requests entry
+   (OwnerRequestsPanel.css). Its question is one Markdown text, so a shell
+   from before an update still shows all of it: the bold prompt first, as the
+   block's prompt reads; a plain line of why in the block's muted context
+   style; then the service's preview (the email a held send would deliver) in
+   its quote box at reading size. Answered, only the unchosen choices fade:
+   the prompt and preview stay legible as the record of what was approved.
+   That block puts Submit in its foot; here it is the card's own last child,
+   at the same trailing edge. */
+.qcard.owner-requests.qcard--request-look .qcard__text {
+  font-weight: 400;
+}
+.qcard.owner-requests.qcard--request-look .qcard__text > .md-blocks > .md-paragraph:not(:first-child) {
+  color: color-mix(in srgb, var(--muted) 72%, var(--text));
+  font-size: 14px;
+  line-height: 1.5;
+}
+.qcard.owner-requests.qcard--request-look .qcard__text .md-blockquote {
+  color: var(--text);
+  font-size: 14.5px;
+}
+.qcard.owner-requests.qcard--request-look > .qcard__submit {
+  margin: 12px 0 0 auto;
 }
 
 /* Reuse chat Markdown without its transcript gutter or roomier line height. */
@@ -347,8 +372,16 @@
   width: 100%;
   min-width: 0;
   min-height: 38px;
-  padding: 10px 11px;
-  border: 0;
+  /* The space above and below the text is a transparent border, not
+     padding: borders sit outside the scrolling area, so a reply taller than
+     the cap scrolls in whole lines between steady margins. As padding, the
+     top margin scrolled away (clipping the first visible line against the
+     divider) while the caret's line rested inside the bottom one. Taps on
+     it still land in the field. */
+  --qcard-input-edge: 10px;
+  padding: 0 11px;
+  border: solid transparent;
+  border-width: var(--qcard-input-edge) 0;
   border-radius: inherit;
   background: transparent;
   color: var(--text);
@@ -363,7 +396,8 @@
   /* Grow with the answer while the chat scroll owner keeps the surrounding
      reading position anchored. Older browsers use the measured JSX fallback. */
   field-sizing: content;
-  max-height: 180px;
+  /* Whole lines, so the scrolled view never shows a partial one at rest. */
+  max-height: calc(var(--qcard-input-edge) * 2 + 1.45em * 8);
   overflow-y: auto;
   overscroll-behavior-y: auto;
   resize: none;
@@ -511,7 +545,7 @@
   margin-top: 0;
 }
 .qcard__q--missing .qcard__hint {
-  color: var(--accent-text, var(--accent));
+  color: var(--text);
   font-weight: 600;
 }
 

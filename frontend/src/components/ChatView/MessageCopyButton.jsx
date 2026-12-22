@@ -5,14 +5,16 @@
    so native text selection and its action menu stay fully available (the
    chatUiPolish test locks that invariant).
    `read(button)` returns `{ plainText, markdown? }` at tap time, so a reply can
-   read its rendered answer; a failed copy says so instead of doing nothing. */
+   read its rendered answer; a failed copy says so instead of doing nothing.
+   `pending` keeps the button in place but disabled while the full text is not
+   loaded yet, so a partial answer is never copied. */
 import { useEffect, useRef, useState } from 'react'
 import { Check, Copy } from '@openai/apps-sdk-ui/components/Icon'
 import { writeClipboard } from './messageCopy.js'
 
 const COPY_STATUS = { copied: 'Copied', failed: 'Couldn’t copy' }
 
-export default function MessageCopyButton({ read }) {
+export default function MessageCopyButton({ read, pending = false }) {
   const [copyState, setCopyState] = useState('idle')
   const timerRef = useRef(null)
 
@@ -35,9 +37,10 @@ export default function MessageCopyButton({ read }) {
       <button
         type="button"
         className={`chat__msg-copy chat__msg-copy--${copyState}`}
+        disabled={pending}
         onClick={handleCopy}
-        aria-label={status || 'Copy message'}
-        title={copyState === 'failed' ? 'Try copying again' : 'Copy message'}
+        aria-label={pending ? 'Full reply not loaded yet' : status || 'Copy message'}
+        title={pending ? 'Full reply not loaded yet' : copyState === 'failed' ? 'Try copying again' : 'Copy message'}
       >
         {copyState === 'copied'
           ? <Check width={14} height={14} aria-hidden="true" />

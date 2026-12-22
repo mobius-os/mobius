@@ -49,9 +49,11 @@ async def _drive_turn(chat_id, monkeypatch, *, expected_include):
 
   def fake_connector_plan(
     _db, *, include_owner_connectors, owner_id, owner_epoch,
-    browser_grant_id, chat_id, only_urls,
+    browser_grant_id, chat_id, only_urls, app_chat_id,
   ):
     observed.append(include_owner_connectors)
+    # An app chat's connections are bound to the app chat that was given them.
+    assert (app_chat_id is not None) == (only_urls is not None and include_owner_connectors)
     filters.append(only_urls)
     assert type(owner_id) is int and type(owner_epoch) is int
     assert browser_grant_id is None

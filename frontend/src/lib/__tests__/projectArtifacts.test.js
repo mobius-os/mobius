@@ -15,8 +15,14 @@ import {
   isArtifactBuildEvent,
   isBuilding,
   normalizeArtifacts,
-  queueArtifactBuildsAfterSourceChange,
 } from '../projectArtifacts.js'
+import {
+  dropBuildLogsOfBuilding,
+  hostRebuildsResults,
+  pinnedPreviewRevision,
+  queueArtifactBuildsAfterSourceChange,
+  settleBuildLog,
+} from '../projectArtifactViews.js'
 
 test('normalizeArtifacts reads a bare array or an envelope, and drops malformed rows', () => {
   assert.deepEqual(normalizeArtifacts([{ id: 'a' }, { id: 'b' }]).map(r => r.id), ['a', 'b'])
@@ -40,24 +46,6 @@ test('build uses the registered result ID rather than the colliding filename hin
   const id = await buildProjectFileArtifact(client, response => response, 'project', 'Q1-summary.jsx', 'app')
   assert.equal(id, 'q1-summary-2')
   assert.deepEqual(built, [['project', 'q1-summary-2']])
-})
-
-test('a source change queues one idle envelope artifact and preserves build filters', async () => {
-  const queued = []
-  const outcomes = await queueArtifactBuildsAfterSourceChange({
-    artifacts: [
-      { id: 'site', status: 'idle' },
-      { id: 'busy', status: 'building' },
-      { id: 'missing', status: 'idle', source_missing: true },
-      { id: '' },
-    ],
-  }, async artifactId => {
-    queued.push(artifactId)
-  })
-
-  assert.deepEqual(queued, ['site'])
-  assert.equal(outcomes.length, 1)
-  assert.equal(outcomes[0].status, 'fulfilled')
 })
 
 test('artifactStatus and pill map the four states, unknown reads as idle', () => {
@@ -117,7 +105,7 @@ test('artifact presentation comes from the provider contract, not builder ids', 
   assert.equal(artifactTypeName(custom), 'Poster')
   assert.equal(artifactPreviewKind(custom), 'image')
   assert.equal(artifactEntryPath(custom), 'render/final.png')
-  assert.equal(artifactTypeName({ builder: 'latex' }), 'Result')
+  assert.equal(artifactTypeName({ builder: 'latex' }), 'Artifact')
 })
 
 test('artifact icons use only declared transport plus the platform App type', () => {
@@ -176,6 +164,32 @@ test('a fresh project opens on its main result when built, else on that result\'
   assert.equal(projectEntryTarget({ template, artifacts: [] }), null)
 })
 
+test('a project reopened in this tab returns to its saved place before any default', async () => {
+  const { projectEntryTarget } = await import('../projectArtifacts.js')
+  const { readProjectOpenTabs, rememberProjectOpenTabs, projectOpenTabsKey } = await import('../projectOpenTabs.js')
+  const project = {
+    template: { previews: [{ id: 'document' }] },
+    artifacts: [{ id: 'document', source: 'main.tex', has_output: false }],
+  }
+  const kept = new Map()
+  const storage = {
+    getItem: key => (kept.has(key) ? kept.get(key) : null),
+    setItem: (key, value) => kept.set(key, String(value)),
+    removeItem: key => kept.delete(key),
+  }
+  const key = projectOpenTabsKey('p1')
+  const reopen = () => projectEntryTarget(project, { place: readProjectOpenTabs(key, storage) })
+  assert.deepEqual(reopen(), { kind: 'file', path: 'main.tex' }, 'nothing saved: the main file')
+  rememberProjectOpenTabs(key, { tabs: ['chat:c1'], activeTab: 'chat:c1', files: null }, storage)
+  assert.equal(reopen(), null, 'a saved chat in front stays in front')
+  rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: true }, storage)
+  assert.equal(reopen(), null, 'a phone’s saved empty drawer stays')
+  rememberProjectOpenTabs(key, { tabs: [], activeTab: '', files: null, drawer: false }, storage)
+  assert.deepEqual(reopen(), { kind: 'file', path: 'main.tex' }, 'an emptied place lets the default apply again')
+  const built = { ...project, artifacts: [{ ...project.artifacts[0], has_output: true }] }
+  assert.deepEqual(projectEntryTarget(built, { place: readProjectOpenTabs(key, storage) }), { kind: 'result', artifactId: 'document' })
+})
+
 test('the main result follows declared preview order, not registry order', async () => {
   const { projectEntryTarget } = await import('../projectArtifacts.js')
   const template = { previews: [{ id: 'primary' }, { id: 'secondary' }] }
@@ -207,4 +221,58 @@ test('a collaborator source change refreshes a mounted, settled result to out of
     unsubscribe()
     client.clear()
   }
+})
+
+test('a preview keeps the last successful output while a rebuild runs or after it fails', () => {
+  const built = { status: 'ok', has_output: true, updated_at: '2026-01-01T00:00:00Z' }
+  let shown = pinnedPreviewRevision('', built)
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'building' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  shown = pinnedPreviewRevision(shown, { ...built, status: 'error' })
+  assert.equal(shown, '2026-01-01T00:00:00Z')
+  assert.equal(pinnedPreviewRevision(shown, { ...built, updated_at: '2026-01-02T00:00:00Z' }), '2026-01-02T00:00:00Z')
+  assert.equal(pinnedPreviewRevision('', { status: 'building', has_output: true }), '')
+})
+
+test('an open build log is dropped when its result builds again, so a rebuild never shows the old failure', () => {
+  const logs = { paper: { text: 'first failure' }, site: { text: 'site log' } }
+  assert.deepEqual(dropBuildLogsOfBuilding(logs, new Set(['paper'])), { site: { text: 'site log' } })
+  assert.equal(dropBuildLogsOfBuilding(logs, new Set(['other'])), logs)
+})
+
+test('a build log read does not reopen a panel closed or dropped while it loaded', () => {
+  const entry = { text: 'log', truncated: false }
+  assert.deepEqual(settleBuildLog({ paper: { loading: true } }, 'paper', entry), { paper: entry })
+  const closed = {}
+  assert.equal(settleBuildLog(closed, 'paper', entry), closed)
+  const reopenedWithText = { paper: { text: 'newer' } }
+  assert.equal(settleBuildLog(reopenedWithText, 'paper', entry), reopenedWithText)
+})
+
+test('a save asks for builds only on a host that does not rebuild results by itself', () => {
+  // The owner's own Möbius rebuilds after any save.
+  assert.equal(hostRebuildsResults({ id: 'p' }), true)
+  // A member reaching a current host: it says so.
+  assert.equal(hostRebuildsResults({ id: 'remote-1', autobuild: true }, { member: true }), true)
+  // A member reaching an older host, which never says so: the save asks.
+  assert.equal(hostRebuildsResults({ id: 'remote-1' }, { member: true }), false)
+})
+
+test('a save on an older host queues every idle result and preserves build filters', async () => {
+  const queued = []
+  const outcomes = await queueArtifactBuildsAfterSourceChange({
+    artifacts: [
+      { id: 'site', status: 'idle' },
+      { id: 'busy', status: 'building' },
+      { id: 'missing', status: 'idle', source_missing: true },
+      { id: '' },
+    ],
+  }, async artifactId => {
+    queued.push(artifactId)
+  })
+
+  assert.deepEqual(queued, ['site'])
+  assert.equal(outcomes.length, 1)
+  assert.equal(outcomes[0].status, 'fulfilled')
 })

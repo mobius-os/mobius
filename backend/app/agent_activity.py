@@ -9,8 +9,6 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from app.platform_tools import ROUTINE_CONTROL_TOOL_NAMES
-
 RESULT_PREFIX = "MOBIUS_APP_ACTIVITY_V1:"
 MAX_RESULT_SCAN_CHARS = 262_144
 _MAX_COMMAND_CHARS = 8192
@@ -202,14 +200,13 @@ def activity_from_app_tool(
 
 
 def is_routine_tool(tool: object, binding: AgentActivityBinding) -> bool:
-  """Whether the tool's owner declared its calls routine bookkeeping.
+  """Whether the tool's app declared its calls routine bookkeeping.
 
-  The platform declares its own control tools; an installed app declares its
-  tools in its manifest. The chat shows a successful routine call inside the
-  surrounding activity rather than as its own beat; a failed one stays visible.
+  An installed app declares it in its manifest. The chat shows a successful
+  routine call inside the surrounding activity rather than as its own beat; a
+  failed one stays visible.
   """
-  name = _control_tool_name(tool)
-  return name in ROUTINE_CONTROL_TOOL_NAMES or name in binding.routine_app_tools
+  return _control_tool_name(tool) in binding.routine_app_tools
 
 
 def is_app_tool_call(tool: object, binding: AgentActivityBinding) -> bool:

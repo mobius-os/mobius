@@ -247,17 +247,24 @@ def _failure(exc: BaseException) -> dict:
   """Keep the installer's code and retry verdict, as the single route does."""
   from app import install
 
-  if isinstance(exc, HTTPException):
-    detail = exc.detail
-    message = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
-    code = detail.get("code") if isinstance(detail, dict) else None
+  detail = exc.detail if isinstance(exc, HTTPException) else None
+  if isinstance(detail, dict):
+    message = detail.get("message", str(detail))
+    code = detail.get("code")
+  elif detail is not None:
+    message, code = str(detail), None
   else:
     message = "This update could not finish. Check it again before retrying."
     code = None
-  return {
+  failure = {
     "status": "failed", "error": message, "error_code": code,
     "retryable": install.transient_failure(exc)[0],
   }
+  # A restarted history waits for the owner's explicit acceptance; the Store
+  # shows its details, such as the publisher's reason, before they accept.
+  if isinstance(detail, dict) and isinstance(detail.get("history_restart"), dict):
+    failure["history_restart"] = detail["history_restart"]
+  return failure
 
 
 class AppUpdateBatches:
@@ -387,13 +394,16 @@ class AppUpdateBatches:
     """Off the loop: read the receipts and what their unfinished entries
     settled to. Touches no shared state; ``_start`` applies the result."""
     self.root.mkdir(parents=True, exist_ok=True)
-    # A crash mid-write leaves only atomic_write's temporary file. No batch is
-    # loaded yet, so no writer runs and any that remain are abandoned.
-    for leftover in self.root.glob(".*.tmp"):
-      leftover.unlink(missing_ok=True)
     expired = (datetime.now(UTC) - _RETAIN_COMPLETE).isoformat()
     loaded = []
-    for path in self.root.glob("*.json"):
+    # glob can hide a directory read error as an empty result. Let iterdir
+    # propagate it so admission stays closed until recovery succeeds.
+    for path in self.root.iterdir():
+      if path.match(".*.tmp"):
+        # No writer runs yet: a crash abandoned this atomic_write stage.
+        path.unlink(missing_ok=True)
+      if not path.match("*.json"):
+        continue
       # A corrupt receipt is not "no work". Fail visibly rather than silently
       # discarding an accepted batch.
       record = json.loads(path.read_text())
@@ -532,10 +542,14 @@ class AppUpdateBatches:
     if not actionable:
       return
     outcomes = await asyncio.to_thread(_settled_outcomes, actionable)
-    failed = {e["app_id"] for e in record["entries"] if e["status"] == "failed"}
+    # Another refresh may have confirmed installation while this read ran.
+    # Recheck each entry: a landed update stays landed, but a sibling may
+    # still need this result.
+    current = {e["app_id"]: e["status"] for e in record["entries"]}
     outcomes = {
       app_id: patch for app_id, patch in outcomes.items()
-      if app_id not in failed or patch.get("status") == "updated"
+      if current[app_id] in statuses
+      and (current[app_id] != "failed" or patch.get("status") == "updated")
     }
     if _apply(record, outcomes):
       try:

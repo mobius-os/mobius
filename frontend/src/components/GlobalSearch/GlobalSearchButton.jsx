@@ -1,3 +1,5 @@
+/* The header's search button stays in the first-paint bundle; the dialog it
+   opens (GlobalSearch.jsx) loads on first use. */
 import { MagnifyingGlassSearch } from '@openai/apps-sdk-ui/components/Icon'
 import { SHELL_SHORTCUTS, shortcutLabel } from '../../lib/keyboardShortcuts.js'
 import './GlobalSearchButton.css'

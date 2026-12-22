@@ -40,6 +40,9 @@ os.environ["MOBIUS_TEST_DATABASE_ISOLATED"] = "1"
 os.environ["MOBIUS_APP_BASE"] = f"{_tmp}/apps"
 os.environ["API_BASE_URL"] = "http://127.0.0.1:9"
 os.environ["MOEBIUS_SKIP_BOOTSTRAP"] = "1"
+# Every Claude turn starts and closes its own process unless a test opts in to
+# keeping it for the chat's next turn (test_claude_warm_processes.py).
+os.environ["MOBIUS_CLAUDE_WARM_PROCESSES"] = "0"
 # A test started in a managed container must neither adopt its live account
 # nor call its root-owned broker. Managed-login tests opt in with local fakes.
 os.environ["MOBIUS_SSO_ISSUER"] = ""
@@ -54,6 +57,15 @@ os.environ["MOBIUS_BAKED_BACKEND"] = f"{_tmp}/no-baked-backend"
 # update, domain, and version behavior. Railway tests opt in with monkeypatch.
 for _name in [name for name in os.environ if name.startswith("RAILWAY_")]:
   del os.environ[_name]
+
+# DATA_DIR above isolates derived paths only; a hardcoded /data write would
+# still hit a host's live volume and pass here while CI degrades. Deny those
+# writes before any app module (or its import-time startup code) loads.
+from tests import data_write_guard as _data_write_guard
+
+_data_write_guard.install(
+  str(Path(__file__).resolve().parents[2]), _tmp, tempfile.gettempdir(),
+)
 
 # Production entrypoint proves the image-owned filesystem half before FastAPI
 # starts. Reproduce that boundary in the host-only runtime so startup can
@@ -124,6 +136,27 @@ from app.routes import auth as auth_module
 from app.routes.auth import _limiter as auth_limiter
 from app.routes.notifications import limiter as notifications_limiter
 
+# platform_boot is image-owned boot code that runs before Settings exists, so
+# its /data paths are literal by design. Point them at the test DATA_DIR.
+from app import platform_boot as _platform_boot
+
+_platform_boot.UNREADY_BOOTS = Path(_tmp) / ".platform-unready-boots.json"
+_platform_boot.BOOT_LOG = Path(_tmp) / "logs" / "platform-boot.jsonl"
+
+# The saved release channel decides which release every updater test follows;
+# never the host's own choice.
+from app import platform_channel as _platform_channel
+
+_platform_channel.STATE_PATH = Path(_tmp) / ".platform-channel.json"
+
+# The owner_token fixture provisions a password-holding owner for about a third
+# of the suite, and each production-cost hash takes ~0.2 s of CPU. Tests check
+# hash format and verification, not the work factor, so use bcrypt's minimum.
+# test_password_hashing.py proves the shipped cost in a fresh interpreter.
+from app import auth as _password_auth
+
+_password_auth.BCRYPT_ROUNDS = 4
+
 # Disable rate limiters during tests.
 app.state.limiter.enabled = False
 auth_limiter.enabled = False
@@ -175,6 +208,14 @@ def real_end_orphaned_hosts(monkeypatch):
   real = helper_hosts.end_orphaned_hosts
   monkeypatch.setattr(helper_hosts, "end_orphaned_hosts", lambda: 0)
   return real
+
+
+@pytest.fixture(autouse=True)
+def no_real_download_exit(monkeypatch):
+  """Shared projects' rooms and builds get the download exit's address
+  without starting the real one (``egress_proxy``)."""
+  from app import egress_proxy
+  monkeypatch.setattr(egress_proxy, "address", lambda: ("127.0.0.1", 18129))
 
 
 @pytest.fixture(autouse=True)
@@ -329,7 +370,9 @@ def fresh_db():
   restart_util_mod._RESTART_ADMITTED = False
   chat_mod._clear_after_terminal_generation.clear()
   chat_mod._clear_after_terminal_status.clear()
+  chat_mod._clear_after_terminal_broadcast.clear()
   chat_mod._park_handoffs.clear()
+  chat_mod._stop_drain_takeovers.clear()
   chat_mod._next_limit_auto_resume_at = 0.0
   bc_mod._broadcasts.clear() if hasattr(bc_mod, "_broadcasts") else None
   # Activity log: clear the per-process debounce cache and delete any
@@ -606,6 +649,21 @@ def pytest_sessionfinish(session):
     return
   record = {path: round(seconds, 1) for path, seconds in sorted(_recorded_weights.items())}
   _SHARD_WEIGHTS.write_text(_json.dumps(record, indent=2) + "\n")
+
+
+@pytest.fixture(autouse=True)
+def _no_literal_data_writes():
+  """Fail a test whose code wrote a literal /data path, even if it swallowed
+  the PermissionError the guard raised (see tests/data_write_guard.py).
+  Denials from import time or a lingering thread surface on the next test."""
+  yield
+  violations = _data_write_guard.take_violations()
+  if violations:
+    pytest.fail(
+      "wrote the live /data volume instead of DATA_DIR: "
+      + "; ".join(sorted(set(violations))[:10]),
+      pytrace=False,
+    )
 
 
 @pytest.fixture(autouse=True)

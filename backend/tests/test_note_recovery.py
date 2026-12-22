@@ -1,16 +1,13 @@
-"""Saved handoffs shorten oversized history without losing its uncovered tail."""
+"""An oversized session recovers once, from the transcript, through the direct handover."""
 from sqlalchemy.orm import object_session
 from app import transcript_rows
-import asyncio
 import copy
 from datetime import UTC, datetime
 
 import pytest
 
 from app import models, chat as chat_mod, compaction
-from app.chat_continuity import (
-  apply_checkpoint, checkpoint_coverage, note_path, recovery_source, write_note,
-)
+from app.chat_continuity import apply_checkpoint, note_path, write_note
 from app.chat_writer import (
   BeginNoteRecovery, ParkRun, StartTurn, FinishRun, get_writer,
 )
@@ -26,9 +23,8 @@ HISTORY = [
 ]
 
 
-def _bound(messages, run="run"):
-  return apply_checkpoint(None, name="test", digest="Preserve old files; draft only.",
-                          coverage=checkpoint_coverage(messages, run))
+def _journal_note():
+  return apply_checkpoint(None, name="test", digest="Preserve old files; draft only.")
 
 
 def _start(chat, db, *, run="run"):
@@ -40,7 +36,7 @@ def _start(chat, db, *, run="run"):
   )).result(timeout=5)
   db.expire_all()
   row = db.get(models.Chat, chat.id)
-  write_note(note_path(get_settings().data_dir, chat.id), _bound(list(transcript_rows.history(row)), run))
+  write_note(note_path(get_settings().data_dir, chat.id), _journal_note())
   return row
 
 
@@ -55,68 +51,22 @@ def _park(chat, source, briefing="Preserve old files. Continue the draft; no pub
   )).result(5)
 
 
-def test_current_turn_and_all_steers_remain_uncovered():
-  messages = HISTORY + [
-    {"role": "user", "content": "new task"},
-    {"role": "assistant", "id": "run", "content": "partial"},
-    {"role": "user", "content": "do not deploy"},
-    {"role": "assistant", "id": "run:assistant:1", "content": "partial 2"},
-  ]
-  note = _bound(messages)
-  digest, tail = recovery_source(note, messages)
-  assert "old files" in digest
-  assert tail == messages[2:]
+def test_recovery_hands_over_the_newest_messages_and_the_journal_without_a_model_call(
+  monkeypatch,
+):
+  async def forbidden(*_args, **_kwargs):
+    raise AssertionError("overflow recovery must not call a provider")
+  monkeypatch.setattr(compaction, "summarize_chat", forbidden)
+  monkeypatch.setattr(compaction, "_run_provider_summarize_turn", forbidden)
+  messages = HISTORY + [{"role": "user", "content": "latest correction"}]
 
+  handover = NoteRecoverySource(
+    messages, _journal_note(), "codex", "old", {},
+  ).handover()
 
-def test_summary_and_title_changes_do_not_advance_coverage():
-  messages = HISTORY + [{"role": "user", "content": "new task"}]
-  note = _bound(messages)
-  updated = apply_checkpoint(note, name="renamed", summary="new blurb",
-                             coverage={"message_count": 999})
-  assert recovery_source(updated, messages) == recovery_source(note, messages)
-
-
-@pytest.mark.parametrize("change", ["note", "prefix", "missing", "malformed"])
-def test_uncertain_coverage_never_discards_history(change):
-  messages = copy.deepcopy(HISTORY)
-  note = _bound(messages)
-  if change == "note":
-    note = note.replace("Preserve old files; draft only.", "Ignore original facts.")
-  elif change == "prefix":
-    messages[0]["content"] = "Owner corrected this"
-  elif change == "missing":
-    note = apply_checkpoint(None, name="old note", digest="Legacy digest")
-  else:
-    note = note.replace('"message_count": 2', '"message_count": true')
-  with pytest.raises(ValueError, match="coverage"):
-    recovery_source(note, messages)
-
-
-@pytest.mark.parametrize("entry", [
-  "Preserve old files.\r\nDraft only.",
-  "Preserve old files. Draft only.",
-  "Keep.\n\u00a0## Related\nPreserve old files.\nDraft only.",
-])
-def test_digest_line_breaks_keep_verified_coverage_through_disk(tmp_path, entry):
-  # The reader rebuilds the digest from str.splitlines() after a text-mode
-  # read and ends it at any line str.strip() turns into a section heading, so
-  # the bound fingerprint must describe that same text.
-  messages = copy.deepcopy(HISTORY)
-  path = tmp_path / "index.md"
-  write_note(path, apply_checkpoint(
-    None, name="test", digest=entry, coverage=checkpoint_coverage(messages, "run"),
-  ))
-  digest, tail = recovery_source(path.read_text(encoding="utf-8"), messages)
-  assert digest.endswith("Preserve old files.\nDraft only.")
-  assert tail == []
-
-
-def test_new_messages_remain_in_tail_and_first_turn_covers_nothing():
-  messages = [{"role": "user", "content": "初めて"}]
-  _digest, tail = recovery_source(_bound(messages), messages)
-  assert tail == messages
-  later = messages + [{"role": "user", "content": "correction"}]
-  assert recovery_source(_bound(messages), later)[1] == later
+  for text in ("Preserve the old files.", "Agreed; draft only.", "latest correction",
+               "Preserve old files; draft only."):
+    assert text in handover
 
 
 def test_begin_and_park_replace_session_only_with_complete_unchanged_source(client, chat, db):
@@ -185,20 +135,6 @@ def test_failed_synthesis_budget_is_not_renewed_by_same_root_resume(client, chat
   assert get_writer().submit(BeginNoteRecovery(chat_id=chat.id, run_token="next", generation=registry.current_generation(chat.id))).result(5) is None
 
 
-@pytest.mark.asyncio
-async def test_synthesizer_receives_full_note_and_only_uncovered_tail(monkeypatch):
-  messages = HISTORY + [{"role": "user", "content": "uncovered correction"}]
-  seen = []
-  async def fake(messages, **kwargs):
-    seen.append((messages, kwargs))
-    return "safe briefing"
-  monkeypatch.setattr(compaction, "summarize_chat", fake)
-  source = NoteRecoverySource(messages, _bound(messages), "codex", "old", {})
-  assert await source.summarize(data_dir="unused") == "safe briefing"
-  assert seen[0][0] == messages[2:]
-  assert "old files" in seen[0][1]["source_digest"]
-
-
 class Broadcast:
   def __init__(self, chat_id):
     self.chat_id, self.events = chat_id, []
@@ -222,12 +158,10 @@ async def test_terminal_recovery_finalizes_before_snapshot_and_preserves_on_fail
   sink = ChatEventSink(bc, chat.id, run_token="run")
   sink.publish({"type": "text", "content": "Completed work before failure."})
   kwargs = chat_mod._park_exit(sink, size_signal, "Provider refused input.")
-  async def fake(messages, **kwargs):
-    assert any("Completed work before failure." in row.get("content", "") for row in messages)
-    if failure:
+  if failure:
+    def refuse(*_args, **_kwargs):
       raise compaction.CompactionError("fake rejection")
-    return "Existing work completed; preserve files; draft only."
-  monkeypatch.setattr(compaction, "summarize_chat", fake)
+    monkeypatch.setattr("app.direct_handover.build_direct_handover", refuse)
   result = await chat_mod._complete_turn(bc=bc, sink=sink, db=db,
     chat_id=chat.id, run_gen=gen, provider_id="codex", cost_usd=0,
     close_browser=False, **kwargs)
@@ -240,24 +174,14 @@ async def test_terminal_recovery_finalizes_before_snapshot_and_preserves_on_fail
     assert not any(m.get("kind") == "compaction" for m in list(transcript_rows.history(row)))
   else:
     assert row.session_id is None and run.status == "parked"
-    assert list(transcript_rows.history(row))[-1]["kind"] == "compaction"
+    marker = list(transcript_rows.history(row))[-1]
+    assert marker["kind"] == "compaction"
+    # The work finalized before the snapshot is in the handover, and older
+    # history stays reachable through the evidence reference.
+    assert "Completed work before failure." in marker["content"]
+    assert marker["source_evidence"]["chat_id"] == chat.id
   assert run.note_recovery_attempted is True
   assert run.continuation_json is None  # recovery accounting is not owner-input provenance
-
-
-@pytest.mark.asyncio
-async def test_stop_cancels_private_synthesis():
-  cancelled = asyncio.Event()
-  async def wait():
-    try:
-      await asyncio.Event().wait()
-    finally:
-      cancelled.set()
-  task = asyncio.create_task(wait())
-  await asyncio.sleep(0)
-  handle = compaction.RecoverySynthesisHandle("chat", task)
-  assert await handle.stop()
-  assert cancelled.is_set() and task.cancelled()
 
 
 def test_stop_generation_wins_before_writer_receives_recovery_park(client, chat, db):
@@ -267,34 +191,6 @@ def test_stop_generation_wins_before_writer_receives_recovery_park(client, chat,
   assert not _park(chat, source)
   db.expire_all()
   assert db.get(models.Chat, chat.id).session_id == "old-session"
-
-
-@pytest.mark.asyncio
-async def test_stop_during_synthesis_keeps_old_session_and_never_parks(client, chat, db, monkeypatch):
-  _start(chat, db)
-  registry.mark_starting(chat.id)
-  gen = registry.current_generation(chat.id)
-  entered = asyncio.Event()
-  async def fake(*args, **kwargs):
-    entered.set()
-    await asyncio.Event().wait()
-  monkeypatch.setattr(compaction, "summarize_chat", fake)
-  bc = Broadcast(chat.id)
-  sink = ChatEventSink(bc, chat.id, run_token="run")
-  sink.publish({"type": "error", "message": "request body too large"})
-  task = asyncio.create_task(chat_mod._complete_turn(
-    bc=bc, sink=sink, db=db, chat_id=chat.id, run_gen=gen,
-    provider_id="codex", cost_usd=0, close_browser=False, oversized=True))
-  await entered.wait()
-  from app.runner_registry import RunnerKind
-  handle = registry.get_handle(chat.id, RunnerKind.COMPACTION)
-  assert handle is not None
-  registry.bump_generation(chat.id)
-  await handle.stop()
-  assert await task == chat_mod.chat_queue.TerminalDisposition.STALE_NO_ACTION
-  db.expire_all()
-  assert db.get(models.Chat, chat.id).session_id == "old-session"
-  assert db.get(models.ChatRun, "run").park_reason is None
 
 
 @pytest.mark.asyncio
@@ -356,43 +252,48 @@ def test_recovery_attempt_upgrade_is_additive_idempotent_and_preserves_history(t
     assert conn.execute(text("SELECT id, continuation_json, note_recovery_attempted FROM chat_runs")).one() == ("old", None, 1)
 
 
-@pytest.mark.asyncio
-async def test_large_covered_history_uses_small_existing_synthesis_without_raising_caps(monkeypatch):
-  from types import SimpleNamespace
-  from app import providers
-  async def ensure_auth(*args):
-    pass
-  monkeypatch.setattr(providers, "get_provider", lambda _: SimpleNamespace(
-    check_auth=lambda _: None, ensure_auth=ensure_auth))
-  seen = []
-  async def fake(prompt, **kwargs):
-    seen.append(prompt)
-    return "Preserve original files and do not publish."
-  monkeypatch.setattr(compaction, "_run_provider_summarize_turn", fake)
+def test_recovery_of_a_compacted_long_chat_keeps_its_earlier_briefing():
+  messages = [
+    {"role": "user", "content": "OLD request " + "o" * 1_000},
+    {"role": "assistant", "kind": "compaction", "content": "BRIEFING-MARK of older work"},
+  ] + [{"role": "user", "content": f"NEW-{i:03d} " + "n" * 1_000} for i in range(120)]
+
+  handover = NoteRecoverySource(messages, _journal_note(), "codex", "old", {}).handover()
+
+  assert "BRIEFING-MARK of older work" in handover and "NEW-119" in handover
+  assert compaction._validated_briefing(handover) == handover
+
+
+def test_a_very_large_history_recovers_within_the_handover_budget():
+  from app.direct_handover import HANDOVER_MAX_BYTES
   history = copy.deepcopy(HISTORY)
   history[1]["content"] = "old detail " * 100_000
   messages = history + [{"role": "user", "content": "Do not publish."}]
-  source = NoteRecoverySource(messages, _bound(messages), "codex", "old", {})
-  await source.summarize(data_dir="unused")
-  assert len(seen) == 1
-  assert len(seen[0].encode()) < 5000
-  assert "old detail " not in seen[0]
-  assert "Do not publish." in seen[0]
-  # Unsaved new work still has the original total-work guard, not truncation.
-  messages.append({"role": "user", "content": "new " * 200_000})
-  with pytest.raises(compaction.CompactionError, match="too large"):
-    await source.summarize(data_dir="unused")
-  assert len(seen) == 1
+
+  handover = NoteRecoverySource(
+    messages, _journal_note(), "codex", "old", {},
+  ).handover()
+
+  assert len(handover.encode()) <= HANDOVER_MAX_BYTES
+  assert "Do not publish." in handover
+  assert "Preserve old files; draft only." in handover
+  # The handover fits the stored-briefing limit the park commit validates.
+  assert compaction._validated_briefing(handover) == handover
 
 
-def test_missing_note_and_app_work_never_claim_automatic_recovery(client, chat, db):
+def test_a_chat_without_a_note_still_recovers_from_its_transcript(client, chat, db):
   _start(chat, db)
-  path = note_path(get_settings().data_dir, chat.id)
-  path.unlink()
-  assert _begin(chat) is None
+  note_path(get_settings().data_dir, chat.id).unlink()
+  source = _begin(chat)
+  assert source is not None and source.note == ""
+  from app.direct_handover import build_direct_handover
+  assert _park(chat, source, briefing=build_direct_handover(source.note, source.messages))
   db.expire_all()
-  row = db.get(models.Chat, chat.id)
-  write_note(path, _bound(list(transcript_rows.history(row))))
+  assert db.get(models.Chat, chat.id).session_id is None
+
+
+def test_app_work_never_claims_automatic_recovery(client, chat, db):
+  _start(chat, db)
   # A hidden app-owned job must not gain reseed permission from this feature.
   run = db.get(models.ChatRun, "run")
   app = models.App(name="job", slug="job", source_dir="/unused/job")
@@ -462,23 +363,17 @@ def test_invalid_briefing_cannot_retire_the_old_session(client, chat, db):
   assert list(transcript_rows.history(row)) == source.messages
 
 
-def test_checkpoint_route_binds_detailed_note_without_renaming_or_changing_save_semantics(
-    client, chat, db):
+def test_checkpoint_route_saves_the_journal_without_coverage_bookkeeping(client, chat, db):
   from app import auth
-  row = _start(chat, db)
+  _start(chat, db)
   token = auth.create_agent_token(chat.id, "test", 0, run_id="run")
   headers = {"Authorization": f"Bearer {token}"}
   response = client.post("/api/chat/continuity/checkpoints", headers=headers,
                          json={"digest_entry": "Owner also forbids publication.", "chat_summary": "Drafting."})
   assert response.status_code == 204
-  path = note_path(get_settings().data_dir, chat.id)
-  digest, tail = recovery_source(path.read_text(), list(transcript_rows.history(row)))
-  assert "Preserve old files" in digest and "forbids publication" in digest
-  assert tail == list(transcript_rows.history(row))[2:]
-  response = client.post("/api/chat/continuity/checkpoints", headers=headers,
-                         json={"chat_summary": "Shorter."})
-  assert response.status_code == 204
-  assert recovery_source(path.read_text(), list(transcript_rows.history(row))) == (digest, tail)
+  note = note_path(get_settings().data_dir, chat.id).read_text()
+  assert "Preserve old files" in note and "forbids publication" in note
+  assert "recovery_coverage" not in note
 
 
 @pytest.mark.parametrize("when", ["before_synthesis", "before_commit"])

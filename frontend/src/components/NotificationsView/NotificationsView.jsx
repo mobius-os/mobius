@@ -30,6 +30,7 @@ const ICONS = {
 // and targets pass through the fail-closed shared parser before navigation.
 export default function NotificationsView({
   active = false,
+  trayRef,
   onOpenTarget,
   onClearAll,
   onDismiss,
@@ -145,6 +146,7 @@ export default function NotificationsView({
 
   return (
     <section
+      ref={trayRef}
       id="notification-preview"
       className="notifications"
       aria-labelledby="notification-preview-title"
@@ -226,7 +228,8 @@ export default function NotificationsView({
                 </span>
                 <span className="notifications__row-main">
                   <span className="notifications__row-title">
-                    New shell ready.
+                    New shell ready.{' '}
+                    <span className="notifications__update-badge">Update</span>
                   </span>
                   <span className="notifications__row-body">
                     Reload to use the latest interface changes.

@@ -85,7 +85,9 @@ retire a key that may still work), and 503 `credits_unavailable` when
 mobius.you cannot supply a usable key. A refused key (`key_refused` or
 `invalid_api_key` in the summary's `error`) is replaced by the same call,
 which Settings offers as **Reconnect credits**.
-Shared-browser guests and delegated helpers cannot pair.
+Pairing and the other wallet writes (buying, funding, publishing a price,
+payouts) take the owner's own input or an accepted `credits_manage` grant:
+never a shared-browser guest, an agent, or an app token an agent minted.
 The paired service keeps the owner's credits, never this Möbius's database.
 `credits_manage` works only for installed Store apps with accepted owner
 consent. Owner-built local apps never get it, even if their `mobius.json`
@@ -103,17 +105,89 @@ adds one asks again): never the browser frame, a public invocation, or a
 service a shared-browser guest or delegated helper invoked, and never a seller the grant does not
 list (`seller_not_allowed`). Each charge names the paying app (its package id,
 or its slug when no package id is recorded) as `buyer_app`. The service reads the
-published price; the app cannot choose it, only refuse to pay more than `max_price_micro`, the
-price it showed the owner. Retrying the same idempotency key charges once;
-the key is scoped to the paying app before it reaches the service, so two apps
-that pick the same key never replay each other's charge. An upstream 5xx,
+published price; the app cannot choose it, only decline a quote greater than
+its `max_price_micro`. Pay authorizes at most the quoted price and only on the
+credits connection that supplied it. A higher price needs fresh approval.
+Retrying the same idempotency key charges once; the key is scoped to the paying
+app before it reaches the service. A packaged app keeps its package scope.
+Without a package, the scope is one installation, not its reusable row number
+or slug. Pending questions and answers always belong to one installation.
+Restoring from trash preserves it; purging and installing again does not.
+Taking back consent retires open questions and unused Pay approvals.
+Accepting again does not erase the wallet history: retry with the same key
+to recover a completed payment or request a fresh Pay.
+
+When a package ID is assigned to an existing installation, retries check
+the package key first and then that installation's earlier key. A matching
+payment is read back, not bought again. A pending question or already
+confirmed charge keeps its original key. Concurrent retries share the
+installation's decision. A charge still in progress at confirmation expiry
+or a quote overtaken by a charge can return 503 `charge_outcome_unknown`:
+retry with the same key. Disconnecting credits does not release a held
+confirmation for use with another wallet.
+Before sending a payment, Möbius saves the scoped key, wallet fingerprint and
+service, not consent or credentials. If the result is uncertain, retries stay on that
+wallet and key even after a restart, package assignment, or a refused retry.
+After the owner reconnects the same service with a replacement key, a retry
+asks the wallet for the recorded booking under the sent key: a booking there
+returns its receipt (the service searches only its caller's own account), and
+none returns 409 `pairing_changed`. Nothing is resent on a new connection, and
+another service is never asked. An unused Pay stays with the connection it was
+shown under.
+For an unresolved attempt, a changed limit or expired confirmation may
+require Pay again on a booking miss; this never authorizes switching payment references.
+Assignment records the package and installation IDs together, even if the
+app never asks about the purchase again. The local duplicate-payment record
+keeps scoped key hashes, a wallet fingerprint and status for completed
+installation and package purchases without automatic expiry, including
+after removal. It does not keep amounts, receipts, authorizations or wallet
+credentials. A package purchase recovered from the wallet also gets a
+record. Retry on the original connection: a missing settled booking in either
+scope stops checkout with 503 `charge_outcome_unknown` rather than asking for Pay.
+On reinstall, an earlier installation's use of its own local key blocks the purchase
+with 503 `charge_outcome_unknown` without disclosing its receipt. Check the
+wallet before proceeding. Never change keys to get around this refusal.
+When the wallet replays a charge in either mode, Möbius checks its current
+booking on the same wallet. A full or partial refund returns 409
+`charge_reversed`; an unverifiable replay returns 503 `charge_outcome_unknown`.
+
+Before a new Pay in either mode, even after restart, Möbius first looks
+for the package's booking (if packaged) and then the installation's.
+An unresolved dispatch takes precedence: only its original reference
+can establish payment. A competing booking under the other reference
+returns 503 `charge_outcome_unknown` rather than choosing a receipt.
+If the local journal is damaged or missing from
+the initialized payment directory, checkout stops. Preserve that directory
+with the wallet data: loss or rollback of the entire directory cannot be
+distinguished from first use or an older state. Reconcile with the wallet
+before retrying after data loss.
+A matching, still-paid call returns its receipt without another price
+quote or question. If neither key was used and the installation already
+existed when this version was installed, the wallet must also rule out a
+booking under its row number, the key the stable release paid local apps
+under. A later installation that reuses a purged row number never inherits
+that history. Such a booking is never returned as a receipt: it answers
+409 `legacy_payment_unverified` before any question, missing-listing or
+changed-price refusal, and nothing is charged. Stop and check the wallet; do
+not rotate the key. In listing mode a handle retry with no booking under any
+of these keys answers `listing_required`.
+A lookup that cannot answer leaves the outcome unknown. A credits service
+released before booking lookup refuses every checkout, local or packaged, handle
+or listing, with 409 `credits_service_outdated` before any question, nothing
+charged. A revoked key reading a booking answers 409
+`key_refused` or `invalid_api_key` and leaves the payment pending under its key. Missing
+installation identity refuses checkout with 503 `installation_unavailable`.
+An upstream 5xx,
 transport failure or unreadable receipt on `/charges` answers 503
 `charge_outcome_unknown`: the charge may have been made. Retry with the same
 idempotency key, never a new one. The client never retries automatically.
 Nothing is charged until the owner presses Pay on a sheet the shell shows
 over the app: until then the charge answers 409 `confirmation_required` (the
-app retries the same key). A cancel answers 403 `payment_declined` to every
-retry with that key for ten minutes; asking again takes a new key. A price
+app retries the same key). Cancel before dispatch answers 403 `payment_declined`
+to every retry with that key for ten minutes. Cancel on a retry stops another
+dispatch, not the earlier attempt. Keep the same key: a recorded payment
+returns its receipt, a refund returns 409 `charge_reversed`, and an unresolved
+attempt returns 503 `charge_outcome_unknown` while the cancellation holds. A price
 that cannot be read (502 `price_unreadable`), is unpriced (`price_not_found`), or
 exceeds `max_price_micro` (`price_changed`) is refused before the owner is
 asked. Charges are paid from credits only: any `method` other than
@@ -125,12 +199,42 @@ Other refusals keep the service's `detail.code` and message (`not_paired`,
 charge id, the amount charged, and whether the service replayed an earlier
 identical charge; a refusal likewise keeps only the figures about the call
 (`required_micro`, `price_micro`, `max_price_micro`), never the owner's
-balance or a key's spend cap. An app that also holds `credits_manage` keeps
+balance or a key's spend cap. The same privacy rule applies to public price
+reads, which return only the currency and published prices to a paying app.
+An app that also holds `credits_manage` keeps
 every field. `not_paired` means the owner has not connected credits yet.
 A refused key answers 409 `key_refused` or the service's `invalid_api_key`,
 and an address that is not a credits service answers 502 `not_found`, so
 neither reads as the caller's own sign-in failing.
 Balance, history and purchase reads refuse a shared-browser guest.
+
+**Listing-bound Pay.** When the operator turns on `credits_listing_binding`
+(off by default), a handle no longer names who is paid. A charge also sends
+the `listing_id` that came with the price the app showed, and the grant names
+the creator by durable id: `"seller:<authority>.<seller_ref>/<app>"`, where
+`seller_ref` is the creator's credits account id (the listing's `seller_ref`)
+and `<authority>` is the first 32 hex digits of the SHA-256 of the credits
+service address in its canonical spelling (lowercase scheme and host, no
+default port, no trailing slash). `"*/<app>"` still covers every creator. A
+charge without `listing_id` then pays nothing: it answers the charge already
+booked under that key before the switch (so a retry whose answer was lost
+still learns it was paid) or 409 `listing_required`. A charge with
+`listing_id` that has no Pay held for its key (its first ask, or a retry
+after Möbius restarted) also answers a charge already booked for that same
+listing under the key, even if the listing is no longer for sale, before it
+is quoted; only when nothing is booked does it go on to the quote, the grant
+and Pay. A booking for another call under the key answers 409
+`idempotency_conflict`, and one the service has since reversed in whole or
+part answers 409 `charge_reversed` (it no longer pays for the call; buying
+again takes a new key). A lookup that fails or answers unreadably answers 503
+`charge_outcome_unknown`: retry with the same key. Outside this mode a
+charge with `listing_id` answers 409 `stable_listing_unavailable`. The
+permission review names each such creator by their credits wallet alias and
+service host, read from the service; the alias is not the creator's
+mobius.you directory handle, which can change on its own. While the creators
+cannot be read (credits not connected, the service unreachable, or a creator
+from another service), the review stays open with the reason and cannot be
+allowed until they can.
 
 A marketplace that unlocks an item for a buyer on another Möbius checks the
 charge id that buyer's Möbius reports before unlocking:
@@ -163,6 +267,27 @@ it. Reading a seller's published prices also admits a `spend_credits` app.
 The summary and purchase terms carry a `pairing` id that changes when the
 service or its key does; a top-up that names an earlier `pairing` is refused
 with 409 `pairing_changed`, so nothing is bought on another service's terms.
+Pass that same `pairing` on each `GET /transactions` page to pin the history.
+To move earnings, confirm the summary's terms and use
+`POST /v2/payouts/convert` with `pairing` and `amount_micro` (the exact
+`earnings.keepable_micro`); the original `/convert` requires the same terms.
+A withdrawal takes two steps, because Stripe's fee comes out of it:
+`POST /payouts/quote` with `pairing`, `amount_minor` (at least
+`earnings.minimum_withdrawal_minor`, at most what is withdrawable) and the
+opaque `earnings.destination_ref` as `destination_ref` reserves the earnings
+and answers the quote, which `earnings.quote` also shows. Show the owner its
+`send_minor`, `fee_minor` and `receive`, then send exactly that quote with
+`POST /payouts/{payout_id}/confirm`, `pairing` and its `quote_version`, or
+return the earnings with `POST /payouts/{payout_id}/cancel` and `pairing`.
+If Stripe couldn't be read, the withdrawal is reserved without a quote (a
+`quoted` entry in `earnings.withdrawals`, `earnings.quote` null): ask again
+with `POST /payouts/{payout_id}/quote` and `pairing`, which answers that
+withdrawal and its `quote` and never reserves another.
+A replaced quote is never sent: confirming it answers a new quote (or 409
+`quote_changed`) for the owner to confirm. A quote lasts 30 minutes
+(`expires_at`); confirming it later answers 409 `quote_expired` with the
+earnings already back. The masked
+`destination` is only for display.
 
 ## Manifest contract
 
@@ -974,8 +1099,12 @@ policy adds the origins to `img-src` and `connect-src` only; scripts, styles,
 fonts and frames never widen, so the grant cannot add code. The origins are the
 consent row's scope, so a new site asks again and dropping one does not. An app
 still waiting for consent gets none, and the frame's validator changes with the
-grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP
-and bare hosts without a public name are refused. The owner reads that those
+grant so a cached frame never keeps an old policy. Wildcards, paths, plain HTTP,
+port 0, IP literals and bare hosts without a public name are refused, and so
+are local, private-use and special-use names (`.local`, `.internal`, `.arpa`
+including `home.arpa`, `.localhost`, `.test`, `.invalid`, `.example`,
+`.onion`, `.alt`). This is a name check at manifest validation, not a network
+boundary: the platform does not resolve the names. The owner reads that those
 sites see the device's internet address and what the app asks them for.
 A published public app runs in the same frame, so its visitors' devices reach
 those sites too.
@@ -1057,7 +1186,9 @@ operations reject with `unavailable`. Requests are `active_frame`: only a visibl
 tracking. Once started, recording continues in the background under the
 operating system's location indicator; the phone uploads fixes to the owner's
 server, and an app reads them from `/api/location/positions` only with the
-reviewed `location_history_read` permission.
+reviewed `location_history_read` permission. The trail is the installation
+owner's own: a shared-browser guest, and any app, service or agent working for
+one, gets 403 on every `/api/location` route.
 
 ### Passive transcript sessions
 
@@ -1156,10 +1287,12 @@ The STUN and TURN servers a call may use are reviewed too, as `origins`, the
 way `network.direct` names its sites: the owner's device contacts them and
 they see its network address, so the review lists them and adding one asks
 again. Each is an exact `stun:`, `stuns:`, `turn:` or `turns:` server on a
-public host name, with an optional port and, for TURN, `?transport=udp` or
-`tcp`; at most 4. With none, a call finds only direct routes. At runtime
-`iceServers` may name only these (compared in lower case); TURN usernames and
-credentials stay runtime values of at most 256 characters.
+host name, with an optional port and, for TURN, `?transport=udp` or `tcp`; at
+most 4. Unlike `network.direct` sites, server names are checked only for their
+shape: local and special-use names are not refused here. With none, a call
+finds only direct routes. At runtime `iceServers` may name only these (compared
+in lower case); TURN usernames and credentials stay runtime values of at most
+256 characters.
 
 ```json
 { "capabilities": { "media.call": {

@@ -9,7 +9,7 @@ from app import models, owner_input_requests as requests
 from app.chat_writer import StartTurn, create_chat, get_writer
 from app.database import SessionLocal
 from tests import owner_input_fixtures as inputs
-from tests.owner_input_fixtures import isolated_restart_source, no_wake  # noqa: F401
+from tests.owner_input_fixtures import boot, isolated_restart_source, no_wake  # noqa: F401
 
 
 CHOICE = {
@@ -88,34 +88,61 @@ def test_update_states_only_the_change_and_keeps_the_rest(client, chat, run_auth
   assert updated["revision"] == 2
 
 
-def test_material_revision_stays_unshown_until_the_server_show_step(client, chat, db, run_auth):
+def test_a_reword_of_a_shown_request_is_shown_at_once(client, chat, db, run_auth):
   first = inputs.edit(client, chat.id, run_auth, op="add", key="release-target", **CHOICE).json()["open"][0]
+  inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?")
   run = db.get(models.ChatRun, f"input-{chat.id}")
   requests.stage_shown(db, chat, run=run, restart_requirement=None, stopped=False)
   db.commit()
   before = requests.owner_requests(db, chat)[0]
   assert before["prompt"] == CHOICE["prompt"]
-  assert chat.owner_block_run_id == run.id
+  # Showing never moves the block site; only a run's end does.
+  assert chat.owner_block_run_id is None
+  version = requests.owner_projection(db, chat)["requests_version"]
+  # A request asked after the show still waits for the turn end.
+  inputs.edit(client, chat.id, run_auth, op="add", key="notes", prompt="Anything else?")
+  assert [entry["key"] for entry in requests.owner_requests(db, chat)] == ["release-target", "tone"]
   row, result = requests.revise_request(
     db, chat_id=chat.id, ref="release-target", spec={"prompt": "Which target now?"},
-    run_id="rt-later",
   )
   assert result == "revised" and row.revision == 2
   db.refresh(chat)
-  assert chat.owner_block_run_id == run.id
-  assert requests.owner_requests(db, chat)[0] == before
-  row, result = requests.revise_request(
-    db, chat_id=chat.id, ref="release-target", spec={"prompt": "Which target precisely?"},
-    run_id="rt-later",
-  )
-  assert result == "revised" and row.revision == 3
+  assert chat.owner_block_run_id is None
+  # A shown request's new wording is offered at once, at its new revision
+  # the owner's view hears of it through the projection clock.
+  now = requests.owner_requests(db, chat)[0]
+  assert (now["prompt"], now["revision"]) == ("Which target now?", 2)
+  assert requests.owner_projection(db, chat)["requests_version"] > version
+  assert requests.offered(row, chat, 2) and not requests.offered(row, chat, 1)
+  # The turn end that shows it is still what pushes the new revision.
+  assert row.shown_revision == 1
   row, result = requests.revise_request(
     db, chat_id=chat.id, ref="release-target", blocks={"work": "Now deploy"},
-    run_id="rt-bookkeeping",
   )
-  assert result == "revised" and row.revision == 3
-  assert requests.owner_requests(db, chat)[0] == before
+  assert result == "revised" and row.revision == 2
+  assert requests.owner_requests(db, chat)[0] == now
   assert row.id == first["id"]
+
+
+def test_every_owner_record_is_one_hidden_continuation_with_one_site():
+  asked = {"id": "r1", "kind": "question", "prompt": "Tone?"}
+  other = {"id": "r2", "kind": "question", "prompt": "Target?"}
+  built = requests.owner_record("run-a", answers=[{"key": "tone", "asked": asked}],
+                                unanswered=[other], cid="answer-1", content="- tone: Plain")
+  assert {key: built[key] for key in ("role", "hidden", "kind", "continuation_reason", "cid", "content")} == {
+    "role": "user", "hidden": True, "kind": "continuation",
+    "continuation_reason": "question_answer", "cid": "answer-1", "content": "- tone: Plain"}
+  assert (built["owner_answers"][0]["asked"], built["owner_unanswered"], built["owner_block_run_id"]) == (
+    asked, [other], "run-a")
+  # A closure has no answers; no site (a chat with no finished reply yet) is
+  # the end of the conversation, so the key is left out.
+  closure = requests.owner_record(None, answers=[], unanswered=[asked], reason="owner_request_closed")
+  assert closure["owner_answers"] == [] and "owner_block_run_id" not in closure
+  assert closure["continuation_reason"] == "owner_request_closed"
+  # Drawn onto a message that already carries it, nothing else of it changes.
+  carrier = {"role": "user", "hidden": True, "kind": "platform_activation_result", "cid": "c", "ts": 5}
+  onto = requests.owner_record("run-b", answers=[{"key": "reload"}], into=dict(carrier))
+  assert {key: onto[key] for key in carrier} == carrier and onto["owner_block_run_id"] == "run-b"
 
 
 # A character outside the Basic Multilingual Plane is stored escaped, twelve
@@ -267,9 +294,11 @@ async def _end_turn(db, chat, monkeypatch, run_id, text="Tasks B and C are done.
 
 
 def _two_requests(db, chat, *, goal_id=None):
-  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=goal_id,
+  # Recorded by the fixture's running turn, as the agent route always does.
+  run_id = f"input-{chat.id}"
+  requests.record_request(db, chat_id=chat.id, run_id=run_id, goal_id=goal_id,
                           key="release-target", spec=CHOICE, blocks={"work": "Task A"})
-  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=goal_id, key="tone",
+  requests.record_request(db, chat_id=chat.id, run_id=run_id, goal_id=goal_id, key="tone",
                           spec={"prompt": "How formal should the changelog be?"})
 
 
@@ -463,90 +492,371 @@ async def test_idle_answer_keeps_the_asking_run_on_its_own_record(
   assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
 
 
+def _site(chat_id):
+  with SessionLocal() as session:
+    return requests.block_site(session, chat_id)
+
+
+def _answer_records(chat_id):
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    return [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])]
+            if msg.get("owner_answers")]
+
+
+def _finish(chat_id, run_id, terminal):
+  from app.chat_writer import FinishRun
+  get_writer().submit(FinishRun(chat_id=chat_id, run_token=run_id,
+                                terminal_status=terminal)).result(timeout=5)
+
+
 @pytest.mark.asyncio
-async def test_answer_site_follows_latest_finished_reply_without_changing_question_origin(
+async def test_block_site_is_the_latest_finished_reply_after_a_natural_end(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
   assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert _site(chat_id) == f"input-{chat.id}"
+  before = client.get(f"/api/chats/{chat_id}", headers=auth).json()
   assert inputs.start_turn(chat_id, "rt-b")
+  # A running turn is not finished: the block keeps its site while it runs.
+  assert _site(chat_id) == f"input-{chat.id}"
   await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
-  with SessionLocal() as session:
-    current = session.get(models.Chat, chat_id)
-    assert current.owner_block_run_id == f"input-{chat.id}", "the aggregate anchor was not advanced by a reply without a new ask"
-  invalid = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"), answer_site_run_id="not-this-chat")
-  assert invalid.status_code == 409
-  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"), answer_site_run_id="rt-b")
+  # The finished reply is the site, though it asked nothing new; every view
+  # is served it at a newer projection version.
+  assert _site(chat_id) == "rt-b"
+  for view in (client.get(f"/api/chats/{chat_id}", headers=auth).json(),
+               client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()):
+    assert view["owner_block_run_id"] == "rt-b"
+    assert view["owner_requests_version"] > before["owner_requests_version"]
+  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"))
   assert answer.status_code == 202, answer.text
-  with SessionLocal() as session:
-    row = session.get(models.Chat, chat_id)
-    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])] if msg.get("owner_answers")]
-  assert len(records) == 1
-  assert records[0]["owner_block_run_id"] == "rt-b"
+  assert answer.json()["block_run_id"] == "rt-b"
+  records = _answer_records(chat_id)
+  assert len(records) == 1 and records[0]["owner_block_run_id"] == "rt-b"
   assert records[0]["owner_answers"][0]["asked"]["asking_run_id"] == f"input-{chat.id}"
 
 
 @pytest.mark.asyncio
-async def test_answer_site_can_remain_at_earlier_pinned_reply_after_later_finish(
+@pytest.mark.parametrize("terminal", ["stopped", "failed"])
+async def test_block_site_moves_at_a_stop_and_a_failed_start(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake, terminal,
+):
+  """Stop and a run that failed before saving any reply are turn ends too."""
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-end")
+  _finish(chat_id, "rt-end", terminal)
+  assert _site(chat_id) == "rt-end"
+  runtime = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()
+  assert runtime["owner_block_run_id"] == "rt-end"
+  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"))
+  assert answer.status_code == 202, answer.text
+  assert [record["owner_block_run_id"] for record in _answer_records(chat_id)] == ["rt-end"]
+
+
+def _save_reply(chat_id, run_id, text="Partway through."):
+  """A run's saved reply, as its sink persists it before a park."""
+  from app import transcript_rows
+  with SessionLocal() as session:
+    transcript_rows.append(session, session.get(models.Chat, chat_id), {
+      "role": "assistant", "id": run_id, "ts": 20, "blocks": [{"type": "text", "content": text}]})
+    session.commit()
+
+
+def _set_status(run_id, status):
+  with SessionLocal() as session:
+    session.get(models.ChatRun, run_id).status = status
+    session.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_park_moves_the_site_to_the_parked_reply_and_its_later_steps_never_move_it_back(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
   assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  assert inputs.start_turn(chat_id, "rt-b")
-  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
-  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"), answer_site_run_id=f"input-{chat.id}")
-  assert answer.status_code == 202, answer.text
-  with SessionLocal() as session:
-    row = session.get(models.Chat, chat_id)
-    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])] if msg.get("owner_answers")]
-  assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
+  version = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()["owner_requests_version"]
+  assert inputs.start_turn(chat_id, "rt-park")
+  _save_reply(chat_id, "rt-park")
+  # A parked reply never grows (a resume is a new run): it is the site.
+  _set_status("rt-park", "parked")
+  assert _site(chat_id) == "rt-park"
+  runtime = client.get(f"/api/chats/{chat_id}/runtime", headers=auth).json()
+  assert (runtime["owner_block_run_id"], runtime["owner_requests_version"]) == ("rt-park", version + 1)
+  for status in ("resume_pending", "parked_notified"):
+    _set_status("rt-park", status)
+    assert _site(chat_id) == "rt-park"
+  # A later turn ends; retiring the old park afterwards never moves the site back.
+  assert inputs.start_turn(chat_id, "rt-c")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-c")
+  assert _site(chat_id) == "rt-c"
+  _set_status("rt-park", "completed")
+  assert _site(chat_id) == "rt-c"
 
 
 @pytest.mark.asyncio
-async def test_answer_site_falls_back_from_parked_and_resume_pending_except_the_saved_block_site(
+async def test_a_turn_that_parks_shows_what_it_asked_at_the_park_but_a_restart_waits(
+  client, chat, db, run_auth, monkeypatch, boot,
+):
+  # A provider limit parks the turn, possibly for hours: nothing runs, so its
+  # parked reply is where the block sits, and what it asked is
+  # shown there and pushed, as at any turn end.
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="reload",
+                     kind="restart").status_code == 200
+  pushed = []
+
+  async def record_push(chat_id, shown):
+    pushed.append([item["prompt"] for item in shown])
+
+  monkeypatch.setattr("app.owner_input.notify_owner_requests", record_push)
+  await inputs.complete_turn(chat.id, monkeypatch, f"input-{chat.id}", db=db,
+                             parked=True, side_tasks=True)
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "parked"
+    assert session.get(models.Chat, chat.id).owner_block_run_id == f"input-{chat.id}"
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["tone"]
+  assert pushed == [["How formal?"]]
+  # A restart is bound to the run and boot that will verify it, so it waits
+  # for the resumed turn's end.
+  assert inputs.request_row("reload").shown_revision is None
+
+
+@pytest.mark.parametrize("reason", ["model_capacity", "memory", "processes"])
+@pytest.mark.asyncio
+async def test_a_short_automatic_retry_park_shows_and_pushes_nothing(
+  client, chat, db, run_auth, monkeypatch, reason,
+):
+  # These parks resume within a minute or so, and a running turn would hide the block
+  # again at once: what the turn asked waits for the resumed turn's end.
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  pushed = []
+
+  async def record_push(chat_id, shown):
+    pushed.append(shown)
+
+  monkeypatch.setattr("app.owner_input.notify_owner_requests", record_push)
+  await inputs.complete_turn(chat.id, monkeypatch, f"input-{chat.id}", db=db,
+                             parked=reason, side_tasks=True)
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "parked"
+  assert inputs.shown(chat.id) == [] and pushed == []
+  assert inputs.request_row("tone").shown_revision is None
+
+
+async def _short_park_with_a_question(client, chat, db, run_auth, monkeypatch, reason, *,
+                                      app_work_queued=False, retries_used=0, run_id=None):
+  """A turn that asked, then parked for a short automatic retry now due.
+
+  ``retries_used`` earlier busy-model parks share its lineage; app-attributed
+  work queued behind it refuses an automatic resume. Returns what is pushed.
+  """
+  from datetime import UTC, datetime, timedelta
+
+  from app import chat as chat_mod
+
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone",
+                     prompt="How formal?").status_code == 200
+  pushed = []
+
+  async def record_push(chat_id, shown):
+    pushed.append([item["prompt"] for item in shown])
+
+  monkeypatch.setattr("app.owner_input.notify_owner_requests", record_push)
+  monkeypatch.setattr(chat_mod, "_schedule_continuation", lambda **kwargs: None)
+  monkeypatch.setattr(chat_mod, "_limit_auto_resume_now", lambda: 10**9)
+  run_id = run_id or f"input-{chat.id}"
+  await inputs.complete_turn(chat.id, monkeypatch, run_id, db=SessionLocal(),
+                             parked=reason, side_tasks=True)
+  now = datetime.now(UTC).replace(tzinfo=None)
+  with SessionLocal() as session:
+    run = session.get(models.ChatRun, run_id)
+    # The terminal path here does not save the reason; the real park does.
+    run.park_reason, run.parked_until = reason, now - timedelta(minutes=1)
+    if retries_used:
+      run.root_run_id = f"{run_id}-root"
+      session.add_all([
+        models.ChatRun(id=f"{run_id}-root" if index == 0 else f"{run_id}-retry-{index}",
+                       root_run_id=None if index == 0 else f"{run_id}-root",
+                       chat_id=chat.id, status="completed", park_reason="model_capacity",
+                       started_at=run.started_at - timedelta(minutes=10 - index))
+        for index in range(retries_used)
+      ])
+    if app_work_queued:
+      session.get(models.Chat, chat.id).pending_messages = [
+        {"role": "user", "content": "From an app", "ts": 20, "_initiated_by_app_id": 1}]
+    session.commit()
+  assert pushed == [] and inputs.request_row("tone").shown_revision is None
+  return pushed
+
+
+async def _sweep():
+  from app import chat as chat_mod
+
+  with SessionLocal() as session:
+    return list((await chat_mod.sweep_reset_parks(session)).resolved)
+
+
+@pytest.mark.asyncio
+async def test_a_busy_model_park_out_of_retries_shows_and_pushes_what_it_asked_once(
   client, chat, db, run_auth, monkeypatch,
 ):
-  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  assert inputs.start_turn(chat_id, "rt-b")
-  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  # The sweep gives up and the owner must press Resume: the short park has
+  # turned long, so what the turn asked is shown there now, as at a limit park.
+  pushed = await _short_park_with_a_question(client, chat, db, run_auth, monkeypatch,
+                                             "model_capacity", retries_used=5)
+  assert await _sweep() == [chat.id]
   with SessionLocal() as session:
-    current = session.get(models.Chat, chat_id)
-    later = session.get(models.ChatRun, "rt-b")
-    for status in ("parked", "resume_pending"):
-      later.status = status
-      session.flush()
-      # Not finished: placement metadata never blocks an answer.
-      assert requests.validated_answer_site(session, current, "rt-b") == f"input-{chat.id}"
-      assert requests.validated_answer_site(session, current, None) == f"input-{chat.id}"
-      current.owner_block_run_id = "rt-b"
-      session.flush()
-      assert requests.validated_answer_site(session, current, "rt-b") == "rt-b"
-      current.owner_block_run_id = f"input-{chat.id}"
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "parked_notified"
+    assert session.get(models.Chat, chat.id).owner_block_run_id == f"input-{chat.id}"
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["tone"]
+  assert pushed == [["How formal?"]]
+  # The park is resolved: a later sweep shows and pushes nothing again.
+  assert await _sweep() == []
+  assert pushed == [["How formal?"]]
 
 
 @pytest.mark.asyncio
-async def test_answer_after_a_later_parked_reply_is_recorded_at_the_finished_reply(
+async def test_a_short_park_refused_an_automatic_resume_shows_and_pushes_what_it_asked(
+  client, chat, db, run_auth, monkeypatch,
+):
+  # App-attributed work queued behind a memory park refuses the automatic
+  # resume: nothing continues until the owner acts.
+  pushed = await _short_park_with_a_question(client, chat, db, run_auth, monkeypatch,
+                                             "memory", app_work_queued=True)
+  assert await _sweep() == [chat.id]
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "parked_notified"
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["tone"]
+  assert pushed == [["How formal?"]]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_park_refused_an_automatic_resume_shows_what_it_asked(
+  client, chat, db, run_auth, monkeypatch,
+):
+  # Boot leaves a restart park that looks self-resuming to its resumed turn's
+  # end, but the sweep refuses more (app work queued behind it, a retired
+  # legacy helper, a Goal hold since boot): it hands the park to the owner,
+  # so what the turn asked is shown now. The restart notice already tells the
+  # owner, so nothing more is pushed.
+  pushed = await _short_park_with_a_question(client, chat, db, run_auth, monkeypatch,
+                                             "restart", app_work_queued=True)
+  assert await _sweep() == [chat.id]
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "interrupted"
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["tone"]
+  assert inputs.request_row("tone").shown_revision is not None
+  assert pushed == []
+
+
+@pytest.mark.asyncio
+async def test_a_short_park_still_retrying_shows_and_pushes_nothing(
+  client, chat, db, run_auth, monkeypatch,
+):
+  # Memory is still short: the sweep postpones the park again, which stays a
+  # short-term wait, so its question still waits for the resumed turn's end.
+  from app import chat as chat_mod
+
+  pushed = await _short_park_with_a_question(client, chat, db, run_auth, monkeypatch, "memory")
+
+  async def still_short(data_dir, **_kwargs):
+    return chat_mod.AgentTurnDeferred("still short", resource="memory")
+
+  monkeypatch.setattr(chat_mod, "agent_turn_deferral", still_short)
+  assert await _sweep() == []
+  with SessionLocal() as session:
+    assert session.get(models.ChatRun, f"input-{chat.id}").status == "parked"
+  assert inputs.shown(chat.id) == [] and pushed == []
+  assert inputs.request_row("tone").shown_revision is None
+
+
+@pytest.mark.asyncio
+async def test_a_muted_request_is_shown_quietly_when_a_short_park_turns_long(
+  client, auth, chat, db, run_auth, monkeypatch,
+):
+  # Engaged in the block mid-run, the owner muted a reword at once: when
+  # the sweep gives up it is stamped shown quietly; only the new question is
+  # pushed.
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="publish",
+                     prompt="Publish now?").status_code == 200
+  await inputs.complete_turn(chat.id, monkeypatch, f"input-{chat.id}", db=db)
+  assert inputs.start_turn(chat.id, "park-turn")
+  with SessionLocal() as session:
+    agent = inputs.agent_auth(session, chat.id, "park-turn")
+  assert inputs.edit(client, chat.id, agent, op="update", key="publish",
+                     prompt="Publish the notes now?").status_code == 200
+  muted = client.post(f"/api/chats/{chat.id}/input-requests/mute", headers=auth, json={
+    "muted": True, "requests": [{"request_id": inputs.request_row("publish").id, "revision": 2}],
+  })
+  assert muted.status_code == 200, muted.text
+  pushed = await _short_park_with_a_question(client, chat, db, agent, monkeypatch,
+                                             "model_capacity", retries_used=5,
+                                             run_id="park-turn")
+  assert await _sweep() == [chat.id]
+  assert sorted(entry["key"] for entry in inputs.shown(chat.id)) == ["publish", "tone"]
+  row = inputs.request_row("publish")
+  assert (row.shown_revision, row.muted_revision) == (2, 2)
+  assert pushed == [["How formal?"]]
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_claim_at_a_parked_reply_is_kept_and_one_at_a_running_reply_is_not(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
-  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  for key in ("tone", "publish"):
+    assert inputs.edit(client, chat.id, run_auth, op="add", key=key, prompt=f"{key}?").status_code == 200
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  assert inputs.start_turn(chat_id, "rt-b")
-  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
-  with SessionLocal() as session:
-    session.get(models.ChatRun, "rt-b").status = "parked"
-    session.commit()
-  # The client draws the block after the parked reply and names it.
-  answer = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"), answer_site_run_id="rt-b")
-  assert answer.status_code == 202, answer.text
-  with SessionLocal() as session:
-    row = session.get(models.Chat, chat_id)
-    records = [msg for msg in [*inputs.transcript(chat_id)[1], *(row.pending_messages or [])] if msg.get("owner_answers")]
-  assert len(records) == 1 and records[0]["owner_block_run_id"] == f"input-{chat.id}"
+  assert inputs.start_turn(chat_id, "rt-park")
+  _save_reply(chat_id, "rt-park")
+  _set_status("rt-park", "parked_notified")
+  assert inputs.start_turn(chat_id, "rt-c")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-c")
+  assert inputs.start_turn(chat_id, "rt-running")
+  _save_reply(chat_id, "rt-running", "Still writing.")
+  # A reply still running is no place to record at: the site. (Its answer
+  # starts the next turn, which closes that run.)
+  running = inputs.answer(client, auth, chat_id, inputs.item("publish", text="Yes"),
+                          answer_site_run_id="rt-running")
+  # The owner kept the block pinned at the parked reply: kept, no 409.
+  parked = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"),
+                         answer_site_run_id="rt-park")
+  for response in (running, parked):
+    assert response.status_code == 202, response.text
+  sites = {record["owner_answers"][0]["key"]: record["owner_block_run_id"]
+           for record in _answer_records(chat_id)}
+  assert sites == {"tone": "rt-park", "publish": "rt-c"}
 
 
 @pytest.mark.asyncio
-async def test_answer_site_still_refuses_a_reply_of_another_chat(
+async def test_an_answer_after_a_newer_reply_is_recorded_at_the_block_site_never_409(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  for key in ("tone", "publish", "audience"):
+    assert inputs.edit(client, chat.id, run_auth, op="add", key=key, prompt=f"{key}?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-b")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  # A stale view (or an old client) claims nothing, or a site that is not a
+  # saved reply of this chat: both are recorded at the latest finished reply.
+  unclaimed = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain"))
+  bogus = inputs.answer(client, auth, chat_id, inputs.item("publish", text="Yes"),
+                        answer_site_run_id="not-this-chat")
+  # The owner kept the block pinned at the earlier finished reply.
+  pinned = inputs.answer(client, auth, chat_id, inputs.item("audience", text="All"),
+                         answer_site_run_id=f"input-{chat.id}")
+  for response in (unclaimed, bogus, pinned):
+    assert response.status_code == 202, response.text
+  sites = {record["owner_answers"][0]["key"]: record["owner_block_run_id"]
+           for record in _answer_records(chat_id)}
+  assert sites == {"tone": "rt-b", "publish": "rt-b", "audience": f"input-{chat.id}"}
+
+
+@pytest.mark.asyncio
+async def test_answer_site_claims_fall_back_without_scanning_history(
   client, chat, db, run_auth, monkeypatch,
 ):
   assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
@@ -559,25 +869,8 @@ async def test_answer_site_still_refuses_a_reply_of_another_chat(
     other = chat_writer.create_chat(id="other-chat", title="Other", messages=[])
     session.add(other)
     session.flush()
-    session.get(models.ChatRun, "rt-b").chat_id = other.id
+    session.add(models.ChatRun(id="rt-other", chat_id=other.id, status="completed"))
     session.flush()
-    with pytest.raises(requests.AnswerInvalid):
-      requests.validated_answer_site(session, current, "rt-b")
-    with pytest.raises(requests.AnswerInvalid):
-      requests.validated_answer_site(session, current, "never-saved")
-    session.rollback()
-
-
-@pytest.mark.asyncio
-async def test_answer_site_claim_uses_index_and_fallback_batches_run_status_reads(
-  client, chat, db, run_auth, monkeypatch,
-):
-  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
-  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
-  assert inputs.start_turn(chat_id, "rt-b")
-  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
-  with SessionLocal() as session:
-    current = session.get(models.Chat, chat_id)
     sql: list[str] = []
 
     def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
@@ -585,13 +878,67 @@ async def test_answer_site_claim_uses_index_and_fallback_batches_run_status_read
 
     event.listen(session.bind, "before_cursor_execute", capture)
     try:
-      assert requests.validated_answer_site(session, current, "rt-b") == "rt-b"
-      assert any("chat_messages" in line and "message_key" in line for line in sql)
-      sql.clear()
-      assert requests.validated_answer_site(session, current, None) == "rt-b"
-      assert sum("from chat_runs" in line for line in sql) == 1
+      for claimed, site in ((None, "rt-b"), (f"input-{chat.id}", f"input-{chat.id}"),
+                            ("rt-other", "rt-b"), ("never-saved", "rt-b")):
+        sql.clear()
+        assert requests.validated_answer_site(session, current, claimed) == site
+        # The site, the claimed run, and its saved reply by index: never a
+        # walk through the transcript.
+        assert len(sql) <= 4, sql
+        assert not any("order by" in line for line in sql), sql
     finally:
       event.remove(session.bind, "before_cursor_execute", capture)
+    session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_a_late_close_of_an_earlier_run_never_moves_the_site_back(
+  client, chat, db, run_auth, monkeypatch,
+):
+  from datetime import timedelta
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  with SessionLocal() as session:
+    finished = session.get(models.ChatRun, f"input-{chat.id}")
+    session.add(models.ChatRun(id="rt-older", chat_id=chat_id, status="running",
+                               started_at=finished.started_at - timedelta(minutes=5)))
+    session.commit()
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-older").status = "interrupted"
+    session.get(models.ChatRun, "rt-older").end_reason = "server_restart"
+    session.commit()
+  assert _site(chat_id) == f"input-{chat.id}"
+
+
+@pytest.mark.asyncio
+async def test_the_migration_sets_each_chats_site_to_its_latest_run_that_no_longer_runs(
+  client, auth, chat, db, run_auth, monkeypatch, no_wake,
+):
+  from app.database import engine
+  from app.schema_migrations import _backfill_owner_block_site
+  assert inputs.edit(client, chat.id, run_auth, op="add", key="tone", prompt="How formal?").status_code == 200
+  chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
+  assert inputs.start_turn(chat_id, "rt-b")
+  await inputs.complete_turn(chat_id, monkeypatch, "rt-b")
+  assert inputs.start_turn(chat_id, "rt-parked")
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-parked").status = "parked"
+    session.commit()
+  # As the previous release left it: the site of the last turn that showed.
+  with SessionLocal() as session:
+    session.query(models.Chat).filter(models.Chat.id == chat_id).update(
+      {models.Chat.owner_block_run_id: f"input-{chat.id}"}, synchronize_session=False)
+    session.commit()
+    version = session.get(models.Chat, chat_id).owner_requests_version
+
+  _backfill_owner_block_site(engine)
+  _backfill_owner_block_site(engine)
+
+  with SessionLocal() as session:
+    row = session.get(models.Chat, chat_id)
+    # The latest run that no longer runs, a parked one included.
+    assert row.owner_block_run_id == "rt-parked"
+    assert row.owner_requests_version == version + 1
 
 
 @pytest.mark.asyncio
@@ -645,7 +992,8 @@ async def test_mixed_requests_revise_older_then_answer_newer_and_older_at_one_an
     current = session.get(models.Chat, chat_id)
     shown = requests.owner_requests(session, current)
     assert current.owner_block_run_id == "rt-b"
-    assert inputs.entry(shown, "tone")["prompt"] == "How formal?"
+    # A reword of a shown request is shown at once, before rt-c ends.
+    assert inputs.entry(shown, "tone")["prompt"] == "How formal for the announcement?"
   await inputs.complete_turn(chat_id, monkeypatch, "rt-c")
   with SessionLocal() as session:
     current = session.get(models.Chat, chat_id)
@@ -665,7 +1013,7 @@ async def test_mixed_requests_revise_older_then_answer_newer_and_older_at_one_an
 
 
 @pytest.mark.asyncio
-async def test_unshown_revision_cannot_be_answered_during_rewording_run(
+async def test_a_reword_during_a_run_is_answerable_at_once_and_the_old_wording_is_refused(
   client, auth, chat, db, run_auth, monkeypatch, no_wake,
 ):
   from app import chat as chat_mod
@@ -681,14 +1029,19 @@ async def test_unshown_revision_cannot_be_answered_during_rewording_run(
                      prompt="How formal and for whom?").status_code == 200
   with SessionLocal() as session:
     [entry] = requests.owner_requests(session, session.get(models.Chat, chat_id))
-  assert entry["prompt"] == "How formal?" and entry["revision"] == 1
+  assert entry["prompt"] == "How formal and for whom?" and entry["revision"] == 2
   monkeypatch.setattr(chats_stream, "is_chat_running", lambda _id: True)
   monkeypatch.setattr(chat_mod, "is_chat_running", lambda _id: True)
-  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain")).status_code == 409
+  # A draft for the old wording is refused (the owner edits it first); the
+  # refresh it triggers offers the new wording, so there is no dead end.
+  stale = inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain", revision=1))
+  assert stale.status_code == 409 and stale.json()["detail"]["code"] == "request_changed"
+  assert inputs.answer(client, auth, chat_id, inputs.item("tone", text="Plain, for readers")).status_code == 202
   with SessionLocal() as session:
     row = session.get(models.Chat, chat_id)
     records = [msg for msg in row.pending_messages or [] if msg.get("owner_answers")]
-  assert not records and row.owner_block_run_id == f"input-{chat.id}"
+  assert len(records) == 1 and records[0]["owner_answers"][0]["asked"]["prompt"] == "How formal and for whom?"
+  assert row.owner_block_run_id == f"input-{chat.id}"
 
 
 @pytest.mark.asyncio
@@ -766,9 +1119,11 @@ async def test_an_answer_while_another_turn_runs_queues_its_continuation(
     row = session.get(models.Chat, chat_id)
     queued = list(row.pending_messages or [])
     assert len(queued) == 1 and queued[0]["hidden"] is True
-    # Its record names the run that wrote below the block, so the transcript
-    # keeps it where the block was then, not after that run's reply.
-    assert queued[0]["answered_during_run"] == "busy-turn"
+    # Its record names the one site it is drawn at, the block's, where the
+    # block was then, not after the running turn's reply. The route's old
+    # second stamp is not written any more (views still read it on old rows).
+    assert queued[0]["owner_block_run_id"] == f"input-{chat.id}"
+    assert "answered_during_run" not in queued[0]
     assert session.query(models.OwnerInputRequest).filter_by(
       key="release-target").one().status == "answered"
     assert session.get(models.ChatRun, "busy-turn").status == "running"
@@ -781,6 +1136,8 @@ async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
   _two_requests(db, chat)
   chat_id = await _end_turn(db, chat, monkeypatch, f"input-{chat.id}")
   stale = inputs.item("release-target", selected=["1"])
+  # A later turn rewords it and is still running.
+  assert inputs.start_turn(chat_id, "reword-turn")
   with SessionLocal() as session:
     requests.revise_request(
       session, chat_id=chat_id, ref="release-target",
@@ -791,12 +1148,13 @@ async def test_answering_a_request_revised_after_it_was_shown_is_refused_whole(
 
   assert response.status_code == 409, response.text
   assert response.json()["detail"]["request_ids"] == [inputs.request_row("release-target").id]
-  # Nothing landed: both requests are open. This out-of-run edit has no
-  # future show step to wait for, so its new wording is already shown.
+  # Nothing landed: both requests are open, and the owner is already offered
+  # the new wording, so the refusal is no dead end.
   with SessionLocal() as session:
     assert {row.key for row in requests.open_requests(session, chat_id)} == {
       "release-target", "tone"}
-    assert session.get(models.Chat, chat_id).pending_messages in (None, [])
+    assert all(message.get("owner_answers") is None
+               for message in session.get(models.Chat, chat_id).pending_messages or [])
   target = inputs.entry(inputs.shown(chat_id), "release-target")
   assert (target["prompt"], target["revision"]) == ("Staging or production, given the freeze?", 2)
 
@@ -1145,11 +1503,11 @@ def test_a_request_recorded_without_a_goal_belongs_to_the_goal_whose_task_it_blo
                             "depends_on": []}]}))
   db.commit()
   row, _ = requests.record_request(
-    db, chat_id=chat.id, run_id=None, goal_id=None, key="release-target",
+    db, chat_id=chat.id, run_id="rt-goal-stopped", goal_id=None, key="release-target",
     spec=CHOICE, blocks={"tasks": ["deploy"]},
   )
-  # With no active run, the request is shown immediately; no future turn
-  # exists whose show step could safely defer it.
+  requests.stage_turn_end_show(db, chat, run=None, stopped=False)
+  db.commit()
   db.refresh(row)
   assert row.shown_revision == row.revision
   assert requests.goal_waits_on_owner_requests(db, chat.id, "goal-resumed") is True
@@ -1216,55 +1574,6 @@ async def test_interrupted_revision_shows_current_answerable_wording_at_terminal
     assert requests.offered(row, current, 2)
 
 
-def test_outside_run_revision_shows_immediately_when_idle(chat, db):
-  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                                   key="outside", spec={"prompt": "Before?"})
-  db.refresh(row)
-  assert row.shown_revision == 1
-  row, _ = requests.revise_request(db, chat_id=chat.id, ref="outside",
-                                   spec={"prompt": "After?"}, run_id=None)
-  db.refresh(row)
-  assert row.shown_revision == row.revision == 2
-  assert row.shown_spec_json["prompt"] == "After?"
-
-
-def test_idle_edit_loses_to_successor_start_in_writer_queue(chat, db, monkeypatch):
-  """The idle show cannot publish a successor's unfinished request."""
-  from app import chat_writer
-  real_writer = chat_writer.get_writer
-  intercepted = []
-
-  def writer_after_successor_admission():
-    writer = real_writer()
-    if not intercepted:
-      intercepted.append(True)
-      writer.submit(StartTurn(
-        chat_id=chat.id, run_token="rt-successor",
-        user_msg={"role": "user", "content": "New turn", "ts": 2},
-      )).result(timeout=5)
-      with SessionLocal() as other:
-        requests.record_request(other, chat_id=chat.id, run_id="rt-successor",
-                                goal_id=None, key="successor", spec={"prompt": "Still editing?"})
-    return writer
-
-  monkeypatch.setattr(chat_writer, "get_writer", writer_after_successor_admission)
-  requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
-                          key="idle", spec={"prompt": "Idle wording?"})
-  assert intercepted == [True]
-  with SessionLocal() as session:
-    rows = requests.open_requests(session, chat.id)
-    assert {row.key for row in rows} == {"idle", "successor"}
-    assert all(row.shown_revision is None for row in rows)
-    assert session.get(models.Chat, chat.id).owner_block_run_id is None
-  monkeypatch.setattr(chat_writer, "get_writer", real_writer)
-  from app.chat_writer import FinishRun
-  real_writer().submit(FinishRun(chat_id=chat.id, run_token="rt-successor",
-                                 terminal_status="completed")).result(timeout=5)
-  with SessionLocal() as session:
-    rows = requests.open_requests(session, chat.id)
-    assert all(row.shown_revision == 1 for row in rows)
-    assert session.get(models.Chat, chat.id).owner_block_run_id == "rt-successor"
-
 @pytest.mark.asyncio
 async def test_boot_recovery_shows_revision_left_pending_by_crash(
   client, chat, db, monkeypatch,
@@ -1295,6 +1604,7 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
 ):
   from types import SimpleNamespace
   from app import startup
+  from app.boot_timing import BootStopwatch
 
   first = inputs.start_run(db, chat.id, "rt-registered-old")
   assert inputs.edit(client, chat.id, first, op="add", key="wording", prompt="Old?").status_code == 200
@@ -1314,7 +1624,7 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
   task = next(task for task in startup.DATABASE_STARTUP_TASKS
               if task.name == "report unshown owner requests")
   ctx = SimpleNamespace(logger=SimpleNamespace(warning=lambda *_: None, error=lambda *_: None),
-                        failed_tasks=[])
+                        failed_tasks=[], stopwatch=BootStopwatch())
   await startup.run_startup_tasks(ctx, (task,))
   assert ctx.failed_tasks == []
   with SessionLocal() as session:
@@ -1327,8 +1637,10 @@ async def test_registered_startup_recovery_shows_interrupted_revision_and_restar
   assert inputs.restart_wait().condition_json["source_boot_id"] == "boot-registered"
 
 def test_projection_version_changes_with_barring_card(chat, db):
-  row, _ = requests.record_request(db, chat_id=chat.id, run_id=None, goal_id=None,
+  row, _ = requests.record_request(db, chat_id=chat.id, run_id="rt-asking", goal_id=None,
                                    key="q", spec={"prompt": "Question?"})
+  requests.stage_turn_end_show(db, chat, run=None, stopped=False)
+  db.commit()
   db.refresh(chat)
   shown = requests.owner_requests(db, chat)
   assert shown and row.shown_revision == 1
@@ -1342,3 +1654,73 @@ def test_projection_version_changes_with_barring_card(chat, db):
   db.commit(); db.refresh(chat)
   assert requests.owner_requests(db, chat) == shown
   assert chat.owner_requests_version > version
+
+
+# ---- One publish per change: the commit that bumps the projection clock ------
+
+@pytest.mark.asyncio
+async def test_a_stop_time_show_pushes_owner_requests_changed(client, chat, db, monkeypatch):
+  """A Stop is a turn end: what its close shows reaches the open view."""
+  import asyncio
+  from app.broadcast import create_broadcast, remove_broadcast
+  from app.chat_writer import FinishRun, await_ack
+  agent = inputs.start_run(db, chat.id, "rt-stopped")
+  assert inputs.edit(client, chat.id, agent, op="add", key="q", prompt="Which one?").status_code == 200
+  kinds = []
+  monkeypatch.setattr("app.owner_input.publish_owner_input_changed",
+                      lambda chat_id, kind, **_: kinds.append((chat_id, kind)))
+  bc = create_broadcast(chat.id)
+  try:
+    shown = await await_ack(get_writer().submit(FinishRun(
+      chat_id=chat.id, run_token="rt-stopped", terminal_status="stopped")))
+    for _ in range(200):
+      pushed = [event for event in bc.event_log if event["type"] == "owner_requests_changed"]
+      if pushed:
+        break
+      await asyncio.sleep(0.01)
+  finally:
+    remove_broadcast(chat.id)
+
+  assert [entry["prompt"] for entry in shown] == ["Which one?"]
+  assert len(pushed) == 1
+  assert [entry["key"] for entry in pushed[0]["requests"]] == ["q"]
+  assert pushed[0]["hidden"] is False
+  with SessionLocal() as session:
+    assert pushed[0]["requests_version"] == session.get(models.Chat, chat.id).owner_requests_version
+  assert kinds == [(chat.id, "question")]
+
+
+@pytest.mark.asyncio
+async def test_boot_recovery_publishes_what_it_shows(client, chat, db, monkeypatch):
+  from types import SimpleNamespace
+  from app.startup import _report_unshown_owner_requests
+  agent = inputs.start_run(db, chat.id, "rt-boot-crashed")
+  assert inputs.edit(client, chat.id, agent, op="add", key="q", prompt="Left unshown?").status_code == 200
+  with SessionLocal() as session:
+    session.get(models.ChatRun, "rt-boot-crashed").status = "failed"
+    session.commit()
+  published = []
+  monkeypatch.setattr("app.chat.publish_owner_requests_changed", published.append)
+
+  _report_unshown_owner_requests(SimpleNamespace(logger=SimpleNamespace(warning=lambda *_: None)))
+
+  assert published == [chat.id]
+  assert [entry["key"] for entry in inputs.shown(chat.id)] == ["q"]
+
+
+def test_a_change_publishes_once_after_its_outermost_commit_and_never_on_rollback(
+  chat, db, monkeypatch,
+):
+  published = []
+  monkeypatch.setattr("app.chat.publish_owner_requests_changed", published.append)
+  with SessionLocal() as session:
+    requests.bump_owner_requests_version(session, chat.id)
+    session.rollback()
+    assert published == []
+    with session.begin_nested():
+      requests.bump_owner_requests_version(session, chat.id)
+      requests.bump_owner_requests_version(session, chat.id)
+    # Released savepoint: not yet visible to anyone else.
+    assert published == []
+    session.commit()
+  assert published == [chat.id]

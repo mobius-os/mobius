@@ -4,6 +4,9 @@
 // state machine is unit-testable and the same rules drive the Artifacts list,
 // the ArtifactWorkspace preview, and the build-status live update.
 
+import { formatProjectDate, formatRelativeTime } from './relativeTime.js'
+import { hasProjectPlace } from './projectOpenTabs.js'
+
 // Lenient read: the backend may return a bare array OR an envelope, and an
 // agent may hand-edit `artifacts_json` into something malformed. Never throw —
 // keep only the well-formed rows so a single bad entry can't blank the list.
@@ -28,13 +31,6 @@ export async function buildProjectFileArtifact(client, readJson, projectId, path
   }), 'Build failed:')
   await readJson(await client.buildArtifact(projectId, artifact.id), 'Build failed:')
   return artifact.id
-}
-
-export function queueArtifactBuildsAfterSourceChange(data, queueBuild) {
-  const ready = normalizeArtifacts(data).filter(
-    artifact => artifact.status !== 'building' && !artifact.source_missing,
-  )
-  return Promise.allSettled(ready.map(artifact => queueBuild(artifact.id)))
 }
 
 // The four build states map to a small status vocabulary the pill renders.
@@ -86,7 +82,7 @@ export function artifactTypeName(artifact) {
   if (typeof artifact?.type_name === 'string' && artifact.type_name) {
     return artifact.type_name
   }
-  return artifact?.builder === 'app' ? 'App' : 'Result'
+  return artifact?.builder === 'app' ? 'App' : 'Artifact'
 }
 
 // Where a result stands alone (a tab, a Recents row) it is named for its
@@ -104,8 +100,11 @@ export function resultDisplayName(project, artifact) {
 // What a freshly opened project shows first: its main result when one has been
 // built, otherwise that result's source file. The main result is the first
 // declared preview that is registered, in declaration order, else the first
-// result. A project with no results opens on its overview.
-export function projectEntryTarget(project) {
+// result. A project with no results opens on its overview. A project this
+// browser tab already has a saved place in (projectOpenTabs) reopens there
+// instead: the saved place comes before any default.
+export function projectEntryTarget(project, { place = null } = {}) {
+  if (place && hasProjectPlace(place)) return null
   const artifacts = Array.isArray(project?.artifacts) ? project.artifacts : []
   if (!artifacts.length) return null
   const byId = new Map(artifacts.map(row => [row?.id, row]))
@@ -149,6 +148,21 @@ export function artifactVisualKind(artifact) {
 // status. `justBuilt` marks a build this view watched finish, which earns a
 // direct "PDF ready · Open" until the result is opened. A result whose source
 // changed after its build is out of date, whatever its last build did.
+// A sidebar row's quiet status: App, Building, Build failed, Not built, or
+// when it was last built ("Built 2h ago" within a week, then a plain date).
+export function artifactRowStatus(artifact, now = Date.now()) {
+  const status = artifactStatus(artifact)
+  if (status === 'building') return { tone: 'building', text: 'Building' }
+  if (status === 'error') return { tone: 'failed', text: 'Build failed' }
+  if (artifact?.app || artifact?.builder === 'app') return { tone: '', text: 'App' }
+  if (status === 'idle') return { tone: '', text: 'Not built' }
+  if (artifact?.out_of_date) return { tone: '', text: 'Out of date' }
+  const relative = formatRelativeTime(artifact.updated_at, now)
+  const when = /ago$|^now$/.test(relative) ? relative : formatProjectDate(artifact.updated_at, now)
+  if (!when) return null
+  return { tone: '', text: when === 'now' ? 'Built just now' : `Built ${when}` }
+}
+
 export function artifactStatusPill(artifact, { building = false, justBuilt = false } = {}) {
   const status = building ? 'building' : artifactStatus(artifact)
   switch (status) {

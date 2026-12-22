@@ -50,7 +50,7 @@ import time
 import uuid
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -61,6 +61,7 @@ from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app import chat_archive, models, schemas, transcript_rows
+from app.chat_message_identity import assistant_message_run_id
 from app.owner_input_requests import set_pending_question_id
 from app.app_chat_scopes import ScopedStartRefused, admit_scoped_first_turn
 from app.goals import admit_goal
@@ -175,9 +176,7 @@ ACK_TIMEOUT_SECS = 30.0
 # Terminal outcomes accepted by the two actor commands that close a live
 # ChatRun.  Keep this separate from active/parking states: these values all
 # mean the turn is over and are safe for existing "active status" filters.
-_TERMINAL_RUN_STATUSES = frozenset({
-  "completed", "failed", "stopped", "interrupted",
-})
+_TERMINAL_RUN_STATUSES = models.TERMINAL_RUN_STATUSES
 
 
 async def await_ack(ack: Future, *, timeout: float | None = None):
@@ -211,19 +210,24 @@ def wait_ack(ack: Future, *, timeout: float | None = None):
   return ack.result(timeout=ACK_TIMEOUT_SECS if timeout is None else timeout)
 
 
-def _end_uncommitted_writes(db) -> None:
-  """Roll back writes a command left uncommitted, releasing the write lock.
+def _end_command_transaction(db) -> None:
+  """End whatever transaction a command left open, returning its connection.
 
   A command that returns without committing (a duplicate, a no-op) must not
-  hold SQLite's write transaction until the next command. Only an open
-  database write transaction is ended, so the identity map of a command
-  that committed is left alone.
+  hold SQLite's write transaction until the next command. A command that
+  commits and then reads (FinishRun's goal-runtime lookup, a read-only
+  command) leaves a read-only transaction that pysqlite never reports as
+  `in_transaction` (a SELECT runs in autocommit), yet SQLAlchemy keeps the
+  pooled connection checked out for it until the actor's next command, which
+  may be a minute away. So the open transaction is rolled back whatever the
+  driver says.
+
+  Nothing loaded survives the command anyway: the session expires on every
+  commit, `_run` calls `expire_all` before each command, and commands return
+  plain values (dicts, bools, dataclasses), never ORM instances.
   """
   get_transaction = getattr(db, "get_transaction", None)  # Test stubs have none.
-  if get_transaction is None or get_transaction() is None:
-    return
-  driver = db.connection().connection.driver_connection
-  if getattr(driver, "in_transaction", False):
+  if get_transaction is not None and get_transaction() is not None:
     db.rollback()
 
 
@@ -324,7 +328,6 @@ class QuestionCommit(_Command):
   snapshot: dict = field(default_factory=dict)
   thinking_stashes: list = field(default_factory=list)
   secure_request: dict | None = None
-  activation_wait: dict | None = None
 
 
 @dataclass
@@ -333,7 +336,7 @@ class ShowOwnerRequests(_Command):
 
   Stamps each open request with the revision shown, links a restart
   request's activation wait and a secret's receipt
-  (`owner_input_requests.stage_shown`), and returns what the owner had not
+  (`owner_input_requests.stage_turn_end_show`), and returns what the owner had not
   yet seen, or None when nothing may be shown (a barring card is pending).
   ``run_generation`` is the generation the ending turn owns: a Stop that took
   it first leaves the restart's wait cancelled.
@@ -343,9 +346,6 @@ class ShowOwnerRequests(_Command):
   run_token: str = ""
   run_generation: int | None = None
   restart_requirement: dict | None = None
-  # Platform edits outside a run use the same actor as StartTurn; never show
-  # between that command's admission and its terminal show step.
-  idle_only: bool = False
 
 
 @dataclass
@@ -361,6 +361,8 @@ class PressRestartRequest(_Command):
   request_id: str = ""
   revision: int | None = None
   restore_archived: bool = False
+  # The reply the owner keeps the block pinned at, as for answers.
+  answer_site_run_id: str | None = None
 
 
 @dataclass
@@ -481,23 +483,6 @@ class RestartCardActionConflict(Exception):
   can repair it or that authoritative chat state has already settled it. The
   card's writing surface remains available to resume the owning agent.
   """
-
-
-@dataclass
-class ResolvePlatformRestartCard(_Command):
-  """Settle one typed Restart choice and dispatch its exact side effect.
-
-  This command, rather than a route-side preflight, owns the actual matched
-  question write. A label, free text, a legacy answer call, or an option id
-  from another card cannot dispatch the restart. Written feedback
-  uses AppendPending instead and atomically closes this card without authority.
-  """
-
-  chat_id: str = ""
-  run_token: str = ""
-  question_id: str = ""
-  selected_option_id: str = ""
-  restore_archived: bool = False
 
 
 @dataclass
@@ -1081,13 +1066,6 @@ class AppendPending(_Command):
 
 
 @dataclass
-class AppendRestartFeedback(AppendPending):
-  """Settle one typed Restart card and queue its written continuation."""
-
-  front: bool = True
-
-
-@dataclass
 class AppendSteeredUserMessage(_Command):
   """Append a mid-turn steered user message at the END of the transcript.
 
@@ -1116,6 +1094,8 @@ class AppendSteeredUserMessage(_Command):
 
   chat_id: str = ""
   run_token: str = ""
+  # Placement only; the steer command intentionally keeps run_token empty.
+  reply_segment_id: str | None = None
   user_msg: dict = field(default_factory=dict)
   user_msgs: list[dict] = field(default_factory=list)
   consume_pending_cids: list[str] = field(default_factory=list)
@@ -1168,6 +1148,8 @@ class PromotePending(_Command):
   # Outcome of the turn handing off to this continuation.  Most callers are
   # not turn-end handoffs and keep the clean default; drain_and_release passes
   # "failed" when the provider returned an error before queued work continues.
+  # It closes `ending_run_token` only: every other run still open is recorded
+  # as interrupted with end reason "superseded".
   ending_status: str = "completed"
   # Only the actual terminal drain may recover an unhanded Goal. Queue
   # sweeps and ordinary promotions carry no finishing-attempt authority.
@@ -1177,6 +1159,9 @@ class PromotePending(_Command):
   # the turn, so a refused or empty promotion leaves the queue as it was.
   owner_send: bool = False
   restore_archived: bool = False
+  # The idle sweep: like the terminal drain, an unattended start, so a
+  # parent's Stop hold admits only the answer accepted after that Stop.
+  unattended: bool = False
 
 
 @dataclass
@@ -1273,9 +1258,6 @@ class PersistCompaction(_Command):
   summary: str = ""
   expected_provider: str = ""
   source_messages_hash: str = ""
-  # Required when a verified note replaces a transcript prefix. The route
-  # holds the checkpoint transition lock through this actor's commit.
-  source_note_hash: str | None = None
   # Explicit manual batches finish through this same atomic owner.
   recovery_id: str | None = None
   batch_id: str | None = None
@@ -1319,7 +1301,7 @@ class EndManualCompaction(_Command):
 
 @dataclass
 class BeginNoteRecovery(_Command):
-  """Claim one same-root recovery before synthesis; never retire its session."""
+  """Claim one same-root recovery before building its handover; never retire its session."""
 
   chat_id: str = ""
   run_token: str = ""
@@ -1356,8 +1338,9 @@ class SwitchProviderWithCompaction(_Command):
   provider: str = ""
   settings_patch: dict = field(default_factory=dict)
   summary: str = ""
+  # The handover is built from these exact messages; the commit refuses if the
+  # transcript changed since, so a stale handover never lands.
   source_messages_hash: str = ""
-  source_digest_hash: str | None = None
   data_dir: str = ""
   request_fingerprint: str = ""
 
@@ -1380,7 +1363,12 @@ class ReplaceTranscript(_Command):
 
 @dataclass
 class FinishRun(_Command):
-  """Close one durable run once its turn has ended."""
+  """Close one durable run once its turn has ended.
+
+  Closing it is a turn end: the owner is shown what is still open
+  (`owner_input_requests.stage_turn_end_show`) in the same commit, and the
+  ack is the requests shown for the first time (None when there are none).
+  """
 
   chat_id: str = ""
   run_token: str = ""
@@ -1609,7 +1597,6 @@ _FENCE_COMMANDS = (
   QuestionCommit,
   SettleSecureInput,
   AnswerQuestion,
-  ResolvePlatformRestartCard,
   PrepareChatStop,
   StartTurn,
   StartContinuation,
@@ -1660,7 +1647,7 @@ def _needs_broad_chat_fence(cmd: _Command) -> bool:
     return True
   if isinstance(cmd, SettleSecureInput):
     return True
-  if isinstance(cmd, (AnswerQuestion, ResolvePlatformRestartCard, PrepareChatStop)):
+  if isinstance(cmd, (AnswerQuestion, PrepareChatStop)):
     return not cmd.run_token
   return False
 
@@ -1696,6 +1683,13 @@ class ChatWriterActor:
     # fence that keeps a dying run from touching a successor. Touched only on
     # the consumer thread, so no lock.
     self._run_token_owner: dict[str, str] = {}
+    # (chat_id, reply id) -> cid of the last owner row that started that reply
+    # segment: the run-start rows for a run's first reply, the accepted rows
+    # for a steer's next segment. Only a superseded run's late first save
+    # reads it, and that save comes from a sink in this same process, so the
+    # origin stays out of the transcript rows. Bounded; a forgotten origin
+    # only means that late save appends.
+    self._reply_origins: dict[tuple[str, str], str] = {}
     # Serializes the check-and-set in `start()` so two concurrent callers
     # can't both pass the `_thread is None` check and each spawn a consumer
     # thread (which would violate the single-consumer invariant and corrupt
@@ -2143,7 +2137,7 @@ class ChatWriterActor:
           # clobber that write.
           self._db.expire_all()
           result = self._dispatch(self._db, cmd)
-          _end_uncommitted_writes(self._db)
+          _end_command_transaction(self._db)
           _safe_set_result(cmd.ack, result)
         except SQLAlchemyError as exc:
           # A DB-level failure (broken session / commit error the helpers
@@ -2311,6 +2305,7 @@ class ChatWriterActor:
       self._inflight_ack = pending.ack
       result = self._persist_live_message(
         db, pending.chat_id, pending.snapshot, pending.thinking_stashes,
+        pending.run_token,
       )
       _safe_set_result(pending.ack, result)
       self._inflight_ack = None
@@ -2326,11 +2321,11 @@ class ChatWriterActor:
       # Fire-and-forget like PersistTranscript: an unwritten error state is
       # repaired by a later Finalize/snapshot; never raises.
       return self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
     if isinstance(cmd, PersistTranscriptBarrier):
       result = self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
       if result is not True:
         raise _PersistFailed("PersistTranscriptBarrier did not persist")
@@ -2339,7 +2334,7 @@ class ChatWriterActor:
       # Defensive: a directly-enqueued PersistTranscript (no current path
       # does this) still commits its own snapshot.
       return self._persist_live_message(
-        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes,
+        db, cmd.chat_id, cmd.snapshot, cmd.thinking_stashes, cmd.run_token,
       )
     if isinstance(cmd, QuestionCommit):
       # Save-before-broadcast: the commit MUST land before the ack resolves
@@ -2361,20 +2356,10 @@ class ChatWriterActor:
       )
       if not qid:
         raise _PersistFailed("QuestionCommit has no open question id")
-      if cmd.secure_request is None and cmd.activation_wait is None:
-        outcome = self._persist_question_required(
-          db, cmd.chat_id, cmd.snapshot, qid, cmd.thinking_stashes,
-        )
-      elif cmd.secure_request is not None:
-        outcome = self._persist_question_required(
-          db, cmd.chat_id, cmd.snapshot, qid, cmd.thinking_stashes,
-          secure_request=cmd.secure_request,
-        )
-      else:
-        outcome = self._persist_question_required(
-          db, cmd.chat_id, cmd.snapshot, qid, cmd.thinking_stashes,
-          activation_wait=cmd.activation_wait,
-        )
+      outcome = self._persist_question_required(
+        db, cmd.chat_id, cmd.snapshot, qid, cmd.thinking_stashes,
+        secure_request=cmd.secure_request,
+      )
       if outcome is not _WriteOutcome.APPLIED:
         raise _PersistFailed(f"QuestionCommit did not persist ({outcome.value})")
       return True
@@ -2417,8 +2402,6 @@ class ChatWriterActor:
       )
     if isinstance(cmd, AnswerQuestion):
       return self._answer_question(db, cmd)
-    if isinstance(cmd, ResolvePlatformRestartCard):
-      return self._resolve_platform_restart_card(db, cmd)
     if isinstance(cmd, PrepareChatStop):
       return self._prepare_chat_stop(db, cmd)
     if isinstance(cmd, PersistSessionId):
@@ -2537,10 +2520,21 @@ class ChatWriterActor:
 
   def _persist_live_message(
     self, db, chat_id: str, snapshot: dict, thinking_stashes: list | None = None,
+    run_token: str = "",
   ) -> bool:
-    """Replace only the bounded in-flight assistant snapshot."""
+    """Replace only the bounded in-flight assistant snapshot.
+
+    A superseded run's snapshot keeps only its thinking sidecars: the chat's
+    live reply and assistant identity belong to the newer run, and the old
+    run's own reply is kept by its Finalize.
+    """
     if hasattr(db, "record_commit"):
       return self._commit_snapshot(db, snapshot)
+    if self._run_superseded(db, chat_id, run_token):
+      if thinking_stashes and _active_chat(db, chat_id) is not None:
+        self._stage_thinking_stashes(db, thinking_stashes)
+        return _commit_or_rollback(db)
+      return True
     if thinking_stashes:
       if _active_chat(db, chat_id) is None:
         return True
@@ -2567,7 +2561,6 @@ class ChatWriterActor:
     question_id: str,
     thinking_stashes: list | None = None,
     *, secure_request: dict | None = None,
-    activation_wait: dict | None = None,
   ):
     """Atomically persist a question card and its open-question identity.
 
@@ -2591,32 +2584,6 @@ class ChatWriterActor:
       owner = db.get(models.ChatRun, assistant_message_run_id(snapshot.get("id"))) if snapshot.get("id") else None
       stage_saved_decision(db, chat, card, source_goal_id=owner.goal_id if owner else None)
     set_pending_question_id(db, chat, question_id)
-    if activation_wait is not None:
-      from app.platform_restart import ACTIVATION_WAIT_KIND
-      requirement = activation_wait.get("condition_json")
-      if db.get(models.ChatWait, activation_wait["id"]) is not None:
-        db.rollback()
-        raise _PersistFailed("QuestionCommit: activation wait identity exists")
-      now = datetime.now(UTC).replace(tzinfo=None)
-      db.add(models.ChatWait(
-        id=activation_wait["id"],
-        chat_id=chat_id,
-        created_by_run_id=activation_wait.get("created_by_run_id") or None,
-        root_run_id=activation_wait.get("root_run_id") or None,
-        goal_id=activation_wait.get("goal_id") or None,
-        linked_question_id=activation_wait["linked_question_id"],
-        description=activation_wait["description"][:500],
-        condition_owner=activation_wait["condition_owner"][:160],
-        kind=ACTIVATION_WAIT_KIND,
-        condition_json=copy.deepcopy(requirement),
-        interval_secs=60,
-        # ChatWait's shared schema still requires a deadline, but the typed
-        # activation checker deliberately ignores it: Restart is an owner
-        # decision and remains open until answered, cancelled, or satisfied.
-        deadline_at=now + timedelta(days=7),
-        next_check_at=now,
-        status="armed",
-      ))
     if secure_request is not None:
       # Only pre-authored execution metadata crosses this persistence seam.
       # Deliberately enumerate keys: submitted values can never be staged.
@@ -2658,11 +2625,15 @@ class ChatWriterActor:
     chat = _active_chat(db, chat_id)
     if chat is None:
       raise _PersistFailed("Finalize did not persist (noop)")
+    # A superseded run's reply is still kept, under its own identity, but the
+    # chat's live reply, assistant identity and question belong to the newer
+    # run.
+    superseded = self._run_superseded(db, chat_id, run_token)
     # Native questions end with their provider turn. A continuation card is
     # deliberately handed off BY ending the turn, so keep its exact committed
     # marker. Never reconstruct it from an old snapshot: an early answer or
     # Stop may already have cleared it while the turn was finishing.
-    keeps_owner_handoff = any(
+    keeps_owner_handoff = superseded or any(
       block.get("type") == "question"
       and block.get("response_mode") == "continuation"
       and block.get("question_id") == chat.pending_question_id
@@ -2695,8 +2666,19 @@ class ChatWriterActor:
     # result that the provider accepted is consumed below in this SAME
     # transaction; a failed commit rolls both facts back and keeps the result
     # redeliverable.
+    # A superseded save writes only its own row: the chat's live reply and
+    # assistant identity stay with the newer run. Its run's first reply, saved
+    # for the first time, goes right after the owner rows that started its
+    # exact assistant segment (the run-start rows for the initial segment).
+    late = None
+    if superseded:
+      reply_id = terminal_snapshot.get("id")
+      late = _SupersededSave(origin_cid=(
+        self._reply_origins.get((chat_id, str(reply_id)))
+        if assistant_message_run_id(reply_id) == run_token else None
+      ))
     outcome = finalize_response_outcome(
-      db, chat_id, terminal_snapshot, commit=False,
+      db, chat_id, terminal_snapshot, commit=False, superseded=late,
     )
     if outcome is _WriteOutcome.NOOP:
       # The sink only submits Finalize with non-empty blocks, so a NOOP here
@@ -2846,149 +2828,6 @@ class ChatWriterActor:
       raise _PersistFailed("AnswerQuestion did not persist")
     _publish_goal_runtime_changed(db, cmd.chat_id)
     return True
-
-  def _resolve_platform_restart_card(
-    self, db, cmd: ResolvePlatformRestartCard,
-  ) -> dict:
-    """Atomically settle one exact typed card and dispatch the restart."""
-    from app.timeutil import now_naive_utc
-
-    chat = _active_chat(db, cmd.chat_id)
-    if chat is None:
-      raise RestartCardStateChanged("Restart card: chat not found or deleted")
-
-    matched_seq = None
-    matched: dict | None = None
-    for seq, original in transcript_rows.reverse_iter(db, chat):
-      message = copy.deepcopy(original)
-      if not isinstance(message, dict) or message.get("role") != "assistant":
-        continue
-      for block in message.get("blocks") or []:
-        if (
-          isinstance(block, dict)
-          and block.get("type") == "question"
-          and block.get("question_id") == cmd.question_id
-        ):
-          matched = block
-          break
-      if matched is not None:
-        matched_seq = seq
-        break
-    if matched is None:
-      raise RestartCardStateChanged("Restart card: card is no longer present")
-    action, question, labels = _platform_restart_card_envelope(
-      matched, "Restart card",
-    )
-    restart_id = action["restart_option_id"]
-    if cmd.selected_option_id not in labels:
-      raise RestartCardActionConflict(
-        "Use one of this Restart card's current choices."
-      )
-
-    wait = db.query(models.ChatWait).filter(
-      models.ChatWait.id == action["wait_id"],
-      models.ChatWait.chat_id == cmd.chat_id,
-      models.ChatWait.linked_question_id == cmd.question_id,
-      models.ChatWait.kind == "platform_activation",
-    ).first()
-    if wait is None or wait.condition_json != action["requirement"]:
-      raise RestartCardActionConflict(
-        "This Restart request is no longer active. Tell the agent to check it again."
-      )
-
-    prior_selected = matched.get("selected_options")
-    if matched.get("answers"):
-      if prior_selected != {"restart": [cmd.selected_option_id]}:
-        raise RestartCardStateChanged(
-          "Restart card: card already settled differently"
-        )
-      db.rollback()
-      return {
-        "status": action.get("status") or "settled",
-        "dispatch": False,
-        "action_id": action["action_id"],
-        "wait_id": wait.id,
-        "answers": copy.deepcopy(matched.get("answers")),
-        "selected_options": copy.deepcopy(prior_selected),
-        "answer_turn": "none",
-        "platform_action": copy.deepcopy(action),
-      }
-
-    selected_restart = cmd.selected_option_id == restart_id
-    # Version 2 cards promise one exact action: whenever the owner presses
-    # Restart now, restart. A newer message or stopped Goal may retire the
-    # continuation wait, but neither revokes the button that was already
-    # offered. Legacy Not now remains scoped to the currently open question.
-    if wait.resume_delivered_at is not None or wait.result_disposition == "retired_by_goal_outcome" or wait.status not in (
-      "armed", "met", "expired", "failed", "cancelled",
-    ) or (not selected_restart and chat.pending_question_id != cmd.question_id):
-      raise RestartCardStateChanged(
-        "Restart card: card is no longer accepting actions"
-      )
-
-    if selected_restart:
-      # Keep the exact card open when the edited platform would fall back on
-      # the next boot.  The owner gets a retryable error while this healthy
-      # process remains available for repair; no drain or restart is started.
-      from app.restart_util import RestartSourceInvalid, validate_restart_source
-      try:
-        validate_restart_source()
-      except RestartSourceInvalid as exc:
-        raise RestartCardActionConflict(str(exc)) from exc
-
-    now = now_naive_utc()
-    dispatch = False
-    if not selected_restart:
-      # Declining this restart is not abandoning the unfinished work.
-      # Keep its visible activation owner so any later ready boot
-      # can satisfy it without either a model turn or manufactured consent.
-      action["status"] = "deferred"
-    else:
-      # The owner asked Möbius to restart, so it will. Stamp approval for an
-      # active continuation wait; a cancelled wait deliberately remains
-      # cancelled, because the restart button and agent continuation have
-      # independent lifetimes.
-      wait.action_approved_at = now
-      dispatch = True
-      action["status"] = "restart_requested"
-
-    answers = {question["question"]: labels[cmd.selected_option_id]}
-    selected_options = {"restart": [cmd.selected_option_id]}
-    matched["answers"] = answers
-    matched["selected_options"] = selected_options
-    transcript_rows.update_at(db, chat, matched_seq, message)
-
-    live = copy.deepcopy(chat.live_assistant)
-    if isinstance(live, dict):
-      for block in live.get("blocks") or []:
-        if (
-          isinstance(block, dict)
-          and block.get("type") == "question"
-          and block.get("question_id") == cmd.question_id
-        ):
-          block["answers"] = copy.deepcopy(answers)
-          block["selected_options"] = copy.deepcopy(selected_options)
-          live_action = block.get("platform_action")
-          if isinstance(live_action, dict):
-            live_action["status"] = action["status"]
-          chat.live_assistant = live
-          break
-    if chat.pending_question_id == cmd.question_id:
-      set_pending_question_id(db, chat, None)
-    chat.activity_at = now
-    chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
-    if not _commit_or_rollback(db):
-      raise _PersistFailed("Restart card resolution did not persist")
-    return {
-      "status": action["status"],
-      "dispatch": dispatch,
-      "action_id": action["action_id"],
-      "wait_id": wait.id,
-      "answers": answers,
-      "selected_options": selected_options,
-      "answer_turn": "none",
-      "platform_action": copy.deepcopy(action),
-    }
 
   def _persist_session_id(self, db, cmd: PersistSessionId) -> bool:
     """Save the chat's provider session/thread id without touching transcript.
@@ -3717,6 +3556,7 @@ class ChatWriterActor:
     pending_question_id, active_assistant_message_id = (
       _tail_open_question_state(cmd.messages)
     )
+    previous_question_id = db.query(Chat.pending_question_id).filter(Chat.id == cmd.chat_id).scalar()
     chat_update = db.execute(
       update(Chat)
       .where(Chat.id == cmd.chat_id, Chat.deleted_at.is_(None))
@@ -3732,6 +3572,11 @@ class ChatWriterActor:
     if chat_update.rowcount != 1:
       db.rollback()
       return False
+    if previous_question_id != pending_question_id:
+      # The barring card decides `hidden` in the owner projection: a change
+      # bumps its clock, as `set_pending_question_id` does.
+      from app.owner_input_requests import bump_owner_requests_version
+      bump_owner_requests_version(db, cmd.chat_id)
     chat = db.get(Chat, cmd.chat_id)
     transcript_rows.replace_all(db, chat, cmd.messages)
     db.query(ChatLiveAssistant).filter_by(chat_id=cmd.chat_id).delete()
@@ -4127,6 +3972,7 @@ class ChatWriterActor:
     if not resuming:
       _stamp_past_owner_requests(db, cmd.chat_id, cmd.user_msg, cmd.owner_input)
       _ensure_unique_ts(cmd.user_msg, existing)
+      self._remember_reply_origin(cmd.chat_id, cmd.run_token, [cmd.user_msg])
       existing.append(cmd.user_msg)
     if not resuming:
       transcript_rows.append(db, chat, cmd.user_msg)
@@ -4552,6 +4398,7 @@ class ChatWriterActor:
     stored_rows = [] if control_only else _pending_messages_for_transcript(
       [source], existing,
     )
+    self._remember_reply_origin(cmd.chat_id, cmd.run_token, stored_rows)
     try:
       history = [
         schemas.ChatMessage(
@@ -4659,6 +4506,8 @@ class ChatWriterActor:
       derived_status,
       delegation_goal_id,
       delegation_source_work_filter,
+      held_at_stop_boundary,
+      not_held_at_stop_boundary,
       parent_wake_blocker,
     )
     from app.models import ChatRun
@@ -4674,12 +4523,16 @@ class ChatWriterActor:
       delegation_source_work_filter(cmd.source_work_id),
       models.Delegation.notify_parent_on_complete.is_(True),
       current_result_undelivered(),
+      # A Stop may have reached this helper after the caller planned the wake.
+      not_held_at_stop_boundary(),
       models.Delegation.cancelled_at.is_(None),
     ).first()
     if (
       trigger is None
       or derived_status(db, trigger, load_result=False)[0]
         not in WAKE_ELIGIBLE_STATUSES
+      # The recorded run may have been continued by a recovery under a new id.
+      or held_at_stop_boundary(db, trigger)
     ):
       db.rollback()
       return StartContinuationBlocked("activity_unavailable")
@@ -5087,25 +4940,17 @@ class ChatWriterActor:
   def _show_owner_requests(self, db, cmd: ShowOwnerRequests) -> list[dict] | None:
     """See `ShowOwnerRequests`: what the owner had not yet seen, or None."""
     from app.chat import current_run_generation
-    from app.owner_input_requests import stage_shown
+    from app.owner_input_requests import stage_turn_end_show
 
     chat = _active_chat(db, cmd.chat_id)
     if chat is None or chat.pending_question_id is not None:
       db.rollback()
       return None
-    if cmd.idle_only and db.query(models.ChatRun.id).filter(
-      models.ChatRun.chat_id == cmd.chat_id,
-      models.ChatRun.status.in_(models.NONTERMINAL_RUN_STATUSES),
-    ).first():
-      db.rollback()
-      return None
     run = db.get(models.ChatRun, cmd.run_token) if cmd.run_token else None
     stopped = (cmd.run_generation is not None
                and current_run_generation(cmd.chat_id) != cmd.run_generation)
-    new = stage_shown(db, chat, run=run, restart_requirement=cmd.restart_requirement,
-                      stopped=stopped)
-    shown = [{"id": row.id, "revision": row.revision, "prompt": row.spec_json["prompt"]}
-             for row in new]
+    shown = stage_turn_end_show(db, chat, run=run, stopped=stopped,
+                                restart_requirement=cmd.restart_requirement)
     if not _commit_or_rollback(db):
       raise _PersistFailed("ShowOwnerRequests did not persist")
     return shown
@@ -5165,8 +5010,9 @@ class ChatWriterActor:
     now = now_naive_utc()
     wait.action_approved_at = now
     if not requests.stage_answered(
-      db, row, requests.press_answer(requests.press_record_cid(db, chat, row.id),
-                                    block_run_id=requests.validated_answer_site(db, chat, None)),
+      db, row, requests.press_answer(
+        requests.press_record_cid(db, chat, row.id),
+        block_run_id=requests.validated_answer_site(db, chat, cmd.answer_site_run_id)),
       revision=cmd.revision,
     ):
       # Reworded or withdrawn after the read above: the writer rolls back.
@@ -5298,14 +5144,7 @@ class ChatWriterActor:
         if seq is not None:
           existing_message = transcript_rows.at(db, chat, seq)
 
-    feedback_action = None
-    if isinstance(cmd, AppendRestartFeedback):
-      feedback_action = _apply_platform_restart_feedback(
-        db, chat, cmd.answers, cmd.question_id,
-        allow_replay=existing_message is not None,
-      )
-      applied = True
-    elif cmd.owner_answers is not None:
+    if cmd.owner_answers is not None:
       applied = False
       if existing_message is None:
         _stage_owner_answers(db, chat, cmd, new_msg)
@@ -5343,10 +5182,7 @@ class ChatWriterActor:
       # transaction explicitly instead of leaving a read transaction open for
       # the shared session lifecycle to clean up.
       db.rollback()
-      return {
-        "stored": existing_message, "pending": pending, "duplicate": True,
-        **({"platform_action": feedback_action} if feedback_action else {}),
-      }
+      return {"stored": existing_message, "pending": pending, "duplicate": True}
     _ensure_unique_row_ts(db, chat, new_msg, pending)
     if cmd.front:
       pending.insert(0, new_msg)
@@ -5370,10 +5206,7 @@ class ChatWriterActor:
     chat_archive.restore_on_accepted_input(chat, cmd.restore_archived)
     if not _commit_or_rollback(db):
       raise _PersistFailed("AppendPending did not persist")
-    return {
-      "stored": new_msg, "pending": pending, "duplicate": False,
-      **({"platform_action": feedback_action} if feedback_action else {}),
-    }
+    return {"stored": new_msg, "pending": pending, "duplicate": False}
 
   def _append_steered_user_message(
     self, db, cmd: AppendSteeredUserMessage
@@ -5471,6 +5304,11 @@ class ChatWriterActor:
       used_messages.append(new_msg)
       stored_messages.append(new_msg)
     _stamp_provider_batch(stored_messages)
+    # The sink owns the next segment's exact identity. Keep the steer command's
+    # empty run_token: it must not claim ownership of a different run's writes.
+    self._remember_reply_origin(
+      cmd.chat_id, cmd.reply_segment_id, stored_messages,
+    )
     transcript_rows.append_many(db, chat, stored_messages)
     # The cut, not the fast-forwarding POST, owns delivery. Prefer the current
     # durable row's provenance. Stop may have removed it after the route's
@@ -5577,16 +5415,6 @@ class ChatWriterActor:
       return {"status": "conflict", "reason": "provider_changed"}
     if messages_fingerprint(messages) != cmd.source_messages_hash:
       return {"status": "conflict", "reason": "chat_changed"}
-    from app.compaction import load_full_digest
-
-    latest_digest = load_full_digest(cmd.data_dir, cmd.chat_id)
-    latest_digest_hash = (
-      hashlib.sha256(latest_digest.encode("utf-8")).hexdigest()
-      if latest_digest is not None
-      else None
-    )
-    if latest_digest_hash != cmd.source_digest_hash:
-      return {"status": "conflict", "reason": "summary_changed"}
 
     new_msg = {
       "role": "assistant",
@@ -5709,7 +5537,7 @@ class ChatWriterActor:
     )
 
   def _begin_note_recovery(self, db, cmd: BeginNoteRecovery):
-    from app.chat_continuity import note_path, recovery_source
+    from app.chat_continuity import read_note
     from app.compaction import NoteRecoverySource
     from app.config import get_settings
 
@@ -5721,7 +5549,7 @@ class ChatWriterActor:
     if not self._note_recovery_owner(db, chat, run) or not chat.session_id:
       return None
     # The logical root survives restart/resource/manual continuation. Neither
-    # a process death during synthesis nor a failed second request renews it.
+    # a process death during recovery nor a failed second request renews it.
     attempted = db.query(models.ChatRun.id).filter(
       models.ChatRun.chat_id == chat.id,
       models.ChatRun.note_recovery_attempted.is_(True),
@@ -5730,14 +5558,12 @@ class ChatWriterActor:
     ).first()
     if attempted is not None:
       return None
-    try:
-      note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-      recovery_source(note, transcript_rows.read_all(db, chat))
-    except (OSError, ValueError):
-      return None
+    # The handover is built from the transcript; a missing note only means it
+    # has no summary or journal to add.
+    note = read_note(get_settings().data_dir, chat.id)
     source = NoteRecoverySource(
       messages=copy.deepcopy(transcript_rows.read_all(db, chat)), note=note,
-      generation=cmd.generation,
+      generation=cmd.generation, chat_id=chat.id,
       provider=chat.provider or "claude", session_id=chat.session_id,
       agent_settings=copy.deepcopy(chat.agent_settings_json or {}),
     )
@@ -5747,7 +5573,7 @@ class ChatWriterActor:
     return source
 
   def _stage_note_compaction(self, db, chat, run, prepared) -> bool:
-    from app.chat_continuity import note_path
+    from app.chat_continuity import read_note
     from app.compaction import _validated_briefing
     from app.config import get_settings
 
@@ -5758,10 +5584,7 @@ class ChatWriterActor:
     from app.runner_registry import registry
     if registry.current_generation(chat.id) != source.generation:
       return False
-    try:
-      current_note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-    except OSError:
-      return False
+    current_note = read_note(get_settings().data_dir, chat.id)
     if (source.provider != (chat.provider or "claude")
         or source.session_id != chat.session_id
         or source.agent_settings != (chat.agent_settings_json or {})
@@ -5773,6 +5596,13 @@ class ChatWriterActor:
     messages.append({
       "role": "assistant", "kind": "compaction", "content": briefing,
       "from_provider": source.provider, "recovery_run_id": run.id,
+      # A direct handover, not a model briefing: a later handover or
+      # compaction must not carry it forward (``latest_model_briefing``).
+      # Only "direct" renders as a provider switch in the shell;
+      # "recovery" renders as a refreshed session.
+      "handover": "recovery",
+      # The replayed block points the fresh session at these originals.
+      "source_evidence": {"chat_id": chat.id, "message_count": len(messages)},
       "ts": next_message_ts(messages),
     })
     transcript_rows.append(db, chat, messages[-1])
@@ -5802,15 +5632,6 @@ class ChatWriterActor:
       return {"status": "conflict", "reason": "provider_changed"}
     if messages_fingerprint(messages) != cmd.source_messages_hash:
       return {"status": "conflict", "reason": "chat_changed"}
-    if cmd.source_note_hash is not None:
-      from app.chat_continuity import note_path
-      from app.config import get_settings
-      try:
-        note = note_path(get_settings().data_dir, chat.id).read_text(encoding="utf-8")
-      except OSError:
-        return {"status": "conflict", "reason": "summary_changed"}
-      if hashlib.sha256(note.encode("utf-8")).hexdigest() != cmd.source_note_hash:
-        return {"status": "conflict", "reason": "summary_changed"}
     new_msg = {
       "role": "assistant",
       "kind": "compaction",
@@ -5939,6 +5760,21 @@ class ChatWriterActor:
     if activation_wait_id is not None:
       db.rollback()
       return PromotePendingBlocked("activation", wait_id=activation_wait_id)
+    # A parent's Stop holds this helper. Its own turn ending, or the idle
+    # sweep after an interrupt, is not a resume: nothing starts (no queued
+    # row, no Goal settlement) except the parent's answer accepted after its
+    # latest Stop (`admitted_under_stop_hold`). Every other row stays queued
+    # for the explicit act that resumes the helper.
+    from app.delegations import admitted_under_stop_hold, chat_stop_hold
+    stop_hold = None
+    if (cmd.ending_run_token or cmd.unattended) and not cmd.owner_send:
+      stop_hold = chat_stop_hold(db, cmd.chat_id)
+      if stop_hold is not None and not admitted_under_stop_hold(
+        chat.pending_messages or [], stop_hold,
+      ):
+        session_id = chat.session_id
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     pending = list(chat.pending_messages or [])
     # `/goal clear` and a retired automatic-Goal control are never runnable.
     from app.continuations import is_retired_goal_handoff
@@ -5984,14 +5820,34 @@ class ChatWriterActor:
     # only unheld rows run, unless this is the owner's empty Send.
     if cmd.owner_send:
       runnable = release_holds(runnable, datetime.now(UTC).isoformat())
-    pool = [row for row in runnable if not row.get("held")]
+    pool = admitted_under_stop_hold(
+      [row for row in runnable if not row.get("held")], stop_hold,
+    )
     if not pool:
-      settlement = self._settle_unhanded_goal(db, chat, cmd)
+      settlement = (
+        self._settle_unhanded_goal(db, chat, cmd) if stop_hold is None
+        else None
+      )
       if settlement is not None:
         return settlement
       if retired_control or rejected_changed:
         _commit_or_drop(db, "PromotePending could not retire stale control")
       return {"history": [], "promoted": None, "session_id": session_id}
+    if stop_hold is not None:
+      # Claim the answer's resume in this commit. A later Stop clears it in
+      # its own commit first, so one of the two wins on the row: a lost claim
+      # starts nothing, and a won one is the run that Stop then records.
+      claimed = db.query(models.Delegation).filter(
+        models.Delegation.id == stop_hold.id,
+        models.Delegation.stop_resume_question_id
+        == stop_hold.stop_resume_question_id,
+      ).update(
+        {models.Delegation.stop_resume_question_id: None},
+        synchronize_session=False,
+      )
+      if not claimed:
+        db.rollback()
+        return {"history": [], "promoted": None, "session_id": session_id}
     existing = transcript_rows.read_all(db, chat)
     from app.continuations import (
       continuation_reason,
@@ -6033,6 +5889,7 @@ class ChatWriterActor:
     stored_messages = _pending_messages_for_transcript(
       promoted_group, existing,
     )
+    self._remember_reply_origin(cmd.chat_id, durable_run_token, stored_messages)
     returned_promoted = {
       **agent_pending,
       "_run_token": durable_run_token,
@@ -6136,9 +5993,14 @@ class ChatWriterActor:
     )
     if root_run_id != durable_run_token and grant_id is None:
       grant_id = _root_browser_lineage(db, root_run_id)
+    # `ending_status` is the outcome of the one turn that handed off here, so
+    # it closes that exact run only. Any other row still open (a parked run
+    # the owner's message replaces, a run whose close was dropped) did not
+    # end that way: this start supersedes it, as StartTurn records.
     self._close_nonterminal_runs(
-      db, cmd.chat_id, cmd.ending_status, except_token=durable_run_token,
+      db, cmd.chat_id, "interrupted", except_token=durable_run_token,
       end_reason="superseded",
+      ending=(cmd.ending_run_token, cmd.ending_status),
     )
     admit_goal(db, cmd.chat_id, goal_id, goal_objective, agent_pending)
     new_run = ChatRun(
@@ -6175,6 +6037,8 @@ class ChatWriterActor:
       )
       if not settings.get("model") and effective.get("model"):
         settings["model"] = effective["model"]
+        if effective.get("model_installation"):
+          settings["model_installation"] = effective["model_installation"]
         chat.agent_settings_json = settings
       self._remember_admitted_owner_model_use(db, effective.get("model"))
     notification_failed = self._commit_admitted_run_start(
@@ -6605,20 +6469,27 @@ class ChatWriterActor:
     )
 
   @staticmethod
-  def _close_nonterminal_runs(db, chat_id, status, except_token=None, end_reason=None):
+  def _close_nonterminal_runs(
+    db, chat_id, status, except_token=None, end_reason=None, ending=None,
+  ):
     """Mark every superseded nonterminal run for a chat terminal.
 
     At most one run is current per chat. When a new run takes over or the chat
     goes idle, any OTHER running/parked/resume-pending row is superseded.
-    `except_token` keeps the incoming run's own row untouched. Returns True
-    when it changed a row (the caller folds the commit in).
+    `except_token` keeps the incoming run's own row untouched. `ending` is
+    `(run_token, status)` for the one turn that just ended and hands off: that
+    exact run closes with its own outcome, in the same pass, while every other
+    row takes `status`. Returns True when it changed a row (the caller folds
+    the commit in).
     """
     from datetime import UTC, datetime
 
     from app.models import ChatRun
 
-    if status not in _TERMINAL_RUN_STATUSES:
-      raise _PersistFailed(f"invalid terminal ChatRun status: {status!r}")
+    ending_token, ending_status = ending or (None, status)
+    for terminal in (status, ending_status):
+      if terminal not in _TERMINAL_RUN_STATUSES:
+        raise _PersistFailed(f"invalid terminal ChatRun status: {terminal!r}")
 
     # "parked" rows (a provider-limit park, design §2.4) are superseded here
     # too: a fresh StartTurn / PromotePending on a parked chat means the owner
@@ -6635,13 +6506,16 @@ class ChatWriterActor:
     changed = False
     failed_run = None
     for run in q.order_by(ChatRun.started_at.asc(), ChatRun.id.asc()).all():
-      run.status = status
-      if status == "interrupted":
+      is_ending = bool(ending_token) and run.id == ending_token
+      run.status = ending_status if is_ending else status
+      # The ending run closes `completed` or `failed`: a Stop or park makes
+      # drain_and_release return before it promotes anything.
+      if run.status == "interrupted" and not is_ending:
         run.end_reason = end_reason
       run.ended_at = datetime.now(UTC)
       run.restart_nonce = None
       changed = True
-      if status == "failed":
+      if run.status == "failed":
         failed_run = run
     if failed_run is not None:
       from app.chat_failure_activity import mark_failed
@@ -6810,24 +6684,31 @@ class ChatWriterActor:
       and chat.deleted_at is None
       and chat.pending_question_id is None
     ):
-      from app.owner_input_requests import stage_shown, restart_requirement_for_recovery
+      from app.owner_input_requests import stage_turn_end_show
       try:
         # A broken projection must not roll back the terminal run itself.
-        # Recovery can retry every revision that remains unshown.
+        # Recovery can retry every revision that remains unshown. A natural
+        # end already showed in its own command (`ShowOwnerRequests`), so
+        # this finds nothing new; a Stop or a failed start shows here.
         with db.begin_nested():
-          requirement = restart_requirement_for_recovery(db, chat.id, run)
-          shown = stage_shown(db, chat, run=run, restart_requirement=requirement,
-                              stopped=cmd.terminal_status == "stopped")
+          shown = stage_turn_end_show(db, chat, run=run,
+                                      stopped=cmd.terminal_status == "stopped")
         changed = bool(shown) or changed
       except Exception:
+        shown = []
         log.exception("owner requests were not shown at FinishRun chat_id=%s", cmd.chat_id)
+    else:
+      shown = []
     if changed and not _commit_or_rollback(db):
       raise _PersistFailed("FinishRun did not persist")
     if changed:
       _publish_goal_runtime_changed(db, cmd.chat_id)
     if not cmd.run_token or owner == cmd.run_token:
       self._run_token_owner.pop(cmd.chat_id, None)
-    return None
+    # The requests this close showed the owner for the first time, if any.
+    # Callers send no push for them: a Stop is the owner's own action, and a
+    # failed start's requests reach the open view through the publish hook.
+    return shown or None
 
   def _recover_wedged_run(self, db, cmd: RecoverWedgedRun):
     """Recover a finished turn without creating a silent transcript gap.
@@ -7243,6 +7124,40 @@ class ChatWriterActor:
   def _run_is_latest(db, run) -> bool:
     from app.run_state import run_is_latest
     return run_is_latest(db, run)
+
+  def _run_superseded(self, db, chat_id: str, run_token: str) -> bool:
+    """True when a newer run owns ``chat_id``: every run-tied save asks this.
+
+    A save can reach the writer after a newer run started, or even finished
+    (a stopped turn's teardown still preparing it when the owner sent again).
+    The in-process owner names a run only while it is in flight, so the
+    durable run order decides too. An empty token is not run-tied.
+    """
+    if not run_token:
+      return False
+    owner = self._run_token_owner.get(chat_id)
+    if owner is not None and owner != run_token:
+      return True
+    run = db.get(models.ChatRun, run_token)
+    return bool(
+      run is not None and run.chat_id == chat_id
+      and not self._run_is_latest(db, run)
+    )
+
+  _REPLY_ORIGIN_LIMIT = 512
+
+  def _remember_reply_origin(
+    self, chat_id: str, reply_id: str | None, rows: list[dict],
+  ) -> None:
+    """Record the owner row a reply segment follows (see `_reply_origins`)."""
+    anchor = cid_of(rows[-1]) if rows else None
+    if not reply_id or anchor is None:
+      return
+    origins = self._reply_origins
+    origins.pop((chat_id, reply_id), None)
+    origins[(chat_id, reply_id)] = anchor
+    while len(origins) > self._REPLY_ORIGIN_LIMIT:
+      origins.pop(next(iter(origins)))
 
   def _run_is_current(self, db, run, owner, run_token: str) -> bool:
     """True while ``run`` is still running, latest, and not fenced by another
@@ -7853,8 +7768,8 @@ def _stamp_past_owner_requests(db, chat_id: str, msg: dict, owner_input: bool) -
   msg.pop("_past_request_card", None)
   if not owner_input or msg.get("hidden"):
     return
-  from app.owner_input_requests import shows_owner_requests
-  if shows_owner_requests(db, chat_id):
+  from app.owner_input_requests import owner_waiting
+  if owner_waiting(db, chat_id):
     msg["_past_request_card"] = True
 
 
@@ -7869,7 +7784,7 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   transcript keeps as the answered block, where it was answered. Its Goal and
   source are the answered requests' own when they share one.
   """
-  from app.owner_input_requests import answers_message, asked_entry, owner_requests, stage_owner_answers, owner_record_fields, validated_answer_site
+  from app.owner_input_requests import answers_message, asked_entry, owner_record, owner_requests, stage_owner_answers, validated_answer_site
 
   files: dict[str, list[str]] = {}
   for attachment in new_msg.get("attachments") or []:
@@ -7892,14 +7807,10 @@ def _stage_owner_answers(db, chat, cmd: AppendPending, new_msg: dict) -> None:
   # The rest of that block, still open: kept folded under the answers.
   unanswered = [entry for request_id, entry in shown.items()
                 if request_id not in {row.id for row in rows}]
-  new_msg.update(owner_record_fields(answer_site, answers=answers, unanswered=unanswered))
-  new_msg["content"] = "\n\n".join(part for part in (
-    answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
-  ) if part)
-  goals = {row.goal_id for row in rows}
-  sources = {row.created_by_run_id for row in rows}
-  new_msg["goal_id"] = goals.pop() if len(goals) == 1 else None
-  new_msg["source_work_id"] = sources.pop() if len(sources) == 1 else None
+  owner_record(answer_site, answers=answers, unanswered=unanswered, rows=rows, into=new_msg,
+               content="\n\n".join(part for part in (
+                 answers_message(reports, owner=cmd.owner_input), new_msg.get("content"),
+               ) if part))
 
 
 def _stamp_provider_batch(messages: list[dict]) -> None:
@@ -8163,8 +8074,104 @@ def _ensure_unique_row_ts(db, chat, message: dict, pending: list | None = None) 
     message["ts"] = max_ts + 1
 
 
+@dataclass(frozen=True)
+class _SupersededSave:
+  """A save from a run a newer run superseded (`_run_superseded`).
+
+  It writes only its own row and leaves the chat's live reply and assistant
+  identity to the newer run. `origin_cid` names the owner row its reply
+  segment follows, if known.
+  """
+
+  origin_cid: str | None = None
+
+
+def _is_numeric_ts(ts) -> bool:
+  return isinstance(ts, (int, float)) and not isinstance(ts, bool)
+
+
+def _insert_after_origin(
+  db, chat, message: dict, origin_cid: str, reserved_ts=None,
+) -> bool:
+  """Insert `message` right after the owner row `origin_cid`.
+
+  A superseded run's reply saved for the first time belongs where that segment
+  began, before the turns that followed it, not after them. Its display ts
+  is the first free ms after every row before it and stays below every row
+  after it, never a queued row's ts or the newer run's reserved
+  `reserved_ts`, so ts-ordered clients agree with the stored order and no
+  existing identity changes. Without that anchor, a later row, numeric ts
+  after it or a free ms there, it returns False, writing nothing, and the
+  caller appends instead.
+  """
+  messages = transcript_rows.read_all(db, chat)
+  anchor = next((
+    index for index in range(len(messages) - 1, -1, -1)
+    if isinstance(messages[index], dict)
+    and messages[index].get("role") == "user"
+    and cid_of(messages[index]) == origin_cid
+  ), None)
+  if anchor is None or anchor == len(messages) - 1:
+    return False
+  later = [row.get("ts") if isinstance(row, dict) else None
+           for row in messages[anchor + 1:]]
+  if not all(_is_numeric_ts(ts) for ts in later):
+    return False
+  earlier = [row.get("ts") for row in messages[:anchor + 1]
+             if isinstance(row, dict) and _is_numeric_ts(row.get("ts"))]
+  taken = {row.get("ts") for row in chat.pending_messages or []
+           if isinstance(row, dict)}
+  if _is_numeric_ts(reserved_ts):
+    taken.add(reserved_ts)
+  ts = int(max(earlier, default=0)) + 1
+  while ts in taken:
+    ts += 1
+  if ts >= min(later):
+    return False
+  message["ts"] = ts
+  transcript_rows.replace_all(
+    db, chat, [*messages[:anchor + 1], message, *messages[anchor + 1:]],
+  )
+  return True
+
+
+def _append_in_ts_order(db, chat, message: dict) -> None:
+  """Append `message`, or insert it before older runs' late-saved replies.
+
+  A reply keeps the ts reserved when its run started. If a superseded run's
+  late save had to append after that reservation, this reply goes before
+  that row, so the stored order still rises with ts and neither row changes
+  identity. Every other row keeps its stored position.
+  """
+  ts = message.get("ts")
+  if not _is_numeric_ts(ts) or transcript_rows.max_timestamp(db, chat) <= ts:
+    transcript_rows.append(db, chat, message)
+    return
+  run_id = assistant_message_run_id(message.get("id"))
+  rows = transcript_rows.metadata(db, chat)
+  index = len(rows)
+  while index:
+    row = rows[index - 1]
+    row_run = assistant_message_run_id(row.get("id"))
+    if not (
+      row.get("role") == "assistant" and row_run is not None
+      and row_run != run_id and _is_numeric_ts(row.get("ts"))
+      and row["ts"] > ts
+    ):
+      break
+    index -= 1
+  if index == len(rows):
+    transcript_rows.append(db, chat, message)
+    return
+  messages = transcript_rows.read_all(db, chat)
+  transcript_rows.replace_all(
+    db, chat, [*messages[:index], message, *messages[index:]],
+  )
+
+
 def _apply_last_assistant_message(
   db, chat_id: str, message: dict, *, commit: bool = True,
+  superseded: _SupersededSave | None = None,
 ):
   """Core assistant-message write, returning a `_WriteOutcome`.
 
@@ -8173,6 +8180,12 @@ def _apply_last_assistant_message(
   on a transient lock).  The lenient sink path (`PersistTranscript`/
   `PersistError`) and `update_last_assistant_message` map NOOP to success; a
   must-persist command maps it to a raised ack.
+
+  By default the written message also claims the chat: its live reply is
+  cleared and its identity becomes the active assistant. A `superseded` save
+  writes the row only: its first write never takes the ts the newer run
+  reserved for its reply, and goes right after its `origin_cid` row instead
+  of at the transcript's end when it can (see `_insert_after_origin`).
   """
   if not chat_id:
     return _WriteOutcome.NOOP
@@ -8185,13 +8198,25 @@ def _apply_last_assistant_message(
   if not chat or not transcript_rows.count(db, chat):
     return _WriteOutcome.NOOP
   assistant_index = transcript_rows.assistant_index(db, chat, message)
-  if assistant_index >= 0:
+  existing_message = (
+    transcript_rows.at(db, chat, assistant_index) if assistant_index >= 0
+    else None
+  )
+  # The lookup falls back to a trailing id-less assistant row: a legacy reply
+  # the owning run is still writing. A superseded run never owns that row (it
+  # may be a newer run's or a compaction briefing), so it rewrites only the
+  # row carrying its own id and otherwise writes a new row.
+  if existing_message is not None and superseded is not None and (
+    message.get("id") is None
+    or str(existing_message.get("id")) != str(message.get("id"))
+  ):
+    assistant_index, existing_message = -1, None
+  if existing_message is not None:
     # Carry answers forward: apply_answers_to_last_question writes
     # them here; the runner rebuilds from assistant_blocks (no
     # answers), so merge keyed by question_block_key to avoid wiping
     # them on writeback. Multi-question turns are supported.
     existing_answers_by_key = {}
-    existing_message = transcript_rows.at(db, chat, assistant_index)
     for ob in existing_message.get("blocks") or []:
       if ob.get("type") == "question":
         existing_answers_by_key[question_block_key(ob)] = _question_answer_fields(ob)
@@ -8234,13 +8259,31 @@ def _apply_last_assistant_message(
       or str(message_id) == str(live_id)
     )
     live_ts = live.get("ts") if live is not None and same_live_segment else None
-    message["ts"] = live_ts or _next_row_ts(
-      db, chat, list(chat.pending_messages or []))
-    transcript_rows.append(db, chat, message)
-  chat.live_assistant = None
-  message_owner_id = _assistant_message_id(message)
-  if message_owner_id is not None:
-    chat.active_assistant_message_id = message_owner_id
+    # A row that does not claim the chat leaves a newer run's reserved reply
+    # ts to that run.
+    reserved_ts = (
+      live.get("ts")
+      if superseded is not None and live is not None and not same_live_segment
+      else None
+    )
+    if superseded is not None and superseded.origin_cid and _insert_after_origin(
+      db, chat, message, superseded.origin_cid, reserved_ts,
+    ):
+      pass
+    elif live_ts:
+      message["ts"] = live_ts
+      _append_in_ts_order(db, chat, message)
+    else:
+      ts = _next_row_ts(db, chat, list(chat.pending_messages or []))
+      if _is_numeric_ts(reserved_ts) and ts <= reserved_ts:
+        ts = int(reserved_ts) + 1
+      message["ts"] = ts
+      transcript_rows.append(db, chat, message)
+  if superseded is None:
+    chat.live_assistant = None
+    message_owner_id = _assistant_message_id(message)
+    if message_owner_id is not None:
+      chat.active_assistant_message_id = message_owner_id
   if not commit:
     return _WriteOutcome.APPLIED
   return (
@@ -8367,6 +8410,7 @@ def update_live_assistant(
 
 def finalize_response_outcome(
   db, chat_id: str, assistant_message: dict, *, commit: bool = True,
+  superseded: _SupersededSave | None = None,
 ):
   """End-of-response cleanup, returning a `_WriteOutcome`.
 
@@ -8386,7 +8430,7 @@ def finalize_response_outcome(
     return _WriteOutcome.NOOP
   finalize_blocks(assistant_blocks)
   return _apply_last_assistant_message(
-    db, chat_id, terminal_message, commit=commit,
+    db, chat_id, terminal_message, commit=commit, superseded=superseded,
   )
 
 
@@ -8460,169 +8504,6 @@ def _cancel_activation_owners(db, chat, *, goal_id: str | None = None) -> int:
   if chat.pending_question_id in linked:
     set_pending_question_id(db, chat, None)
   return len(waits)
-
-
-def _apply_platform_restart_feedback(
-  db, chat, answers: dict | None, question_id: str | None,
-  *, allow_replay: bool = False,
-) -> dict:
-  """Close one exact Restart card and its wait without granting authority.
-
-  Written feedback resumes the ordinary conversation. It is committed with
-  the queued continuation so neither a crash nor a competing startup check can
-  leave the text behind an activation barrier. Only the separately typed
-  Restart now option can reach ResolvePlatformRestartCard and claim a restart.
-  """
-  from app.platform_restart import ACTIVATION_WAIT_KIND
-  from app.timeutil import now_naive_utc
-
-  if not question_id or not isinstance(answers, dict) or len(answers) != 1:
-    raise _PersistFailed("Restart feedback: one written answer is required")
-  matched_seq = None
-  matched = None
-  for seq, original in transcript_rows.reverse_iter(db, chat):
-    message = copy.deepcopy(original)
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-      continue
-    for block in message.get("blocks") or []:
-      if (isinstance(block, dict) and block.get("type") == "question"
-          and block.get("question_id") == question_id):
-        matched = block
-        break
-    if matched is not None:
-      matched_seq = seq
-      break
-  if matched is None:
-    raise RestartCardStateChanged("Restart feedback: card is no longer present")
-  try:
-    action, question, _labels = _platform_restart_card_envelope(
-      matched, "Restart feedback",
-    )
-  except _PersistFailed as exc:
-    raise RestartCardActionConflict(
-      "This Restart request is no longer active. Tell the agent to check it again."
-    ) from exc
-  prompt = question["question"]
-  value = answers.get(prompt) if isinstance(prompt, str) else None
-  if set(answers) != {prompt} or not isinstance(value, str) or not value.strip():
-    raise RestartCardActionConflict(
-      "Use this Restart card's current writing prompt."
-    )
-
-  # A lost acknowledgement may retry the same cid after this exact settlement.
-  # Equal text from another tab is a distinct response, not idempotency.
-  if (action.get("status") == "responded" and matched.get("answers") == answers
-      and matched.get("selected_options") == {}):
-    if allow_replay:
-      return copy.deepcopy(action)
-    raise RestartCardStateChanged("Restart feedback: card is already settled")
-  if allow_replay:
-    # CID is untrusted client input. An older unrelated row with the same CID
-    # cannot turn a still-open Restart card into a successful duplicate.
-    raise RestartCardActionConflict(
-      "This response identity already belongs to another message. Try again."
-    )
-  if matched.get("answers") or chat.pending_question_id != question_id:
-    raise RestartCardStateChanged("Restart feedback: card is no longer open")
-
-  wait = db.query(models.ChatWait).filter(
-    models.ChatWait.id == action["wait_id"],
-    models.ChatWait.chat_id == chat.id,
-    models.ChatWait.linked_question_id == question_id,
-    models.ChatWait.kind == ACTIVATION_WAIT_KIND,
-    models.ChatWait.resume_delivered_at.is_(None),
-    models.ChatWait.result_disposition.is_(None),
-  ).first()
-  if (wait is None or wait.condition_json != action["requirement"]
-      or wait.status not in ("armed", "met", "expired", "failed")):
-    raise RestartCardActionConflict(
-      "This Restart request is no longer active. Tell the agent to check it again."
-    )
-
-  now = now_naive_utc()
-  wait.status = "cancelled"
-  wait.cancelled_at = now
-  wait.result_disposition = "withdrawn"
-  wait.result_disposed_at = now
-  action["status"] = "responded"
-  matched["answers"] = copy.deepcopy(answers)
-  matched["selected_options"] = {}
-  transcript_rows.update_at(db, chat, matched_seq, message)
-
-  live = copy.deepcopy(chat.live_assistant)
-  if isinstance(live, dict):
-    for block in live.get("blocks") or []:
-      if (isinstance(block, dict) and block.get("type") == "question"
-          and block.get("question_id") == question_id):
-        block["answers"] = copy.deepcopy(answers)
-        block["selected_options"] = {}
-        live_action = block.get("platform_action")
-        if isinstance(live_action, dict):
-          live_action["status"] = "responded"
-        chat.live_assistant = live
-        break
-  return copy.deepcopy(action)
-
-
-def _platform_restart_card_envelope(
-  block: dict | None, error_prefix: str,
-) -> tuple[dict, dict, dict[str, str]]:
-  """Validate the complete server-issued Restart card authority envelope."""
-  action = block.get("platform_action") if isinstance(block, dict) else None
-  if (
-    not isinstance(action, dict)
-    or action.get("version") not in (1, 2)
-    or action.get("type") != "restart"
-    or not isinstance(action.get("requirement"), dict)
-    or not isinstance(action.get("action_id"), str)
-    or not action["action_id"]
-    or not isinstance(action.get("wait_id"), str)
-    or not action["wait_id"]
-    or action["requirement"].get("action_id") != action["action_id"]
-  ):
-    raise _PersistFailed(f"{error_prefix}: exact typed card was not found")
-
-  questions = block.get("questions")
-  if (
-    not isinstance(questions, list)
-    or len(questions) != 1
-    or not isinstance(questions[0], dict)
-    or questions[0].get("id") != "restart"
-    or not isinstance(questions[0].get("question"), str)
-    or not questions[0]["question"]
-  ):
-    raise _PersistFailed(f"{error_prefix}: server question envelope is invalid")
-  question = questions[0]
-
-  restart_id = action.get("restart_option_id")
-  cancel_id = action.get("cancel_option_id")
-  if not isinstance(restart_id, str) or not restart_id:
-    raise _PersistFailed(f"{error_prefix}: server option identity is invalid")
-  if action["version"] == 1 and (
-    not isinstance(cancel_id, str) or not cancel_id or cancel_id == restart_id
-  ):
-    raise _PersistFailed(f"{error_prefix}: server option identity is invalid")
-  expected = {restart_id: "Restart now"}
-  if action["version"] == 1:
-    expected[cancel_id] = "Not now"
-
-  options = question.get("options")
-  if not isinstance(options, list) or len(options) != len(expected):
-    raise _PersistFailed(f"{error_prefix}: server option envelope is invalid")
-  labels: dict[str, str] = {}
-  for option in options:
-    if (
-      not isinstance(option, dict)
-      or option.get("id") not in expected
-      or option.get("label") != expected[option["id"]]
-      or option.get("on_answer") != "close"
-      or option["id"] in labels
-    ):
-      raise _PersistFailed(f"{error_prefix}: server option envelope is invalid")
-    labels[option["id"]] = option["label"]
-  if set(labels) != set(expected):
-    raise _PersistFailed(f"{error_prefix}: server option envelope is invalid")
-  return action, question, labels
 
 
 def _settle_activation_request(db, chat, activation_wait) -> bool:

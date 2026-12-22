@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { DRAWER_ROW_HEIGHT } from '../../Drawer/drawerRowWindow.js'
+import { DRAWER_ROW_HEIGHT, DRAWER_ROW_HEIGHT_COMPACT, DRAWER_ROW_HEIGHT_TOUCH } from '../../Drawer/drawerRowWindow.js'
 
 const drawerCss = readFileSync(new URL('../../Drawer/Drawer.css', import.meta.url), 'utf8')
 const shellCss = readFileSync(new URL('../Shell.css', import.meta.url), 'utf8')
@@ -51,12 +51,14 @@ test('the expanded desktop drawer edge continues through its header', () => {
   )
 })
 
-test('phone drawer increases row type without changing the section-title scale', () => {
-  const drawerItem = ruleBody(drawerCss, '.drawer__item')
-  const drawerLabel = ruleBody(drawerCss, '.drawer__label')
-
-  assert.equal(px(drawerItem, 'font-size'), 15)
-  assert.equal(px(drawerLabel, 'font-size'), 14)
+test('drawer rows sit a step above the section-title scale at every width', () => {
+  const desktop = drawerCss.slice(drawerCss.indexOf("/* Desktop's collapsed rail"))
+  assert.equal(px(ruleBody(drawerCss, '.drawer__item'), 'font-size'), 15)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label'), 'font-size'), 13)
+  assert.equal(px(ruleBody(desktop, '.drawer__label'), 'font-size'), 13)
+  assert.match(ruleBody(drawerCss, '.drawer__label'), /color: var\(--drawer-heading\);/)
+  assert.match(ruleBody(drawerCss, '.drawer__section-count'), /color: var\(--drawer-heading\);/,
+    'the Pinned count follows its heading ink')
 })
 
 test('now-playing actions keep full touch targets', () => {
@@ -84,4 +86,37 @@ test('the docked notifications panel covers the drawer content column', () => {
     new RegExp(`width:\\s*calc\\(var\\(--desktop-sidebar-width\\) - ${gutter * 2}px\\)`),
   )
   assert.doesNotMatch(panel, /max-width/)
+})
+
+test('every Recents row is 44px on touch and DRAWER_ROW_HEIGHT on a mouse', () => {
+  assert.equal(px(ruleBody(drawerCss, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT)
+  assert.equal(px(ruleBody(drawerCss, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT)
+  const touch = drawerCss.slice(drawerCss.lastIndexOf('@media (pointer: coarse) {'))
+  assert.equal(px(ruleBody(touch, '.drawer__item,\n  .drawer__item--new'), 'min-height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__row'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(px(ruleBody(touch, '.drawer__label.drawer__date-label'), 'height'), DRAWER_ROW_HEIGHT_TOUCH)
+  assert.equal(DRAWER_ROW_HEIGHT_TOUCH, 44)
+  assert.doesNotMatch(drawerCss, /date-toggle::after/)
+})
+
+test('Updates small actions are 44px tall on touch and note buttons never touch', () => {
+  const css = readFileSync(new URL('../../SettingsView/PlatformUpdates.css', import.meta.url), 'utf8')
+  const at = css.indexOf('@media (pointer: coarse)')
+  assert.ok(at > 0 && !css.slice(0, at).includes('min-height: 44px'))
+  assert.match(css.slice(at), /\.platform-updates \.settings__btn--sm\s*\{\s*min-height:\s*44px/)
+  assert.match(css, /\.platform-updates__description > \.settings__btn\s*\{\s*margin:\s*0 8px 8px 0/)
+})
+
+
+test('Customization: compact rows only with a fine pointer, and the windowing spacer matches', () => {
+  const compact = drawerCss.slice(drawerCss.lastIndexOf('@media (pointer: fine)'))
+  assert.match(compact, /html\[data-m-density="compact"\] \.drawer__row \{ height: 34px; \}/)
+  assert.equal(DRAWER_ROW_HEIGHT_COMPACT, 34)
+})
+
+test('Customization: Hidden and Auto sidebars drop the rail and keep a way back', () => {
+  assert.match(shellCss, /\.shell--rail-hidden \{\s*--desktop-rail-width: 0px;/)
+  // A peek lays the sidebar over the content and never reserves its width.
+  assert.match(shellCss, /\.shell--drawer-peek > \.shell__content \{\s*margin-left: 0;/)
+  assert.match(shellCss, /\.shell__sidebar-handle \{/)
 })

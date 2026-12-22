@@ -23,7 +23,8 @@ def test_live_overlay_and_bounded_page(db):
   assert [r["content"] for r in reversed(materialized)] == ["tail", "new", "first"]
   page, start, found = _chat_detail_window(materialized, limit=1, before=None, anchor_key="a", metadata=transcript_rows.metadata(db, chat))
   assert (start, found) == (0, True)
-  assert [r["content"] for r in page] == ["first", "new", "tail"]
+  # One predecessor plus `limit` rows from the anchor; `after` pages the rest.
+  assert [r["content"] for r in page] == ["first", "new"]
 
   chat.live_assistant = {"role": "assistant", "id": "new-a", "content": "append", "blocks": [{"type": "text", "content": "append"}], "ts": 4}
   materialized = materialized_messages(chat)
@@ -52,7 +53,7 @@ def test_anchor_first_match_across_id_and_cid(db):
     page, start, found = _chat_detail_window(view, limit=1, before=None, anchor_key=key, metadata=coordinates)
     assert found is True
     assert start == max(0, expected - 1)
-    assert page[-1]["content"] == "third"
+    assert page[-1]["content"] == ("first", "second", "third")[expected]
 
 
 def test_search_applies_legacy_string_visibility_at_query_time(db):

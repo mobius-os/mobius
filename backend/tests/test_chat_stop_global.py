@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import pytest
 
 from app import chat as chat_mod, models
 from app.delegations import RunPolicy, delegation_execution_token
@@ -35,6 +36,48 @@ def test_global_stop_stops_all_registered_kinds():
     "chat-codex": 1,
   }
   assert registry.all_alive_chat_ids() == set()
+
+
+@pytest.mark.parametrize("stopped", [{"a"}, set()])
+def test_global_tree_stop_keeps_the_sweeps_meaning(monkeypatch, stopped):
+  """Stopped if any chat stopped, no receipt, and the other parents' helpers
+  (including a chat whose own Stop did not settle) only once one did."""
+  from app import delegations
+
+  calls, walked, excluded = [], [], []
+
+  async def stop_one(chat_id, **_kwargs):
+    calls.append(chat_id)
+    ok = chat_id in stopped
+    return chat_mod.ChatTreeStopOutcome(
+      chat_mod.ChatStopOutcome(ok), [f"{chat_id}-helper"] if ok else [],
+    )
+
+  async def walk(parent_chat_id, **_locks):
+    walked.append(parent_chat_id)
+    return [f"{parent_chat_id}-helper"]
+
+  def others(reached):
+    excluded.append(set(reached))
+    return sorted({"a", "b", "idle"} - reached)
+
+  monkeypatch.setattr(chat_mod, "_global_stop_targets", lambda: {"a", "b"})
+  monkeypatch.setattr(chat_mod, "_deepest_helpers_first", sorted)
+  monkeypatch.setattr(chat_mod, "_other_helper_parents", others)
+  monkeypatch.setattr(chat_mod, "_stop_chat_tree_for", stop_one)
+  monkeypatch.setattr(delegations, "stop_helpers_under", walk)
+
+  outcome = asyncio.run(chat_mod.stop_chat_tree())
+
+  assert calls == ["a", "b"]
+  assert outcome.chat.receipt is None
+  if stopped:
+    assert outcome.chat.stopped is True
+    assert excluded == [{"a"}] and walked == ["b", "idle"]
+    assert outcome.cancelled == ["a-helper", "b-helper", "idle-helper"]
+  else:
+    assert outcome.chat.stopped is False
+    assert (excluded, walked, outcome.cancelled) == ([], [], [])
 
 
 def test_chat_stop_rejects_cross_site_request(client, auth, chat):
@@ -91,9 +134,9 @@ def test_delegated_execution_bearer_cannot_stop_child_parent_foreign_or_all(
   async def record_stop(chat_id, *, db=None, actor=None, actor_id=None):
     del db
     calls.append(chat_id)
-    return chat_mod.ChatStopOutcome(False)
+    return chat_mod.ChatTreeStopOutcome(chat_mod.ChatStopOutcome(False), [])
 
-  monkeypatch.setattr("app.routes.chat.stop_chat", record_stop)
+  monkeypatch.setattr("app.routes.chat.stop_chat_tree", record_stop)
   responses = [
     client.post(
       "/api/chat/stop", json={"chat_id": chat_ids[target]},

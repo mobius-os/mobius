@@ -1,10 +1,12 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
+  ChevronDown,
   Clock,
   Pause,
   Pin,
@@ -22,6 +24,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
+import ListRow from '../ui/ListRow.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
@@ -53,7 +56,16 @@ import {
   shouldSuppressReleaseClick,
   filterInstalledApps,
   findDrawerMenuItem,
+  recentAt,
 } from './drawerInformationArchitecture.js'
+import {
+  recentsDateGroupContaining,
+  setRecentsGroupCollapsed,
+  useCollapsedRecentsGroups,
+  useGroupRecentsByDate,
+  useLocalDayStart,
+  withRecentsDateHeadings,
+} from './recentsByDate.js'
 import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
@@ -62,7 +74,9 @@ import {
   drawerListMinHeight,
   drawerRowSpacerHeights,
   drawerRowWindow,
+  onDrawerRowHeightChange,
   drawerRowWindowForIndex,
+  drawerRowWindowNearsEnd,
   initialDrawerRowWindow,
   sameDrawerRowWindow,
 } from './drawerRowWindow.js'
@@ -73,6 +87,7 @@ import {
   DESKTOP_SIDEBAR_MIN_WIDTH,
 } from '../Shell/useDesktopSidebar.js'
 import { captureLayoutSpace, clientLengthToLayout } from '../../lib/layoutSpace.js'
+import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
 import { drawerRowUnread } from './appBadge.js'
@@ -121,6 +136,11 @@ export default function Drawer({
   onProjectsOpen,
   chats,
   chatsStatus = 'success',
+  // The chat list is paged (hooks/chatListQuery.js): each list tab's
+  // `{ depth, exhausted, loading, error }` (undefined before the first list
+  // read: nothing is exhausted yet), and the loader for its next page.
+  chatPaging,
+  onLoadMoreChats,
   onRetryChats,
   activeChatId,
   onChat,
@@ -178,6 +198,7 @@ export default function Drawer({
   // clear, then calls the matching row for menu/reorder work.
   drawerRowGesturesRef,
 }) {
+  const appsHostRef = useMemo(() => ({ current: appsHost }), [appsHost])
   const streamingSet = streamingChatIds || EMPTY_SET
   const ownerInputSet = ownerInputChatIds || EMPTY_SET
   const keyWaitingSet = keyWaitingAppIds || EMPTY_SET
@@ -197,7 +218,6 @@ export default function Drawer({
       ? activeView === 'chat' && activeChatId === item.id
       : activeView === 'canvas' && Number(activeAppId) === Number(item.id)
   )
-  const resizeRef = useRef(null)
   const pinnedReorderGenerationRef = useRef(0)
   const [pinnedOrderHandoff, setPinnedOrderHandoff] = useState(null)
   // Recents and Archived are two lists in one panel, windowed by the same
@@ -229,7 +249,37 @@ export default function Drawer({
     projectedDrawerItems.chats,
     projectedDrawerItems.apps,
   ), [projectedDrawerItems])
-  const listItems = showingArchived ? archivedItems : allRecents
+  // Recents may be grouped by date (a Settings choice, on by default). The
+  // headings are list entries of one row height, so windowing stays exact; a
+  // collapsed group's rows are left out of the list, not hidden in place.
+  // The local day is an input too, so the groups roll over at midnight even
+  // when no chat changes and the list keeps the same array.
+  const groupRecentsByDate = useGroupRecentsByDate()
+  const collapsedRecentsGroups = useCollapsedRecentsGroups()
+  const localDay = useLocalDayStart()
+  const groupedRecents = useMemo(() => (
+    groupRecentsByDate
+      ? withRecentsDateHeadings(allRecents, recentAt, localDay, collapsedRecentsGroups)
+      : allRecents
+  ), [allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+
+  // Arriving at a chat opens its date group if that group was collapsed, so the
+  // active row is never hidden. It runs once per chat and group: collapsing the
+  // group again afterwards is the owner's choice and is kept.
+  const openedActiveGroupRef = useRef(null)
+  useEffect(() => {
+    if (!groupRecentsByDate || activeChatId == null) return
+    const chatId = String(activeChatId)
+    const group = recentsDateGroupContaining(allRecents, recentAt, ({ kind, item }) => (
+      kind === 'chat' && String(item.id) === chatId
+    ), localDay)
+    if (!group) return
+    const arrival = `${chatId}:${group}`
+    if (openedActiveGroupRef.current === arrival) return
+    openedActiveGroupRef.current = arrival
+    if (collapsedRecentsGroups.has(group)) setRecentsGroupCollapsed(group, false)
+  }, [activeChatId, allRecents, collapsedRecentsGroups, groupRecentsByDate, localDay])
+  const listItems = showingArchived ? archivedItems : groupedRecents
 
   const pinnedItems = useMemo(() => (
     pinnedOrderHandoff
@@ -270,6 +320,16 @@ export default function Drawer({
     [listItems, listWindow],
   )
   const listSpacers = drawerRowSpacerHeights(listWindow, listItems.length)
+  const listPaging = chatPaging?.[listTab]
+  const listNearsEnd = drawerRowWindowNearsEnd(listWindow, listItems.length)
+  // Ask for the shown list's next page as its end comes into view, and again
+  // whenever its paging changes, so loading continues while a page adds
+  // nothing visible (project and empty chats are not rows here). The loader
+  // skips a segment that is loading, exhausted or recently failed; a failure
+  // clears after a pause or a list revalidation, and the next ask retries.
+  useEffect(() => {
+    if (open && listNearsEnd) onLoadMoreChats?.(listTab)
+  }, [listNearsEnd, listPaging, listTab, onLoadMoreChats, open])
 
   // Keep one viewport-sized DOM window no matter how far the owner scrolls.
   // Top/bottom spacers preserve the exact numeric scroll position, so unlike
@@ -304,6 +364,14 @@ export default function Drawer({
       sameDrawerRowWindow(current, next) ? current : next
     ))
   }, [listItems.length])
+
+  // A change of pointer type changes the row height: re-measure so the window
+  // and spacers follow it at once.
+  const [, setRowHeightTick] = useState(0)
+  useEffect(() => onDrawerRowHeightChange(() => {
+    setRowHeightTick(tick => tick + 1)
+    measureListWindow()
+  }), [measureListWindow])
 
   // Measure once before an opened drawer paints, then update the small row
   // window at most once per animation frame while it scrolls. The scroll path
@@ -990,74 +1058,6 @@ export default function Drawer({
     // It must never leave a click guard behind for a later destination tap.
   }
 
-  function applyResizeWidth(nextWidth) {
-    const next = clampDesktopSidebarWidth(nextWidth)
-    resizeRef.current.width = next
-    drawerRef.current?.closest('.shell')?.style.setProperty(
-      '--desktop-sidebar-width',
-      `${next}px`,
-    )
-  }
-
-  function onResizePointerDown(e) {
-    if (e.button !== 0) return
-    e.preventDefault()
-    e.stopPropagation()
-    const panel = drawerRef.current
-    const panelRect = panel?.getBoundingClientRect()
-    const handleRect = e.currentTarget.getBoundingClientRect()
-    const handleCenter = handleRect.left + (handleRect.width / 2)
-    const panelCenter = panelRect
-      ? panelRect.left + (panelRect.width / 2)
-      : handleCenter
-    resizeRef.current = {
-      pointerId: e.pointerId,
-      startX: e.clientX,
-      startWidth: clampDesktopSidebarWidth(width),
-      edgeDirection: handleCenter < panelCenter ? -1 : 1,
-      width: clampDesktopSidebarWidth(width),
-      layoutSpace: captureLayoutSpace(panel || document.documentElement),
-    }
-    e.currentTarget.setPointerCapture(e.pointerId)
-    drawerRef.current?.classList.add('drawer--resizing')
-  }
-
-  function onResizePointerMove(e) {
-    if (resizeRef.current?.pointerId !== e.pointerId) return
-    const layoutDelta = clientLengthToLayout(
-      e.clientX - resizeRef.current.startX,
-      resizeRef.current.layoutSpace,
-    )
-    applyResizeWidth(drawerWidthFromPointerDelta({
-      startWidth: resizeRef.current.startWidth,
-      delta: layoutDelta,
-      edgeDirection: resizeRef.current.edgeDirection,
-    }))
-  }
-
-  function finishResize(e) {
-    if (resizeRef.current?.pointerId !== e.pointerId) return
-    const next = resizeRef.current.width
-    resizeRef.current = null
-    drawerRef.current?.classList.remove('drawer--resizing')
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    }
-    onWidthChange?.(next)
-  }
-
-  function onResizeKeyDown(e) {
-    let next = width
-    const step = e.shiftKey ? 48 : 16
-    if (e.key === 'ArrowLeft') next -= step
-    else if (e.key === 'ArrowRight') next += step
-    else if (e.key === 'Home') next = DESKTOP_SIDEBAR_MIN_WIDTH
-    else if (e.key === 'End') next = DESKTOP_SIDEBAR_MAX_WIDTH
-    else return
-    e.preventDefault()
-    onWidthChange?.(next)
-  }
-
   rowActionInputsRef.current = {
     onChat,
     onAppsOpen,
@@ -1122,26 +1122,7 @@ export default function Drawer({
         onTransitionEnd={handleDrawerTransitionEnd}
       >
         {persistent && open && (
-          <div
-            className="drawer__resize-handle"
-            role="separator"
-            tabIndex={0}
-            aria-label="Resize navigation drawer"
-            aria-orientation="vertical"
-            aria-valuemin={DESKTOP_SIDEBAR_MIN_WIDTH}
-            aria-valuemax={DESKTOP_SIDEBAR_MAX_WIDTH}
-            aria-valuenow={clampDesktopSidebarWidth(width)}
-            title="Drag to resize navigation"
-            onPointerDown={onResizePointerDown}
-            onPointerMove={onResizePointerMove}
-            onPointerUp={finishResize}
-            onPointerCancel={finishResize}
-            onLostPointerCapture={finishResize}
-            onKeyDown={onResizeKeyDown}
-            onDoubleClick={() => onWidthChange?.(DESKTOP_SIDEBAR_DEFAULT_WIDTH)}
-          >
-            <span aria-hidden="true" />
-          </div>
+          <SidebarResizeHandle width={width} onWidthChange={onWidthChange} panelRef={drawerRef} resizingClass="drawer--resizing" />
         )}
         <div className="drawer__body">
           <div className="drawer__scroll-wrap">
@@ -1312,7 +1293,26 @@ export default function Drawer({
                       aria-hidden="true"
                     />
                   )}
-                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => (
+                  {listItems.length > 0 ? visibleListItems.map(({ kind, item }) => kind === 'heading' ? (
+                    <h3 key={`heading:${item.id}`} className="drawer__label drawer__label--section drawer__date-label">
+                      <button
+                        type="button"
+                        className="drawer__date-toggle"
+                        aria-expanded={!item.collapsed}
+                        onClick={() => setRecentsGroupCollapsed(item.id, !item.collapsed)}
+                      >
+                        <span className="drawer__date-toggle-text">
+                          {item.label}
+                          <ChevronDown
+                            className={`drawer__apps-card-chevron${item.collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+                            width={14}
+                            height={14}
+                            aria-hidden="true"
+                          />
+                        </span>
+                      </button>
+                    </h3>
+                  ) : (
                     <DrawerRow
                       key={`${kind}:${item.id}`}
                       kind={kind}
@@ -1338,9 +1338,9 @@ export default function Drawer({
                       dragActiveRef={dragActiveRef}
                       drawerRowGesturesRef={drawerRowGesturesRef}
                     />
-                  )) : chatsStatus === 'loading' || appsStatus === 'loading' ? (
-                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
-                  ) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                  )) : chatsStatus === 'error' || appsStatus === 'error' ? (
+                    // A failed read wins over paging: a cold start that never
+                    // loads page one offers Retry, not "Loading…" forever.
                     <div className="drawer__list-status" role="alert">
                       <span>{showingArchived ? 'Archived chats' : 'Recents'} unavailable.</span>
                       <button
@@ -1353,6 +1353,8 @@ export default function Drawer({
                         Retry
                       </button>
                     </div>
+                  ) : chatsStatus === 'loading' || appsStatus === 'loading' || listPaging?.exhausted !== true ? (
+                    <p className="drawer__list-status" role="status">Loading {showingArchived ? 'archived chats' : 'recents'}…</p>
                   ) : (
                     <EmptyMessage className="drawer__empty" fill="static">
                       <EmptyMessage.Description>
@@ -1376,7 +1378,7 @@ export default function Drawer({
 
           <div className="drawer__group drawer__group--bottom">
             <button
-              className={`drawer__item ${activeView === 'settings' ? 'drawer__item--active' : ''}`}
+              className={`drawer__item drawer__item--settings${activeView === 'settings' ? ' drawer__item--active' : ''}`}
               aria-label="Settings"
               aria-current={activeView === 'settings' ? 'page' : undefined}
               onClick={() => {
@@ -1405,6 +1407,9 @@ export default function Drawer({
         </div>
       </nav>
       {appsActive && appsHost && createPortal((
+        // Portaled from the drawer, so the Apps pane's own host is provided
+        // here rather than inherited from the workspace tree.
+        <PaneHostProvider hostRef={appsHostRef}>
         <AppsDirectory
           empty={sortedApps.length === 0}
           status={appsStatus}
@@ -1432,6 +1437,7 @@ export default function Drawer({
             />
           ))}
         </AppsDirectory>
+        </PaneHostProvider>
       ), appsHost)}
       <DrawerItemMenu
         menu={openMenu}
@@ -1542,7 +1548,7 @@ const DrawerRow = memo(function DrawerRow({
   const label = itemDisplayName(kind, name)
   const projectChip = recentsProjectChip(kind, item)
   const pinned = !!item.pinned_at
-  const { badgeLabel, attentionDot } = drawerRowUnread(kind, item, attention)
+  const { badgeLabel, badgeAnnouncement, attentionDot } = drawerRowUnread(kind, item, attention)
   const waiting = kind === 'chat' && item.handoff?.kind === 'automatic'
   const recovery = kind === 'chat' && item.handoff?.kind === 'recovery'
   const onHold = kind === 'chat' && item.handoff?.kind === 'on_hold'
@@ -1873,11 +1879,27 @@ const DrawerRow = memo(function DrawerRow({
 
   return (
     <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
-      <button
+      <ListRow
         ref={itemButtonRef}
-        type="button"
-        className={`drawer__item ${active ? 'drawer__item--active' : ''}`}
-        aria-current={active ? 'page' : undefined}
+        active={active}
+        label={label}
+        labelClassName={badgeLabel ? 'drawer__item-text--unread' : ''}
+        leading={kind === 'app' && (
+          <AppIcon item={item} label={label} className="drawer__app-icon" />
+        )}
+        trailing={badgeLabel && (
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+            {badgeLabel}
+          </span>
+        )}
+        // The status column trails the title at a fixed width, so every title
+        // starts at the same edge and markers line up in one column.
+        // aria-label on the marker exposes the state.
+        status={(
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        )}
         // One shared controller resolves a held row only after intent is clear:
         // staying still opens actions, vertical movement reorders a pin, and
         // outward movement places it in the workspace.
@@ -1901,25 +1923,7 @@ const DrawerRow = memo(function DrawerRow({
           suppressRowClickRef.current = false
           openMenuFromKey(event)
         }}
-      >
-        {kind === 'app' && (
-          <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
-        {badgeLabel && (
-          // The app's own unread count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={`${badgeLabel} unread`}>
-            {badgeLabel}
-          </span>
-        )}
-        {/* Status marker trails the title in a fixed-width slot, so every
-            title starts at the same edge and markers line up in one column.
-            aria-label on the marker exposes the state. */}
-        <span className="drawer__status-slot">
-          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
-        </span>
-      </button>
+      />
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
         // invalid). Opens the chat's owning project.

@@ -40,8 +40,8 @@
   display: grid;
   place-items: center;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .shared-folders__device--offline .shared-folders__device-icon {
@@ -281,8 +281,8 @@
 
 @media (hover: hover) and (pointer: fine) {
   .shared-folders__choice:hover {
-    border-color: color-mix(in srgb, var(--accent) 60%, var(--border-light));
-    background: color-mix(in srgb, var(--accent) 8%, var(--surface-2));
+    border-color: var(--border);
+    background: var(--btn-fill-hover, color-mix(in srgb, var(--surface-2) 88%, var(--text)));
   }
 }
 

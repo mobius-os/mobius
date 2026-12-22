@@ -9,7 +9,8 @@ import {
 /**
  * "Ask the agent to fix it" for one failure of one surface: owns that
  * failure's entry in the shared recovery ledger, runs at most one repair at a
- * time, and navigates to the repair chat on success.
+ * time, and hands the repair chat to its opener on success (by default
+ * navigating to it).
  *
  * `fingerprint` names the failure. A crash surface passes the one it derived
  * from the error (null while nothing has failed: repair is then a no-op); a
@@ -18,7 +19,8 @@ import {
  * ledger entry. A bfcache restore re-reads it and drops any repair still in
  * flight: the navigation that repair was waiting on has been undone.
  * `markRefreshed` records a manual refresh so a still-broken reload escalates
- * to the agent.
+ * to the agent. Unmounting aborts a repair in flight; `cancel` does the same
+ * for a surface that stays mounted after its failure is gone.
  */
 export default function useAgentRepair({
   surfaceKey,
@@ -42,6 +44,8 @@ export default function useAgentRepair({
     const controller = controllerRef.current
     controllerRef.current = null
     controller?.abort()
+    // The aborted run no longer owns the controller, so it can't clear this.
+    setRepairActive(false)
   }, [])
 
   useEffect(() => cancel, [cancel])
@@ -54,13 +58,12 @@ export default function useAgentRepair({
       setLive({
         fingerprint, attempt: readErrorRecoveryAttempt({ surfaceKey, fingerprint }),
       })
-      setRepairActive(false)
     }
     window.addEventListener('pageshow', onPageShow)
     return () => window.removeEventListener('pageshow', onPageShow)
   }, [cancel, fingerprint, surfaceKey])
 
-  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false } = {}) => {
+  const repair = useCallback(async ({ agent, archiveOnGoalComplete = false, onRepairReady } = {}) => {
     if (!fingerprint || controllerRef.current) return
     const controller = new AbortController()
     controllerRef.current = controller
@@ -91,7 +94,8 @@ export default function useAgentRepair({
         archiveOnGoalComplete,
       })
       if (controllerRef.current === controller && !controller.signal.aborted) {
-        window.location.assign(result.href)
+        if (onRepairReady) onRepairReady(result.chatId)
+        else window.location.assign(result.href)
       }
     } catch (error) {
       // Loading the client can fail before the shared runner records an attempt.
@@ -110,5 +114,5 @@ export default function useAgentRepair({
     if (fingerprint) writeRefreshedRecoveryAttempt({ surfaceKey, fingerprint })
   }, [fingerprint, surfaceKey])
 
-  return { attempt, repairActive, repair, markRefreshed, error: startupError?.fingerprint === fingerprint ? startupError.message : '' }
+  return { attempt, repairActive, repair, cancel, markRefreshed, error: startupError?.fingerprint === fingerprint ? startupError.message : '' }
 }

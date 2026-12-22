@@ -228,9 +228,11 @@ def test_deleting_owner_releases_only_unfinished_exact_action(db):
   assert reclaimed["owner_chat_id"] == second.id
 
 
-def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch):
+@pytest.mark.parametrize("stop", ["cancel", "parent_stop"])
+def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch, stop):
   """A stopped helper can never finish or release its claim itself, and no
-  other chat may; cancellation releases it so a follower can take it over."""
+  other chat may; cancellation releases it so a follower can take it over.
+  The parent's Stop cancels a working helper the same way."""
   import asyncio
   import hashlib
   from app import agent_coordination, delegations
@@ -261,7 +263,10 @@ def test_stopping_a_helper_releases_its_unfinished_exact_action(db, monkeypatch)
   nudged = []
   monkeypatch.setattr(agent_coordination, "schedule_claim_settlement", nudged.append)
 
-  assert asyncio.run(delegations.cancel_delegation_execution("claim-helper-row")) is True
+  if stop == "cancel":
+    assert asyncio.run(delegations.cancel_delegation_execution("claim-helper-row")) is True
+  else:
+    assert asyncio.run(delegations.stop_helpers_under(first.id)) == ["claim-helper-row"]
 
   db.expire_all()
   row = db.query(models.AgentWorkClaim).one()

@@ -21,7 +21,7 @@ from app.browser_access import BrowserLineage
 from app.config import get_settings
 from app.database import get_db
 from app.deps import (
-  Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed,
+  Principal, chat_embed_embedder_live, chat_embed_grant_is_latest_consumed, chat_embed_holder_filter,
   get_principal, reject_cross_site,
 )
 from app.resource_access import require_active_chat_access
@@ -49,6 +49,17 @@ READER_OPERATIONS = ("chat:read", "chat:stream", "chat:media")
 # An app's own chat: a participant that may also read the chat's token and
 # cost accounting. Project guests and readers never see the owner's spend.
 APP_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage")
+# The own chat of a project member who joined by @handle. Their own
+# subscription carries it (``agent_relay``), so its usage is their spend, and
+# they condense it or move it to another provider as an owner does her chats
+# (``chat:lifecycle``, ``deps.get_chat_lifecycle_principal``). Any model call
+# that takes goes through their Möbius too. Never an app's or a reader's.
+OWN_SUBSCRIPTION_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:usage", "chat:lifecycle")
+# The own chat of a member invited by link. The owner's subscription carries
+# it, and such a member may use any model the owner has: they
+# switch its provider and condense it like any chat, but never see its usage,
+# which is the owner's spend.
+LINK_MEMBER_OPERATIONS = (*PARTICIPANT_OPERATIONS, "chat:lifecycle")
 
 
 class EmbedInstanceBody(BaseModel):
@@ -125,6 +136,15 @@ def mint_grant(
   """Store one one-use grant for an app's or a project member's embedded
   chat, prune day-old ones, commit, and return what the opener hands the
   frame. A ``participant`` may drive the chat; a ``reader`` only follows it."""
+  from app import project_guest_chats
+  author = project_guest_chats.member_of(db, chat_id) if project_member_id is not None else None
+  operations = (
+    APP_OPERATIONS if app_id is not None
+    else READER_OPERATIONS if role != "participant"
+    else (OWN_SUBSCRIPTION_OPERATIONS if author.handle else LINK_MEMBER_OPERATIONS)
+    if author is not None and author.id == project_member_id
+    else PARTICIPANT_OPERATIONS
+  )
   now = now_naive_utc()
   db.query(models.ChatEmbedGrant).filter(
     models.ChatEmbedGrant.session_expires_at.isnot(None),
@@ -151,10 +171,7 @@ def mint_grant(
     via_agent_chat=via_agent_chat,
     consent_id=consent_id,
     role=role,
-    operations_json=list(
-      APP_OPERATIONS if app_id is not None
-      else PARTICIPANT_OPERATIONS if role == "participant" else READER_OPERATIONS
-    ),
+    operations_json=list(operations),
     expires_at=expires_at,
   ))
   db.commit()
@@ -235,9 +252,7 @@ def exchange_embed_capability(
   # instance. The old session remains valid until this atomic handoff succeeds,
   # then becomes unusable on its very next server request.
   db.query(models.ChatEmbedGrant).filter(
-    models.ChatEmbedGrant.app_id == grant.app_id
-    if grant.project_member_id is None
-    else models.ChatEmbedGrant.project_member_id == grant.project_member_id,
+    chat_embed_holder_filter(grant),
     models.ChatEmbedGrant.chat_id == grant.chat_id,
     models.ChatEmbedGrant.instance_id == grant.instance_id,
     models.ChatEmbedGrant.session_id.isnot(None),

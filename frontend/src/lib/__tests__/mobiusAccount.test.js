@@ -3,17 +3,24 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   ACCOUNT_CONFIRM_CODE,
+  HANDLE_PATTERN,
+  NEW_HANDLE_PATTERN,
   MobiusAccessError,
   accountState,
+  cleanHandleInput,
   dashboardUrl,
+  inviteHandle,
   deploymentCanOpen,
   deploymentCanRecover,
+  deploymentEnvironment,
   deploymentIsBuilding,
   deploymentNeedsTracking,
   deploymentPresentation,
   mergeDeployments,
   mobiusAccessRequest,
   parseDeploymentMetrics,
+  resourceSummary,
+  deploymentMeterPercent,
   parseIdentity,
   parseRailway,
   railwayAccountChanged,
@@ -51,6 +58,38 @@ test('a linked outage never shows stale profile data, and provider names are dro
   assert.equal(accountState(parseIdentity({ ...linked, account_unavailable: true, profile: null })), 'unavailable')
 })
 
+test('a hyphenated or older underscore handle is still the account\'s handle', () => {
+  const linked = { account_mode: 'linked', account_unavailable: false, instance_id: null, profile, deployments: [here], member_since: null }
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada-lovelace' } }).profile.handle, 'ada-lovelace')
+  assert.equal(parseIdentity({ ...linked, profile: { ...profile, handle: 'ada_l' } }).profile.handle, 'ada_l')
+  assert.ok(HANDLE_PATTERN.test('old_name') && HANDLE_PATTERN.test('co-worker'))
+})
+
+test('an existing handle follows one rule mobius.you issued, never a mix of the two', () => {
+  for (const ok of ['old_name', '_ab', 'ab_', 'co-worker', 'ada', 'a'.repeat(30)]) assert.ok(HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['-abc', 'abc-', '-_-', 'a_b-c', 'ab', 'a'.repeat(31)]) assert.ok(!HANDLE_PATTERN.test(bad), bad)
+})
+
+test('a malformed invite handle is refused before a project is created for it', () => {
+  // ProjectCreateMenu creates nothing unless this returns a handle.
+  for (const bad of ['-abc', 'abc-', '-_-']) {
+    const checked = inviteHandle(`@${bad}`, 'ada')
+    assert.equal(checked.handle, undefined, bad)
+    assert.match(checked.error, /isn't a Möbius @handle/, bad)
+  }
+  for (const [typed, handle] of [['@_ab', '_ab'], ['ab_', 'ab_'], ['old_name', 'old_name'], [' @Co-Worker ', 'co-worker']]) {
+    assert.deepEqual(inviteHandle(typed, 'ada'), { handle }, typed)
+  }
+  assert.deepEqual(inviteHandle('@Ada', 'ada'), { error: 'That’s your own @handle.' })
+  assert.deepEqual(inviteHandle('  '), {})
+})
+
+test('a new handle follows mobius.you: letters or numbers, hyphens only between them', () => {
+  for (const ok of ['ada', 'ada-lovelace', 'a1-b2-c3']) assert.ok(NEW_HANDLE_PATTERN.test(ok), ok)
+  for (const bad of ['ab', 'ada_l', '-ada', 'ada-', 'a'.repeat(31)]) assert.ok(!NEW_HANDLE_PATTERN.test(bad), bad)
+  assert.equal(cleanHandleInput('Ada_Love-Lace!'), 'adalove-lace')
+})
+
 test('a managed outage keeps only the locally bound user and email', () => {
   const degraded = { user_id: 'u1', email: null, display_name: null, handle: null, avatar_url: null }
   const managed = { account_mode: 'managed', account_unavailable: true, instance_id: 'inst', profile: degraded, deployments: [here] }
@@ -74,6 +113,34 @@ test('this deployment comes first and Railway instances join their bridge card b
   const cards = mergeDeployments([{ ...here, current: false, id: 'x', url: 'https://x.example.com' }, here], [mine, other])
   assert.deepEqual(cards.map(card => card.id), ['local', 'x', 'mob_other1'])
   assert.equal(cards[0].railway.id, mine.id)
+})
+
+test('only a developer Möbius tags a deployment its launcher created with a Railway project', () => {
+  const project = 'https://railway.com/project/1'
+  const [mine, hosted, linked, registered] = mergeDeployments([
+    { ...here, id: 'r1', url: 'https://mine.example.com' },
+    { id: 'x', name: 'Hosted', status: 'active', url: 'https://hosted.example.com', current: false },
+    { id: 'l', name: 'Laptop', status: 'linked', url: 'https://laptop.example.com', current: false },
+    { id: 'reg', name: 'Registered', status: 'active', url: 'https://registered.example.com', current: false },
+  ], [
+    { id: 'r1', name: 'Mine', status: 'ready', url: 'https://mine.example.com', railway_url: project },
+    { id: 'x', name: 'Hosted', status: 'ready', url: 'https://hosted.example.com', railway_url: project },
+    // A workspace a developer registered from the other launcher: listed under its own id, no Railway project.
+    { id: 'reg', name: 'Registered', status: 'ready', url: 'https://registered.example.com', railway_url: null },
+  ])
+  assert.equal(linked.railway, null)
+  assert.equal(registered.railway.railway_url, null)
+  const onStaging = { available: true, side: 'staging' }
+  const onProduction = { available: true, side: 'production' }
+  assert.equal(deploymentEnvironment(hosted, onStaging), 'staging')
+  assert.equal(deploymentEnvironment(hosted, onProduction), 'production')
+  assert.equal(deploymentEnvironment(mine, onProduction), 'production')
+  for (const card of [linked, registered]) {
+    assert.equal(deploymentEnvironment(card, onStaging), null)
+    assert.equal(deploymentEnvironment(card, onProduction), null)
+  }
+  assert.equal(deploymentEnvironment(hosted, null), null)
+  assert.equal(deploymentEnvironment(hosted, { available: false, side: 'production' }), null)
 })
 
 test('unknown cost is hidden rather than shown as zero', () => {
@@ -229,4 +296,22 @@ test('deployments in flight are followed live, and only running ones can be open
   assert.deepEqual(deploymentPresentation({ status: 'ready', current_step: 'Ready' }), { label: 'Active', detail: '', tone: 'success' })
   assert.equal(deploymentPresentation({ status: 'error' }).detail, 'This deployment needs your attention.')
   assert.equal(deploymentPresentation({ status: 'paused' }).label, 'paused')
+})
+
+
+test('deployment meters require a known positive capacity and measured percentage', () => {
+  assert.equal(deploymentMeterPercent('55%', '4 GB'), 55)
+  assert.equal(deploymentMeterPercent('0%', '2 vCPU'), 0)
+  assert.equal(deploymentMeterPercent('150%', '4 GB'), 100)
+  assert.equal(deploymentMeterPercent('55%', ''), null)
+  assert.equal(deploymentMeterPercent('55%', '0 GB'), null)
+  assert.equal(deploymentMeterPercent('', '4 GB'), null)
+  assert.equal(deploymentMeterPercent('unknown', '4 GB'), null)
+})
+
+test('resource summary leaves out the account-reported disk size, which live storage metrics already cover', () => {
+  assert.equal(
+    resourceSummary({ cpu: '2', memory_mb: 4096, volume_size_mb: 5000, plan: 'pro' }),
+    '2 vCPU · 4096 MB RAM',
+  )
 })

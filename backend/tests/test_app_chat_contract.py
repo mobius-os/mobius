@@ -1001,10 +1001,17 @@ def test_app_presentation_events_describe_committed_rows_only(
       else:
         assert event == {"type": "chat_visibility_changed", "chatId": chat_id}
     assert "private-card-identity" not in json.dumps(events)
-    listed = client.get(f"/api/chats?ids={chat_id}", headers={
-      "Authorization": f"Bearer {owner_token}",
-    }).json()
+    owner_auth = {"Authorization": f"Bearer {owner_token}"}
+    listed = client.get(f"/api/chats?ids={chat_id}", headers=owner_auth).json()
+    # A waiting chat is listed whatever its stored visibility
+    # (listed_in_owner_drawer); with no card, the stored bit decides.
+    assert chat_id in {item["id"] for item in listed}
+    row.pending_question_id = None
+    db.commit()
+    listed = client.get(f"/api/chats?ids={chat_id}", headers=owner_auth).json()
     assert (chat_id in {item["id"] for item in listed}) is visible
+    row.pending_question_id = "private-card-identity"
+    db.commit()
 
 
 @pytest.mark.parametrize("payload", [

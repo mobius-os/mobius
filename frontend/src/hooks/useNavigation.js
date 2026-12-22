@@ -78,7 +78,7 @@ function navRoute(view, chatId, appId, paneId, extra = null) {
 }
 
 function isRestorableRoute(route) {
-  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'settings'].includes(route.view)
+  return route && ['chat', 'canvas', 'apps', 'projects', 'project', 'artifact', 'remote-chat', 'settings'].includes(route.view)
 }
 
 function sameRoute(a, b) {
@@ -87,6 +87,7 @@ function sameRoute(a, b) {
     && String(a?.appId ?? '') === String(b?.appId ?? '')
     && String(a?.projectId ?? '') === String(b?.projectId ?? '')
     && String(a?.artifactRef ?? '') === String(b?.artifactRef ?? '')
+    && String(a?.remoteChatRef ?? '') === String(b?.remoteChatRef ?? '')
     && String(a?.paneId ?? '') === String(b?.paneId ?? '')
 }
 
@@ -250,6 +251,9 @@ export default function useNavigation({
   // world is showing, or null. Shell resolves it back to its project + artifact
   // to mount the right ArtifactWorkspace.
   const activeArtifactRef = contentRoute.artifactRef ?? null
+  // The composite `<projectId>:<chatId>` id of the remote project chat tab
+  // the current world is showing, or null (tabModel.remoteChatTab).
+  const activeRemoteChatRef = contentRoute.remoteChatRef ?? null
 
   // Guards the one-shot HOME seed against a StrictMode double-mount / any
   // remount (pushNavEntry is not idempotent). See the mount effect below.
@@ -392,6 +396,11 @@ export default function useNavigation({
   // was issued for instead of treating the next dismissible traversal as the
   // currently mounted surface's Back gesture.
   const pendingHistoryDismissTraversalsRef = useRef([])
+  // One-way entries closed while another entry sat above them, by entry id,
+  // with their return state. History cannot remove an entry from beneath
+  // another, so the Back that later lands on one steps over it at once
+  // (handleBack) instead of leaving a Back that changes nothing.
+  const retiredHistoryDismissalsRef = useRef(new Map())
   // Legacy app-local levels are destructive: Back tells the iframe to close
   // them, and Forward cannot recreate them. Remember those physical entries so
   // revisiting one can safely degrade to the app base. Reversible entries use
@@ -560,6 +569,7 @@ export default function useNavigation({
       content.projectId ? {
         projectId: content.projectId,
         ...(content.artifactRef ? { artifactRef: content.artifactRef } : {}),
+        ...(content.remoteChatRef ? { remoteChatRef: content.remoteChatRef } : {}),
       } : null,
     )
   }, [workspaceStateRef, overlayShowingForWs])
@@ -593,6 +603,23 @@ export default function useNavigation({
     return entryId
   }, [pushShellEntry, snapshotRoute])
 
+  // Traverse off the current dismissible entry as bookkeeping, correlated with
+  // that entry (settleDismissibleTraversal) rather than read as a Back gesture.
+  const consumeHistoryDismissEntry = useCallback((entryId, returnState) => {
+    const pending = { entryId, returnState }
+    pendingHistoryDismissTraversalsRef.current.push(pending)
+    try {
+      history.back()
+    } catch (error) {
+      // Do not swallow an unobserved History failure. Remove only the request
+      // that was never issued, then preserve the browser's error; a dismissal
+      // has already completed synchronously before this.
+      const index = pendingHistoryDismissTraversalsRef.current.indexOf(pending)
+      if (index >= 0) pendingHistoryDismissTraversalsRef.current.splice(index, 1)
+      throw error
+    }
+  }, [])
+
   // An explicit close DISMISSES SYNCHRONOUSLY and only then consumes its
   // sentinel; the traversal is bookkeeping, never the thing that closes the
   // surface. Waiting on that traversal made the close button unreliable on a
@@ -612,21 +639,12 @@ export default function useNavigation({
     dismissal.active = false
     dismissal.onDismiss()
     if (current?.kind === 'dismissible' && navEntryId(current) === entryId) {
-      const pending = { entryId, returnState: dismissal.returnState }
-      pendingHistoryDismissTraversalsRef.current.push(pending)
-      try {
-        history.back()
-      } catch (error) {
-        // Do not swallow an unobserved History failure. Remove only the request
-        // that was never issued, then preserve the browser's error; dismissal
-        // itself has already completed synchronously above.
-        const index = pendingHistoryDismissTraversalsRef.current.indexOf(pending)
-        if (index >= 0) pendingHistoryDismissTraversalsRef.current.splice(index, 1)
-        throw error
-      }
+      consumeHistoryDismissEntry(entryId, dismissal.returnState)
+    } else if (!dismissal.onRestore) {
+      retiredHistoryDismissalsRef.current.set(entryId, dismissal.returnState)
     }
     return true
-  }, [])
+  }, [consumeHistoryDismissEntry])
 
   const unregisterHistoryDismiss = useCallback((entryId) => {
     historyDismissalsRef.current.delete(entryId)
@@ -1122,9 +1140,11 @@ export default function useNavigation({
             ? (route.projectId != null ? { kind: 'project', id: route.projectId } : null)
             : (route.view === 'artifact'
               ? (route.artifactRef != null ? { kind: 'artifact', id: route.artifactRef } : null)
-              : (route.view === 'canvas'
-                ? (route.appId != null ? { kind: 'app', id: route.appId } : null)
-                : (route.chatId != null ? { kind: 'chat', id: route.chatId } : null)))))
+              : (route.view === 'remote-chat'
+                ? (route.remoteChatRef != null ? { kind: 'remote-chat', id: route.remoteChatRef } : null)
+                : (route.view === 'canvas'
+                  ? (route.appId != null ? { kind: 'app', id: route.appId } : null)
+                  : (route.chatId != null ? { kind: 'chat', id: route.chatId } : null))))))
       dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item })
       return
     }
@@ -1139,9 +1159,11 @@ export default function useNavigation({
           ? tabModel.projectTab(route.projectId)
           : (route.view === 'artifact'
             ? tabModel.makeTab('artifact', route.artifactRef)
-            : (route.view === 'canvas'
-              ? tabModel.makeTab('app', route.appId)
-              : tabModel.makeTab('chat', route.chatId)))))
+            : (route.view === 'remote-chat'
+              ? tabModel.makeTab('remote-chat', route.remoteChatRef)
+              : (route.view === 'canvas'
+                ? tabModel.makeTab('app', route.appId)
+                : tabModel.makeTab('chat', route.chatId))))))
     dispatchWorkspace({ type: 'OPEN_TAB', paneId: targetPaneId, tab, activate: true })
   }, [applySettingsDestination, dispatchWorkspace, workspaceStateRef])
 
@@ -1259,6 +1281,15 @@ export default function useNavigation({
         projectId: String(projectId), artifactRef,
       })
       openTab = tabModel.makeTab('artifact', artifactRef)
+    } else if (view === 'remote-chat') {
+      const { projectId, chatId } = opts
+      if (projectId == null || String(projectId).trim() === ''
+        || chatId == null || String(chatId).trim() === '') return
+      const remoteChatRef = tabModel.remoteChatTabId(projectId, chatId)
+      nextRoute = navRoute('remote-chat', null, null, targetPaneId, {
+        projectId: String(projectId), remoteChatRef,
+      })
+      openTab = tabModel.makeTab('remote-chat', remoteChatRef)
     } else if (view === 'canvas') {
       const appId = 'appId' in opts ? opts.appId : activeAppIdRef.current
       const tab = tabModel.makeTab('app', appId)
@@ -1331,7 +1362,9 @@ export default function useNavigation({
         ? (route.projectId != null ? `project:${route.projectId}` : null)
         : (route.view === 'artifact'
           ? (route.artifactRef != null ? `artifact:${route.artifactRef}` : null)
-          : (!route.homeSeed && route.chatId != null ? `chat:${route.chatId}` : null)))
+          : (route.view === 'remote-chat'
+            ? (route.remoteChatRef != null ? `remote-chat:${route.remoteChatRef}` : null)
+            : (!route.homeSeed && route.chatId != null ? `chat:${route.chatId}` : null))))
     if (tombstoneKey && tombstonedRouteRef.current.has(tombstoneKey)) {
       if (single) dispatchWorkspace({ type: 'SET_SINGLE_SCREEN', item: null })
       else dispatchWorkspace({ type: 'FOCUS', paneId })
@@ -1355,6 +1388,11 @@ export default function useNavigation({
     } else if (route.view === 'artifact') {
       if (route.artifactRef != null) itemRoute = {
         view: 'artifact', artifactRef: route.artifactRef, projectId: route.projectId ?? null,
+        appId: null, chatId: null, paneId: route.paneId,
+      }
+    } else if (route.view === 'remote-chat') {
+      if (route.remoteChatRef != null) itemRoute = {
+        view: 'remote-chat', remoteChatRef: route.remoteChatRef, projectId: route.projectId ?? null,
         appId: null, chatId: null, paneId: route.paneId,
       }
     } else if (route.view === 'canvas') {
@@ -1610,7 +1648,7 @@ export default function useNavigation({
       // the duplicate history position rather than a real shell route.
       if (destination?.kind === 'dismissible') {
         const entry = historyDismissalsRef.current.get(navEntryId(destination))
-        // File navigation opts into reconstruction while its owner is mounted;
+        // A surface may opt into reconstruction while its owner is mounted;
         // transient dialogs keep the deliberately one-way dismissal contract.
         if (entry?.onRestore) {
           restoreRoute(destination.route)
@@ -1855,7 +1893,25 @@ export default function useNavigation({
       return true
     }
 
+    // A Back that lands on a retired entry steps over it once this traversal
+    // has settled, while the cursor is still on that entry: never another.
+    function stepOverRetiredDismissal(destination) {
+      const entryId = destination?.kind === 'dismissible' ? navEntryId(destination) : null
+      const retired = retiredHistoryDismissalsRef.current
+      if (!entryId || !retired.has(entryId)) return
+      const returnState = retired.get(entryId)
+      retired.delete(entryId)
+      setTimeout(() => {
+        if (navEntryId(currentNavStateRef.current) !== entryId) {
+          retired.set(entryId, returnState)
+          return
+        }
+        consumeHistoryDismissEntry(entryId, returnState)
+      }, 0)
+    }
+
     function handleBack(destination, source) {
+      stepOverRetiredDismissal(destination)
       // Android can synthesize a delayed logo click after a PHYSICAL Back
       // gesture. closeDrawer also traverses history, but that traversal is our
       // own bookkeeping: arming the same guard there made a quick post-swipe
@@ -2372,6 +2428,7 @@ export default function useNavigation({
     activeChatId,
     activeProjectId,
     activeArtifactRef,
+    activeRemoteChatRef,
     drawerOpen: drawerVisible,
     drawerOpening,
     // Strictly "the full-workspace takeover overlay is up" — NOT "focused content
