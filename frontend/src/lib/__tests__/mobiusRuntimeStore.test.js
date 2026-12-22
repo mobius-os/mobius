@@ -2191,3 +2191,68 @@ test('storage names keep the server file they name today and refused names fail 
   await other.get('langs/C#.json').catch(() => null)
   assert.deepEqual(requested, ['langs/C#.json'])
 })
+
+function storedOutcomes() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('mobius-outbox')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const all = open.result.transaction('write_outcomes').objectStore('write_outcomes').getAll()
+      all.onsuccess = () => { open.result.close(); resolve(all.result) }
+    }
+  })
+}
+
+// Counts the records a walk of `storeName` copies onto the main thread while `run` works.
+async function recordsWalked(storeName, run) {
+  const real = IDBObjectStore.prototype.openCursor
+  let walked = 0
+  IDBObjectStore.prototype.openCursor = function openCursor(...args) {
+    const request = real.apply(this, args)
+    if (this.name === storeName) {
+      request.addEventListener('success', () => { if (request.result) walked += 1 })
+    }
+    return request
+  }
+  try { await run() } finally { IDBObjectStore.prototype.openCursor = real }
+  return walked
+}
+
+test('only a refused write keeps its value in its receipt', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  await s.set('saved.json', { big: true })
+  server.forceWrite('refused.json', 422)
+  await s.set('refused.json', { mine: true })
+  const byPath = Object.fromEntries((await storedOutcomes()).map((rec) => [rec.path, [rec.state, rec.refusedValue]]))
+  assert.deepEqual(byPath, { 'saved.json': ['confirmed', null], 'refused.json': ['rejected', { mine: true }] })
+})
+
+test('a save reads no receipts until there are too many, then drops the old ones and never an unhandled failure', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  await (await newStorage('10')).set('other.json', 1)
+  server.forceWrite('refused.json', 422)
+  await s.set('refused.json', { mine: true })
+  const save = async (count) => { for (let n = 0; n < count; n += 1) await s.set('a.json', n) }
+  assert.equal(await recordsWalked('write_outcomes', () => save(199)), 0)
+  assert.equal(await recordsWalked('write_outcomes', () => save(1)), 201, 'its own receipts, not the other app\'s')
+  const kept = await storedOutcomes()
+  assert.equal(kept.length, 101)
+  assert.ok(kept.some((rec) => rec.path === 'refused.json') && kept.some((rec) => rec.path === 'other.json'))
+  assert.equal(await recordsWalked('write_outcomes', () => save(50)), 0)
+})
+
+test('a folder listing reads the saved copies of that folder only, and none when it brings no bodies', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const other = await newStorage('10')
+  for (const path of ['notes/a.json', 'notes/b.json', 'notes-old/c.json', 'big.json']) await s.set(path, { path })
+  await other.set('mail/d.json', 1)
+  assert.equal(await recordsWalked('cache', () => s.list('notes')), 0)
+  assert.equal(await recordsWalked('cache', () => s.list('notes', { includeContent: true })), 2)
+  server.setOnline(false)
+  const offline = await s.list('notes', { includeContent: true })
+  assert.deepEqual(offline.map((entry) => [entry.name, entry.content.path]), [['a.json', 'notes/a.json'], ['b.json', 'notes/b.json']])
+  assert.equal(server.serverHas('big.json'), true)
+})

@@ -20,6 +20,8 @@ const SIGNAL_DB_VERSION = 1
 const LIST_DB_VERSION = 1
 const LIST_CACHE_WRITE_CONCURRENCY = 8
 const MAX_WRITE_OUTCOMES = 200
+// Going over the limit cuts back to this many, so the receipts are read once per hundred saves and not at every one.
+const KEPT_WRITE_OUTCOMES = 100
 const MAX_CONFLICT_CONTEXT_BYTES = 64 * 1024
 const CONFLICT_CONTEXT_BATCH_KIND = 'mobius-conflict-context-batch'
 const MAX_PENDING_SIGNALS = 500
@@ -355,6 +357,10 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       : !record.appInstanceId)
   )
 
+  // Every record whose key starts with `prefix`. The stores are shared by all apps, and walking one copies each record's
+  // whole value onto the main thread, so a walk names the part it needs.
+  const keysFrom = (prefix) => IDBKeyRange.bound(prefix, prefix + '\uffff')
+
   function outcomeKey(writeId) { return appId + ':' + instanceKey + ':' + String(writeId) }
 
   function outcomeFromOp(op, state, extra = {}) {
@@ -375,7 +381,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       conflictContext: op.conflictContext ?? null,
       status: extra.status,
       version: extra.version,
-      refusedValue: op.method === 'DELETE' ? null : op.data,
+      // Only a refused write is handed back to the app. A saved one is in the mirror already.
+      refusedValue: (state === 'conflict' || state === 'rejected') && op.method !== 'DELETE' ? op.data : null,
       ts: Date.now(),
       consumed: false,
     }
@@ -383,18 +390,22 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   function putOutcomeInStore(store, outcome) {
     store.put(outcome)
+    const own = keysFrom(outcomeKey(''))
+    store.count(own).onsuccess = (e) => {
+      if (e.target.result > MAX_WRITE_OUTCOMES) dropOldOutcomes(store, own)
+    }
+  }
+
+  function dropOldOutcomes(store, own) {
     const seen = []
-    store.openCursor().onsuccess = (e) => {
+    store.openCursor(own).onsuccess = (e) => {
       const cursor = e.target.result
       if (cursor) {
-        const v = cursor.value
-        if (belongsToInstance(v)) {
-          seen.push({ key: v.key, ts: v.ts || 0, state: v.state, consumed: v.consumed })
-        }
+        const { key, ts, state, consumed } = cursor.value
+        seen.push({ key, ts: ts || 0, state, consumed })
         cursor.continue()
         return
       }
-      if (seen.length <= MAX_WRITE_OUTCOMES) return
       seen.sort((a, b) => a.ts - b.ts)
       // Never age out work the app has not handled. Confirmed/superseded
       // outcomes and explicitly consumed failures are only bookkeeping; an
@@ -403,7 +414,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       const disposable = seen.filter(({ state, consumed }) => (
         consumed === true || state === 'confirmed' || state === 'superseded'
       ))
-      for (const old of disposable.slice(0, seen.length - MAX_WRITE_OUTCOMES)) {
+      for (const old of disposable.slice(0, seen.length - KEPT_WRITE_OUTCOMES)) {
         store.delete(old.key)
       }
     }
@@ -465,7 +476,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
 
   function replayDeadLetters(cb) {
     withStore(OUTCOME_STORE, 'readwrite', (store) => {
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(outcomeKey(''))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const rec = cursor.value
@@ -537,7 +548,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
   function listPendingConflicts() {
     return withStore(OUTCOME_STORE, 'readonly', (store, box) => {
       box.value = []
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(outcomeKey(''))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const rec = cursor.value
@@ -1514,16 +1525,16 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     }
   }
 
-  // The offline listing source: every PRESENT (non-tombstone) path this app has
+  // The offline listing source: every PRESENT (non-tombstone) path under `base` this app has
   // mirrored into the read-through cache. Mirrors listOps' cursor pattern over
   // the cache store. We derive offline listings from these per-PATH entries —
   // each carrying a present=false tombstone once removed/404'd — NOT from a
   // cached listing blob, which is the design that WOULD resurrect deleted
   // children (see list() below).
-  function listCacheRecords() {
+  function listCacheRecords(base) {
     return withStore(CACHE_STORE, 'readonly', (store, box) => {
       box.value = []
-      store.openCursor().onsuccess = (e) => {
+      store.openCursor(keysFrom(cacheKey(base))).onsuccess = (e) => {
         const cursor = e.target.result
         if (!cursor) return
         const v = cursor.value
@@ -1542,8 +1553,8 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
     })
   }
 
-  async function listCachePresent() {
-    return (await listCacheRecords()).filter((record) => record.present)
+  async function listCachePresent(base) {
+    return (await listCacheRecords(base)).filter((record) => record.present)
   }
 
   // Enumerate the immediate children of a stored directory. A successful server
@@ -1602,8 +1613,9 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       seq: listingMutationSeq,
       at: Date.now(),
     }
+    // Only a listing that brings bodies writes any.
     const cacheVersionsAtStart = new Map(
-      (await listCacheRecords()).map((record) => [record.path, record.ver ?? null]),
+      (options.includeContent ? await listCacheRecords(base) : []).map((record) => [record.path, record.ver ?? null]),
     )
     const server = await listServer(norm, options)
     let complete = false
@@ -1666,7 +1678,7 @@ export function makeStorage({ appId, appInstanceId = null, getToken, isOnline = 
       // With a complete snapshot, cached values may enrich known members but
       // cannot invent siblings which the authoritative walk did not contain.
       // Without one, preserve the old useful partial fallback and label it.
-      for (const c of await listCachePresent()) addDerived(c.path, c, !complete)
+      for (const c of await listCachePresent(base)) addDerived(c.path, c, !complete)
     }
 
     // Overlay state-changing storage ops from the user-data outbox (those
