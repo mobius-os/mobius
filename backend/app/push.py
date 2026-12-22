@@ -407,6 +407,11 @@ def _send_native_later(prepared: _PreparedPush) -> None:
   _NATIVE_SENDS.submit(_deliver_native_and_clean, prepared)
 
 
+# Web Push for a caller whose answer must not wait for it (``notify_owner``'s
+# ``later``): one subscription's service can take seconds, one after another.
+_LATER_SENDS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="web-push")
+
+
 def _deliver_prepared_push(prepared: _PreparedPush) -> None:
   """Perform remote delivery from scalar data; safe to call in a worker.
 
@@ -510,8 +515,11 @@ def notify_owner(
   actions: list[dict] | None = None,
   tag: str | None = None,
   notification_id: str | None = None,
+  later: bool = False,
 ) -> str:
-  """Save a notification and synchronously deliver its optional Web Push."""
+  """Save a notification and synchronously deliver its optional Web Push.
+  With ``later`` the delivery goes to a worker: for a request whose answer
+  matters to someone else, such as a guest joining the owner's project."""
   notification_id, prepared = _prepare_owner_notification(
     db,
     owner_id,
@@ -526,7 +534,10 @@ def notify_owner(
     notification_id=notification_id,
   )
   if prepared is not None:
-    _deliver_prepared_push(prepared)
+    if later:
+      _LATER_SENDS.submit(_deliver_prepared_push, prepared)
+    else:
+      _deliver_prepared_push(prepared)
   return notification_id
 
 
