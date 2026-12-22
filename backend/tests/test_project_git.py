@@ -352,6 +352,91 @@ def test_project_push_refuses_a_local_upstream_that_looks_like_origin(tmp_path, 
   assert writes == []
 
 
+@pytest.mark.parametrize("shadow", ["branch", "tag"])
+def test_remote_status_compares_the_tracking_ref_not_a_local_namesake(tmp_path, shadow):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Unpublished")
+  _git(tmp_path, shadow, "origin/main")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["upstream"] == "origin/main"
+  assert status["ahead"] == 1
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
+def test_pull_fast_forwards_to_the_tracking_ref_not_a_local_namesake(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Base")
+  _git(tmp_path, "checkout", "-b", "origin/main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Local branch only")
+  _git(tmp_path, "checkout", "-b", "incoming", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Remote change")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "checkout", "main")
+  monkeypatch.setattr(project_git, "_fetch_origin", lambda context: None)
+
+  status = project_git.pull_project(tmp_path)
+  assert _git(tmp_path, "rev-parse", "HEAD") == _git(tmp_path, "rev-parse", "incoming")
+  assert status["behind"] == 0
+
+
+def _track_paths_named_like_the_comparison_ranges(root: Path) -> None:
+  for name in ("HEAD...refs/remotes/origin/main", "refs/remotes/origin/main..HEAD"):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("collision\n")
+  _git(root, "add", "-A")
+
+
+def test_remote_status_counts_outgoing_commits_when_a_path_matches_the_range(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _track_paths_named_like_the_comparison_ranges(tmp_path)
+  _git(tmp_path, "commit", "-m", "Base")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "config", "branch.main.remote", "origin")
+  _git(tmp_path, "config", "branch.main.merge", "refs/heads/main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Unpublished")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert (status["ahead"], status["behind"]) == (1, 0)
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
+def test_pull_fast_forwards_when_a_path_matches_the_range(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  _track_paths_named_like_the_comparison_ranges(tmp_path)
+  _git(tmp_path, "commit", "-m", "Base")
+  _git(tmp_path, "checkout", "-b", "incoming")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Remote change")
+  _git(tmp_path, "update-ref", "refs/remotes/origin/main", "HEAD")
+  _git(tmp_path, "checkout", "main")
+  monkeypatch.setattr(project_git, "_fetch_origin", lambda context: None)
+
+  assert project_git.project_remote_status(tmp_path)["behind"] == 1
+  status = project_git.pull_project(tmp_path)
+  assert _git(tmp_path, "rev-parse", "HEAD") == _git(tmp_path, "rev-parse", "incoming")
+  assert status["behind"] == 0
+
+
+def test_remote_status_without_upstream_counts_commits_beside_a_path_named_head(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "remote", "add", "origin", "https://github.com/example/project.git")
+  (tmp_path / "HEAD").write_text("collision\n")
+  _git(tmp_path, "add", "HEAD")
+  _git(tmp_path, "commit", "-m", "Unpublished")
+
+  status = project_git.project_remote_status(tmp_path)
+  assert status["upstream"] is None
+  assert status["ahead"] == 1
+  assert [entry["subject"] for entry in status["commits"]] == ["Unpublished"]
+
+
 def _project_with_bare_origin(tmp_path: Path) -> tuple[Path, Path]:
   root = tmp_path / "project"
   bare = tmp_path / "remote.git"
@@ -518,6 +603,112 @@ def test_applied_source_status_distinguishes_clean_commits_from_deployment(tmp_p
   assert state() == 'pending'
   assert project_git.applied_source_status(root, None, project_git.project_status(root)) == {'state': 'unknown'}
   assert project_git.applied_source_status(root, 'a' * 40, project_git.project_status(root)) == {'state': 'unknown'}
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_applied_source_detects_a_move_out_of_visible_source(tmp_path, committed):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "config", "diff.renames", "true")
+  (tmp_path / "source.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  (tmp_path / "artifacts").mkdir()
+  _git(tmp_path, "mv", "source.js", "artifacts/source.js")
+  if committed:
+    _git(tmp_path, "commit", "-m", "Move out of source")
+
+  status = project_git.project_status(tmp_path)
+  assert all(not row["path"].startswith("artifacts/") for row in status["changes"])
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_applied_source_still_ignores_moves_within_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "artifacts").mkdir()
+  (tmp_path / "artifacts/a").write_text("output")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _git(tmp_path, "mv", "artifacts/a", "artifacts/b")
+
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "current"}
+
+
+def _many_long_paths(folder: Path, count: int) -> None:
+  # Enough long names to exceed the 512 KiB Git read budget when listed.
+  folder.mkdir(parents=True)
+  for index in range(count):
+    (folder / f"{index:05d}-{'n' * 200}.js").write_text("x\n")
+
+
+@pytest.mark.parametrize("destination", ["moved", "artifacts/moved"])
+def test_applied_source_answers_large_committed_renames(tmp_path, destination):
+  _git(tmp_path, "init", "-b", "main")
+  _many_long_paths(tmp_path / "src", 1300)
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  (tmp_path / destination).parent.mkdir(parents=True, exist_ok=True)
+  _git(tmp_path, "mv", "src", destination)
+  _git(tmp_path, "commit", "-m", "Rename")
+
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"] is False and status["changes"] == []
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_applied_source_ignores_large_renames_within_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _many_long_paths(tmp_path / "artifacts/old", 1300)
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _git(tmp_path, "mv", "artifacts/old", "artifacts/new")
+  _git(tmp_path, "commit", "-m", "Rename build output")
+
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "current"}
+  (tmp_path / "index.js").write_text("export default 2\n")
+  status = project_git.project_status(tmp_path)
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_status_is_not_truncated_by_untracked_root_artifacts(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "index.js").write_text("export default 1\n")
+  _git(tmp_path, "add", ".")
+  _git(tmp_path, "commit", "-m", "Accepted")
+  accepted = _git(tmp_path, "rev-parse", "HEAD")
+  _many_long_paths(tmp_path / "artifacts", 2600)
+  (tmp_path / "index.js").write_text("export default 2\n")
+
+  status = project_git.project_status(tmp_path)
+  assert status["truncated"] is False
+  assert [row["path"] for row in status["changes"]] == ["index.js"]
+  assert project_git.applied_source_status(tmp_path, accepted, status) == {"state": "pending"}
+
+
+def test_status_still_reports_nested_artifacts_and_any_depth_hidden_dirs(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  (tmp_path / "src/artifacts").mkdir(parents=True)
+  (tmp_path / "src/artifacts/a.js").write_text("nested source\n")
+  (tmp_path / "artifactsish.js").write_text("not the artifacts folder\n")
+  (tmp_path / "src/dist").mkdir()
+  (tmp_path / "src/dist/out.js").write_text("output\n")
+  (tmp_path / "dist").mkdir()
+  (tmp_path / "dist/out.js").write_text("output\n")
+
+  status = project_git.project_status(tmp_path)
+  assert [row["path"] for row in status["changes"]] == [
+    "artifactsish.js", "dist/out.js", "src/artifacts/a.js", "src/dist/out.js",
+  ]
+  hidden = project_git.SourceVisibility(hidden_dirs=frozenset({"dist"}))
+  status = project_git.project_status(tmp_path, visibility=hidden)
+  assert [row["path"] for row in status["changes"]] == ["artifactsish.js", "src/artifacts/a.js"]
 
 
 def test_nested_artifacts_folders_are_reviewable_source(client, auth, db):
@@ -744,6 +935,72 @@ def test_project_file_diff_is_independent_of_the_status_summary_limit(tmp_path, 
   assert diff["changed_lines"] == [1]
   assert "+new selected" in diff["patch"]
   assert "new earlier" not in diff["patch"]
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_untracked_text_stays_text_when_the_read_cuts_a_utf8_character(tmp_path, monkeypatch, cut):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_text("one\n🌿\n")
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 4 + cut)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert diff["truncated"] and not diff["binary"]
+  assert diff["changed_lines"] == [1] and "+one\n" in diff["patch"]
+  stats = project_git.project_status(tmp_path)["line_stats"]
+  assert stats["truncated"] and stats["additions"] == 1
+
+  source.write_bytes(b"one\n\xffmore")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+  source.write_bytes(b"one\n\xf0")
+  assert project_git.project_file_diff(tmp_path, source)["binary"]
+
+
+@pytest.mark.parametrize("content", [
+  b"one\n\xed\xa0\x80",  # surrogate: no valid character starts with ED A0
+  b"one\n\xf0tail",  # lead byte followed by a non-continuation byte
+  b"one\n\xf0\x9f",  # the file ends inside the character
+  b"one\n\xf0\x9f\x8c",  # the file ends inside the character
+  b"one\n\xf5\x80\x80\x80",  # lead byte above U+10FFFF
+  b"one\n\x80\x80",  # stray continuation bytes
+])
+def test_untracked_file_stays_binary_when_an_invalid_sequence_crosses_the_read_limit(
+  tmp_path, monkeypatch, content,
+):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_bytes(content)
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 5)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert diff["binary"] and diff["truncated"]
+  row = project_git.project_status(tmp_path)["changes"][0]
+  assert row["binary"] and row["additions"] == 0
+
+
+def test_untracked_text_drops_a_crossing_character_but_keeps_the_byte_limit(tmp_path, monkeypatch):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  source = tmp_path / "notes.txt"
+  source.write_bytes("one\n🌿tail\n".encode())
+  monkeypatch.setattr(project_git, "_DIFF_OUTPUT_MAX", 5)
+
+  diff = project_git.project_file_diff(tmp_path, source)
+  assert not diff["binary"] and diff["truncated"]
+  assert "+one\n" in diff["patch"] and "🌿" not in diff["patch"] and "tail" not in diff["patch"]
+
+
+def test_untracked_symlink_with_a_non_utf8_target_counts_as_binary(tmp_path):
+  _git(tmp_path, "init", "-b", "main")
+  _git(tmp_path, "commit", "--allow-empty", "-m", "Baseline")
+  os.symlink(os.fsdecode(b"missing-\xff"), tmp_path / "link")
+  (tmp_path / "sibling.txt").write_text("one\ntwo\n")
+
+  rows = {row["path"]: row for row in project_git.project_status(tmp_path)["changes"]}
+  assert rows["link"]["binary"]
+  assert rows["sibling.txt"]["additions"] == 2
 
 
 def _change_rows(db, project_id: str, path: str) -> list[models.ProjectChange]:
