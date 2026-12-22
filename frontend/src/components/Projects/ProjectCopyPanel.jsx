@@ -70,7 +70,7 @@ export default function ProjectCopyPanel({ project }) {
         </details> : <p>There are no files available to share.</p>}
         {preview.data.left_out?.length > 0 && <details className="project-copy__left-out">
           <summary>Never included · {preview.data.left_out.length}{preview.data.left_out_more ? '+' : ''}</summary>
-          <p>Saved data, passwords and keys, version history and build output stay here, whatever you select.</p>
+          <p>These are skipped. Every file you select is copied as it is, so check what’s inside for passwords and keys.</p>
           <ul>{preview.data.left_out.map(path => <li key={path}>{path}</li>)}{preview.data.left_out_more && <li>and more</li>}</ul>
         </details>}
         <button className="project-copy__primary" disabled={!!busy || !selected.length} onClick={create}>{busy === 'create' ? 'Creating link…' : 'Create copy link'}</button>

@@ -122,8 +122,12 @@ def list_entries(
   recursive: bool = False,
   hidden_dirs: frozenset[str] = frozenset(),
   hidden_root_dirs: frozenset[str] = frozenset(),
+  left_out: list[str] | None = None,
 ) -> dict:
-  """List a directory in stable folder-first order with a shared hard cap."""
+  """List a directory in stable folder-first order with a shared hard cap.
+  ``left_out``, when given, collects what the listing passed over without
+  looking inside: each link, and each hidden name (a folder's with a
+  trailing slash). It is as complete as the listing: whole unless truncated."""
   root = root.resolve()
   if not directory.exists():
     return {"path": path, "entries": [], "truncated": False}
@@ -161,6 +165,14 @@ def list_entries(
       and child.parent.resolve() == root
     )
 
+  def pass_over(child: Path) -> bool:
+    if not excluded(child):
+      return False
+    if left_out is not None:
+      folder = child.is_dir() and not child.is_symlink()
+      left_out.append(child.relative_to(root).as_posix() + ("/" if folder else ""))
+    return True
+
   entries: list[dict] = []
   truncated = False
   if recursive:
@@ -169,7 +181,7 @@ def list_entries(
       folder = queue.popleft()
       folder_children, hit_scan_limit = children(folder)
       for child in folder_children:
-        if excluded(child):
+        if pass_over(child):
           continue
         if child.is_dir():
           queue.append(child)
@@ -185,7 +197,7 @@ def list_entries(
   else:
     folder_children, hit_scan_limit = children(directory)
     for child in folder_children:
-      if excluded(child):
+      if pass_over(child):
         continue
       if len(entries) >= LIST_LIMIT:
         truncated = True

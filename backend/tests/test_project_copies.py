@@ -51,9 +51,10 @@ def test_review_names_what_a_copy_leaves_out(client, auth, monkeypatch):
   (root / 'app' / 'main.js').write_text('')
   (root / 'notes.sqlite').write_text('')
   (root / 'linked.txt').symlink_to(root / 'index.html')
+  (root / 'app' / 'linked-folder').symlink_to(root / 'Data')
   review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
   shared = {row['path'] for row in review['files']}
-  for path in ('.env', 'Data/', 'app/node_modules/', 'notes.sqlite', 'linked.txt'):
+  for path in ('.env', 'Data/', 'app/node_modules/', 'notes.sqlite', 'linked.txt', 'app/linked-folder'):
     assert path in review['left_out'], (path, review['left_out'])
   assert 'app/main.js' in shared and 'app/main.js' not in review['left_out']
   # Everything left out is named once, not each file inside a folder.
@@ -62,6 +63,33 @@ def test_review_names_what_a_copy_leaves_out(client, auth, monkeypatch):
   monkeypatch.setattr(copies, 'LEFT_OUT_SHOWN', 2)
   review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth).json()
   assert len(review['left_out']) == 2 and review['left_out_more'] is True
+
+
+def test_a_left_out_name_that_is_not_utf8_is_shown_escaped(client, auth):
+  import os
+  project, root = fixture_project(client, auth)
+  with open(os.path.join(os.fsencode(root), b'caf\xe9.sqlite'), 'wb'):
+    pass
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth)
+  assert review.status_code == 200, review.text
+  assert review.json()['left_out'] == ['caf\\xe9.sqlite']
+
+
+def test_a_project_too_large_to_look_through_is_refused_without_a_partial_list(client, auth, monkeypatch):
+  import os
+  from app import workspace_files
+  project, root = fixture_project(client, auth)
+  for n in range(12):
+    (root / f'folder{n}' / 'inner').mkdir(parents=True)
+  (root / '.env').write_text('SECRET=private')
+  monkeypatch.setattr(workspace_files, 'LIST_SCAN_LIMIT', 5)
+  looked = []
+  original = workspace_files.Path.iterdir
+  monkeypatch.setattr(workspace_files.Path, 'iterdir', lambda self: looked.append(self) or original(self))
+  monkeypatch.setattr(os, 'walk', lambda *a, **k: pytest.fail('looked past the limit'))
+  review = client.get('/api/project-copies/projects/' + project['id'] + '/preview', headers=auth)
+  assert review.status_code == 413 and 'left_out' not in review.json()
+  assert len(looked) == 1
 
 
 def test_snapshot_is_review_bound_immutable_revocable_and_hash_only(client, auth, db):
