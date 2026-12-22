@@ -32,7 +32,7 @@ test('image views name their count, in the right tense', () => {
   assert.equal(viewedImagesLabel([done, done, failed], false), 'Viewed 2 images, 1 failed')
 })
 
-test('a run of image views draws one line with one tile per picture, open by default', () => {
+test('a run of image views draws one line with one tile per picture, its steps closed', () => {
   const html = render([
     view('/data/chats/chat-1/uploads/a.png'),
     view('/data/chats/chat-1/media/b.png'),
@@ -52,6 +52,12 @@ test('a lone image view also shows its thumbnail rather than a bare path', () =>
   assert.match(html, /Viewed an image/)
   assert.match(html, /chat__viewed-strip/)
   assert.doesNotMatch(html, /\/data\/chats/)
+})
+
+test('a picture from another chat is named as such, not loaded without a tap', () => {
+  const html = render([view('/data/chats/chat-2/uploads/other.png')])
+  assert.match(html, /other\.png, from another chat/)
+  assert.doesNotMatch(html, /other\.png, loading/)
 })
 
 test('a failed view of a servable chat image shows no picture and is not counted as viewed', () => {

@@ -2290,6 +2290,12 @@
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  /* Written by updateIconStripEdges: each edge fades only while more pictures
+     lie that way, as the shared icon strips do. */
+  --fade-start: 0px;
+  --fade-end: 0px;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
 }
 
 .chat__viewed-strip::-webkit-scrollbar {

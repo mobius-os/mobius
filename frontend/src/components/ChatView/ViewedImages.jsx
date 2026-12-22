@@ -6,7 +6,7 @@
  * shared full-size viewer. The header still opens the exact steps (paths,
  * failures) like any other activity line. The strip has a fixed height from
  * its first paint, so pictures arriving never move the reader's place. */
-import { useId, useMemo, useRef } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { ImageSquare } from '@openai/apps-sdk-ui/components/Icon'
 import ActivityLineHeader from './ActivityLineHeader.jsx'
 import ImagePreviewButton from './ImagePreviewButton.jsx'
@@ -17,6 +17,8 @@ import { useDisclosureState } from './disclosureState.js'
 import { imagePathFromInput, servedImageReference } from './toolImageResult.js'
 import { useStableImageReference, useToolImagePreview } from './useToolImagePreview.js'
 import { toolBlockFailed } from './toolResultFormat.js'
+import { useSeenOnce } from './hooks/useSeenOnce.js'
+import { updateIconStripEdges } from '../ui/IconStrip.jsx'
 
 // A view that failed shows no picture, even when its path names a real chat
 // image: the agent did not see it. Same predicate as ToolBlock's failed row.
@@ -41,13 +43,19 @@ function fileName(tool) {
 function Thumb({ tool, chatId, generatedFiles }) {
   const name = fileName(tool)
   const failed = viewFailed(tool)
-  const reference = useStableImageReference(useMemo(() => failed ? null : servedImageReference(tool?.input, chatId, {
+  const resolved = useStableImageReference(useMemo(() => failed ? null : servedImageReference(tool?.input, chatId, {
     files: generatedFiles,
     viewedDigest: tool?.viewed_image_sha256,
     viewedMedia: tool?.viewed_image_media,
     completed: tool?.status === 'done',
   }), [failed, tool?.input, tool?.viewed_image_sha256, tool?.viewed_image_media, tool?.status, chatId, generatedFiles]))
-  const preview = useToolImagePreview(reference, { enabled: !!reference })
+  // Thumbnails load without a tap, so they only ever ask for this chat's own
+  // pictures; one viewed from another chat still opens from its step.
+  const elsewhere = !!resolved && resolved.chatId !== chatId
+  const reference = elsewhere ? null : resolved
+  const tileRef = useRef(null)
+  const seen = useSeenOnce(tileRef, { margin: '240px 0px', rootSelector: '.chat__scroll' })
+  const preview = useToolImagePreview(reference, { enabled: !!reference && seen })
   if (preview.status === 'ready') {
     return (
       <span className="chat__viewed-thumb" title={name}>
@@ -63,12 +71,13 @@ function Thumb({ tool, chatId, generatedFiles }) {
     )
   }
   // Loading, a failed view, or a picture this chat cannot serve (a shared
-  // path outside its files): a quiet tile keeps the count honest and the
+  // path outside its files, or another chat's): a quiet tile keeps the count honest and the
   // strip's height fixed.
   const unavailable = !reference || preview.status === 'failed'
-  const state = failed ? 'could not be viewed' : unavailable ? 'preview unavailable' : 'loading'
+  const state = failed ? 'could not be viewed' : elsewhere ? 'from another chat' : unavailable ? 'preview unavailable' : 'loading'
   return (
     <span
+      ref={tileRef}
       className={`chat__viewed-thumb chat__viewed-thumb--placeholder${unavailable ? '' : ' chat__viewed-thumb--loading'}`}
       title={unavailable ? `${name} (${state})` : name}
       role="img"
@@ -87,9 +96,21 @@ export default function ViewedImages({
   const [open, setOpen] = useDisclosureState(chatId, `${surfaceKey}:viewed-images:${firstKey}`)
   const headerRef = useRef(null)
   const bodyRef = useRef(null)
+  const stripRef = useRef(null)
   const bodyId = useId()
   const text = viewedImagesLabel(tools, live)
   const running = live || tools.some(tool => tool?.status === 'running')
+
+  // The scrollbar is hidden, so a fading edge says there are more pictures.
+  // Tiles widen as their pictures arrive, so each is measured, not just the row.
+  useLayoutEffect(() => {
+    const strip = stripRef.current
+    if (typeof ResizeObserver === 'undefined') return undefined
+    const observer = new ResizeObserver(() => updateIconStripEdges(strip))
+    observer.observe(strip)
+    for (const tile of strip.children) observer.observe(tile)
+    return () => observer.disconnect()
+  }, [entries.length])
 
   return (
     <div className={`chat__activity chat__activity--${running ? 'running' : 'done'} chat__viewed-images${open ? ' chat__activity--open' : ''}`}>
@@ -107,7 +128,13 @@ export default function ViewedImages({
           setOpen(value => !value)
         }}
       />
-      <div className="chat__viewed-strip" role="list" aria-label={text}>
+      <div
+        ref={stripRef}
+        className="chat__viewed-strip"
+        role="list"
+        aria-label={text}
+        onScroll={event => updateIconStripEdges(event.currentTarget)}
+      >
         {entries.map(({ item, idx }) => (
           <span key={assistantBlockKey(item, idx)} role="listitem" className="chat__viewed-strip-item">
             <Thumb tool={item} chatId={chatId} generatedFiles={generatedFiles} />

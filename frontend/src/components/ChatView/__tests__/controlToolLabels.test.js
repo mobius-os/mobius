@@ -100,6 +100,8 @@ test('a screenshot names what it captured, never a raw address', () => {
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/shell/?chat=00000000-0000-4000…, content_only=True')), 'Took a screenshot of a chat')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/apps/kanban-board/')), 'Took a screenshot of Kanban board')
   assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/')), 'Took a screenshot of Möbius')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/settings/very/long')), 'Took a screenshot of a page')
+  assert.equal(toolCallLabel(tool('mcp__mobius_control__screenshot', 'route=/settings/very/long/route-that-the-summary-cut-short-abcdef…')), 'Took a screenshot of a page')
 })
 
 test('a screenshot route clipped by the summarizer reads "an app", never a crash or a cut name', () => {

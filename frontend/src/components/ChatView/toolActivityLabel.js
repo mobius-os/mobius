@@ -344,7 +344,7 @@ function screenshotTarget(route) {
     if (params.has('settings')) return 'Settings'
     return 'Möbius'
   }
-  return value
+  return 'a page'
 }
 
 function controlInputValue(input, key) {
