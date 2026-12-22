@@ -226,7 +226,9 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   (`owner_requests_changed`), once the reply text above it has revealed.
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
- *   after an answer. The answer patch itself is not response activity.
+ *   after an answer (a card's, or an owner-requests answer's started turn:
+ *   attachStartedTurn's `responseKey`). The answer patch itself is not
+ *   response activity.
  * @param {boolean} [callbacks.transportActive=true] Whether this ChatView is
  *   the painted pane runtime. A hidden retained owner keeps state but cannot
  *   attach a socket.
@@ -1772,11 +1774,15 @@ export default function useStreamConnection(chatId, {
 
   // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
   // started a turn attach to it as a recovered card answer's send does.
-  const attachStartedTurn = useCallback(() => {
+  // `responseKey` names that answer: the started turn's first renderable
+  // activity publishes it through onQuestionResponseStart, as a card answer's
+  // does. The turn starts from nothing, so its baseline is the empty surface.
+  const attachStartedTurn = useCallback(({ responseKey = null } = {}) => {
     resetForStartedTurn()
     disconnect()
+    if (responseKey) armQuestionResponse(responseKey, [])
     connectRef.current?.(true)
-  }, [disconnect, resetForStartedTurn])
+  }, [armQuestionResponse, disconnect, resetForStartedTurn])
 
   const sendMessage = useCallback(async (
     text,
