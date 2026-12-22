@@ -794,3 +794,90 @@ test('until the next tab\u2019s file loads, nothing edits or saves the restored 
     assert.equal(server.files['notes.txt'].content, 'one\ntwo\n')
   } finally { finder.view.unmount() }
 })
+
+test('switching away from a reopened draft whose newer text cannot fit keeps its earlier copy, and saves neither anywhere', async () => {
+  // Kept from before, and another file's large draft that leaves too little
+  // room for more of it.
+  const earlier = `one\ntwo\n${'k'.repeat(100_000)}\n`
+  keepEarlierTyping(earlier)
+  const large = fileDraftKeeper('project-1', { storage: () => globalThis.localStorage })
+  large.note({ 'big.txt': { content: 'o'.repeat(820_000), baseline: '', revision: 'r1' } })
+  large.flush()
+  server.files['other.txt'] = { content: 'one\ntwo\n', revision: 'r1' }
+  const keptNow = () => keptFileDraft('project-1', 'notes.txt', { storage: globalThis.localStorage })?.content
+  // Every moment storage lets a copy of notes.txt go, not only the end.
+  const remove = globalThis.localStorage.removeItem
+  const gone = []
+  globalThis.localStorage.removeItem = key => { remove(key); if (keptNow() !== earlier) gone.push(key) }
+  const source = fileSource()
+  const readFile = source.readFile
+  let release = null
+  source.readFile = path => (path === 'other.txt'
+    ? new Promise(resolve => { release = () => resolve(readFile(path)) })
+    : readFile(path))
+  const openFiles = ['notes.txt', 'other.txt']
+  const finder = openFinder(source, { openFiles })
+  const newer = `one\ntwo\n${'n'.repeat(190_000)}\n`
+  try {
+    await settle()
+    assert.match(finder.text(), /Restored typing that hasn’t saved/)
+    finder.editor().props.onChange(newer)
+    await settle()
+    // Away with its choice still open, while other.txt is slow to load.
+    finder.rerender({ openFiles, file: 'other.txt' })
+    await settle()
+    assert.equal(keptNow(), earlier, 'kept while the next file loads')
+    release()
+    await settle()
+    assert.equal(keptNow(), earlier, 'kept once it has loaded')
+    // And back: this page still holds the newer text.
+    finder.rerender({ openFiles, file: 'notes.txt' })
+    await settle()
+    assert.equal(finder.editor()?.props.value, newer)
+    finder.rerender({ openFiles, file: 'other.txt' })
+    await settle()
+  } finally { finder.view.unmount() }
+  assert.deepEqual(gone, [])
+  assert.deepEqual(server.writes, [])
+  // The project closed and opened again: the earlier copy comes back.
+  const reopened = openFinder(fileSource())
+  try {
+    await settle()
+    assert.equal(reopened.editor()?.props.value, earlier)
+    assert.match(reopened.text(), /Restored typing that hasn’t saved/)
+  } finally { reopened.view.unmount() }
+})
+
+test('typing reopened on lines a co-editing session still holds waits for them, then saves with both', async () => {
+  // Typed on a shared line the server has not written: the file lacks it.
+  keepEarlierTyping('one\ntwo\nshared\nmine\n', { baseline: 'one\ntwo\nshared\n', revision: 'r-shared' })
+  server.files['notes.txt'].held = { type: 'held', message: 'Not enough room.' }
+  const finder = openFinder(fileSource({ liveSync: true }))
+  const saveNow = async () => {
+    finder.editor()?.props.onSave()
+    finder.button('Done')?.props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 1_100))
+    await settle()
+  }
+  try {
+    await settle()
+    // Done at once, before any co-editing connection could answer.
+    assert.equal(finder.editor()?.props.value, 'one\ntwo\nshared\nmine\n')
+    await saveNow()
+    assert.deepEqual(server.writes, [])
+    // Combining now would take the shared line's absence as its removal.
+    assert.match(finder.text(), /still being saved/)
+    assert.equal(finder.button('Combine'), undefined)
+
+    // Written: the file is now the very version the draft was typed on.
+    server.files['notes.txt'] = { content: 'one\ntwo\nshared\n', revision: 'r-shared', held: null }
+    projectChange({ path: 'notes.txt' })
+    await settle()
+    finder.button('Save here').props.onClick()
+    await settle()
+    await saveNow()
+    assert.deepEqual(server.writes.map(({ path, content, expected }) => [path, content, expected]), [
+      ['notes.txt', 'one\ntwo\nshared\nmine\n', 'r-shared'],
+    ])
+  } finally { finder.view.unmount() }
+})
