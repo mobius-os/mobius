@@ -1,4 +1,5 @@
-"""The visual-testing skill's network recipe must never print a credential."""
+"""visual-testing: its network recipe never prints a credential, the core file
+stays small, and it names when to read visual-testing-advanced.md."""
 
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 
 SKILL = (
   Path(__file__).resolve().parents[2]
-  / "backend" / "scripts" / "seed-skills" / "visual-testing.md"
+  / "backend" / "scripts" / "seed-skills" / "visual-testing-advanced.md"
 )
 
 
@@ -56,3 +57,37 @@ def test_har_summary_recipe_shows_requests_without_printing_credentials(tmp_path
   assert "authorization" in result.stdout  # the header's presence, not its value
   for secret in secrets:
     assert secret not in result.stdout + result.stderr
+
+
+SEEDS = SKILL.parent
+CORE = SEEDS / "visual-testing.md"
+# Every visual check and every mini-app build reads the core file in full, and
+# it then stays in context for the rest of the chat. Rarely needed recipes
+# belong in visual-testing-advanced.md behind a named trigger, not here.
+CORE_MAX_BYTES = 19_500
+
+
+def _paragraphs(text: str) -> list[str]:
+  return [part.strip() for part in text.split("\n\n") if part.strip()]
+
+
+def test_visual_testing_core_stays_within_its_byte_budget():
+  size = len(CORE.read_bytes())
+  assert size <= CORE_MAX_BYTES, (
+    f"visual-testing.md is {size} bytes (budget {CORE_MAX_BYTES}); move rarely "
+    "needed recipes to visual-testing-advanced.md behind a named trigger"
+  )
+
+
+def test_visual_testing_core_names_when_to_read_the_advanced_recipes():
+  core = CORE.read_text(encoding="utf-8")
+  advanced = SKILL.read_text(encoding="utf-8")
+
+  assert "Read `visual-testing-advanced.md` too, in full, before any of these:" in core
+  for trigger in ("`mouse`", "press-and-hold", "`mouse wheel`", "older messages",
+                  "`agent-browser network`", "HAR", "hidden page", "fonts",
+                  "full\n  Chrome"):
+    assert trigger in core, trigger
+  summary = next(p for p in _paragraphs(advanced) if not p.startswith("#"))
+  assert len(summary.replace("\n", " ")) <= 300
+  assert "visual-testing.md" in summary

@@ -1827,6 +1827,18 @@ def spend_credits_allows(app: models.App, seller: str, priced_app: str) -> bool:
   return f"{seller}/{priced_app}" in targets or f"*/{priced_app}" in targets
 
 
+def stable_creator_can_be_paid(app: models.App, creator: str, priced_app: str) -> bool:
+  """Whether the owner allowed this app to pay a durable ``seller:`` creator.
+
+  The creator id names one account at one credits service, so a rename never
+  changes who the grant pays. ``"*/<app>"`` covers it as it covers a handle.
+  """
+  if app_consent.dormant(app):
+    return False
+  targets = spend_credits_targets(app)
+  return f"{creator}/{priced_app}" in targets or f"*/{priced_app}" in targets
+
+
 def get_credits_spender(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
@@ -1919,7 +1931,7 @@ def get_credits_receipt_reader(
 def get_credits_price_reader(
   principal: Principal = Depends(get_principal),
   db: Session = Depends(get_db),
-) -> models.Owner:
+) -> models.Owner | models.App:
   """Owner JWT, or a consented Store app's credits-management/spending grant.
 
   A paying app reads the seller's published price to show the owner before it
@@ -1936,7 +1948,7 @@ def get_credits_price_reader(
   if app_consent.gated(app):
     _require_credits_app_consent(app)
   if app_manages_credits(app) or spend_credits_targets(app):
-    return owner
+    return app
   raise HTTPException(
     status_code=403,
     detail="This app needs permissions.spend_credits in its manifest to read credit prices.",

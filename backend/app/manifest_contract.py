@@ -37,8 +37,11 @@ BOOLEAN_PERMISSIONS = (
 # ``"<seller handle>/<app>"`` entries naming the creators' priced apps.
 # ``"*/<app>"`` names every creator's app of that name: a marketplace pays
 # whichever creator listed what its buyer chose, so it cannot name them.
+# ``"seller:<authority>.<id>/<app>"`` names one creator by its durable id at one
+# credits service, so listing-bound Pay keeps paying them across a rename.
 SPEND_CREDITS_TARGET = re.compile(
-  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
+  r"(?:\*|[a-z0-9][a-z0-9_-]{0,39}|seller:[0-9a-f]{32}\.[0-9a-f]{8}-[0-9a-f]{4}-"
+  r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 )
 SPEND_CREDITS_MAX = 16
 # The owner's own priced apps whose sales an app's service may check by charge
