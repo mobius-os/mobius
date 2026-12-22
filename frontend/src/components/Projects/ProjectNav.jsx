@@ -58,6 +58,8 @@ export default function ProjectNav({
   items,
   // The project's results, right under its rows (ProjectArtifactRows).
   artifacts = null,
+  // Its pinned chats, under those.
+  pinned = null,
   // Labelled groups of rows: [{ id, title, items }]; empty groups hide.
   groups = [],
   // The project's chats, below its groups.
@@ -117,6 +119,7 @@ export default function ProjectNav({
           <div className="project-nav__scroll">
             {items.map(item => <NavRow key={item.id} item={item} />)}
             {artifacts}
+            {pinned}
             {groups.filter(group => group.items.length).map(group => (
               <section key={group.id} className="project-nav__group" aria-label={group.title}>
                 <h3 className="drawer__label">{group.title}</h3>

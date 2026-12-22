@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
-// the shared Icon chunk every first paint downloads.
+// the shared Icon chunk every first paint downloads. Pin is already in it: the
+// Möbius sidebar draws the same heading.
+import { Pin } from '@openai/apps-sdk-ui/components/Icon'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
@@ -24,7 +26,7 @@ import ProjectArtifacts, { projectArtifactsQuery } from './ProjectArtifacts.jsx'
 import ArtifactWorkspace from './ArtifactWorkspace.jsx'
 import { PaneTab, scrollStripWheel, stripKeyDown } from '../Shell/PaneStrip.jsx'
 import ProjectArtifactRows from './ProjectArtifactRows.jsx'
-import ProjectChatList from './ProjectChatList.jsx'
+import ProjectChatList, { pinnedInOrder } from './ProjectChatList.jsx'
 import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
@@ -545,6 +547,13 @@ export default function ProjectWorkspace({
   const listedChats = chats
     .map(row => liveProjectChat(row, liveChatById?.get(String(row.id))))
     .filter(chat => chat.has_messages || chat.running || pinnedChatIds?.has(String(chat.id)))
+  // Pinned chats have their own section, in the Möbius sidebar's order; an
+  // archived one stays in the list, as there.
+  const pinnedChats = pinnedInOrder(
+    listedChats.filter(chat => pinnedChatIds?.has(String(chat.id)) && !chat.archived_at),
+    liveChatById,
+  )
+  const unpinnedChats = listedChats.filter(chat => !pinnedChats.includes(chat))
   // My chats / Shared chats, as the Möbius sidebar's Recents / Archived. For a
   // member, My chats are their own and Shared chats those others shared (the
   // owner's included). For the owner, My chats are hers and Shared chats those
@@ -558,6 +567,29 @@ export default function ProjectWorkspace({
     <div className="project-nav__empty" role="alert"><p>{member && query.error?.message ? query.error.message : 'Chats are unavailable.'}</p><button type="button" onClick={() => query.refetch()}>Try again</button></div>
   ) : null)
   const sharedEmpty = <p className="project-nav__empty">{member ? 'Chats others share with the project appear here.' : 'Chats your members share with the project appear here.'}</p>
+  const chatList = (rows, options) => (
+    <ProjectChatList
+      {...options}
+      chats={rows}
+      pinnedChatIds={pinnedChatIds}
+      ownerInputChatIds={ownerInputChatIds}
+      chatActions={projectChatActions}
+      onShare={shareChat}
+      activeChatId={activeChatId}
+      onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
+      onError={setError}
+    />
+  )
+  const pinnedSection = !member && pinnedChats.length > 0 && (
+    <section className="project-nav__chats" aria-labelledby={`project-pinned-${project.id}`}>
+      <h2 id={`project-pinned-${project.id}`} className="drawer__label drawer__label--section">
+        <Pin className="drawer__section-icon" width={16} height={16} aria-hidden="true" />
+        <span>Pinned</span>
+        <span className="drawer__section-count">{pinnedChats.length}</span>
+      </h2>
+      {chatList(pinnedChats)}
+    </section>
+  )
   const chatsSection = (
     <section className="project-nav__chats" aria-label="Chats">
       <ProjectChatTabs
@@ -582,18 +614,7 @@ export default function ProjectWorkspace({
               />
             ) : listedChats.length === 0 ? (
               <p className="project-nav__empty">Describe what you want to make in a new chat. It can work with all the files in this project.</p>
-            ) : (
-              <ProjectChatList
-                chats={listedChats}
-                pinnedChatIds={pinnedChatIds}
-                ownerInputChatIds={ownerInputChatIds}
-                chatActions={projectChatActions}
-                onShare={shareChat}
-                activeChatId={activeChatId}
-                onOpenChat={fromDrawer(chat => onOpenChat?.(chat))}
-                onError={setError}
-              />
-            ))}
+            ) : chatList(unpinnedChats, { byDate: true }))}
           </>
         ) : (
           listState(member ? chatsQuery : memberSharedQuery) || (
@@ -640,6 +661,7 @@ export default function ProjectWorkspace({
           onOpenAll={() => openFromDrawer('results')}
         />
       )}
+      pinned={pinnedSection}
       groups={[
         { id: 'open', title: 'Open', items: openItems },
         {

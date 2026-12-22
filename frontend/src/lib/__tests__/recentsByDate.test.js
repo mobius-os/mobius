@@ -86,6 +86,14 @@ test('unknown stored group names are ignored', () => {
   assert.deepEqual([...readCollapsedRecentsGroups(store)], ['week'])
 })
 
+test('a list with its own key remembers its collapsed groups apart from the sidebar\'s', () => {
+  const store = memoryStore()
+  setRecentsGroupCollapsed('earlier', true, store)
+  setRecentsGroupCollapsed('week', true, store, 'projects')
+  assert.deepEqual([...readCollapsedRecentsGroups(store)], ['earlier'])
+  assert.deepEqual([...readCollapsedRecentsGroups(store, 'projects')], ['week'])
+})
+
 test('the group holding a given chat is found so it can be opened for the active chat', () => {
   const rows = sampleRows()
   assert.equal(recentsDateGroupContaining(rows, e => e.item.stamp, e => e.item.id === 2, now), 'week')

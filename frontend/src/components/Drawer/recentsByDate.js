@@ -11,8 +11,9 @@
  *
  * Both choices also work in a shared browser, where they are kept with that
  * guest's grant and never touch the owner's. */
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { localStore } from '../../lib/workspaceStorage.js'
+import { recentAt } from './drawerInformationArchitecture.js'
 
 export const GROUP_RECENTS_STORAGE_KEY = 'mobius:drawer:group-recents-by-date:v1'
 export const COLLAPSED_RECENTS_GROUPS_STORAGE_KEY = 'mobius:drawer:recents-collapsed-groups:v1'
@@ -53,9 +54,9 @@ export function useGroupRecentsByDate() {
   return useSyncExternalStore(subscribe, () => readGroupRecentsByDate(), () => true)
 }
 
-function readCollapsedRaw(storage) {
+function readCollapsedRaw(storage, key) {
   try {
-    return storage?.getItem(COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) || ''
+    return storage?.getItem(key) || ''
   } catch (_) {
     return ''
   }
@@ -67,25 +68,25 @@ function parseCollapsed(raw) {
 }
 
 /** The ids of the date groups this device has collapsed (none by default). */
-export function readCollapsedRecentsGroups(storage = localStore()) {
-  return parseCollapsed(readCollapsedRaw(storage))
+export function readCollapsedRecentsGroups(storage = localStore(), key = COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) {
+  return parseCollapsed(readCollapsedRaw(storage, key))
 }
 
-export function setRecentsGroupCollapsed(group, collapsed, storage = localStore()) {
-  const next = readCollapsedRecentsGroups(storage)
+export function setRecentsGroupCollapsed(group, collapsed, storage = localStore(), key = COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) {
+  const next = readCollapsedRecentsGroups(storage, key)
   if (next.has(group) === !!collapsed) return
   if (collapsed) next.add(group)
   else next.delete(group)
   try {
-    storage?.setItem(COLLAPSED_RECENTS_GROUPS_STORAGE_KEY, [...next].join(','))
+    storage?.setItem(key, [...next].join(','))
   } catch (_) { /* a private-mode write failure keeps the current choice */ }
   globalThis.dispatchEvent?.(new Event(CHANGE_EVENT))
 }
 
-export function useCollapsedRecentsGroups() {
+export function useCollapsedRecentsGroups(key = COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) {
   // The stored string is the snapshot: it is stable between changes, unlike a
   // freshly built Set.
-  const raw = useSyncExternalStore(subscribe, () => readCollapsedRaw(localStore()), () => '')
+  const raw = useSyncExternalStore(subscribe, () => readCollapsedRaw(localStore(), key), () => '')
   return useMemo(() => parseCollapsed(raw), [raw])
 }
 
@@ -166,4 +167,37 @@ export function withRecentsDateHeadings(entries, stampOf, now = Date.now(), coll
     if (!hidden) out.push(entry)
   }
   return out
+}
+
+/** A newest-first list of `{ kind, item }` rows with its date headings, as the
+ * owner has them in Settings (off returns the rows as they are), and `toggle`
+ * for a heading's press. The local day is an input too, so the groups roll over
+ * at midnight even when no row changes.
+ *
+ * Arriving at a chat opens its group if that group was collapsed, so the active
+ * row is never hidden. It runs once per chat and group: collapsing the group
+ * again afterwards is the owner's choice and is kept. */
+export function useRecentsByDate(entries, activeChatId, key = COLLAPSED_RECENTS_GROUPS_STORAGE_KEY) {
+  const grouped = useGroupRecentsByDate()
+  const collapsed = useCollapsedRecentsGroups(key)
+  const localDay = useLocalDayStart()
+  const items = useMemo(() => (
+    grouped ? withRecentsDateHeadings(entries, recentAt, localDay, collapsed) : entries
+  ), [entries, collapsed, grouped, localDay])
+  const toggle = ({ id, collapsed: was }) => setRecentsGroupCollapsed(id, !was, undefined, key)
+
+  const openedActiveGroupRef = useRef(null)
+  useEffect(() => {
+    if (!grouped || activeChatId == null) return
+    const chatId = String(activeChatId)
+    const group = recentsDateGroupContaining(entries, recentAt, ({ kind, item }) => (
+      kind === 'chat' && String(item.id) === chatId
+    ), localDay)
+    if (!group) return
+    const arrival = `${chatId}:${group}`
+    if (openedActiveGroupRef.current === arrival) return
+    openedActiveGroupRef.current = arrival
+    if (collapsed.has(group)) setRecentsGroupCollapsed(group, false, undefined, key)
+  }, [activeChatId, entries, collapsed, grouped, key, localDay])
+  return { items, toggle }
 }

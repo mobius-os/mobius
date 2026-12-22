@@ -4,18 +4,32 @@
    gestures. A member's lists (GuestChats.jsx) draw through the same rows, menu
    state and rename field exported here. */
 
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import DrawerItemActionMenu from '../Drawer/DrawerItemActionMenu.jsx'
 import DrawerStatusMarker from '../Drawer/DrawerStatusMarker.jsx'
 import InlineRenameInput from '../Drawer/InlineRenameInput.jsx'
 import useItemMenuGestures, { itemMenuPlacement } from '../Drawer/useItemMenuGestures.js'
 import { drawerNameMaxLength } from '../Drawer/drawerRename.js'
+import RecentsDateHeading from '../Drawer/RecentsDateHeading.jsx'
+import { newestRecentFirst } from '../Drawer/drawerInformationArchitecture.js'
+import { useRecentsByDate } from '../Drawer/recentsByDate.js'
 import { useHistoryDismiss } from '../../hooks/useHistoryDismiss.jsx'
 import { projectChatStatus } from '../../lib/projectChats.js'
 import { writeClipboardText } from '../../runtime/clipboard.js'
 import ListRow from '../ui/ListRow.jsx'
 
 const EMPTY_SET = new Set()
+// Projects remember their own collapsed groups, so collapsing Earlier in the
+// Möbius sidebar never hides a project's chats.
+const COLLAPSED_GROUPS_KEY = 'mobius:project:chats-collapsed-groups:v1'
+
+// Pinned chats oldest pin first, as the Möbius sidebar lists them. The shell's
+// row knows when; a pin still being saved has no time yet and goes last. Stamps
+// compare as text: dragging a pin moves it by microseconds, which Date drops.
+export function pinnedInOrder(chats, liveChatById) {
+  const pinnedAt = chat => liveChatById?.get(String(chat.id))?.pinned_at || '~'
+  return [...chats].sort((a, b) => (pinnedAt(a) < pinnedAt(b) ? -1 : pinnedAt(a) > pinnedAt(b) ? 1 : 0))
+}
 
 export function chatLabel(chat) {
   return chat?.title || 'New chat'
@@ -141,8 +155,30 @@ export function ChatRows({
   )
 }
 
+/* The same rows newest first under the sidebar's Today, Yesterday, This week and
+   Earlier headings, when Recents is grouped by date (a Settings choice). */
+function DatedChatRows({ chats, ...rows }) {
+  const recents = useMemo(() => (
+    chats.map(item => ({ kind: 'chat', item })).sort(newestRecentFirst)
+  ), [chats])
+  const { items, toggle } = useRecentsByDate(recents, rows.activeChatId || null, COLLAPSED_GROUPS_KEY)
+  const groups = [{ heading: null, chats: [] }]
+  for (const { kind, item } of items) {
+    if (kind === 'heading') groups.push({ heading: item, chats: [] })
+    else groups.at(-1).chats.push(item)
+  }
+  return groups.map(({ heading, chats: listed }) => (heading || listed.length > 0) && (
+    <Fragment key={heading?.id || 'all'}>
+      {heading && <RecentsDateHeading label={heading.label} collapsed={heading.collapsed} onToggle={() => toggle(heading)} />}
+      {listed.length > 0 && <ChatRows {...rows} chats={listed} />}
+    </Fragment>
+  ))
+}
+
 export default function ProjectChatList({
   chats,
+  // Under date headings, as the sidebar's Recents.
+  byDate = false,
   pinnedChatIds,
   chatActions,
   ownerInputChatIds = EMPTY_SET,
@@ -161,10 +197,11 @@ export default function ProjectChatList({
   const pinned = menuChat ? pinnedChatIds.has(String(menuChatId)) : false
   const archived = !!menuChat?.archived_at
   const label = chatLabel(menuChat)
+  const Rows = byDate ? DatedChatRows : ChatRows
 
   return (
     <>
-      <ChatRows
+      <Rows
         chats={chats}
         activeChatId={activeChatId}
         renamingId={renamingId}
