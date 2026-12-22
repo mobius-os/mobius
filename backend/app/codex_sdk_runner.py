@@ -1236,6 +1236,8 @@ async def _fork_codex_thread(codex, sdk, fork_from: dict, thread_options: dict):
   sandbox = {sdk["Sandbox"].full_access: "danger-full-access"}[thread_options["sandbox"]]
   params = {
     "lastTurnId": fork_from["at"],
+    # Only the fork's id is used; skip returning its copied history.
+    "excludeTurns": True,
     **approval,
     "sandbox": sandbox,
     "baseInstructions": thread_options.get("base_instructions"),
@@ -2152,15 +2154,15 @@ async def _run_codex_sdk_turn(
       )
       thread = None
       if session_id is not None:
-        # Resume parses the thread's persisted history, which can include
-        # subAgentActivity items. The SDK's generated ThreadItem union models
-        # that variant natively (openai-codex rust-v0.145.0-alpha.13+), so
-        # thread_resume no longer raises the validation error the old
-        # _resume_codex_thread wrapper caught and worked around. Möbius uses only
-        # the returned handle's id + turn() (it never re-renders resumed
-        # history), so a native parse is a straight pass-through here.
+        # Möbius uses only the returned handle's id + turn(): it never
+        # re-renders resumed history. include_turns=False (excludeTurns) asks
+        # Codex for thread metadata only, so a long chat's every past turn is
+        # no longer serialized, sent and validated before each new turn.
+        # Model context is unaffected; only the response's history is omitted.
         try:
-          thread = await codex.thread_resume(session_id, **thread_options)
+          thread = await codex.thread_resume(
+            session_id, include_turns=False, **thread_options,
+          )
         except sdk["InvalidRequestError"] as exc:
           # Codex rejects a thread whose rollout file is gone (cleaned up to
           # reclaim disk, or a phantom id). That is a lost session, not a
@@ -2661,6 +2663,7 @@ async def _run_codex_sdk_turn(
             snapshots = await asyncio.to_thread(
               viewed_images.bind_turn_views,
               runtime_data_dir, chat_id, view_mark, image_view_ids,
+              turn_id=getattr(completed_turn, "id", None),
             )
             for view_id, snapshot in snapshots.items():
               bc.publish({

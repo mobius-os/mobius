@@ -263,6 +263,66 @@
   margin: 12px 0 4px;
 }
 .drawer__label span { line-height: inherit; }
+/* A section title (Pinned) sits one step below the rows and in the muted
+   colour, so it labels the list without competing with it. The doubled class
+   also outranks the phone-size .drawer__label rule below. */
+.drawer__label.drawer__label--section {
+  font-size: 13px;
+  color: var(--muted);
+}
+/* A Recents date heading (Today, Yesterday, ...) is one windowed list entry,
+   exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below.
+   The whole row is the button that collapses or opens the group; its chevron
+   is the Apps "Show less" one (same size, colour and turn). */
+.drawer__label.drawer__date-label {
+  box-sizing: border-box;
+  height: 40px;
+  margin: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  align-items: stretch;
+}
+.drawer__date-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  padding: 0 0 4px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.drawer__date-toggle-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.drawer__date-toggle .drawer__apps-card-chevron {
+  flex: none;
+  color: var(--muted);
+}
+.drawer__date-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .drawer__date-toggle:hover,
+  .drawer__date-toggle:hover .drawer__apps-card-chevron { color: var(--text); }
+}
+
+.drawer__label .drawer__label-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 
 /* One scroll owner keeps long histories continuous and avoids nested-scroll
    gesture arbitration on phones. */
@@ -731,11 +791,7 @@
   overflow: auto;
   visibility: hidden;
   padding: 6px;
-  border: 1px solid var(--border-light);
-  border-radius: 12px;
-  background: var(--surface);
   color: var(--text);
-  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.38);
   scrollbar-width: none;
   pointer-events: auto;
 }
@@ -756,7 +812,6 @@
   align-items: center;
   padding: 8px 10px;
   border: 0;
-  border-radius: 8px;
   background: transparent;
   color: var(--text);
   font: inherit;
@@ -938,7 +993,7 @@
 .drawer__item--projects,
 .drawer__item--settings {
   color: var(--text);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* Desktop's collapsed rail and expanded drawer are two presentations of the
@@ -1003,7 +1058,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* "The agent will resume itself when a durable condition is met." Waiting is
@@ -1038,6 +1095,10 @@
   margin-right: 2px;
   color: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+/* Light: the marker amber (--m-dot-warning, index.css), dark enough for a
+   6px diamond on a normal and a selected row, without the brown of the
+   darkened warning *text* role. */
+[data-theme="light"] .drawer__owner-input-dot { color: var(--m-dot-warning); }
 
 /* "The latest background run FINISHED while you were elsewhere" — a
    different row state from the streaming dot above, and it has to stay
@@ -1055,8 +1116,10 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  color: var(--m-dot-green, var(--green));
   background: transparent;
-  border: 1.5px solid var(--green);
+  border: 1.5px solid currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* A genuine terminal failure stays visible until its chat is opened. It is a
@@ -1071,7 +1134,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--danger);
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* An execution needing recovery is not a failed Goal or a saved question. */
@@ -1108,13 +1173,12 @@
   flex-shrink: 0;
   width: 8px;
   height: 8px;
-  margin-left: 6px;
+  margin-left: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  /* Faint outer ring so the dot reads as deliberate UI rather than
-     a stray pixel — uses accent-dim which is already tuned for
-     accent halos elsewhere (composer focus, --pwa-btn--install). */
-  box-shadow: 0 0 0 2px var(--accent-dim);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The shared status-dot ring (--m-dot-ring in index.css). */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* ── Recents / Archived tabs ──────────────────────── */
@@ -1201,8 +1265,11 @@
   height: 7px;
   border-radius: 50%;
 }
-.drawer__apps-card-dot--building::after { background: var(--accent); }
-.drawer__apps-card-dot--new::after { border: 1.5px solid var(--green); }
+/* The status-dot ring fills the 13px badge, mixed into its --bg fill. */
+.drawer__apps-card-dot--building::after,
+.drawer__apps-card-dot--new::after { box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--bg)); }
+.drawer__apps-card-dot--building::after { color: var(--m-dot-accent, var(--accent)); background: currentColor; }
+.drawer__apps-card-dot--new::after { color: var(--m-dot-green, var(--green)); border: 1.5px solid currentColor; }
 .drawer__apps-card-dot--needs::after {
   width: 6.5px;
   height: 6.5px;
@@ -1210,6 +1277,7 @@
   transform: rotate(45deg);
   background: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+[data-theme="light"] .drawer__apps-card-dot--needs::after { background: var(--m-dot-warning); }
 
 .drawer__apps-card-rename {
   display: flex;
@@ -1255,3 +1323,24 @@
   color: currentColor;
 }
 .drawer__tab .drawer__section-icon { margin-right: 0; }
+
+/* Touch: every Recents row (headings, chats, pinned) is 44px, so each is its
+   own 44px target and neighbours never share or steal one. Last in the file so
+   it also wins over the desktop-width 40px rules above. drawerRowHeight() in
+   drawerRowWindow.js mirrors it for the windowing spacers. */
+@media (pointer: coarse) {
+  .drawer__item,
+  .drawer__item--new { min-height: 44px; }
+  .drawer__row { height: 44px; }
+  .drawer__label.drawer__date-label { height: 44px; }
+}
+
+/* Settings → Customization "Compact": Recents rows (headings, chats, pinned)
+   at 34px with a fine pointer. Touch keeps its 44px targets above. The
+   windowing spacers mirror it (drawerRowHeight in drawerRowWindow.js). */
+@media (pointer: fine) {
+  html[data-m-density="compact"] .drawer__item,
+  html[data-m-density="compact"] .drawer__item--new { min-height: 34px; padding-top: 2px; padding-bottom: 2px; }
+  html[data-m-density="compact"] .drawer__row { height: 34px; }
+  html[data-m-density="compact"] .drawer__label.drawer__date-label { height: 34px; }
+}

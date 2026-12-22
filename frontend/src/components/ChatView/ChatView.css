@@ -118,7 +118,12 @@
   height: 100%;
   background: var(--bg); /* CONTRACT: opaque app-wide fill — must hide content beneath */
   position: relative;
+  /* Clipped, never scrolled: the scroller below is 32px wider to keep its
+     scrollbar out of view, and a hidden overflow still scrolls by script
+     (anything scrolled into view centred), which slid the whole chat 32px
+     left with nothing to bring it back. `hidden` is the fallback. */
   overflow: hidden;
+  overflow: clip;
 }
 
 /* An external Explorer/Finder drag claims the whole conversation, rather than
@@ -185,15 +190,12 @@
   position: relative;  /* makes this the offsetParent for children */
 }
 
-/* The visual tug must not make the outer chat scrollable, even by focus. */
-.chat:has(> .chat__scroll[data-short-chat-pull]) { overflow: clip; }
-
 /* ── Message list ──────────────────────────────────── */
 
 .chat__list {
   list-style: none;
   width: 100%;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Bottom padding clears the absolutely-positioned `.chat__foot`.
      Tracks the foot's measured height via the `--composer-h` CSS
@@ -240,7 +242,7 @@
   text-align: center;
   padding: 72px 24px 24px;
   gap: 12px;
-  max-width: 768px;
+  max-width: calc(768px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   /* Lift the empty-state cluster (logo + title + sub) ~5% above
      the visual centerline so it doesn't feel buried by the
@@ -721,7 +723,8 @@
 /* ── Bubble content ────────────────────────────────── */
 
 .chat__text {
-  font-size: 15px;
+  /* Settings → Customization "Large text" sets the scale (theme_custom.py). */
+  font-size: calc(15px * var(--m-chat-text-scale, 1));
   line-height: 1.7;
   word-break: break-word;
 }
@@ -733,7 +736,7 @@
 @media (min-width: 1024px) {
   .chat:is(:not(.chat-embed *), .chat-embed--project *) :is(.chat__text--assistant, .chat__text--user, .chat__input) {
     --reading-leading: 1.625;
-    font-size: 16px;
+    font-size: calc(16px * var(--m-chat-text-scale, 1));
     line-height: var(--reading-leading);
     font-weight: 400;
   }
@@ -805,16 +808,14 @@
    `block.type === 'error'` branch + useStreamConnection's 'error'
    event handler — both push the `{type: 'error', message}` shape
    so the visual stays consistent across promote). Full-width, no
-   bubble background, red bar + label so users can tell at a glance
-   that the agent didn't say this — the system did. */
+   bubble background; the shared Notice (ui/Notice.css) draws the tone's
+   icon, outline, wash and title so users can tell at a glance that the
+   agent didn't say this — the system did. */
 .chat__text--error {
-  --lifecycle-tone: var(--danger);
+  --lifecycle-tone: var(--notice-tone, var(--danger));
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
   gap: 0 10px;
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border-light));
-  border-radius: 12px;
   padding: 10px 12px;
   color: var(--text);
   font-size: 13px;
@@ -832,6 +833,9 @@
    model-busy and refusal cards all carry an expandable "Technical details",
    so a centred icon would move when it opens. */
 .chat__text--error > .chat__lifecycle-icon { height: 18px; }
+/* Card titles are mostly lowercase, so a glyph centred on the 18px title line
+   reads high: draw it 1px lower. A paint offset only; the card keeps its height. */
+.chat__text--error > .chat__lifecycle-icon svg { translate: 0 1px; }
 /* A plain error's head row is 24px tall when it carries the copy button,
    so the icon box takes that height and sits on the title's centre. */
 .chat__text--error:has(.chat__error-head .chat__msg-copy) > .chat__lifecycle-icon { height: 24px; }
@@ -848,7 +852,7 @@
   display: block;
   font-size: 13px;
   font-weight: 600;
-  color: var(--danger);
+  color: var(--notice-ink, var(--danger));
 }
 /* Provider-limit park (design §2.4): a rate-limit note is a WAIT state, not a
    failure, so it is a plain card with a neutral edge; its small purple icon
@@ -856,10 +860,13 @@
    the reset time + Resume-now button carry the card. Declared after
    .chat__text--error so the override wins (the element carries both classes). */
 .chat__text--parked {
-  --lifecycle-tone: var(--accent);
-  background: var(--surface);
-  border-color: var(--border);
+  --lifecycle-tone: var(--notice-tone, var(--accent));
 }
+/* A status card's title takes its tone (Notice's text-safe ink); the
+   explanation under it reads as plain text. */
+.m-notice .chat__recovery-title { color: var(--notice-ink, var(--text)); }
+.m-notice .chat__recovery-copy { color: var(--text); }
+.m-notice .chat__error-head { margin-bottom: 0; }
 .chat__recovery-title {
   color: var(--text);
   font-size: 13px;
@@ -1012,7 +1019,22 @@
     grid-template-columns: 1fr 1fr;
     gap: 8px;
   }
+  /* The third choice is a button like the other two, so it spans the card. */
+  .chat__recovery-action--auto { margin-top: 6px; }
 }
+/* A queued retry (automatic park): a full-width card like a marker, the
+   three choices on one row 16px apart (they wrap on a phone), details last. */
+.chat__text--queued { width: 100%; align-self: stretch; box-sizing: border-box; }
+.chat__text--queued .chat__recovery-actionbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.chat__text--queued .chat__recovery-actions--pair { display: contents; }
+.chat__text--queued .chat__recovery-actionbar .chat__recovery-action--auto { font-weight: 500; }
+.chat__text--queued .chat__recovery-actionbar { margin-top: 10px; padding: 2px; }
+.chat__text--queued .chat__recovery-details { margin-top: 0; }
 .chat__recovery-action--outline {
   border-color: var(--border);
   background: transparent;
@@ -1084,7 +1106,7 @@
   gap: 8px;
   box-sizing: border-box;
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto 6px;
   padding: 4px 10px;
   font-size: 12px;
@@ -1132,8 +1154,8 @@
    assistant's output instead of shrinking to a narrow secondary column. */
 @media (min-width: 720px) {
   .chat__tools {
-    width: min(100%, 720px);
-    max-width: min(100%, 720px);
+    width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
+    max-width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   }
 }
 
@@ -1410,7 +1432,7 @@
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 9.5px;
-  font-weight: 680;
+  font-weight: 700;
   letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--muted);
@@ -2576,15 +2598,27 @@
    toggle, so it should not read as interactive. */
 .chat__marker-header--static { cursor: default; }
 
-.chat__marker-header:focus-visible {
+/* The keyboard ring is drawn on the card, not the header: the card clips its
+   content, so a ring on the header was cut at the rounded corners. A press
+   with the mouse (data-pointer, set by MarkerCard) keeps it off until Tab. */
+/* !important and the doubled class: the theme draws one !important ring on
+   every :focus-visible, which would otherwise stay on the clipped header. */
+.chat__marker > .chat__marker-header.chat__marker-header:focus-visible { outline: none !important; }
+.chat__marker:has(> .chat__marker-header:focus-visible:not([data-pointer])) {
   outline: 2px solid var(--accent); /* CONTRACT: vivid accent ring for keyboard focus */
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
+/* Room for the chevron and icon: the theme's lane padding left 5px (nested)
+   and 0 on the right, so the chevron touched the edge. */
+.chat__marker > .chat__marker-header { padding-inline: 10px !important; }
 
+/* The context line sits beside the title when both fit on one line and wraps
+   under it when they do not, so a short event stays one row tall. */
 .chat__marker-label {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 1px 8px;
   min-width: 0;
   flex: 1;
 }
@@ -2786,7 +2820,7 @@
 /* The form is a transparent shell. File chips render above the
    input row when present; the `+` button and pill share the row. */
 .chat__form {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -2846,7 +2880,7 @@
 }
 
 .chat__history-strip--warn {
-  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-light));
+  border-color: color-mix(in srgb, var(--warning-fill, var(--warning)) 45%, var(--border-light));
 }
 
 .chat__history-strip-text {
@@ -2941,19 +2975,20 @@
 
 /* The pill: a frosted surface over the chat. ~48px tall to match a
    WhatsApp-style composer; send/mic buttons live INSIDE at 32×32. */
-/* One material for the field and Brain button: the shared --composer-fill
-   (index.css) over a 16px blur, in both themes, the same when the field is
-   empty and while typing. The blur must be strong enough to dissolve the chat
-   text behind into an even wash: a light blur leaves that text as a smeared
-   ghost that makes the Brain glyph, the placeholder and typed words look
-   blurred themselves.
+/* One material for the field and Brain button: a see-through tint of the
+   page colour over a hairline blur, in both themes, the same when the field
+   is empty and while typing. The chat text that scrolls behind the field
+   stays readable: the tint dims it and the blur only softens its edges, so
+   the placeholder and typed words still stand in front of it.
    Both float on one lift: the shared raised edge plus one exterior shadow.
    Focus changes only the shadow's pigment, from a neutral tone to a soft
    accent at the same perceptual lightness, so the lift does not sink when
    the hue changes. */
 .chat__input-row {
-  --composer-backdrop-blur: 16px;
-  --composer-shadow-tone: color-mix(in oklab, var(--text) 87%, var(--bg));
+  --composer-backdrop-blur: 0.5px;
+  /* The theme's shadow pigment: neutral grey on white, black on a dark page,
+     so neither the resting nor the focused lift glows in dark mode. */
+  --composer-shadow-tone: var(--lift-shadow-tone);
   --composer-focus-color: color-mix(in srgb, var(--composer-shadow-tone), var(--accent) 25%);
 }
 @supports (color: oklch(from white l 0.087 295)) {
@@ -2966,10 +3001,20 @@
 .chat__pill,
 .chat__plus {
   --composer-shadow-color: var(--composer-shadow-tone);
+  /* The page colour, not the raised grey of a selected drawer row: over a
+     black page a grey film would light the text behind instead of dimming it. */
+  --composer-fill: color-mix(in srgb, var(--bg) 60%, transparent);
   background-color: var(--composer-fill);
   backdrop-filter: blur(var(--composer-backdrop-blur));
   border-color: transparent;
   box-shadow: var(--lift-edge), 0 2px 14px color-mix(in srgb, var(--composer-shadow-color) 21%, transparent);
+}
+/* While the owner types (focus or a draft) the field thickens to 88% of the page
+   colour, so the typed words stand clearly in front of the chat text behind,
+   which still shows faintly. At rest it stays the 60% see-through tint. The
+   Brain button keeps the rest material. */
+.chat__pill:is(:focus-within, :not(:has(.cm-placeholder))) {
+  --composer-fill: color-mix(in srgb, var(--bg) 88%, transparent);
 }
 /* Desktop (from 1024px): the see-through tint only, no backdrop blur. The
    owner found the blur too opaque on desktop, and Chrome painted blurred
@@ -3038,7 +3083,7 @@
   background: none;
   border: none;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
-  font-size: 16px;    /* iOS Safari no-zoom threshold — keep at 16px */
+  font-size: calc(16px * var(--m-chat-text-scale, 1));    /* iOS Safari no-zoom threshold — never below 16px */
   font-weight: 400;
   line-height: 1.45;
   resize: none;
@@ -3257,7 +3302,7 @@
    the whole conversation rather than the queued tray. Its parent stack owns
    the absolute position; this lane only orders nearby floating controls. */
 .chat__offscreen-nudges {
-  width: min(100%, 720px);
+  width: min(100%, calc(720px * var(--m-chat-width-scale, 1)));
   margin: 0 auto;
   pointer-events: none;
 }
@@ -3310,8 +3355,7 @@
   margin: 0 auto;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
-  background: color-mix(in srgb, var(--surface) 45%, transparent);
-  backdrop-filter: blur(12px) saturate(140%);
+  background: var(--surface);
   color: color-mix(in srgb, var(--text) 78%, transparent);
   cursor: pointer;
   /* Same entrance + press behavior as the nudges (no fill mode — a filled
@@ -3320,11 +3364,16 @@
   transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.08s;
 }
 .chat__jump-latest:hover {
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  background: var(--surface-2, var(--surface));
   border-color: var(--border);
   color: var(--text);
 }
 .chat__jump-latest:active { transform: scale(0.96); }
+/* After the base rule so it wins at equal specificity: a touch screen gets the
+   full 44px target. */
+@media (pointer: coarse) {
+  .chat__jump-latest { width: 44px; height: 44px; }
+}
 
 /* ── Voice input ──────────────────────────────────── */
 .chat__mic {
@@ -3343,7 +3392,6 @@
   0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--danger) 20%, transparent); }
   50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--danger) 0%, transparent); }
 }
-
 
 /* Row aligns children to the BOTTOM so the brain button stays 48×48
    pinned at the bottom-left when the pill grows multi-line. Without
@@ -3426,11 +3474,13 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 90%, transparent);
+  /* The marker role (index.css): 3:1 against its ring on a light page too. */
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The status-dot ring, mixed into the surface: it sits over the + glyph. */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface));
   pointer-events: none;
 }
-
 
 @keyframes composer-icon-presence-reduced {
   0%, 92% {
@@ -3498,6 +3548,8 @@
    on narrow viewports; the panel is 320px wide which fits even at
    the 360px mobile baseline. */
 .composer-popover {
+  --own-menu-radius: 14px;
+  --own-menu-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
@@ -3512,11 +3564,7 @@
      covers the frame before the measurement lands and non-visualViewport
      environments (jsdom, very old browsers). */
   max-height: min(50dvh, 420px);
-  overflow-y: auto;
-  background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
-  border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
-  border-radius: 14px;
-  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.35);
+  overflow-y: auto; /* CONTRACT: opaque card/panel fill, sits on --bg */ /* CONTRACT: subtle 1px hairline on opaque fill */
   padding: 6px;
   z-index: 50;
   /* Touch-scroll inside the popover should not bubble up and close
@@ -3526,7 +3574,7 @@
 }
 
 [data-theme="light"] .composer-popover {
-  box-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
+  --own-menu-shadow: 0 12px 32px -8px rgba(15, 18, 25, 0.18);
 }
 
 .composer-popover__section {
@@ -3551,7 +3599,7 @@
 }
 
 /* Generic popover row — used by the Files or photos entry. Same
-   geometry as `.csp-row` in ChatSettingsPanel so the two sections
+   geometry as the model rows (ui/ModelOption.css) so the two sections
    align visually. */
 .composer-popover__row {
   display: flex;
@@ -3561,7 +3609,6 @@
   padding: 8px 10px;
   border: 0;
   background: none;
-  border-radius: 8px;
   cursor: pointer;
   font: inherit;
   color: var(--text); /* CONTRACT: high-contrast text on opaque fill */
@@ -4343,7 +4390,7 @@
    transform/opacity ONLY — the foot's ResizeObserver publishes --composer-h off
    its height, so a height animation would fight the composer clearance. */
 .chat__progress-rail {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-wrap: wrap;
@@ -4420,6 +4467,15 @@
   text-overflow: clip;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* A long Goal (a pasted brief, say) opens to about eight lines and scrolls
+   inside itself, so the open label never covers the transcript up to the top. */
+.chat__foot .chat__progress-step--expanded .chat__progress-step-label {
+  max-height: min(10.4em, 24dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 /* Milestones separate with a small neutral "›" (text-first — the dots were
@@ -4563,7 +4619,7 @@
 /* Composer draft echo of the goal visual — same frosted card as the rail, shown
    while a `/goal ` draft is still being typed so the goal stays visible. */
 .chat__goal-draft {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   align-items: center;
@@ -4606,7 +4662,7 @@
 
 /* Waiting uses the same bordered surface as the Goal panel. */
 .chat__waits {
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-rail-gap);
   display: flex;
   flex-direction: column;
@@ -4764,6 +4820,23 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   flex-shrink: 0;
 }
 
+/* An open wait taller than the stack keeps its own line (what it waits for, the
+   chevron, Cancel) pinned on top while its details scroll beneath it. clip, not
+   hidden, so the card does not become the scroller the line sticks to. Only in
+   the ungrouped stack (cards are its direct children): in the grouped list the
+   Handoffs summary is the line pinned on top, and a wait line pinned beside it
+   would paint over its collapse control. */
+.chat__foot .chat__waits > .chat__wait-card--expanded {
+  overflow: clip;
+}
+
+.chat__foot .chat__waits > .chat__wait-card--expanded > .chat__wait-line {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+}
+
 /* The handoff stack sits over the scrolling transcript beside the composer,
    so it is an opaque card like the queue tray: nothing behind may read
    through it. */
@@ -4866,8 +4939,16 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   margin: 0;
 }
 
+/* An openable helper row is a button with its own hover/focus wash: it bleeds
+   past the card padding so the wash and ring sit inside the card edge. */
+.chat__helper-list .chat__subagent--openable {
+  width: calc(100% + 12px);
+  margin: 0 -4px 0 -8px;
+  padding: 2px 9px 2px 8px;
+}
+
 .chat__helper-list-note {
-  margin: 2px 0 2px 16px;
+  margin: 4px 0 2px 16px;
   color: var(--muted);
   font-size: 11px;
 }
@@ -5077,6 +5158,14 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   width: 16px;
   height: 16px;
 }
+/* The flag of a Goal card and the clock of a Wait card are identity marks,
+   not status: they take the 14px size of the card's own chevron, one step
+   below the 16px status glyphs, and keep the 28px slot. */
+.chat__goal-history > .chat__lifecycle-icon svg,
+.chat__goal-history-summary > .chat__lifecycle-icon svg {
+  width: 14px;
+  height: 14px;
+}
 .chat__lifecycle-icon svg,
 .chat__lifecycle-outcome {
   display: block;
@@ -5164,7 +5253,8 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   justify-content: center;
   width: 12px;
   height: 12px;
-  margin-top: 1px;
+  /* Centred on the first line of the step title. */
+  margin-top: 3px;
   border: 1.5px solid color-mix(in srgb, currentColor 58%, transparent);
   border-radius: 50%;
 }
@@ -5239,7 +5329,7 @@ details[open] > summary > .chat__panel-chevron { transform: rotate(90deg); }
   /* Same column as the composer/rail/CTA (720px) — the tray previously sat
      48px wider than the pill it feeds (owner catch, 2026-07-17). */
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   background: var(--surface); /* CONTRACT: opaque card/panel fill, sits on --bg */
   border: 1px solid var(--border-light); /* CONTRACT: subtle 1px hairline on opaque fill */
@@ -5716,7 +5806,6 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   outline-offset: 2px;
 }
 
-
 /* Handoffs exit at the viewport bottom, behind stationary input. The chat's
    overflow clips the transform; layout and transcript clearance stay fixed. */
 .chat__foot {
@@ -5730,7 +5819,7 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
   flex-direction: column;
   gap: var(--chat-foot-card-gap);
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap);
   transform: translateY(var(--foot-hide));
 }
@@ -5738,3 +5827,227 @@ button.chat__dependency-link:disabled { cursor: default; opacity: .55; }
 .chat__foot .chat__foot-handoffs > * { width: 100%; margin-bottom: 0; }
 .chat__foot .chat__foot-handoffs[inert],
 .chat__foot .chat__foot-handoffs[inert] * { pointer-events: none; }
+
+/* Phone: a pending limit keeps its whole line (no ellipsis), the state words
+   sit under it, and View recovery shares the row instead of taking its own. */
+@media (max-width: 560px) {
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) > :not(.chat__wait-line):not(.chat__wait-action) {
+    grid-column: 1 / -1;
+  }
+  .chat__handoffs .chat__wait-card > .chat__wait-action.chat__wait-action { padding: 5px 8px 5px 0; } /* outranks the :root:root spacing-token rule */
+  .chat__handoffs .chat__wait-card > .chat__wait-action .chat__wait-cancel { padding-inline: 8px; }
+  .chat__handoffs .chat__wait-card:has(> .chat__wait-action) .chat__wait-summary { gap: 8px; padding-right: 4px; }
+  .chat__handoffs .chat__wait-summary { flex-wrap: wrap; }
+  .chat__handoffs .chat__wait-text {
+    flex: 1 1 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .chat__handoffs .chat__wait-meta {
+    order: 1;
+    flex-basis: 100%;
+    margin-left: 28px;
+    white-space: normal;
+  }
+  /* The last transcript card sits closer to the status bar above the composer. */
+  .chat__list:has(.chat__recovery-actionbar) {
+    padding-bottom: calc(var(--composer-h, 80px) + var(--chat-foot-safe-bottom) + 4px);
+  }
+}
+
+/* Phone only: Auto-continue is a button like its pair; wider screens keep the quiet text choice. */
+@media (max-width: 560px) {
+  .chat__recovery-action--auto {
+    width: 100%;
+    padding-inline: 14px;
+    border-color: var(--border);
+    color: var(--text);
+  }
+  .chat__recovery-action--auto:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--text) 30%, var(--border));
+    background: var(--surface-2);
+    color: var(--text);
+  }
+}
+
+/* PR 1.6 · One clear wait story.
+   A finished wait is history, not a new event: one quiet line (what happened ·
+   what was watched · how long) instead of a bordered card per wait. */
+/* :root matches the theme's own surface rule for receipts, so a theme that
+   paints card surfaces still leaves this line quiet. */
+:root .chat__wait-history:has(> .chat__goal-history-copy) {
+  align-items: start;
+  gap: 4px;
+  padding: 2px 0;
+  border-color: transparent;
+  background-color: transparent;
+}
+.chat__wait-history > .chat__goal-history-copy {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  padding-top: 4px;
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--muted);
+  font-weight: 500;
+}
+/* The same tone as the clock beside it, in every theme. */
+.chat__wait-history--attention > .chat__goal-history-copy > .chat__goal-history-kicker {
+  color: var(--lifecycle-tone);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective {
+  font-weight: 500;
+}
+/* The dot closes the line it follows, so a wrapped line never starts with one. */
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-objective:has(+ .chat__goal-history-meta)::after {
+  content: ' ·';
+  color: var(--muted);
+}
+.chat__wait-history > .chat__goal-history-copy > .chat__goal-history-meta {
+  font-size: 12px;
+}
+
+/* A provider-limit card (.chat__text--limit, never a storage or other
+   pause) has one obvious next step: Try now is the filled action, Switch
+   provider the outlined one, auto-continue a quiet text choice on every
+   screen. */
+.chat__text--limit .chat__resume {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+}
+.chat__text--limit .chat__resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 86%, var(--bg));
+}
+.chat__text--limit .chat__recovery-action--auto,
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) {
+  width: auto;
+  margin-top: 0;
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+}
+.chat__text--limit .chat__recovery-action--auto { color: var(--muted); }
+.chat__text--limit .chat__recovery-action--auto:hover:not(:disabled) { color: var(--text); }
+
+/* Technical details starts on the same edge as the title above it: the
+   disclosure chevron follows the label instead of pushing it in. */
+.chat__recovery-details summary {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+/* The next retry of a queued card: the one time to watch, large, with the
+   auto-continue policy that acts on it at the other end of the same panel. */
+.chat__retry-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.chat__retry-next-when {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.chat__retry-next-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.chat__retry-next-time {
+  color: var(--text);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.chat__retry-next-clock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+.chat__retry-next-left {
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+/* Auto-continue is the same switch as the chat menu's "Automatically
+   continue after usage limits", its label beside it; the row is the 44px
+   hit area (the label toggles the switch too). */
+.chat__retry-auto {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+}
+/* The label fills the row, so a tap anywhere on its 44px height toggles
+   the switch; it is not focusable, so the switch stays the one tab stop. */
+.chat__retry-auto > label {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  min-height: 44px;
+  cursor: pointer;
+  font-size: 13px;
+}
+/* The time already waited, from the parked message to the next retry. */
+.chat__retry-progress {
+  flex: 1 0 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.chat__retry-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--text);
+  transform-origin: left center;
+  transition: transform 600ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat__retry-progress > span { transition: none; }
+}
+/* Try now and Switch provider share one width, the wider label's. */
+.chat__text--limit .chat__recovery-actions--pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.chat__text--limit .chat__recovery-actions--pair > * {
+  width: 100%;
+  justify-content: center;
+}
+.chat__text--queued .chat__retry-next + .chat__recovery-actionbar,
+.chat__text--queued .chat__retry-next + .chat__recovery-action-error + .chat__recovery-actionbar { margin-top: 12px; }
+
+/* A finished wait under a provider-limit card keeps the 12px the card
+   keeps from the reply above it. */
+:root .chat__text--limit + .chat__wait-history { margin-top: 0; }
+
+/* On a phone the retry panel gives back a little padding. */
+@media (max-width: 600px) {
+  :root .chat__text--limit .chat__retry-next { padding: 10px 12px; }
+  :root .chat__text--limit .chat__retry-next-time { font-size: 26px; }
+}

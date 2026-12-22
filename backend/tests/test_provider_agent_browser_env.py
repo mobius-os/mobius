@@ -196,6 +196,9 @@ def test_claude_processes_run_without_claude_code_auto_memory(tmp_path):
   )
   assert claude_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
   assert codex_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
+  # A chat keeps resuming after the owner reconnects another Claude login.
+  assert claude_env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] == "1"
+  assert codex_env["CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"] == "1"
 
 
 # agent-browser relaunches a session's browser on a blank page when a command's

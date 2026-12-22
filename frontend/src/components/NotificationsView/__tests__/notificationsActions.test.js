@@ -29,7 +29,7 @@ test('notification header keeps the irreversible-clear copy and lightweight styl
   assert.match(clearRule, /color:\s*var\(--text\)/)
 })
 
-function mountNotifications(t, onClearAll) {
+function mountNotifications(t, onClearAll, props = {}) {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   Object.defineProperty(globalThis, 'window', {
     configurable: true, value: { setInterval: () => 1, clearInterval() {} },
@@ -40,7 +40,7 @@ function mountNotifications(t, onClearAll) {
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
     else delete globalThis.window
   })
-  view = renderHook(props => NotificationsView(props), { active: true, onClearAll })
+  view = renderHook(props => NotificationsView(props), { active: true, onClearAll, ...props })
   return view
 }
 
@@ -126,6 +126,21 @@ test('hover highlights the full notification row while X hover stays local', () 
   assert.match(css, /\.notifications__dismiss:hover:not\(:disabled\)\s*\{[^}]*background:\s*var\(--surface\)/)
 })
 
+test('the dismiss button starts below the timestamp however large the text is', () => {
+  const dismissRule = css.match(/\.notifications__dismiss\s*\{([^}]*place-self[^}]*)\}/)?.[1] ?? ''
+  const titleRule = css.match(/^\.notifications__row-title\s*\{([^}]*)\}/m)?.[1] ?? ''
+  // Sized from the title line (the timestamp shares it), not a fixed pixel offset,
+  // so a browser minimum font size or larger text cannot slide it over the time.
+  assert.match(
+    dismissRule,
+    /margin-block-start:\s*calc\(var\(--row-pad-block\)\s*\+\s*1lh\s*\+\s*\d+px\)/,
+  )
+  assert.match(dismissRule, /font-size:\s*var\(--row-head-size\)/)
+  assert.match(dismissRule, /line-height:\s*inherit/)
+  assert.match(titleRule, /font-size:\s*var\(--row-head-size/)
+  assert.doesNotMatch(dismissRule, /margin-block-start:\s*\d+px/)
+})
+
 test('a ready shell update is an actionable bell notification, not a banner', () => {
   assert.match(component, /New shell ready\./)
   assert.match(component, /Reload to use the latest interface changes\./)
@@ -160,4 +175,15 @@ test('durable recovery actions restore in place and preserve their completed rec
   assert.match(component, /Expires: \{formatDateTime\(recovery\.expiresAt\)\}/)
   assert.match(center, /onRecoveryAction=\{onRecoveryAction\}/)
   assert.match(css, /\.notifications__recovery-action\s*\{[\s\S]*?min-height:\s*32px/)
+})
+
+test('a bell row about a project opens that project', t => {
+  const opened = []
+  const view = mountNotifications(t, null, {
+    onOpenTarget: target => opened.push(target),
+    sessionNotices: [{ id: 'n1', title: 'Someone joined “Garden”', target: '/shell/?project=0b1c-2d', sent_at: new Date().toISOString() }],
+  })
+  const row = findNode(view.result.current, node => node.type === 'button' && node.props.className?.includes('notifications__row'))
+  row.props.onClick({ currentTarget: {}, detail: 1 })
+  assert.deepEqual(opened, [{ view: 'project', projectId: '0b1c-2d' }])
 })

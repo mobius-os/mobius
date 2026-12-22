@@ -1,148 +1,111 @@
-/* The Automatic and Last run rows in the Updates card, and the Schedule panel
-   they open. The panel's controls use the outline look of the card's own
-   buttons, not black input boxes. */
-.auto-update__phrase { white-space: nowrap; }
-.auto-update__last--ok::before,
-.auto-update__last--warn::before {
-  content: "";
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  margin-right: 7px;
-  border-radius: 50%;
-  vertical-align: 1px;
-  background: var(--green);
-}
-.auto-update__last--warn { color: var(--text); }
-.auto-update__last--warn::before { background: var(--warning, #d29922); }
+/* One subgroup inside the shared Settings list; no inner card or extra rule. */
+/* The heading is the ordinary Settings row; the details sit in its row panel. */
+.auto-update__group { min-width: 0; }
+.auto-update__heading h3 { margin: 0; }
+.platform-updates .auto-update__open[aria-expanded="true"] { background: var(--sel-fill, var(--surface-2)); }
+/* A failed run reads red, a run waiting on you amber; the dot lives on the icon. */
+.auto-update__last--warn { color: var(--warning-text, var(--warning)); }
+.auto-update__last--bad { color: var(--danger-text, var(--danger)); }
 .auto-update__saved { border-radius: 4px; animation: auto-update-saved 1.2s ease-out; }
 @keyframes auto-update-saved {
-  from { color: var(--text); background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  from { background: var(--sel-fill, var(--surface-2)); }
   to { background: transparent; }
 }
-.platform-updates .auto-update__open { grid-column: 3; align-self: end; }
-.platform-updates .auto-update__open[aria-expanded="true"] { background: var(--surface-2); }
+.auto-update__load-error { display: grid; justify-items: start; gap: var(--m-space-2, 8px); }
 
-/* The Schedule panel floats over the page, so opening it never moves
-   anything. On a wide screen it is centred inside the Updates card, which dims
-   behind it; on a phone it is a sheet at the bottom edge. */
+/* The owning native popover supplies top-layer, focus, Escape and light dismiss.
+   The heading and form scroll together when the visual viewport is short. */
+.platform-updates { position: relative; anchor-name: --updates-card; }
 .auto-update__panel {
+  --auto-update-control: var(--updates-control, var(--m-touch-min, 44px));
   box-sizing: border-box;
-  padding: 14px;
+  max-height: min(calc(100dvh - var(--m-space-6, 24px) - env(safe-area-inset-top, 0px)), calc(var(--auto-update-viewport, 100dvh) - var(--m-space-6, 24px) - env(safe-area-inset-top, 0px)));
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--m-space-4, 16px);
+  padding: var(--m-space-4, 16px);
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: var(--m-text-row, 13px);
+  line-height: var(--m-leading-row, 20px);
 }
-.platform-updates { position: relative; anchor-name: --updates-card; }
-.auto-update__dim { position: absolute; inset: 0; border-radius: inherit; background: rgb(0 0 0 / 0.5); pointer-events: none; }
+.auto-update__panel::backdrop { background: color-mix(in srgb, var(--bg) 60%, transparent); }
+.auto-update__handle { width: 100%; min-height: var(--auto-update-control); padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; touch-action: none; }
+.auto-update__handle span { display: block; width: var(--m-space-8, 32px); height: var(--m-space-1, 4px); margin: auto; border-radius: var(--m-radius-pill, 999px); background: currentColor; }
 @media (min-width: 521px) {
-  .auto-update__panel {
-    width: 380px;
-    max-width: calc(100vw - 16px);
-    border-radius: 11px;
-    box-shadow: 0 12px 32px rgb(0 0 0 / 0.55);
-  }
-  /* Without anchor positioning the browser centres it on the screen instead. */
+  .auto-update__handle { display: none; }
+  .auto-update__panel { width: 400px; max-width: calc(100vw - var(--m-space-6, 24px)); border-radius: var(--m-radius-card, 12px); }
   @supports (position-area: center) {
     .auto-update__panel { inset: auto; margin: 0; position-anchor: --updates-card; position-area: center; }
   }
 }
 @media (max-width: 520px) {
-  .auto-update__dim { display: none; }
   .auto-update__panel {
     inset: auto 0 0 0;
+    bottom: var(--auto-update-keyboard-inset, 0px);
     width: auto;
     max-width: none;
     margin: 0;
-    padding: 14px 16px max(22px, env(safe-area-inset-bottom));
+    padding: 0 max(var(--m-space-4, 16px), env(safe-area-inset-right, 0px)) max(var(--m-space-6, 24px), env(safe-area-inset-bottom, 0px)) max(var(--m-space-4, 16px), env(safe-area-inset-left, 0px));
     border-width: 1px 0 0;
-    border-radius: 16px 16px 0 0;
-    box-shadow: 0 -12px 32px rgb(0 0 0 / 0.5);
+    border-radius: var(--m-radius-sheet, 16px) var(--m-radius-sheet, 16px) 0 0;
   }
-  .auto-update__panel::backdrop { background: rgb(0 0 0 / 0.55); }
-  .auto-update__panel .settings-switch-row { min-height: 44px; }
+  .auto-update__panel::backdrop { background: color-mix(in srgb, var(--bg) 60%, transparent); }
 }
 @media (max-width: 520px) and (prefers-reduced-motion: no-preference) {
   .auto-update__panel { transition: translate 0.2s ease-out, overlay 0.2s allow-discrete, display 0.2s allow-discrete; }
   .auto-update__panel:not(:popover-open) { translate: 0 100%; }
   @starting-style { .auto-update__panel:popover-open { translate: 0 100%; } }
 }
-.auto-update__form,
-.auto-update__fields { display: grid; gap: 12px; min-width: 0; }
-.auto-update__fields { margin: 0; padding: 0; border: 0; }
-.auto-update__fields:disabled { opacity: 0.45; }
-.auto-update__hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.auto-update__error { margin: 10px 0 0; color: var(--danger-text, var(--danger)); font-size: 12.5px; }
+.auto-update__panel-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--m-space-3, 12px); margin-bottom: var(--m-space-4, 16px); }
+.auto-update__panel-heading h2 { margin: 0; font-size: var(--m-text-sheet-title, 18px); line-height: var(--m-leading-sheet-title, 24px); font-weight: var(--m-weight-semibold, 600); }
+.auto-update__panel .auto-update__close { display: grid; place-items: center; width: 44px; height: 44px; margin: -10px -10px -10px 0; padding: 0;
+  border: 0; border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; }
+.auto-update__panel .auto-update__close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) { .auto-update__panel .auto-update__close:hover { background: var(--surface-2); color: var(--text); } }
+.auto-update__form { display: grid; gap: var(--m-space-4, 16px); min-width: 0; }
+.auto-update__panel .auto-update__enable { min-height: var(--auto-update-control); margin: 0; padding: 0; }
+.auto-update__fields { display: grid; gap: var(--m-space-2, 8px); min-width: 0; margin: 0; padding: 0; border: 0; }
+.auto-update__fields legend { margin-bottom: var(--m-space-2, 8px); padding: 0; color: var(--text); font-size: var(--m-text-row, 13px); font-weight: var(--m-weight-medium, 500); }
+/* Fade the visible controls, not the fieldset, so a theme's own disabled
+   dimming on inputs never compounds. */
+.auto-update__fields:disabled :is(.auto-update__segments, .auto-update__days, .auto-update__day, .auto-update__time) { opacity: var(--m-disabled-opacity, 0.6); }
+.auto-update__fields:disabled label { cursor: not-allowed; }
+.auto-update__hint { margin: 0; color: var(--muted); font-size: var(--m-text-secondary, 12px); line-height: var(--m-leading-secondary, 16px); overflow-wrap: anywhere; }
+.auto-update__summary { margin: 0; padding: var(--m-space-3, 12px); border-radius: var(--m-radius-control, 8px); background: var(--surface-2); color: var(--text); overflow-wrap: anywhere; }
+.auto-update__error { margin: 0; color: var(--danger-text, var(--danger)); font-size: var(--m-text-row, 13px); overflow-wrap: anywhere; }
+.auto-update__footer { display: flex; }
+.auto-update__panel .auto-update__save { width: 100%; min-height: var(--auto-update-control); margin: 0; }
 
-/* Controls share one height: the small Settings button. */
-.auto-update__panel { --auto-update-control: 32px; }
-@media (max-width: 520px) { .auto-update__panel { --auto-update-control: 44px; } }
-
-/* How often: an outline track; the chosen one is lifted like the light/dark toggle. */
-.auto-update__segments { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; }
+/* Native radios retain keyboard behavior, with neutral selected roles. */
+.auto-update__segments { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--m-space-1, 4px); padding: var(--m-space-1, 4px); border: 1px solid var(--border); border-radius: var(--m-radius-control, 8px); }
 .auto-update__segments label,
-.auto-update__days label { position: relative; display: grid; place-items: center; color: var(--muted); font-size: 12.5px; white-space: nowrap; cursor: pointer; }
-.auto-update__segments label { flex: 1; min-height: calc(var(--auto-update-control) - 6px); padding: 0 10px; border-radius: 6px; }
-.auto-update__segments input,
-.auto-update__days input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
-.auto-update__segments label:has(input:checked) { background: var(--surface-2); color: var(--text); }
+.auto-update__days label { position: relative; display: grid; place-items: center; min-width: 0; min-height: var(--auto-update-control); border-radius: var(--m-radius-chip, 6px); color: var(--muted); font-size: var(--m-text-row, 13px); cursor: pointer; }
+/* Specific enough to beat theme-wide radio looks and disabled dimming. */
+.auto-update__panel .auto-update__segments input[type="radio"],
+.auto-update__panel .auto-update__days input[type="radio"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; border: 0; background: none; opacity: 0; cursor: pointer; }
+/* Frequency lifts like the Appearance toggle; the chosen day takes the accent
+   tint used for chosen chips. Both change fill and text, plus the day's edge. */
+.auto-update__segments label:has(input:checked) { background: var(--sel-fill, var(--surface-2)); color: var(--text); font-weight: var(--m-weight-medium, 500); }
+.auto-update__days label:has(input:checked) { border-color: var(--accent); background: var(--m-info-subtle, color-mix(in srgb, var(--accent) 14%, transparent)); color: var(--text); font-weight: var(--m-weight-medium, 500); }
+.auto-update__segments label:has(input:enabled):active,
+.auto-update__days label:has(input:enabled):active { background: var(--m-surface-pressed, var(--surface-2)); }
 .auto-update__segments label:has(input:focus-visible),
-.auto-update__days label:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-/* One centred line under How often, for every frequency. */
-.auto-update__when { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--auto-update-control); }
-.auto-update__word { color: var(--muted); font-size: 12.5px; }
-
-/* Weekday: outline chips; the chosen day takes the accent tint, like the credit amounts. */
-.auto-update__days { display: flex; gap: 4px; }
-.auto-update__days label { width: 30px; height: var(--auto-update-control); border: 1px solid var(--border); border-radius: 7px; font-size: 12px; }
-.auto-update__days label:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--text); }
-@media (max-width: 520px) { .auto-update__days { gap: 3px; } }
-
-/* Day of the month: as wide as its text, the arrow 10px from the edge and centred. */
-.auto-update__day {
-  appearance: none;
-  box-sizing: border-box;
-  min-height: var(--auto-update-control);
-  padding: 0 26px 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%23a8a8a8' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 10px center / 10px 10px;
-  color: var(--text);
-  font: inherit;
-  font-size: 12.5px;
-  field-sizing: content;
-  cursor: pointer;
-}
-.auto-update__day option { background: var(--surface); color: var(--text); }
-@supports not (field-sizing: content) { .auto-update__day { width: 5.4em; } }
-
-/* Time: a compact pill like Apple's compact picker. It stays a time field, so
-   typing, the keyboard and screen readers work; a tap opens the system picker. */
-.auto-update__time {
-  appearance: none;
-  box-sizing: border-box;
-  min-height: var(--auto-update-control);
-  padding: 0 9px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: var(--surface-2);
-  color: var(--text);
-  font: inherit;
-  font-size: 12.5px;
-  font-variant-numeric: tabular-nums;
-  field-sizing: content;
-  cursor: pointer;
-}
-.auto-update__time::-webkit-calendar-picker-indicator { display: none; }
-@supports not (field-sizing: content) { .auto-update__time { width: 6.4em; } }
-@media (hover: hover) and (pointer: fine) {
-  .auto-update__day:hover { background-color: var(--surface-2); }
-  .auto-update__time:hover { border-color: var(--border); }
-  .auto-update__segments label:hover,
-  .auto-update__days label:hover { color: var(--text); }
-}
+.auto-update__days label:has(input:focus-visible),
+.auto-update__handle:focus-visible,
 .auto-update__day:focus-visible,
 .auto-update__time:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.auto-update__days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--m-space-1, 4px); }
+.auto-update__days label { border: 1px solid var(--border); font-size: var(--m-text-secondary, 12px); }
+.auto-update__day,
+.auto-update__time { box-sizing: border-box; min-width: 0; width: 100%; min-height: var(--auto-update-control); padding: var(--m-space-2, 8px) var(--m-space-3, 12px); border: 1px solid var(--border); border-radius: var(--m-radius-control, 8px); background: var(--surface); color: var(--text); font: inherit; font-variant-numeric: tabular-nums; }
+.auto-update__day option { background: var(--surface); color: var(--text); }
+@media (hover: hover) and (pointer: fine) {
+  .auto-update__segments label:has(input:enabled):hover,
+  .auto-update__days label:has(input:enabled):hover { color: var(--text); }
+}
 @media (prefers-reduced-motion: reduce) { .auto-update__saved { animation: none; } }
+
+/* Phone fields use 16 px text so iOS never zooms on focus. */
+@media (max-width: 520px) { .auto-update__day, .auto-update__time { font-size: 16px; } }

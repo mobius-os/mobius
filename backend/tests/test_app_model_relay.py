@@ -989,7 +989,9 @@ def test_app_run_durable_and_terminal_cost_are_both_unknown(
   chat_id = client.post("/api/chats", json={"title": "cost"}, headers=auth).json()["id"]
   row = db.get(models.Chat, chat_id)
   row.provider = provider_id
-  row.agent_settings_json = {"model": "example/flash"}
+  row.agent_settings_json = providers.snapshot_chat_agent_settings(
+    get_settings().data_dir, provider_id, model="example/flash",
+  )
   db.commit()
   usage = {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15}
   reached = []
@@ -1190,7 +1192,7 @@ def test_responses_sdk_child_scrubs_inherited_credentials_but_preserves_control_
   assert captured["MOBIUS_RUN_TOKEN"] == "synthetic-run"
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal", "xhigh", "ultra"])
+@pytest.mark.parametrize("effort", ["none", "minimal", "xhigh", "ultra", "persistent"])
 def test_messages_effort_protocol_rejects_responses_only_values(effort):
   manifest = _manifest(models=[{
     "id": "example/flash", "label": "Flash", "effort_levels": [effort],
@@ -1203,7 +1205,9 @@ def test_messages_effort_protocol_rejects_responses_only_values(effort):
 def test_responses_effort_protocol_preserves_its_complete_vocabulary(transport):
   manifest = _manifest(models=[{
     "id": "example/flash", "label": "Flash",
-    "effort_levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+    "effort_levels": [
+      "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
+    ],
   }])
   declaration = manifest["model_provider"]
   declaration.pop("protocol")
@@ -1281,7 +1285,7 @@ async def test_messages_declared_effort_survives_switch_turn_helper_and_compacti
     )
   assert len(commands) == 2
   for command in commands:
-    assert command[command.index("--effort") + 1] == effort
+    assert f"--effort={effort}" in command
 
   hosted_efforts = []
 

@@ -46,9 +46,10 @@ testing, activation and contribution steps. Put those steps and their
 completion conditions in the checklist; keep the full requested outcome.
 
 Successful completion is a signal, `complete: true`, not another summary to
-write. Verify first; keep useful evidence in task results or the chat note
-rather than repeating it at completion. Write that chat-note block in your
-text **before** calling `update_goal(complete: true)`: completing can end the
+write. Verify first; keep useful evidence in task results or the chat note,
+and the current state in the chat summary, rather than repeating it at
+completion. Write any chat-note block in your text **before** calling
+`update_goal(complete: true)`: completing can end the
 run's claim to be the live turn, and a block written afterwards may be
 refused as stale. Communicate the outcome
 once in your normal visible reply, including consequential limitations or

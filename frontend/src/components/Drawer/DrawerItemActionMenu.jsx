@@ -13,6 +13,7 @@ import { Pin, PinFilled } from '@openai/apps-sdk-ui/components/Icon'
 import { placeContextMenu } from '../../lib/contextMenuGeometry.js'
 import useContextMenuOutsideDismiss from '../../hooks/useContextMenuOutsideDismiss.js'
 import { captureLayoutSpace, clientPointToLayout } from '../../lib/layoutSpace.js'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 function focusableMenuItems(menu) {
   return [...(menu?.querySelectorAll('[role="menuitem"]:not([disabled])') || [])]
@@ -48,6 +49,8 @@ export default function DrawerItemActionMenu({
   // Replaces the recovery note where a deletion is final (a member's chat).
   deleteNote,
 }) {
+  // Window-scoped by design (PaneHost.jsx): a menu placed at its row's on-screen position, from the drawer or Apps.
+  const windowHost = useOverlayHost('window').host
   const menuRef = useRef(null)
   const wasOpenRef = useRef(false)
   const restoreOnCloseRef = useRef(true)
@@ -408,5 +411,5 @@ export default function DrawerItemActionMenu({
     </div>
   )
 
-  return createPortal(layer, document.body)
+  return createPortal(layer, windowHost)
 }

@@ -148,8 +148,8 @@ test('a held queue turns the idle primary action into one empty Send of the queu
   )
   assert.match(
     chatView,
-    /pendingQueue\.pendingMessagesRef\.current\.length > 0\s*&& !handlingStopRef\.current/,
-    'the stream-end refetch waits while Stop promotes the partial',
+    /!handlingStopRef\.current\s*&& \(endingGoal \|\| pendingQueue\.pendingMessagesRef\.current\.length > 0\)/,
+    'the stream-end refetch (queue and Goal alike) waits while Stop promotes the partial',
   )
   assert.match(
     chatView,

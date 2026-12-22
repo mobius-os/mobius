@@ -8,10 +8,12 @@ import shlex
 import subprocess
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 
+from app import cron_activation
 from app.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -57,7 +59,7 @@ def cron_mutation_blocked_in_test_runtime() -> bool:
 # trusts these files, so they stay outside the app's data tree
 # (/data/apps/<id>), which its storage token, its Edit-role agents and Clear
 # data all reach.
-SCHEDULES_DIRNAME = "app-schedules"
+SCHEDULES_DIRNAME = cron_activation.SCHEDULES_DIRNAME
 
 
 def schedule_state_dir(app_id: int) -> Path:
@@ -77,7 +79,8 @@ class ScheduleChoice:
   default the platform registered from the app's manifest. ``cron`` is the
   chosen cadence, zone-local when ``timezone`` is set. ``manifest_default`` is
   the manifest default in force when the choice was recorded; it tells a later
-  update whether the app has changed its schedule contract since.
+  update whether the app has changed its schedule contract since. Pausing
+  suppresses the live entry without changing the saved cadence or its source.
   """
 
   source: str
@@ -85,6 +88,7 @@ class ScheduleChoice:
   job: str
   timezone: str | None = None
   manifest_default: str | None = None
+  paused: bool = False
 
 
 def record_schedule_choice(app_id: int, choice: ScheduleChoice) -> None:
@@ -123,7 +127,9 @@ def schedule_choice_rollback(app_id: int):
   a failed snapshot must refuse the save before either durable file changes.
   """
   snapshots = []
-  for name in (_SCHEDULE_CHOICE_FILE, "init-cron.sh"):
+  for name in (
+    _SCHEDULE_CHOICE_FILE, "init-cron.sh", cron_activation.ACTIVATION_FILE,
+  ):
     path = schedule_state_dir(app_id) / name
     try:
       try:
@@ -161,6 +167,7 @@ def read_schedule_choice(app_id: int) -> ScheduleChoice | None:
       job=str(raw["job"]),
       timezone=raw.get("timezone") or None,
       manifest_default=raw.get("manifest_default") or None,
+      paused=raw.get("paused") is True,
     )
   except (OSError, ValueError, TypeError, KeyError):
     return None
@@ -277,11 +284,52 @@ def register_cron(
       f"Cron registration failed: {result.stderr.strip()[:400]}",
     )
   if app_id is not None:
-    _install_declared_entry(schedule_state_dir(app_id) / "init-cron.sh")
+    state_dir = schedule_state_dir(app_id)
+    record = state_dir / cron_activation.ACTIVATION_FILE
+    # Written before the live entry replaces the old one, so a failure here
+    # leaves the previous schedule running. A failure of the live write undoes
+    # it: a schedule that never went live was never active, and a retry later
+    # must not claim an occurrence from before it did.
+    # The record is this app's own state: when it cannot be read or written,
+    # only this schedule is rejected (reconciliation disables its entry) and
+    # the other apps' cron carries on. A paused schedule is not active: its
+    # record is cleared, so resuming starts a new interval and never catches
+    # up an occurrence that fell inside the pause.
+    choice = read_schedule_choice(app_id)
+    paused = choice is not None and choice.paused
+    try:
+      before = record.read_bytes()
+      mode = record.stat().st_mode & 0o7777
+    except FileNotFoundError:
+      before, mode = None, None
+    except OSError as exc:
+      raise CronDeclarationError(
+        500, f"Could not read this schedule's activation record: {exc}",
+      ) from exc
+    try:
+      try:
+        if timezone is None or paused:
+          cron_activation.clear_activation(state_dir)
+        else:
+          cron_activation.ensure_activation(
+            state_dir, job_path.name, timezone, zone_cron,
+            datetime.now(dt_timezone.utc),
+          )
+      except OSError as exc:
+        raise CronDeclarationError(
+          500, f"Could not write this schedule's activation record: {exc}",
+        ) from exc
+      _install_declared_entry(state_dir / "init-cron.sh", paused=paused)
+    except BaseException:
+      try:
+        _restore_schedule_file(record, before, mode)
+      except OSError:
+        log.exception("Could not undo the schedule activation for app %s", app_id)
+      raise
 
 
-def _install_declared_entry(init_path: Path) -> None:
-  """Make the just-written declaration the app's one live crontab entry."""
+def _install_declared_entry(init_path: Path, *, paused: bool = False) -> None:
+  """Materialize the durable declaration, or keep it out of the live crontab."""
   try:
     match = _DECLARED_ENTRY.search(init_path.read_text())
   except OSError:
@@ -297,7 +345,8 @@ def _install_declared_entry(init_path: Path) -> None:
       500, "Cron registration could not read the live crontab; "
       "the declaration is kept for the next reconciliation.",
     )
-  if not write_crontab(replace_managed_schedule(current, entry)):
+  updated = replace_managed_schedule(current, entry, paused=paused)
+  if updated != current and not write_crontab(updated):
     raise CronInfrastructureError(
       500, "Cron registration could not write the live crontab; "
       "the declaration is kept for the next reconciliation.",
@@ -454,8 +503,8 @@ def crontab_command_path(line: str) -> str:
   return tokens[0] if tokens else ""
 
 
-def replace_managed_schedule(current: str, entry: str) -> str:
-  """Return ``current`` with ``entry`` as its app's only managed schedule.
+def replace_managed_schedule(current: str, entry: str, *, paused: bool = False) -> str:
+  """Make ``entry`` the only managed schedule for its app, or omit it if paused.
 
   A line is replaced when it runs the same job, or when it is a supervised
   line for the same app whose job has a different name (the app changed its
@@ -482,7 +531,9 @@ def replace_managed_schedule(current: str, entry: str) -> str:
     ):
       continue
     kept.append(line)
-  return "\n".join([*kept, entry]) + "\n"
+  if not paused:
+    kept.append(entry)
+  return "\n".join(kept) + "\n" if kept else ""
 
 
 def crontab_without_app(current: str, source_dir: Path) -> str | None:

@@ -45,21 +45,19 @@ function mount(requests, { answer = () => ({ status: 'started' }), press = () =>
   }
   const presses = []
   const rescued = []
-  const held = []
-  const confirms = { count: 0 }
+  const draws = []
   const props = {
-    chatId: 'panel-chat', requests, requestsVersion: 1, phase: { kind: 'idle' },
+    chatId: 'panel-chat', requests,
     onSubmitAnswers: async body => { sent.push(structuredClone(body)); return answer(body) },
     onPressRestart: async entry => { presses.push(entry.id); return press(entry) },
     onRescue: rescue => rescued.push({ ...rescue, files: rescue.files.map(file => file.name) }),
-    onHeldAnswers: cids => held.push(cids),
-    onConfirmClosed: () => { confirms.count += 1 },
+    onDrawsChange: value => draws.push(value),
     attachControl,
     attachRef,
   }
   const panel = renderHook(OwnerRequestsPanel, props)
   return {
-    panel, sent, presses, rescued, held, confirms, picks, attachRef,
+    panel, sent, presses, rescued, draws, picks, attachRef,
     tree: () => panel.result.current,
     show: next => { Object.assign(props, next); panel.rerender(props) },
   }
@@ -80,9 +78,10 @@ test('answering some leaves the rest answerable on the same panel, again and aga
     assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1, text: 'Casual' }])
     assert.deepEqual(view.sent[0].attachments, [])
     assert.ok(view.sent[0].cid)
-    // The server's list no longer holds the answered request.
+    // The server's list no longer holds the answered request: its record,
+    // committed with the response, stands where it was; the block draws the rest.
     view.show({ requests: [regions, publish] })
-    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent', 'the answer stays where it was')
+    assert.equal(entryNode(view, 'r-tone'), undefined, 'the block never draws it beside its record')
     click(option(view.tree(), 'US'))
     assert.equal(submit(view.tree()).props.children, 'Submit 1 of 2 answers')
     click(submit(view.tree()))
@@ -96,28 +95,28 @@ test('answering some leaves the rest answerable on the same panel, again and aga
     await tick()
     assert.equal(view.sent.length, 3)
     view.show({ requests: [] })
-    assert.equal(submit(view.tree()).props.children, 'Submitted', 'the Submit slot stays where it was')
-    assert.equal(byClass(view.tree(), 'qcard__q').length, 3)
+    assert.equal(view.tree(), null, 'every answer is its record now; the block draws nothing')
+    assert.equal(view.draws.at(-1), false)
   } finally { view.panel.unmount() }
 })
 
-test('a typed reply stays in its box, read-only, after it was sent, and leaves when its turn ends', async () => {
-  const view = mount([tone, regions])
+test('a typed reply stays in its box, read-only, while it is sent, and leaves the block once accepted', async () => {
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([tone, regions], { answer: () => ack })
   try {
     type(view, 'How formal?', 'Casual, but precise')
     click(submit(view.tree()))
     const sending = editor(view.tree(), 'How formal?')
     assert.equal(sending.props.answered, true, 'read-only while it is sent')
     assert.equal(sending.props.value, 'Casual, but precise')
-    await tick()
+    assert.equal(submit(view.tree()).props.children, 'Submitting…')
+    // The response's projection and its record land in one commit: the
+    // block stops drawing the answer there, whatever the turn does.
     view.show({ requests: [regions] })
-    const sent = editor(view.tree(), 'How formal?')
-    assert.equal(sent.props.answered, true)
-    assert.equal(sent.props.value, 'Casual, but precise')
-    view.show({ phase: { kind: 'running' } })
-    assert.ok(entryNode(view, 'r-tone'), 'kept while the turn the answer started runs')
-    view.show({ phase: { kind: 'idle' } })
-    assert.equal(entryNode(view, 'r-tone'), undefined, 'then the history row alone shows it')
+    release({ status: 'started' })
+    await tick()
+    assert.equal(entryNode(view, 'r-tone'), undefined, 'the record alone shows it')
     assert.ok(entryNode(view, 'r-regions'))
   } finally { view.panel.unmount() }
 })
@@ -229,7 +228,8 @@ test('Restart now picked beside a typed reply presses the restart alone; the rep
 
 test('a refusal as changed keeps every draft and says Updated', async () => {
   const refused = Object.assign(new Error('changed'), { status: 409, code: 'request_changed', detail: { code: 'request_changed', request_ids: ['r-publish'] } })
-  const view = mount([tone, publish], { answer: () => { throw refused } })
+  let refuse = true
+  const view = mount([tone, publish], { answer: () => { if (refuse) throw refused; return { status: 'started' } } })
   try {
     type(view, 'How formal?', 'Casual')
     click(option(view.tree(), 'Publish'))
@@ -247,6 +247,64 @@ test('a refusal as changed keeps every draft and says Updated', async () => {
     view.show({ requests: [tone, { ...publish, revision: 2, prompt: 'Publish the notes today?' }] })
     assert.match(text(entryNode(view, 'r-publish')), /Updated/)
     assert.equal(option(view.tree(), 'Publish').props['aria-checked'], false, 'a pick for the old wording is not an answer now')
+    // No dead end: picked again, it is sent at the new wording's revision.
+    refuse = false
+    click(option(view.tree(), 'Publish'))
+    click(submit(view.tree()))
+    await tick(); await tick()
+    const item = view.sent.at(-1).answers.find(answer => answer.request_id === 'r-publish')
+    assert.equal(item.revision, 2)
+  } finally { view.panel.unmount() }
+})
+
+test('a pressed Restart now still draws after the server stops listing it, so the reply footer stays below it', async () => {
+  const view = mount([restart])
+  try {
+    assert.equal(view.draws.at(-1), true)
+    pressRestart(view)
+    await tick()
+    // A press settles the request on the server; only this block still shows it.
+    view.show({ requests: [] })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
+    assert.equal(view.draws.at(-1), true, 'the held press is still drawn')
+  } finally { view.panel.unmount() }
+  assert.equal(view.draws.at(-1), false, 'an unmounted block draws nothing')
+})
+
+test('a pressed Restart now keeps the foot, reading Submitted, as its record does', async () => {
+  const view = mount([restart])
+  try {
+    pressRestart(view)
+    assert.equal(submit(view.tree())?.props.children, 'Submitted', 'pressing keeps the foot, as Submit does')
+    await tick()
+    for (const requests of [[restart], []]) {
+      view.show({ requests })
+      const foot = submit(view.tree())
+      assert.equal(foot?.props.children, 'Submitted', 'the foot stays while the restart waits')
+      assert.equal(foot.props.disabled, true)
+    }
+  } finally { view.panel.unmount() }
+})
+
+// Pressed beside a secure input, the press is the only thing sent: the foot
+// reads Submitted alone, never beside a "Not now" with nothing to answer.
+test('a Restart now pressed beside a secret leaves a foot that reads Submitted alone', async () => {
+  const view = mount([restart, secret])
+  view.show({ onMute: async () => ({}) })
+  try {
+    pressRestart(view)
+    await tick()
+    view.show({ requests: [secret] })
+    assert.equal(submit(view.tree())?.props.children, 'Submitted')
+    assert.equal(byClass(view.tree(), 'owner-requests__mute').length, 0, 'no Not now: nothing answerable remains')
+  } finally { view.panel.unmount() }
+})
+
+test('a block with nothing to draw says so', () => {
+  const view = mount([])
+  try {
+    assert.equal(view.tree(), null)
+    assert.equal(view.draws.at(-1), false)
   } finally { view.panel.unmount() }
 })
 
@@ -356,9 +414,11 @@ function uploadServer() {
 const filesOf = (view, id) => elements(entryNode(view, id))
   .find(node => node.props?.className === 'qcard__answer-files')?.props.children
 
-test('a file attached to one answer travels with it, tagged by its request, and stays shown there', async () => {
+test('a file attached to one answer travels with it, tagged by its request, and stays shown there while sent', async () => {
   const server = uploadServer()
-  const view = mount([tone, publish, restart])
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([tone, publish, restart], { answer: () => ack })
   try {
     assert.equal(byClass(entryNode(view, 'r-restart'), 'qcard__attach').length, 0, 'a restart takes no files')
     editor(view.tree(), 'How formal?').props.onPasteFiles([new File(['abc'], 'brief.pdf', { type: 'application/pdf' })])
@@ -372,8 +432,8 @@ test('a file attached to one answer travels with it, tagged by its request, and 
     await tick(); await tick()
     assert.deepEqual(view.sent[0].answers, [{ request_id: 'r-tone', revision: 1 }])
     assert.deepEqual(view.sent[0].attachments, [{ name: 'brief.pdf', size: 3, mime_type: 'application/pdf', request_id: 'r-tone' }])
-    view.show({ requests: [publish, restart] })
-    // In place and read-only: the chip became the sent attachment.
+    // In place and read-only while it is sent: the chip became the sent
+    // attachment, as the record that replaces it draws it.
     const shown = filesOf(view, 'r-tone')
     assert.deepEqual(shown.props.files.map(file => file.name), ['brief.pdf'])
     assert.equal(shown.props.readOnly, true, 'the same card it was attached as, without its remove, so nothing moves')
@@ -384,6 +444,11 @@ test('a file attached to one answer travels with it, tagged by its request, and 
     assert.equal(inert.tabIndex, undefined, 'and is not a stop for the keyboard, as a disabled button')
     assert.ok(!inert.className.includes('qcard__attach--spent'), 'beside a sent file it is still drawn')
     assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'no other answer holds it')
+    view.show({ requests: [publish, restart] })
+    release({ status: 'started' })
+    await tick()
+    assert.equal(entryNode(view, 'r-tone'), undefined, 'accepted, its record shows it')
+    assert.deepEqual(filesOf(view, 'r-publish').props.files, [], 'and the file went with it')
   } finally { view.panel.unmount(); server.restore() }
 })
 
@@ -402,15 +467,18 @@ test('attached files survive the panel going away and coming back', async () => 
 })
 
 test('an entry answered by a pick alone keeps its reply box, read-only, so nothing below moves', async () => {
-  const view = mount([regions, restart])
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([regions, restart], { answer: () => ack })
   try {
     click(option(view.tree(), 'US'))
     click(submit(view.tree()))
-    await tick()
-    view.show({ requests: [restart] })
     const box = editor(view.tree(), 'Which regions?')
     assert.ok(box, 'the box stays')
     assert.equal(box.props.answered, true)
+    view.show({ requests: [restart] })
+    release({ status: 'started' })
+    await tick()
     pressRestart(view)
     await tick()
     view.show({ requests: [] })
@@ -440,23 +508,10 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     assert.equal(filesOf(view, 'r-tone').props.files.length, 20)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
     assert.deepEqual(view.rescued, [])
-    // One late or racing list without it (or an unflagged empty list): the
-    // entry stays, still editable, and the chat confirms with one read.
+    // The list is the server's versioned projection (the chat never applies
+    // an older one): a list without it closes it, and the typed draft and
+    // files move to the message box.
     view.show({ requests: [regions] })
-    assert.deepEqual(view.rescued, [])
-    assert.equal(view.confirms.count, 1)
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'still shown where it was')
-    view.show({ requests: [tone, regions] })
-    assert.deepEqual(view.rescued, [])
-    view.show({ requests: [] })
-    view.show({ requests: [], hidden: true })
-    view.show({ requests: [tone, regions], hidden: false })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    // A newer authoritative projection, not a second possibly stale list,
-    // confirms closure; the typed draft and files move to the message box.
-    view.show({ requests: [regions], requestsVersion: 2 })
-    assert.deepEqual(view.rescued, [])
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: Array.from({ length: 20 }, (_, i) => `page-${i}.pdf`), focus: false }])
     assert.equal(entryNode(view, 'r-tone'), undefined)
     // Moved, not dropped: no upload is deleted, and new files fit.
@@ -467,18 +522,13 @@ test('a hidden request keeps its draft and files; one closed elsewhere moves wha
     await tick(); await tick()
     assert.deepEqual(filesOf(view, 'r-tone').props.files.map(file => file.name), ['map.pdf'])
     assert.deepEqual(deleted, [], 'the server discards unsent uploads itself')
-    // A pick alone survives a late or racing list without its request,
-    // and an unflagged empty list before a hidden one. Only a newer
-    // authoritative confirmation drops it; only text or files are rescued.
+    // A pick alone survives a barring card hiding the list; closed, it is
+    // dropped: only text or files are rescued.
     const count = view.rescued.length
-    view.show({ requests: [tone] })
-    view.show({ requests: [tone, regions] })
     view.show({ requests: [], hidden: true })
     view.show({ requests: [tone, regions], hidden: false })
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
     view.show({ requests: [tone] })
-    view.show({ requests: [tone, { ...tone, id: 'r-other', key: 'other', prompt: 'Other?' }], requestsVersion: 3 })
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: ['r-tone', 'r-other'] } })
     view.show({ requests: [tone, regions] })
     assert.equal(option(view.tree(), 'US').props['aria-checked'], false)
     assert.equal(view.rescued.length, count, 'a pick is not typed text')
@@ -496,7 +546,8 @@ test('returning to a chat rescues closed restored text and completed files befor
   }))
   const view = mount([regions])
   try {
-    view.show({ projectionSerial: 1 }) // first authoritative projection after reload/chat return
+    assert.deepEqual(view.rescued, [], 'nothing moves on restored data alone')
+    view.show({ authoritative: true }) // first server projection after reload/chat return
     assert.deepEqual(view.rescued, [{ text: 'Never lose this', files: ['brief.pdf'], focus: false }])
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true, 'the still-open request keeps its pick')
     const saved = JSON.parse(localStorage.getItem('qa-draft:panel-chat:owner-requests'))
@@ -594,24 +645,30 @@ test('the panel is a keyed row of entries the scroll controller can hold by key'
 const entryTree = node => text(node).replace(/"data-scroll-anchor-key":"[^"]*",/, '')
 const asked = request => Object.fromEntries(Object.entries(request).filter(([name]) => ['id', 'kind', 'prompt', 'context', 'options', 'multiple'].includes(name)))
 
-test('an answered entry looks the same sent in the block and in the record it leaves', async () => {
-  const view = mount([tone, regions, publish])
+// The record replaces the entries being sent, in the commit that accepts
+// them, at the same size: only the paint changes (they grey, an unused
+// paperclip is no longer drawn), never a box.
+const paintless = node => entryTree(node)
+  .replace(/"data-state":"(sending|sent)"/g, '"data-state":"sent"')
+  .replace(/ qcard__attach--spent/g, '').replace(/,"aria-hidden":true/g, '')
+  .replace(/"aria-disabled":"true",?/g, '').replace(/"(onClick|onPointerDown|onKeyDown|htmlFor|role|tabIndex)":[^,}]*,?/g, '')
+
+test('an answered entry looks the same being sent in the block and in the record that replaces it', async () => {
+  const view = mount([tone, regions, publish], { answer: () => new Promise(() => {}) })
   try {
     type(view, 'How formal?', 'Casual')
     click(option(view.tree(), 'US'))
     type(view, 'Which regions?', 'and APAC')
     click(submit(view.tree()))
-    await tick()
-    view.show({ requests: [publish], phase: { kind: 'running' } })
     const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
       { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], text: 'and APAC', asked: asked(regions) },
-    ], unanswered: [asked(publish)] })
+    ] })
     try {
       const inRecord = id => elements(record.result.current).find(node => node.props?.['data-request-id'] === id)
       for (const id of ['r-tone', 'r-regions']) {
-        assert.equal(entryNode(view, id).props['data-state'], 'sent')
-        assert.equal(entryTree(inRecord(id)), entryTree(entryNode(view, id)), `${id} keeps its layout`)
+        assert.equal(entryNode(view, id).props['data-state'], 'sending')
+        assert.equal(paintless(inRecord(id)), paintless(entryNode(view, id)), `${id} keeps its layout`)
       }
       // The unanswered question is traced once at its original asking reply,
       // not repeated inside this answer record.
@@ -621,17 +678,15 @@ test('an answered entry looks the same sent in the block and in the record it le
   } finally { view.panel.unmount() }
 })
 
-// "I answer, it grays out but stays the same as is": once every entry is
-// sent the block and the record it leaves at the turn's end are the same
+// "I answer, it grays out but stays the same as is": a block answered in full
+// and the record that replaces it when the server accepts it are the same
 // block, its foot included, so nothing changes size where it was asked.
-test('a block answered in full and the record it leaves are the same, foot included', async () => {
-  const view = mount([tone, regions])
+test('a block answered in full and the record that replaces it are the same, foot included', async () => {
+  const view = mount([tone, regions], { answer: () => new Promise(() => {}) })
   try {
     type(view, 'How formal?', 'Casual')
     click(option(view.tree(), 'US'))
     click(submit(view.tree()))
-    await tick()
-    view.show({ requests: [], phase: { kind: 'running' } })
     const record = renderHook(AnsweredBlock, { chatId: 'panel-chat', answers: [
       { key: 'tone', kind: 'question', prompt: 'How formal?', text: 'Casual', asked: asked(tone) },
       { key: 'regions', kind: 'question', prompt: 'Which regions?', selected: ['US'], chosen: ['1'], asked: asked(regions) },
@@ -640,61 +695,78 @@ test('a block answered in full and the record it leaves are the same, foot inclu
       const section = tree => elements(tree).find(node => String(node.props?.className || '').split(' ').includes('owner-requests'))
       // Drawn boxes only: the block's hidden file input takes no room.
       const shape = node => elements(node.props.children).filter(child => typeof child?.type === 'string' && child.props.type !== 'file')
-        .map(child => `${child.type}.${String(child.props.className || '').split(' ')[0]}:${child.props['data-state'] || ''}`)
+        .map(child => `${child.type}.${String(child.props.className || '').split(' ')[0]}`)
       assert.deepEqual(shape(section(record.result.current)), shape(section(view.tree())))
       const foot = tree => byClass(tree, 'owner-requests__foot')[0]
-      assert.equal(text(foot(record.result.current)), text(foot(view.tree())))
+      assert.equal(byClass(foot(view.tree()), 'qcard__submit').length, 1)
+      assert.equal(byClass(foot(record.result.current), 'qcard__submit').length, 1, 'one button box in each foot')
+      assert.equal(submit(view.tree()).props.children, 'Submitting…')
       assert.equal(submit(record.result.current).props.children, 'Submitted')
       assert.equal(submit(record.result.current).props.disabled, true)
-      // Sent with no file, the paperclip keeps its place but is not drawn,
-      // focused or announced, in the block and in its record alike.
-      for (const tree of [view.tree(), record.result.current]) {
-        const clips = byClass(tree, 'qcard__attach')
-        assert.equal(clips.length, 2, 'each row keeps its paperclip box')
-        for (const clip of clips) {
-          assert.ok(clip.props.className.split(' ').includes('qcard__attach--spent'))
-          assert.equal(clip.props.tabIndex, undefined, 'not a keyboard stop')
-          assert.equal(clip.props['aria-hidden'], true)
-        }
+      // Sent with no file, the record's paperclip keeps its place but is not
+      // drawn, focused or announced.
+      const clips = byClass(record.result.current, 'qcard__attach')
+      assert.equal(clips.length, 2, 'each row keeps its paperclip box')
+      for (const clip of clips) {
+        assert.ok(clip.props.className.split(' ').includes('qcard__attach--spent'))
+        assert.equal(clip.props.tabIndex, undefined, 'not a keyboard stop')
+        assert.equal(clip.props['aria-hidden'], true)
       }
+      assert.equal(byClass(view.tree(), 'qcard__attach').length, 2)
     } finally { record.unmount() }
   } finally { view.panel.unmount() }
 })
 
-test('the block reports which submissions it still shows as sent, until their turn ends', async () => {
+test('an answer sent from here is never rescued, nor held once accepted', async () => {
   const view = mount([tone, regions])
   try {
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
     await tick()
-    const cid = view.sent[0].cid
-    assert.deepEqual(view.held.at(-1), [cid])
-    view.show({ requests: [regions], phase: { kind: 'running' } })
-    assert.deepEqual(view.held.at(-1), [cid])
-    view.show({ phase: { kind: 'idle' } })
-    assert.deepEqual(view.held.at(-1), [])
+    view.show({ requests: [regions] })
+    assert.equal(entryNode(view, 'r-tone'), undefined)
     assert.deepEqual(view.rescued, [], 'an answer sent from here is never rescued')
   } finally { view.panel.unmount() }
 })
 
-test('delayed acknowledgement and a closed projection keep the sent entry through its named running phase', async () => {
+test('a partial Submit keeps the unanswered entries until it is accepted; stepped aside they fold, leaving no slot', async () => {
+  let release
+  const ack = new Promise(resolve => { release = resolve })
+  const view = mount([tone, regions, publish], { answer: () => ack })
+  try {
+    type(view, 'How formal?', 'Casual')
+    click(option(view.tree(), 'Not now'))
+    click(submit(view.tree()))
+    // On its way, the answers are drawn in place, the rest as they were.
+    assert.deepEqual(byClass(view.tree(), 'qcard__q').map(node => [node.props['data-request-id'], node.props['data-state']]),
+      [['r-tone', 'sending'], ['r-regions', 'offered'], ['r-publish', 'sending']])
+    // Accepted: the chat commits the record, the new list and the turn it
+    // started (the block steps aside) in one commit.
+    view.show({ requests: [regions], presentation: ASIDE })
+    release({ status: 'started' })
+    await tick()
+    assert.equal(view.tree(), null, 'nothing is drawn: the record stands for the answers, the trace for the rest')
+    assert.equal(view.draws.at(-1), false)
+    // The turn ends: the still-open entry is drawn again.
+    view.show({ presentation: LIVE })
+    assert.deepEqual(byClass(view.tree(), 'qcard__q').map(node => node.props['data-request-id']), ['r-regions'])
+  } finally { view.panel.unmount() }
+})
+
+test('a delayed acknowledgement after a closed projection never draws the answer beside its record', async () => {
   let release
   const ack = new Promise(resolve => { release = resolve })
   const view = mount([tone, regions], { answer: () => ack })
   try {
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
-    const cid = view.sent[0].cid
-    view.show({ requests: [regions], requestsVersion: 2, phase: { kind: 'running' } })
     assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sending')
-    assert.deepEqual(view.held.at(-1), [cid])
+    // The list dropped it before the response: its record is drawn already.
+    view.show({ requests: [regions] })
+    assert.equal(entryNode(view, 'r-tone'), undefined)
     release({ status: 'started' })
     await tick()
-    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
-    assert.deepEqual(view.held.at(-1), [cid])
-    view.show({ phase: { kind: 'idle' } })
     assert.equal(entryNode(view, 'r-tone'), undefined)
-    assert.deepEqual(view.held.at(-1), [])
   } finally { view.panel.unmount() }
 })
 
@@ -722,12 +794,10 @@ test('focus follows rescued text to the message box only from the entry the owne
     const row = () => elements(view.tree()).find(node => node.props?.['data-key'] === 'owner-requests')
     row().props.onFocus({ target: { closest: () => ({ dataset: { requestId: 'r-regions' } }) } })
     // Withdrawn by the agent: not the entry the owner was in.
-    view.show({ requests: [regions], requestsVersion: 2 })
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: ['r-regions'] } })
+    view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
     // Resolved under the owner's caret.
-    view.show({ requests: [], requestsVersion: 3 })
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 3, ids: [] } })
+    view.show({ requests: [] })
     assert.deepEqual(view.rescued.at(-1), { text: 'Europe first', files: [], focus: true })
   } finally { view.panel.unmount() }
 })
@@ -740,9 +810,7 @@ test('an answer whose response was lost is not moved to the message box when its
     await tick()
     // It most likely landed: the request closes, nothing is moved.
     view.show({ requests: [regions] })
-    view.show({ requests: [regions] })
     assert.deepEqual(view.rescued, [])
-    assert.equal(view.confirms.count, 0)
   } finally { view.panel.unmount() }
 })
 
@@ -784,7 +852,7 @@ test('the owner’s own reply is the last row of an entry, numbered after the op
       const node = entryNode(view, id)
       const children = elements(node.props.children).filter(child => child.props?.className && /qcard__(opts|answer-row)/.test(child.props.className))
       assert.deepEqual(children.map(child => child.props.className.split(' ')[0]), ['qcard__opts', 'qcard__answer-row'], `${id}: options, then the reply row`)
-      const options = byClass(children[0], 'qcard__opt').length
+      const options = byClass(children[0], 'owner-requests__opt').length
       const marks = byClass(node, 'qcard__mark--num').map(mark => mark.props.children)
       assert.deepEqual(marks, [...Array.from({ length: options }, (_, i) => i + 1), options + 1], `${id}: the reply row takes the next number`)
     }
@@ -878,12 +946,12 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
     editor(view.tree(), 'Publish the notes?').props.onPasteFiles([new File(['abc'], 'notes.pdf', { type: 'application/pdf' })])
     await tick(); await tick()
     // The owner sent a chat message instead: the turn it started runs.
-    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
+    view.show({ presentation: ASIDE })
     assert.equal(view.tree(), null, 'nothing answerable is drawn; the chat draws the folded line')
     assert.deepEqual(view.sent, [], 'nothing is settled')
     // The agent worked; the requests stay open and the turn ends.
     view.show({ requests: [regions, tone, publish] })
-    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
+    view.show({ presentation: LIVE })
     assert.equal(entryNode(view, 'r-regions').props['data-state'], 'drafted')
     assert.equal(option(view.tree(), 'US').props['aria-checked'], true)
     assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
@@ -897,31 +965,32 @@ test('stepped aside for a chat message, the block keeps every pick, typed reply 
 test('a request the agent resolved from the chat message is simply not offered again', () => {
   const view = mount([regions, tone])
   try {
-    view.show({ presentation: ASIDE, phase: { kind: 'running' } })
+    view.show({ presentation: ASIDE })
     view.show({ requests: [tone] })
     view.show({ requests: [tone] })
-    view.show({ presentation: LIVE, phase: { kind: 'idle' } })
+    view.show({ presentation: LIVE })
     assert.equal(entryNode(view, 'r-regions'), undefined)
     assert.ok(entryNode(view, 'r-tone'))
   } finally { view.panel.unmount() }
 })
 
-test('stepped aside, sent answers stay read-only with only a quiet Submitted foot', async () => {
-  const view = mount([tone, regions])
+test('stepped aside, a pressed Restart now stays read-only with only a Submitted foot', async () => {
+  const view = mount([restart, regions])
   try {
-    type(view, 'How formal?', 'Casual')
-    click(submit(view.tree()))
+    pressRestart(view)
     await tick()
-    view.show({ requests: [regions], phase: { kind: 'running' } })
-    view.show({ presentation: ASIDE })
-    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    view.show({ requests: [regions], presentation: ASIDE })
+    assert.equal(entryNode(view, 'r-restart').props['data-state'], 'restart_requested')
     assert.equal(entryNode(view, 'r-regions'), undefined, 'the open one is folded')
     assert.equal(submit(view.tree())?.props?.children, 'Submitted')
     assert.equal(submit(view.tree())?.props?.disabled, true)
+    // Once a record in the transcript shows the press, it is drawn there only.
+    view.show({ recorded: ['r-restart'] })
+    assert.equal(view.tree(), null)
   } finally { view.panel.unmount() }
 })
 
-test('the historical line quietly says what happened without an action or arrow', () => {
+test('the historical line toggles its read-only prompts, without offering any request actions', () => {
   const asked = [
     { id: 'r-p', kind: 'approval', prompt: 'Publish the notes?', context: '', options: [{ id: '0', label: 'Publish (Recommended)' }] },
     { id: 'r-r', kind: 'restart', prompt: 'Restart Möbius now?', context: '', options: [] },
@@ -934,8 +1003,16 @@ test('the historical line quietly says what happened without an action or arrow'
     assert.match(text(header), /Asked you 2 things/)
     // Mixed kinds: each line names its own.
     assert.deepEqual(byClass(row, 'owner-requests__trace-kind').map(node => text(node)).map(t => /Approval/.test(t) ? 'Approval' : /Restart/.test(t) ? 'Restart' : t), ['Approval', 'Restart'])
-    assert.equal(header.type, 'div')
-    assert.equal(elements(row).some(node => node.type === 'button'), false)
+    assert.equal(header.type, 'button')
+    assert.equal(header.props['aria-expanded'], false)
+    const list = () => byClass(line.result.current, 'owner-requests__trace-list')[0]
+    assert.equal(header.props['aria-controls'], list().props.id)
+    assert.equal(list().props.hidden, true)
+    click(header)
+    assert.equal(list().props.hidden, false)
+    assert.deepEqual(elements(row).filter(node => node.type === 'button'), [header])
+    click(header)
+    assert.equal(list().props.hidden, true)
   } finally { line.unmount() }
   assert.equal(renderHook(AsideTrace, { rowKey: 'k', asked: [] }).result.current, null)
 })
@@ -1008,6 +1085,7 @@ test('a file for an entry closed, sent or gone while the chooser was open moves 
     click(option(view.tree(), 'Publish'))
     click(submit(view.tree()))
     await tick(); await tick()
+    view.show({ requests: [] })
     assert.equal(deliverAnswerFiles({ requestId: 'r-publish', revision: 1 }, [pdf('after.pdf')], view.attachRef.current, toBox), 'composer')
     // No block at all (the transcript is being drawn again).
     view.panel.unmount()
@@ -1108,41 +1186,11 @@ test('a chooser the browser closed at once shows its entry a hint, until it is a
     view.show({ attachClosedAtOnce: { requestId: 'r-tone', revision: 1 } })
     type(view, 'How formal?', 'Casual')
     click(submit(view.tree()))
-    await tick()
-    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sent')
+    assert.equal(entryNode(view, 'r-tone').props['data-state'], 'sending')
     assert.equal(notes().length, 0, 'gone once the entry is submitted')
-  } finally { view.panel.unmount() }
-})
-
-test('an older closure confirmation cannot rescue a newer shown draft', () => {
-  const view = mount([tone])
-  try {
-    type(view, 'How formal?', 'Casual')
-    view.show({ requests: [], requestsVersion: 2 })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 1, ids: [] } })
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual', 'older server response cannot close it')
-    assert.deepEqual(view.rescued, [])
-    view.show({ confirmedClosed: { chatId: 'other-chat', version: 99, ids: [] } })
-    assert.deepEqual(view.rescued, [], 'another chat cannot close it')
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
-    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
-  } finally { view.panel.unmount() }
-})
-
-test('failed closure read returns to open and retries only after a new authoritative envelope', () => {
-  const view = mount([tone])
-  try {
-    type(view, 'How formal?', 'Casual')
-    view.show({ requests: [], requestsVersion: 2, projectionSerial: 1 })
-    assert.equal(view.confirms.count, 1)
-    view.show({ confirmedClosed: { chatId: 'panel-chat', failed: true, serial: 1 } })
-    assert.equal(view.confirms.count, 1, 'failure does not start a timer or loop')
-    assert.equal(editor(view.tree(), 'How formal?').props.value, 'Casual')
-    view.show({ projectionSerial: 2 })
-    assert.equal(view.confirms.count, 2, 'reconnect or an accepted envelope permits one re-check')
-    view.show({ confirmedClosed: { chatId: 'panel-chat', version: 2, ids: [] } })
-    assert.deepEqual(view.rescued, [{ text: 'Casual', files: [], focus: false }])
+    await tick()
+    view.show({ requests: [publish] })
+    assert.equal(notes().length, 0)
   } finally { view.panel.unmount() }
 })
 
@@ -1166,7 +1214,7 @@ test('Mute sends the open entries at their revisions and says whether they are m
     assert.deepEqual(calls.map(call => ({ muted: call.muted, ids: call.requests.map(request => [request.id, request.revision]) })),
       [{ muted: true, ids: [['r-tone', 1], ['r-regions', 1]] }])
     // The server's answer marks them muted; the entries are drawn as before.
-    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }], requestsVersion: 2 })
+    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }] })
     assert.equal(mute().props['aria-pressed'], true)
     // One name whatever its state; the word says it is on.
     assert.equal(mute().props['aria-label'], 'Not now')
@@ -1179,7 +1227,7 @@ test('Mute sends the open entries at their revisions and says whether they are m
     await tick()
     assert.equal(calls.at(-1).muted, false)
     // A new question is not muted, so the block offers Mute again.
-    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }, publish], requestsVersion: 3 })
+    view.show({ requests: [{ ...tone, muted: true }, { ...regions, muted: true }, publish] })
     assert.equal(mute().props['aria-pressed'], false)
     // Without a mute handler (a view that cannot mute) there is no control.
     view.show({ onMute: undefined })

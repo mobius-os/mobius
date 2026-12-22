@@ -647,8 +647,12 @@ def submit(tmp_path, monkeypatch):
   monkeypatch.setattr(git_ops + "_git", fake_git)
   monkeypatch.setattr(git_ops + "_gh", fake_gh)
 
-  def send(upstream_repo, **kwargs):
-    return github_contributions._submit_prepared_pr(record(upstream_repo), diff_path, **kwargs)
+  def send(upstream_repo, *, update=None, **kwargs):
+    """``update`` merges into the record, ``plan`` included, e.g. for an open PR."""
+    sent = record(upstream_repo)
+    update = dict(update or {})
+    sent["plan"].update(update.pop("plan", {}))
+    return github_contributions._submit_prepared_pr({**sent, **update}, diff_path, **kwargs)
 
   return {"send": send, "events": events, "push": push}
 
@@ -1043,9 +1047,32 @@ def test_a_private_target_the_owner_does_not_own_is_refused_before_any_write(
 
 def test_a_whole_send_from_a_private_fork_forks_uploads_and_pushes_nothing(submit, public_target):
   public_target["private"] = True
+  proof = []
   with pytest.raises(ContributionSubmitError) as raised:
-    submit["send"]("octo-org/project")
+    submit["send"]("octo-org/project", attempt_event=lambda *event: proof.append(event))
   assert raised.value.code == "screenshot_private_fork"
+  assert submit["events"] == []
+  assert proof == [("preupload_refused", {"action": "screenshot_private_fork",
+    "repo": "octo-org/project", "branch": "fix/header"}, {})]
+
+
+def test_an_open_private_pr_update_checks_native_attachment_rights_before_any_write(
+  submit, public_target, monkeypatch,
+):
+  """An open PR into a private repository the owner does not own takes the
+  native path, never the private-fork host, and refuses before any write."""
+  public_target["private"] = True
+  monkeypatch.setattr("app.github_contribution_git._has_upstream_push_permission", lambda *_a: False)
+  with pytest.raises(ContributionSubmitError) as raised:
+    submit["send"]("octo-org/project", update={
+      "number": 291, "url": "https://github.com/octo-org/project/pull/291",
+      "head_repository": "octo-org/project",
+      "plan": {"action": "pr_update", "pr_metadata": {"old_title": "Header", "old_body": "Old body"}},
+    }, expected_existing_pr_number=291,
+       expected_existing_head_repository="octo-org/project",
+       expected_existing_head_sha="a" * 40)
+  assert raised.value.code == "screenshot_upload_failed"
+  assert "write access" in raised.value.message
   assert submit["events"] == []
 
 
@@ -1081,6 +1108,136 @@ def test_a_public_target_keeps_raw_links_and_the_anonymous_proof(fork, monkeypat
   assert patch["last_submit_screenshots"] == {"repo": "octocat/project", "commit": commit}
   assert shots.raw_url("octocat/project", commit, "fix/header", "after.png") in body
   assert "?raw=true" not in body
+
+
+def test_native_body_accepts_only_exact_approved_url_substitution(fork):
+  urls = {
+    entry["name"]: f"https://github.com/user-attachments/assets/{index:08x}-0000-0000-0000-000000000000"
+    for index, entry in enumerate(fork["entries"], 1)
+  }
+  published = shots.native_body(BODY, fork["entries"], urls)
+  assert shots.native_urls(BODY, published, fork["entries"]) == urls
+  assert shots.native_urls(BODY, published + " extra", fork["entries"]) is None
+  assert shots.native_urls(BODY, published.replace("user-attachments", "other"), fork["entries"]) is None
+
+
+def test_native_body_refuses_a_witness_that_is_not_native_asset_urls(fork):
+  names = [entry["name"] for entry in fork["entries"]]
+  for urls in ({names[0]: f"https://github.com/user-attachments/assets/{'0' * 36}"},
+               {name: "https://example.com/shot.png" for name in names}):
+    with pytest.raises(ContributionSubmitError):
+      shots.native_body(BODY, fork["entries"], urls)
+
+
+@pytest.mark.parametrize("source,token,push,allowed", [
+  ("device", "gho_x", True, True),
+  ("pat", "ghp_x", True, True),
+  ("pat", "github_pat_x", True, False),
+  ("app", "ghs_x", True, False),
+  ("device", "gho_x", False, False),
+])
+def test_native_attachments_need_a_user_token_with_write_access(monkeypatch, source, token, push, allowed):
+  from app import github_contributions as publishing
+  monkeypatch.setattr(publishing._git_ops, "_has_upstream_push_permission", lambda *_a: push)
+  check = lambda: publishing._assert_native_attachments_allowed(
+    Path("/nonexistent"), "org/project", {"token_source": source}, token)
+  if allowed:
+    check()
+  else:
+    with pytest.raises(ContributionSubmitError) as raised:
+      check()
+    assert raised.value.code == "screenshot_upload_failed"
+    assert "Nothing was sent" in raised.value.message
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed_before_edit", "partial", "unknown", "changed"])
+def test_private_existing_pr_native_attachment_never_uploads_a_landed_edit_twice(
+  fork, monkeypatch, outcome,
+):
+  from app import github_contributions as publishing
+  from tests.test_github_routes import _cp
+
+  record = {"plan": {"action": "pr_update", "repo": "org/project", "title": "Reviewed title",
+                     "body_draft": BODY,
+                     "screenshots": fork["entries"],
+                     "pr_metadata": {"old_title": "Old title", "old_body": "Old body"}}}
+  patch = {}
+  events = []
+  edits = []
+  urls = {
+    entry["name"]: f"https://github.com/user-attachments/assets/{index:08x}-0000-0000-0000-000000000000"
+    for index, entry in enumerate(fork["entries"], 1)
+  }
+  landed = shots.native_body(BODY, fork["entries"], urls)
+  live = {"title": "Old title", "body": "Someone else's body" if outcome == "changed" else "Old body"}
+
+  def confirm(*_a, expected_title=None, expected_body=None, **_k):
+    exact = (live["title"], live["body"]) == (expected_title, expected_body)
+    return ("https://github.com/org/project/pull/291", "ready") if exact else None
+
+  def gh(_repo, *args, workdir=None, **_kwargs):
+    if args[:2] == ("pr", "edit"):
+      assert args[2:6] == ("291", "-R", "org/project", "--title")
+      # Each image is attached by the same ./NAME the body references, in gh's folder.
+      attached = [args[i + 1] for i, arg in enumerate(args) if arg == "--attach"]
+      assert attached == [f"./{entry['name']}" for entry in fork["entries"]]
+      for entry in fork["entries"]:
+        assert (workdir / entry["name"]).read_bytes() == shots.approved_bytes(fork["record_path"], entry)
+      assert (workdir / args[args.index("--body-file") + 1]).read_text() == shots.native_body(BODY, fork["entries"])
+      edits.append(outcome)
+      first = len(edits) == 1
+      if outcome == "failed_before_edit" and first:
+        return _cp(returncode=1)  # gh failed before it edited the PR
+      if outcome == "partial":
+        # gh edits the PR with the images that uploaded and exits nonzero.
+        first_name = fork["entries"][0]["name"]
+        partial = shots.native_body(BODY, fork["entries"]).replace(f"./{first_name}", urls[first_name])
+        live.update(title="Reviewed title", body=partial)
+        return _cp(returncode=1)
+      live.update(title="Reviewed title", body=landed)
+      if outcome == "unknown" and first:
+        raise subprocess.TimeoutExpired("gh", 1)  # the edit landed; its answer was lost
+      return _cp()
+    assert args[:2] == ("api", "repos/org/project/pulls/291")
+    return _cp(stdout=json.dumps(live))
+
+  monkeypatch.setattr(publishing, "_confirm_existing_pr_update", confirm)
+  monkeypatch.setattr(publishing._git_ops, "_gh", gh)
+  call = lambda: publishing._publish_reviewed_existing_pr_text(
+    record, Path("/nonexistent"), upstream_repo="org/project", number=291,
+    head_repository="octocat/project", head_sha="a" * 40,
+    branch="fix/header", base_branch="main", base_sha=None,
+    url="https://github.com/org/project/pull/291", desired_body=BODY,
+    record_patch=patch,
+    attempt_event=lambda phase, request, witness: events.append((phase, request, dict(witness or {}))),
+    native_screenshots=(fork["record_path"], fork["entries"]),
+  )
+  if outcome == "changed":
+    with pytest.raises(ContributionSubmitError) as raised:
+      call()
+    assert raised.value.code == "review_refresh_needed"
+    assert edits == [] and events == []
+    return
+  if outcome != "success":
+    with pytest.raises(ContributionSubmitError) as raised:
+      call()
+    assert raised.value.code == "update_unconfirmed"
+    assert "last_submit_screenshots" not in patch
+    assert [event[1]["action"] for event in events] == ["native_attach_pr"]
+  if outcome == "partial":
+    # Mixed text is neither the old nor the reviewed edit: stop, never upload again.
+    with pytest.raises(ContributionSubmitError) as raised:
+      call()
+    assert raised.value.code == "review_refresh_needed"
+    assert edits == ["partial"] and "last_submit_screenshots" not in patch
+    return
+  # A retry reads the PR first: old text uploads again, a landed edit never does.
+  call()
+  assert edits == {"success": ["success"], "failed_before_edit": ["failed_before_edit"] * 2,
+                   "unknown": ["unknown"]}[outcome]
+  assert patch["last_submit_screenshots"] == {"repo": "org/project", "native": True, "urls": urls}
+  assert publishing._published_pr_body(record["plan"], BODY, patch, "fix/header") == landed
+  assert events[-1][1] == {**events[0][1], "action": "update_pr", "title": "Reviewed title", "body": landed}
 
 
 def test_the_visibility_read_believes_only_an_explicit_answer(monkeypatch):

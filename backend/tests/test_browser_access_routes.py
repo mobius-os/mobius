@@ -169,6 +169,7 @@ def test_guest_cannot_use_the_owners_store_identity_or_record_installs_under_it(
     ("get", "/api/community/publications/github/preview?app_id=1"),
     ("put", f"{app_path}/review"), ("post", f"{app_path}/withdraw"),
     ("post", "/api/community/publications/github"),
+    ("post", "/api/community/publications/github/find"),
     ("post", f"{app_path}/revisions/rev_guest_probe/installs"),
   ):
     response = getattr(https, method)(path, headers=guest)
@@ -841,6 +842,7 @@ def test_full_access_gate_sits_on_exactly_these_routes():
     ("POST", "/api/chats/{chat_id}/compact-stop"),
     ("POST", "/api/platform/apply"),
     ("PUT", "/api/platform/auto-update"),
+    ("PUT", "/api/platform/channel"),
     ("DELETE", "/api/platform/unfinished-update"),
     ("POST", "/api/platform/restart"),
     ("DELETE", "/api/projects/{project_id}"),

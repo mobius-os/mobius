@@ -37,6 +37,9 @@ from app.tool_output_storage import CompressedToolOutputText
 
 CONTINUATION_RUN_STATUSES = ("parked", "resume_pending")
 NONTERMINAL_RUN_STATUSES = ("running", *CONTINUATION_RUN_STATUSES)
+# A run in one of these is over. "parked_notified" is neither: a resolved
+# park the owner may still resume.
+TERMINAL_RUN_STATUSES = frozenset(("completed", "failed", "stopped", "interrupted"))
 # Parks that wait for this installation's own memory, storage or process
 # headroom.
 RESOURCE_PARK_REASONS = frozenset({"memory", "storage", "processes"})
@@ -241,7 +244,8 @@ class Chat(Base):
   has_messages = Column(
     Boolean, nullable=False, default=False, server_default=false()
   )
-  # One durable location for the chat's aggregate owner-request block.
+  # The owner-request block's site: the latest finished reply root, moved at
+  # every terminal end of a run (owner_input_requests.block_site).
   owner_block_run_id = Column(String(64), nullable=True)
   # Monotone owner-request projection identity for closure confirmation.
   owner_requests_version = Column(Integer, nullable=False, default=0, server_default=text("0"))
@@ -421,6 +425,17 @@ class ChatRun(Base):
   """
 
   __tablename__ = "chat_runs"
+  # Boot's agent-lifecycle reconcile compares exactly these columns for every
+  # run. They sit after the large usage_json in each row, so without this
+  # covering index SQLite reads every row and its overflow pages from a cold
+  # disk on each restart (migration 0122 adds it to existing databases,
+  # create_all to fresh ones).
+  __table_args__ = (
+    Index(
+      "ix_chat_runs_lifecycle_snapshot",
+      "id", "chat_id", "provider", "status", "started_at", "ended_at",
+    ).ddl_if(dialect="sqlite"),
+  )
 
   # The run_token, verbatim — one durable identity for the turn.
   id = Column(String(64), primary_key=True)
@@ -1435,6 +1450,11 @@ class App(Base):
   # stores the validated manifest declaration verbatim enough for project
   # creation to snapshot it; existing projects never read this live value.
   project_templates_json = Column(JSON, nullable=True, default=None)
+  # Model rows the app added at runtime to its accepted `model_provider`
+  # (app_runtime_models.py), served after the declared ones while the
+  # declaration opts in with `runtime_models: true`. Platform-owned: written
+  # only through that module, never from app source.
+  runtime_models = Column(JSON, nullable=True, default=None)
   created_at = Column(DateTime, default=lambda: datetime.now(UTC))
   updated_at = Column(
     DateTime, default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC)
@@ -1731,6 +1751,11 @@ class AgentRelayGrant(Base):
   id = Column(String(64), primary_key=True)
   host = Column(String(253), nullable=False)
   remote_project_id = Column(String(64), nullable=False)
+  # The accepted invitation (``ReceivedProjectInvite``) whose membership
+  # registered the secret: only it keeps the grant current, and only the
+  # owner's actions under it open runs (``agent_relay``). Migration 0140
+  # binds grants made before it to their project's latest invitation.
+  invite_id = Column(String(64), nullable=True)
   secret_hash = Column(String(64), nullable=False, unique=True, index=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
@@ -1754,6 +1779,21 @@ class AgentRelayTicket(Base):
   requests = Column(Integer, nullable=False, default=0, server_default="0")
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   expires_at = Column(DateTime, nullable=False)
+
+
+class AgentRelayChat(Base):
+  """When this Möbius last passed its owner's own action on to one of their
+  chats in a host's project: the host may start runs in that chat on the
+  owner's subscription only soon after (``agent_relay.create_ticket``)."""
+
+  __tablename__ = "agent_relay_chats"
+
+  grant_id = Column(
+    String(64), ForeignKey("agent_relay_grants.id", ondelete="CASCADE"),
+    primary_key=True,
+  )
+  chat_id = Column(String(64), primary_key=True)
+  acted_at = Column(DateTime, nullable=False)
 
 
 class ProjectInvite(Base):
@@ -2066,12 +2106,17 @@ class OwnerInputRequest(Base):
   # "by", the agent or the platform.
   outcome_json = Column(JSON, nullable=True)
   # The revision a turn end last showed the owner (NULL: never shown). An
-  # open request is on the owner's block from then on; a push goes out only
-  # for a revision not yet shown.
+  # open request is on the owner's block, at its current revision, from its
+  # first show on (a reword of a shown request is shown at once); a push goes
+  # out only at a turn end, for a revision it had not yet shown.
   shown_revision = Column(Integer, nullable=True)
-  # The last owner-visible spec. Edits made by a still-running turn do not
-  # replace the panel's wording until stage_shown commits at turn end.
+  # Unused since rewords are shown at once (it held the wording shown while a
+  # reword waited for the turn end); kept until a table rebuild drops it.
   shown_spec_json = Column(JSON, nullable=True)
+  # The revision the owner muted ("Not now"). Muted exactly while it equals
+  # ``revision``, so a reworded request needs the owner again with no
+  # clearing write. Only the owner's attention reads it.
+  muted_revision = Column(Integer, nullable=True)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc)
   updated_at = Column(DateTime, nullable=False, default=now_naive_utc)
 
@@ -2199,6 +2244,19 @@ class ProjectChange(Base):
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
 
 
+class AppSourceReview(Base):
+  """An app source folder whose next build the owner reviews first
+  (``app_source_review``): a project edit that may be a member's landed in
+  it since its last reviewed build. Keyed by the folder, not a project, so
+  deleting or expiring the project does not forget the edit."""
+
+  __tablename__ = "app_source_reviews"
+
+  source_dir = Column(String(512), primary_key=True)
+  # When the latest such edit landed.
+  changed_at = Column(DateTime, nullable=False, default=now_naive_utc)
+
+
 class ProjectEditClash(Base):
   """Two people changed the same lines of one file (``edit_clashes``).
 
@@ -2308,6 +2366,8 @@ class AppBadgeState(Base):
   count = Column(Integer, nullable=False)
   # The app's state revision for this count; NULL after an unrevisioned report.
   revision = Column(Integer, nullable=True)
+  # What the count means: "unread" or "updates" (app_badge.BadgeKind).
+  kind = Column(String, nullable=False, default="unread", server_default="unread")
 
 
 class AppRecencyState(Base):
@@ -2872,6 +2932,50 @@ class DirectMergeAttempt(Base):
   state = Column(String(16), nullable=False)  # attempting, unknown, merged or queued
   armed_at = Column(String(32), nullable=False)  # UTC ISO, the dispatch window's start
   __table_args__ = (UniqueConstraint("owner_id", "work_key", name="uq_direct_merge_attempt_key"),)
+
+
+class StandingPullGrant(Base):
+  """The owner's standing approval for their own pull requests in one GitHub organization.
+
+  While it stands, an independent all-clear of a PR's exact head and base counts
+  as the owner's approval for that PR's merge, opening for review and guarded
+  repair pushes (standing_pull_grants.py). Only the owner's own session creates
+  one; it names the GitHub account connected then, and revoking sets revoked_at.
+
+  This new table is created by normal startup metadata.create_all.
+  """
+  __tablename__ = "github_standing_pull_grants"
+  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
+  repo_owner = Column(String(64), nullable=False)  # lowercased GitHub organization or user
+  actor_id = Column(String(32), nullable=False)  # the connected GitHub account's id
+  actor_login = Column(String(64), nullable=False)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  revoked_at = Column(DateTime, nullable=True)
+
+
+class StandingPullGrantUse(Base):
+  """One action an agent took under a standing grant, saved before its write is sent.
+
+  ``applying`` until the guarded path answers, then ``done``, ``refused`` (nothing
+  reached GitHub) or ``unconfirmed`` (it may have; never repeated). The owner
+  reads these in Settings.
+  """
+  __tablename__ = "github_standing_pull_grant_uses"
+  id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+  grant_id = Column(String(36), ForeignKey("github_standing_pull_grants.id"), nullable=False, index=True)
+  owner_id = Column(Integer, ForeignKey("owner.id"), nullable=False, index=True)
+  chat_id = Column(String(64), nullable=False)
+  review_run_id = Column(String(64), nullable=False)
+  action = Column(String(16), nullable=False)  # merge, ready or repair-push
+  repo = Column(String(256), nullable=False)
+  number = Column(Integer, nullable=False)
+  head_sha = Column(String(40), nullable=False)
+  evidence_json = Column(JSON, nullable=False)
+  state = Column(String(16), nullable=False)
+  detail = Column(Text, nullable=True)
+  created_at = Column(DateTime, nullable=False, default=now_naive_utc)
+  settled_at = Column(DateTime, nullable=True)
 
 
 class ProjectSourceCopy(Base):

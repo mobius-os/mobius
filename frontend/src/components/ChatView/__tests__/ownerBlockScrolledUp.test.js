@@ -6,61 +6,12 @@
 // until well after its done. The server shows the requests (its
 // owner_requests_changed event) before it saves the reply and says done; the
 // fixture leaves 600ms between them, so that window spans many frames.
-import { test, before, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createServer as createHttpServer } from 'node:http'
-import { createServer as createViteServer } from 'vite'
-import { mkdtemp, rm, access, constants } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { mountedShell, settled } from './ownerMountHarness.js'
 
-const root = resolve(import.meta.dirname, '../../../..')
-const FIXTURE = '/src/components/ChatView/__tests__/ownerBlockScrolledUp.fixture.jsx'
-let vite, http, browser, viteCache, origin
-
-// As the mounted Shell test: CI installs Playwright's Chromium and must run
-// this; elsewhere CHROME_BIN or an installed Playwright Chromium is used, and
-// without one the test is skipped (not failed).
-async function findChromium() {
-  let chromium
-  try { ({ chromium } = await import('@playwright/test')) } catch { return null }
-  const executablePath = process.env.CHROME_BIN || chromium.executablePath()
-  try { await access(executablePath, constants.X_OK) } catch {
-    if (process.env.CHROME_BIN) throw Error(`CHROME_BIN is not an executable Chromium path: ${process.env.CHROME_BIN}`)
-    return null
-  }
-  return { chromium, executablePath }
-}
-const found = await findChromium()
-if (!found && process.env.CI) throw Error('Mounted ChatView tests require Playwright Chromium in CI.')
-const skip = found ? false : 'Chromium not found; set CHROME_BIN to run the mounted scrolled-up block test.'
-
-before(async () => {
-  if (skip) return
-  viteCache = await mkdtemp(join(tmpdir(), 'owner-block-scrolled-up-vite-'))
-  vite = await createViteServer({ root, cacheDir: viteCache, configFile: resolve(root, 'vite.config.js'), configLoader: 'runner',
-    server: { middlewareMode: true, hmr: false }, appType: 'custom', logLevel: 'error' })
-  http = createHttpServer(async (req, res) => {
-    if (req.url.startsWith('/shell/')) {
-      res.writeHead(200, { 'Content-Type': 'text/html' })
-      res.end(await vite.transformIndexHtml(req.url, `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="${FIXTURE}"></script></body></html>`))
-    } else vite.middlewares(req, res)
-  })
-  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
-  origin = `http://127.0.0.1:${http.address().port}`
-  browser = await found.chromium.launch({
-    executablePath: found.executablePath,
-    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-  })
-})
-
-after(async () => {
-  await browser?.close()
-  http?.closeAllConnections?.()
-  if (http) await new Promise(resolve => http.close(resolve))
-  if (vite) await vite.close()
-  if (viteCache) await rm(viteCache, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-})
+const shell = await mountedShell(() => 'ownerBlockScrolledUp.fixture.jsx', 'the mounted scrolled-up block test')
+const { skip } = shell
 
 const SIZES = [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1280, height: 900 }, false]]
 const TRANSCRIPT = '[...document.querySelectorAll(".chat__scroll")].find(node => node.querySelector(".chat__list > li"))'
@@ -68,9 +19,9 @@ const TRANSCRIPT = '[...document.querySelectorAll(".chat__scroll")].find(node =>
 async function open(browserContext, query) {
   const page = await browserContext.newPage()
   page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
-  await page.goto(`${origin}/shell/?chat=long${query}`)
+  await page.goto(`${shell.origin}/shell/?chat=long${query}`)
   await page.waitForFunction(`${TRANSCRIPT}?.querySelector('[data-key="a11"]')`, null, { timeout: 60000 })
-  await page.waitForTimeout(1500)
+  await settled(page)
   return page
 }
 
@@ -78,11 +29,11 @@ async function open(browserContext, query) {
 // row `key` ends just above the message box.
 async function scrollUpTo(page, key) {
   await page.evaluate(() => window.turn.text('More of the summary follows here, sentence after sentence. '))
-  await page.waitForTimeout(300)
+  await settled(page)
   const box = await page.evaluate(`(() => { const box = ${TRANSCRIPT}.getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y + box.height / 2 } })()`)
   await page.mouse.move(box.x, box.y)
-  for (let i = 0; i < 8; i += 1) { await page.mouse.wheel(0, -600); await page.waitForTimeout(60) }
-  await page.waitForTimeout(500)
+  for (let i = 0; i < 8; i += 1) { await page.mouse.wheel(0, -600); await settled(page, 2) }
+  await settled(page)
   for (let i = 0; i < 80; i += 1) {
     const gap = await page.evaluate(`(() => {
       const scroller = ${TRANSCRIPT}
@@ -91,24 +42,22 @@ async function scrollUpTo(page, key) {
     })()`)
     if (gap > 60 && gap < 200) break
     await page.mouse.wheel(0, gap > 200 ? -100 : 100)
-    await page.waitForTimeout(40)
+    await settled(page, 2)
   }
-  await page.waitForTimeout(500)
+  await settled(page)
   for (let i = 0; i < 2; i += 1) {
     await page.evaluate(() => window.turn.text('Still writing the summary, more words arrive. '))
-    await page.waitForTimeout(150)
+    await settled(page)
   }
-  await page.waitForTimeout(400)
 }
 
-// Frames from the turn's end (the new request shown, then done 600ms later)
-// until two seconds after the new request is drawn.
+// Frames from the turn's end (the new request shown, in the server's order)
+// until the page settles after the new request is drawn.
 async function endWithNewRequest(page) {
   await page.evaluate(() => window.blockFrames.start())
-  await page.waitForTimeout(100)
-  await page.evaluate(() => { window.turn.ask('publish', { event: false }); window.turn.end({ requestsEvent: 'before', gap: 600 }) })
+  await page.evaluate(() => { window.turn.ask('publish'); return window.turn.end() })
   await page.waitForFunction(`${TRANSCRIPT}.querySelector('[data-request-id="r-publish"]')`, null, { timeout: 10000 })
-  await page.waitForTimeout(2000)
+  await settled(page)
   return page.evaluate(() => window.blockFrames.stop())
 }
 
@@ -116,12 +65,12 @@ const show = frames => frames.map(frame => `${frame.scrollTop}:${frame.blocks.ma
 
 for (const [device, viewport, mobile] of SIZES) {
   test(`A request shown at the end of the answer's turn is first drawn at the end of its reply, nothing moving in the scrolled-up view (${device})`, { skip }, async () => {
-    const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
+    const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: mobile, hasTouch: mobile })
     try {
       const page = await open(context, '&idle=1&carried=1')
       await page.waitForSelector('.owner-requests-row .qcard__submit', { timeout: 60000 })
       await page.evaluate(() => [...document.querySelectorAll('.owner-requests-row [role="radio"]')].find(option => option.textContent.includes('Formal')).click())
-      await page.waitForTimeout(300)
+      await settled(page)
       await page.evaluate(() => document.querySelector('.owner-requests-row .qcard__submit').click())
       await page.waitForSelector('[data-active-assistant="true"]', { timeout: 10000 })
       await scrollUpTo(page, 'a11')
@@ -157,7 +106,7 @@ for (const [device, viewport, mobile] of SIZES) {
 
 test('A request shown at the end of a turn the owner\'s message started leaves no folded line where the turn began (phone)', { skip }, async () => {
   const [, viewport] = SIZES[0]
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
+  const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
   try {
     const page = await open(context, '')
     await scrollUpTo(page, 'u-run')
@@ -176,7 +125,7 @@ test('A request shown at the end of a turn the owner\'s message started leaves n
 
 test('A chat opened while a turn runs draws the line of a request folded aside where the turn began, not before every row (phone)', { skip }, async () => {
   const [, viewport] = SIZES[0]
-  const context = await browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
+  const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 1, isMobile: true, hasTouch: true })
   try {
     const page = await open(context, '&carried=1')
     await page.waitForSelector('.owner-requests-row--aside', { timeout: 10000 })
@@ -192,3 +141,106 @@ test('A chat opened while a turn runs draws the line of a request folded aside w
     await context.close()
   }
 })
+
+async function sendToTail(page, editor, scroller) {
+  await editor.fill('Please keep the summary short and use plain language. '.repeat(11))
+  await settled(page)
+  await scroller.evaluate(s => {
+    s.dispatchEvent(new WheelEvent('wheel', { deltaY: 2000, bubbles: true }))
+    s.scrollTop = s.scrollHeight
+  })
+  await settled(page)
+  await page.locator('.chat__send:visible').tap()
+  await page.waitForFunction(() => document.body.textContent.includes('Here is the summary section.'))
+}
+
+test('drafting keeps a reserved prompt pinned but lifts a full reply with the keyboard', { skip }, async () => {
+  const width = 426
+  const context = await shell.browser.newContext({ viewport: { width, height: 860 }, isMobile: true, hasTouch: true })
+  try {
+    const page = await open(context, '&idle=1')
+    const editor = page.locator('.chat__editor-content:visible')
+    const scroller = page.locator('.chat__scroll:visible')
+    const measure = async () => {
+      await settled(page)
+      return scroller.evaluate(s => {
+        const last = [...s.querySelectorAll('.chat__msg--user')].at(-1)
+        return {
+          mode: s.dataset.scrollMode,
+          top: last.getBoundingClientRect().top - s.getBoundingClientRect().top,
+          gap: s.scrollHeight - s.scrollTop - s.clientHeight,
+          room: s.querySelector('.spacer-dynamic').offsetHeight,
+        }
+      })
+    }
+    await sendToTail(page, editor, scroller)
+    await editor.blur()
+    const pinned = await measure()
+    assert.equal(pinned.mode, 'PIN_USER_MSG')
+    assert.ok(pinned.room > 1 && pinned.room < 326, 'the reply fits only with the keyboard closed')
+    await editor.tap()
+    assert.equal((await measure()).mode, 'PIN_USER_MSG')
+    await editor.fill('One more thing')
+    for (const height of [654, 534, 860]) {
+      await page.setViewportSize({ width, height })
+      const current = await measure()
+      assert.equal(current.mode, 'PIN_USER_MSG')
+      assert.ok(Math.abs(current.top - pinned.top) <= 1)
+    }
+
+    await page.evaluate(() => window.turn.text('More of the report follows here. '.repeat(80)))
+    await page.waitForSelector('.chat__scroll[data-scroll-mode="FOLLOW_BOTTOM"]')
+    const full = await measure()
+    await editor.blur()
+    await editor.tap()
+    await page.setViewportSize({ width, height: 534 })
+    const lifted = await measure()
+    assert.ok(Math.abs(lifted.gap) <= 2)
+    assert.ok(Math.abs(full.top - lifted.top - 326) <= 2)
+    await page.setViewportSize({ width, height: 860 })
+    assert.ok(Math.abs((await measure()).top - full.top) <= 2)
+  } finally { await context.close() }
+})
+
+for (const moved of [false, true]) {
+  test(`follow-up Send with the keyboard open ${moved ? 'preserves reader scroll' : 'pins the new prompt'}`, { skip }, async () => {
+    const width = 426
+    const context = await shell.browser.newContext({ viewport: { width, height: 860 }, isMobile: true, hasTouch: true })
+    try {
+      const page = await open(context, '&idle=1')
+      const editor = page.locator('.chat__editor-content:visible')
+      const scroller = page.locator('.chat__scroll:visible')
+      const send = page.locator('.chat__send:visible')
+      await sendToTail(page, editor, scroller)
+      await page.evaluate(() => window.turn.end())
+      await page.locator('.chat__stop:visible').waitFor({ state: 'hidden' })
+      await editor.blur()
+      await settled(page)
+      await editor.tap()
+      await page.setViewportSize({ width, height: 534 })
+      await editor.fill('One more thing')
+      await settled(page)
+      assert.equal(await scroller.getAttribute('data-scroll-mode'), 'PIN_USER_MSG')
+      if (moved) {
+        await scroller.evaluate(s => {
+          s.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+          s.scrollTop -= 120
+        })
+        await settled(page)
+      }
+      const before = await scroller.evaluate(s => s.scrollTop)
+      await send.tap()
+      await scroller.locator('.chat__msg--user').filter({ hasText: 'One more thing' }).waitFor()
+      await settled(page)
+      const after = await scroller.evaluate(s => ({
+        mode: s.dataset.scrollMode, top: s.scrollTop,
+        pin: [...s.querySelectorAll('.chat__msg--user')].at(-1).offsetTop - s.scrollTop,
+      }))
+      if (moved) assert.ok(Math.abs(after.top - before) <= 1, JSON.stringify(after))
+      else {
+        assert.equal(after.mode, 'PIN_USER_MSG')
+        assert.ok(Math.abs(after.pin - 4) <= 1, JSON.stringify(after))
+      }
+    } finally { await context.close() }
+  })
+}

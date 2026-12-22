@@ -33,7 +33,6 @@ from app.settled import run_settled
 from app.chat_writer import (
   AnswerQuestion,
   AppendPending,
-  AppendRestartFeedback,
   CancelPending,
   StartTurn,
   StartTurnBlockedByPendingQuestion,
@@ -47,7 +46,6 @@ from app.chat_writer import (
   PressRestartRequest,
   MuteOwnerRequests,
   RestartCardActionConflict,
-  ResolvePlatformRestartCard,
   RestartCardStateChanged,
 )
 from app.app_chat_scopes import ScopedStartRefused
@@ -64,12 +62,13 @@ from app.chat_steering import (
 )
 from app.chat_visibility import coerce_agent_settings
 from app.providers import (
+  CHAT_MODEL_KEYS,
   PROVIDERS,
   _fetch_model_entries,
   _load_agent_settings,
   effective_agent_settings,
   owner_default_provider,
-  provider_of_model,
+  saved_chat_provider,
 )
 from app.config import get_settings
 from app.database import get_db
@@ -498,7 +497,7 @@ def _next_execution_provider(db: Session, chat: models.Chat) -> str:
   chat_settings = coerce_agent_settings(chat.agent_settings_json) or {}
   model = chat_settings.get("model")
   if isinstance(model, str) and model.strip():
-    return provider_of_model(model, preferred=provider) or provider
+    return saved_chat_provider(model, provider)
   # StartTurn alone re-reads the owner's latest provider for a pristine owner
   # chat. Queued, draining, app-owned, and already-started chats keep their
   # durable provider, so the model check must evaluate against that same value.
@@ -700,25 +699,6 @@ async def _append_to_pending(
   return result["stored"]
 
 
-async def _append_restart_feedback_to_pending(
-  chat: models.Chat, body: schemas.SendMessage, db: Session,
-  *, initiated_by_app_id: int | None = None, owner_input: bool = False,
-  browser_grant_id: str | None = None,
-  restore_archived: bool = False,
-) -> dict:
-  """Settle a Restart card and queue its written response as one command."""
-  return await _submit_pending_message(
-    chat, db, AppendRestartFeedback(
-      chat_id=chat.id, run_token="",
-      user_msg=_user_message_from_body(chat, body), answers=body.answers,
-      question_id=body.question_id, initiated_by_app_id=initiated_by_app_id,
-      browser_grant_id=browser_grant_id,
-      restore_archived=restore_archived,
-      owner_input=owner_input,
-    ),
-  )
-
-
 async def _submit_pending_message(
   chat: models.Chat, db: Session, command: AppendPending,
 ) -> dict:
@@ -873,11 +853,10 @@ def _confine_agent_card_answer(
   as the downstream queue identity.
   """
   answers = body.answers or {}
-  if not isinstance(card.get("platform_action"), dict):
-    try:
-      questions.validate_saved_answer(card, answers, body.selected_options)
-    except questions.AnswerConflict as exc:
-      raise HTTPException(status_code=409, detail=str(exc)) from exc
+  try:
+    questions.validate_saved_answer(card, answers, body.selected_options)
+  except questions.AnswerConflict as exc:
+    raise HTTPException(status_code=409, detail=str(exc)) from exc
 
   lines = []
   for question, answer in answers.items():
@@ -899,8 +878,7 @@ def _confine_agent_card_answer(
 def _is_exact_agent_card_retry(
   body: schemas.SendMessage, card: dict,
 ) -> bool:
-  if (isinstance(card.get("platform_action"), dict)
-      or ("answers" not in card and "selected_options" not in card)):
+  if "answers" not in card and "selected_options" not in card:
     return False
   if (
     card.get("answers") != body.answers
@@ -1121,6 +1099,19 @@ async def _send_message_impl(
       detail="Only the installation owner can continue past a resource floor.",
     )
   chat = await run_settled(get_active_chat_for_principal, db, chat_id, principal)
+  # A legacy Restart card is history: migration 0134 closed every open one,
+  # and restarts are owner requests now. Never let it fall through to the
+  # agent-card or generic answer paths below.
+  restart_card = questions.saved_question(chat, body.question_id)
+  if isinstance(restart_card, dict) and isinstance(restart_card.get("platform_action"), dict):
+    raise HTTPException(
+      status_code=410,
+      detail={
+        "code": "question_state_changed",
+        "message": "This Restart card is closed.",
+      },
+    )
+
   agent_exact_retry = False
   if is_card_answer and not is_owner_input_principal(principal):
     if not body.question_id:
@@ -1149,215 +1140,6 @@ async def _send_message_impl(
     body = _confine_agent_card_answer(body, exact_card)
     if exact_retry:
       agent_exact_retry = _is_exact_agent_card_retry(body, exact_card)
-
-  # A typed Restart card is a platform action, not a prose continuation. The
-  # writer re-matches the exact card and option identity inside its mutation;
-  # this route only supplies lifecycle locking and side-effect admission after
-  # the durable claim commits.
-  from app.platform_restart import restart_action_block
-  restart_block = restart_action_block(chat, body.question_id)
-  if restart_block is not None:
-    if body.attachments:
-      raise HTTPException(409, detail="A Restart card can't take files. Remove the attachment to continue.")
-    selections = body.selected_options
-    if not selections:
-      feedback = list((body.answers or {}).values())
-      if (len(feedback) != 1 or not isinstance(feedback[0], str)
-          or not feedback[0].strip()):
-        raise HTTPException(
-          status_code=409,
-          detail="Choose Restart now or write what you would like to do instead.",
-        )
-      async with chat_queue.get_transition_lock(chat_id):
-        async with chat_queue.get_lock(chat_id):
-          try:
-            append_result = await _append_restart_feedback_to_pending(
-              chat, body, db, initiated_by_app_id=principal.app_id,
-              browser_grant_id=principal.browser_grant_id,
-              restore_archived=restore_archived,
-              owner_input=is_owner_input_principal(principal),
-            )
-            stored = append_result["stored"]
-            duplicate = append_result.get("duplicate") is True
-            started_message = None
-            if not duplicate:
-              try:
-                started_message = await start_queued_owner_continuation(chat_id, db)
-              except Exception:
-                # The response is already committed. If admission failed
-                # before promotion, acknowledge the durable queued row rather
-                # than asking the browser to retry a write that succeeded.
-                db.expire(chat)
-                db.refresh(chat)
-                stored_cid = cid_of(stored)
-                still_queued = stored_cid is not None and any(
-                  cid_of(row) == stored_cid
-                  for row in list(chat.pending_messages or [])
-                )
-                if not still_queued:
-                  raise
-                log.warning(
-                  "Restart feedback committed but remains queued chat_id=%s cid=%s",
-                  chat_id, stored_cid,
-                )
-            db.expire(chat)
-            db.refresh(chat)
-            settled = restart_action_block(chat, body.question_id)
-            settled_action = (
-              settled.get("platform_action") if isinstance(settled, dict) else None
-            )
-          except RestartCardStateChanged as exc:
-            log.info(
-              "Restart feedback refused chat_id=%s question_id=%s: %s",
-              chat_id, body.question_id, exc,
-            )
-            raise HTTPException(
-              status_code=410,
-              detail={
-                "code": "question_state_changed",
-                "message": "This Restart card has already been settled.",
-              },
-            ) from exc
-          except RestartCardActionConflict as exc:
-            raise HTTPException(
-              status_code=409,
-              detail={
-                "code": "restart_action_conflict",
-                "message": str(exc),
-              },
-            ) from exc
-          except HTTPException:
-            raise
-          except Exception as exc:
-            log.exception(
-              "Restart feedback failed chat_id=%s question_id=%s",
-              chat_id, body.question_id,
-            )
-            raise HTTPException(
-              status_code=503,
-              detail="Möbius could not save that Restart response. Please try again.",
-            ) from exc
-      event = {
-        "type": "answers_applied",
-        "question_id": body.question_id,
-        "answers": body.answers,
-        "selected_options": {},
-        "platform_action": settled_action,
-      }
-      from app.chat_event_sink import get_active_sink
-      sink = get_active_sink(chat_id)
-      bc = get_broadcast(chat_id)
-      if sink is not None:
-        sink.publish(event)
-      elif bc is not None:
-        bc.publish(event)
-      publish_owner_input_changed(chat_id, None, question_id=None)
-      answer_turn = (
-        "none" if duplicate
-        else "new" if started_message is not None
-        else "queued"
-      )
-      return JSONResponse(status_code=202, content={
-        "status": (
-          "duplicate" if duplicate
-          else "started" if started_message is not None
-          else "queued"
-        ),
-        "answer_turn": answer_turn,
-        "running": is_chat_running(chat_id),
-        "answers": body.answers,
-        "selected_options": {},
-        "platform_action": settled_action,
-        "message": started_message or stored,
-        "question_id": body.question_id,
-      })
-    if (
-      not isinstance(selections, dict)
-      or set(selections) != {"restart"}
-      or not isinstance(selections.get("restart"), list)
-      or len(selections["restart"]) != 1
-      or not isinstance(selections["restart"][0], str)
-    ):
-      raise HTTPException(
-        status_code=409,
-        detail="Use one of the Restart card's current buttons.",
-      )
-    async with chat_queue.get_transition_lock(chat_id):
-      async with chat_queue.get_lock(chat_id):
-        try:
-          result = await await_ack(get_writer().submit(
-            ResolvePlatformRestartCard(
-              chat_id=chat_id,
-              run_token="",
-              question_id=body.question_id or "",
-              selected_option_id=selections["restart"][0],
-              restore_archived=restore_archived,
-            )
-          ))
-        except RestartCardStateChanged as exc:
-          log.info(
-            "Restart card resolution refused chat_id=%s question_id=%s: %s",
-            chat_id, body.question_id, exc,
-          )
-          raise HTTPException(
-            status_code=410,
-            detail={
-              "code": "question_state_changed",
-              "message": "This Restart card has already been settled.",
-            },
-          ) from exc
-        except RestartCardActionConflict as exc:
-          raise HTTPException(
-            status_code=409,
-            detail={
-              "code": "restart_action_conflict",
-              "message": str(exc),
-            },
-          ) from exc
-        except Exception as exc:
-          log.exception(
-            "Restart card resolution failed chat_id=%s question_id=%s",
-            chat_id, body.question_id,
-          )
-          raise HTTPException(
-            status_code=503,
-            detail="Möbius could not save that Restart choice. Please try again.",
-          ) from exc
-    event = {
-      "type": "answers_applied",
-      "question_id": body.question_id,
-      "answers": result["answers"],
-      "selected_options": result["selected_options"],
-      "answer_turn": "none",
-      "platform_action": result["platform_action"],
-    }
-    from app.chat_event_sink import get_active_sink
-    sink = get_active_sink(chat_id)
-    bc = get_broadcast(chat_id)
-    if sink is not None:
-      sink.publish(event)
-    elif bc is not None:
-      bc.publish(event)
-    db.refresh(chat)
-    publish_owner_input_changed(chat_id,
-      "question" if chat.pending_question_id else None, question_id=chat.pending_question_id)
-    background = None
-    if result["dispatch"]:
-      async def execute_restart() -> None:
-        from app.restart_util import restart_this_worker
-        await restart_this_worker()
-      background = BackgroundTask(execute_restart)
-    return JSONResponse(
-      status_code=202, content={
-      "status": result["status"],
-      "answers": result["answers"],
-      "selected_options": result["selected_options"],
-      "platform_action": result["platform_action"],
-      "answer_turn": "none",
-      "running": is_chat_running(chat_id),
-      "question_id": body.question_id,
-      "action_id": result["action_id"],
-    }, background=background)
 
   # Supplying typed identities for a missing/foreign card must not fall back
   # to the generic question resolver or manufacture an ordinary continuation.
@@ -2136,7 +1918,7 @@ async def _send_message_locked(
     if not manual_resume and not _coerce_chat_settings(chat).get("model"):
       initial_agent_settings = {
         key: selected_settings[key]
-        for key in ("model", "effort", "effort_by_provider")
+        for key in CHAT_MODEL_KEYS
         if key in selected_settings
       }
 
@@ -2263,12 +2045,12 @@ def _request_changed(exc) -> HTTPException:
   })
 
 
-def _owner_requests_now(db: Session, chat_id: str) -> list[dict]:
-  from app.owner_input_requests import owner_requests
+def _owner_projection_now(db: Session, chat) -> dict:
+  """The owner's block after this route's commit (`owner_projection`: the
+  version read before the rows, so a response never tears)."""
+  from app.owner_input_requests import owner_projection
 
-  db.expire_all()
-  chat = db.get(models.Chat, chat_id)
-  return owner_requests(db, chat) if chat is not None else []
+  return owner_projection(db, chat)
 
 
 @router.post(
@@ -2320,14 +2102,6 @@ async def answer_owner_requests(
       running = is_chat_running(chat_id)
       if not running and not await _model_available_for_queued_start(chat):
         raise _model_selection_required_conflict()
-      if running:
-        # Answered while that run writes below the block: its record belongs
-        # where the block was then, not after the run's reply.
-        run = (db.query(models.ChatRun.id)
-               .filter(models.ChatRun.chat_id == chat_id, models.ChatRun.status == "running")
-               .order_by(models.ChatRun.started_at.desc()).first())
-        if run is not None:
-          user_msg["answered_during_run"] = run.id
       try:
         result = await await_ack(get_writer().submit(AppendPending(
           chat_id=chat_id, run_token="", user_msg=user_msg, front=True,
@@ -2355,15 +2129,11 @@ async def answer_owner_requests(
       chat = get_active_chat_for_principal(db, chat_id, principal)
       if chat.archived_at is None:
         chat_archive.publish_archive_changed(chat)
-  from app.chat import publish_owner_requests_changed
-  publish_owner_requests_changed(chat_id)
   return JSONResponse(status_code=202, content={
     "status": "duplicate" if result.get("duplicate") else "started" if started else "queued",
     "answer_turn": "none" if result.get("duplicate") else "new" if started else "queued",
     "message": started or result["stored"],
-    "requests": _owner_requests_now(db, chat_id),
-    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
-    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
+    **_owner_projection_now(db, chat),
   })
 
 
@@ -2394,6 +2164,7 @@ async def press_restart_request(
     try:
       result = await await_ack(get_writer().submit(PressRestartRequest(
         chat_id=chat_id, request_id=request_id, revision=body.revision,
+        answer_site_run_id=body.answer_site_run_id,
         restore_archived=principal.scope == "owner" and bool(chat.archived_at),
       )))
     except RestartCardStateChanged as exc:
@@ -2410,8 +2181,6 @@ async def press_restart_request(
       raise HTTPException(
         status_code=503, detail="Möbius could not save that Restart choice. Please try again.",
       ) from exc
-  from app.chat import publish_owner_requests_changed
-  publish_owner_requests_changed(chat_id)
   background = None
   if result["dispatch"]:
     async def execute_restart() -> None:
@@ -2419,9 +2188,7 @@ async def press_restart_request(
       await restart_this_worker()
     background = BackgroundTask(execute_restart)
   return JSONResponse(status_code=202, content={
-    "status": result["status"], "requests": _owner_requests_now(db, chat_id),
-    "block_run_id": db.get(models.Chat, chat_id).owner_block_run_id,
-    "requests_version": db.get(models.Chat, chat_id).owner_requests_version,
+    "status": result["status"], **_owner_projection_now(db, chat),
   }, background=background)
 
 
@@ -2445,24 +2212,16 @@ async def mute_owner_requests(
   require_chat_embed_operation(principal, "chat:send")
   if not is_owner_input_principal(principal) or principal.browser is not None:
     raise HTTPException(403, detail="Only the owner can mute these questions.")
-  get_active_chat_for_principal(db, chat_id, principal)
+  chat = get_active_chat_for_principal(db, chat_id, principal)
   try:
-    changed = await await_ack(get_writer().submit(MuteOwnerRequests(
+    await await_ack(get_writer().submit(MuteOwnerRequests(
       chat_id=chat_id, muted=body.muted,
       requests=tuple((item.request_id, item.revision) for item in body.requests),
     )))
   except Exception as exc:
     log.exception("Mute failed chat_id=%s", chat_id)
     raise HTTPException(status_code=503, detail="Möbius could not save that. Please try again.") from exc
-  if changed:
-    from app.chat import publish_owner_requests_changed
-    publish_owner_requests_changed(chat_id)
-  chat = db.get(models.Chat, chat_id)
-  return {
-    "requests": _owner_requests_now(db, chat_id),
-    "block_run_id": chat.owner_block_run_id,
-    "requests_version": chat.owner_requests_version,
-  }
+  return _owner_projection_now(db, chat)
 
 
 @router.delete(

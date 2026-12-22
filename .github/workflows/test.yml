@@ -260,7 +260,12 @@ jobs:
           python3 scripts/test-rebuild-recovery-docker.py
       - name: Audit locked Python runtime dependencies
         working-directory: backend
-        run: pip-audit --strict --disable-pip -r requirements.lock
+        # CVE-2026-137940 (Pillow 13.0.0 and earlier) has no fixed release yet.
+        # It needs an ImageMath divide or modulo, and nothing here uses
+        # ImageMath. Remove the exception with the update to Pillow's next release.
+        run: >-
+          pip-audit --strict --disable-pip -r requirements.lock
+          --ignore-vuln CVE-2026-137940
       - name: Run serviceability contracts
         working-directory: backend
         env:
@@ -330,7 +335,10 @@ jobs:
           name: backend-coverage-${{ matrix.shard }}
           path: backend/.coverage.shard-${{ matrix.shard }}
           include-hidden-files: true
-          retention-days: 1
+          # "Re-run failed jobs" reruns backend without the shards that
+          # passed, so it reads their coverage again. GitHub allows that
+          # re-run for 30 days; these small data files stay as long.
+          retention-days: 30
           if-no-files-found: error
 
   backend:
@@ -368,19 +376,62 @@ jobs:
           coverage report --skip-covered --fail-under=83
 
   frontend-unit:
-    # Wires up the node:test unit suite that lives under
-    # frontend/src/**/__tests__/. Two loaders are needed: vite-env-loader
-    # rewrites import.meta.env.* literals for lib/utils tests; react-loader
-    # aliases bare `react` imports to a hook-only shim for ChatView hook
-    # tests. They can't run as one step because the hook shim doesn't
-    # implement React.createContext (which TanStack Query needs transitively).
+    # The required frontend check. Wires up the node:test unit suite that
+    # lives under frontend/src/**/__tests__/; the work runs in the jobs below
+    # and this one fails unless every one of them passed (a skipped or
+    # cancelled dependency must not read as success). It then proves the lib
+    # shards ran every listed test file exactly once, that each shard's raw
+    # coverage arrived exactly as the shard recorded it, and applies the
+    # test:lib:coverage thresholds to their combined coverage: node's own test
+    # runner replays every shard's raw V8 coverage and compares the result
+    # with package.json's thresholds, exactly as one unsharded run would.
     # Previously these tests were documented as run-by-hand and silently
-    # rotted — drift in themeService.js + DOM-stub gaps cascaded for ~5
-    # days before anyone noticed. CI guards that gap.
+    # rotted — drift in themeService.js + DOM-stub gaps cascaded for ~5 days
+    # before anyone noticed. CI guards that gap.
+    if: always()
+    needs: [frontend-checks, frontend-lib-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require every frontend job
+        if: >-
+          needs.frontend-checks.result != 'success'
+          || needs.frontend-lib-tests.result != 'success'
+        run: |
+          echo "frontend-checks: ${{ needs.frontend-checks.result }}"
+          echo "frontend-lib-tests: ${{ needs.frontend-lib-tests.result }}"
+          exit 1
+      - uses: actions/checkout@v7
+      # The replay needs only Node and the checkout's test listing, not the
+      # dependency tree.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: frontend-lib-coverage-*
+          path: frontend/coverage-shards
+          merge-multiple: true
+      - name: Enforce combined coverage
+        working-directory: frontend
+        run: node scripts/merge-lib-coverage.mjs coverage-shards
+
+  frontend-lib-tests:
+    # The lib suite (test:lib, about 6,400 tests) dominates the frontend
+    # check. Four shards balanced by recorded file durations
+    # (frontend/scripts/test-lib-shard-weights.json) each run a quarter of it
+    # under the same command as test:lib:coverage, minus the thresholds that
+    # only the combined coverage can meet. vite-env-loader rewrites
+    # import.meta.env.* literals for these tests.
     runs-on: ubuntu-latest
     # A cold hosted runner may spend several minutes provisioning Node and the
-    # npm cache before this bounded unit suite starts.
+    # npm cache before its slice of the suite starts.
     timeout-minutes: 15
+    strategy:
+      # Report every shard's own failures rather than cancelling siblings.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - name: Set up Node with npm cache
@@ -401,14 +452,61 @@ jobs:
         working-directory: frontend
         run: npm ci --ignore-scripts
       - name: Install root test deps
-        # The root lockfile provides Playwright for the browser harness unit
-        # tests and the mounted Shell test. Browsers come from the next step,
-        # so no package needs its install script.
+        # The root lockfile provides Playwright for the mounted Shell and
+        # ChatView tests. Browsers come from the next step, so no package
+        # needs its install script.
         run: npm ci --ignore-scripts
       - name: Install Playwright browsers
-        # Shell/__tests__/chatOpenRequests.test.js drives the real app in
-        # Chromium and fails in CI without it; same install as the e2e job.
+        # Shell/__tests__/chatOpenRequests.test.js and the mounted ChatView
+        # tests drive the real app in Chromium and fail in CI without it;
+        # same install as the e2e job. Any shard may draw them.
         run: npx playwright install --with-deps chromium
+      - name: Run frontend lib unit test shard
+        working-directory: frontend
+        # Hosted runners have four CPUs; the script's default of one leaves
+        # three idle. The shard denominator comes from strategy.job-total, so
+        # resizing the matrix cannot leave a second count out of sync.
+        env:
+          MOBIUS_TEST_CONCURRENCY: '4'
+        run: >-
+          npm run -s test:lib:shard --
+          --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          --out=coverage-shards
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frontend-lib-coverage-${{ matrix.shard }}
+          path: frontend/coverage-shards
+          # "Re-run failed jobs" reruns frontend-unit without the shards that
+          # passed, so it reads their coverage again. GitHub allows that
+          # re-run for 30 days; these few megabytes stay as long.
+          retention-days: 30
+          if-no-files-found: error
+
+  frontend-checks:
+    # Everything in the frontend check except the lib suite, in parallel with
+    # its shards: dependency audit, lint, the generated-runtime and
+    # structural-test checks, the ChatView hook suite, and the script tests.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Node with npm cache
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+      - name: Install frontend deps
+        # Install scripts stay off: no dependency needs one on Linux, and a
+        # hijacked release would otherwise run code here on install.
+        working-directory: frontend
+        run: npm ci --ignore-scripts
+      - name: Install root test deps
+        # The root lockfile provides the packages the browser harness and
+        # static app packager tests import; none of them launches a browser.
+        run: npm ci --ignore-scripts
       - name: Audit frontend runtime dependencies
         working-directory: frontend
         run: |
@@ -434,14 +532,23 @@ jobs:
 
             sleep $((attempt * 5))
           done
-      - name: Run frontend unit tests
+      - name: Lint frontend
         working-directory: frontend
-        # Hosted runners have four CPUs; the script's default of two leaves half idle.
+        run: npm run lint
+      - name: Check generated runtimes and the structural-test list
+        # The checks `npm run test:lib:coverage` runs first locally; the CI
+        # shards call the suite command directly, so run them here by name.
+        working-directory: frontend
+        run: npm run -s pretest:lib:coverage
+      - name: Run ChatView hook unit tests with coverage
+        # react-loader aliases bare `react` imports to a hook-only shim for
+        # these tests. They can't share the lib run because the shim doesn't
+        # implement React.createContext (which TanStack Query needs
+        # transitively). The suite is small and keeps its own thresholds.
+        working-directory: frontend
         env:
           MOBIUS_TEST_CONCURRENCY: '4'
-        run: |
-          npm run lint
-          npm run test:coverage
+        run: npm run test:hooks:coverage
       - name: Test the pre-push gate on a read-only dependency loan
         run: scripts/test-prepush-dependency-loan.sh
       - name: Run static app packager tests

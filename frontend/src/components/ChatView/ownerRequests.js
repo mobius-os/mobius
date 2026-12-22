@@ -1,6 +1,4 @@
 /* The owner-requests panel's model: one pure view of the chat's open requests and one reducer for what the owner does and what the network answers. */
-import { questionKey } from './questionKey.js'
-import { renderedBlockEntries, repairInterleavedQuestionText } from './streamReducers.js'
 
 // The chat's open requests (`owner_requests`) are the server's projection;
 // `local` is this tab's part: drafts, the files attached to them (`files`,
@@ -12,21 +10,27 @@ export const DRAFTED = 'drafted' // open, with an answer for this revision
 export const UPDATED = 'updated' // open, with a draft typed for an older revision
 export const CHANGED = 'changed' // the server refused an answer to this revision
 export const SENDING = 'sending' // in a submission still in flight
-export const SENT = 'sent' // accepted; read-only until the turn it started ends
+export const SENT = 'sent' // an answer's record (AnsweredBlock); the block never holds one
 export const SECRET_OPEN = 'secret_open'
 export const SECRET_CONSUMING = 'secret_consuming'
-export const SECRET_DONE = 'secret_done' // this tab entered or cancelled it
+export const SECRET_DONE = 'secret_done' // this tab entered or cancelled it, until its record shows it
 export const RESTART_PRESSING = 'restart_pressing'
 export const RESTART_REQUESTED = 'restart_requested'
 
 // States the owner can still edit, and the shared Submit carry an answer from.
 const ANSWERABLE = new Set([OFFERED, DRAFTED, UPDATED, CHANGED])
+// What the owner has sent from this block and it still draws: answers on
+// their way, or a Restart now press. Both keep the block's foot and grey.
+const WENT = new Set([SENDING, RESTART_PRESSING, RESTART_REQUESTED])
+export const wentFromBlock = entry => WENT.has(entry.state)
 export const isEditable = state => ANSWERABLE.has(state)
-// Settlements this tab made that leave once a turn after them has ended.
-const LEAVES_AFTER_TURN = new Set([SENT, SECRET_DONE])
+// What this tab drew until the transcript's record of it arrives: a
+// settlement, or answers whose record a read brought before their response
+// (the server publishes the commit before the 202).
+const LEAVES_WHEN_RECORDED = new Set([SENDING, RESTART_REQUESTED, SECRET_DONE])
 
 export function initialOwnerRequestsLocal(drafts = {}, files = []) {
-  return { drafts, files, held: {}, changed: {}, notes: {}, unsent: {}, submitting: false, error: '', cid: null, turnActive: false }
+  return { drafts, files, held: {}, changed: {}, notes: {}, unsent: {}, submitting: false, error: '', cid: null }
 }
 
 // A restart's one option: picked, the shared Submit sends it as a press of
@@ -88,16 +92,26 @@ function openState(request, local) {
  * What the panel shows: `entries` in place order, each `{ id, index, request,
  * state, answer, files, note }`, and the shared Submit's `{ visible, ready,
  * count, total, label }`. `answer` and `files` are what the entry shows as
- * picked, typed and attached: the draft while open, what was sent once sent. An entry this tab settled stays where
- * it was, even after the projection drops it.
+ * picked, typed and attached: the draft while open, what is being sent while
+ * it is sent. An answer on its way stays drawn while the chat still lists it
+ * as sending (`sending`, request ids), even after a list that no longer has
+ * it (the server publishes that list before the answer's response); the
+ * commit that clears it draws its record where it was (AnsweredBlock). A
+ * Restart now press or a secure input this tab settled stays where it was,
+ * even after the projection drops it, until a record in the transcript shows
+ * it (`recorded`, request ids).
  */
-export function ownerRequestsView(requests, local) {
+export function ownerRequestsView(requests, local, recorded = EMPTY, sending = EMPTY) {
   const open = (requests || []).filter(request => request?.id)
+  const holds = held => Boolean(held) && !(LEAVES_WHEN_RECORDED.has(held.status) && recorded.has(held.request.id))
+  // Its record stands for an answer on its way, even on a list that has not
+  // caught up with it.
+  const recordedSend = id => local.held[id]?.status === SENDING && recorded.has(id)
   const shown = new Set()
-  const entries = open.map(request => {
+  const entries = open.filter(request => !recordedSend(request.id)).map(request => {
     const held = local.held[request.id]
     // A request asked again after this tab settled it shows as asked now.
-    if (held && !(request.revision > held.request.revision)) {
+    if (holds(held) && !(request.revision > held.request.revision)) {
       shown.add(request.id)
       return { id: request.id, request: held.request, state: held.status, answer: held.answer, files: held.files || [], secretStatus: held.secretStatus }
     }
@@ -113,8 +127,11 @@ export function ownerRequestsView(requests, local) {
     entry.replyAside = entry.state !== UPDATED && replySetAside(request, entry.answer)
     return entry
   })
+  // An answer on its way is drawn in its place until its record stands for
+  // it: while the chat lists it as sending, whatever the list says.
   const away = Object.values(local.held)
-    .filter(held => !shown.has(held.request.id) && !open.some(request => request.id === held.request.id))
+    .filter(held => holds(held) && (held.status !== SENDING || sending.has(held.request.id))
+      && !shown.has(held.request.id) && !open.some(request => request.id === held.request.id))
     .sort((a, b) => a.index - b.index)
   for (const held of away) {
     entries.splice(Math.min(held.index, entries.length), 0, {
@@ -138,7 +155,7 @@ export function ownerRequestsView(requests, local) {
   return {
     entries,
     submit: {
-      visible: total > 0 || entries.some(entry => entry.state === SENDING || entry.state === SENT),
+      visible: total > 0 || entries.some(wentFromBlock),
       ready: count > 0 && !local.submitting && !uploading,
       count,
       total,
@@ -209,6 +226,8 @@ function withoutHeld(state, ids) {
   return held
 }
 
+const EMPTY = new Set()
+
 const sendingIds = state => Object.values(state.held)
   .filter(held => held.status === SENDING).map(held => held.request.id)
 
@@ -249,22 +268,18 @@ export function ownerRequestsReducer(state, action) {
         const sent = sentPart(entry)
         held[entry.id] = {
           request: entry.request, index: entry.index, status: SENDING, answer: sent.answer,
-          files: sent.files.filter(file => file.status === 'done'), turnSeen: state.turnActive, cid: action.cid,
+          files: sent.files.filter(file => file.status === 'done'),
         }
       }
       return { ...state, held, submitting: true, error: '', cid: action.cid }
     }
     case 'submit_ok': {
+      // Accepted: the answers' record, in the chat's same commit, stands
+      // where they were; the block holds nothing of them.
       const ids = sendingIds(state)
-      const held = { ...state.held }
       const drafts = { ...state.drafts }
-      for (const id of ids) {
-        // A turn that ended while it was in flight already took it.
-        if (held[id].turnEnded) delete held[id]
-        else held[id] = { ...held[id], status: SENT }
-        delete drafts[id]
-      }
-      return { ...state, held, drafts, submitting: false, cid: null }
+      for (const id of ids) delete drafts[id]
+      return { ...state, held: withoutHeld(state, ids), drafts, submitting: false, cid: null }
     }
     case 'submit_refused': {
       const ids = sendingIds(state)
@@ -278,10 +293,12 @@ export function ownerRequestsReducer(state, action) {
       }
       // A refusal is final for these answers; a lost response may be retried
       // with the same cid, which the server answers without a second write.
-      // Such answers most likely landed: while their drafts are unchanged,
-      // their requests closing is no reason to move them to the message box.
+      // Unless the read after it found them not saved (`notRecorded`), such
+      // answers most likely landed: while their drafts are unchanged, their
+      // requests closing is no reason to move them to the message box.
       const lost = action.code === 'failed' || action.code === 'offline'
-      const unsent = lost ? Object.fromEntries(ids.map(id => [id, state.drafts[id]]).filter(([, draft]) => draft)) : {}
+      const unsent = lost && !action.notRecorded
+        ? Object.fromEntries(ids.map(id => [id, state.drafts[id]]).filter(([, draft]) => draft)) : {}
       return { ...state, held: withoutHeld(state, ids), changed, unsent, submitting: false, error: action.code, cid: lost ? state.cid : null }
     }
     case 'press': {
@@ -289,19 +306,12 @@ export function ownerRequestsReducer(state, action) {
       return {
         ...state,
         notes,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: sentPart(action.entry).answer, turnSeen: state.turnActive } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: RESTART_PRESSING, answer: sentPart(action.entry).answer } },
       }
     }
     case 'press_ok': {
       const { [action.id]: _sent, ...drafts } = state.drafts
       return { ...withHeld(state, action.id, { status: RESTART_REQUESTED }), drafts }
-    }
-    case 'recorded': {
-      // A press the conversation now shows in an answer's record, as it
-      // stands (requested, or restarted), leaves the block: never drawn twice,
-      // and never left reading as pending after its restart.
-      const ids = action.ids.filter(id => state.held[id]?.status === RESTART_REQUESTED)
-      return ids.length ? { ...state, held: withoutHeld(state, ids) } : state
     }
     case 'press_failed':
       // The chat was read once after the failure: either the press was
@@ -311,29 +321,11 @@ export function ownerRequestsReducer(state, action) {
     case 'secret_done':
       return {
         ...state,
-        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: SECRET_DONE, secretStatus: action.status, turnSeen: state.turnActive } },
+        held: { ...state.held, [action.entry.id]: { request: action.entry.request, index: action.entry.index, status: SECRET_DONE, secretStatus: action.status } },
       }
-    case 'turn': {
-      // An entry sent while a turn already runs leaves when that turn ends.
-      const held = {}
-      for (const [id, entry] of Object.entries(state.held)) {
-        if (action.active) held[id] = { ...entry, turnSeen: true }
-        else if (entry.turnSeen && entry.status === SENDING) held[id] = { ...entry, turnEnded: true }
-        else if (!(entry.turnSeen && LEAVES_AFTER_TURN.has(entry.status))) held[id] = entry
-      }
-      return { ...state, held, turnActive: Boolean(action.active) }
-    }
     default:
       return state
   }
-}
-
-/** The submissions (their cids) whose entries this tab still shows as sent
- * or sending, in place: their records stay out of the transcript meanwhile. */
-export function heldAnswerCids(local) {
-  return [...new Set(Object.values(local.held)
-    .filter(held => (held.status === SENDING || held.status === SENT) && held.cid)
-    .map(held => held.cid))].sort()
 }
 
 /**
@@ -356,20 +348,6 @@ export function rescuedDrafts(ids, drafts, files) {
     for (const file of own) (file.status === 'done' ? moved : waiting).push(file)
   }
   return { ids: rescued, text: texts.join('\n\n'), files: moved, waiting }
-}
-
-/** The open requests with the ones that left the list but are still shown
- * while their closing is confirmed (`lingering`: id -> { request, index }),
- * each at its place. */
-export function withLingering(requests, lingering) {
-  const list = (requests || []).filter(request => request?.id)
-  if (!lingering?.size) return list
-  const open = new Set(list.map(request => request.id))
-  const shown = [...list]
-  for (const { request, index } of [...lingering.values()].sort((a, b) => a.index - b.index)) {
-    if (!open.has(request.id)) shown.splice(Math.min(index, shown.length), 0, request)
-  }
-  return shown
 }
 
 function plainOptions(options) {
@@ -432,18 +410,69 @@ export const isAnswerRecord = msg => Boolean(msg?.hidden)
   && ((Array.isArray(msg.owner_answers) && msg.owner_answers.length > 0)
     || (Array.isArray(msg.owner_unanswered) && msg.owner_unanswered.length > 0))
 
-/** The restart requests whose Restart now press the answer records `records`
- * show (the server places a press in the record of the block it was made
- * from, or on the continuation reporting its restart). */
-export function recordedRestartIds(records) {
+/** The ids the records in `messages` name: with `closures`, every request
+ * they settle or close (an answer of any kind, an unanswered closure);
+ * otherwise only those settled in a way the block no longer draws (an
+ * answer, a confirmed Restart now press, a secure input). */
+function recordIds(messages, closures) {
   const ids = new Set()
-  for (const msg of records || []) {
+  for (const msg of messages || []) {
     if (!isAnswerRecord(msg)) continue
     for (const item of msg.owner_answers || []) {
-      if (item?.kind === 'restart' && typeof item.restart === 'string' && item.asked?.id) ids.add(String(item.asked.id))
+      const settles = closures || item?.kind !== 'restart' || typeof item.restart === 'string'
+      if (settles && item?.asked?.id) ids.add(String(item.asked.id))
+    }
+    if (closures) for (const asked of msg.owner_unanswered || []) if (asked?.id) ids.add(String(asked.id))
+  }
+  return ids
+}
+
+/** The requests the answer records `records` show settled: an answer, a
+ * Restart now press (the server places a press in the record of the block it
+ * was made from, or on the continuation reporting its restart) or a secure
+ * input (whose settlement writes its own record). */
+export function recordedSettlementIds(records) {
+  return [...recordIds(records, false)].sort()
+}
+
+/** Shown requests a newer projection closed, kept (by id) until the record
+ * the same server commit wrote reaches this view. A projection without
+ * messages (a runtime read, the stream's event) can close a request a frame
+ * or a run before any read brings that record, and the trace at the reply
+ * that asked it must not blink out meanwhile. The server writes a record for
+ * every shown request it closes (an answer, a press, a secret's settlement,
+ * a withdrawal or resolution), so each one lands. A request listed again is
+ * open, not closed; a hidden list (a barring card) closes nothing. */
+export function closedAwaitingRecord(kept, previous, incoming) {
+  const open = new Set((incoming?.requests || []).map(request => request.id))
+  const next = new Map([...kept].filter(([id]) => !open.has(id)))
+  if (!incoming?.hidden) {
+    for (const request of previous?.requests || []) {
+      if (!open.has(request.id)) next.set(request.id, request)
     }
   }
-  return [...ids].sort()
+  return next.size === kept.size && [...next.keys()].every(id => kept.has(id)) ? kept : next
+}
+
+/** The ids of the requests the records in `messages` settle or close. */
+export const recordedRequestIds = messages => recordIds(messages, true)
+
+/** `closed` (closedAwaitingRecord) without the requests `messages` now
+ * records: kept only until their record lands, so a later history window
+ * never draws one from memory. */
+export function withoutRecorded(closed, messages) {
+  if (!closed?.size) return closed
+  const recorded = recordedRequestIds(messages)
+  const next = new Map([...closed].filter(([id]) => !recorded.has(String(id))))
+  return next.size === closed.size ? closed : next
+}
+
+/** The trace sources besides the records: the open requests, then those
+ * closed whose record `messages` does not hold yet (closedAwaitingRecord). */
+export function traceRequests(requests, closed, messages) {
+  const waiting = [...(withoutRecorded(closed, messages)?.values() || [])]
+    .filter(request => !(requests || []).some(open => open.id === request.id))
+  return waiting.length ? [...(requests || []), ...waiting] : requests
 }
 
 /** The row a turn's block follows when that turn's first reply row is
@@ -461,17 +490,33 @@ function pastRecords(messages, after) {
   return after
 }
 
-/** The active panel belongs after the latest saved, finished reply, never
- * after a user message or a currently running reply. The server anchor still
- * owns answer records, not this at-rest placement. */
-export function ownerBlockPlace({ messages, turnStarting, runningRoot = null, rootOf = () => null }) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i]
-    if (msg?.role !== 'assistant' || !rootOf(msg)) continue
-    if (turnStarting && rootOf(msg) === runningRoot) continue
-    return { after: i }
+/** The block's one placement, which every consumer reads: the panel, the
+ * traces, the nudge and the reply footers. `at` is the row the block follows
+ * (null: the end of the loaded window).
+ *
+ * Unpinned, the block follows the last loaded row of the server's block site
+ * (`owner_block_run_id`): the latest reply that no longer runs, which the
+ * server moves whenever a run leaves running (an end, Stop, a failure, or a
+ * park, whose reply never grows). The client never infers it from its own run
+ * state, so a reload and a second tab agree. A site with no loaded reply row (unknown, a
+ * run that failed before replying, outside this window) is the window's end.
+ * Pinned (the owner is in the block), it stays at the reply it
+ * was pinned to, and only then claims that reply as its answers' site.
+ *
+ * `detached`: a history window that is not the latest draws no unpinned
+ * block. `identity` is what a new pin holds. */
+export function ownerBlockPlacement({ messages, siteRunId = null, rootOf, pin = null, hasUnloadedNewer = false }) {
+  if (pin) {
+    return { at: ownerBlockIdentityIndex(messages, pin), identity: pin, claim: pin.runId ?? null, detached: false }
   }
-  return { after: null }
+  let at = null
+  for (let i = messages.length - 1; siteRunId && i >= 0; i -= 1) {
+    if (messages[i]?.role === 'assistant' && rootOf(messages[i]) === siteRunId) {
+      at = i
+      break
+    }
+  }
+  return { at, identity: ownerBlockIdentity(messages, at, rootOf), claim: null, detached: hasUnloadedNewer }
 }
 
 /** A pin names a saved reply, never its mutable index in a history window. */
@@ -487,6 +532,99 @@ export function ownerBlockIdentityIndex(messages, identity) {
   return index < 0 ? null : index
 }
 
+/**
+ * The block's tab-local state as one machine: its pin and the
+ * answers this tab is sending (`sending`, request ids, from Submit's press
+ * until its response: `send`, then `sent` whether accepted or not). While
+ * answers are on their way the block minimises at once: they stay drawn in place, greyed, and the unanswered
+ * entries fold into their trace in the press's own frame; the record that
+ * the accepting response commits then replaces them. `folds` is false when
+ * the owner is still in an unanswered entry: the block stays live while
+ * its answers are on their way.
+ *
+ * The pin: `released`: the block sits at the server's site. `pinned`: the
+ * owner is in the block, through any source (`panel`: focus inside it or a
+ * press held on it, while the page is shown; `chooser`: the file chooser it
+ * opened), and it stays at `at` (a saved reply's identity,
+ * ownerBlockIdentity). `grace`: the last source let go; it still stays at
+ * `at` until `until` (a wall-clock deadline, OWNER_BLOCK_GRACE_MS after the
+ * let-go), or until a source engages again. `expire` ends a grace: the
+ * chat's one timer sends it at the deadline, and a page shown again (whose
+ * timers a hidden page may have paused) sends it with `now`, which ends only
+ * a grace already past its deadline; an `engage` after the deadline starts a
+ * new pin. A press withdrawn (a touch that became a scroll) is no let-go:
+ * it returns to the grace it interrupted, to the same deadline (`resumed`),
+ * and otherwise releases without grace.
+ *
+ * A pin holds the requests the block drew (`holds`: `engage` records the
+ * live ids it is given, and while pinned, `hold` adds any the block draws
+ * since); it counts only while one of them is still live (ownerPinHolds),
+ * so requests asked after every one it held closed are placed at the
+ * server's site, never at an old pin. An accepted Submit or Restart now
+ * press (`submitted`) releases it at once, since a completed answer is no
+ * blur to wait out, and the panel's own let-go that follows it then changes
+ * nothing. A reload starts released.
+ */
+export const OWNER_BLOCK_GRACE_MS = 30000
+const NOTHING_SENDING = Object.freeze([])
+const NOTHING_HELD = Object.freeze([])
+export const OWNER_PIN_RELEASED = Object.freeze({ phase: 'released', at: null, until: null, resumed: null, holds: NOTHING_HELD, panel: false, chooser: false, sending: NOTHING_SENDING, folds: false })
+
+const unpinned = state => ({ ...state, phase: 'released', at: null, until: null, resumed: null, holds: NOTHING_HELD })
+const holdsAny = (state, live) => state.holds.some(id => live.includes(id))
+
+/** Whether the pin keeps the block where it is: pinned or in grace, and
+ * still holding a request that is live (`live`: the open requests' ids and
+ * those on their way). */
+export const ownerPinHolds = (state, live) => state.phase !== 'released' && holdsAny(state, live)
+
+export function ownerPinReducer(state, event) {
+  switch (event.type) {
+    case 'engage': {
+      const live = event.ids || NOTHING_HELD
+      // A grace past its deadline, or a pin holding nothing live, is over.
+      const over = state.phase !== 'released'
+        && ((state.phase === 'grace' && event.now >= state.until) || !holdsAny(state, live))
+      const from = over ? unpinned(state) : state
+      // Focus found in the block when the page is shown again, while a turn
+      // runs (`quiet`), only continues a pin that still holds: the owner was
+      // away when that turn started, so it starts none.
+      if (event.quiet && from.phase === 'released') return from
+      if (from[event.source] && from.phase === 'pinned') return from
+      const fresh = from.phase === 'released'
+      // `resumed`: the deadline of the grace this engage interrupted, which a
+      // withdrawn press returns to.
+      return { ...from, [event.source]: true, phase: 'pinned', at: fresh ? event.at : from.at, until: null,
+        resumed: from.phase === 'grace' ? from.until : from.resumed,
+        holds: fresh ? [...live] : [...new Set([...from.holds, ...live])] }
+    }
+    case 'hold': {
+      if (state.phase !== 'pinned' || !holdsAny(state, event.ids)) return state
+      const added = event.ids.filter(id => !state.holds.includes(id))
+      return added.length ? { ...state, holds: [...state.holds, ...added] } : state
+    }
+    case 'disengage': {
+      if (!state[event.source]) return state
+      const next = { ...state, [event.source]: false }
+      if (state.phase !== 'pinned' || next.panel || next.chooser) return next
+      if (!event.withdraw) return { ...next, phase: 'grace', until: event.now + OWNER_BLOCK_GRACE_MS, resumed: null }
+      // A withdrawn press (a touch that became a scroll) is no press: the
+      // grace it interrupted goes on to its deadline; with none, it releases.
+      return next.resumed == null ? unpinned(next) : { ...next, phase: 'grace', until: next.resumed, resumed: null }
+    }
+    case 'submitted':
+      return state.phase === 'released' && !state.panel ? state : { ...unpinned(state), panel: false }
+    case 'expire':
+      return state.phase === 'grace' && !(event.now < state.until) ? unpinned(state) : state
+    case 'send':
+      return { ...state, sending: event.ids, folds: event.folds !== false }
+    case 'sent':
+      return state.sending.length ? { ...state, sending: NOTHING_SENDING, folds: false } : state
+    default:
+      return state
+  }
+}
+
 /** A resumed turn hides old open requests unless the owner is still working in the panel. */
 export function ownerBlockAside({ ownerQueued = false, running = false, engaged = false }) {
   if (engaged) return false
@@ -494,30 +632,15 @@ export function ownerBlockAside({ ownerQueued = false, running = false, engaged 
 }
 
 /** One chat-owned decision for the open entries and their saved-origin trace.
- * A submitted answer can stay pinned during blur grace, but its unanswered
- * neighbours do not remain interactive. Their measured slots last only until
- * first reply text, when a same-origin trace may take their place. */
-export function ownerBlockPresentation({ aside = false, hidden = false, detached = false,
-  hasOwnSubmission = false, hasReplyText = false }) {
-  const sentOnly = aside || hasOwnSubmission
-  return {
-    aside,
-    sentOnly,
-    showOpenEntries: !sentOnly && !hidden && !detached,
-    reserveOpenSlots: hasOwnSubmission && !hasReplyText && !hidden && !detached,
-  }
-}
-
-/** Use MsgContent's own rendered-block projection (including a question's
- * closing message), not raw block types or the SSE buffer, to decide whether
- * the selected assistant payload paints its first text this render. */
-export function assistantReplyPaintsText(message, suppressedQuestionKeys = null) {
-  if (!message) return false
-  const blocks = Array.isArray(message.blocks) && message.blocks.length ? message.blocks
-    : message.content ? [{ type: 'text', content: message.content }] : []
-  return renderedBlockEntries(repairInterleavedQuestionText(blocks)).some(({ item }) =>
-    item?.type === 'text' && Boolean(item.content)
-      && !(item.ownerCard && suppressedQuestionKeys?.has(questionKey(item.ownerCard))))
+ * While the block has stepped aside (a turn runs, or the owner's own message
+ * waits) or this tab's answers are on their way (`sending`, request ids, from
+ * Submit's press), only what is being sent or was pressed is drawn: the open
+ * entries fold away, and their saved-origin trace stands in for them
+ * (questionTracePlaces), which the entries being sent, drawn in the block,
+ * need not. */
+export function ownerBlockPresentation({ aside = false, hidden = false, detached = false, sending = [], folds = true }) {
+  const sentOnly = aside || (folds && sending.length > 0)
+  return { aside, sentOnly, showOpenEntries: !sentOnly && !hidden && !detached, sending: detached ? [] : sending }
 }
 
 /** A pending (queued or steering) row that is the owner's own message and
@@ -564,7 +687,9 @@ export function recordPlaces(messages, { rootOf }) {
         return
       }
     }
-    const run = isAnswerRecord(msg) && typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
+    // Old records only: the server no longer writes `answered_during_run`
+    // (every record carries its site), but saved ones still place by it.
+    const run = typeof msg.answered_during_run === 'string' ? msg.answered_during_run : null
     if (!run) return
     const first = firstByRoot.get(run) ?? -1
     if (first < 0 || first > i) return
@@ -577,9 +702,9 @@ export function recordPlaces(messages, { rootOf }) {
 /** One saved-origin trace per question. Open projections and answer/closure
  * records carry the original asking run; a record drawn at that same reply
  * replaces its trace. No tab memory decides historical placement. */
-export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places, heldCids = new Set() }) {
-  const panelVisible = typeof presentation === 'boolean' ? presentation : presentation.showOpenEntries
-  const reservedAtPanel = typeof presentation === 'object' && presentation.reserveOpenSlots
+export function questionTracePlaces(messages, requests, panelAfter, presentation, { rootOf, places }) {
+  const panelVisible = presentation.showOpenEntries
+  const drawnSending = new Set(presentation.sending || [])
   const lastByRoot = new Map()
   messages.forEach((msg, i) => { if (msg?.role === 'assistant' && rootOf(msg)) lastByRoot.set(rootOf(msg), i) })
   const answeredAtOrigin = new Set()
@@ -606,15 +731,13 @@ export function questionTracePlaces(messages, requests, panelAfter, presentation
       if (!asked?.id) continue
       const root = asked.asking_run_id || msg.owner_block_run_id
       const at = lastByRoot.get(root)
-      if (at != null && !(heldCids.has(msg.cid) && at === recordAt)) {
-        items.set(asked.id, { at, asked: askedItem(asked) })
-      }
+      if (at != null) items.set(asked.id, { at, asked: askedItem(asked) })
     }
   })
   for (const request of requests || []) {
     const at = lastByRoot.get(request.asking_run_id)
     if (at == null) continue
-    if ((panelVisible || reservedAtPanel) && panelAfter === at) items.delete(request.id)
+    if ((panelVisible || drawnSending.has(request.id)) && panelAfter === at) items.delete(request.id)
     else items.set(request.id, { at, asked: askedItem(request) })
   }
   for (const id of answeredAtOrigin) items.delete(id)

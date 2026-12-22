@@ -15,7 +15,9 @@ from sqlalchemy.orm import Session
 from app import edit_clashes
 from app.database import get_db
 from app.deps import ProjectPrincipal, get_project_principal, reject_cross_site
-from app.routes.projects import _presence_actor, _project_for, _project_root, _publish_change_rows
+from app.routes.projects import (
+  _presence_actor, _project_for, _project_root, _publish_change_rows, _storage_refusals,
+)
 
 router = APIRouter(prefix="/api/projects", tags=["project-clashes"])
 
@@ -53,10 +55,11 @@ async def answer_replaced_note(
     if body.action == "dismiss":
       edit_clashes.dismiss(db, project.id, clash_id, actor)
     else:
-      changes = await edit_clashes.bring_back(
-        str(project.id), _project_root(project), clash_id, actor,
-        principal.display_name or principal.owner.username or "Collaborator",
-      )
+      with _storage_refusals():
+        changes = await edit_clashes.bring_back(
+          str(project.id), _project_root(project), clash_id, actor,
+          principal.display_name or principal.owner.username or "Collaborator",
+        )
       _publish_change_rows(db, project.id, changes)
   except edit_clashes.NoteGone as exc:
     raise HTTPException(409, str(exc)) from exc

@@ -6,6 +6,7 @@ import Pin from 'lucide-react/dist/esm/icons/pin.mjs'
 import PinOff from 'lucide-react/dist/esm/icons/pin-off.mjs'
 import Trash2 from 'lucide-react/dist/esm/icons/trash-2.mjs'
 import './Projects.css'
+import { useOverlayHost } from '../ui/PaneHost.jsx'
 
 const PROJECT_COLORS = [
   { name: 'Default', value: null },
@@ -30,6 +31,8 @@ export default function ProjectActions({
   onPin,
   onDelete,
 }) {
+  // Window-scoped by design (PaneHost.jsx): a menu placed at its trigger's on-screen position.
+  const windowHost = useOverlayHost('window').host
   const [open, setOpen] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -199,7 +202,7 @@ export default function ProjectActions({
             )}
           </div>
         </>,
-        document.body,
+        windowHost,
       )}
     </div>
   )

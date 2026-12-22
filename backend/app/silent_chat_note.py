@@ -3,7 +3,7 @@
 There is no chat-note tool: every tool call ends a model response, and
 continuing costs a new model request that re-reads the whole conversation,
 while a save's result carries nothing the agent needs. The agent writes the
-save as one marked block in ordinary reply text (``INSTRUCTION`` is what it
+save as one marked block in ordinary reply text (``BLOCK_RULE`` is what it
 reads, in ``skill/core.md`` and the helper prompt):
 
     [[mobius:chat-note]]
@@ -45,25 +45,41 @@ from pathlib import Path
 START = "[[mobius:chat-note]]"
 END = "[[/mobius:chat-note]]"
 FIELDS = ("title", "chat_summary", "digest_entry")
-# What every agent that keeps a chat note reads: skill/core.md and the helper
-# prompt carry it verbatim, and a turn whose system prompt predates it (a chat
-# started earlier keeps its prompt) or replaces it (a custom prompt) gets it
-# with the turn instead (``turn_context``).
-INSTRUCTION = (
-  "To save this chat's note, write this block in your reply text, each "
-  "marker alone on its own line and outside any code fence:\n"
+# How to write a save, as every agent that keeps a chat note reads it:
+# skill/core.md carries ``BLOCK_RULE`` verbatim after "Save it by", and the
+# helper prompt and ``turn_context`` carry ``INSTRUCTION``. A turn whose system
+# prompt predates it (a chat started earlier keeps its prompt) or replaces it
+# (a custom prompt) gets it with the turn instead (``turn_context``).
+BLOCK_RULE = (
+  "writing this block in your reply text, each marker alone on its own line "
+  "and outside any code fence:\n"
   f"{START}\n"
   '{"title": "...", "chat_summary": "...", "digest_entry": "..."}\n'
   f"{END}\n"
   "The body is one JSON object with any of those string fields, written in "
-  "place of the dots; omit the ones that have not changed. Writing the block "
-  "is the only way to save the note: it costs no tool call, and Möbius saves "
-  "it as soon as that text is complete and hides it from the owner. It may go "
-  "in any reply text, so for an early save write it in the text before the "
-  "step it must precede. Several blocks are saved in order. A block inside a "
-  "code fence, or a marker not alone on its line, is shown as written and not "
-  "saved; that, and any block that fails, is reported at your next turn."
+  "place of the dots; include only the fields that changed. Writing the block "
+  "is the only way to save the note and costs no tool call. Möbius saves the "
+  "block as soon as its text is complete and hides it from the owner; several "
+  "blocks are saved in order. When a save must precede a step (such as "
+  "completing a Goal), write it in the text before that step. A block inside "
+  "a code fence, or a marker not alone on its line, is shown as written and "
+  "not saved; that, and any block that fails, is reported at your next turn."
 )
+# What the note's fields mean, for agents that do not read skill/core.md. The
+# journal (``digest_entry``, stored under ``## Digest``) is sparse: continuity
+# comes from the transcript, never from the note.
+FIELD_RULES = (
+  "The chat summary (chat_summary) is two short paragraphs, replaced whole: "
+  "the purpose and important decisions and outcomes, then the current state, "
+  "open work and any standing instructions the owner gave for this chat; "
+  "update it when the state changes. Add a journal entry "
+  "(digest_entry) only when something worth keeping happens: a decision and "
+  "its reason, a finding or surprise, a correction, a finished outcome, or a "
+  "new open thread. Most turns need none. Write one to three plain sentences "
+  "without identifiers. Möbius rebuilds context from the transcript, so the "
+  "note is never a recovery copy."
+)
+INSTRUCTION = f"Save this chat's note by {BLOCK_RULE}"
 _FAILURES_FILE = "silent-chat-note-failures.json"
 _EXCERPT_CHARS = 600
 
@@ -224,7 +240,7 @@ def turn_context(
   Failures are told once: the first run that reads them claims them, a retry
   of that same run's context sees them again, and any later run drops them.
   """
-  parts = [] if START in system_prompt else [INSTRUCTION]
+  parts = [] if START in system_prompt else [f"{INSTRUCTION} {FIELD_RULES}"]
   path = _failures_path(data_dir, chat_id)
   try:
     saved = json.loads(path.read_text(encoding="utf-8"))

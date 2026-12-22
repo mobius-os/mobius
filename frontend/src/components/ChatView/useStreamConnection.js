@@ -226,7 +226,9 @@ const KEPT_SOCKET_DEADMAN_MS = 40000
  *   (`owner_requests_changed`), once the reply text above it has revealed.
  * @param {(questionKey: string) => void} [callbacks.onQuestionResponseStart]
  *   Fired in the same React commit as the first renderable assistant activity
- *   after an answer. The answer patch itself is not response activity.
+ *   after an answer (a card's, or an owner-requests answer's started turn:
+ *   attachStartedTurn's `responseKey`). The answer patch itself is not
+ *   response activity.
  * @param {boolean} [callbacks.transportActive=true] Whether this ChatView is
  *   the painted pane runtime. A hidden retained owner keeps state but cannot
  *   attach a socket.
@@ -1022,6 +1024,7 @@ export default function useStreamConnection(chatId, {
       let isCatchUp = true
       let catchUpItems = []
       let catchUpAssistantMessageId = null
+      let catchUpRefreshRequested = false
       let seededByServerSnapshot = false
 
       const applyStreamItems = (updater) => {
@@ -1036,6 +1039,15 @@ export default function useStreamConnection(chatId, {
 
       const commitCatchUp = () => {
         if (!isCatchUp) return
+        // The stream now belongs to another reply than the one this tab was
+        // showing: that reply ended without this socket seeing its end (for
+        // example a restart paused it and the server resumed in a new run).
+        // Only the transcript has how it ended; the tab's copy of it is
+        // whatever partial it last read, so ask for one authoritative read
+        // unless this catch-up already asked for one.
+        const previousReplyId = latestAssistantMessageIdRef.current
+        const replyReplaced = !catchUpRefreshRequested && !!previousReplyId
+          && !!catchUpAssistantMessageId && previousReplyId !== catchUpAssistantMessageId
         if (catchUpItems.length > 0) {
           // Reconcile-into-existing (lever 2c): merge the replayed items onto
           // the on-screen items by key so unchanged items keep their object +
@@ -1069,7 +1081,8 @@ export default function useStreamConnection(chatId, {
         // commit after the reveal cap); a pre-reveal mount commit is covered by
         // hide-then-reveal and a kept socket produces no commit at all.
         setCatchUpCommitSeq(s => s + 1)
-        settleOwnedCatchUp()
+        if (replyReplaced) refreshThenSettleCatchUp({ force: true, authoritative: true })
+        else settleOwnedCatchUp()
       }
 
       const patchCatchUpQuestionAnswers = (questionId, answers, disposition) => {
@@ -1521,6 +1534,7 @@ export default function useStreamConnection(chatId, {
               // ask for it. One authoritative read at a known boundary; the
               // event log replays the cut once per connection, not on a timer.
               onNeedsRefreshRef.current?.({ force: true })
+              catchUpRefreshRequested = true
             } else {
               streamTurnOwnerRef.current = newStreamTurnOwner()
               onSteeredIntoTurnRef.current?.({
@@ -1760,11 +1774,15 @@ export default function useStreamConnection(chatId, {
 
   // Owner answers sent through their own endpoint (OwnerRequestsPanel) that
   // started a turn attach to it as a recovered card answer's send does.
-  const attachStartedTurn = useCallback(() => {
+  // `responseKey` names that answer: the started turn's first renderable
+  // activity publishes it through onQuestionResponseStart, as a card answer's
+  // does. The turn starts from nothing, so its baseline is the empty surface.
+  const attachStartedTurn = useCallback(({ responseKey = null } = {}) => {
     resetForStartedTurn()
     disconnect()
+    if (responseKey) armQuestionResponse(responseKey, [])
     connectRef.current?.(true)
-  }, [disconnect, resetForStartedTurn])
+  }, [armQuestionResponse, disconnect, resetForStartedTurn])
 
   const sendMessage = useCallback(async (
     text,

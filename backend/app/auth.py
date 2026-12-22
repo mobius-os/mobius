@@ -36,6 +36,26 @@ AGENT_RUN_TOKEN_TTL = timedelta(hours=26)
 # versions can still be verified and upgraded after a successful login.
 PASSWORD_HASH_PREFIX = "bcrypt-sha256$v1$"
 
+# bcrypt work factor for new hashes (about 0.2 s of CPU each). Verification
+# reads the cost from the stored hash, so changing this never affects existing
+# credentials. The backend test suite lowers it to bcrypt's minimum in
+# tests/conftest.py; test_password_hashing.py guards the shipped value.
+BCRYPT_ROUNDS = 12
+
+# Stored for an owner that has no browser password yet (a desktop-bootstrapped
+# machine, where sign-in goes through the desktop pass). Real hashes always
+# start with ``PASSWORD_HASH_PREFIX`` or a legacy ``$2`` bcrypt string, so a '!'
+# can never collide with one. ``verify_password`` already returns False for it,
+# so browser login stays closed until the owner sets a password; it is the
+# marker ``update-owner-credentials.py`` reads to allow that first password with
+# no current one to verify.
+UNUSABLE_PASSWORD_HASH = "!"
+
+
+def password_is_set(hashed: str) -> bool:
+  """False only for the unusable marker left when no password was ever set."""
+  return not hashed.startswith("!")
+
 
 def _password_digest(password: str) -> bytes:
   """Returns a fixed-width bcrypt input derived from the full password."""
@@ -45,7 +65,7 @@ def _password_digest(password: str) -> bytes:
 def hash_password(password: str) -> str:
   """Returns a versioned bcrypt hash covering the full password."""
   bcrypt_hash = bcrypt.hashpw(
-    _password_digest(password), bcrypt.gensalt(rounds=12)
+    _password_digest(password), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)
   ).decode("ascii")
   return PASSWORD_HASH_PREFIX + bcrypt_hash
 

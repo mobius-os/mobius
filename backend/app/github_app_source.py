@@ -15,6 +15,7 @@ instead of repeating itself.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import hashlib
 import re
@@ -136,6 +137,7 @@ async def push_accepted_source(
   local_app_id: str,
   accepted_commit: str,
   files: list[dict[str, str]],
+  before_first_write: Callable[[], Awaitable[None]] | None = None,
 ) -> PushedSource:
   """Push one accepted source tree, or reuse its managed GitHub commit.
 
@@ -143,7 +145,21 @@ async def push_accepted_source(
   created under it when absent. An existing repository is continued only when
   it has the requested visibility, belongs to that account, and its ``main``
   is provably this app's.
+
+  ``before_first_write`` runs once, after every read this push needs and right
+  before it first changes GitHub; what it raises stops the push with nothing
+  sent. It never runs when this exact revision is already there.
   """
+  wrote = False
+
+  async def write(method: str, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    nonlocal wrote
+    if not wrote and before_first_write is not None:
+      await before_first_write()
+    wrote = True
+    payload, _ = await github_json(github, method, path, body=body)
+    return payload
+
   login = str(user.get("login") or "")
   if not login or not isinstance(user.get("id"), int):
     raise HTTPException(502, "GitHub did not return the connected account.")
@@ -154,8 +170,8 @@ async def push_accepted_source(
   )
   created_repository = repo_status == 404
   if created_repository:
-    repo, _ = await github_json(
-      github, "POST", "/user/repos",
+    repo = await write(
+      "POST", "/user/repos",
       body={
         "name": destination.repository_name,
         "description": destination.description,
@@ -243,8 +259,7 @@ async def push_accepted_source(
       (item for item in files if item["path"] == "mobius.json"), files[0],
     )
     seed_path = quote(seed["path"], safe="/")
-    initialized, _ = await github_json(
-      github,
+    initialized = await write(
       "PUT",
       f"/repos/{encoded_repo}/contents/{seed_path}",
       body={
@@ -263,8 +278,8 @@ async def push_accepted_source(
 
   tree_items = []
   for item in files:
-    blob, _ = await github_json(
-      github, "POST", f"/repos/{encoded_repo}/git/blobs",
+    blob = await write(
+      "POST", f"/repos/{encoded_repo}/git/blobs",
       body={
         "content": item["content_base64"],
         "encoding": "base64",
@@ -279,15 +294,15 @@ async def push_accepted_source(
       "type": "blob",
       "sha": blob_sha,
     })
-  tree, _ = await github_json(
-    github, "POST", f"/repos/{encoded_repo}/git/trees",
+  tree = await write(
+    "POST", f"/repos/{encoded_repo}/git/trees",
     body={"tree": tree_items},
   )
   tree_sha = str(tree.get("sha") or "").lower()
   if not _SHA1.fullmatch(tree_sha):
     raise HTTPException(502, "GitHub did not return the source tree.")
-  commit, _ = await github_json(
-    github, "POST", f"/repos/{encoded_repo}/git/commits",
+  commit = await write(
+    "POST", f"/repos/{encoded_repo}/git/commits",
     body={
       "message": (
         f"{destination.commit_verb} {app.name} from Möbius\n\n"
@@ -300,8 +315,8 @@ async def push_accepted_source(
   source_commit_sha = str(commit.get("sha") or "").lower()
   if not _SHA1.fullmatch(source_commit_sha):
     raise HTTPException(502, "GitHub did not return the source commit.")
-  await github_json(
-    github, "PATCH", f"/repos/{encoded_repo}/git/refs/heads/main",
+  await write(
+    "PATCH", f"/repos/{encoded_repo}/git/refs/heads/main",
     body={"sha": source_commit_sha, "force": False},
   )
   return PushedSource(repository, source_commit_sha, repo, created_repository)

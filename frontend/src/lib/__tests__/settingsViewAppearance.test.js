@@ -28,6 +28,10 @@ const updates = readFileSync(
 const updateCss = readFileSync(
   new URL('../../components/SettingsView/PlatformUpdates.css', import.meta.url), 'utf8',
 )
+const walletCss = readFileSync(
+  new URL('../../components/SettingsView/WalletSection.css', import.meta.url),
+  'utf8',
+)
 const requests = readFileSync(
   new URL('../../components/SettingsView/usePlatformUpdates.js', import.meta.url), 'utf8',
 )
@@ -55,8 +59,8 @@ test('version details distinguish served Möbius from its container identity', (
   assert.match(updates, /platformVersionIdentity\(versionPlatform, version\)/)
   assert.match(updates, /containerVersionIdentity\(version\)/)
   assert.match(updates, /contained_upstream_committed_at/)
-  assert.match(updates, /<dt>Code<\/dt>/)
-  assert.match(updates, /<dt>Container<\/dt>/)
+  assert.match(updates, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(updates, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(updates, /mobiusVersion\.primarySha/)
   assert.match(updates, /containerVersion\.sha/)
   assert.doesNotMatch(updates, /Current with upstream|Last checked|upstream_checked_at/)
@@ -86,6 +90,9 @@ function mountUpdates(t) {
   let restarts = 0
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.mock.method(performance, 'now', () => now)
+  // The view's update repair listens for a page restore on window.
+  const stubbedWindow = !globalThis.window
+  if (stubbedWindow) globalThis.window = new EventTarget()
   const update = {
     platform: {
       state: 'restart_needed', needs_restart: true, available: false,
@@ -95,7 +102,10 @@ function mountUpdates(t) {
     clearError() {}, restart() { restarts++ },
   }
   const view = renderHook(() => PlatformUpdatesView({ update }))
-  t.after(() => view.unmount())
+  t.after(() => {
+    view.unmount()
+    if (stubbedWindow) delete globalThis.window
+  })
   return {
     view,
     restarts: () => restarts,
@@ -181,7 +191,15 @@ test('provider rows keep six-dot background priority without reorder chrome', ()
   assert.match(view, /<GripVertical size=\{18\} strokeWidth=\{2\}/)
   assert.doesNotMatch(view, /settings-agent-group__reorder|>Reorder<|model-trigger__caret/)
   assert.match(view, /background-task priority/)
-  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--surface\);/s)
+  // A row paints its own opaque fill (the held row lifts off the list while
+  // dragging); it uses the list's one fill: the page colour in dark, the card
+  // surface in light.
+  assert.match(css, /\.settings-bg-row\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
+  assert.match(pageCss, /\.settings-list\s*\{[^}]*--settings-list-fill:\s*var\(--surface\);[^}]*background:\s*var\(--settings-list-fill\);/s)
+  assert.match(pageCss, /\[data-theme="dark"\] \.settings-list \{ --settings-list-fill: var\(--bg\); \}/)
+  // Fills painted inside a list use the same one fill, so dark shows no grey band.
+  assert.match(css, /\.settings-bg-row__effort-dot\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
+  assert.match(walletCss, /\.wallet-day__title\s*\{[^}]*background:\s*var\(--settings-list-fill, var\(--surface\)\);/s)
   assert.match(css, /\.settings-bg-row__effort-visual\s*\{[^}]*min-width:\s*68px;/s)
   assert.doesNotMatch(view, /dropPosition|settings-bg-row--drop-before|settings-bg-row--drop-after/)
   assert.doesNotMatch(css, /settings-bg-row--drop-before|settings-bg-row--drop-after/)
@@ -212,7 +230,7 @@ test('credits open as their own page from a row between Profile and Möbius mode
   assert.match(view, /creditsOpen\) \{[\s\S]*?title="Credits"[\s\S]*?backLabel="Back to Möbius"\s+onBack=\{\(\) => openDetailPage\(MOBIUS_ACCOUNT_PAGE\)\}[\s\S]*?detailBody = <AccountCredits wallet=\{wallet\} \/>/)
   // Settings owns the one wallet both pages share, read only while one is
   // open; the Credits page does not, so stepping back mid-checkout keeps it.
-  assert.match(view, /const wallet = useWallet\(\{ active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
+  assert.match(view, /const wallet = useWallet\(\{ queryClient, active: active && showOwnerAccounts && \(mobiusAccountOpen \|\| creditsOpen\) \}\)/)
   assert.doesNotMatch(credits, /useWallet\(/)
   assert.doesNotMatch(accountPage, /\/identity\/credits/)
   // Recent activity can run long, so it comes last on the Credits page.
@@ -276,28 +294,52 @@ test('Settings keeps spacious grouped lists and full model summaries', () => {
   assert.match(providerPage, /<ModelSheet[\s\S]*onEffortChange=\{onEffortChange\}/)
 })
 
-test('compact Updates pairs its status with actions without redundant success copy', () => {
+test('Updates is a grouped list: the update row and the restart row, each with its action', () => {
   assert.match(updates, /platform-updates__heading[\s\S]*role="status"/)
   assert.doesNotMatch(updates, /No action needed\./)
   assert.match(updates, /Confirm restart/)
-  assert.match(updates, /className={`settings__btn settings__btn--sm/)
-  // Dedicated restart sits left of the one next action; the version rows keep
-  // a third column for the automatic updates' Schedule button.
-  assert.match(updates, /platform-updates__actions">\s*<button className="settings__btn settings__btn--outline settings__btn--sm"[^\n]*pressRestart\('dedicated'\)[\s\S]*?: 'Restart'\}\s*<\/button>\s*\{repairReason \?/)
-  assert.match(updates, /platform-updates__version-row">\s*<dl className="platform-updates__versions">[\s\S]*<\/dl>\s*\{automatic\}/)
-  assert.match(updateCss, /\.platform-updates__version-row\s*\{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto;[^}]*align-items:\s*center;/s)
-  assert.match(updateCss, /\.platform-updates__versions\s*\{[^}]*grid-template-columns:\s*subgrid;/s)
-  assert.match(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
-  assert.doesNotMatch(updateCss, /\.platform-updates > \.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
+  assert.match(updates, /className="settings__btn settings__btn--sm settings__btn--outline"/)
+  // The same list and row classes as the other Settings sections, two rows.
+  assert.match(updates, /className="settings-list platform-updates"/)
+  assert.equal((updates.match(/className="settings-item settings-item--icon-row platform-updates__row"/g) || []).length, 2)
+  // Both versions describe the update, not the Restart action.
+  assert.match(updates, /role="status">\{status\}<\/span>\s*<span className="settings-item__sub[^"]*">Code [^\n]+\n\s*<span className="settings-item__sub[^"]*">Container /)
+  assert.match(updates, /settings-item__title">Restart<\/span>\s*<span className="settings-item__sub[^"]*">Briefly pauses active chats<\/span>[\s\S]*?settings__btn settings__btn--outline settings__btn--sm[\s\S]*?: 'Restart'/)
+  assert.match(updates, /pressRestart\('dedicated'\)[\s\S]*?<div className="settings-item-panel platform-updates__notes">\s*\{confirmRestart === 'dedicated' && <p[^>]*>Restarting briefly pauses active chats/)
+  // The Version rows and the automatic update rows follow as rows of the same list.
+  assert.match(updates, /Confirm within 4 seconds, or let this prompt expire\.<\/p>\}\s*<\/div>\s*\{versionRows\}\s*\{automatic\}\s*<\/div>/)
+  // Row notes collapse when there is nothing to say.
+  assert.match(updateCss, /\.platform-updates__notes:empty\s*\{\s*display:\s*none;/)
+  assert.match(updateCss, /\.platform-updates__actions\s*\{[^}]*justify-content:\s*flex-end;/s)
+  assert.doesNotMatch(updateCss, /\.platform-updates__actions\s*\{[^}]*flex-direction:\s*column;/s)
   assert.doesNotMatch(updateCss, /platform-updates__maintenance/)
 })
 
 
+test('Updates, Sidebar and Session rows are the ordinary icon row of Keys and Shared folders', () => {
+  // The accent dot marks a waiting update; green and red mark the schedule.
+  const dot = updateCss.match(/\.settings-item__icon--dot::after\s*\{([^}]*)\}/)[1]
+  for (const decl of ['top: 4px', 'right: 4px', 'width: 6px', 'height: 6px']) assert.ok(dot.includes(decl), decl)
+  const iconRows = [
+    [updates, /<DownloadCircle /], [updates, /<Reload /],
+    [readFileSync(new URL('../../components/SettingsView/AutomaticUpdatesRows.jsx', import.meta.url), 'utf8'), /<Calendar /],
+    [readFileSync(new URL('../../components/SettingsView/SidebarSettings.jsx', import.meta.url), 'utf8'), /<SidebarLeft /],
+    [view, /<Desktop /],
+  ]
+  for (const [src, icon] of iconRows) {
+    assert.match(src, /settings-item settings-item--icon-row/)
+    assert.match(src, /<span className=[^>]*settings-item__icon[^>]*aria-hidden="true">/)
+    assert.match(src, icon)
+  }
+  assert.match(pageCss, /\.settings-item--icon-row\s*\{\s*min-height:\s*66px;/)
+})
+
 test('Updates offers one repair-or-next-step action and hides raw error dumps', () => {
   // The repair path is folded into the single primary action, not a second
   // button competing with "Review update".
-  // The dedicated Restart comes first; it is not a repair or next step.
-  assert.match(updates, /platform-updates__actions">\s*<button [^\n]*pressRestart\('dedicated'\)[\s\S]*?<\/button>\s*\{repairReason \? \([\s\S]*?<UpdateRepairAction[\s\S]*?buttonRef=\{actionRef\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  assert.match(updates, /platform-updates__actions">\s*\{repairReason \? \(\s*<button ref=\{actionRef\}[^>]*onClick=\{repair\.start\}[\s\S]*?\) : \(\s*<button ref=\{actionRef\}/)
+  // Its failure note sits in the row's notes panel, never in the actions.
+  assert.match(updates, /platform-updates__notes">\s*\{repairReason && repair\.failed && <UpdateRepairFailedNote \/>\}/)
   assert.doesNotMatch(updates, /Finish installed update|Review all updates|Check for more/)
   // Raw npm/build/rollback error text is not shown in Settings; it goes to the
   // repair chat instead. Human-facing activation guidance stays visible.
@@ -315,8 +357,8 @@ test('provider actions keep their full labels on one line without a width cap', 
 test('simple Updates keeps versions and dedicated restart visible outside optional details', () => {
   const visible = updates.slice(0, updates.indexOf('{review && ('))
   assert.match(visible, />Updates<\/h2>/)
-  assert.match(visible, /<dt>Code<\/dt>/)
-  assert.match(visible, /<dt>Container<\/dt>/)
+  assert.match(visible, /settings-item__sub[^"]*">Code <span className="platform-updates__version">\{/)
+  assert.match(visible, /settings-item__sub[^"]*">Container <span className="platform-updates__version">\{/)
   assert.match(visible, /pressRestart\('dedicated'\)/)
 })
 
@@ -325,22 +367,35 @@ test('external update instructions come from the activation owner, not a second 
   assert.doesNotMatch(updates, /scripts\/deploy-prod\.sh|hostMaintenanceNeeded|little maintenance/)
 })
 
-test('only top provider actions are pills; Updates inherits standard Settings corners', () => {
+test('provider actions and Updates share the one Button corner; neither is a pill', () => {
   const providerCss = readFileSync(new URL('../../components/ProviderAuth/ProviderAuth.css', import.meta.url), 'utf8')
-  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
-  assert.match(buttonCss, /\.settings__btn\s*\{[^}]*border-radius:\s*8px;/s)
+  const buttonCss = readFileSync(new URL('../../components/ui/Button.css', import.meta.url), 'utf8')
+  // The corner is the shared control token; 8px is its default and its fallback.
+  assert.match(buttonCss, /\.m-btn,\s*\.settings__btn\s*\{[^}]*border-radius:\s*var\(--m-radius-control,\s*8px\);/s)
+  const indexCss = readFileSync(new URL('../../index.css', import.meta.url), 'utf8')
+  assert.match(indexCss, /--m-radius-control:\s*8px;/)
   assert.doesNotMatch(updateCss, /border-radius:\s*999px/)
-  assert.match(providerCss, /\.provider-row__action\s*\{[^}]*border-radius:\s*999px;/s)
+  assert.doesNotMatch(providerCss, /\.provider-row__action\s*\{[^}]*border-radius/s)
 })
 
-test('an outline button keeps its quiet hover instead of the solid one', () => {
-  const buttonCss = readFileSync(new URL('../../components/SettingsView/settingsButtons.css', import.meta.url), 'utf8')
-  const solid = buttonCss.match(/(\.settings__btn:hover[^{]*)\{/)?.[1]
-  const outline = buttonCss.match(/(\.settings__btn\.settings__btn--outline:hover[^{]*)\{[^}]*background:\s*var\(--surface-2\)/s)?.[1]
-  assert.ok(solid && outline, 'both hover rules exist')
-  // Selector weight in classes, pseudo-classes and attributes: the outline rule must not be lighter.
-  const weight = selector => (selector.match(/\.[\w-]+|:(?!:)[\w-]+|\[[^\]]+\]/g) || []).length
-  assert.ok(weight(outline) >= weight(solid), 'outline hover is at least as specific as the solid hover')
+test('an outline button keeps its quiet hover instead of the filled one', () => {
+  const buttonCss = readFileSync(new URL('../../components/ui/Button.css', import.meta.url), 'utf8')
+  const filled = buttonCss.match(/(\.settings__btn:where\(:hover[^{]*)\{/)
+  const outline = buttonCss.match(/(\.settings__btn--outline:where\(:hover[^{]*)\{[^}]*background:\s*var\(--hover-wash, var\(--surface-2\)\)/s)
+  assert.ok(filled && outline, 'both hover rules exist')
+  // Each weighs one class (the states sit in :where), so the later rule wins.
+  assert.ok(outline.index > filled.index, 'the outline hover comes after the filled hover')
+})
+
+test('a tap outside the Update schedule or Release channel sheet only closes it', () => {
+  // Both are popover="auto" sheets; the browser hands the dismissing tap's
+  // click to whatever lies under the ::backdrop unless the guard holds it.
+  for (const name of ['AutomaticUpdatesRows.jsx', 'VersionRows.jsx']) {
+    const src = readFileSync(new URL(`../../components/SettingsView/${name}`, import.meta.url), 'utf8')
+    assert.match(src, /import \{ guardDismissTap \} from '\.\.\/\.\.\/lib\/popoverDismissTap\.js'/, name)
+    assert.match(src, /useEffect\(\(\) => open \? guardDismissTap\(panelRef\.current\) : undefined, \[open\]\)/, name)
+    assert.match(src, /ref=\{panelRef\}[^>]*popover="auto" role="dialog"/, name)
+  }
 })
 
 test('the Schedule panel floats over the page: centred on the Updates card, or a sheet on a phone', () => {
@@ -369,4 +424,29 @@ test('every Settings layout scrolls its last rows clear of the device bottom bar
 
 test('AI providers shows the Möbius logo through the shared colour mark, not a Settings-only override', () => {
   assert.doesNotMatch(css, /\.csp__mobius-logo/)
+})
+
+test('the Updates row keeps its status readable on a phone: actions wrap and stack', () => {
+  // The status keeps a readable width beside the actions; two actions or a
+  // long label move under it instead of squeezing it to a few letters.
+  assert.match(updateCss, /\.platform-updates__row \{ flex-wrap: wrap;/)
+  assert.match(updateCss, /\.platform-updates__row > \.settings-item__body \{ flex: 1 1 160px; \}/)
+  assert.match(updateCss, /\.platform-updates \.platform-updates__actions \{ flex: 0 1 auto; min-width: 0; flex-wrap: wrap;/)
+  assert.match(updateCss, /@container settings \(max-width: 340px\) \{[\s\S]*?\.platform-updates \.platform-updates__row \{ flex-direction: column;/)
+})
+
+test('effort stops on touch: 44 px tall areas that meet halfway and do not grow with the selected dot', () => {
+  const stepperCss = readFileSync(new URL('../../components/ui/EffortStepper.css', import.meta.url), 'utf8')
+  const stepper = readFileSync(new URL('../../components/ui/EffortStepper.jsx', import.meta.url), 'utf8')
+  const touch = stepperCss.match(/@media \(pointer: coarse\) \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(touch, /\.effort-stepper__track \{ container-type: inline-size; \}/)
+  assert.match(touch, /--effort-reach: min\(22px, \(100cqi - 13px\) \/ \(2 \* max\(1, var\(--effort-stops, 2\) - 1\)\)\)/,
+    'each area reaches halfway to its neighbour, so two areas never overlap')
+  assert.match(touch, /top: -17px;\s*bottom: -17px;/)
+  assert.doesNotMatch(touch, /inset: -15px/, 'a square area overlaps the next stop')
+  assert.match(touch, /\.effort-stepper__stop--on::after \{ transform: scale\(calc\(1 \/ 1\.3\)\); \}/,
+    'the selected dot grows, its touch area does not')
+  assert.match(touch, /\.effort-stepper__stop \{ transition: background 0\.15s, border-color 0\.15s; \}/,
+    'on touch the scale does not animate, so the area never moves under a quick second tap')
+  assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
 })

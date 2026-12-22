@@ -418,6 +418,7 @@ def list_app_schedules(
     if schedule is None:
       continue
     cron, job = schedule
+    choice = app_cron.read_schedule_choice(app.id)
     try:
       declaration = _app_zone_declaration(app)
     except ValueError:
@@ -433,6 +434,7 @@ def list_app_schedules(
       timezone=declaration[0] if declaration else None,
       zone_cron=declaration[1] if declaration else None,
       server_timezone=server_timezone,
+      paused=choice is not None and choice.paused,
     ))
   return rows
 
@@ -611,9 +613,11 @@ async def update_app_schedule(
   Authorized for the owner OR for the app itself. This is the schedule
   counterpart to run-job: a mini-app settings screen can tune its own
   recurring job, but an app token cannot rewrite a sibling's crontab.
-  The scaffold writes both the live crontab and durable init-cron.sh so
-  the change survives container restarts, and the recorded owner provenance
-  keeps it across app updates that leave the schedule contract unchanged.
+  The scaffold writes the durable init-cron.sh declaration so the change
+  survives container restarts, and the recorded owner provenance keeps it
+  across app updates that leave the schedule contract unchanged. A body of
+  only ``{"paused": bool}`` keeps the saved cadence and decides whether the
+  live crontab entry is installed.
   """
   require_installation_owner_control(principal)
   if principal.app_id is not None and principal.app_id != app_id:
@@ -639,11 +643,45 @@ def _update_app_schedule_unlocked(app: models.App, body: schemas.AppScheduleUpda
   """Validate and save while the route owns the lifecycle and source locks."""
   app_id = app.id
   from app import cron_tz
+  from app.applied_app_runtime import runtime_root, AppliedRuntimeUnavailable
   try:
-    validate_cron_expr(body.cron)
+    accepted_root = runtime_root(app)
+  except AppliedRuntimeUnavailable as exc:
+    raise HTTPException(409, str(exc)) from exc
+  previous = app_cron.read_schedule_choice(app_id)
+  manifest_schedule = _manifest_schedule(accepted_root)
+  cron = body.cron
+  source = "owner"
+  timezone = (body.timezone or "").strip() or None
+  job_name = body.job or "fetch.sh"
+  if cron is None and previous is not None and (accepted_root / previous.job).is_file():
+    # Pausing or resuming keeps the saved cadence, zone and who chose them.
+    cron, job_name, timezone, source = (
+      previous.cron, previous.job, previous.timezone, previous.source,
+    )
+  elif cron is None:
+    live = app_cron.read_crontab()
+    if live is None:
+      raise app_cron.CronInfrastructureError(500, "Could not read the current schedule.")
+    schedule = _app_schedule(app, live, accepted_root)
+    if schedule is None:
+      raise HTTPException(404, "This app has no recurring schedule.")
+    cron, job_name = schedule
+    try:
+      declaration = _app_zone_declaration(app)
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+    if declaration is not None:
+      timezone, cron = declaration
+    elif _has_live_wall_clock_gate(Path(app.source_dir), live):
+      raise HTTPException(409, "The schedule's timezone declaration is missing.")
+    # Pausing a manifest default does not turn it into an owner override.
+    if manifest_schedule == (cron, job_name):
+      source = "manifest"
+  try:
+    validate_cron_expr(cron)
   except ManifestContractError as exc:
     raise HTTPException(status_code=400, detail=str(exc)) from exc
-  timezone = (body.timezone or "").strip() or None
   if timezone is not None:
     # A zone-owned schedule is durable data: body.cron is the wall time
     # in that zone, and the crontab entry is an every-minute materialization
@@ -652,47 +690,40 @@ def _update_app_schedule_unlocked(app: models.App, body: schemas.AppScheduleUpda
       raise HTTPException(
         status_code=400, detail=f"Unknown IANA timezone: {timezone!r}",
       )
-    if cron_tz.parse_wall_clock_cron(body.cron) is None:
+    if cron_tz.parse_wall_clock_cron(cron) is None:
       raise HTTPException(
         status_code=400,
         detail="A timezone-owned schedule must be a fixed wall time "
                "('m h * * *' or 'm h * * 1-5').",
       )
   source_dir = Path(app.source_dir)
-  job_name = body.job or "fetch.sh"
   if "/" in job_name or "\\" in job_name or not job_name.strip():
     raise HTTPException(status_code=400, detail="Invalid job filename.")
   job_path = source_dir / job_name
-  from app.applied_app_runtime import runtime_root, AppliedRuntimeUnavailable
-  try:
-    accepted_root = runtime_root(app)
-  except AppliedRuntimeUnavailable as exc:
-    raise HTTPException(409, str(exc)) from exc
   if not (accepted_root / job_name).is_file():
     raise HTTPException(status_code=400, detail="Job script not found in the applied revision.")
   slug = app.slug
-  manifest_schedule = _manifest_schedule(accepted_root)
+  paused = body.paused if body.paused is not None else previous is not None and previous.paused
   # Provenance lets accepted updates keep this choice instead of resetting it
   # to the manifest default (see app_cron.owner_schedule_to_keep). It is
   # recorded before registering, so no declaration exists without it.
   with app_cron.schedule_choice_rollback(app_id):
     app_cron.record_schedule_choice(app_id, app_cron.ScheduleChoice(
-      source="owner",
-      cron=body.cron,
+      source=source,
+      cron=cron,
       job=job_name,
       timezone=timezone,
       manifest_default=manifest_schedule[0] if manifest_schedule else None,
+      paused=paused,
     ))
     if timezone is not None:
-      materialized = cron_tz.materialize_zone_cron(body.cron, timezone)
+      materialized = cron_tz.materialize_zone_cron(cron, timezone)
       app_cron.register_cron(
         slug, materialized, job_path, app_id,
-        timezone=timezone, zone_cron=body.cron,
+        timezone=timezone, zone_cron=cron,
       )
-      return {
-        "cron": materialized, "job": job_name,
-        "timezone": timezone, "zone_cron": body.cron,
-      }
-    app_cron.register_cron(slug, body.cron, job_path, app_id)
-  return {"cron": body.cron, "job": job_name, "timezone": None,
-          "zone_cron": None}
+    else:
+      materialized = cron
+      app_cron.register_cron(slug, cron, job_path, app_id)
+  return {"cron": materialized, "job": job_name, "timezone": timezone,
+          "zone_cron": cron if timezone is not None else None, "paused": paused}

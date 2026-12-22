@@ -20,9 +20,10 @@ upstream so an older installation needs nothing new installed::
       | python3 - [--check] [--target <40-hex official release>]
 
 It changes nothing but the helper's inbox, and only after these checks pass:
-the target is a fetched official release that ships this bridge, descends
-from the running image, and is not older than any official Python package
-declaration of the installed source; the target image installs every package
+the installation follows the Main release channel; the target is a fetched
+official release that ships this bridge, descends from the running image, and
+is not older than any official Python package declaration of the installed
+source; the target image installs every package
 the installed source's release declares and satisfies every local declaration
 (``--allow-package-loss`` accepts either loss knowingly, for example a package
 the target image provides another way); no update is prepared or parked; and the
@@ -82,6 +83,9 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 # (``check_served_packages_survive``); it does not make a stable release a
 # target (``check_target``).
 OFFICIAL_HISTORY_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/stable")
+# The owner's saved release channel, under ``DATA``
+# (``platform_channel.STATE_PATH``).
+CHANNEL_RECORD = ".platform-channel.json"
 
 
 class Refused(Exception):
@@ -113,6 +117,37 @@ def descends(ancestor: str, descendant: str) -> bool:
 def official_history() -> list[str]:
     """Commit ids of the fetched official branch tips, main first."""
     return [tip for ref in OFFICIAL_HISTORY_REFS if (tip := resolve(ref))]
+
+
+def follows_main() -> bool:
+    """Whether Settings installs releases of main on this installation.
+
+    A copy of ``platform_channel.read_channel``'s rule: no record means Main,
+    and a record that cannot be read names no channel.
+    """
+    try:
+        record = json.loads((DATA / CHANNEL_RECORD).read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("channel") == "main"
+
+
+def check_follows_main() -> None:
+    """Refuse an installation whose next Settings update is not a release of main.
+
+    Every check below admits and compares against ``origin/main``. On another
+    channel Settings installs a different release next, or none, so a
+    container moved to a release of main could lack that release's packages.
+    """
+    if not follows_main():
+        raise Refused(
+            "this installation does not follow the Main release channel, and a "
+            "container-only upgrade moves the container to a release of main, "
+            "which Settings would not install next; update from Settings "
+            "instead, or choose the Main channel there first"
+        )
 
 
 def running_image() -> str:
@@ -312,8 +347,9 @@ def check_target(target: str) -> str:
     if target == image:
         raise Refused("this container already runs that release")
     # A target is a release of the branch Settings installs afterwards, which
-    # is origin/main (``platform_update._latest_known_release``): a stable
-    # release's image may lack the packages of the update Settings then offers.
+    # is origin/main on the Main channel (``platform_update._followed_release``;
+    # ``check_follows_main`` refuses any other): a stable release's image may
+    # lack the packages of the update Settings then offers.
     official = resolve("refs/remotes/origin/main")
     if not official:
         raise Refused("fetch origin main first; no official history is available")
@@ -519,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         # One prepared afterwards is settled by the new image's own boot.
         with open(RECONCILE_LOCK, "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            check_follows_main()
             image = check_target(target)
             check_served_packages_survive(
                 target, official_history(),

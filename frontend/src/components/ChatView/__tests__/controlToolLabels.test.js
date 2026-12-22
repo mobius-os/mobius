@@ -38,6 +38,7 @@ test('other controls read as their activity, not their identifier', () => {
     ['send_agent_message', "recipients=['a'], kind=note, body=Heads up", 'Messaged another chat: Heads up'],
     ['read_agent_message', 'message_id=note-1', 'Read a peer note in full'],
     ['read_work_claim', 'work_key=pr:1, field=outcome', 'Read a claim in full'],
+    ['read_more', 'cursor=eyJ0Ijoi', 'Read the rest of a result'],
   ]
   for (const [bare, input, label] of cases) {
     const row = tool(`mcp__mobius_control__${bare}`, input)

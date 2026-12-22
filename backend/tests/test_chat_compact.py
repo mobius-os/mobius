@@ -3,6 +3,7 @@ from sqlalchemy.orm import object_session
 from app import transcript_rows
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from app.chat_writer import create_chat
@@ -336,7 +337,6 @@ def test_provider_switch_writer_rechecks_hidden_pin_at_commit(chat, db):
     settings_patch={"model": "gpt-5.5", "effort": "high"},
     summary="Incoming handoff",
     source_messages_hash=messages_fingerprint(source_messages),
-    source_digest_hash=None,
     data_dir="/tmp",
     request_fingerprint="pinned",
   )).result(timeout=5)
@@ -378,7 +378,8 @@ def test_legacy_bodyless_compact_then_patch_remains_compatible(
   assert row.provider == "claude"
   assert row.session_id is None
   assert chat_mod._latest_compaction_brief(row) == "portable legacy handoff"
-  assert captured["source_digest"] == "Older published summary"
+  # The note guides the synthesis; it does not replace the transcript.
+  assert "Older published summary" in captured["note"]
 
   switched = client.patch(
     f"/api/chats/{chat_id}",
@@ -428,7 +429,8 @@ def test_manual_compact_guidance_uses_current_mobius_model(
   assert captured["provider_id"] == "mobius"
   assert captured["model"] == "flow"
   assert captured["effort"] == "high"
-  assert captured["source_digest"] == "Existing detailed summary"
+  assert "Existing detailed summary" in captured["note"]
+  assert len(captured["messages"]) == 2
   assert captured["custom_instructions"] == (
     "Keep UI decisions; omit routine command output."
   )
@@ -647,7 +649,6 @@ def _switch_command(chat, messages, **overrides):
     settings_patch={"model": "gpt-5.5", "effort": "high"},
     summary="Direct handover",
     source_messages_hash=messages_fingerprint(messages),
-    source_digest_hash=None,
     data_dir=get_settings().data_dir,
     request_fingerprint="writer-level",
   )
@@ -692,15 +693,99 @@ def test_writer_rejects_a_switch_built_from_messages_that_changed_since(chat, db
   assert list(transcript_rows.history(row)) == changed
 
 
-def test_writer_rejects_a_switch_built_before_the_chat_summary_changed(chat, db):
+def test_provider_switch_refuses_a_stale_commit_when_the_transcript_changed_after_its_handover(
+  client, auth, db, monkeypatch,
+):
+  """The handover is built from the transcript, so the commit is fenced by it.
+
+  A message landing between building the handover and committing it would
+  leave the incoming provider without that message; the switch refuses.
+  """
+  from app.routes import chats as chats_routes
+
+  _connect_codex(monkeypatch)
+  _forbid_provider_calls(monkeypatch)
+  chat_id = _make_chat_with_messages(client, auth, [
+    {"role": "user", "content": "original request"},
+    {"role": "assistant", "content": "original answer"},
+  ])
+  row = db.query(models.Chat).filter(models.Chat.id == chat_id).one()
+  row.session_id = "claude-session"
+  row.agent_settings_json = {"model": "claude-sonnet-4-6"}
+  db.commit()
+  build = chats_routes._switch_handover
+  changed = [
+    {"role": "user", "content": "original request", "ts": 1},
+    {"role": "assistant", "content": "original answer", "ts": 2},
+    {"role": "user", "content": "LATE message the handover never saw", "ts": 3},
+  ]
+
+  def _build_then_change(data_dir, cid, messages):
+    handover = build(data_dir, cid, messages)
+    get_writer().submit(ReplaceTranscript(chat_id=cid, messages=changed)).result(timeout=5)
+    return handover
+
+  monkeypatch.setattr(chats_routes, "_switch_handover", _build_then_change)
+
+  response = client.post(
+    f"/api/chats/{chat_id}/provider-switch", headers=auth, json=_payload(),
+  )
+
+  assert response.status_code == 409, response.text
+  assert "changed while switching" in response.json()["detail"]
+  db.expire_all()
+  row = db.query(models.Chat).filter(models.Chat.id == chat_id).one()
+  assert row.provider == "claude"
+  assert row.session_id == "claude-session"
+  assert _compaction_rows(db, chat_id) == []
+
+
+def test_a_compacted_long_chat_hands_its_briefing_to_the_next_provider(
+  client, auth, db, monkeypatch,
+):
+  """After /compact, a later switch of a long chat keeps that briefing."""
+  _connect_codex(monkeypatch)
+
+  async def _stub(_messages, **_kwargs):
+    return "BRIEFING-MARK: the owner wants a notes app with tags."
+
+  monkeypatch.setattr(compaction, "summarize_chat", _stub)
+  chat_id = _make_chat_with_messages(client, auth, [
+    {"role": "user", "content": f"OLD-{i:03d} " + "o" * 1_000} for i in range(20)
+  ])
+  assert client.post(f"/api/chats/{chat_id}/compact", headers=auth).status_code == 200
+  row = db.query(models.Chat).filter(models.Chat.id == chat_id).one()
+  later = [
+    {"role": "user", "content": f"NEW-{i:03d} " + "n" * 1_000, "ts": 100 + i}
+    for i in range(120)
+  ]
+  get_writer().submit(ReplaceTranscript(
+    chat_id=chat_id, messages=[*transcript_rows.history(row), *later],
+  )).result(timeout=5)
+  _forbid_provider_calls(monkeypatch)
+
+  response = client.post(
+    f"/api/chats/{chat_id}/provider-switch", headers=auth, json=_payload(),
+  )
+
+  assert response.status_code == 200, response.text
+  stored = response.json()["stored"]["content"]
+  assert "BRIEFING-MARK: the owner wants a notes app with tags." in stored
+  assert "NEW-119" in stored and "OLD-000" not in stored
+  assert len(stored.encode("utf-8")) <= HANDOVER_MAX_BYTES
+
+
+def test_a_journal_entry_saved_after_the_handover_does_not_block_the_switch(chat, db):
+  """The note is not part of the commit fence: only the transcript is."""
   source = _idle_claude_chat(chat, db)
-  command = _switch_command(chat, source, source_digest_hash=None)
-  _write_digest(chat.id, "A digest saved after the handover was built")
+  command = _switch_command(chat, source)
+  _write_digest(chat.id, "A journal entry saved after the handover was built")
 
   result = get_writer().submit(command).result(timeout=5)
 
-  assert result == {"status": "conflict", "reason": "summary_changed"}
-  _assert_chat_untouched_by_switch(db, chat.id, source)
+  assert result["status"] == "committed", result
+  db.expire_all()
+  assert db.get(models.Chat, chat.id).provider == "codex"
 
 
 def test_writer_rejects_a_switch_once_a_turn_has_started(chat, db):
@@ -1007,6 +1092,27 @@ def test_codex_agent_text_reads_completed_message():
   assert compaction._codex_agent_text(stdout) == "portable handoff"
 
 
+def _agent_message(text, phase=None):
+  item = {"type": "agent_message", "text": text}
+  if phase:
+    item["phase"] = phase
+  return json.dumps({"type": "item.completed", "item": item}).encode() + b"\n"
+
+
+def test_codex_agent_text_leaves_commentary_out_of_the_handoff():
+  stdout = (
+    _agent_message("Let me read the transcript first. ", "commentary")
+    + _agent_message("portable ", "partial_answer")
+    + _agent_message("handoff", "final_answer")
+  )
+  assert compaction._codex_agent_text(stdout) == "portable handoff"
+
+
+def test_codex_agent_text_keeps_commentary_when_it_is_all_there_is():
+  stdout = _agent_message("only commentary", "commentary")
+  assert compaction._codex_agent_text(stdout) == "only commentary"
+
+
 @pytest.mark.asyncio
 async def test_synthesis_uses_summary_and_current_transcript(
   monkeypatch, tmp_path,
@@ -1031,16 +1137,22 @@ async def test_synthesis_uses_summary_and_current_transcript(
     [
       {"role": "user", "content": "latest question"},
       {"role": "assistant", "content": "latest answer"},
-      {"role": "assistant", "kind": "compaction", "content": "derived"},
+      # A provider-switch handover is a copy of saved state, never source.
+      {"role": "assistant", "kind": "compaction", "handover": "direct", "content": "derived"},
     ],
     data_dir=str(tmp_path),
     provider_id="codex",
-    source_digest="complete early history",
+    note="## Summary\nshort summary\n\n## Digest\ncomplete early history\n",
     model="gpt-5.4",
     effort="high",
   )
   assert result == "portable briefing"
   assert "complete early history" in captured["prompt"]
+  assert "--- CHAT JOURNAL (GUIDANCE" in captured["prompt"]
+  assert "--- CHAT SUMMARY (GUIDANCE) ---\nshort summary" in captured["prompt"]
+  assert captured["prompt"].index("GUIDANCE") < captured["prompt"].index(
+    "--- CHAT TRANSCRIPT ---"
+  )
   assert "latest question" in captured["prompt"]
   assert "latest answer" in captured["prompt"]
   assert "derived" not in captured["prompt"]
@@ -1134,7 +1246,7 @@ async def test_large_synthesis_progressively_reads_every_source_interval(
     ],
     data_dir=str(tmp_path),
     provider_id="codex",
-    source_digest="STALE_RUNNING_SUMMARY",
+    note="## Digest\nSTALE_RUNNING_SUMMARY\n",
   )
 
   assert len(prompts) > 1
@@ -1149,6 +1261,29 @@ async def test_large_synthesis_progressively_reads_every_source_interval(
   assert "MIDDLE_TRANSCRIPT" in all_prompts
   assert "LATEST_TRANSCRIPT" in all_prompts
   assert result == f"portable briefing revision {len(prompts)}"
+
+
+def test_synthesis_source_is_the_whole_transcript_with_only_the_newest_journal_as_guidance():
+  """A long legacy journal guides compaction but cannot crowd out the transcript."""
+  journal = "\n\n".join(f"ENTRY-{i:03d} " + "w" * 990 for i in range(100))
+  messages = [
+    {"role": "user", "content": "FIRST message"},
+    {"role": "assistant", "content": "LAST message"},
+  ]
+
+  source = compaction.build_synthesis_source(
+    messages, f"## Summary\nS\n\n## Digest\n{journal}\n",
+  )
+
+  assert "FIRST message" in source and "LAST message" in source
+  assert "ENTRY-099" in source and "ENTRY-000" not in source
+  assert "Older journal entries are omitted" in source
+  assert len(source.encode("utf-8")) < compaction._SYNTHESIS_JOURNAL_MAX_BYTES + 2_000
+
+
+def test_a_journal_without_transcript_is_nothing_to_compact():
+  with pytest.raises(compaction.CompactionError, match="Nothing to compact"):
+    compaction.build_synthesis_source([], "## Digest\nOnly a journal.\n")
 
 
 def test_utf8_chunks_are_byte_bounded_and_lossless():
@@ -1178,10 +1313,9 @@ async def test_synthesis_rejects_source_above_call_budget(monkeypatch, tmp_path)
   monkeypatch.setattr(compaction, "_run_provider_summarize_turn", _turn)
   with pytest.raises(compaction.CompactionError, match="too large"):
     await compaction.summarize_chat(
-      [],
+      [{"role": "user", "content": "x" * compaction._MAX_SYNTHESIS_SOURCE_BYTES}],
       data_dir=str(tmp_path),
       provider_id="codex",
-      source_digest="x" * compaction._MAX_SYNTHESIS_SOURCE_BYTES,
     )
   assert called is False
 
@@ -1444,20 +1578,16 @@ async def test_failed_codex_compaction_discards_partial_text_and_redacts_logs(
   assert "private prompt" not in caplog.text
 
 
-def _write_bound_manual_note(chat_id, messages, digest="Keep the original files."):
-  from app.chat_continuity import apply_checkpoint, checkpoint_coverage, note_path, write_note
+def _write_manual_note(chat_id, journal="Keep the original files."):
+  from app.chat_continuity import apply_checkpoint, note_path, write_note
   path = note_path(get_settings().data_dir, chat_id)
-  note = apply_checkpoint(
-    None, name="Compaction fixture", digest=digest,
-    coverage=checkpoint_coverage(messages, "new-run"),
-  )
-  write_note(path, note)
+  write_note(path, apply_checkpoint(None, name="Compaction fixture", digest=journal))
   return path
 
 
-@pytest.mark.parametrize("coverage", ["valid", "missing", "changed_prefix", "changed_note"])
-def test_manual_compaction_uses_verified_note_or_keeps_full_history(
-  client, auth, db, monkeypatch, coverage,
+@pytest.mark.parametrize("note", ["journal", "missing", "legacy_coverage"])
+def test_manual_compaction_synthesises_the_whole_transcript_with_the_note_as_guidance(
+  client, auth, db, monkeypatch, note,
 ):
   chat_id = _make_chat_with_messages(client, auth, [
     {"role": "user", "content": "Keep originals."},
@@ -1468,15 +1598,16 @@ def test_manual_compaction_uses_verified_note_or_keeps_full_history(
   row.session_id = "previous-session"
   db.commit()
   messages = list(transcript_rows.history(row))
-  path = _write_bound_manual_note(chat_id, messages)
-  if coverage == "missing":
+  path = _write_manual_note(chat_id)
+  if note == "missing":
     path.unlink()
-  elif coverage == "changed_prefix":
-    # Bind to a different history, not this chat's immutable input.
-    other = [{**messages[0], "content": "Different history"}, *messages[1:]]
-    _write_bound_manual_note(chat_id, other)
-  elif coverage == "changed_note":
-    path.write_text(path.read_text().replace("Keep the original files.", "Changed handoff."))
+  elif note == "legacy_coverage":
+    # A binding from the retired coverage scheme claims every message.
+    path.write_text(path.read_text().replace(
+      "type: chat\n",
+      'type: chat\nrecovery_coverage: {"digest_sha256": "d", "message_count": 3, '
+      '"messages_sha256": "m"}\n', 1,
+    ))
   seen = []
   async def fake(source, **kwargs):
     seen.append((source, kwargs))
@@ -1484,16 +1615,18 @@ def test_manual_compaction_uses_verified_note_or_keeps_full_history(
   monkeypatch.setattr(compaction, "summarize_chat", fake)
   response = client.post(f"/api/chats/{chat_id}/compact", headers=auth)
   assert response.status_code == 200, response.text
-  assert seen[0][0] == (messages[2:] if coverage == "valid" else messages)
+  assert seen[0][0] == messages
+  assert ("Keep the original files." in seen[0][1]["note"]) is (note != "missing")
   db.expire_all()
   assert list(transcript_rows.history(row))[:-1] == messages
   assert row.session_id is None
 
 
-@pytest.mark.parametrize("change", ["note", "missing_note", "messages"])
-def test_manual_compaction_cannot_commit_after_covered_source_changes(
+@pytest.mark.parametrize("change", ["messages", "note"])
+def test_manual_compaction_commits_only_while_the_transcript_is_unchanged(
   client, auth, db, monkeypatch, change,
 ):
+  """The transcript fences the commit; the note is guidance and may move on."""
   chat_id = _make_chat_with_messages(client, auth, [
     {"role": "user", "content": "Keep originals."},
     {"role": "assistant", "id": "old", "content": "Previous work."},
@@ -1503,27 +1636,30 @@ def test_manual_compaction_cannot_commit_after_covered_source_changes(
   row.session_id = "previous-session"
   db.commit()
   messages = list(transcript_rows.history(row))
-  path = _write_bound_manual_note(chat_id, messages)
+  path = _write_manual_note(chat_id)
   async def fake(source, **kwargs):
     if change == "note":
       path.write_text(path.read_text() + "\nConcurrent update\n")
-    elif change == "missing_note":
-      path.unlink()
     else:
       get_writer().submit(ReplaceTranscript(
         chat_id=chat_id, messages=[*messages, {"role": "user", "content": "New input"}],
       )).result(5)
-    return "A now-stale briefing."
+    return "A briefing."
   monkeypatch.setattr(compaction, "summarize_chat", fake)
   response = client.post(f"/api/chats/{chat_id}/compact", headers=auth)
-  assert response.status_code == 409, response.text
   db.expire_all()
-  assert row.session_id == "previous-session"
-  assert not any(m.get("kind") == "compaction" for m in list(transcript_rows.history(row)))
+  compacted = any(m.get("kind") == "compaction" for m in transcript_rows.history(row))
+  if change == "messages":
+    assert response.status_code == 409, response.text
+    assert row.session_id == "previous-session"
+    assert not compacted
+  else:
+    assert response.status_code == 200, response.text
+    assert compacted
 
 
-@pytest.mark.parametrize("large_part", ["covered_history", "uncovered_tail", "full_digest"])
-def test_manual_note_compaction_retains_existing_work_limits(
+@pytest.mark.parametrize("large_part", ["early_history", "latest_message", "journal"])
+def test_manual_compaction_keeps_the_transcript_work_limits_and_trims_a_long_journal(
   client, auth, db, monkeypatch, large_part,
 ):
   from app import providers
@@ -1531,16 +1667,16 @@ def test_manual_note_compaction_retains_existing_work_limits(
   chat_id = _make_chat_with_messages(client, auth, [
     {"role": "user", "content": "Keep originals."},
     {"role": "assistant", "id": "old",
-     "content": large if large_part == "covered_history" else "Previous work."},
+     "content": large if large_part == "early_history" else "Previous work."},
     {"role": "user",
-     "content": large if large_part == "uncovered_tail" else "Do not publish."},
+     "content": large if large_part == "latest_message" else "Do not publish."},
   ])
   row = db.get(models.Chat, chat_id)
   row.session_id = "previous-session"
   db.commit()
   messages = list(transcript_rows.history(row))
-  _write_bound_manual_note(
-    chat_id, messages, large if large_part == "full_digest" else "Keep originals.",
+  _write_manual_note(
+    chat_id, "\n\n".join(["entry " * 200] * 500) if large_part == "journal" else "Keep originals.",
   )
   async def ensure_auth(*args):
     pass
@@ -1554,7 +1690,7 @@ def test_manual_note_compaction_retains_existing_work_limits(
   monkeypatch.setattr(compaction, "_run_provider_summarize_turn", fake)
   response = client.post(f"/api/chats/{chat_id}/compact", headers=auth)
   db.expire_all()
-  if large_part == "covered_history":
+  if large_part == "journal":
     assert response.status_code == 200, response.text
     assert len(calls) == 1
     assert "Do not publish." in calls[0]

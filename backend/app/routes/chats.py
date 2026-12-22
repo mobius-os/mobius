@@ -51,7 +51,9 @@ from app.chat_visibility import (
 from app.chat_event_sink import active_sink_assistant_message_id
 from app.chat_message_identity import assistant_message_run_id
 from app.run_end_times import run_ended_ts
-from app.owner_input_requests import owner_requests, waiting_chat_ids
+from app.owner_input_requests import (
+  needs_owner_chat_ids, owner_projection, owner_waiting_chat_ids, requests_need_owner,
+)
 from app.chat_activity import chat_activity_page
 from app.chat_waits import (
   outstanding_wait_chat_ids,
@@ -510,23 +512,36 @@ def _mirror_agent_defaults(
   """
   if not owner_pick:
     return
-  # Keep the model's provider in the SAME atomic shared-file update. Live model
-  # discovery can expose ids outside KNOWN_MODELS, so model text alone is not a
-  # durable provider classifier.
-  patch = {"provider": provider_id}
-  for key in ("model", "effort", "effort_by_provider"):
-    value = settings_obj.get(key)
-    if value is not None:
-      patch[key] = value
-  if patch:
-    providers.update_agent_settings(
-      data_dir,
-      lambda current: {**current, **patch},
-    )
+  _save_picker_choice(data_dir, provider_id, settings_obj)
   owner = db.query(models.Owner).first()
   if owner is not None and owner.provider != provider_id:
     owner.provider = provider_id
     db.commit()
+
+
+def _bind_model_installation(
+  body: ChatPatch | ChatProviderSwitch, patch: dict, adapter: providers.BaseProvider | None,
+) -> None:
+  """An old picker, retry or copy cannot select a replacement installation."""
+  installation = adapter.model_installation if isinstance(adapter, providers.AppModelProvider) else None
+  if "expected_model_installation" in body.model_fields_set and (
+    not installation or installation != body.expected_model_installation
+  ):
+    raise HTTPException(409, "The model installation changed. Choose a model again.")
+  # None removes any previous binding on a switch back to a built-in.
+  patch["model_installation"] = installation
+
+
+def _save_picker_choice(data_dir: str, provider_id: str, settings: dict) -> None:
+  """Mirror the committed choice, including on an idempotent switch retry."""
+  def merge(current):
+    current["provider"] = provider_id
+    if settings.get("model"):
+      current.pop("model_installation", None)
+    current.update({k: settings[k] for k in providers.CHAT_MODEL_KEYS if settings.get(k) is not None})
+    return current
+
+  providers.update_agent_settings(data_dir, merge)
 
 
 def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
@@ -541,6 +556,16 @@ def _switch_request_fingerprint(provider_id: str, settings_patch: dict) -> str:
 
 
 _visible_in_owner_drawer = visible_in_owner_drawer
+
+
+def _owner_projection_fields(db: Session, chat) -> dict:
+  """Chat detail's and runtime's names for the one owner projection."""
+  projection = owner_projection(db, chat)
+  return {"owner_requests": projection["requests"],
+          "owner_block_run_id": projection["block_run_id"],
+          "owner_requests_version": projection["requests_version"]}
+
+
 _MAX_CHAT_SUMMARY_IDS = 200
 
 
@@ -748,9 +773,16 @@ def _chat_detail_window(
   limit: int,
   before: int | None,
   anchor_key: str | None,
+  after: int | None = None,
   metadata: list | None = None,
 ) -> tuple[list, int, bool | None]:
-  """Select one authoritative detail window and report anchor coverage."""
+  """Select one authoritative detail window and report anchor coverage.
+
+  Every window holds at most `limit` rows past its first (an anchor adds one
+  predecessor), so a reopened long chat never hydrates its whole tail. The
+  client compares `offset + len(messages)` with `total` to know whether the
+  window reaches the latest message, and pages forward with `after`.
+  """
   total = len(messages)
   if anchor_key is not None:
     is_question = anchor_key.startswith("question:")
@@ -765,12 +797,19 @@ def _chat_detail_window(
       # offset is clamped even though the requested row was found. The reader
       # then returns to the right message at the wrong vertical position.
       # A bounded following range is enough to expose the requested row without
-      # hydrating every later turn in a long-running chat.
+      # hydrating every later turn in a long-running chat; newer rows load
+      # through the `after` cursor as the reader scrolls down.
       start = max(0, anchor_index - 1)
-      end = min(total, anchor_index + limit) if is_question else total
+      end = min(total, anchor_index + limit)
       return messages[start:end], start, True
     start = max(0, total - limit)
     return messages[start:], start, False
+  if after is not None:
+    # `after` is the absolute index of the first message the client does NOT
+    # have at the newer end of its window. Clamp like `before` so the reported
+    # offset always equals the first returned row's index.
+    start = min(max(after, 0), total)
+    return messages[start:start + limit], start, None
   if before is not None:
     # `before` is an absolute index cursor. Clamp it to the transcript so a
     # negative value can't wrap to Python's from-the-end slicing, and an
@@ -818,6 +857,7 @@ def _chat_detail_response(
   db: Session,
   limit: int = 20,
   before: int | None = None,
+  after: int | None = None,
   anchor_key: str | None = None,
   expose_session: bool = True,
   compact: bool = False,
@@ -858,6 +898,7 @@ def _chat_detail_response(
     all_msgs,
     limit=limit,
     before=before,
+    after=after,
     anchor_key=anchor_key,
     metadata=coordinates if anchor_key is not None else None,
   )
@@ -932,6 +973,8 @@ def _chat_detail_response(
       binding=resolve_recall_binding(db, include_uninstalled=True),
       live_message=compact_exempt_live_message,
     )
+  from app.owner_input_activity import with_resolution_prompts
+  page = with_resolution_prompts(page, db=db, chat_id=chat.id)
   from app.chat_media_dimensions import project_message_image_dimensions
   page = project_message_image_dimensions(
     page,
@@ -1004,9 +1047,7 @@ def _chat_detail_response(
   _has_assistant_turns = any(m.get("role") == "assistant" for m in coordinates)
   _chat_model = (settings_obj or {}).get("model")
   if isinstance(_chat_model, str) and _chat_model.strip():
-    provider = providers.provider_of_model(
-      _chat_model, preferred=chat.provider or "claude",
-    ) or chat.provider or "claude"
+    provider = providers.saved_chat_provider(_chat_model, chat.provider or "claude")
   elif _has_assistant_turns:
     provider = chat.provider or "claude"
   else:
@@ -1055,11 +1096,10 @@ def _chat_detail_response(
     "active_goal_objective": active_goal_objective,
     "goal": goal,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the block draws them.
-    # They never lock the composer or park a turn, unlike a barring card.
-    "owner_requests": owner_requests(db, chat),
-    "owner_block_run_id": chat.owner_block_run_id,
-    "owner_requests_version": chat.owner_requests_version,
+    # The open requests the owner has been shown, as the block draws them
+    # (one versioned projection, `owner_projection`). They never lock the
+    # composer or park a turn, unlike a barring card.
+    **_owner_projection_fields(db, chat),
     "session_id": chat.session_id if expose_session else None,
     "provider": provider,
     "created_by_app_id": chat.created_by_app_id,
@@ -1102,7 +1142,7 @@ def _chat_detail_response(
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
       response["pending_question_id"],
-      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
+      requests_need_owner(response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running,
     waits=response["waits"],
@@ -1328,7 +1368,7 @@ def list_chats(
   page_ids: set[str] = set()
   # Read the open requests and pending secure inputs once: the global sets
   # answer any scoped membership check too.
-  shows_requests = waiting_chat_ids(db, None if drawer_page else ids)
+  shows_requests = needs_owner_chat_ids(db, None if drawer_page else ids)
   secure_input_chats = secure_inputs.pending_chat_ids()
   if drawer_page:
     scope, next_cursor = _drawer_page(
@@ -2096,6 +2136,10 @@ def _apply_chat_patch(
         status_code=422, detail="Effort does not belong to the selected Möbius model.",
       )
 
+  if new_model:
+    model_provider = target_provider or chat.provider or "claude"
+    _bind_model_installation(body, agent_settings_patch, providers.PROVIDERS.get(model_provider))
+
   if body.clear_agent_settings:
     # Clearing picker overrides must not erase independent lifecycle state
     # attached to an update resolver or an auto-filed Goal chat.
@@ -2104,11 +2148,20 @@ def _apply_chat_patch(
       "_app_update_resolver_batch", "archive_on_goal_complete", "drawer_hidden",
       "recent_context",
     ) if key in existing}
-    snapshot = providers.snapshot_chat_agent_settings(
-      data_dir,
-      chat.provider or "claude",
-      fallback_model=providers.DEFAULT_MODELS.get(chat.provider or "claude"),
-    )
+    provider = chat.provider or "claude"
+    try:
+      snapshot = providers.snapshot_chat_agent_settings(
+        data_dir, provider, fallback_model=providers.DEFAULT_MODELS.get(provider),
+      )
+    except ValueError as exc:
+      raise HTTPException(409, str(exc)) from exc
+    # Resolving the default can refresh the registry. Check the choice
+    # we would actually save, not the adapter from before that refresh.
+    if provider.startswith("app-") and (
+      not existing.get("model_installation")
+      or existing["model_installation"] != (snapshot or {}).get("model_installation")
+    ):
+      raise HTTPException(409, "The model installation changed. Choose a model again.")
     chat.agent_settings_json = {**(snapshot or {}), **lifecycle} or None
   elif body.agent_settings_json is not None:
     existing = _coerce_agent_settings(chat.agent_settings_json)
@@ -2281,18 +2334,7 @@ def _apply_chat_patch(
   # model snapshot back into the global defaults. Only an actual picker
   # mutation owns that side effect.
   if owners_default_pick and settings_obj and picker_settings_changed:
-    # Model + provider are one picker choice. Persist them in one atomic
-    # shared-file update so concurrent chats cannot split the pair.
-    mirror_patch = {"provider": chat.provider}
-    for key in ("model", "effort", "effort_by_provider"):
-      value = settings_obj.get(key)
-      if value is not None:
-        mirror_patch[key] = value
-    if mirror_patch:
-      providers.update_agent_settings(
-        data_dir,
-        lambda current: {**current, **mirror_patch},
-      )
+    _save_picker_choice(data_dir, chat.provider, settings_obj)
   # Provider is part of the picker default, so mirror it only when this
   # PATCH actually represents a picker/provider choice. A title, pin, or
   # auto-resume-only PATCH on a historical chat must not change which
@@ -2397,6 +2439,7 @@ def get_chat(
   chat_id: str,
   limit: int = Query(20, ge=1),
   before: int | None = None,
+  after: int | None = None,
   anchor: str | None = Query(None, max_length=512),
   compact: bool = False,
   principal: Principal = Depends(get_owner_or_chat_embed_principal),
@@ -2413,12 +2456,19 @@ def get_chat(
   messages have higher indices. The response includes `offset` (the index
   of the first message in this page) and `total` (total message count).
 
+  `after` is the forward cursor: the index of the first message the client
+  does not have at the newer end of a window that stops short of `total`. It
+  returns up to `limit` messages starting there, with `offset == after`
+  (clamped to the transcript).
+
   `anchor` is a durable rendered-row key used when restoring an older reading
   position. If found, the response includes a predecessor when available and reports
-  `requested_anchor_found=true`. A `question:` anchor returns at most `limit`
-  messages starting at the matched row; other anchors extend through the tail,
-  ignoring `limit`. Both use one authoritative snapshot. If no row matches the
-  anchor, the ordinary latest page returns `requested_anchor_found=false`.
+  `requested_anchor_found=true`, then at most `limit` messages starting at the
+  matched row; when `offset + len(messages) < total` the client pages newer
+  rows with `after`. All forms use one authoritative snapshot. If no row
+  matches the anchor, the ordinary latest page returns
+  `requested_anchor_found=false`. `anchor` wins over `after`, which wins over
+  `before`.
   """
   if principal.scope == "app":
     raise HTTPException(status_code=403, detail="App token is not valid here.")
@@ -2435,6 +2485,7 @@ def get_chat(
     db=db,
     limit=limit,
     before=before,
+    after=after,
     anchor_key=anchor,
     compact=compact,
     # Provider thread ids are backend continuity state, not part of the
@@ -2496,11 +2547,10 @@ def get_chat_runtime(
     "pending_messages": list(chat.pending_messages or []),
     "pending_revision": chat.pending_revision,
     "pending_question_id": _open_question_id_for(chat),
-    # The open requests the owner has been shown, as the block draws them.
-    # They never lock the composer or park a turn, unlike a barring card.
-    "owner_requests": owner_requests(db, chat),
-    "owner_block_run_id": chat.owner_block_run_id,
-    "owner_requests_version": chat.owner_requests_version,
+    # The open requests the owner has been shown, as the block draws them
+    # (one versioned projection, `owner_projection`). They never lock the
+    # composer or park a turn, unlike a barring card.
+    **_owner_projection_fields(db, chat),
     "updated_at": chat.updated_at.isoformat() if chat.updated_at else None,
     "waits": [
       serialize_wait(row, db=db) for row in outstanding_waits_for_chat(db, chat.id)
@@ -2513,7 +2563,7 @@ def get_chat_runtime(
   response["handoff"] = project_handoff(
     owner_input=questions.owner_waiting(
       response["pending_question_id"],
-      any(not entry.get("muted") for entry in response["owner_requests"]), running=running,
+      requests_need_owner(response["owner_requests"]), running=running,
     ) or chat.id in secure_inputs.pending_chat_ids(),
     running=running, waits=response["waits"],
     helper_count=response["background_helpers"]["count"],
@@ -2661,7 +2711,9 @@ def get_chat_activity_detail(
     [detail_message],
     chat_id=chat.id,
     fetchable_tool_output_ids=fetchable_tool_ids,
-  )[0]["blocks"]
+  )
+  from app.owner_input_activity import with_resolution_prompts
+  projected = with_resolution_prompts(projected, db=db, chat_id=chat.id)[0]["blocks"]
   return {
     "entries": [
       {"item": block, "idx": raw_index}
@@ -3371,11 +3423,12 @@ async def switch_chat_provider(
   """Move a chat to another provider and atomically commit its handover.
 
   No provider is asked to prepare anything: the handover is assembled from the
-  chat's saved note and the messages after its digest (``direct_handover``),
+  chat's newest messages, summary and journal (``direct_handover``),
   so a switch takes the same moment whatever the chat's size and works while
   either provider is out of allowance. The writer appends that context,
   changes provider/settings, and clears the outgoing session in one
-  transaction. Any contention failure leaves every durable field unchanged.
+  transaction, refusing if the transcript changed after the handover was
+  built. Any contention failure leaves every durable field unchanged.
   A project member who pays for their own chat switches it through its
   embedded session (``get_chat_lifecycle_principal``); their pick never
   becomes the owner's default for new chats.
@@ -3389,22 +3442,16 @@ async def switch_chat_provider(
     )
 
 
-def _switch_handover(
-  data_dir: str, chat_id: str, messages: list[dict],
-) -> tuple[str, str | None]:
-  """Return the handover text and the digest hash its commit must still match."""
-  from app.chat_continuity import digest_fingerprint, read_note
-  from app.chat_notes import extract_full_digest
+def _switch_handover(data_dir: str, chat_id: str, messages: list[dict]) -> str:
+  """Return the handover text built from ``messages`` and the saved note."""
+  from app.chat_continuity import read_note
   from app.compaction import CompactionError
   from app.direct_handover import build_direct_handover
 
-  note = read_note(data_dir, chat_id)
   try:
-    handover = build_direct_handover(note, messages)
+    return build_direct_handover(read_note(data_dir, chat_id), messages)
   except CompactionError as exc:
     raise HTTPException(status_code=422, detail=str(exc))
-  digest = extract_full_digest(note)
-  return handover, digest_fingerprint(digest) if digest is not None else None
 
 
 async def _switch_chat_provider_locked(
@@ -3432,9 +3479,10 @@ async def _switch_chat_provider_locked(
     )
   source_provider = chat.provider or "claude"
   settings_patch = body.agent_settings_json.model_dump(exclude_unset=True)
-  request_fingerprint = _switch_request_fingerprint(
-    body.provider, settings_patch,
-  )
+  # Fingerprint what the picker saw, not whatever is installed on retry.
+  if "expected_model_installation" in body.model_fields_set:
+    settings_patch["model_installation"] = body.expected_model_installation
+  request_fingerprint = _switch_request_fingerprint(body.provider, settings_patch)
   existing_switch = next((
     message
     for message in reversed(transcript_rows.history(chat))
@@ -3499,6 +3547,7 @@ async def _switch_chat_provider_locked(
     )
   data_dir = get_settings().data_dir
   candidate = providers.get_provider(body.provider)
+  _bind_model_installation(body, settings_patch, candidate)
   auth_error = await run_in_threadpool(
     agent_relay.sign_in_error, candidate, data_dir, chat_id,
   )
@@ -3506,7 +3555,7 @@ async def _switch_chat_provider_locked(
     raise HTTPException(status_code=409, detail=auth_error)
 
   messages = list(transcript_rows.history(chat))
-  handover, source_digest_hash = _switch_handover(data_dir, chat_id, messages)
+  handover = _switch_handover(data_dir, chat_id, messages)
 
   ack = get_writer().submit(
     SwitchProviderWithCompaction(
@@ -3517,7 +3566,6 @@ async def _switch_chat_provider_locked(
       settings_patch=settings_patch,
       summary=handover,
       source_messages_hash=messages_fingerprint(messages),
-      source_digest_hash=source_digest_hash,
       data_dir=data_dir,
       request_fingerprint=request_fingerprint,
     )
@@ -3606,8 +3654,7 @@ async def compact_chat(
     except CompactionError as exc:
       raise HTTPException(422, str(exc)) from exc
   from app.chat_queue import get_transition_lock
-  from app.chat_continuity import read_note, recovery_source
-  from app.chat_notes import extract_full_digest
+  from app.chat_continuity import read_note
   from app.chat_writer import (
     PersistCompaction, alloc_run_token, await_ack, get_writer,
     messages_fingerprint,
@@ -3639,25 +3686,13 @@ async def compact_chat(
       messages = list(transcript_rows.history(chat))
       data_dir = get_settings().data_dir
       try:
-        note = read_note(data_dir, chat_id)
-        source_digest = extract_full_digest(note)
-        source_messages = messages
-        source_note_hash = None
-        try:
-          source_digest, source_messages = recovery_source(note, messages)
-        except ValueError:
-          # Legacy or changed notes cannot replace history. Preserve the old
-          # full-transcript backstop, including its existing work limits.
-          pass
-        else:
-          source_note_hash = hashlib.sha256(note.encode("utf-8")).hexdigest()
         instructions = body.instructions if body is not None else None
         settings_obj = chat.agent_settings_json or {}
         summary = await summarize_chat(
-          source_messages,
+          messages,
           data_dir=data_dir,
           provider_id=source_provider,
-          source_digest=source_digest,
+          note=read_note(data_dir, chat_id),
           model=settings_obj.get("model"),
           effort=settings_obj.get("effort"),
           custom_instructions=instructions,
@@ -3677,7 +3712,6 @@ async def compact_chat(
           summary=summary,
           expected_provider=source_provider,
           source_messages_hash=messages_fingerprint(messages),
-          source_note_hash=source_note_hash,
         )))
       except Exception:
         raise HTTPException(
@@ -3965,7 +3999,7 @@ def _merge_app_chat_settings(
   chat: models.Chat,
   *,
   system_prompt: str | None = None,
-  model: str | None = None,
+  model_choice: dict | None = None,
   effort: schemas.AgentEffort | None = None,
   report_date: str | None = None,
   report_kind: str | None = None,
@@ -3986,12 +4020,9 @@ def _merge_app_chat_settings(
       settings["system_prompt"] = value
     else:
       settings.pop("system_prompt", None)
-  if model is not None:
-    value = model.strip()
-    if value:
-      settings["model"] = value
-    else:
-      raise ValueError("A chat model cannot be cleared.")
+  if model_choice is not None:
+    settings.pop("model_installation", None)
+    settings.update(model_choice)
   if effort is not None:
     settings["effort"] = effort
   # report_date is already ISO-validated by AppChatCreate; chat.py reads it
@@ -4065,7 +4096,8 @@ def _app_chat_sort_ts(chat: models.Chat) -> float:
   return ts.timestamp()
 
 
-def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> dict:
+def _app_chat_summary(chat: models.Chat, usage: dict, *, owner_waiting: bool,
+                      needs_owner: bool) -> dict:
   running = is_chat_running(chat.id)
   return {
     "id": chat.id,
@@ -4085,8 +4117,14 @@ def _app_chat_summary(chat: models.Chat, usage: dict, shows_requests: bool) -> d
     # Identity lets companions replace stale status controls; it exposes no
     # card contents or answers and grants no additional card access.
     "pending_question_id": chat.pending_question_id,
+    # Lifecycle: the chat waits on its owner, a muted question included, so
+    # an app keeping a chat alive while it is asked never abandons it.
     "awaiting_owner": questions.owner_waiting(
-      chat.pending_question_id, shows_requests, running=running,
+      chat.pending_question_id, owner_waiting, running=running,
+    ),
+    # Attention: the owner is being asked now (a muted question is not).
+    "needs_owner": questions.owner_waiting(
+      chat.pending_question_id, needs_owner, running=running,
     ),
     # An agent turn is live now; an app shows this rather than guessing.
     "running": running,
@@ -4234,9 +4272,12 @@ def list_app_chats(
     "coverage": {"runs": 0, "runs_with_usage": 0},
     "totals": dict.fromkeys(CHAT_TOKEN_FIELDS),
   }
-  shows_requests = waiting_chat_ids(db, [chat.id for chat in chats])
+  chat_ids = [chat.id for chat in chats]
+  waiting = owner_waiting_chat_ids(db, chat_ids)
+  needing = needs_owner_chat_ids(db, chat_ids)
   return [
-    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage), chat.id in shows_requests)
+    _app_chat_summary(chat, usage_by_chat.get(chat.id, empty_usage),
+                      owner_waiting=chat.id in waiting, needs_owner=chat.id in needing)
     for chat in chats
   ]
 
@@ -4407,7 +4448,6 @@ def _add_app_chat(
   _merge_app_chat_settings(
     chat,
     system_prompt=body.system_prompt,
-    model=agent_settings["model"],
     effort=agent_settings.get("effort") if agent_settings else body.effort,
     report_date=body.report_date,
     report_kind=body.report_kind,
@@ -4797,6 +4837,11 @@ async def patch_app_chat(
         status_code=422,
         detail="The selected model does not belong to that provider.",
       )
+    model_choice = None
+    if body.model:
+      model_choice = {"model": body.model.strip()}
+      if installation := providers.model_installation(target_provider):
+        model_choice["model_installation"] = installation
     if body.provider is not None:
       if body.provider not in providers.PROVIDERS:
         raise HTTPException(
@@ -4830,7 +4875,7 @@ async def patch_app_chat(
             status_code=422,
             detail="Switching provider requires an explicitly selected model.",
           )
-        body = body.model_copy(update={"model": selection["model"]})
+        model_choice = {k: selection[k] for k in ("model", "model_installation") if k in selection}
         chat.provider = body.provider
         chat.session_id = None
     if (
@@ -4852,7 +4897,7 @@ async def patch_app_chat(
     _merge_app_chat_settings(
       chat,
       system_prompt=body.system_prompt,
-      model=body.model,
+      model_choice=model_choice,
       effort=body.effort,
       scope=body.scope,
       scope_label=body.scope_label,

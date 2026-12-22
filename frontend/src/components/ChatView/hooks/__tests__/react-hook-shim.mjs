@@ -41,6 +41,18 @@ export function __setRerender(fn) {
   _rerender = fn
 }
 
+// Context without a component tree: a hook driven by renderHook sits under
+// no provider, so it reads the context's default value.
+export function createContext(defaultValue) {
+  const context = { _defaultValue: defaultValue }
+  context.Provider = ({ children }) => children
+  return context
+}
+
+export function useContext(context) {
+  return context?._defaultValue
+}
+
 export function useState(initial) {
   const i = _slotIndex++
   if (_slots[i] === undefined) {

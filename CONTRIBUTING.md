@@ -131,7 +131,10 @@ release is a version tag on it. Instances do not read Stable releases yet.
 2. Add it to the merge queue. The queue tests the merged tree and adds it as a
    merge commit, so `stable` keeps the history of `main`. `main-image.yml`
    publishes the image of the commit that `stable` points at after the queue's
-   update and records the digest that passed its launcher proof. When the
+   update and records the digest that passed its launcher proof. It publishes
+   only when every check that the rules of `stable` require passed in the
+   queue's test run of that exact commit; jobs that are not required, such as
+   the browser suite, neither hold it back nor count. When the
    queue adds several pull requests in one update, only the last merge commit
    gets an image; the merge commits under it cannot be released by themselves.
 3. Tag the commit that got the image and push the tag: `git tag v1.2.3 <commit>`
@@ -151,7 +154,10 @@ version, commit and image from the request that creates it, so a rerun adds a
 `release.json` whose upload was interrupted and promotes that same image. It
 does not choose a build again. Only a draft that the workflow's own token
 created (author `github-actions[bot]`) is continued; a draft from anyone else
-is a conflict, whatever its notes say.
+is a conflict, whatever its notes say. After the version, commit and image, the
+notes list the changes since the last published Stable release, cut to fit
+GitHub's limit with a link to the full comparison; the first release names only
+its commit.
 
 The launcher proof of an image on `stable` first installs the last published
 Stable release, the commit and image in its `release.json`, because that is
@@ -376,10 +382,14 @@ There is no enforced linter config in-repo — match surrounding code.
 ## Daily agent runtime proposals
 
 `agent-runtime-updates.yml` checks stable releases daily at 05:23 UTC in
-`mobius-os/mobius` only. It maintains one automation-owned draft PR; it never
-merges, redeploys an instance, or installs packages on an owner's volume.
-New changes return the proposal to draft. Keep required human review, stale
-approval dismissal, required checks, and the merge queue enabled on `main`.
+`mobius-os/mobius` only. It maintains one automation-owned PR, kept ready for
+review: a draft proposal, including one a maintainer converts to draft by
+hand, is marked ready on the next run. The runtime reviewers named in the
+workflow are requested only when the branch changes or the PR was just marked
+ready, and a failed request never stops the checks. It never merges, redeploys
+an instance, or installs packages on an owner's volume. Keep required human
+review, stale approval dismissal, required checks, and the merge queue enabled
+on `main`.
 GitHub must allow Actions to create pull requests. These are repository-owned
 settings, not permissions the updater changes for itself.
 
@@ -394,9 +404,9 @@ unrelated pins where compatible.
 The repository token cannot trigger PR checks through a bot-created PR, so the
 proposal workflow explicitly dispatches the existing full `Tests` workflow on
 the updated branch. A failed check/dispatch stays visible; there is no auto-merge
-or separate, weaker acceptance suite. Review the diff and checks, mark the PR
-ready, and use the ordinary protected merge process. Changes to this workflow
-need to reach the default branch before its schedule exists.
+or separate, weaker acceptance suite. Review the diff and checks, then use the
+ordinary protected merge process. Changes to this workflow need to reach the
+default branch before its schedule exists.
 
 Preview without changing or installing anything:
 

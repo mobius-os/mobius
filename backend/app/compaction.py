@@ -1,16 +1,17 @@
 """Model-written synthesis of a chat's context for manual compaction.
 
 When the owner compacts a chat, its provider runs fresh, tool-free synthesis
-turns over the chat's full ``## Digest`` and writes one portable briefing.
-Only that result is stored and replayed into the next fresh session; the
-disposable synthesis session is never attached to the chat. A provider switch
-does not use this module: it hands over saved state without a model call
+turns over the chat's transcript and writes one portable briefing. A chat
+compacted before starts from its newest briefing and reads only the messages
+after it. The chat note's summary and journal come first as guidance about
+what mattered; they never replace any transcript message. Only the result is stored and replayed
+into the next fresh session; the disposable synthesis session is never
+attached to the chat. A provider switch and automatic overflow recovery do not
+synthesize: they hand over saved state without a model call
 (``direct_handover``).
 
-Callers include the visible transcript as a freshness backstop, or its uncovered
-tail when a verified note replaces the prefix. Legacy chats without a note use
-the transcript alone. The route and writer actor own the atomic commit; this
-module only reads the selected source and produces compacted text.
+The route and writer actor own the atomic commit; this module only reads the
+source and produces compacted text.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 
-from app.chat_notes import extract_full_digest
+from app.chat_notes import extract_chat_summary, extract_full_digest
 from app.continuations import not_owner_speech_label
 from app.peer_message import peer_message_compaction_lines
 from app.provider_errors import ProviderErrorKind, classify_provider_error
@@ -46,6 +47,9 @@ _MAX_SYNTHESIS_SOURCE_BYTES = (
   _SYNTHESIS_CHUNK_BYTES * _MAX_SYNTHESIS_CALLS
 )
 _SYNTHESIS_TOTAL_TIMEOUT_SECS = 240.0
+# The note is guidance ahead of the transcript, so a long legacy journal keeps
+# only its newest entries rather than spending the synthesis source on them.
+_SYNTHESIS_JOURNAL_MAX_BYTES = 20_000
 
 # Timeout for the SDK client connect() call. A stuck DNS lookup or hung
 # subprocess launch should fail fast rather than blocking the compaction
@@ -100,7 +104,7 @@ _CUSTOM_GUIDANCE_PROMPT = (
 
 
 def load_full_digest(data_dir: str, chat_id: str) -> str | None:
-  """Read the chat's append-only full ``## Digest`` section, if present."""
+  """Read the chat's journal (its append-only ``## Digest`` section), if present."""
   path = Path(data_dir) / "shared" / "memory" / "chats" / chat_id / "index.md"
   try:
     text = path.read_text(encoding="utf-8")
@@ -185,20 +189,73 @@ def _utf8_chunks(text: str, max_bytes: int) -> Iterator[str]:
     start = end
 
 
+def latest_model_briefing(messages: list[dict]) -> tuple[int, str] | None:
+  """The newest model-written compaction briefing: its row index and text.
+
+  Only a synthesized briefing (from ``/compact``, or an older recovery or
+  provider switch) qualifies. A direct handover (``handover`` set: a provider
+  switch or an overflow recovery) is a bounded copy of saved state, already
+  built around this same briefing, so carrying it forward would only nest
+  copies of the briefing inside each other.
+  """
+  for index in range(len(messages) - 1, -1, -1):
+    row = messages[index]
+    if (isinstance(row, dict) and row.get("kind") == "compaction"
+        and not row.get("handover")):
+      content = row.get("content")
+      if isinstance(content, str) and content.strip():
+        return index, content.strip()
+  return None
+
+
 def build_synthesis_source(
-  messages: list[dict], source_digest: str | None = None,
+  messages: list[dict], note: str = "", *, evidence: str = "",
 ) -> str:
-  """Render the same complete source and markers used by provider handoffs."""
-  source = (source_digest or "").strip()
+  """The transcript to synthesize, after the note's summary and journal.
+
+  The transcript is the source of truth. When the chat was compacted before,
+  synthesis starts from that newest briefing and reads only the messages
+  after it, so each ``/compact`` costs what is new rather than the whole chat.
+  The summary and the newest journal entries come first, labelled as guidance
+  about what the agent found worth keeping; they never stand in for a message.
+  ``evidence`` stands in for new messages that carry no text (tool output or
+  attachments only): it points at the originals and keeps the same framing,
+  so the earlier briefing still leads the source.
+  """
+  earlier = latest_model_briefing(messages)
+  if earlier is not None:
+    messages = messages[earlier[0] + 1:]
   transcript = build_transcript_text(messages, max_chars=None).strip()
-  if source:
-    material = f"--- FULL CHAT DIGEST ---\n{source}"
-    if transcript:
-      material += "\n\n--- CURRENT CHAT TRANSCRIPT ---\n" + transcript
-    return material
+  if not transcript and evidence.strip():
+    transcript = "--- ORIGINAL EVIDENCE REFERENCES ---\n" + evidence.strip()
   if not transcript:
+    if earlier is not None:
+      raise CompactionError("Nothing new to compact since this chat was last summarized.")
     raise CompactionError("Nothing to compact — the chat has no content yet.")
-  return f"--- LEGACY CHAT TRANSCRIPT ---\n{transcript}"
+  from app.direct_handover import newest_paragraphs_within
+
+  summary = (extract_chat_summary(note) or "").strip()
+  journal, journal_cut = newest_paragraphs_within(
+    (extract_full_digest(note) or "").strip(), _SYNTHESIS_JOURNAL_MAX_BYTES,
+  )
+  parts = []
+  if summary:
+    parts.append(f"--- CHAT SUMMARY (GUIDANCE) ---\n{summary}")
+  if journal:
+    marker = "[Older journal entries are omitted.]\n" if journal_cut else ""
+    parts.append(
+      "--- CHAT JOURNAL (GUIDANCE: decisions and findings recorded when they "
+      f"happened, not a full record) ---\n{marker}{journal}"
+    )
+  if earlier is not None:
+    parts.append(
+      "--- EARLIER BRIEFING OF THIS CHAT (its account of everything before "
+      f"the transcript below) ---\n{earlier[1]}"
+    )
+    parts.append(f"--- CHAT TRANSCRIPT SINCE THAT BRIEFING ---\n{transcript}")
+  else:
+    parts.append(f"--- CHAT TRANSCRIPT ---\n{transcript}")
+  return "\n\n".join(parts)
 
 
 def _synthesis_prompt(
@@ -224,7 +281,7 @@ async def summarize_chat(
   *,
   data_dir: str,
   provider_id: str,
-  source_digest: str | None = None,
+  note: str = "",
   model: str | None = None,
   effort: str | None = None,
   custom_instructions: str | None = None,
@@ -232,9 +289,9 @@ async def summarize_chat(
 ) -> str:
   """Let the chat's provider synthesize a portable starting context.
 
-  ``source_digest`` is the preferred, complete ``## Digest`` from the
-  per-chat note. The caller supplies the complete visible transcript unless it
-  has verified coverage allowing only the uncovered tail. The provider performs the
+  ``messages`` is the complete visible transcript; ``note`` is the chat's
+  saved note, whose summary and journal guide the synthesis
+  (``build_synthesis_source``). The provider performs the
   synthesis in one or more disposable sessions; very large sources are folded
   progressively so no source interval is silently dropped or placed into an
   over-context prompt.
@@ -247,7 +304,7 @@ async def summarize_chat(
     _CUSTOM_GUIDANCE_PROMPT.format(instructions=instructions)
     if instructions else ""
   )
-  source_material = build_synthesis_source(messages, source_digest)
+  source_material = build_synthesis_source(messages, note)
 
   relay = await _summary_access(provider_id, data_dir, chat_id)
 
@@ -541,8 +598,15 @@ def _relay_claude_env(relay: str, home: str) -> dict[str, str]:
 
 
 def _codex_agent_text(stdout: bytes) -> str:
-  """Extract final agent-message text from ``codex exec --json`` output."""
+  """Extract final agent-message text from ``codex exec --json`` output.
+
+  Codex 0.176+ tags each message with the model's ``phase``. A preamble
+  marked ``commentary`` is not part of the summary, so it is left out
+  whenever answer text exists; messages without a phase (older CLIs) count
+  as answer text.
+  """
   parts: list[str] = []
+  commentary: list[str] = []
   for raw_line in stdout.decode("utf-8", "replace").splitlines():
     try:
       event = json.loads(raw_line)
@@ -555,8 +619,8 @@ def _codex_agent_text(stdout: bytes) -> str:
       continue
     text = item.get("text") or item.get("content")
     if isinstance(text, str) and text:
-      parts.append(text)
-  return "".join(parts)
+      (commentary if item.get("phase") == "commentary" else parts).append(text)
+  return "".join(parts or commentary)
 
 
 def _provider_compaction_failure(
@@ -769,7 +833,7 @@ class CompactionError(Exception):
 
 @dataclass(frozen=True)
 class NoteRecoverySource:
-  """Snapshot fenced by the writer before a one-shot failure recovery."""
+  """Snapshot fenced by the writer before a one-shot overflow recovery."""
 
   messages: list[dict]
   note: str
@@ -779,16 +843,15 @@ class NoteRecoverySource:
   generation: int = 0
   chat_id: str | None = None
 
-  async def summarize(self, *, data_dir: str) -> str:
-    from app.chat_continuity import recovery_source
-    digest, tail = recovery_source(self.note, self.messages)
-    # Reuse the same bounded, tool-free synthesizer. Only the source selection
-    # changes: the bound handoff replaces its covered transcript prefix.
-    return await summarize_chat(
-      tail, source_digest=digest, data_dir=data_dir,
-      provider_id=self.provider, model=self.agent_settings.get("model"),
-      effort=self.agent_settings.get("effort"), chat_id=self.chat_id,
-    )
+  def handover(self) -> str:
+    """The direct handover a provider switch uses, from this snapshot.
+
+    It needs no model call, so an oversized session recovers whatever the
+    provider's allowance and however long the chat. The stored row carries
+    the evidence reference to the full chat for older history.
+    """
+    from app.direct_handover import build_direct_handover
+    return build_direct_handover(self.note, self.messages)
 
 
 @dataclass(frozen=True)
