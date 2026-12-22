@@ -3,7 +3,7 @@
    (ChatView.css), like the queued-message tray it sits beside. */
 .side-question {
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--m-chat-width-scale, 1));
   margin: 0 auto var(--chat-foot-card-gap, 6px);
   box-sizing: border-box;
   padding: 10px 12px 12px;

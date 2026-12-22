@@ -17,16 +17,15 @@ import asyncio
 import base64
 import codecs
 import hashlib
-import itertools
 import json
 import logging
 import os
 import re
 import socket
 import tempfile
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, BinaryIO, Callable, Iterator
+from typing import BinaryIO, Iterator
 from urllib.parse import urlparse
 
 import httpx
@@ -151,6 +150,14 @@ class ConnectorTurnPlan:
   claude_servers: dict[str, dict] = field(default_factory=dict, repr=False)
   codex_config: dict | None = field(default=None, repr=False)
   codex_env: dict[str, str] = field(default_factory=dict, repr=False)
+  # The run lineage the capabilities are bound to (owner epoch, browser
+  # grant): non-secret ids, so a process kept across turns can compare them.
+  lineage: tuple = field(default=(), repr=False)
+  # Per server key, the connection generation and app grant its capability
+  # was minted for. The broker rejects a capability once either moves on
+  # (disabling a connection rotates its generation), so a process that kept
+  # an earlier turn's capability compares these instead of the fresh bearer.
+  generations: dict[str, tuple] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -841,57 +848,6 @@ async def handshake(
   }
 
 
-ToolCall = Callable[[str, dict], Awaitable[dict]]
-
-
-@asynccontextmanager
-async def tool_session(url: str, access_token: str) -> AsyncIterator[ToolCall]:
-  """One MCP session for tool calls Möbius itself makes with a bearer token.
-
-  For a read the owner starts from Settings, not an agent turn: agents reach
-  tools through the broker. Yields ``call(name, arguments)``, which returns
-  the ``tools/call`` result; a tool's own failure stays ``isError`` in it.
-  """
-  headers = {
-    "Accept": "application/json, text/event-stream",
-    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-    "Authorization": f"Bearer {access_token}",
-  }
-  endpoint = await asyncio.to_thread(_safe_endpoint, url)
-  async with httpx.AsyncClient(
-    timeout=_HANDSHAKE_TIMEOUT, follow_redirects=False, trust_env=False,
-  ) as client:
-    try:
-      init, session_id = await _initialize_rpc(client, endpoint, headers)
-    except _AuthRejected as exc:
-      raise ConnectorError("The service rejected the sign-in.", auth_rejected=True) from exc
-    except httpx.HTTPError as exc:
-      raise ConnectorError("Could not reach the MCP service.", transient=True) from exc
-    negotiated = str(init.get("protocolVersion") or "")
-    if not _PROTOCOL_VERSION_RE.fullmatch(negotiated) or negotiated < _MIN_PROTOCOL_VERSION:
-      raise ConnectorError("The service negotiated an unsupported MCP version.")
-    session_headers = {**headers, "MCP-Protocol-Version": negotiated}
-    if session_id:
-      session_headers["MCP-Session-Id"] = session_id
-    try:
-      await _post_rpc(client, endpoint, session_headers, "notifications/initialized", {}, None)
-      ids = itertools.count(2)
-
-      async def call(name: str, arguments: dict) -> dict:
-        try:
-          return await _post_rpc(
-            client, endpoint, session_headers, "tools/call",
-            {"name": name, "arguments": arguments}, next(ids),
-          ) or {}
-        except httpx.HTTPError as exc:
-          raise ConnectorError("Could not reach the MCP service.", transient=True) from exc
-
-      yield call
-    finally:
-      if session_id:
-        await _close_session(client, endpoint, session_headers)
-
-
 # ── Per-turn provider plan ───────────────────────────────────────────────
 
 
@@ -951,6 +907,7 @@ def build_turn_plan(
   claude_servers: dict[str, dict] = {}
   codex_servers: dict[str, dict] = {}
   codex_env: dict[str, str] = {}
+  generations: dict[str, tuple] = {}
   for row in rows:
     if only_urls is not None and str(row.url) not in only_urls:
       continue
@@ -985,6 +942,7 @@ def build_turn_plan(
         claude_servers[server_key]["timeout"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS * 1000
         codex_servers[server_key]["tool_timeout_sec"] = _OWNER_WAIT_TOOL_TIMEOUT_SECONDS
       codex_env[env_var] = capability
+      generations[server_key] = (str(row.capability_id), app_chat_id, app_grant)
     except ConnectorError:
       log.warning("connection %s skipped because its broker plan is invalid", row.slug)
 
@@ -994,6 +952,8 @@ def build_turn_plan(
     claude_servers=claude_servers,
     codex_config={"mcp_servers": codex_servers},
     codex_env=codex_env,
+    lineage=(owner_id, owner_epoch, browser_grant_id),
+    generations=generations,
   )
 
 
