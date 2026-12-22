@@ -53,7 +53,8 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       assert.deepEqual((await page.locator('.owner-requests:visible [data-request-id]').evaluateAll(list => list.map(node => node.dataset.requestId))).slice(-2), ['r-close', 'r-tone'])
       const sizes = await rows(page).evaluateAll(list => list.map(row => ({ height: row.getBoundingClientRect().height, spill: row.scrollWidth - row.clientWidth })))
       assert.ok(sizes.every(size => size.spill <= 0), 'nothing is wider than its row')
-      assert.ok(sizes.every(size => size.height < 150), `a row stays short: ${sizes.map(size => size.height)}`)
+      // A long prompt may wrap once more in a wider font; a full entry is far taller.
+      assert.ok(sizes.every(size => size.height < 200), `a row stays short: ${sizes.map(size => size.height)}`)
       await shot(page, `approvals-${device}-open.png`)
 
       // A link opens its page and never ticks the row; Details opens in place.
@@ -65,6 +66,8 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       assert.deepEqual(await ticked(page), [])
       // An option in its own words is said before it is ticked.
       assert.match(await rows(page).last().innerText(), /Approving means: Close #99. With a comment linking its replacement/)
+      const said = await rows(page).last().getByRole('checkbox').first().evaluate(tick => document.getElementById(tick.getAttribute('aria-describedby'))?.innerText)
+      assert.match(said || '', /^Approving means: Close #99/, 'and announced with the tick')
 
       await press(mobile, head.getByRole('button', { name: 'Select all' }))
       assert.equal((await ticked(page)).length, 18)
