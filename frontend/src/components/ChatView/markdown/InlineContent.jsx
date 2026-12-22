@@ -6,10 +6,12 @@ import { useMathHtml } from './math.js'
 import { imageDimensionsForHref, imageUnreadableForHref, imageVarsFromDims } from './imageDims.js'
 import {
   getMediaChatId,
+  privateChatImageLink,
   previewSrcForChatMedia,
 } from './mediaImageSource.js'
 import ImageLightbox from './ImageLightbox.jsx'
 import PanePortal from '../../ui/PanePortal.jsx'
+import { usePaneViewerTurn } from '../../ui/PaneHost.jsx'
 import { projectFileDownloadTarget, fetchProjectFileDownload } from './projectFileDownload.js'
 import { useHistoryDismiss } from '../../../hooks/useHistoryDismiss.jsx'
 import { captureLayoutSpace, clientLengthToLayout } from '../../../lib/layoutSpace.js'
@@ -24,7 +26,7 @@ const SAFE_IMAGE_PROTOCOLS = new Set(['http:', 'https:'])
  * Renders inline markdown tokens (text, bold, italic, code, links, math).
  * Takes a marked inline token array and produces React elements.
  */
-export default function InlineContent({ tokens, onInternalNav, mediaDimensions }) {
+export default function InlineContent({ tokens, onInternalNav, mediaDimensions, inLink }) {
   if (!tokens) return null
   return tokens.map((token, i) => (
     <InlineToken
@@ -32,11 +34,15 @@ export default function InlineContent({ tokens, onInternalNav, mediaDimensions }
       token={token}
       onInternalNav={onInternalNav}
       mediaDimensions={mediaDimensions}
+      inLink={inLink}
     />
   ))
 }
 
-function InlineToken({ token, onInternalNav, mediaDimensions }) {
+// `inLink` marks a link's (or a download button's) label: the enclosing
+// control owns the click, so an image inside it is part of the label rather
+// than a second control that opens its own viewer on the same gesture.
+function InlineToken({ token, onInternalNav, mediaDimensions, inLink }) {
   if (token.type === 'text') {
     return token.text
   }
@@ -62,6 +68,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           tokens={token.tokens}
           onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
+          inLink={inLink}
         />
       </strong>
     )
@@ -74,6 +81,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           tokens={token.tokens}
           onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
+          inLink={inLink}
         />
       </em>
     )
@@ -91,11 +99,16 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           tokens={token.tokens}
           onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
+          inLink={inLink}
         />
       )
     }
     const projectDownload = projectFileDownloadTarget(href, location.origin, BASE)
     if (projectDownload) return <ProjectFileDownloadLink target={projectDownload} token={token} />
+    const privateImage = privateChatImageLink(href, location.origin, BASE)
+    if (privateImage) {
+      return <PrivateChatImageLink target={privateImage} token={token} mediaDimensions={mediaDimensions} />
+    }
     return (
       <a
         href={href}
@@ -133,6 +146,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           tokens={token.tokens}
           onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
+          inLink
         />
       </a>
     )
@@ -144,6 +158,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
         href={token.href}
         alt={token.text || ''}
         mediaDimensions={mediaDimensions}
+        asLinkLabel={inLink}
       />
     )
   }
@@ -159,6 +174,7 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
           tokens={token.tokens}
           onInternalNav={onInternalNav}
           mediaDimensions={mediaDimensions}
+          inLink={inLink}
         />
       </del>
     )
@@ -171,6 +187,49 @@ function InlineToken({ token, onInternalNav, mediaDimensions }) {
 
   // Fallback: render raw text.
   return token.raw || token.text || ''
+}
+
+export function PrivateChatImageLink({ target, token, mediaDimensions }) {
+  const mounted = useRef(false)
+  const [viewerSrc, setViewerSrc] = useState(null)
+  const [error, setError] = useState(false)
+  const historyDismiss = useHistoryDismiss(() => setViewerSrc(null))
+  const claimViewer = usePaneViewerTurn()
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  async function open(event) {
+    if (!isPlainLeftClick(event)) return
+    event.preventDefault()
+    setError(false)
+    // The token request can outlast another open in this pane; only the
+    // latest one may present a viewer.
+    const isCurrent = claimViewer()
+    const param = await mediaTokenParam(target.chatId)
+    if (!mounted.current || !isCurrent()) return
+    if (!param) {
+      setError(true)
+      return
+    }
+    historyDismiss.open()
+    // Through apiUrl, like embedded images: a remote project's chat is served
+    // under its own API root, which is also where the token was minted.
+    setViewerSrc(chatMediaSrc(target.path, param))
+  }
+
+  return <>
+    <a href={target.path} target="_blank" rel="noopener noreferrer"
+      title={token.title || undefined} aria-haspopup="dialog" onClick={open}>
+      <InlineContent tokens={token.tokens} mediaDimensions={mediaDimensions} inLink />
+    </a>
+    {error && <span role="alert"> Image unavailable. Try again.</span>}
+    {viewerSrc && <PanePortal>
+      <ImageLightbox src={viewerSrc} alt={token.text || 'Image'} onClose={historyDismiss.close} />
+    </PanePortal>}
+  </>
 }
 
 function ProjectFileDownloadLink({ target, token }) {
@@ -192,7 +251,7 @@ function ProjectFileDownloadLink({ target, token }) {
 
   return <>
     <button type="button" className="md-project-download" aria-busy={busy} onClick={download}>
-      <InlineContent tokens={token.tokens} />
+      <InlineContent tokens={token.tokens} inLink />
     </button>
     {error && <span className="md-project-download-error" role="alert">Couldn’t download this Project file. Try again from Projects.</span>}
   </>
@@ -269,12 +328,14 @@ export function ExpandableImage({
   onOpen,
   onResolved,
   mediaDimensions,
+  asLinkLabel = false,
 }) {
   const [open, setOpen] = useState(false)
   const [resolvedSrc, setResolvedSrc] = useState(null)
   const [viewerSrc, setViewerSrc] = useState(null)
   const [previewResult, setPreviewResult] = useState(null)
   const historyDismiss = useHistoryDismiss(() => setOpen(false))
+  const claimViewer = usePaneViewerTurn()
 
   const rawSrc = safeImageHref(href)
   const mediaChatId = rawSrc ? getMediaChatId(rawSrc) : null
@@ -344,12 +405,18 @@ export function ExpandableImage({
 
   // Opening shows the original under a fresh token without touching the
   // preview's URL, which would download it again behind the viewer.
+  // A token refresh can outlast another open in this pane; a superseded open
+  // retires its Back entry instead of presenting a second viewer.
   function openInlineViewer() {
+    // A second click while this viewer is already opening is the same open.
+    if (open) return
+    const isCurrent = claimViewer()
     historyDismiss.open()
     setOpen(true)
     setViewerSrc(null)
     refreshedImageSrc(href, resolvedSrc).then(src => {
-      if (rawSrcRef.current === rawSrc) setViewerSrc(src)
+      if (!isCurrent()) historyDismiss.close()
+      else if (rawSrcRef.current === rawSrc) setViewerSrc(src)
     })
   }
 
@@ -371,14 +438,38 @@ export function ExpandableImage({
       </span>
     )
   }
+  const frame = {
+    style: imageVars || undefined,
+    'data-preview-state': previewState,
+    'aria-busy': previewState === 'pending' || undefined,
+  }
+  const content = <>
+    {previewState !== 'loaded' && (
+      <span className="md-image-placeholder" role={previewState === 'pending' ? 'status' : undefined}>
+        {previewState === 'failed' ? 'Preview unavailable' : 'Loading image…'}
+      </span>
+    )}
+    {previewSrc && (
+      <img
+        src={previewSrc}
+        alt={alt}
+        className="md-image"
+        loading={loading || 'lazy'}
+        decoding="async"
+        onLoad={() => setPreviewResult({ src: previewSrc, state: 'loaded' })}
+        onError={retryFailedPreview}
+      />
+    )}
+  </>
+  // In a link's label the image is what the reader clicks to follow that
+  // link: no control of its own, so one click has one action.
+  if (asLinkLabel) return <span className="md-image-frame" {...frame}>{content}</span>
   return (
     <>
       <button
         type="button"
         className="md-image-frame"
-        style={imageVars || undefined}
-        data-preview-state={previewState}
-        aria-busy={previewState === 'pending' || undefined}
+        {...frame}
         aria-label={`Open ${alt || 'image'} preview`}
         disabled={!resolvedSrc}
         onClick={() => {
@@ -388,22 +479,7 @@ export function ExpandableImage({
           else openInlineViewer()
         }}
       >
-        {previewState !== 'loaded' && (
-          <span className="md-image-placeholder" role={previewState === 'pending' ? 'status' : undefined}>
-            {previewState === 'failed' ? 'Preview unavailable' : 'Loading image…'}
-          </span>
-        )}
-        {previewSrc && (
-          <img
-            src={previewSrc}
-            alt={alt}
-            className="md-image"
-            loading={loading || 'lazy'}
-            decoding="async"
-            onLoad={() => setPreviewResult({ src: previewSrc, state: 'loaded' })}
-            onError={retryFailedPreview}
-          />
-        )}
+        {content}
       </button>
       {!onOpen && open && viewerSrc && <PanePortal>
         <ImageLightbox src={viewerSrc} alt={alt} onClose={historyDismiss.close} />
