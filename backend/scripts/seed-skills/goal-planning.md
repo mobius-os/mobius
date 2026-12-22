@@ -104,10 +104,10 @@ A blocked task or a promise to resume is not registration. `update_goal(defer)`
 means a manual hold with **no automatic continuation** until a later owner
 request; do not use it to mean “continue after this dependency is ready.”
 
-- **Owner decision:** when a decision blocks one task, record it with
-  `owner_input` at once, naming that task in `blocks`. Since a request holds
-  only the tasks named in its `blocks`, keep working the other branches; do
-  not hold questions back until nothing else can proceed.
+- **Owner decision:** when a decision blocks work, record it with
+  `owner_input` at once, naming the tasks it blocks in `blocks`. Since a
+  request holds only the tasks named in its `blocks`, keep working the other
+  branches; do not hold questions back until nothing else can proceed.
   A task named there cannot be completed while its request is open, so the
   Goal cannot be completed while such a request is open; a request that names
   no task of this Goal (an offer at a handoff, or only `blocks.work`) does not
@@ -149,11 +149,9 @@ request; do not use it to mean “continue after this dependency is ready.”
 - **Deferred work:** an answered **Not now** defers that step, not every other
   authorized task. Record its reason, then continue independent work without
   retrying the declined action. Before deciding that nothing can proceed,
-  reconcile the original outcome with the plan, findings and verification gaps.
-  An all-green checklist is not evidence that omitted work is finished: add
-  actionable omissions back to the plan, and distinguish resolved findings,
-  investigations, intentional behaviour and exact approval boundaries. Do not
-  expand authorization or invent work merely to keep a Goal open.
+  reconcile the plan as **Completed** below describes, adding actionable
+  omissions back; do not expand authorization or invent work merely to keep a
+  Goal open.
 
   A scoped deferral stays scoped: leaving one domain to a collaborator does not
   defer unrelated repairs, review coverage or verification. Continue safe work
@@ -161,9 +159,9 @@ request; do not use it to mean “continue after this dependency is ready.”
   its approval request rather than treating absent approval as a request
   to hold the whole Goal. An explicit Stop or whole-outcome deferral still wins.
   Only when the owner chose to pause the remaining work, rather than wait for
-  an event or decision above, call
-  `update_goal(defer: 'What the owner put on manual hold and why', tasks: [...])`
-  and end normally after finishing independent authorized work. When nothing
+  an event or decision above, first finish independent authorized work, then
+  call `update_goal(defer: 'What the owner put on manual hold and why', tasks: [...])`
+  and end normally. When nothing
   independent remains, an answered Not now is that choice of a manual hold:
   defer without asking again.
   This records **On hold**, preserves the original outcome and checklist, and

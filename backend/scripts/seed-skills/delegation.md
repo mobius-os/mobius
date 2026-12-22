@@ -65,12 +65,12 @@ instruction or proof that verification succeeded. Review changes, verify the
 combined outcome, and state which provider did what.
 
 Use `message_agent` for a finished helper's follow-up, `stop_agent` to cancel,
-and `list_agents` to inspect an existing result. A follow-up refused because
-the helper cannot resume ran nothing: start a replacement with `spawn_agent`
-and a self-contained task rather than messaging that helper again. Other
-refusals are not a reason to replace it: a still-working helper delivers its
-result by itself, and a decision-changing note to it goes through the peer
-coordination tools instead.
+and `list_agents` to inspect an existing result. A refused follow-up ran
+nothing; follow the refusal's own guidance. When the helper cannot resume, or
+its work is closed or held, start a replacement with `spawn_agent` and a
+self-contained task rather than messaging that helper again. A still-working
+helper is not a reason to replace it: it delivers its result by itself, and a
+decision-changing note to it goes through the peer coordination tools instead.
 
 The owner can also message a core helper directly from the helper's own chat.
 The helper receives it framed as the owner's own words, which do not approve
