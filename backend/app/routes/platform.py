@@ -409,7 +409,7 @@ async def cancel_unfinished_platform_update(
     await deployment_control.release_ended_binding()
     dropped = await asyncio.to_thread(platform_update.cancel_unfinished_update)
     if dropped:
-      await asyncio.to_thread(platform_auto_update.drop_owner_step, dropped["target_sha"])
+      await asyncio.to_thread(platform_auto_update.drop_cancelled_update, dropped["target_sha"])
   except deployment_control.DeploymentControlError as exc:
     raise HTTPException(
       status_code=exc.status_code, detail={"code": exc.code, "message": exc.message},

@@ -249,13 +249,21 @@ def owner_step(state: dict) -> RunRecord | None:
   return state.get("owner_step", fallback)
 
 
-def drop_owner_step(target_sha: str, path: Path | None = None) -> None:
-  """The owner cancelled that release's update, so its step is no longer
-  theirs to take. A step for another release stays."""
+def drop_cancelled_update(target_sha: str, path: Path | None = None) -> None:
+  """The owner cancelled that release's update: neither a step left to them nor
+  one a run still waits on is left for it. Another release's stays."""
   def mutate(state: dict) -> None:
     step = owner_step(state)
     if step and step["target_sha"] == target_sha:
       state["owner_step"] = None
+    pending = state.get("pending")
+    if not pending or pending["target_sha"] != target_sha:
+      return
+    state["pending"] = None
+    last = state.get("last_run")
+    # "An agent is merging them" would otherwise stay as the Last run line.
+    if last and last["outcome"] == "agent_fixing" and last["target_sha"] == target_sha:
+      record_run(state, "stopped_overlap", target_sha=target_sha, chat_id=last["chat_id"])
   update_state(mutate, path)
 
 

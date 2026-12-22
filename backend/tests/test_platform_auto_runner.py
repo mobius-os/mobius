@@ -826,6 +826,80 @@ def test_cancelling_an_update_drops_only_the_step_for_that_release(world, monkey
   assert record.view()["needs_owner"] is lit
 
 
+def _cancel(target: str) -> None:
+  record.drop_cancelled_update(target)
+
+
+@pytest.mark.parametrize("stage", ["agent", "restart"])
+def test_cancelling_settles_the_step_a_run_still_waits_on(world, stage):
+  state, calls = world
+  state["status"] = _status(state="available", installed_release_sha="1" * 40)
+  record.write_state({
+    "schedule": _schedule(), "pending": record.pending_step(stage, "2" * 40, "resolver-chat"),
+  })
+
+  _cancel("2" * 40)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state()["pending"] is None
+  assert record.view()["needs_owner"] is False
+  assert not [call for call in calls if call[0] == "notify"]
+
+
+def test_cancelling_an_agent_merge_does_not_leave_it_reading_as_under_way(world):
+  def mutate(saved):
+    record.record_run(saved, "agent_fixing", target_sha="2" * 40)
+    saved["pending"] = record.pending_step("agent", "2" * 40)
+  record.update_state(mutate)
+
+  _cancel("2" * 40)
+
+  assert record.read_state()["last_run"]["outcome"] == "stopped_overlap"
+
+
+def test_cancelling_another_release_keeps_the_waiting_step(world):
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("agent", "2" * 40)})
+
+  _cancel("3" * 40)
+
+  assert record.read_state()["pending"]["target_sha"] == "2" * 40
+
+
+def test_a_tick_that_overlaps_a_cancel_records_nothing(world, monkeypatch):
+  state, calls = world
+  state["status"] = _status(state="conflict", installed_release_sha="1" * 40)
+  record.write_state({"schedule": _schedule(), "pending": record.pending_step("agent", "2" * 40)})
+
+  def cancelled_meanwhile(pending):
+    _cancel("2" * 40)
+    return runner.RunResult("needs_help", "2" * 40)
+
+  monkeypatch.setattr(runner, "_until_limit", cancelled_meanwhile)
+  asyncio.run(runner.tick(_Session))
+
+  assert record.read_state().get("last_run") is None
+  assert record.view()["needs_owner"] is False
+  assert not [call for call in calls if call[0] == "notify"]
+
+
+@pytest.mark.parametrize("contained,lit", [(False, False), (True, True)])
+def test_with_the_schedule_off_only_an_update_that_can_finish_the_release_keeps_the_dot(
+  world, contained, lit,
+):
+  state, _ = world
+  if contained:
+    state["contained"].add(("2" * 40, "3" * 40))
+  state["status"] = _status(
+    installed_release_sha="1" * 40,
+    unfinished_update={"stage": "finish", "action": "restart", "target_sha": "3" * 40},
+  )
+  _schedule_turned_off("needs_review")
+
+  asyncio.run(runner.tick(_Session))
+
+  assert record.view()["needs_owner"] is lit
+
+
 def test_the_shell_hears_every_change_of_the_record_including_silent_ones(world):
   saved = {"schedule": AutoUpdateSchedule(enabled=False), "pending": record.pending_step("restart", "2" * 40)}
   record.write_state(saved)

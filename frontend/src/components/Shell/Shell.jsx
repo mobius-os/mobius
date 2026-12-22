@@ -3948,7 +3948,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       onNotificationCreated()
     } else if (ev.type === 'platform_auto_update_changed') {
       // Keeps the Settings dot and an open Automatic updates row current.
-      void queryClient.invalidateQueries({ queryKey: platformAutoUpdateQueries.current.key, exact: true })
+      void platformAutoUpdateQueries.current.refresh(queryClient)
     } else if (ev.type === 'key_requests_changed') {
       // A new key request never notifies; this content-free nudge makes the
       // dialog over a visible app, the chat cards and the app list's dots

@@ -82,6 +82,10 @@ async def _settle(session_factory, snapshot: dict, result: RunResult) -> None:
   def commit(state: dict) -> None:
     # The run read the record minutes ago; keep whatever the owner saved since
     # (schedule, last_handled) and write back only the fields the run owns.
+    if snapshot.get("pending") and state.get("pending") != snapshot["pending"]:
+      # The owner cancelled that step while this tick was looking at it.
+      applied["result"] = RunResult(None)
+      return
     res = result
     if (res.pending and not state["schedule"].enabled
         and (res.pending["stage"] in ("restart", "agent")
@@ -362,8 +366,12 @@ def _installed(status: dict, target: str | None) -> bool:
 
 
 def _half_done(status: dict, target: str | None) -> bool:
-  """The update is parked, prepared, or installed and waiting for its restart."""
-  if status["unfinished_update"] is not None or status["state"] == "conflict":
+  """The run's release is parked, prepared, or installed and waiting for its
+  restart, itself or inside a newer one. Another release's update does not count."""
+  unfinished = status["unfinished_update"]
+  if unfinished is None and status["state"] == "conflict":
+    return True
+  if unfinished and platform_update.release_contains(target, unfinished["target_sha"]):
     return True
   return bool(
     status["needs_restart"]

@@ -18,7 +18,7 @@ export function invalidateEventFedCachesAfterReconnect(queryClient) {
     // A missed model_providers_changed would leave Settings' background draft
     // holding a turned-off provider's placeholder row.
     queryClient.invalidateQueries({ queryKey: settingsQueries.owner.key, exact: true }),
-    queryClient.invalidateQueries({ queryKey: platformAutoUpdateQueries.current.key, exact: true }),
+    platformAutoUpdateQueries.current.refresh(queryClient),
     appSourceQueries.invalidate(queryClient),
     chatAppArtifactQueries.invalidateAll(queryClient),
     invalidateAllChatActivity(queryClient),

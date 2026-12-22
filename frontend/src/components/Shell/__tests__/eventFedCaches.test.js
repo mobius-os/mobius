@@ -35,3 +35,27 @@ for (const queryKey of [
     }
   })
 }
+
+test('reconnect replaces a first automatic update read that is still out', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  const answers = []
+  const observer = new QueryObserver(client, {
+    queryKey: ['platform', 'auto-update'],
+    queryFn: () => new Promise(resolve => answers.push(resolve)),
+  })
+  const unsubscribe = observer.subscribe(() => {})
+  try {
+    const refreshed = Promise.all(invalidateEventFedCachesAfterReconnect(client))
+    for (let turn = 0; turn < 20 && answers.length < 2; turn += 1) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    assert.equal(answers.length, 2, 'the read still out was joined, not replaced')
+    answers[1]('after the change')
+    answers[0]('before the change')
+    await refreshed
+    assert.equal(client.getQueryData(['platform', 'auto-update']), 'after the change')
+  } finally {
+    unsubscribe()
+    client.clear()
+  }
+})

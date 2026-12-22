@@ -695,8 +695,20 @@ function usePlatformAutoUpdateQuery({ enabled = true, ...refresh } = {}) {
   return useQuery({ queryKey: platformAutoUpdateKey, queryFn: fetchPlatformAutoUpdate, enabled, staleTime: 0, ...refresh })
 }
 
+// The saved record changed, or may have while the stream was down. A first read
+// still out has no data yet, so an invalidation would join it and keep its older
+// answer: cancel it first.
+async function refreshPlatformAutoUpdate(queryClient) {
+  await queryClient.cancelQueries({ queryKey: platformAutoUpdateKey, exact: true })
+  return queryClient.invalidateQueries({ queryKey: platformAutoUpdateKey, exact: true })
+}
+
 export const platformAutoUpdateQueries = {
-  current: { key: platformAutoUpdateKey, useQuery: usePlatformAutoUpdateQuery },
+  current: {
+    key: platformAutoUpdateKey,
+    useQuery: usePlatformAutoUpdateQuery,
+    refresh: refreshPlatformAutoUpdate,
+  },
 }
 
 async function fetchPlatformVersion() {
