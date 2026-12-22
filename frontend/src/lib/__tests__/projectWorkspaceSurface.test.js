@@ -282,18 +282,10 @@ test('an Edit source request is handled once', async () => {
   // A file stops counting as loaded once another tab is in front, so Edit
   // source on it again loads it into the editor; a restored draft, already
   // edited, leaves no pending edit for a later plain load.
-  const load = finder.slice(finder.indexOf('if (!selected) {\n      changeBuffers'), finder.indexOf('const controller = new AbortController()'))
-  assert.match(load, /if \(!selected\) \{[^]*?changeBuffers\(show, \{ path: null \}\)[^]*?return undefined/)
-  assert.match(load, /if \(buffersRef\.current\.parked\[selected\]\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
+  const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
+  assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
+  assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
-})
-
-test('a file tab closed without saving discards its kept typing before the tab, and the editor with it, goes', async () => {
-  const { readFileSync } = await import('node:fs')
-  const workspace = readFileSync(new URL('../../components/Projects/ProjectWorkspace.jsx', import.meta.url), 'utf8')
-  const close = workspace.slice(workspace.indexOf('async function closeTab(id)'), workspace.indexOf('function removeTab(id)'))
-  assert.match(close, /confirmLabel: 'Close without saving'[^]*?discardFileRef\.current\?\.\(path\)[^]*?removeTab\(id\)/)
-  assert.match(workspace, /<ProjectFinder[^]*?discardRef=\{discardFileRef\}/)
 })
 
 test('Files shows only the project files, and the sidebar has no Project section (Share and Activity live in Settings)', () => {

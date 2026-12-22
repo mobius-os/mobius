@@ -6271,6 +6271,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
               <SettingsView
                 onThemeChange={loadTheme}
                 onOpenChat={selectChat}
+                onStartChat={draft => { void newChat({ draft, forceNew: true }) }}
                 focusTarget={settingsFocusTarget}
                 active={settingsFullBleed || !!settingsPaned}
                 refreshToken={settingsRefreshToken}

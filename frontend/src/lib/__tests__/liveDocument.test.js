@@ -85,7 +85,7 @@ function manualTimers() {
 }
 
 // An editor without a view: the same state transitions a browser's would make.
-function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now, tokens = {}, page = { text: opened } } = {}) {
+function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now, tokens = {} } = {}) {
   let state = EditorState.create({ doc: opened })
   const peers = []
   const host = {
@@ -95,9 +95,9 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
     replace: (text, extension) => { state = EditorState.create({ doc: text, extensions: [extension] }) },
   }
   const doc = openLiveDocument({
-    url: 'ws://x/api/projects/p/document', token: () => 'secret', path: 'n.txt', host, opened: () => page.text,
+    url: 'ws://x/api/projects/p/document', token: () => 'secret', path: 'n.txt', host, opened,
     onUp: text => events.push(['up', text]),
-    onPending: (pending, base) => events.push(['pending', pending, base]),
+    onPending: pending => events.push(['pending', pending]),
     onEnd: handoff => events.push(['end', handoff]),
     onPeers: list => peers.push(list),
     WebSocketImpl: FakeSocket, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
@@ -107,11 +107,6 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
   return {
     doc, events, timers, peers,
     text: () => state.doc.toString(),
-    // The page's text changed: set in the editor, as CodeEditor does.
-    set(text) {
-      state = state.update({ changes: { from: 0, to: state.doc.length, insert: text } }).state
-      doc.changed({ transactions: [] })
-    },
     // Typing: a local transaction (the caret after it), then the editor's update notice.
     type(from, insert, to = from) {
       state = state.update({ changes: { from, to, insert }, selection: { anchor: from + insert.length } }).state
@@ -167,44 +162,6 @@ test('typing before the session answered is kept, combined with its text', () =>
   server.flush()
   assert.equal(a.text(), 'Xone\ntwo\nTHREE\n')
   assert.equal(server.text.toString(), 'Xone\ntwo\nTHREE\n')
-})
-
-test('text the page took in before the session came up is not typing: the session loses nothing by it', () => {
-  // The page showed a line the session has and the file does not yet; then it
-  // read the file again.
-  const { server, FakeSocket } = fakeServer('one\ntwo\nshared\n')
-  const page = { text: 'one\ntwo\nshared\n' }
-  const a = editor(server, FakeSocket, { opened: page.text, page })
-  page.text = 'one\ntwo\n'
-  a.set(page.text)
-  assert.equal(a.doc.pending(), false)
-  a.type(0, 'X')
-  server.flush()
-  assert.equal(server.text.toString(), 'Xone\ntwo\nshared\n')
-  assert.equal(a.text(), 'Xone\ntwo\nshared\n')
-})
-
-test('unconfirmed typing is reported with the text it was made on, again when that changes', () => {
-  const { server, FakeSocket } = fakeServer()
-  const a = editor(server, FakeSocket)
-  a.type(0, 'X') // before the session answered: made on the text it opened with
-  const reports = () => a.events.filter(([kind]) => kind === 'pending').map(([, ...said]) => said)
-  assert.deepEqual(reports(), [[true, 'one\ntwo\n']])
-  server.text = Text.of('one\ntwo\nthree\n'.split('\n'))
-  server.flush()
-  assert.deepEqual(reports().slice(1), [[true, 'one\ntwo\nthree\n'], [false, null]])
-})
-
-test('typing from before the session came up is reported unconfirmed again once it is up', () => {
-  for (const text of ['one\ntwo\n', 'one\ntwo\nthree\n']) {
-    const { server, FakeSocket } = fakeServer(text)
-    const a = editor(server, FakeSocket)
-    a.type(0, 'X')
-    server.blackhole = true
-    server.flush()
-    const up = a.events.findIndex(([kind]) => kind === 'up')
-    assert.deepEqual(a.events.slice(up + 1), [['pending', true, text]])
-  }
 })
 
 test('typing while disconnected is sent after reconnecting, on top of what others typed', () => {
@@ -608,7 +565,7 @@ test('a co-editing editor follows the session to exact lines and keeps them', ()
       state = EditorState.create({ doc, extensions: [extension, ...(exactLines(next) ? [EditorState.lineSeparator.of('\n')] : [])] })
     },
   }
-  openLiveDocument({ url: 'ws://x/api/projects/p/document', token: () => 't', path: 'n.txt', host, opened: () => 'one\ntwo\n',
+  openLiveDocument({ url: 'ws://x/api/projects/p/document', token: () => 't', path: 'n.txt', host, opened: 'one\ntwo\n',
     WebSocketImpl: FakeSocket, setTimer: () => null, clearTimer: () => {} })
   return new Promise(resolve => queueMicrotask(() => {
     socket.onmessage({ data: JSON.stringify({ type: 'doc', version: 0, text, line_break: 'mixed' }) })
@@ -757,4 +714,42 @@ test('the code editor forwards every connection option the page gives it', async
   for (const option of ['url', 'token', 'renewToken', 'path']) {
     assert.match(call, new RegExp(`\\b${option}: options\\.${option},`), option)
   }
+})
+
+test('typing from before the session answered is reported unconfirmed again once it is up', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  a.type(0, 'early\n')
+  assert.deepEqual(a.events, [['pending', true]])
+  while (!a.events.some(([what]) => what === 'up')) server.queue.shift()()
+  assert.deepEqual(a.events.slice(1), [['up', 'early\none\ntwo\n'], ['pending', true]])
+  server.flush()
+  assert.deepEqual(a.events.at(-1), ['pending', false])
+})
+
+test('an editor that closed can end its session at once, handing back what was not confirmed', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  server.flush()
+  a.type(0, 'mine\n')
+  assert.equal(a.doc.confirmed(), 'one\ntwo\n')
+  a.doc.detach()
+  a.doc.stop()
+  a.doc.stop()
+  assert.deepEqual(a.events.filter(([what]) => what === 'end'), [
+    ['end', { reason: 'closed', pending: true, base: 'one\ntwo\n', text: 'mine\none\ntwo\n' }],
+  ])
+  assert.equal(server.sockets[0].closed, true)
+})
+
+test('a newer version reaching the editor before its session is what typing is based on', () => {
+  const { server, FakeSocket } = fakeServer('one\ntwo\nthree\n')
+  let opened = 'one\ntwo\nthree\n'
+  const a = editor(server, FakeSocket, { opened, tokens: { opened: () => opened } })
+  // The file as it was read again, before the session wrote its last line.
+  opened = 'one\ntwo\n'
+  a.type(8, '', 14)
+  server.flush()
+  assert.equal(a.text(), 'one\ntwo\nthree\n')
+  assert.equal(server.text.toString(), 'one\ntwo\nthree\n', 'not taken for a deletion')
 })
