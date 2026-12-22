@@ -351,10 +351,12 @@ export function combineWithLatest(typing, latest) {
  * by line, offered only where they changed different lines; Combine computes
  * it again from the typing then), keep it as a new file, or load the latest.
  * Never combined unasked: a draft whose save reached the file just before
- * the page went may already be in it. A file that is no longer text
- * (`latest` null) offers only keeping it as a new file or loading the latest
- * (`replaced`); a file that is not there any more (`latest.missing`), keeping
- * it as a new file or closing it (`deleted`).
+ * the page went may already be in it. While a co-editing session holds
+ * typing the file does not have yet (`latest.held`), Combine waits: the draft
+ * may sit on that typing, whose absence would combine as its removal. A file
+ * that is no longer text (`latest` null) offers only keeping it as a new file
+ * or loading the latest (`replaced`); a file that is not there any more
+ * (`latest.missing`), keeping it as a new file or closing it (`deleted`).
  */
 export function reopenKeptDraft(kept, latest) {
   const draft = { content: kept.content, baseline: kept.baseline, revision: kept.revision }
@@ -368,7 +370,7 @@ export function reopenKeptDraft(kept, latest) {
     ...draft,
     changedElsewhere: {
       content: latest.content, revision: latest.revision, reopened: true,
-      combined: combineWithLatest(kept, latest.content),
+      ...(latest.held ? { combined: null, held: true } : { combined: combineWithLatest(kept, latest.content) }),
     },
   }
 }

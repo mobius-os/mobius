@@ -281,9 +281,9 @@ test('an Edit source request is handled once', async () => {
   // A file stops counting as loaded once another tab is in front, so Edit
   // source on it again loads it into the editor; a restored draft, already
   // edited, leaves no pending edit for a later plain load.
-  const load = finder.slice(finder.indexOf('if (!selected) {\n      setFileKind'), finder.indexOf('const controller = new AbortController()'))
-  assert.match(load, /if \(!selected\) \{[^]*?loadedFileRef\.current = null[^]*?return undefined/)
-  assert.match(load, /if \(draft\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
+  const load = finder.slice(finder.indexOf('if (!selected) {\n      changeBuffers'), finder.indexOf('const controller = new AbortController()'))
+  assert.match(load, /if \(!selected\) \{[^]*?changeBuffers\(show, \{ path: null \}\)[^]*?return undefined/)
+  assert.match(load, /if \(buffersRef\.current\.parked\[selected\]\) \{[^]*?pendingEditRef\.current = null[^]*?return undefined/)
   assert.match(workspace, /onActivate=\{\(\) => openTab\(id\)\}/)
 })
 
