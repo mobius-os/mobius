@@ -85,6 +85,20 @@ const ask = { asking_run_id: 'a-ask', id: 'r-ask', key: 'ask', kind: 'approval',
 const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'approval', revision: 1, action_key: 'github:acme/notes:pr:99:close',
   prompt: 'Close the duplicate pull request?', links: [{ label: 'acme/notes#99', url: 'https://github.com/acme/notes/pull/99' }],
   options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
+// `?elsewhere=1`: approvals open in three chats, as the Notifications panel
+// lists them. `window.refuse` names a chat whose next answers are refused.
+const pull = (id, repo, number, prompt, about, changes) => ({ asking_run_id: `run-${id}`, id, key: id, kind: 'approval', revision: 1, action_key: `pr-status:${id}`,
+  prompt: `${prompt} ${repo}#${number}`, context: about, changes, links: [{ label: `${repo}#${number}`, url: `https://github.com/${repo}/pull/${number}` }],
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] })
+let elsewhere = params.get('elsewhere') === '1' ? [
+  { chat_id: 'spring', title: 'Spring release notes', requests: [
+    pull('r-e1', 'acme/notes', 120, 'Squash and merge', 'Group the changelog by area and link every entry to its guide', { files: 4, added: 212, removed: 38 }),
+    pull('r-e2', 'acme/notes', 121, 'Open for review:', 'Add the winter screenshots', { files: 1, added: 6, removed: 0 })] },
+  { chat_id: 'garden', title: 'Garden planner: watering reminders that follow the weather', requests: [
+    pull('r-e3', 'acme/garden', 31, 'Push the proposed repair to', 'Skip a reminder after rain', { files: 12, added: 1480, removed: 902 })] },
+  { chat_id: 'site', title: 'Site clean-up', requests: [close] },
+] : []
+const elsewhereSent = window.elsewhereSent = []
 let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : params.get('secret') === '1' ? [secret]
   : params.get('onlyPublish') === '1' ? [publish]
@@ -304,6 +318,20 @@ window.fetch = async (input, options = {}) => {
 }
 
 async function serve(path, options) {
+  if (path === '/api/chats/input-requests/approvals') return json(elsewhere)
+  const answered = elsewhere.find(chat => path === `/api/chats/${chat.chat_id}/input-requests/answers`)
+  if (answered) {
+    const body = JSON.parse(options.body)
+    elsewhereSent.push({ chat: answered.chat_id, ...body })
+    const ids = body.answers.map(item => item.request_id)
+    if (window.refuse === answered.chat_id) {
+      window.refuse = null
+      return json({ detail: { code: 'request_changed', message: 'Changed.', request_ids: ids } }, 409)
+    }
+    const requests = answered.requests.filter(request => !ids.includes(request.id))
+    elsewhere = elsewhere.map(chat => (chat === answered ? { ...chat, requests } : chat)).filter(chat => chat.requests.length)
+    return json({ status: 'started', requests, requests_version: 2 }, 202)
+  }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)

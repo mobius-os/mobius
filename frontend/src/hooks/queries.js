@@ -1008,6 +1008,7 @@ export const ownerQueries = {
 const notificationsListKey = ['notifications', 'history']
 const notificationsUnreadKey = ['notifications', 'unread-count']
 const notificationsNewKey = ['notifications', 'new-count']
+const approvalsKey = ['notifications', 'approvals']
 const NOTIFICATIONS_PREVIEW_SIZE = 8
 
 async function fetchNotificationsPage({ pageParam = null } = {}) {
@@ -1081,6 +1082,11 @@ export const notificationQueries = {
     key: notificationsNewKey,
     useQuery: useNewCountQuery,
     invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: notificationsNewKey }),
+  },
+  // Every chat's open approvals, read by the open panel (ApprovalsScreen).
+  approvals: {
+    key: approvalsKey,
+    invalidate: (queryClient) => queryClient.invalidateQueries({ queryKey: approvalsKey }),
   },
 }
 

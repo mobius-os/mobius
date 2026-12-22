@@ -29,7 +29,7 @@ import './OwnerRequestsPanel.css'
 export const OWNER_REQUESTS_ROW_KEY = 'owner-requests'
 const NONE = []
 // Fixed copy only: server text never reaches the panel.
-const SUBMIT_ERRORS = {
+export const SUBMIT_ERRORS = {
   request_changed: 'A question changed while you were answering. Nothing was sent; your answers are kept.',
   answer_invalid: 'Möbius couldn’t accept these answers as sent. Check them and submit again.',
   offline: 'You’re offline. Your answers are kept; submit them when you’re back online.',
@@ -75,7 +75,7 @@ function secretError(error, action) {
   return action === 'cancel' ? 'Couldn’t cancel. Please try again.' : 'That didn’t go through. Please enter the values again.'
 }
 
-function newCid() {
+export function newCid() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
     ? crypto.randomUUID()
     : `cid-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
@@ -575,11 +575,11 @@ const RESTARTED_NOTES = {
   activation_uncertain: 'Restart not confirmed; the agent is checking the outcome',
 }
 
-const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
+export const entryClass = (entry, checklist) => `qcard__q owner-requests__entry owner-requests__entry--${entry.request.kind}${checklist.includes(entry) ? ' owner-requests__entry--check' : ''}`
 
 /** Which checklist rows the owner opened. Kept with the chat's other
  * disclosures, so the record an approval leaves keeps the row as it was. */
-function useChecklistDetails(chatId) {
+export function useChecklistDetails(chatId) {
   const [, redraw] = useState(0)
   const key = id => `request:${id}`
   return {
@@ -594,7 +594,7 @@ function useChecklistDetails(chatId) {
 /** The checklist's heading: how many approvals, and one control that ticks
  * every one not answered yet, or clears the ticks once none is left. A record
  * passes no `onTick` and shows the heading alone. */
-function checklistHead({ checklist, disabled, onTick }) {
+export function checklistHead({ checklist, disabled, onTick }) {
   const left = checklist.filter(canTick)
   const ticked = checklist.filter(entry => isEditable(entry.state) && isApproved(entry))
   const selecting = left.length > 0
@@ -621,7 +621,7 @@ const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
  * ordinary entry under the row (every option, the owner's own reply) and shows
  * a long context whole where it stands. The row's own top is held through it.
  */
-function checklistEntry(props) {
+export function checklistEntry(props) {
   const { entry, textId, selectionRef, dispatch, details, onInternalNav, locked } = props
   const { request, state } = entry
   const open = details.isOpen(entry.id)
@@ -702,7 +702,7 @@ function requestLinks(request, onInternalNav) {
 // `nested`: the open details of a checklist row, which already shows the
 // prompt, the context and the links. The row's prompt is a control's label, so
 // a link written in it is reachable only here.
-function answerEntry({
+export function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
 }) {

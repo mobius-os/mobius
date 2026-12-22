@@ -1114,6 +1114,8 @@ export const api = {
       `/chats/${encodeURIComponent(chatId)}/runtime`,
       options,
     ),
+    // Every chat's open approvals: `[{ chat_id, title, requests }]`.
+    openApprovals: () => apiFetch('/chats/input-requests/approvals'),
     // Answer some of the chat's open owner requests:
     // `{ answers: [{ request_id, revision, selected?, text? }], attachments, cid }`.
     ownerAnswers: (chatId, body) => apiFetch(
