@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Plus, Folder, ArrowLeft } from '@openai/apps-sdk-ui/components/Icon'
 import AtSign from 'lucide-react/dist/esm/icons/at-sign.mjs'
@@ -105,7 +105,19 @@ export default function ProjectCreateMenu({
     if (busyKey) return
     setOpen(false)
   }
-  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: view === 'types' && !summary ? nameInputRef : firstItemRef, restoreFocusRef: triggerRef, onClose: closeDialog })
+  useDialogFocus({ open, containerRef: cardRef, initialFocusRef: nameInputRef, restoreFocusRef: triggerRef, onClose: closeDialog })
+  // Each screen replaces the one before it, focused control included: going on
+  // focuses the new screen's first control, and going back the control that
+  // opened the screen just left (its `data-opens`).
+  const screen = summary ? 'summary' : view
+  const shownScreenRef = useRef(null)
+  useLayoutEffect(() => {
+    const left = shownScreenRef.current
+    shownScreenRef.current = open ? screen : null
+    if (!open || !left || left === screen) return
+    const opener = cardRef.current.querySelector(`[data-opens="${left}"]`)
+    ;(opener || firstItemRef.current || cardRef.current).focus({ preventScroll: true })
+  }, [open, screen])
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
   function checkedHandle(raw) {
@@ -254,21 +266,24 @@ export default function ProjectCreateMenu({
   const artifactSources = sources?.management === 'linked' && Array.isArray(sources?.artifacts) ? sources.artifacts : []
   const appSources = sources?.management === 'linked' && Array.isArray(sources?.apps) ? sources.apps : []
 
-  const typeCard = template => (
-    <button
+  const typeCard = template => {
+    const aboutId = template.description ? `project-new-about-${availableTemplates.indexOf(template)}` : undefined
+    return <button
       key={template.key}
       type="button"
       role="radio"
       aria-checked={selectedTemplate?.key === template.key}
-      aria-label={template.name}
+      aria-label={[template.name, template.source_app_name].filter(Boolean).join(' · ')}
+      aria-describedby={aboutId}
       className="project-new__type"
       disabled={busyKey != null}
       onClick={() => setTemplateKey(template.key)}
     >
       <ProjectTypeIcon value={template} size={20} aria-hidden="true" />
       <span>{shortTypeName(template)}</span>
+      {aboutId && <span id={aboutId} hidden>{template.description}</span>}
     </button>
-  )
+  }
   const importChoices = [
     onImportGithub && { id: 'github', Icon: Folder, label: 'From GitHub', detail: 'A private copy of a repository.', choose: () => setView('github') },
     onImportFiles && { id: 'computer', Icon: Upload, label: 'From your computer', detail: 'A folder or a .zip file.', choose: () => { setView('computer'); setPicked(null); setProjectName('') } },
@@ -351,7 +366,7 @@ export default function ProjectCreateMenu({
 
       {error && <p role="alert" className="project-new__error">{error}</p>}
       <div className="project-new__actions">
-        {importChoices.length > 0 && <button type="button" className="project-new__import" disabled={busyKey != null} onClick={() => { setView('import'); setError('') }}>Start from GitHub or files…</button>}
+        {importChoices.length > 0 && <button type="button" className="project-new__import" data-opens="import" disabled={busyKey != null} onClick={() => { setView('import'); setError('') }}>Start from GitHub or files…</button>}
         <Button type="submit" size="lg" className="project-new__primary" disabled={busyKey != null || !selectedTemplate}>
           {busyKey
             ? (phase === 'inviting' ? 'Inviting…' : 'Creating…')
@@ -387,7 +402,7 @@ export default function ProjectCreateMenu({
               {view === 'types' ? createView : <div className="project-create-menu__popover project-new__legacy">{view === 'import' ? <>
             <button type="button" className="project-create-menu__back" onClick={() => { setView('types'); setError('') }}><ArrowLeft width={16} height={16} /> New project</button>
             {importChoices.map(({ id, Icon, label: name, detail, choose }, index) => (
-              <button key={id} ref={index === 0 ? firstItemRef : null} type="button" onClick={() => { setError(''); choose() }}>
+              <button key={id} ref={index === 0 ? firstItemRef : null} type="button" data-opens={id} onClick={() => { setError(''); choose() }}>
                 <span className="project-create-menu__icon" aria-hidden="true"><Icon width={18} height={18} /></span>
                 <span><strong>{name}</strong><small>{detail}</small></span>
               </button>
