@@ -1,7 +1,8 @@
 // A phone's artifact list in the workspace's own scrolling pane, over an
 // in-page fake backend (projectArtifactRowsMounted.test.js): `width` and
 // `height` size the pane. `window.opened` and `window.edited` hold what was
-// asked for. Content invented.
+// asked for; `window.buildElsewhere()` starts the poster's build as another
+// chat would. Content invented.
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -21,12 +22,17 @@ window.fetch = async input => {
   if (path.endsWith('/artifacts')) return json(RESULTS)
   return json({ log: 'No such command', truncated: false })
 }
+const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+window.buildElsewhere = () => {
+  RESULTS[3] = { ...RESULTS[3], status: 'building' }
+  return client.refetchQueries()
+}
 window.opened = []
 window.edited = []
 
 const query = new URLSearchParams(location.search)
 createRoot(document.getElementById('root')).render(
-  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+  <QueryClientProvider client={client}>
     <div className="project-workspace--compact" style={{ width: `${query.get('width')}px`, height: `${query.get('height')}px`, display: 'flex', flexDirection: 'column' }}>
       <div className="project-workspace__results">
         <ProjectArtifacts projectId="p" compact onOpen={id => window.opened.push(id)} onEditSource={path => window.edited.push(path)} />

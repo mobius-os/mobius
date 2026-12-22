@@ -179,7 +179,7 @@ export default function ProjectArtifacts({ projectId, onOpen, onEditSource, canB
                       <small>{typeName !== name && pill.variant !== 'ready' && `${typeName} · `}<span className={`project-artifacts__state--${pill.variant}`}>{pill.label}</span></small>
                     </span>
                   </button>
-                  {actions.length > 0 && <ArtifactMenu name={fullName} actions={actions} />}
+                  {actions.length > 0 && <ArtifactMenu name={fullName} qualifier={qualifier} actions={actions} />}
                 </div>
                 {logs[artifact.id] && <BuildLog log={logs[artifact.id]} />}
               </div>
@@ -233,32 +233,39 @@ function scrollArea(node) {
 }
 
 // A phone row's one menu: the same actions a card shows as buttons.
-function ArtifactMenu({ name, actions }) {
+function ArtifactMenu({ name, qualifier, actions }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef(null)
   const close = useCallback(() => setOpen(false), [])
   usePopoverDismiss(open, rootRef, close)
   const { menuRef, onKeyDown } = useMenuKeys(open, close)
   // Below its button, or above it where the list's visible part has more room
-  // there; never taller than that room.
+  // there; never taller than that room. Scrolling the list would carry it out
+  // of view, so that closes it.
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open) return undefined
     const menu = menuRef.current
-    const area = scrollArea(rootRef.current).getBoundingClientRect()
+    const list = scrollArea(rootRef.current)
+    const area = list.getBoundingClientRect()
     const button = rootRef.current.getBoundingClientRect()
     const below = area.bottom - button.bottom - MENU_GAP
     const above = button.top - area.top - MENU_GAP
     const up = menu.offsetHeight > below && above > below
     menu.classList.toggle('project-artifacts__menu-list--up', up)
     menu.style.maxHeight = `${up ? above : below}px`
-  }, [open, menuRef])
+    // A scroll from before it opened may only be told of now.
+    const from = list.scrollTop
+    const onScroll = () => { if (list.scrollTop !== from) close() }
+    list.addEventListener('scroll', onScroll, { passive: true })
+    return () => list.removeEventListener('scroll', onScroll)
+  }, [open, close, menuRef])
   return (
     <div className="project-artifacts__menu" ref={rootRef}>
       <button type="button" className="project-artifacts__action" aria-label={`Actions for ${name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Ellipsis size={18} aria-hidden="true" /></button>
       {open && (
         <div ref={menuRef} className="m-menu" role="menu" aria-label={`Actions for ${name}`} onKeyDown={onKeyDown}>
           {actions.map(({ id, label, Icon, danger, disabled, onClick }) => (
-            <button key={id} type="button" className={`m-menu__row${danger ? ' project-menu__danger' : ''}`} role="menuitem" disabled={disabled} onClick={() => { close(); onClick() }}>
+            <button key={id} type="button" className={`m-menu__row${danger ? ' project-menu__danger' : ''}`} role="menuitem" aria-label={qualifier && `${label} (${qualifier})`} disabled={disabled} onClick={() => { close(); onClick() }}>
               <Icon width={16} height={16} aria-hidden="true" /> {label}
             </button>
           ))}

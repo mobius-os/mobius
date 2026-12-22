@@ -75,13 +75,39 @@ test('the menu works from the keyboard and gives focus back unless an action lea
   assert.equal(await focused(), 'Actions for Paper')
 })
 
+test('a build started elsewhere leaves the keyboard in the open menu', { skip }, async () => {
+  const { page, menuOf, focused } = await open()
+  await menuOf('Paper').press('Enter')
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await focused(), 'Build')
+  await page.evaluate(() => window.buildElsewhere())
+  assert.ok(await page.getByRole('menuitem', { name: 'Building…' }).isDisabled())
+  assert.equal(await focused(), 'Edit source')
+  await page.keyboard.press('Escape')
+  assert.equal(await focused(), 'Actions for Paper')
+})
+
+test('scrolling the list closes the menu; scrolling inside the menu does not', { skip }, async () => {
+  const { page, menuOf, focused } = await open({ height: 200 })
+  const list = page.locator('.project-workspace__results')
+  await list.evaluate(node => { node.scrollTop = node.scrollHeight })
+  await menuOf('Paper').click()
+  await page.getByRole('menu').evaluate(node => new Promise(done => { node.addEventListener('scroll', () => requestAnimationFrame(done), { once: true }); node.scrollTop = 20 }))
+  assert.equal(await page.getByRole('menu').count(), 1)
+  await list.evaluate(node => { node.scrollTop -= 40 })
+  await page.getByRole('menu').waitFor({ state: 'detached' })
+  assert.equal(await focused(), 'Actions for Paper')
+})
+
 test('results that share a name say which source each is, up to the Delete question', { skip }, async () => {
   const { page, menuOf } = await open({ height: 600 })
   assert.deepEqual(await page.locator('.project-artifacts__qualifier').allTextContents(), ['draft/main.tex', 'final/main.tex'])
   await page.getByRole('button', { name: 'Open main (final/main.tex)' }).click()
   assert.deepEqual(await page.evaluate(() => window.opened), ['final-main'])
   await menuOf('main (final/main.tex)').click()
-  await page.getByRole('menuitem', { name: 'Delete' }).click()
+  assert.equal(await page.getByRole('menuitem').first().textContent(), ' Edit source')
+  await page.getByRole('menuitem', { name: 'Edit source (final/main.tex)' }).waitFor()
+  await page.getByRole('menuitem', { name: 'Delete (final/main.tex)' }).click()
   await page.getByRole('alertdialog', { name: 'Delete the artifact “main” (final/main.tex)?' }).waitFor()
 })
 
