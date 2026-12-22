@@ -32,7 +32,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -699,6 +699,13 @@ def _resolve_project_path(project: models.Project, path: str) -> tuple[Path, Pat
 
 
 
+def _require_file_path(path: str) -> None:
+  """A file's path names a file: one ending in / would make a file of what
+  reads as a folder."""
+  if path.endswith("/"):
+    raise HTTPException(400, "A file name can’t end with /. To make a folder, use New folder.")
+
+
 def _require_save_precondition(
   principal: ProjectPrincipal, force: bool, named_revision: bool, path: str,
 ) -> None:
@@ -773,7 +780,7 @@ async def _save_project_file(
       with _storage_refusals():
         _txn, [outcome] = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-          actor_key=actor, display_name=author or by, txn_id=txn_id,
+          actor_key=actor, display_name=author or by, txn_id=txn_id, check_names=True,
         )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -2510,6 +2517,7 @@ async def create_project_folder(
     raise HTTPException(400, "The project root already exists.")
   async with fs_locks.source_dir_lock(str(root)):
     require_parent_folders(target)
+    project_names.require_new_names(root, [(target.relative_to(root).as_posix(), None)])
     try:
       target.mkdir(parents=True, exist_ok=False)
     except FileExistsError as exc:
@@ -3209,6 +3217,7 @@ async def write_project_file(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "editor")
+  _require_file_path(path)
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
@@ -3238,6 +3247,7 @@ async def write_project_file_bytes(
   """Write an image/PDF/asset without coercing it through JSON text."""
   content = await workspace_files.read_write_body(request)
   project = _project_for(db, project_id, principal, "editor")
+  _require_file_path(path)
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
@@ -3326,6 +3336,7 @@ async def apply_project_changeset(
   root = _project_root(project)
   changes, total = [], 0
   for entry in body.changes:
+    _require_file_path(entry.path)
     _root, target = _resolve_project_path(project, entry.path)
     if target == root:
       raise HTTPException(400, "A project root is not a file.")
@@ -3360,6 +3371,7 @@ async def apply_project_changeset(
       txn_id, outcomes = await project_mutations.apply_changeset(
         project_id=str(project.id), root=root, changes=changes, actor_key=actor,
         display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+        check_names=True,
       )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
@@ -3550,6 +3562,10 @@ async def move_project_path(
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
+    if source.is_file():
+      _require_file_path(body.to_path)
+    from_path = source.relative_to(root).as_posix()
+    project_names.require_new_names(root, [(dest.relative_to(root).as_posix(), from_path)], frees=[from_path])
     with _storage_refusals(), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):
