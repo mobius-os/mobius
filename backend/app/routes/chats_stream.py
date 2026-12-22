@@ -81,7 +81,7 @@ from app.deps import (
   Principal, get_chat_view_principal, get_owner_or_chat_embed_principal,
   get_current_owner, reject_cross_site,
   chat_embed_session_is_active, require_chat_embed_operation,
-  is_owner_input_principal, require_nondelegated_owner_control,
+  is_owner_input_principal, is_owner_typed_principal, require_nondelegated_owner_control,
   revocable_browser_stream,
 )
 from app.resource_access import (
@@ -660,9 +660,20 @@ def _canonical_question_attachments(
   return list(canonical.values())
 
 
+def _owner_typed_by(principal: Principal) -> int | None:
+  """The owner's id when this send is the owner typing in their own session.
+
+  The writer stamps such messages as citable approvals
+  (owner_typed_messages); every other sender gets None.
+  """
+  owner = principal.owner
+  return owner.id if owner is not None and is_owner_typed_principal(principal) else None
+
+
 async def _append_to_pending(
   chat: models.Chat, body: schemas.SendMessage, db: Session,
   *, initiated_by_app_id: int | None = None, owner_input: bool = False,
+  owner_typed_by: int | None = None,
   browser_grant_id: str | None = None,
   front: bool = False,
   require_answer_match: bool = False,
@@ -692,7 +703,7 @@ async def _append_to_pending(
       selected_options=body.selected_options, question_id=body.question_id,
       initiated_by_app_id=initiated_by_app_id,
       browser_grant_id=browser_grant_id,
-      owner_input=owner_input,
+      owner_input=owner_input, owner_typed_by=owner_typed_by,
       front=front, require_answer_match=require_answer_match,
       restore_archived=restore_archived,
       scoped_start=body._scoped_start,
@@ -1297,6 +1308,7 @@ async def _send_message_impl(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
           front=True, require_answer_match=True,
         )
         from app.chat_event_sink import get_active_sink
@@ -1440,6 +1452,7 @@ async def _send_message_impl(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
           front=True,
           require_answer_match=True,
         )
@@ -1652,6 +1665,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     db.expire(chat)
     return _queued_response(
@@ -1723,6 +1737,7 @@ async def _send_message_locked(
           browser_grant_id=principal.browser_grant_id,
           restore_archived=restore_archived,
           owner_input=is_owner_input_principal(principal),
+          owner_typed_by=_owner_typed_by(principal),
         )
         db.expire(chat)
         reserved_cid = cid_of(reserved)
@@ -1792,6 +1807,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     started_message = None
 
@@ -1876,6 +1892,7 @@ async def _send_message_locked(
       browser_grant_id=principal.browser_grant_id,
       restore_archived=restore_archived,
       owner_input=is_owner_input_principal(principal),
+      owner_typed_by=_owner_typed_by(principal),
     )
     return _queued_response(
       new_msg, len(chat.pending_messages), chat.pending_revision,
@@ -1937,6 +1954,7 @@ async def _send_message_locked(
         browser_grant_id=principal.browser_grant_id,
         restore_archived=restore_archived,
         owner_input=is_owner_input_principal(principal),
+        owner_typed_by=_owner_typed_by(principal),
         resume_run_id=body.resume_run_id,
         resume_goal_id=body.resume_goal_id,
         resume_goal_revision=body.resume_goal_revision,
@@ -2332,6 +2350,7 @@ async def update_pending_message(
         owner_input=(
           is_owner_input_principal(principal) and principal.browser is None
         ),
+        owner_typed_by=_owner_typed_by(principal),
         browser_grant_id=principal.browser_grant_id,
       )
     ))
