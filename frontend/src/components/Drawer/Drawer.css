@@ -1007,6 +1007,13 @@
     font-weight: 500;
   }
   .drawer__row .drawer__item-text { line-height: calc(20 / 14); }
+  /* The selected chat's title also gains full ink on a dark page, on top of
+     its faux-bold stroke above, so the outlined row reads at a glance
+     without any lift or accent. */
+  .drawer__item--active:not(.drawer__item--projects, .drawer__item--settings) .drawer__item-text,
+  .drawer__row--active .drawer__item-text {
+    color: light-dark(var(--text), white);
+  }
   /* 58px drawer header + 8px body inset matches the collapsed rail's 66px
      action start; the shared 40px row height keeps Apps aligned too. */
   .drawer__body {
