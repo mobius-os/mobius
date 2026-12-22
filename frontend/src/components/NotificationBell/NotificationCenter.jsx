@@ -183,10 +183,12 @@ const NotificationCenter = forwardRef(function NotificationCenter(
         )
       )}
       {shortcutsOpen && (
-        <LazySurface label="keyboard-shortcuts" onDismiss={() => setShortcutsOpen(false)}><KeyboardShortcutsDialog
-          commands={commands}
-          onClose={() => setShortcutsOpen(false)}
-        /></LazySurface>
+        <LazySurface label="keyboard-shortcuts" onDismiss={() => setShortcutsOpen(false)}>
+          <KeyboardShortcutsDialog
+            commands={commands}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </LazySurface>
       )}
     </div>
   )

@@ -33,17 +33,27 @@ export default function useVisibleQuestionSubmit(scrollRef, footRef, active, que
     }
     const scrollEl = scrollRef.current
     const footEl = footRef.current
-    const measure = () => setVisible(isFinalQuestionSubmitVisible(scrollEl, footEl, questionEl))
+    // Scrolling, resizing and a streaming transcript's mutations can each fire
+    // many times per frame; layout is read at most once per animation frame.
+    let frame = 0
+    const measure = () => {
+      frame = 0
+      setVisible(isFinalQuestionSubmitVisible(scrollEl, footEl, questionEl))
+    }
+    const scheduleMeasure = () => {
+      if (!frame) frame = requestAnimationFrame(measure)
+    }
     measure()
-    scrollEl?.addEventListener('scroll', measure, { passive: true })
-    const resize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    scrollEl?.addEventListener('scroll', scheduleMeasure, { passive: true })
+    const resize = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleMeasure) : null
     if (scrollEl) resize?.observe(scrollEl)
     if (footEl) resize?.observe(footEl)
     resize?.observe(questionEl)
-    const changes = typeof MutationObserver !== 'undefined' ? new MutationObserver(measure) : null
+    const changes = typeof MutationObserver !== 'undefined' ? new MutationObserver(scheduleMeasure) : null
     if (scrollEl) changes?.observe(scrollEl, { childList: true, subtree: true })
     return () => {
-      scrollEl?.removeEventListener('scroll', measure)
+      if (frame) cancelAnimationFrame(frame)
+      scrollEl?.removeEventListener('scroll', scheduleMeasure)
       resize?.disconnect()
       changes?.disconnect()
     }

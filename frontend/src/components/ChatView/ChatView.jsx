@@ -96,7 +96,6 @@ import {
 } from './chatOutbox.js'
 import useSystemEventStream from '../../hooks/useSystemEventStream.js'
 import usePendingQueue from './hooks/usePendingQueue.js'
-import { firstInlinePendingMessage } from './firstSendProjection.js'
 import useResume from './hooks/useResume.js'
 import { previousVisibleMessage } from './recoveryCard.js'
 import { sendRecoveryResume } from './helperRecovery.js'
@@ -4002,13 +4001,7 @@ export default function ChatView({
       || pendingQueue.pendingMessagesRef.current.length > 0
     )
     const directSteer = opts.directSteer === true && queuesBehindActiveTurn && !deliveryDeferred
-    const firstInlineSend = deliveryDeferred && !sendingRef.current
-      && !isStreamingRef.current && !serverRunningRef.current
-      && pendingQueue.pendingMessagesRef.current.length === 0
-      && messagesRef.current.every(message => message.hidden || (
-        message.role !== 'user' && message.role !== 'assistant'
-      ))
-    if (queuesBehindActiveTurn && !directSteer && !firstInlineSend) {
+    if (queuesBehindActiveTurn && !directSteer) {
       // Queueing changes the footer immediately (new chip, cleared composer)
       // but adds no transcript row yet. Freeze the exact visible message
       // before that layout change. The captured submit intent above is kept
@@ -4124,7 +4117,6 @@ export default function ChatView({
       const queuedPinIntent = sendPinIntent
       rememberSendIntent(cid, queuedPinIntent)
       pendingQueue.add(queuedMsg, { inFlight: true })
-      if (firstInlineSend) landSentMessage(cid, { intent: queuedPinIntent })
       if (directSteer) {
         // Arm the pin before the reserved row's first render so steering has
         // the same immediate visual acknowledgement as a fresh send. The
@@ -5725,6 +5717,9 @@ export default function ChatView({
   async function steerRows(steerRowsList) {
     // A Stop that has already begun is ending the turn a steer would target.
     if (handlingStopRef.current) return
+    // A tap that raced the connection dropping leaves the rows queued; the
+    // queue already delivers them on reconnect.
+    if (!getDeliveryReadySnapshot()) return
     // The steered rows leave the tray on the live stream's split event, which
     // only an attached window receives.
     const latestFailure = await installLatestBeforeSend()
@@ -6257,14 +6252,13 @@ export default function ChatView({
   // frame, idle or mid-reply, presents immediately at the reader's position;
   // the activation verdict and stream catch-up reconcile beneath it into the
   // same active assistant row. Sending stays blocked until activation settles.
-  const firstPendingOnEmptyHistory = firstInlinePendingMessage(messages, pendingQueue.visiblePendingMessages)
   const transcriptPaintable = (
     initialEntryPhase === 'cached'
     || initialEntryPhase === 'stream-catchup'
     || initialEntryPhase === 'ready'
-  ) && (revealed || (!!firstPendingOnEmptyHistory && initialEntryPhase === 'ready'))
+  ) && revealed
   const { showEmpty, showLoadError, displayReady } = chatEntryFrame({
-    messageCount: messages.length + (firstPendingOnEmptyHistory ? 1 : 0),
+    messageCount: messages.length,
     loading,
     loadError,
     activationRetrying,
@@ -6873,12 +6867,6 @@ export default function ChatView({
     () => projectActiveSteerPrefix(settledMessages, activeSteerPrefix),
     [settledMessages, activeSteerPrefix],
   )
-  const firstInlinePending = firstInlinePendingMessage(
-    displayedMessages, pendingQueue.visiblePendingMessages,
-  )
-  const trayPendingMessages = firstInlinePending
-    ? pendingQueue.visiblePendingMessages.filter(message => cidOf(message) !== cidOf(firstInlinePending))
-    : pendingQueue.visiblePendingMessages
   // A closed request's record has landed: its trace is the record's now.
   useEffect(() => {
     setOwnerClosedAwaitingRecord(kept => withoutRecorded(kept, displayedMessages))
@@ -7531,17 +7519,6 @@ export default function ChatView({
           // A fresh branch with nothing after its copied history yet.
           branchOriginAtEnd && branchOriginRow,
 
-          firstInlinePending && (() => {
-            const cid = cidOf(firstInlinePending)
-            return <li key={cid} className="chat__msg chat__msg--user chat__msg--first-sending"
-              data-cid={cid} aria-busy="true">
-              <MsgContent msg={firstInlinePending} chatId={chatId} messageKey={cid} />
-              <span className="chat__first-send-status" role="status">
-                {deliveryReady ? 'Sending…' : 'Waiting for connection'}
-              </span>
-            </li>
-          })(),
-
           thinkingShown && (
             <li key="pending-reply" className="chat__msg chat__msg--assistant chat__msg--pending-reply">
               {/* The placeholder occupies the same wrapper and shared header as
@@ -7749,7 +7726,7 @@ export default function ChatView({
           onRetry={retry}
         />
         <QueuedMessages
-            items={trayPendingMessages}
+            items={pendingQueue.visiblePendingMessages}
             onCancel={cid => {
               // The row leaves the tray at once, so the chat box returns to
               // the draft now; the unsaved edit stays with the message, so a

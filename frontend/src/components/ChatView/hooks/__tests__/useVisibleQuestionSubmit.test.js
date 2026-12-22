@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isFinalQuestionSubmitVisible } from '../useVisibleQuestionSubmit.js'
+import { renderHook } from './react-hook-shim.mjs'
+import useVisibleQuestionSubmit, { isFinalQuestionSubmitVisible } from '../useVisibleQuestionSubmit.js'
 
 function node({ classes = [], rect = {}, connected = true } = {}) {
   const el = {
@@ -55,4 +56,60 @@ test('standing owner-input panel hides phone arrow only with its final Submit fu
   assert.equal(isFinalQuestionSubmitVisible(...panelFixture({ connected: false })), false)
   assert.equal(isFinalQuestionSubmitVisible(...panelFixture({ newer: true })), false)
   assert.equal(isFinalQuestionSubmitVisible(...panelFixture({ sameRowNewer: true })), false)
+})
+
+test('scroll, resize and transcript mutations measure the Submit at most once per animation frame', () => {
+  const frames = new Map()
+  let nextFrame = 1
+  const observers = []
+  class FakeObserver {
+    constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this) }
+    observe() {}
+    disconnect() { this.disconnected = true }
+  }
+  const saved = {
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    ResizeObserver: globalThis.ResizeObserver,
+    MutationObserver: globalThis.MutationObserver,
+  }
+  Object.assign(globalThis, {
+    requestAnimationFrame: callback => { frames.set(nextFrame, callback); return nextFrame++ },
+    cancelAnimationFrame: id => { frames.delete(id) },
+    ResizeObserver: FakeObserver,
+    MutationObserver: FakeObserver,
+  })
+  try {
+    const [scroll, foot, question] = panelFixture()
+    const listeners = new Set()
+    scroll.addEventListener = (type, listener) => { if (type === 'scroll') listeners.add(listener) }
+    scroll.removeEventListener = (type, listener) => { if (type === 'scroll') listeners.delete(listener) }
+    const submit = question.querySelector('.qcard__submit')
+    const readSubmit = submit.getBoundingClientRect
+    let reads = 0
+    submit.getBoundingClientRect = () => { reads++; return readSubmit() }
+
+    const { result, unmount } = renderHook(useVisibleQuestionSubmit,
+      { current: scroll }, { current: foot }, true, question)
+    assert.equal(result.current, true)
+    assert.equal(reads, 1, 'mounting measures once, synchronously')
+
+    for (let i = 0; i < 5; i++) listeners.forEach(listener => listener())
+    observers.forEach(observer => observer.callback([]))
+    assert.equal(frames.size, 1, 'a burst of signals schedules one frame')
+    assert.equal(reads, 1, 'no layout is read before that frame')
+    const [[id, measure]] = frames
+    frames.delete(id)
+    measure()
+    assert.equal(reads, 2)
+
+    listeners.forEach(listener => listener())
+    assert.equal(frames.size, 1)
+    unmount()
+    assert.equal(frames.size, 0, 'unmounting cancels the pending frame')
+    assert.equal(listeners.size, 0)
+    assert.ok(observers.every(observer => observer.disconnected))
+  } finally {
+    Object.assign(globalThis, saved)
+  }
 })

@@ -29,7 +29,7 @@ function readChatOutbox(page) {
 }
 
 for (const withFile of [false, true]) {
-  test(`first offline send ${withFile ? 'with a file' : 'without files'} survives reload and is delivered once`, async ({ page, context }) => {
+  test(`first offline send ${withFile ? 'with a file' : 'without files'} waits in the queue through reload and is delivered once`, async ({ page, context }) => {
     const chat = { id: CHAT, title: 'Offline outbox fixture', provider: 'claude',
       ...testChatAgentSettings(), ...runtimeSnapshot(), recovery_run_id: null,
       active_assistant_message_id: null, updated_at: '2026-09-12T00:00:00Z' }
@@ -105,14 +105,19 @@ for (const withFile of [false, true]) {
       await expect(surface.getByRole('button', { name: `Remove ${file.name}` })).toBeVisible()
     }
     await send.click()
+    // A deferred send, even the chat's first, waits in the queue tray with its
+    // ordinary controls. No turn is running, so no send-now control is offered.
     const queued = surface.locator('.queued__row').filter({ hasText: message })
-    const inline = surface.locator('.chat__msg--first-sending').filter({ hasText: message })
-    await expect(inline).toBeVisible()
-    if (withFile) await expect(inline).toContainText(file.name)
-    await expect(inline).toContainText('Waiting for connection')
-    await expect(queued).toHaveCount(0)
+    const expectStillQueued = async () => {
+      await expect(queued).toBeVisible()
+      if (withFile) await expect(queued).toContainText(file.name)
+      await expect(queued.getByRole('button', { name: 'Cancel queued message' })).toBeVisible()
+      await expect(queued.getByRole('button', { name: 'Edit queued message' })).toBeVisible()
+      await expect(queued.getByRole('button', { name: 'Send this queued message now' })).toHaveCount(0)
+      await expect(surface.locator('.chat__msg--user')).toHaveCount(0)
+    }
+    await expectStillQueued()
     await expectComposerValue(input, '')
-    await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
     expect(attemptedBodies).toHaveLength(0)
 
     await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
@@ -132,10 +137,7 @@ for (const withFile of [false, true]) {
     serverReachable = true
     await context.setOffline(false)
     await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(inline).toBeVisible()
-    if (withFile) await expect(inline).toContainText(file.name)
-    await expect(queued).toHaveCount(0)
-    await expect(inline).toHaveAttribute('data-cid', retained[0].cid)
+    await expectStillQueued()
     await expectComposerValue(input, '')
     await expect.poll(() => readChatOutbox(page), { timeout: 5000 }).toHaveLength(1)
 
@@ -151,7 +153,6 @@ for (const withFile of [false, true]) {
 
     await expect(surface.locator('.chat__msg--user')).toHaveCount(1)
     await expect(surface.locator('.chat__msg--user')).toContainText(message)
-    await expect(inline).toHaveCount(0)
     await expect(surface.locator('.chat__msg--user')).toHaveAttribute('data-cid', retained[0].cid)
     await expectComposerValue(input, '')
     await expect(queued).toHaveCount(0)
