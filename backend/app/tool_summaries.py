@@ -25,6 +25,9 @@ def summarize_tool_input(tool: str, inp: dict[str, Any]) -> str:
   helper_tool = _mobius_helper_tool(tool)
   if helper_tool == "spawn_agent":
     return str(inp.get("name") or "")[:120]
+  if helper_tool == "list_agents" and inp.get("peers") is True:
+    # Peer discovery, not one of this chat's helpers.
+    return "peers=true"
   if helper_tool is not None:
     return str(inp.get("helper") or "")[:120]
   if tool == "Bash":

@@ -877,6 +877,14 @@ class BaseProvider:
     """
     return model, effort
 
+  def searches_tools(self, model: str | None) -> bool:
+    """Whether the engine can defer tools for this model behind a tool search.
+
+    When it cannot, every offered tool's full definition is in every request,
+    so installed apps' tools are offered through ``app_tool`` instead.
+    """
+    return True
+
   def engine_home(self, data_dir: str) -> Path:
     """The engine's own home (Claude config dir or CODEX_HOME) for this provider."""
     return Path(data_dir) / "cli-auth" / self.auth_dir
@@ -1068,6 +1076,15 @@ CODEX_NATIVE_HELPERS_OFF = (
   "agents.enabled=false",
   "features.multi_agent=false",
   "features.multi_agent_v2.enabled=false",
+)
+
+# Text Codex writes for OpenAI's own models, left out for every other model on
+# its engine: how to ask for sandbox escalation (these runs have full access),
+# and Codex's bundled skills (its image generator, OpenAI's docs, its skill
+# installer). The shared Möbius skills stay in the same native list.
+CODEX_FOREIGN_MODEL_TEXT_OFF = (
+  "include_permissions_instructions=false",
+  "skills.bundled.enabled=false",
 )
 
 # Codex has no tool allow-list (no single `tools=[]` flag): a built-in tool
@@ -1377,6 +1394,11 @@ class MobiusProvider(BaseProvider):
       return effort is None or effort in self.switch_efforts
     return effort is None or effort in levels
 
+  def searches_tools(self, model: str | None) -> bool:
+    selected = model or self.declaration["default_model"]
+    return any(row["id"] == selected and row.get("supports_search_tool") is True
+               for row in self.declaration["models"])
+
   @staticmethod
   def _catalog_path() -> Path:
     # Runtime wire defaults, independent of the service-owned model list.
@@ -1462,6 +1484,7 @@ class MobiusProvider(BaseProvider):
       "features.apps=false",
       "features.plugins=false",
       *CODEX_NATIVE_HELPERS_OFF,
+      *CODEX_FOREIGN_MODEL_TEXT_OFF,
       "features.standalone_web_search=true",
       # The capability is intentionally enabled for this provider; do not
       # surface Codex's generic experimental-feature warning as a chat error.
@@ -1760,8 +1783,13 @@ class AppModelProvider(BaseProvider):
       'features.enable_request_compression=false',
       'features.apps=false',
       'features.plugins=false',
+      *CODEX_FOREIGN_MODEL_TEXT_OFF,
       'web_search="disabled"',
     ]
+
+  def searches_tools(self, model: str | None) -> bool:
+    # The shared Responses catalogue row declares no tool search.
+    return self.runtime_kind != "codex_sdk"
 
   def _catalog_path(self) -> Path:
     from app.config import get_settings

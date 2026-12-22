@@ -50,7 +50,11 @@ def test_a_wait_with_both_a_command_and_a_timer_is_refused_before_any_request(
   })])
 
   assert status == 1
-  assert "exactly one of command, delay_secs, or github_checks" in capsys.readouterr().out
+  error = json.loads(capsys.readouterr().out)["error"]
+  assert error["code"] == "invalid_args"
+  assert "exactly one of github_checks, command or delay_secs" in error["message"]
+  assert error["invalid"] == ["command cannot be combined with delay_secs",
+                              "delay_secs cannot be combined with command"]
 
 
 def test_an_empty_command_beside_a_timer_still_arms_the_timer(monkeypatch):
@@ -88,19 +92,63 @@ def test_standard_check_details_cross_the_tool_boundary_without_shell_scripting(
   assert payload["command"] is None and payload["delay_secs"] is None
 
 
-def test_wait_for_decision_is_exact_top_level_operation_not_an_external_poll(monkeypatch):
+def test_following_a_decision_is_an_exact_top_level_wait_form_not_an_external_poll(monkeypatch):
   control = _control(monkeypatch)
+  monkeypatch.setenv("CHAT_ID", "chat")
   captured = []
   monkeypatch.setattr(control._WAITS, "_call", lambda *args, **_env: captured.append(args) or {"status": "waiting"})
-  assert control.WAIT_FOR_DECISION_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
-  assert control.WAIT_FOR_DECISION_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
-  assert control._call_wait_for_decision({"chat_id": "source", "question_id": "card"}) == {"status": "waiting"}
+  assert control.DECLARE_WAIT_TOOL in platform_tools.OWNER_CONTROL_TOOL_NAMES
+  assert control.DECLARE_WAIT_TOOL not in platform_tools.DELEGATED_CONTROL_TOOL_NAMES
+
+  def call(arguments):
+    result = control._call_tool({"name": "declare_wait", "arguments": arguments})
+    return result["isError"], json.loads(result["content"][0]["text"])
+
+  assert call({"decision": {"chat_id": "source", "question_id": "card"}}) == (False, {"status": "waiting"})
   assert captured == [("POST", "/api/chat-waits/decision", {"chat_id": "source", "question_id": "card"})]
-  assert "wait_for_decision" in control._TOOL_DEFINITIONS[control.DECLARE_WAIT_TOOL]["description"]
-  for bad in ({}, {"chat_id": "source", "question_id": "card", "deadline_secs": 1},
-              {"chat_id": "source", "question_id": ""}):
-    with pytest.raises(ValueError):
-      control._call_wait_for_decision(bad)
+  decision = control._TOOL_DEFINITIONS[control.DECLARE_WAIT_TOOL]["inputSchema"]["properties"]["decision"]
+  assert decision["required"] == ["chat_id", "question_id"]
+  assert "decision alone" in control._TOOL_DEFINITIONS[control.DECLARE_WAIT_TOOL]["description"]
+  # A decision is followed alone, whole and exact; nothing else is sent.
+  for bad, fact in (
+    ({"decision": {"chat_id": "source", "question_id": "card"}, "deadline_secs": 1},
+     ("invalid", ["deadline_secs is not accepted with decision"])),
+    ({"decision": {"chat_id": "source", "question_id": "card"}, "description": "x"},
+     ("invalid", ["description is not accepted with decision"])),
+    ({"decision": {"chat_id": "source"}}, ("invalid", ["decision.question_id is missing"])),
+    ({"decision": {"chat_id": "source", "question_id": "card"}, "delay_secs": 60},
+     ("invalid", ["delay_secs cannot be combined with decision", "decision cannot be combined with delay_secs"])),
+  ):
+    failed, payload = call(bad)
+    assert failed and payload["error"]["code"] == "invalid_args", bad
+    assert payload["error"][fact[0]] == fact[1], payload
+  failed, payload = call({"decision": {"chat_id": "source", "question_id": " "}})
+  assert failed and payload["error"]["code"] == "invalid_args"
+  assert len(captured) == 1
+
+
+def test_cancel_is_one_exact_wait_id_passed_alone(monkeypatch):
+  control = _control(monkeypatch)
+  monkeypatch.setenv("CHAT_ID", "chat")
+  captured = []
+  monkeypatch.setattr(control._WAITS, "_call", lambda *args, **_env: captured.append(args)
+                      or {"disposition": "withdrawn"})
+
+  def call(arguments):
+    result = control._call_tool({"name": "declare_wait", "arguments": arguments})
+    return result["isError"], json.loads(result["content"][0]["text"])
+
+  assert call({"cancel": " wait-1 "}) == (False, {"disposition": "withdrawn"})
+  assert captured == [("POST", "/api/chat-waits/wait-1/cancel")]
+  for bad in ({"cancel": "wait-1", "description": "Ready"}, {"cancel": "x" * 65}, {"cancel": "  "}):
+    failed, payload = call(bad)
+    assert failed and payload["error"]["code"] == "invalid_args", bad
+  # No form at all names every form it could have been.
+  failed, payload = call({})
+  assert payload["error"]["missing"] == ["github_checks", "command", "delay_secs", "decision", "cancel"]
+  failed, payload = call({"delay_secs": 60})
+  assert payload["error"]["missing"] == ["description"]
+  assert len(captured) == 1
 
 
 def test_a_lost_reply_is_reported_as_possibly_applied_not_as_a_failure(monkeypatch):

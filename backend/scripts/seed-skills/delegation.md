@@ -90,7 +90,7 @@ under their own parent, and owner/public-action/secret safeguards still apply.
 
 ## Shared checklist work
 
-Goal helpers use `update_goal_tasks` for meaningful substeps inside their
+Goal helpers use `update_goal` (tasks only) for meaningful substeps inside their
 assigned branch and `spawn_agent(plan_task=...)` to file children under them.
 No routine plan approval or progress-message exchange is needed; checklist
 writes update shared state without waking the parent. The parent accepts the

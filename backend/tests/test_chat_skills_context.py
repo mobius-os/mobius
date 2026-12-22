@@ -62,9 +62,9 @@ def test_complete_codex_native_discovery_replaces_duplicate_startup_inventory(
     "# Alpha\n\nComplete alpha instructions.", encoding="utf-8",
   )
   assert _build_provider_skills_block(
-    tmp_path, "Codex", codex_native_ready=True,
+    tmp_path, codex_native_ready=True,
   ) == ""
-  assert "alpha" in _build_provider_skills_block(tmp_path, "Claude Code")
+  assert "alpha" in _build_provider_skills_block(tmp_path)
 
 
 def test_incomplete_codex_native_discovery_keeps_mobius_inventory(tmp_path):
@@ -73,7 +73,7 @@ def test_incomplete_codex_native_discovery_keeps_mobius_inventory(tmp_path):
   (skills_dir / "alpha.md").write_text(
     "# Alpha\n\nComplete alpha instructions.", encoding="utf-8",
   )
-  assert "alpha" in _build_provider_skills_block(tmp_path, "Codex")
+  assert "alpha" in _build_provider_skills_block(tmp_path)
 
 
 def test_available_skills_discovery_failure_never_blocks_chat(
