@@ -6,7 +6,6 @@ import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
 import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
 import { api, jsonOrThrow } from '../../api/client.js'
@@ -38,7 +37,8 @@ import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
-// Below this width the project's sidebar becomes a drawer behind a menu button.
+// Below this width the project's sidebar becomes a screen of its own, one step
+// back from what is open.
 const COMPACT_WIDTH = 520
 // An App project's own app leads its results in the sidebar; it opens the app.
 const LINKED_APP_ROW = 'linked-app'
@@ -167,7 +167,7 @@ export default function ProjectWorkspace({
     })
   }, [activeTab, compact])
   const wasShown = id => id === activeTab || shownTabs.has(id)
-  useProjectBackSteps({
+  const stepBack = useProjectBackSteps({
     phone: compact,
     inFront,
     overlayOpen: quickOpen || !!settingsSection,
@@ -600,15 +600,19 @@ export default function ProjectWorkspace({
 
   // Back, the project's name and its one search, where Möbius keeps its own:
   // the top of the sidebar, or a phone's bar, which also says what is in front.
+  // A phone's Back takes one step at a time: what is open, then the project's
+  // own list, then out of the project.
   const named = ['chat:', 'shared:', 'artifact:', 'file:'].some(kind => activeTab.startsWith(kind))
+  const goBack = stepBack || onBack
+  const goBackLabel = !stepBack ? backLabel : drawerOpen && filesView === 'changes' ? 'Back to Files' : `Back to ${project.name}`
   const header = (
     <>
-      {onBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={backLabel} title={backLabel} onClick={onBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
+      {goBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={goBackLabel} title={goBackLabel} onClick={goBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
       <div className="project-nav__name">
         {renaming && !member ? renameForm : compact || member ? <span className="project-nav__title">{project.name}</span> : (
           <button type="button" className="project-nav__title" title="Rename project" aria-label={`Rename ${project.name}`} onClick={() => { setRenameValue(project.name); setRenaming(true) }}>{project.name}</button>
         )}
-        {compact && named && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
+        {compact && named && !drawerOpen && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
       </div>
       <button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={compact ? 20 : 18} aria-hidden="true" /></button>
     </>
@@ -667,7 +671,7 @@ export default function ProjectWorkspace({
         content: <div ref={setFilesNode} className="project-nav__files" />,
       }}
       inside={filesIn}
-      overlay={compact ? { open: drawerOpen, onClose: () => setDrawerOpen(false) } : null}
+      overlay={compact ? { open: drawerOpen } : null}
     />
   )
 
@@ -675,16 +679,13 @@ export default function ProjectWorkspace({
     <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
       {compact && (
         <div className="project-workspace__bar">
-          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
-            <Menu width={20} height={20} aria-hidden="true" />
-          </button>
           {header}
         </div>
       )}
 
       <div className="project-workspace__frame">
         {!compact && projectNav}
-        <div className="project-workspace__page">
+        <div className="project-workspace__page" inert={(compact && drawerOpen) || undefined}>
           {!compact && tabs.length > 0 && (
             <div className="shell__tabstrip project-tabs__strip" role="tablist" aria-label="Project tabs" onKeyDown={event => stripKeyDown(event, tabs, closeTab)} onWheel={scrollStripWheel}>
               {tabs.map(id => (

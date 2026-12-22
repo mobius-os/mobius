@@ -408,6 +408,8 @@
   border-bottom: 1px solid var(--border-light);
 }
 .project-workspace__bar .project-nav__icon { width: 44px; height: 44px; color: var(--text); }
+/* A link guest has nowhere further back than the project's list. */
+.project-workspace__bar .project-nav__name:first-child { padding-left: 12px; }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
 .project-workspace__rename input {
   width: 100%;
@@ -434,8 +436,6 @@
 .project-workspace__results { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 22px 28px 40px; }
 .project-workspace__results > h2 { margin-bottom: 14px; font-size: 17px; font-weight: 600; }
 .project-workspace__results > .project-artifacts { max-width: 760px; }
-.project-workspace__menu { align-self: center; flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer; }
-.project-workspace__menu:hover { color: var(--text); background: var(--surface); }
 .project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
 /* The phone's top bar already names the open file: its header keeps only
    the folder path (ProjectFinder shows one for a file in a folder). */

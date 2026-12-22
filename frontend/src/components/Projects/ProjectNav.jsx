@@ -1,12 +1,13 @@
 /* A project's own navigation, one component for both layouts. On desktop it
-   is the project's sidebar; on a phone it is a drawer over the project
-   (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
-   with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
-   level at a time (`sub`: Files, then Changes). Its header is one row the
+   is the project's sidebar; on a phone it is a screen of its own over the
+   project's page (`overlay`), under the bar whose Back leads to it. Either way
+   it is drawn with the Möbius sidebar's own rows and labels (Drawer.css), and
+   steps in one level at a time (`sub`: Files, then Changes). Its header is one row the
    height of the Möbius bar (Back, the project's name and its search), so
    New chat sits where it does in the Möbius sidebar. Header and bottom row stay
-   on every level; a level in starts with one row naming it, which steps back. */
-import { useContext, useEffect, useRef } from 'react'
+   on every level; a level in starts with one row naming it, which steps back
+   (on a phone the bar's Back does). */
+import { useContext, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
@@ -51,38 +52,19 @@ export default function ProjectNav({
   // `items` are rows above the content, and `aside` ends the title's row.
   sub = null,
   inside = false,
-  // A phone's drawer: { open, onClose }.
+  // A phone's drawer: { open }.
   overlay = null,
 }) {
-  const touchRef = useRef(null)
   const navRef = useRef(null)
   // On desktop the project's sidebar resizes with the Möbius sidebar's width.
   const sidebar = useContext(DesktopSidebarContext)
-  const onCloseRef = useRef(overlay?.onClose)
-  onCloseRef.current = overlay?.onClose
   const overlayOpen = !!overlay?.open
-  useEffect(() => {
-    if (!overlayOpen) return undefined
-    // An Escape something in front already used (the finder's search, a
-    // dialog) closes only that.
-    const onKey = event => { if (event.key === 'Escape' && !event.defaultPrevented) onCloseRef.current?.() }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [overlayOpen])
 
   const nav = (
     <nav
       ref={navRef}
       className={`project-nav${overlay ? ' project-nav--overlay' : ''}${inside ? ' is-in' : ''}`}
       aria-label={`${project.name} project`}
-      {...(overlay ? {
-        onTouchStart: event => { touchRef.current = event.touches[0]?.clientX ?? null },
-        onTouchEnd: event => {
-          const start = touchRef.current
-          touchRef.current = null
-          if (start != null && start - (event.changedTouches[0]?.clientX ?? start) > 70) overlay.onClose()
-        },
-      } : {})}
     >
       {!overlay && sidebar && (
         <SidebarResizeHandle width={sidebar.width} onWidthChange={sidebar.onWidthChange} panelRef={navRef} resizingClass="project-nav--resizing" />
@@ -106,9 +88,11 @@ export default function ProjectNav({
         <div className="project-nav__level project-nav__level--in" inert={inside ? undefined : true} aria-hidden={inside ? undefined : 'true'}>
           <div className="project-nav__subtitle">
             <h2>
-              <button type="button" className="project-nav__back" title="Back" aria-label={`${sub?.title || ''}, back`} onClick={sub?.onBack}>
-                <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.title || ''}</span>
-              </button>
+              {overlay ? sub?.title : (
+                <button type="button" className="project-nav__back" title="Back" aria-label={`${sub?.title || ''}, back`} onClick={sub?.onBack}>
+                  <ChevronLeft width={18} height={18} aria-hidden="true" /><span>{sub?.title || ''}</span>
+                </button>
+              )}
             </h2>
             {sub?.aside}
           </div>
@@ -123,7 +107,6 @@ export default function ProjectNav({
   if (!overlay) return nav
   return (
     <div className={`project-nav-overlay${overlayOpen ? ' is-open' : ''}`} aria-hidden={!overlayOpen} inert={!overlayOpen || undefined}>
-      <button type="button" className="project-nav-overlay__scrim" tabIndex={-1} aria-label="Close project menu" onClick={overlay.onClose} />
       {nav}
     </div>
   )
