@@ -130,7 +130,7 @@ test('an owner_input row says what was asked, by kind, and a stretch counts them
     [{ op: 'update', key: 'tone', prompt: 'How formal now?' }, 'Updated a question', 'Updating a question'],
     [{ op: 'update', key: 'p', kind: 'approval' }, 'Updated an approval request', 'Updating an approval request'],
     [{ op: 'withdraw', key: 'tone', reason: 'Moot' }, 'Withdrew a question', 'Withdrawing a question'],
-    [{ op: 'resolve', key: 'tone', answer: 'Plain' }, 'Marked a question answered', 'Marking a question answered'],
+    [{ op: 'resolve', key: 'tone', answer: 'Plain' }, 'Recorded an answer', 'Recording an answer'],
     [{ op: 'list' }, 'Checked open questions', 'Checking open questions'],
   ]
   for (const [input, past, present] of cases) {
@@ -152,6 +152,7 @@ const askJson = JSON.stringify({
 
 test('what an owner_input call asked is read from JSON or key=value input', () => {
   assert.deepEqual(ownerInputAsked({ tool: 'mcp__mobius_control__owner_input', input: askJson }), {
+    count: 1, failed: false, error: '', answer: '', source: '', reason: '',
     op: 'add', key: 'publish', kind: 'approval', prompt: 'Publish the notes?', context: 'They are reviewed.',
     options: [{ label: 'Publish', description: 'Post them now.' }, { label: 'Not now', description: '' }],
   })
@@ -180,8 +181,41 @@ test('a request closed without an answer uses the same quiet trace, not an empty
   const closed = { id: 'r-title', kind: 'question', prompt: 'What is it called?', options: [] }
   // Its record draws nothing where it was closed; its trace stands for it.
   assert.equal(renderToStaticMarkup(createElement(AnsweredBlock, { answers: [] })), '')
-  const trace = renderToStaticMarkup(createElement(AsideTrace, { asked: [closed, { ...closed, id: 'r-tone' }] }))
+  const render = () => renderToStaticMarkup(createElement(AsideTrace, {
+    chatId: 'old', rowKey: 'mark', asked: [closed, { ...closed, id: 'r-tone' }],
+  }))
+  assert.match(render(), /aria-expanded="false"[\s\S]*trace-list" hidden/)
+  persistDisclosureOpen('old', 'mark', true)
+  const trace = render()
+  assert.match(trace, /aria-expanded="true"/)
+  assert.doesNotMatch(trace, /trace-list" hidden/)
   assert.match(trace, /What is it called\?/)
   assert.equal((trace.match(/<li title="What is it called\?"/g) || []).length, 2)
-  assert.doesNotMatch(trace, /<button|aria-expanded|qcard|Submitted/)
+  assert.doesNotMatch(trace, /<input|<textarea|qcard|Submitted/)
+})
+
+test('a refused attempt and a recorded answer stay distinct live and on compact reload', () => {
+  const base = { type: 'tool', tool: 'mobius_control:owner_input', status: 'done' }
+  const input = JSON.stringify({ op: 'resolve', key: 'format', source: 'owner_message', answer: 'Plain text' })
+  const saved = { ...base, input, resolution_prompt: 'Which format?' }
+  const failed = { ...base, input, output: JSON.stringify({ content: [
+    { type: 'text', text: JSON.stringify({ error: { code: 'refused', message: 'A reason is required.' } }) },
+  ] }) }
+  const compact = (failed, count = 1) => ({ ...base, request_summary: { op: 'resolve', kind: 'question', failed, count } })
+  assert.equal(toolCallLabel({ ...saved, observation: { outcome: 'failed' } }), 'Could not record an answer')
+  assert.equal(toolCallLabel({ ...saved, output_exit_code: 1 }), 'Could not record an answer')
+  const rejected = { ...base, input, output: JSON.stringify({ isError: true, content: [{ text: 'Invalid request' }] }) }
+  assert.equal(toolCallLabel(rejected), 'Could not record an answer')
+  assert.equal(toolGroupPastSummary([failed, rejected]), '2 failed attempts to record an answer')
+  assert.equal(toolGroupPastSummary([failed, saved]), 'Could not record an answer, recorded an answer')
+  assert.equal(toolGroupPastSummary([compact(true), compact(false)]), toolGroupPastSummary([failed, saved]))
+  assert.equal(toolGroupPastSummary([compact(false, 4)]), 'Recorded 4 answers')
+  assert.equal(toolGroupPastSummary([base]), 'Question activity')
+  persistDisclosureOpen('ch', 'answer', true)
+  const render = t => renderToStaticMarkup(createElement(ToolBlock, { t, chatId: 'ch', disclosureKey: 'answer' }))
+  assert.match(render(saved), /Which format\?[\s\S]*From your message[\s\S]*Plain text/)
+  assert.match(render(failed), /Could not record an answer[\s\S]*A reason is required/)
+  assert.doesNotMatch(render(failed), /Plain text|From your message/)
+  assert.match(render({ ...base, input: 'op=resolve, source=found, answer=Markdown, reason=Export settings' }),
+    /Found by the agent[\s\S]*Markdown[\s\S]*Export settings/)
 })

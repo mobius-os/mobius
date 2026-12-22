@@ -62,6 +62,34 @@ test('account change clears only that provider reading before refetch', async ()
   assert.match(shellSource, /model_providers_changed[\s\S]*modelQueries\.providersChanged\(queryClient, ev\.provider\)/)
 })
 
+test('a changed model list refreshes a warm picker and Settings but keeps every allowance', async t => {
+  let picked = 'removed'
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.match(String(url), /\/api\/models$/)
+    return Response.json({ providers: { 'app-1': [{ id: picked }] }, defaults: { 'app-1': picked } })
+  })
+  const client = new QueryClient()
+  t.after(() => client.clear())
+  // The picker was read once, so opening it again fetches nothing by itself.
+  const picker = new QueryObserver(client, modelQueries.registry.options())
+  t.after(picker.subscribe(() => {}))
+  await client.fetchQuery(modelQueries.registry.options())
+  client.setQueryData(settingsQueries.owner.key, { background_agents: {} })
+  const usageKeys = ['codex', 'claude'].map(settingsQueries.providerUsage.keyFor)
+  for (const key of usageKeys) client.setQueryData(key, { state: 'ready', windows: [{ used_percent: 80 }] })
+
+  picked = 'picked'
+  // The shell's call for an event that names no provider.
+  await modelQueries.providersChanged(client, undefined)
+  assert.equal(picker.getCurrentResult().data.defaults['app-1'], 'picked')
+  assert.deepEqual(picker.getCurrentResult().data.providers['app-1'], [{ id: 'picked' }])
+  assert.equal(client.getQueryState(settingsQueries.owner.key).isInvalidated, true)
+  for (const key of usageKeys) {
+    assert.equal(client.getQueryData(key).windows[0].used_percent, 80)
+    assert.equal(client.getQueryState(key).isInvalidated, false)
+  }
+})
+
 test('a connection turned back on reloads the settings its background rows come from', async () => {
   // Settings lists background rows only for selectable providers. A draft
   // built while a connection was off holds a placeholder for it; saving that

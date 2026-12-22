@@ -80,6 +80,7 @@ import { cidOf } from '../messageIdentity.js'
  *   restoreByCid: (msg: PendingMsg, index: number) => void,
  *   hydrate: (serverList: Array<{ts: number, content: string, cid?: string, role?: string, attachments?: Array, position?: number}>, opts: {revision: number, preserveMissing?: boolean, completedCids?: string[]}) => void,
  *   hydrateFromTranscript: (serverList: object[], authoritativeMessages: object[], revision: number) => void,
+ *   completeFromTranscript: (authoritativeMessages: object[]) => void,
  *   releaseHolds: () => void,
  *   markInFlight: (cid: string) => void,
  *   clearInFlight: (cid: string) => void,
@@ -95,6 +96,15 @@ function _releasesHolds(row, typedHere) {
   return !!row && !row.hidden && !row.held
     && row._initiated_by_app_id == null && row._browser_grant_id == null
     && (row._owner_input_at != null || typedHere)
+}
+
+// Owner rows a server transcript proves committed, including the queue rows a
+// combined continuation consumed.
+function _transcriptCompletedCids(authoritativeMessages) {
+  return (authoritativeMessages || [])
+    .filter(message => message?.role === 'user' && !message.optimistic)
+    .flatMap(message => [cidOf(message), ...(message._consumed_cids || [])])
+    .filter(Boolean)
 }
 
 function _fromServerList(serverList) {
@@ -525,12 +535,19 @@ export default function usePendingQueue(initialServerList = [], {
   const hydrateFromTranscript = useCallback((serverList, authoritativeMessages, revision) => {
     hydrate(serverList, {
       revision,
-      completedCids: (authoritativeMessages || [])
-        .filter(message => message.role === 'user' && !message.optimistic)
-        .flatMap(message => [cidOf(message), ...(message._consumed_cids || [])])
-        .filter(Boolean),
+      completedCids: _transcriptCompletedCids(authoritativeMessages),
     })
   }, [hydrate])
+
+  // A refresh that keeps the local live turn skips the queue list (it may
+  // predate this tab's own writes), but its transcript still proves which
+  // owner rows committed. Retire exactly those, so a steer whose cut was only
+  // replayed (reconnect catch-up) cannot stay reserved while its transcript
+  // row also renders: both are keyed by the same cid.
+  const completeFromTranscript = useCallback((authoritativeMessages) => {
+    const cids = _transcriptCompletedCids(authoritativeMessages)
+    if (cids.length) completeByCid(cids)
+  }, [completeByCid])
 
   // A chat or principal switch starts from an empty queue.
   const clear = useCallback(() => {
@@ -685,6 +702,7 @@ export default function usePendingQueue(initialServerList = [], {
     restoreByCid,
     hydrate,
     hydrateFromTranscript,
+    completeFromTranscript,
     releaseHolds,
     markInFlight,
     clearInFlight,
