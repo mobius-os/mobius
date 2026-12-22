@@ -220,7 +220,8 @@ of the app's source, so it is reviewed, versioned and published with the code:
   `checklist` names every unmet item at once, and `ready` is true only when
   `listing` is exactly what the Store will publish. A `payments` item is about
   the owner's own payout setup, not the listing: leave it to them, and never
-  remove an app's payments to clear it.
+  remove an app's payments to clear it. With `ready` true, it only says that
+  this couldn't be checked; publishing asks again.
 - The owner can also write the listing by hand in the Store's Publish tab,
   which saves it into this same source. An older app with no `mobius.json`
   needs an agent to create one first, preserving its existing permissions,

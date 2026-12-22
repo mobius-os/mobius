@@ -682,14 +682,14 @@ class _SourceStarted(Exception):
 
 def _payments_app(
   monkeypatch, answers: list, permissions=None, *, main=None, stop=True, events=None,
-  lose_reply=False,
+  name="pocket-list",
 ):
   """Publish an app with payments; each payout check takes the next answer.
 
   An answer of None is a check that failed. ``main`` is what GitHub already
   has: None for no repository, "" for one without commits, else the message of
-  its latest commit. The first write raises ``_SourceStarted`` unless ``stop``
-  is false; ``lose_reply`` fails the last one after GitHub has taken it.
+  its latest commit, in the repository ``name``. The first write raises
+  ``_SourceStarted`` unless ``stop`` is false.
   ``events`` collects the payout checks and GitHub calls in order.
   Returns the Host's admission replies to queue (an exception is raised, else
   returned).
@@ -717,18 +717,16 @@ def _payments_app(
 
   async def fake_github(_client, method, path, **_kwargs):
     events.append("read" if method == "GET" else "write")
-    repo = {"full_name": "octo-owner/pocket-list", "private": False, "owner": {"id": 77}}
+    repo = {"full_name": f"octo-owner/{name}", "private": False, "owner": {"id": 77}}
     if method != "GET":
       if stop:
         raise _SourceStarted
-      if lose_reply and method == "PATCH":
-        raise HTTPException(502, "GitHub's reply was lost.")
       return repo if path == "/user/repos" else {
         "sha": "c" * 40, "commit": {"sha": "d" * 40},
       }, 201
     if path == "/user":
       return {"id": 77, "login": "octo-owner"}, 200
-    if path == "/repos/octo-owner/pocket-list":
+    if path == f"/repos/octo-owner/{name}":
       return (None, 404) if main is None else (repo, 200)
     if path.endswith("/git/ref/heads/main"):
       return ({"object": {"sha": "c" * 40}}, 200) if main else (None, 404)
@@ -760,10 +758,10 @@ def _payments_app(
   return host
 
 
-def _publish_payments_app(db, key: str):
+def _publish_payments_app(db, key: str, name: str = "pocket-list"):
   return community.publish_local_app_to_github(
     community.PublishLocalGitHubAppIn(
-      app_id=42, repository_name="pocket-list", confirm_source_public=True,
+      app_id=42, repository_name=name, confirm_source_public=True,
     ),
     db,
     None,
@@ -895,125 +893,51 @@ def _preview_payments_app(monkeypatch, db, accepted_commit: str = "a" * 40):
 
 
 @pytest.mark.asyncio
-async def test_a_publish_whose_reply_was_lost_can_be_finished_from_the_reopened_listing(
-  monkeypatch, db,
+@pytest.mark.parametrize("name", ["pocket-list", "chosen-by-hand"])
+async def test_a_publish_whose_reply_was_lost_can_be_finished_while_payouts_are_unknown(
+  monkeypatch, db, name,
 ):
-  _local_app(db)
-  _payments_app(monkeypatch, [_CAN_BE_PAID], stop=False, lose_reply=True)
-  with pytest.raises(HTTPException) as raised:
-    await _publish_payments_app(db, "0001")
-  assert raised.value.status_code == 502
-  assert community.read_publication_journal("app:42:pocket-list") is None
-
-  # Payouts can't be checked now. This revision may be public, so the Store
-  # still offers Publish; any other one waits for the answer.
-  release = github_app_source.release_marker(
-    repository_marker=_MANAGED, accepted_commit="a" * 40,
-  )
-  events: list = []
-  host = _payments_app(
-    monkeypatch, [None], main=f"Publish\n\n{_MANAGED}\n{release}", events=events,
-  )
-  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
-  assert events == []
-  other = await _preview_payments_app(monkeypatch, db, "b" * 40)
-  assert other["ready"] is False
-  assert other["checklist"][0]["code"] == "payments_unchecked"
-
-  events.clear()
-  host[:] = [SimpleNamespace(status_code=201, headers={})]
-  assert (await _publish_payments_app(db, "0002")).status_code == 201
-  assert set(events) == {"read"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("renamed", [False, True])
-async def test_a_reply_lost_before_sends_were_noted_is_found_on_github_when_payouts_are_unknown(
-  monkeypatch, db, renamed,
-):
-  """The update that notes sends can't have noted one made before it."""
+  """Nothing here remembers the send, only GitHub, under whatever name was chosen."""
   app = _local_app(db)
-  if renamed:  # published before under a name of the owner's choosing
-    app.slug = "lists"
-    db.commit()
   local_app_id = community._local_app_id(app)
-  if renamed:
-    community_publish.write_publication_journal(community.new_publication_journal(
-      local_app_id=local_app_id, accepted_commit="9" * 40,
-      repository_name="pocket-list", repository="octo-owner/pocket-list",
-      source_commit_sha="8" * 40,
-    ))
   managed = github_app_source.repository_marker(
     issuer="https://www.mobius.you", subject="user_owner",
-    repository="octo-owner/pocket-list", local_app_id=local_app_id,
+    repository=f"octo-owner/{name}", local_app_id=local_app_id,
   )
   release = github_app_source.release_marker(
     repository_marker=managed, accepted_commit="a" * 40,
   )
   events: list = []
   host = _payments_app(
-    monkeypatch, [None], main=f"Publish\n\n{managed}\n{release}", events=events,
+    monkeypatch, [None], main=f"Publish\n\n{managed}\n{release}", events=events, name=name,
   )
-  assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
-  assert set(events) == {"payout check", "read"}
+  preview = await _preview_payments_app(monkeypatch, db)
+  assert preview["ready"] is True and preview["listing"]
+  assert preview["checklist"][0]["code"] == "payments_unchecked"
+  assert preview["checklist"][0]["done"] is False
 
   events.clear()
   host[:] = [SimpleNamespace(status_code=201, headers={})]
-  assert (await _publish_payments_app(db, "0001")).status_code == 201
+  assert (await _publish_payments_app(db, "0002", name)).status_code == 201
   assert set(events) == {"read"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("why", ["never sent", "another version", "refused", "signed out", "unreachable"])
-async def test_a_version_not_found_on_github_waits_for_the_payout_answer(monkeypatch, db, why):
-  _local_app(db)
-  release = github_app_source.release_marker(
-    repository_marker=_MANAGED, accepted_commit=("b" if why == "another version" else "a") * 40,
-  )
-  events: list = []
-  _payments_app(
-    monkeypatch, [_NO_PAYOUTS if why == "refused" else None],
-    main=None if why == "never sent" else f"Publish\n\n{_MANAGED}\n{release}", events=events,
-  )
-  if why == "signed out":
-    monkeypatch.setattr(community.github_auth, "get_token", lambda: None)
-  if why == "unreachable":
-    async def unreachable(*_args, **_kwargs):
-      raise community.httpx.ConnectError("GitHub is down")
-
-    monkeypatch.setattr(community.github_app_source, "github_json", unreachable)
-  preview = await _preview_payments_app(monkeypatch, db)
-  assert preview["ready"] is False
-  assert preview["checklist"][0]["code"] == (
-    "payouts_required" if why == "refused" else "payments_unchecked"
-  )
-  assert "write" not in events
-  if why == "refused":  # the Store would refuse it as well: GitHub isn't asked
-    assert events == ["payout check"]
-
-
-@pytest.mark.asyncio
-async def test_a_send_that_never_reached_github_still_needs_the_payout_answer(
-  monkeypatch, db,
+@pytest.mark.parametrize("answer", [_NO_PAYOUTS, None])
+async def test_a_listing_on_offer_with_payouts_unknown_still_writes_nothing_without_a_yes(
+  monkeypatch, db, answer,
 ):
   _local_app(db)
-  # Refused before the first write: nothing went out, so the listing says why.
-  _payments_app(monkeypatch, [_NO_PAYOUTS, _NO_PAYOUTS])
-  with pytest.raises(HTTPException):
-    await _publish_payments_app(db, "0001")
-  assert (await _preview_payments_app(monkeypatch, db))["ready"] is False
-
-  # Allowed, but GitHub never took it: publishing asks again before it writes.
   events: list = []
-  _payments_app(monkeypatch, [_CAN_BE_PAID])
-  with pytest.raises(_SourceStarted):
-    await _publish_payments_app(db, "0002")
-  _payments_app(monkeypatch, [_NO_PAYOUTS], events=events)
+  _payments_app(monkeypatch, [None, answer], events=events)
   assert (await _preview_payments_app(monkeypatch, db))["ready"] is True
   with pytest.raises(HTTPException) as raised:
-    await _publish_payments_app(db, "0003")
-  assert raised.value.detail["code"] == "payouts_required"
+    await _publish_payments_app(db, "0001")
+  assert raised.value.detail["code"] == (
+    "payments_unchecked" if answer is None else "payouts_required"
+  )
   assert "write" not in events
+  assert community.read_publication_journal("app:42:pocket-list") is None
 
 
 @pytest.mark.asyncio
@@ -1047,7 +971,7 @@ async def test_a_payout_check_never_hides_source_that_is_already_public(monkeypa
   [
     (_NO_PAYOUTS, None, "payouts_required"),
     (_CAN_BE_PAID, None, None),
-    # Unknown shows as unknown, never as ready.
+    # Unknown shows as unknown; publishing asks again before anything is public.
     (None, None, "payments_unchecked"),
     # This very version is public already: opening it waits for no answer.
     ("unasked", "a" * 40, None),
@@ -1068,7 +992,7 @@ async def test_publication_preview_says_why_an_app_with_payments_cannot_be_liste
 
   preview = await _preview_payments_app(monkeypatch, db)
 
-  assert preview["ready"] is (code is None)
+  assert preview["ready"] is (code != "payouts_required")
   payments = [item for item in preview["checklist"] if item["id"] == "payments"]
   assert [(item["code"], item["done"], item["automatic"]) for item in payments] == (
     [] if code is None else [(code, False, True)]
