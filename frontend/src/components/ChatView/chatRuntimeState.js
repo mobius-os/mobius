@@ -294,29 +294,42 @@ export function combineRecoveryHistory(timeline) {
         }
         return true
       }
+      // A resumed row that paused again folds only when its own resume is
+      // already recorded; otherwise its notice would disappear.
+      const folds = onlyLifecycle(previous, remaining)
+        && (!previous.continuation_reason || !!previous.recovery_events)
       let blocked = false
       for (let boundary = previousIndex; boundary <= index; boundary += 1) {
         const id = messages[boundary]?.id
-        const notes = boundary < index && id != null ? positions.get(id) : null
+        let notes = boundary < index && id != null ? positions.get(id) : null
         const slot = boundary > previousIndex ? slots.get(boundary) : null
         if (notes?.length) {
-          if (!canFold(notes, boundary === previousIndex)) { blocked = true; break }
-          positionKeys.push(id)
+          let kept = []
+          // Activity drawn before the pause on a row that stays visible keeps
+          // its place there; only what follows the pause is between it and
+          // the resume. A hidden row keeps nothing, so all of it must fold.
+          if (boundary === previousIndex && !folds) {
+            kept = notes.filter(note => note.display_position?.block_index < pauseIndex)
+            notes = notes.filter(note => !(note.display_position?.block_index < pauseIndex))
+          }
+          if (notes.length) {
+            if (!canFold(notes, boundary === previousIndex)) { blocked = true; break }
+            positionKeys.push([id, kept])
+          }
         }
         if (slot?.length) {
           if (!canFold(slot, false)) { blocked = true; break }
           slotKeys.push(boundary)
         }
       }
-      // A resumed row that paused again folds only when its own resume is
-      // already recorded; otherwise its notice would disappear.
-      const folds = onlyLifecycle(previous, remaining)
-        && (!previous.continuation_reason || !!previous.recovery_events)
       if (!blocked && (folds || remaining.length)) {
         if (slotKeys.length && remainingSlots === slots) remainingSlots = new Map(slots)
         if (positionKeys.length && remainingPositions === positions) remainingPositions = new Map(positions)
         for (const key of slotKeys) remainingSlots.delete(key)
-        for (const key of positionKeys) remainingPositions.delete(key)
+        for (const [key, kept] of positionKeys) {
+          if (kept.length) remainingPositions.set(key, kept)
+          else remainingPositions.delete(key)
+        }
         write(previousIndex, folds
           ? { ...previous, blocks: [], hidden: true, recovery_folded: true }
           : { ...previous, blocks: remaining })

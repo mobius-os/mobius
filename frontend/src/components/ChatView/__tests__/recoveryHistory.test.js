@@ -167,3 +167,30 @@ test('unresolved pauses keep their recovery controls and untouched identity', ()
   const rows = [pause()]
   assert.equal(display(rows), rows)
 })
+
+test('activity drawn before the pause on a kept row stays there and never blocks the card', () => {
+  const paused = {
+    ...pause('restart', { raw_index: 4 }), id: 'paused', restart_paused_ts: 100,
+  }
+  paused.blocks.unshift({ type: 'text', content: 'Working' })
+  const earlier = {
+    id: 'earlier', type: 'peer_message',
+    display_position: { assistant_message_id: 'paused', block_index: 1 },
+  }
+  for (const notes of [[earlier], [earlier, interrupted]]) {
+    const positions = new Map([['paused', notes]])
+    const combined = project([paused, resume('restart')], { positions })
+    assert.notEqual(combined.messages[0].hidden, true)
+    assert.deepEqual(combined.messages[0].blocks, [{ type: 'text', content: 'Working' }])
+    assert.deepEqual(combined.messages[1].recovery_events.map(e => e.type),
+      notes.length > 1 ? ['pause', 'helper', 'resume'] : ['pause', 'resume'])
+    assert.deepEqual(combined.positions.get('paused'), [earlier])
+    assert.equal(positions.get('paused'), notes, 'the timeline source stays intact')
+  }
+  // A row that hides keeps nothing, so earlier activity still holds it open.
+  const bare = { ...restartPaused }
+  const positions = new Map([['paused', [earlier, interrupted]]])
+  const combined = project([bare, resume('restart')], { positions })
+  assert.equal(combined.messages[1].recovery_events, undefined)
+  assert.equal(combined.positions, positions)
+})
