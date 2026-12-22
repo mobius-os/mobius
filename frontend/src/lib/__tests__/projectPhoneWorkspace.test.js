@@ -57,12 +57,27 @@ function openOnPhone(requestedTab) {
 
 // An artifact's icon in the sidebar.
 const artifactTile = (container, name) => container.querySelectorAll('.icon-strip__tile').find(tile => tile.getAttribute('aria-label').startsWith(name)) || null
-// The title in the phone's bar: what is in front.
-const inFrontTitle = container => container.querySelector('.project-workspace__identity').textContent
+// The line under the project's name in the phone's bar: what is in front.
+const inFrontTitle = container => container.querySelector('.project-workspace__bar').querySelector('.project-nav__in-front')?.textContent || ''
 
 function button(container, label) {
   return container.querySelectorAll('button').find(node => node.getAttribute('aria-label') === label) || null
 }
+
+test('a phone’s bar has Back, which leaves the project at once, and its name above what is open', () => {
+  let left = 0
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  client.setQueryData(projectQueries.keys.chats(PROJECT.id), [])
+  client.setQueryData(projectQueries.keys.artifacts(PROJECT.id), [{ id: 'site', name: 'Site', builder: 'website', status: 'built' }])
+  const { container } = mount(h(ProjectWorkspace, {
+    project: PROJECT, inFront: true, requestedTab: { tab: 'artifact:site', key: 1 }, renderChat: () => null, onBack: () => { left += 1 },
+  }), { wrap: node => h(QueryClientProvider, { client }, node) })
+  const bar = container.querySelector('.project-workspace__bar')
+  assert.equal(bar.querySelector('.project-nav__title').textContent, PROJECT.name)
+  assert.equal(inFrontTitle(container), 'Site')
+  click(button(bar, 'All projects'))
+  assert.equal(left, 1)
+})
 
 test('a phone shows one item at a time, with no tabs and no list of open ones', () => {
   const { container } = openOnPhone({ tab: 'artifact:site', key: 1 })

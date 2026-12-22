@@ -3,12 +3,11 @@
    (`overlay`: a scrim, swipe left or Escape to close). Either way it is drawn
    with the Möbius sidebar's own rows and labels (Drawer.css), and steps in one
    level at a time (`sub`: Files, then Changes). Its header is one row the
-   height of the Möbius bar (the project's icon and name, and its search), so
+   height of the Möbius bar (Back, the project's name and its search), so
    New chat sits where it does in the Möbius sidebar. Header and bottom row stay
    on every level; a level in starts with one row naming it, which steps back. */
 import { useContext, useEffect, useRef } from 'react'
 import { ChevronLeft } from '@openai/apps-sdk-ui/components/Icon'
-import ProjectIdentityIcon from './ProjectIdentityIcon.jsx'
 import SidebarResizeHandle from '../Shell/SidebarResizeHandle.jsx'
 import { DesktopSidebarContext } from '../Shell/useDesktopSidebar.js'
 import './ProjectNav.css'
@@ -35,13 +34,9 @@ function NavRow({ item }) {
 
 export default function ProjectNav({
   project,
-  // The name, or the rename field while renaming.
-  title,
-  onAllProjects = null,
-  // What that button says: a link member's tab leaves the project instead.
-  allProjectsLabel = 'All projects',
-  // An icon button at the header's end, beside the name.
-  headerAction = null,
+  // The row at the top: Back, the project's name and its search. A phone's stands in
+  // the bar above the drawer instead.
+  header = null,
   // The bottom row, where the Möbius sidebar keeps Settings.
   footer = null,
   // Rows at the top: [{ id, label, Icon, current, end, onClick, disabled, popup }].
@@ -93,17 +88,7 @@ export default function ProjectNav({
         <SidebarResizeHandle width={sidebar.width} onWidthChange={sidebar.onWidthChange} panelRef={navRef} resizingClass="project-nav--resizing" />
       )}
       <div className="project-nav__viewport">
-      <div className="project-nav__header">
-        {/* One way back at a time: a level in steps back from its own row. */}
-        {onAllProjects && !inside && (
-          <button type="button" className="project-nav__icon project-nav__home" aria-label={allProjectsLabel} title={allProjectsLabel} onClick={onAllProjects}>
-            <ChevronLeft width={18} height={18} aria-hidden="true" />
-          </button>
-        )}
-        <ProjectIdentityIcon project={project} size={30} />
-        <div className="project-nav__name">{title}</div>
-        {headerAction}
-      </div>
+      {header && <div className="project-nav__header">{header}</div>}
       <div className="project-nav__track">
         <div className="project-nav__level project-nav__level--home" inert={inside || undefined} aria-hidden={inside ? 'true' : undefined}>
           <div className="project-nav__scroll">

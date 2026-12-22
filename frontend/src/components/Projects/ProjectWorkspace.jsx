@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 // Lucide's per-file icons load with the project screen; an SDK icon would join
 // the shared Icon chunk every first paint downloads.
 import ChevronRight from 'lucide-react/dist/esm/icons/chevron-right.mjs'
+import ArrowLeft from 'lucide-react/dist/esm/icons/arrow-left.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
 import Menu from 'lucide-react/dist/esm/icons/menu.mjs'
@@ -88,8 +89,8 @@ export default function ProjectWorkspace({
   // The project is the focused view, covering the content area (Shell.jsx).
   inFront = false,
   onBack,
-  // What Back says (ProjectNav `allProjectsLabel`).
-  backLabel,
+  // What Back says: a link member's tab leaves the project instead.
+  backLabel = 'All projects',
   entryFile,
   onEntryFileHandled,
   startRenaming = false,
@@ -484,21 +485,6 @@ export default function ProjectWorkspace({
       />
     </form>
   )
-  const renameButton = className => (
-    <button
-      type="button"
-      className={className}
-      title="Rename project"
-      aria-label={`Rename ${project.name}`}
-      onClick={() => { setDrawerOpen(false); setRenameValue(project.name); setRenaming(true) }}
-    >
-      {project.name}
-    </button>
-  )
-  // A member's project is the owner's to rename: its name alone, as the
-  // owner's reads.
-  const memberTitle = className => <span className={className}>{project.name}</span>
-
   // A moved file or folder takes its open tabs along; a deleted one closes them.
   function moveFileTabs(from, to) {
     const moved = id => (id.startsWith('file:') ? `file:${movedPath(id.slice(5), from, to)}` : id)
@@ -612,14 +598,26 @@ export default function ProjectWorkspace({
     </section>
   )
 
+  // Back, the project's name and its one search, where Möbius keeps its own:
+  // the top of the sidebar, or a phone's bar, which also says what is in front.
+  const named = ['chat:', 'shared:', 'artifact:', 'file:'].some(kind => activeTab.startsWith(kind))
+  const header = (
+    <>
+      {onBack && <button type="button" className="project-nav__icon project-nav__home" aria-label={backLabel} title={backLabel} onClick={onBack}><ArrowLeft size={compact ? 20 : 18} aria-hidden="true" /></button>}
+      <div className="project-nav__name">
+        {renaming && !member ? renameForm : compact || member ? <span className="project-nav__title">{project.name}</span> : (
+          <button type="button" className="project-nav__title" title="Rename project" aria-label={`Rename ${project.name}`} onClick={() => { setRenameValue(project.name); setRenaming(true) }}>{project.name}</button>
+        )}
+        {compact && named && !renaming && <small className="project-nav__in-front">{tabTitle(activeTab)}</small>}
+      </div>
+      <button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={compact ? 20 : 18} aria-hidden="true" /></button>
+    </>
+  )
+
   const projectNav = (
     <ProjectNav
       project={project}
-      title={member ? memberTitle('project-nav__title') : !compact && renaming ? renameForm : compact ? <span className="project-nav__title">{project.name}</span> : renameButton('project-nav__title')}
-      onAllProjects={onBack || null}
-      allProjectsLabel={backLabel}
-      // The project's one search, where Möbius keeps its own.
-      headerAction={<button type="button" className="project-nav__icon" aria-label="Search file names and text (Ctrl+P)" title="Search file names and text (Ctrl+P)" onClick={openQuickOpen}><Search size={18} aria-hidden="true" /></button>}
+      header={compact ? null : header}
       // Settings sits where the Möbius sidebar keeps it: the bottom row. It
       // opens over a phone's drawer, so closing it returns there.
       footer={(
@@ -677,14 +675,10 @@ export default function ProjectWorkspace({
     <section ref={setWorkspaceEl} className={`project-workspace${compact ? ' project-workspace--compact' : ''}`} aria-label={`${project.name} project`}>
       {compact && (
         <div className="project-workspace__bar">
-          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(true)}>
+          <button type="button" className="project-workspace__menu" aria-label="Project menu" aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
             <Menu width={20} height={20} aria-hidden="true" />
           </button>
-          <div className="project-workspace__identity">
-            {renaming && !member ? renameForm
-              : activeTab.startsWith('chat:') || activeTab.startsWith('shared:') || activeTab.startsWith('artifact:') || activeTab.startsWith('file:') ? <span className="project-workspace__title">{tabTitle(activeTab)}</span>
-                : member ? memberTitle('project-workspace__title') : renameButton('project-workspace__title')}
-          </div>
+          {header}
         </div>
       )}
 

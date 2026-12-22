@@ -68,7 +68,9 @@ test('the project sidebar lists New chat, Files, Artifacts, then Chats, beside t
   // No project tabs open yet; the only tabs are the chat lists' toggle.
   assert.doesNotMatch(markup, /aria-label="Project tabs"/)
   const sidebar = sidebarOf(markup)
-  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"/)
+  // Back stands where the project's icon was, then its name.
+  assert.match(sidebar, /class="project-nav__header"><button type="button" class="project-nav__icon project-nav__home" aria-label="All projects"[^]*?<\/button><div class="project-nav__name"><button type="button" class="project-nav__title"[^>]*>Research notes</)
+  assert.doesNotMatch(sidebar.slice(0, sidebar.indexOf('project-nav__track')), /project-identity-icon/)
   const order = ['>New chat<', '>Files<', 'Artifacts <span class="icon-strip__count">', 'My chats</button>'].map(label => sidebar.indexOf(label))
   assert.ok(order.every(index => index >= 0), String(order))
   assert.deepEqual([...order].sort((a, b) => a - b), order)

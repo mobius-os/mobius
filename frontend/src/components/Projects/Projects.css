@@ -394,40 +394,20 @@
   background: var(--btn-fill, var(--surface-2));
   font-weight: 600;
 }
+/* A phone or narrow pane: the project's bar, the height of the Möbius bar it
+   stands in for, with the drawer opening below it. */
+.project-workspace--compact { --project-bar-height: 46px; }
 .project-workspace__bar {
   flex: 0 0 auto;
-  min-height: 48px;
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--border-light);
-}
-.project-workspace__identity {
-  flex: 1 1 auto;
-  min-width: 0;
+  box-sizing: border-box;
+  height: var(--project-bar-height);
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 2px;
+  padding: 0 8px 0 4px;
+  border-bottom: 1px solid var(--border-light);
 }
-.project-workspace__title {
-  min-width: 0;
-  height: 32px;
-  display: block;
-  padding: 0 6px;
-  border: 0;
-  border-radius: 7px;
-  color: var(--text);
-  background: transparent;
-  font-size: 14px;
-  font-weight: 650;
-  text-align: left;
-  cursor: pointer;
-}
-.project-workspace__title:hover { background: var(--surface); }
-.project-workspace__title span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project-workspace__title:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* A project someone else owns: not renamable here, with whose it is beneath. */
+.project-workspace__bar .project-nav__icon { width: 44px; height: 44px; color: var(--text); }
 .project-workspace__rename { min-width: 0; max-width: 190px; }
 .project-workspace__rename input {
   width: 100%;
@@ -457,11 +437,6 @@
 .project-workspace__menu { align-self: center; flex: 0 0 auto; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 10px; color: var(--muted); background: transparent; cursor: pointer; }
 .project-workspace__menu:hover { color: var(--text); background: var(--surface); }
 .project-workspace--compact .project-workspace__results { padding: 16px 14px 32px; }
-/* A phone or narrow pane: one bar with the menu and the tab in front's name,
-   centred, in place of the Möbius bar. */
-.project-workspace--compact .project-workspace__bar { min-height: 56px; display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; align-items: center; padding: 0 6px; }
-.project-workspace--compact .project-workspace__identity { justify-content: center; }
-.project-workspace--compact .project-workspace__title { display: flex; align-items: center; justify-content: center; max-width: 100%; font-size: 15px; font-weight: 600; }
 /* The phone's top bar already names the open file: its header keeps only
    the folder path (ProjectFinder shows one for a file in a folder). */
 .project-workspace--compact .project-finder__pane-head strong { display: none; }
@@ -479,7 +454,6 @@
 .project-workspace .project-tabs__strip .shell__tab-open { font-size: 12.5px; }
 .project-workspace__collaborate{align-self:center;min-height:44px;display:inline-flex;align-items:center;gap:6px;padding:0 9px;border:0;border-radius:9px;color:var(--muted);background:transparent;font-size:11px;font-weight:650;cursor:pointer}.project-workspace__collaborate:hover,.project-workspace__collaborate[aria-expanded="true"]{color:var(--text);background:var(--surface)}.project-workspace__collaborate:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @container project-workspace (max-width: 520px) {
-  .project-workspace__identity { min-height: 44px; }
   .project-workspace .project-workspace__collaborate { font-size: 12px; padding: 0 8px; white-space: nowrap; justify-content: flex-start; }
 }
 .app-source-workspace__bar {
@@ -1386,7 +1360,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
   .projects-collection__rename > label { flex-basis: calc(100% - 42px); }
   .projects-collection__rename > button { flex: 1; }
   .projects-directory__actions .projects-add-menu { margin-left: 2px; }
-  .project-workspace__rename { max-width: min(150px, 38vw); }
   .artifact-workspace__header {
     display: flex;
     flex-wrap: wrap;
@@ -1404,9 +1377,6 @@ button.project-finder__change:hover { color: var(--text); background: var(--surf
 }
 
 @container project-workspace (max-width: 620px) {
-  .project-workspace__bar { min-height: 45px; padding: 0 8px; }
-  .project-workspace__identity { max-width: 100%; gap: 5px; }
-  .project-workspace__title { max-width: 100%; padding-inline: 5px; font-size: 13px; }
   .project-artifacts__row,
   .project-artifacts__main { min-height: 44px; }
   .project-finder__explorer-head { min-height: 46px; padding: 3px 5px 3px 10px; }
