@@ -26,6 +26,7 @@ const { default: ProjectInstructions, FileEditor, SkillsSection, editDraft, useK
 const { default: ProjectSettings } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { renderHook } = await vite.ssrLoadModule(HOOK_SHIM)
 const { unsavedKnowledgeSnapshot } = await vite.ssrLoadModule('/src/lib/unsavedKnowledge.js')
+const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { setShimQueryClient } = await vite.ssrLoadModule(QUERY_SHIM)
 after(() => vite.close())
 
@@ -119,6 +120,35 @@ test('typing during a save stays unsaved, and the next save builds on the saved 
     assert.equal(view.save().props.disabled, true)
   } finally { view.view.unmount() }
 })
+
+// Settings closed with Discard while a save was still being sent, then typed in
+// again: the late answer is about the discarded text, not the new draft.
+for (const outcome of ['success', 'refusal']) {
+  test(`a save that ends in ${outcome} after its draft was discarded leaves a newer draft alone`, async () => {
+    const store = projectDraftStore(`late-${outcome}`)
+    const kept = () => store.get()[PATH] ?? null
+    const open = () => editor({ draft: kept(), onDraft: update => store.update(PATH, update) })
+    store.update(PATH, { text: 'same text', revision: 'r1', base: 'v1' })
+    let finish
+    server.write = content => new Promise(resolve => {
+      finish = () => resolve(outcome === 'success' ? { body: accept(content) } : { error: Object.assign(new Error('Too large'), { status: 413 }) })
+    })
+    const first = open()
+    first.save().props.onClick()
+    await settle()
+    assert.ok(kept().pending)
+    first.view.unmount()
+    store.clear()
+    // The new draft happens to say the same, on a newer version of the file,
+    // and is itself being saved.
+    const fresh = { text: 'same text', revision: 'r7', base: 'theirs', tried: true, pending: 'its own save' }
+    store.update(PATH, fresh)
+    finish()
+    await settle(); await settle()
+    assert.deepEqual(kept(), fresh)
+    store.clear()
+  })
+}
 
 test('typing back to the original text during a save keeps it, and the next save sends it', async () => {
   const view = editor()

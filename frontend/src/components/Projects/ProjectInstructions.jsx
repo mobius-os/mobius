@@ -60,14 +60,19 @@ export function editDraft(draft, text, loaded) {
   return undone ? null : { ...draft, text, error: null }
 }
 
-// The draft while its save is in flight, and again once that save failed.
-// A draft whose save was tried is never undone by typing (editDraft): only
-// an acknowledged save or Discard ends it.
-export function draftSaving(draft, saving) {
+// The draft while the save `saveId` of it is in flight, and with null once
+// that save failed. A draft whose save was tried is never undone by typing
+// (editDraft): only an acknowledged save or Discard ends it.
+export function draftSaving(draft, saveId) {
   if (draft == null) return draft
   const { pending: _pending, ...rest } = draft
-  return saving ? { ...rest, pending: true, tried: true } : rest
+  return saveId ? { ...rest, pending: saveId, tried: true } : rest
 }
+
+// Each save sent from this browser tab. Its outcome belongs to the draft it
+// was sent from and to edits of that draft: once that draft is discarded, a
+// new one for the same file is not its to change.
+let lastSaveId = 0
 
 // Unsaved: every kept draft, sending or not, by the lifetime rule above. The
 // settings window's leave question, the tab-close prompt and a removed guest's
@@ -80,9 +85,10 @@ export function draftIsDirty(draft) {
 // is left when the text is still what was sent; typing that came meanwhile
 // stays unsaved, now on top of the saved text, even when it went back to the
 // text from before the save.
-export function draftAfterSave(draft, sent, revision) {
-  if (draft == null || draft.text === sent.text) return null
-  const kept = { ...draftSaving(draft, false), error: null }
+export function draftAfterSave(draft, saveId, sent, revision) {
+  if (draft?.pending !== saveId) return draft
+  if (draft.text === sent.text) return null
+  const kept = { ...draftSaving(draft, null), error: null }
   if (kept.revision !== sent.revision) return kept
   return { ...kept, revision, base: sent.text }
 }
@@ -91,9 +97,8 @@ export function draftAfterSave(draft, sent, revision) {
 // draft stays, no longer sending, and carries the reason, so a skill closed
 // meanwhile still shows why when it is opened again. Nothing was confirmed,
 // so the text is kept whatever it says.
-export function draftAfterRefusal(draft, message) {
-  const kept = draftSaving(draft, false)
-  return kept == null ? null : { ...kept, error: message }
+export function draftAfterRefusal(draft, saveId, message) {
+  return draft?.pending === saveId ? { ...draftSaving(draft, null), error: message } : draft
 }
 
 export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed and may have gone through, so your text is kept. Save again; if it then says someone else changed this, that may be your own save: Save mine over theirs finishes it. Or discard it if the file already has it.'
@@ -101,7 +106,7 @@ export const UNCONFIRMED_MESSAGE = 'This save couldn’t be confirmed and may ha
 // The file was removed or renamed since the draft began (its revision is
 // gone): the draft can only be saved as a new file, never over another one.
 export function draftAsNewFile(draft) {
-  return draft == null ? draft : { ...draftSaving(draft, false), revision: null, base: '', error: null }
+  return draft == null ? draft : { ...draftSaving(draft, null), revision: null, base: '', error: null }
 }
 
 export const CONFLICT_MESSAGE = 'Someone else changed this meanwhile.'
@@ -121,7 +126,7 @@ export function conflictAdvice({ behind, removed }) {
 // out of date, the save is refused and the text stays.
 export function draftOverCurrent(draft, loaded) {
   if (draft == null || loaded == null) return draft
-  return { ...draftSaving(draft, false), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
+  return { ...draftSaving(draft, null), revision: loaded.revision ?? null, base: loaded.content ?? '', error: null }
 }
 
 // One Markdown file, edited in place with a revision check so two people
@@ -150,7 +155,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
   // A save is in flight when this editor sent one, or when the kept draft is
   // still pending from an editor that closed (a skill collapsed mid-save):
   // either way no second save goes out until that one settles.
-  const saving = busy || draft?.pending === true
+  const saving = busy || Boolean(draft?.pending)
   const loaded = fileQuery.data
   // A kept draft always shows, even to someone who can no longer save it, so
   // its text can still be read and copied before it is discarded.
@@ -173,15 +178,16 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
 
   async function save(from = draft) {
     if (!draftIsDirty(from) || saving || removed) return
-    const sent = draftSaving(from, false)
+    const sent = draftSaving(from, null)
+    const saveId = ++lastSaveId
     setBusy(true); setStatus('')
-    setDraft(current => draftSaving(current, true))
+    setDraft(current => draftSaving(current, saveId))
     try {
       const saved = await jsonOrThrow(await writeProjectFile(projectId, path, sent.text, sent.revision), 'Save failed')
       const fresh = await fileQuery.refetch()
       const revision = saved?.revision ?? fresh?.data?.revision ?? null
-      const left = draftAfterSave(draftRef.current, sent, revision)
-      setDraft(current => draftAfterSave(current, sent, revision))
+      const left = draftAfterSave(draftRef.current, saveId, sent, revision)
+      setDraft(current => draftAfterSave(current, saveId, sent, revision))
       setStatus(left ? '' : 'Saved')
       await onSaved?.(saved)
     } catch (error) {
@@ -189,7 +195,7 @@ export function FileEditor({ projectId, path, placeholder, onSaved, label, name 
       // No answer at all (the connection dropped): the save may or may not
       // have landed, so the text stays and says so.
       const message = conflict ? CONFLICT_MESSAGE : error.status == null ? UNCONFIRMED_MESSAGE : error.message
-      setDraft(current => draftAfterRefusal(current, message))
+      setDraft(current => draftAfterRefusal(current, saveId, message))
       setStatus(message)
       // Their version is what Discard shows next, so fetch it now.
       if (conflict) void fileQuery.refetch()
@@ -289,7 +295,7 @@ export function useKeptDrafts(onDirtyChange, labelFor, projectId = null) {
     return () => reportUnsavedKnowledge(owner, [])
   }, [owner, unsavedText])
   const unsaved = JSON.stringify(Object.keys(drafts).filter(path => draftIsDirty(drafts[path]))
-    .map(path => [path, labelFor(path), drafts[path].pending === true]))
+    .map(path => [path, labelFor(path), Boolean(drafts[path].pending)]))
   useEffect(() => {
     if (!onDirtyChange) return undefined
     const entries = JSON.parse(unsaved)
@@ -302,6 +308,15 @@ export function useKeptDrafts(onDirtyChange, labelFor, projectId = null) {
 
 const isSkillPath = path => path.endsWith('/SKILL.md')
 const skillFolderName = path => path.split('/').slice(-2, -1)[0] || 'skill'
+
+// How a question about unsaved text names a file. `knowledge` may not have
+// loaded yet; the memory file's own place (project_knowledge.py) names it then.
+export function draftName(path, knowledge) {
+  if (path === (knowledge?.paths.memory ?? '.mobius/memory.md')) return 'Memory'
+  if (!isSkillPath(path)) return 'Instructions'
+  const skill = knowledge?.skills?.find(entry => entry.path === path)
+  return `the ${skill?.name || skillFolderName(path)} skill`
+}
 
 const SKILL_TEMPLATE = name => `---\nname: ${name}\ndescription: When agents should use this skill, in one sentence.\n---\n\n# ${name}\n\nThe steps an agent follows.\n`
 
@@ -394,14 +409,8 @@ export default function ProjectInstructions({ project, isOwner = true, readOnly 
   const claudeLoadsSkills = settingsQueries.owner.useQuery({ enabled: isOwner && Boolean(knowledge?.review_pending) }).data?.skills_enabled === true
   const [reviewBusy, setReviewBusy] = useState(false)
   const [reviewError, setReviewError] = useState('')
-  const skills = knowledge?.skills
   const memoryPath = knowledge?.paths.memory
-  const labelFor = useCallback(path => {
-    if (path === memoryPath) return 'Memory'
-    if (!isSkillPath(path)) return 'Instructions'
-    const skill = (skills || []).find(entry => entry.path === path)
-    return `the ${skill?.name || skillFolderName(path)} skill`
-  }, [skills, memoryPath])
+  const labelFor = useCallback(path => draftName(path, knowledge), [knowledge])
   const kept = useKeptDrafts(onDirtyChange, labelFor, projectId)
   // The instructions file the editor shows. It follows the project's current
   // one (AGENTS.md, or CLAUDE.md when only that exists), except while a draft

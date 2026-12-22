@@ -29,7 +29,8 @@ import ProjectChatLinker from './ProjectChatLinker.jsx'
 import ProjectFinder from './ProjectFinder.jsx'
 import { ProjectQuickOpen } from './ProjectSearch.jsx'
 import ProjectNav from './ProjectNav.jsx'
-import ProjectSettings from './ProjectSettings.jsx'
+import { knowledgeQuery } from './ProjectInstructions.jsx'
+import ProjectSettings, { settingsMayClose } from './ProjectSettings.jsx'
 import ProjectClashes from './ProjectClashes.jsx'
 import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
@@ -106,8 +107,6 @@ export default function ProjectWorkspace({
   const [creatingChat, setCreatingChat] = useState(false)
   // The page Settings shows ('' is its list), kept while its tab is open.
   const [settingsSection, setSettingsSection] = useState('')
-  // Set by Settings: `() => Promise<boolean>`, whether its tab may close.
-  const settingsLeaveRef = useRef(null)
   const openSettings = (section = '') => { setSettingsSection(section); showTab('settings') }
   // The project finder (Ctrl+P): file names and text inside files. Back
   // closes it.
@@ -332,7 +331,7 @@ export default function ProjectWorkspace({
   // waits briefly for that save; only one that still can't save asks.
   // Settings asks the same about text not saved yet.
   async function closeTab(id) {
-    if (id === 'settings' && settingsLeaveRef.current && !(await settingsLeaveRef.current())) return
+    if (id === 'settings' && !(await settingsMayClose(project.id, queryClient.getQueryData(knowledgeQuery(project.id).queryKey)))) return
     const path = id.startsWith('file:') ? id.slice(5) : null
     if (path && unsavedRef.current.has(path)) {
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
@@ -728,7 +727,6 @@ export default function ProjectWorkspace({
                   project={project}
                   section={settingsSection}
                   onSection={setSettingsSection}
-                  leaveRef={settingsLeaveRef}
                   canShare={!member}
                   membership={membership}
                   onRename={onRename}

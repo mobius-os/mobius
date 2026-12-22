@@ -4,7 +4,7 @@
    at the top. People and History and GitHub belong to the owner of a project
    that is not a live copy. A member of someone else's project sees what its
    agents know, and who is in it. */
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import BookOpen from 'lucide-react/dist/esm/icons/book-open.mjs'
 import ChevronDown from 'lucide-react/dist/esm/icons/chevron-down.mjs'
@@ -21,7 +21,7 @@ import SettingsSubhead from '../SettingsView/SettingsSubhead.jsx'
 import Button from '../ui/Button.jsx'
 import ProjectCollaborationPanel, { COLLABORATOR_INTRO } from './ProjectCollaborationPanel.jsx'
 import ProjectGitPanel from './ProjectGitPanel.jsx'
-import ProjectInstructions, { knowledgeQuery } from './ProjectInstructions.jsx'
+import ProjectInstructions, { draftName, knowledgeQuery } from './ProjectInstructions.jsx'
 import '../SettingsView/settingsButtons.css'
 import '../SettingsView/SettingsView.css'
 import '../SettingsView/SettingsPage.css'
@@ -55,6 +55,16 @@ export async function confirmDiscard(entries, ask = confirmDialog) {
     confirmLabel: 'Discard',
     tone: 'danger',
   })
+}
+
+// Whether the Settings tab may close. It asks about the project's kept drafts,
+// not the page: a restored tab closes without ever having drawn it.
+export async function settingsMayClose(projectId, knowledge, ask) {
+  const store = projectDraftStore(projectId)
+  const mayClose = await confirmDiscard(Object.entries(store.get())
+    .map(([path, draft]) => ({ name: draftName(path, knowledge), sending: Boolean(draft.pending) })), ask)
+  if (mayClose) store.clear()
+  return mayClose
 }
 
 // One row of the first page. With `onClick` it opens its page; Möbius's
@@ -197,8 +207,6 @@ export default function ProjectSettings({
   // The page in front: '' (the list), or one of PAGES.
   section = '',
   onSection,
-  // Set to `() => Promise<boolean>`: whether Settings may close (its tab).
-  leaveRef = null,
   onRename = null,
   onDelete = null,
   // People and GitHub belong to the project's own owner, not a live copy.
@@ -215,29 +223,18 @@ export default function ProjectSettings({
   const knowledge = useQuery(knowledgeQuery(project.id)).data
   // Editors holding unsaved text, by file, with the name the question uses.
   const [unsaved, setUnsaved] = useState(() => new Map())
-  const unsavedRef = useRef(unsaved)
-  const onDirtyChange = useCallback((path, name, { sending = false } = {}) => {
-    const next = new Map(unsavedRef.current)
-    if (name) next.set(path, { name, sending })
+  const onDirtyChange = useCallback((path, name) => setUnsaved(current => {
+    const next = new Map(current)
+    if (name) next.set(path, name)
     else next.delete(path)
-    unsavedRef.current = next
-    setUnsaved(next)
-  }, [])
+    return next
+  }), [])
+  const unsavedNames = [...unsaved.values()]
   const isUnsaved = {
-    instructions: [...unsaved.values()].some(entry => entry.name === 'Instructions'),
-    memory: [...unsaved.values()].some(entry => entry.name === 'Memory'),
-    skills: [...unsaved.values()].some(entry => entry.name !== 'Instructions' && entry.name !== 'Memory'),
+    instructions: unsavedNames.includes('Instructions'),
+    memory: unsavedNames.includes('Memory'),
+    skills: unsavedNames.some(name => name !== 'Instructions' && name !== 'Memory'),
   }
-  useEffect(() => {
-    if (!leaveRef) return undefined
-    const mayClose = async () => {
-      const discard = await confirmDiscard([...unsavedRef.current.values()])
-      if (discard) projectDraftStore(project.id).clear()
-      return discard
-    }
-    leaveRef.current = mayClose
-    return () => { if (leaveRef.current === mayClose) leaveRef.current = null }
-  }, [leaveRef, project.id])
 
   // A page opens at its top with its Back in reach of the keyboard, and Back
   // returns to the row that opened it, where the list was.
@@ -283,7 +280,7 @@ export default function ProjectSettings({
             {!member && onDelete && <Group title="Danger zone">
               {/* The shell closes the project once it is gone, and throws the
                   server's reason when it could not delete it. */}
-              <ConfirmRow Icon={Trash2} title="Delete project" ask={`Delete ${project.name}?`} sub="Removes its chats, files and artifacts. You can recover it for 7 days." action="Delete" busyLabel="Deleting…" onConfirm={onDelete} />
+              <ConfirmRow Icon={Trash2} title="Delete project" ask={`Delete ${project.name}?`} sub={`Removes its chats, files and artifacts. You can recover it for 7 days.${unsavedNames.length ? ` Your unsaved changes to ${listNames(unsavedNames)} will be lost.` : ''}`} action="Delete" busyLabel="Deleting…" onConfirm={onDelete} />
             </Group>}
           </>}
           <div hidden={!KNOWLEDGE_PAGES.includes(page)}>

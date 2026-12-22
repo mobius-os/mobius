@@ -10,7 +10,7 @@ import { h, mount, click, unmountAll } from '../../components/ChatView/__tests__
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
-const { default: ProjectSettings, confirmDiscard } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
+const { default: ProjectSettings, confirmDiscard, settingsMayClose } = await vite.ssrLoadModule('/src/components/Projects/ProjectSettings.jsx')
 const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
@@ -127,17 +127,17 @@ test('the instructions are edited like any other file: no lock', () => {
 })
 
 // Settings as the project holds it: the page in front changes, Settings stays.
-function openSettings(leaveRef = { current: null }) {
+function openSettings(props = {}) {
   const client = clientWith(FILES)
   const Holder = () => {
     const [section, setSection] = React.useState('')
-    return h(ProjectSettings, { project: PROJECT, section, onSection: setSection, leaveRef })
+    return h(ProjectSettings, { project: PROJECT, section, onSection: setSection, ...props })
   }
   const mounted = mount(h(Holder), { wrap: node => h(QueryClientProvider, { client }, node) })
   const { container } = mounted
   const rowOf = title => container.querySelectorAll('.settings-item').find(item => item.querySelector('.settings-item__title')?.textContent === title)
   return {
-    mounted, leaveRef, rowOf,
+    mounted, rowOf,
     line: title => rowOf(title).querySelector('.settings-item__sub').textContent,
     open: title => click(rowOf(title)),
     headerButtons: () => container.querySelector('.settings-subhead').querySelectorAll('button').map(node => node.getAttribute('aria-label') || node.textContent),
@@ -195,4 +195,38 @@ test('closing Settings asks only when something is unsaved, by name, and only Di
   assert.match(asked[0].message, /haven’t been saved/)
   assert.equal(await confirmDiscard([{ name: 'Memory', sending: true }], answer(true)), true)
   assert.match(asked[1].message, /still being sent/)
+})
+
+test('closing the tab asks about the project’s kept text even when its page was never drawn', async () => {
+  // A reopened project restores Settings as a tab only: nothing is mounted.
+  const store = projectDraftStore(PROJECT.id)
+  store.update('AGENTS.md', { text: 'Half a thought', revision: 'r1', base: '' })
+  store.update('.mobius/memory.md', { text: 'We chose red.', revision: 'm1', base: '', pending: 1 })
+  const asked = []
+  const answer = value => async question => { asked.push(question); return value }
+  try {
+    assert.equal(await settingsMayClose(PROJECT.id, undefined, answer(false)), false)
+    assert.equal(asked[0].title, 'Discard unsaved changes to Instructions and Memory?')
+    assert.match(asked[0].message, /still being sent/)
+    assert.equal(store.get()['AGENTS.md'].text, 'Half a thought', 'Cancel keeps the text')
+    assert.equal(await settingsMayClose(PROJECT.id, KNOWLEDGE, answer(true)), true)
+    assert.deepEqual(store.get(), {})
+    assert.equal(await settingsMayClose(PROJECT.id, KNOWLEDGE, answer(false)), true)
+    assert.equal(asked.length, 2, 'nothing kept, nothing asked')
+  } finally { store.clear() }
+})
+
+test('Delete project names the unsaved text it would take, and a refused delete keeps it', async () => {
+  const settings = openSettings({ onDelete: async () => { throw new Error('The project agent is still working. Stop it and try again.') } })
+  try {
+    assert.doesNotMatch(settings.line('Delete project'), /unsaved/)
+    settings.type('Instructions', 'Half a thought')
+    settings.type('Memory', 'We chose red.')
+    assert.match(settings.line('Delete project'), /Your unsaved changes to Instructions and Memory will be lost\./)
+    const del = settings.rowOf('Delete project')
+    click(del.querySelectorAll('button').at(-1))
+    await act(async () => { click(del.querySelectorAll('button').at(-1)) })
+    assert.match(settings.mounted.container.textContent, /still working/)
+    assert.equal(projectDraftStore(PROJECT.id).get()['AGENTS.md'].text, 'Half a thought')
+  } finally { act(() => projectDraftStore(PROJECT.id).clear()) }
 })

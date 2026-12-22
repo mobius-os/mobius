@@ -81,6 +81,7 @@ import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
 import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
+import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -5102,6 +5103,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     ))
     navStackRef.current = navStackRef.current.filter(entry => String(entry.projectId ?? '') !== id)
     tombstoneRoute('project', id)
+    // Text its Settings still held unsaved has no project left to be saved in.
+    projectDraftStore(id).clear()
     if (showProjects || showing) navTo('projects')
     dispatchWorkspace({ type: 'CLOSE_PROJECT_TABS', projectId: id })
   }
