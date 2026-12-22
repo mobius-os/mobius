@@ -103,6 +103,24 @@ def test_bounded_window_does_not_hydrate_earlier_bodies(db):
   assert "chat_messages.seq >=" in selects[0] and "chat_messages.seq <" in selects[0]
 
 
+def test_last_assistant_reads_one_row_not_the_transcript(db):
+  chat = seed(db, messages=[{"role": "user", "content": "x" * 50_000, "ts": i} for i in range(50)]
+              + [{"role": "assistant", "content": "older"}, {"role": "assistant", "content": "newest"},
+                 {"role": "user", "content": "after"}])
+  assert rows.last_assistant(db, chat)["content"] == "newest"
+  assert rows.last_assistant(db, seed(db, "empty")) is None
+  statements = []
+  def capture(_conn, _cursor, sql, _params, _context, _many):
+    statements.append(sql)
+  event.listen(engine, "before_cursor_execute", capture)
+  try:
+    rows.last_assistant(db, chat)
+  finally:
+    event.remove(engine, "before_cursor_execute", capture)
+  selects = [sql for sql in statements if "chat_messages.body" in sql]
+  assert len(selects) == 1 and "chat_messages.role =" in selects[0] and "LIMIT" in selects[0]
+
+
 def test_replace_whole_history_preserves_unchanged_rows_and_dense_positions(db):
   chat = seed(db, messages=[{"role": "user", "ts": i} for i in range(5)])
   rows.replace_all(db, chat, [{"role": "user", "ts": 0}, {"role": "assistant", "ts": 1}])

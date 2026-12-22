@@ -51,24 +51,28 @@ test('a waiting channel says why it offers nothing', () => {
   assert.match(channelWaitNote({ ...main, channel: null, waiting: 'channel_record_unreadable' }), /Choose Main or Stable again/)
 })
 
-test('local changes read as changes in files, or none', () => {
-  assert.equal(localChangesSummary(main), 'None')
-  assert.equal(localChangesSummary({ ...main, local: local(1, 1) }), '1 change in 1 file')
-  assert.equal(localChangesSummary({ ...main, local: local(3, 5) }), '3 changes in 5 files')
-  assert.equal(localChangesSummary({ ...main, local: local(0, 2) }), 'Edits in 2 files')
+test('local changes read as changes in files, or none, then the saved sets', () => {
+  assert.equal(localChangesSummary(main), 'No local changes')
+  assert.equal(localChangesSummary({ ...main, local: local(1, 1) }), '1 local change in 1 file')
+  assert.equal(localChangesSummary({ ...main, local: local(3, 5) }), '3 local changes in 5 files')
+  // Uncommitted files are one more change: Return saves them as one.
+  assert.equal(localChangesSummary({ ...main, local: { ...local(3, 6), uncommitted: true } }), '4 local changes in 6 files')
+  assert.equal(localChangesSummary({ ...main, local: local(0, 2) }), '1 local change in 2 files')
   // Changes that cancel out leave the running code equal to the official one.
-  assert.equal(localChangesSummary({ ...main, local: local(2, 0) }), 'None')
-  assert.equal(localChangesSummary({ ...main, local: null }), 'Unknown until Möbius checks for updates')
-  assert.equal(localChangesSummary({ ...main, local: null, local_unavailable: 'no_comparison' }), 'Unknown until Möbius checks for updates')
+  assert.equal(localChangesSummary({ ...main, local: local(2, 0) }), 'No local changes')
+  assert.equal(localChangesSummary({ ...main, saved: 2 }), 'No local changes · 2 saved')
+  assert.equal(localChangesSummary({ ...main, local: local(3, 5), saved: 1 }), '3 local changes in 5 files · 1 saved')
+  assert.equal(localChangesSummary({ ...main, local: null }), 'Local changes unknown until Möbius checks for updates')
+  assert.equal(localChangesSummary({ ...main, local: null, local_unavailable: 'no_comparison' }), 'Local changes unknown until Möbius checks for updates')
   assert.equal(localChangesSummary({ ...main, local: null, local_unavailable: 'unreadable' }),
-    'Could not be read. Check for updates to try again.')
+    'Local changes could not be read. Check for updates to try again.')
 })
 
 test('nested checkouts with no commit are counted apart from the files', () => {
   const nested = (commits, files, left_out) => ({ ...main, local: { ...local(commits, files), left_out } })
   assert.equal(localChangesSummary(nested(0, 0, ['child/'])), '1 folder left out')
-  assert.equal(localChangesSummary(nested(2, 3, ['a/', 'b/'])), '2 changes in 3 files, 2 folders left out')
-  assert.equal(localChangesSummary(nested(0, 1, [])), 'Edits in 1 file')
+  assert.equal(localChangesSummary(nested(2, 3, ['a/', 'b/'])), '2 local changes in 3 files, 2 folders left out')
+  assert.equal(localChangesSummary(nested(0, 1, [])), '1 local change in 1 file')
   assert.equal(hasLocalChanges(nested(0, 0, ['child/'])), true)
   assert.equal(hasLocalChanges(nested(0, 0, [])), false)
   assert.equal(hasLocalChanges({ ...main, local: null }), false)

@@ -684,6 +684,32 @@ test('activation consumes grouped transcript identities but leaves provider-unac
   hook.unmount()
 })
 
+test('a live-turn refresh retires a steer its transcript committed, leaving other rows queued', () => {
+  // A reconnect can replay the steer cut instead of delivering it live; the
+  // forced refresh that follows keeps the local turn and skips the queue list.
+  // Its transcript alone must end the reservation, or the reserved row and the
+  // transcript row both render under the same cid.
+  const { result } = renderHook(usePendingQueue, [
+    fixtureMsg({ cid: 'steered', ts: 10 }),
+    fixtureMsg({ cid: 'later', ts: 20 }),
+  ])
+  result.current.reserveForSteer(['steered'])
+  assert.deepEqual(result.current.steerReservedMessages.map(m => m.cid), ['steered'])
+
+  result.current.completeFromTranscript([
+    { role: 'assistant', id: 'run:assistant:1', content: 'before' },
+    { role: 'user', cid: 'steered', ts: 10, steered: true },
+    { role: 'user', cid: 'local-only', ts: 30, optimistic: true },
+  ])
+
+  assert.deepEqual(result.current.steerReservedMessages, [])
+  assert.deepEqual(result.current.pendingMessages.map(m => m.cid), ['later'])
+  assert.deepEqual(result.current.visiblePendingMessages.map(m => m.cid), ['later'])
+  // Completion is terminal: a stale list still naming the row cannot restore it.
+  result.current.hydrate([fixtureMsg({ cid: 'steered', ts: 10 })], { revision: 0 })
+  assert.deepEqual(result.current.pendingMessages.map(m => m.cid), ['later'])
+})
+
 test('cancelled local intent disappears and cannot return on hydrate or remount', async () => {
   await localFixture()
   const hook = renderHook(() => usePendingQueue([], localScope))

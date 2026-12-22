@@ -273,7 +273,8 @@
 /* A Recents date heading (Today, Yesterday, ...) is one windowed list entry,
    exactly one row tall (DRAWER_ROW_HEIGHT), with its text near the rows below.
    The whole row is the button that collapses or opens the group; its chevron
-   is the Apps "Show less" one (same size, colour and turn). */
+   points down when collapsed and turns up when open, as in Settings and the
+   Apps strip, and follows aria-expanded so it cannot disagree with it. */
 .drawer__label.drawer__date-label {
   box-sizing: border-box;
   height: 40px;
@@ -304,17 +305,19 @@
   align-items: center;
   gap: 4px;
 }
-.drawer__date-toggle .drawer__apps-card-chevron {
+.drawer__date-chevron {
   flex: none;
   color: var(--muted);
+  transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1);
 }
+.drawer__date-toggle[aria-expanded="true"] .drawer__date-chevron { transform: rotate(180deg); }
 .drawer__date-toggle:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 @media (hover: hover) and (pointer: fine) {
   .drawer__date-toggle:hover,
-  .drawer__date-toggle:hover .drawer__apps-card-chevron { color: var(--text); }
+  .drawer__date-toggle:hover .drawer__date-chevron { color: var(--text); }
 }
 
 .drawer__label .drawer__label-count {
@@ -1058,7 +1061,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--accent);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* "The agent will resume itself when a durable condition is met." Waiting is
@@ -1093,6 +1098,10 @@
   margin-right: 2px;
   color: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+/* Light: the marker amber (--m-dot-warning, index.css), dark enough for a
+   6px diamond on a normal and a selected row, without the brown of the
+   darkened warning *text* role. */
+[data-theme="light"] .drawer__owner-input-dot { color: var(--m-dot-warning); }
 
 /* "The latest background run FINISHED while you were elsewhere" — a
    different row state from the streaming dot above, and it has to stay
@@ -1110,8 +1119,10 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
+  color: var(--m-dot-green, var(--green));
   background: transparent;
-  border: 1.5px solid var(--green);
+  border: 1.5px solid currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* A genuine terminal failure stays visible until its chat is opened. It is a
@@ -1126,7 +1137,9 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--danger);
+  color: var(--m-dot-danger, var(--danger));
+  background: currentColor;
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* An execution needing recovery is not a failed Goal or a saved question. */
@@ -1151,6 +1164,7 @@
   .drawer-close-shield { animation: none; }
   .drawer__item-action-menu { animation: none; }
   .drawer__item { transition: none; }
+  .drawer__date-chevron { transition: none; }
 }
 
 /* ── Settings warning dot ──────────────────────────── */
@@ -1163,13 +1177,12 @@
   flex-shrink: 0;
   width: 8px;
   height: 8px;
-  margin-left: 6px;
+  margin-left: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  /* Faint outer ring so the dot reads as deliberate UI rather than
-     a stray pixel — uses accent-dim which is already tuned for
-     accent halos elsewhere (composer focus, --pwa-btn--install). */
-  box-shadow: 0 0 0 2px var(--accent-dim);
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The shared status-dot ring (--m-dot-ring in index.css). */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), transparent);
 }
 
 /* ── Recents / Archived tabs ──────────────────────── */
@@ -1256,8 +1269,11 @@
   height: 7px;
   border-radius: 50%;
 }
-.drawer__apps-card-dot--building::after { background: var(--accent); }
-.drawer__apps-card-dot--new::after { border: 1.5px solid var(--green); }
+/* The status-dot ring fills the 13px badge, mixed into its --bg fill. */
+.drawer__apps-card-dot--building::after,
+.drawer__apps-card-dot--new::after { box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--bg)); }
+.drawer__apps-card-dot--building::after { color: var(--m-dot-accent, var(--accent)); background: currentColor; }
+.drawer__apps-card-dot--new::after { color: var(--m-dot-green, var(--green)); border: 1.5px solid currentColor; }
 .drawer__apps-card-dot--needs::after {
   width: 6.5px;
   height: 6.5px;
@@ -1265,6 +1281,7 @@
   transform: rotate(45deg);
   background: color-mix(in srgb, var(--warning) 60%, var(--text));
 }
+[data-theme="light"] .drawer__apps-card-dot--needs::after { background: var(--m-dot-warning); }
 
 .drawer__apps-card-rename {
   display: flex;

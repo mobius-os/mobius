@@ -1,4 +1,4 @@
-"""Scoped takeover may merge only the verified live target tip into a PR.
+"""Scoped takeover may merge only a commit already on the target branch into a PR.
 
 The merge is the in-grant way to bring a published branch up to date: no
 rebase, no force-push, no private or unrelated history. Commits it imports are
@@ -115,14 +115,53 @@ def test_merge_is_refused_without_a_verified_live_base(pr):
     validate(pr, None)
 
 
-def test_merge_of_anything_but_the_exact_live_tip_is_refused(pr):
+def test_merge_of_an_older_commit_already_on_the_target_is_accepted(pr):
   repo, _target, _snapshot, shas = pr
   git(repo, "checkout", "-q", "main")
   newer = commit(repo, "target moved again", {"README.md": "public v2\n"}, trailer=False)
   git(repo, "checkout", "-q", "topic")
-  merge(repo, shas["base"])  # an older public tip, not the live one
-  with pytest.raises(HTTPException, match="other merges are not accepted"):
-    validate(pr, newer)
+  head = merge(repo, shas["base"])  # an older public tip, not the live one
+  result = validate(pr, newer)
+  # The net result is checked against the commit it imported, so the newer
+  # target change it does not carry is not mistaken for an off-scope edit.
+  assert result["head_sha"] == head and result["merged_base_sha"] == shas["base"]
+  assert result["files"] == ["owned.py"]
+
+
+def _github_compare(monkeypatch, answers):
+  """GitHub's compare answers, keyed by "ancestor...tip"."""
+  def read(_gh, _cwd, endpoint):
+    for key, answer in answers.items():
+      if endpoint.endswith(f"/compare/{key}"):
+        return answer
+    pytest.fail(f"unexpected GitHub read {endpoint}")
+  monkeypatch.setattr(repairs, "_read", read)
+
+
+def _ahead(ancestor):
+  return {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": ancestor}}
+
+
+def test_a_fetched_tip_the_live_target_still_contains_proves_the_merge(pr, monkeypatch):
+  repo, _target, _snapshot, shas = pr
+  git(repo, "update-ref", repairs.TARGET_BASE_REF, shas["base"])
+  head = merge(repo, shas["base"])
+  live = "c" * 40  # the target advanced after the fetch; its tip is not in the checkout
+  _github_compare(monkeypatch, {f"{shas['base']}...{live}": _ahead(shas["base"])})
+  result = validate(pr, live)
+  assert result["head_sha"] == head and result["merged_base_sha"] == shas["base"]
+
+
+def test_a_fetched_tip_the_live_target_no_longer_contains_proves_nothing(pr, monkeypatch):
+  repo, _target, _snapshot, shas = pr
+  git(repo, "update-ref", repairs.TARGET_BASE_REF, shas["base"])
+  merge(repo, shas["base"])
+  live = "c" * 40
+  _github_compare(monkeypatch, {f"{shas['base']}...{live}": {
+    "status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": shas["root"]}}})
+  # Unproved, the imported commits count as authored work and fail its checks.
+  with pytest.raises(HTTPException):
+    validate(pr, live)
 
 
 def test_merge_of_an_unpublished_side_branch_is_refused(pr):
@@ -249,6 +288,54 @@ def test_push_revalidates_the_merge_against_the_same_verified_base_without_force
   assert repairs.push_repair(None, repo, None, target, validation).receipt["head_sha"] == head
   assert pushes == [("push", "--porcelain", "https://github.com/owner/fork.git",
                      f"{head}:refs/heads/topic")]
+
+
+def _recorded_push(monkeypatch, head, target, pushes, tip, compare):
+  monkeypatch.setattr(repairs, "_branch_head", lambda *a: head if pushes else target["head_sha"])
+  monkeypatch.setattr(repairs, "_target_base_head", lambda *a: tip)
+  _github_compare(monkeypatch, compare)
+  real_git = repairs._git
+  def record_push(path, *args, **kwargs):
+    if args[:1] == ("push",):
+      pushes.append(args)
+      return type("Result", (), {"returncode": 0})()
+    return real_git(path, *args, **kwargs)
+  monkeypatch.setattr(repairs, "_git", record_push)
+
+
+def test_push_proceeds_when_the_target_only_advanced_since_validation(pr, monkeypatch):
+  repo, target, snapshot, shas = pr
+  head = merge(repo, shas["base"])
+  validation = {**validate(pr, shas["base"]), "base_sha": shas["base"]}
+  pushes = []
+  advanced = "c" * 40
+  _recorded_push(monkeypatch, head, target, pushes, advanced,
+                 {f"{shas['base']}...{advanced}": _ahead(shas["base"])})
+  assert repairs.push_repair(None, repo, None, target, validation).receipt["head_sha"] == head
+  assert len(pushes) == 1
+
+
+def test_push_is_refused_when_the_target_was_rewritten_since_validation(pr, monkeypatch):
+  repo, target, snapshot, shas = pr
+  head = merge(repo, shas["base"])
+  validation = {**validate(pr, shas["base"]), "base_sha": shas["base"]}
+  pushes = []
+  rewritten = "c" * 40
+  _recorded_push(monkeypatch, head, target, pushes, rewritten, {f"{shas['base']}...{rewritten}": {
+    "status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": shas["root"]}}})
+  assert repairs.push_repair(None, repo, None, target, validation).state == "not_dispatched"
+  assert pushes == []
+
+
+def test_push_is_refused_when_the_pr_head_moved(pr, monkeypatch):
+  repo, target, snapshot, shas = pr
+  head = merge(repo, shas["base"])
+  validation = {**validate(pr, shas["base"]), "base_sha": shas["base"]}
+  pushes = []
+  _recorded_push(monkeypatch, head, target, pushes, shas["base"], {})
+  monkeypatch.setattr(repairs, "_branch_head", lambda *a: "d" * 40)
+  assert repairs.push_repair(None, repo, None, target, validation).state == "not_dispatched"
+  assert pushes == []
 
 
 def test_push_without_the_verified_base_refuses_a_merge_before_public_io(pr, monkeypatch):

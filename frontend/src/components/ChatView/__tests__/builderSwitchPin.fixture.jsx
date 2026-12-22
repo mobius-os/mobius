@@ -1,0 +1,108 @@
+// The real App over an in-page fake backend with two idle chats, for a send in
+// Builder followed by a switch back to Standard. `pin` is long enough to scroll;
+// `other` only makes Builder hold two tabs. A send is saved as the server saves
+// it and starts a turn whose reply streams on until `window.turn.end()`, in the
+// server's recorded order (ownerFakeServer.js). All content is invented.
+import { json, encode, eventStream, respond, shellRead, systemStream, replayTurnEnd } from './ownerFakeServer.js'
+
+const now = Date.now()
+const iso = offset => new Date(now - offset).toISOString()
+const chat = (id, title, offset) => ({
+  id, title, created_at: iso(offset + 3600000), updated_at: iso(offset),
+  running: false, has_messages: true, provider: 'claude', model: null, agent_settings_json: { model: 'test-model' },
+})
+const chats = [chat('pin', 'Garden plan', 60000), chat('other', 'Reading list', 120000)]
+const para = 'The beds along the south fence get the most sun, so the tomatoes and peppers go there, with basil between them and the herbs in pots by the steps. '
+const transcripts = { pin: [], other: [] }
+for (let i = 0; i < 8; i += 1) {
+  transcripts.pin.push({ role: 'user', id: `u${i}`, cid: `c${i}`, ts: (now - 3000000 + i * 60000), content: `Plan bed ${i + 1}, please.` })
+  transcripts.pin.push({ role: 'assistant', id: `a${i}`, ts: (now - 2990000 + i * 60000), run_ended_ts: (now - 2980000 + i * 60000), blocks: [{ type: 'text', content: para + para }] })
+}
+transcripts.other.push({ role: 'user', id: 'o-u0', cid: 'o-c0', ts: (now - 200000), content: 'Suggest three novels.' })
+transcripts.other.push({ role: 'assistant', id: 'o-a0', ts: (now - 190000), run_ended_ts: (now - 180000), blocks: [{ type: 'text', content: 'Here are three.' }] })
+
+let running = null
+let turns = 0
+let reply = ''
+const detail = id => {
+  const messages = transcripts[id]
+  const busy = running?.chatId === id
+  return {
+    ...chats.find(entry => entry.id === id), running: busy, messages, offset: 0, total: messages.length,
+    run_id: busy ? running.runId : null, run_status: busy ? 'running' : null, runtime_revision: 3 + turns * 2 + (busy ? 0 : 1),
+    active_assistant_message_id: busy ? running.runId : null, goal: null, handoff: null, pending_messages: [], pending_question_id: null,
+    waits: [], background_helpers: [], owner_requests: [], owner_block_run_id: null, owner_requests_version: 0,
+  }
+}
+const runtime = id => {
+  const { messages: _messages, offset: _offset, total: _total, ...rest } = detail(id)
+  return rest
+}
+
+const nativeFetch = window.fetch.bind(window)
+const system = systemStream()
+let live = null
+const runningStream = () => eventStream(controller => {
+  live = controller
+  controller.enqueue(encode({ type: 'stream_snapshot', items: [{ type: 'text', content: reply, text_item_id: 't1' }], assistant_message_id: running.runId }))
+  controller.enqueue(encode({ type: 'catch_up_done', ts: Date.now() }))
+})
+
+window.turn = {
+  get running() { return !!running },
+  end() {
+    const { chatId, runId } = running
+    const endedAt = Date.now()
+    live?.enqueue(encode({ type: 'text_final', content: reply, text_item_id: 't1', assistant_message_id: runId }))
+    const stream = live
+    live = null
+    return replayTurnEnd({
+      chatId, runId, endedAt, shows: false, show() {},
+      finish() {
+        transcripts[chatId].push({ role: 'assistant', id: runId, ts: endedAt, run_ended_ts: endedAt, blocks: [{ type: 'text', content: reply }] })
+        chats.find(entry => entry.id === chatId).updated_at = new Date().toISOString()
+        running = null
+      },
+      projection: () => ({ requests: [], hidden: false, block_run_id: runId, requests_version: turns }),
+      chat: event => stream?.enqueue(encode({ assistant_message_id: runId, ...event })),
+      system: system.send,
+      closeStream: () => stream?.close(),
+    })
+  },
+}
+
+window.fetch = async (input, options = {}) => {
+  const parsed = new URL(String(input?.url || input), location.href)
+  if (!parsed.pathname.startsWith('/api/')) return nativeFetch(input, options)
+  return respond(() => serve(parsed.pathname, options))
+}
+
+async function serve(path, options) {
+  const method = (options.method || 'GET').toUpperCase()
+  let match = path.match(/^\/api\/chats\/([^/]+)\/messages$/)
+  if (match && method === 'POST' && transcripts[match[1]]) {
+    const body = JSON.parse(options.body)
+    turns += 1
+    running = { chatId: match[1], runId: `run-${turns}` }
+    reply = `Reply ${turns}: the new bed goes by the gate. `
+    transcripts[match[1]].push({ role: 'user', id: `sent-${turns}`, cid: body.cid, ts: Date.now(), content: body.content })
+    return json({ status: 'started' }, 202)
+  }
+  if (path === '/api/events/system') return system.open()
+  if (path === '/api/chats') return json(chats.map(entry => ({ ...entry, running: running?.chatId === entry.id })))
+  match = path.match(/^\/api\/chats\/([^/]+)$/)
+  if (match) return transcripts[match[1]] ? json(detail(match[1])) : json({ detail: 'Not found' }, 404)
+  match = path.match(/^\/api\/chats\/([^/]+)\/runtime$/)
+  if (match && transcripts[match[1]]) return json(runtime(match[1]))
+  match = path.match(/^\/api\/chats\/([^/]+)\/stream$/)
+  if (match) return running?.chatId === match[1] ? runningStream() : new Response(null, { status: 204 })
+  return shellRead(path) || json({})
+}
+
+localStorage.setItem('token', 'fixture-token')
+
+const [{ default: App }, { createRoot }] = await Promise.all([
+  import('../../../App.jsx'),
+  import('react-dom/client'),
+])
+createRoot(document.getElementById('root')).render(<App />)

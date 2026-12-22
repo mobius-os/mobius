@@ -49,7 +49,15 @@ export function keepTypingFocus(event, win = globalThis.window) {
  * before the first question is asked. Returns the unsubscribe. */
 export function watchSoftKeyboard(win = globalThis.window) {
   if (typeof win?.addEventListener !== 'function') return () => {}
-  const note = () => { measure(win) }
+  // Android resizes even dvh while the keyboard animates. Publish the same
+  // per-width baseline for content that must not reflow during that resize.
+  // Non-touch windows should still respond normally to desktop resizing.
+  const style = win.navigator?.maxTouchPoints > 0 && win.document?.documentElement?.style
+  const note = () => {
+    const { width } = measure(win)
+    const baseline = keyboardFree.get(width)
+    if (style && baseline) style.setProperty('--keyboard-free-height', `${baseline}px`)
+  }
   note()
   win.addEventListener('resize', note, { passive: true })
   win.visualViewport?.addEventListener?.('resize', note, { passive: true })

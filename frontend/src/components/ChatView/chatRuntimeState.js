@@ -417,9 +417,10 @@ export function serverSnapshotBehindLocal(serverMsgs, localMsgs) {
 export function jumpToLatestShown({
   awayFromTail = false,
   questionNudgeShown = false,
+  blockNudgeShown = false,
   resumeNudgeShown = false,
 } = {}) {
-  return !!awayFromTail && !questionNudgeShown && !resumeNudgeShown
+  return !!awayFromTail && !questionNudgeShown && !blockNudgeShown && !resumeNudgeShown
 }
 
 export function canFastForwardQueue(pendingMessages, turnActive) {

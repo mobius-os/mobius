@@ -15,7 +15,7 @@ export default function RecentsDateHeading({ label, collapsed, onToggle }) {
         <span className="drawer__date-toggle-text">
           {label}
           <ChevronDown
-            className={`drawer__apps-card-chevron${collapsed ? '' : ' drawer__apps-card-chevron--open'}`}
+            className="drawer__date-chevron"
             width={14}
             height={14}
             aria-hidden="true"

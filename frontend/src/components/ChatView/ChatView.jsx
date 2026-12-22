@@ -1810,6 +1810,10 @@ export default function ChatView({
         pendingQueue.hydrateFromTranscript(
           data.pending_messages || [], data.messages || [], data.pending_revision,
         )
+      } else {
+        // The transcript was merged above, so every owner row it proves
+        // committed must leave the queue/steer surfaces in this same commit.
+        pendingQueue.completeFromTranscript(data.messages || [])
       }
       const runtime = {
         running: !!data.running,
@@ -1842,6 +1846,7 @@ export default function ChatView({
     commitMessages,
     hasUnloadedNewerRef,
     pendingQueue.hydrateFromTranscript,
+    pendingQueue.completeFromTranscript,
     embedded,
     queryClient,
     reconcileFailedSendOutbox,
@@ -2953,6 +2958,20 @@ export default function ChatView({
       ? activationLatestCacheState
       : activationCacheEntryState
     remapAnchorMatch(activationAnchorMatch)
+    // The entry gate below opens on this cache, so the view must show this
+    // cache. A fresh mount was seeded from it; a retained copy returning from
+    // hidden (Standard after a Builder switch) still holds its own older rows,
+    // and restoring against them dropped a just-sent message's saved place
+    // onto the old tail. Same list: no render.
+    if (activationShownCacheState !== 'missing' && Array.isArray(activationCache?.messages)) {
+      applyMessagesToView(
+        activationCache.messages,
+        Number.isInteger(activationCache.offset) ? activationCache.offset : 0,
+      )
+      // Whether newer rows are unloaded belongs to the same window: restore
+      // reads it (no latest-turn reservation while detached).
+      setHasUnloadedNewer(hasUnloadedNewerMessages(activationCache))
+    }
     chatIdStaleRef.current = false
     setLoadError(false)
     setLoading(activationShownCacheState === 'missing')
@@ -7188,7 +7207,7 @@ export default function ChatView({
   ]).filter(([, asked]) => asked.length).map(([at, asked]) => {
     const root = assistantReplyRoot(displayedMessages[at])
     const rowKey = `${kind}:${root || messageKey(displayedMessages[at], offset + at)}`
-    return [at, <AsideTrace key={rowKey} rowKey={rowKey} asked={asked} />]
+    return [at, <AsideTrace key={rowKey} chatId={chatId} rowKey={rowKey} asked={asked} />]
   }))
   const ownerTraceRows = ownerTraceRowsOf('owner-trace', after => !after)
   const ownerTraceAfterRows = ownerTraceRowsOf('owner-trace-after', after => after)
@@ -7215,6 +7234,7 @@ export default function ChatView({
     // scrolls into an ordinary anchor.
     awayFromTail: awayFromLatest && !following && !pinning,
     questionNudgeShown: questionNudgeShown || ownerRequestNudgeShown,
+    blockNudgeShown,
     resumeNudgeShown,
   })
   const offscreenControlsVisible = questionNudgeShown
@@ -7595,6 +7615,21 @@ export default function ChatView({
                 <div className="chat__offscreen-nudges">
                   {/* Touches use the keyboard-safe path; mouse and keyboard retain
                       the native click path. */}
+                  {/* When newer messages are not loaded, the jump still has
+                      a distinct destination. Keep it above the local cue. */}
+                  {jumpToLatestVisible && (
+                    <button
+                      type="button"
+                      className="chat__jump-latest"
+                      aria-label="Jump to the latest message"
+                      title="Jump to latest"
+                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
+                        activateOnTouchEnd: true,
+                      })}
+                    >
+                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
+                    </button>
+                  )}
                   {questionNudgeShown && (
                     <button
                       type="button"
@@ -7655,19 +7690,6 @@ export default function ChatView({
                           : pendingResumeBlock?.pause?.kind === 'provider_refusal'
                             ? 'Model declined — choose how to continue'
                             : 'Turn paused — tap to resume'}
-                    </button>
-                  )}
-                  {jumpToLatestVisible && (
-                    <button
-                      type="button"
-                      className="chat__jump-latest"
-                      aria-label="Jump to the latest message"
-                      title="Jump to latest"
-                      {...composerAdjacentActionProps(followLatestIncludingUnloaded, {
-                        activateOnTouchEnd: true,
-                      })}
-                    >
-                      <ArrowDown size={18} strokeWidth={2.25} aria-hidden="true" />
                     </button>
                   )}
                 </div>

@@ -6,7 +6,6 @@ import { useQueryClient } from '@tanstack/react-query'
 import { EmptyMessage } from '@openai/apps-sdk-ui/components/EmptyMessage'
 import {
   Archive,
-  ChevronDown,
   Clock,
   Pause,
   Pin,

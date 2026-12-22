@@ -47,6 +47,7 @@ const projection = () => ({ requests: open, hidden: false, block_run_id: blockRu
 // (`?carried=1`) starts the turn; otherwise it opens with the turn that the
 // owner's message started already running.
 const idle = params.get('idle') === '1'
+if (idle) chats[0].agent_settings_json = { model: 'test-model' }
 if (!idle) messages.push({ role: 'user', id: 'u-run', cid: 'c-run', ts: now - 120000, content: 'Now write the summary section.' })
 let running = !idle
 chats[0].running = running
@@ -115,6 +116,11 @@ window.fetch = async (input, options = {}) => {
 }
 
 async function serve(path, options) {
+  if (path === `/api/chats/${CHAT}/messages` && options.method === 'POST') {
+    running = true
+    chats[0].running = true
+    return json({}, 202)
+  }
   if (path === `/api/chats/${CHAT}/input-requests/answers` && (options.method || '').toUpperCase() === 'POST') {
     // The owner answers on the block: the answer's hidden row, and its turn.
     const body = JSON.parse(options.body)
