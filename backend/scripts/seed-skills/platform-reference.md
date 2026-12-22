@@ -61,6 +61,29 @@ Then start Möbius and free space. While storage is critical, Möbius defers
 every new turn; use **Continue anyway** on a chat paused for storage to let
 its agent run and free the space.
 
+If Möbius still will not start, or no agent can run, free more from the shell.
+See what is large:
+
+```bash
+du -xh --max-depth=2 /data | sort -h | tail -20
+```
+
+These hold only temporary files, and Möbius recreates them. Delete them while
+no chat or project build is running:
+
+```bash
+rm -rf /data/agent-scratch/*                # chats' temporary files
+rm -rf /data/agent-browser-profiles/chat-*  # chats' browser copies
+rm -rf /data/run/project-build-cache/*      # downloaded again by the next build
+```
+
+A chat paused in the middle of work loses its temporary files. Other browser
+profiles may hold a sign-in, so keep them. Never delete `/data/db`,
+`/data/cli-auth`, `/data/.vault`, `/data/.secret-key`, `/data/apps`,
+`/data/shared`, `/data/chats` or `/data/platform`. Folders such as
+`/data/contrib`, `/data/worktrees` and `/data/projects` can hold work that
+exists nowhere else, so leave them for an agent or the owner to check.
+
 ## Host-owned container replacement
 
 A container recreation is not an ordinary server restart. Use the Settings
