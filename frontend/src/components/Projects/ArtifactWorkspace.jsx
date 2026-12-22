@@ -123,7 +123,7 @@ export default function ArtifactWorkspace({ projectId, project, onOpenApp, artif
   const building = busy || isBuilding(artifact)
   const pdf = viewable && preview === 'pdf'
   const actions = []
-  if (pdf) {
+  if (pdf && pdfView.shown) {
     actions.push(...pdfZoomActions(pdfView).map(action => ({ ...action, inMenu: true })))
     actions.push({ id: 'download', label: 'Download', Icon: Download, disabled: !pdfView.pages, onClick: () => saveBlobAs(new Blob([pdfBytesRef.current], { type: 'application/pdf' }), entryPath.split('/').pop() || `${name}.pdf`) })
   }

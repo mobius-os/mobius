@@ -97,6 +97,49 @@ test('the ••• menu takes the keyboard: first row, arrows, and Escape back 
   await page.context().close()
 })
 
+test('the menu keeps the keyboard when zooming reaches its limit, either way', { skip }, async () => {
+  const { page, button } = await open({ show: 'pdf', width: 390 })
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
+  const focused = () => page.evaluate(() => document.activeElement.textContent.trim())
+  await button('More actions').press('Enter')
+  const reach = async (row, next) => {
+    for (let i = 0; i < 20 && await focused() === row; i++) await page.keyboard.press('Enter')
+    assert.equal(await focused(), next)
+    assert.ok(await page.getByRole('menuitem', { name: row }).isDisabled())
+  }
+  await reach('Zoom in', 'Zoom out')
+  await reach('Zoom out', 'Zoom in')
+  await page.keyboard.press('ArrowDown')
+  assert.equal(await focused(), 'Fit page')
+  await page.context().close()
+})
+
+test('a PDF’s controls go with it when its rebuilt output cannot be read, and come back with it', { skip }, async () => {
+  const { page, button } = await open({ show: 'pdf', width: 900 })
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
+  await page.evaluate(() => { window.lostOutput = true })
+  await button('Rebuild').click()
+  await page.getByText('Couldn’t load the document').waitFor()
+  for (const label of ['Next PDF page', 'Zoom in', 'Fit page', 'Download']) assert.equal(await button(label).count(), 0, label)
+  await page.evaluate(() => { window.lostOutput = false })
+  await button('Rebuild').click()
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
+  assert.ok(await button('Download').isEnabled())
+  await page.context().close()
+})
+
+test('a project’s PDF file has its page buttons in Preview, not over its Changes', { skip }, async () => {
+  const { page, button } = await open({ show: 'file', width: 390 })
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
+  await button('Next PDF page').click()
+  await page.waitForSelector('[aria-label="Page 2 of 2"]')
+  await button('Changes').click()
+  await button('Next PDF page').waitFor({ state: 'detached' })
+  await button('Preview').click()
+  await page.waitForSelector('[aria-label="Page 1 of 2"]')
+  await page.context().close()
+})
+
 test('a PDF’s pages turn in full screen, under the same one bar', { skip }, async () => {
   const { page } = await open({ show: 'pdf', width: 900 })
   await page.waitForSelector('[aria-label="Page 1 of 2"]')

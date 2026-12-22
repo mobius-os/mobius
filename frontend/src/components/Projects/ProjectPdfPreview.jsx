@@ -16,15 +16,17 @@ export function projectPdfScale(natural, width, height, fit, zoom) {
 
 // How a PDF is being read: its page, and how large it is drawn. The bar above
 // the document holds the controls (PdfPages, PdfZoom, pdfZoomActions), so the
-// view belongs to whoever draws both.
+// view belongs to whoever draws both. `pages` is null while no document is on
+// screen, so no control outlives the document it is for, and 0 while one loads.
 export function usePdfView(defaultFit = 'width') {
   const [page, setPage] = useState(1)
-  const [pages, setPages] = useState(0)
+  const [pages, setPages] = useState(null)
   const [size, setSize] = useState({ fit: defaultFit, zoom: 1 })
-  return { page, setPage, pages, setPages, ...size, setSize }
+  return { page, setPage, pages, setPages, shown: pages !== null, ...size, setSize }
 }
 
-export function PdfPages({ view: { page, setPage, pages } }) {
+export function PdfPages({ view: { page, setPage, pages, shown } }) {
+  if (!shown) return null
   return (
     <div className="project-toolbar__group">
       <ToolbarButton label="Previous PDF page" Icon={ChevronLeft} disabled={page <= 1} onClick={() => setPage(page - 1)} />
@@ -36,7 +38,8 @@ export function PdfPages({ view: { page, setPage, pages } }) {
 
 // Zoom and fit, as the bar's actions: buttons in PdfZoom, and on a narrow bar
 // rows of its ••• menu.
-export function pdfZoomActions({ fit, zoom, setSize }) {
+export function pdfZoomActions({ fit, zoom, setSize, shown }) {
+  if (!shown) return []
   const step = by => () => setSize(size => ({ ...size, zoom: Math.min(3, Math.max(0.5, Math.round((size.zoom + by) * 100) / 100)) }))
   const fitTo = value => ({ checked: fit === value && zoom === 1, onClick: () => setSize({ fit: value, zoom: 1 }) })
   return [
@@ -48,6 +51,7 @@ export function pdfZoomActions({ fit, zoom, setSize }) {
 }
 
 export function PdfZoom({ view }) {
+  if (!view.shown) return null
   const [zoomIn, zoomOut, ...fits] = pdfZoomActions(view)
   const percent = Math.round(view.zoom * 100)
   return (
@@ -96,11 +100,14 @@ export default function ProjectPdfPreview({ data, title, defaultFit = 'width', v
       setDocument(nextDocument)
       setPageCount(nextDocument.numPages)
     }).catch(cause => {
-      if (active) setError(cause?.message || 'The PDF could not be rendered.')
+      if (!active) return
+      setError(cause?.message || 'The PDF could not be rendered.')
+      setPageCount(null)
     })
 
     return () => {
       active = false
+      setPageCount(null)
       void loadingTask?.destroy?.()
       void loadedDocument?.destroy?.()
     }

@@ -22,12 +22,12 @@ test('fit page respects both viewport dimensions; fit width caps upscaling befor
 
 test('a built PDF’s zoom and Download are in its bar and in the ••• menu of a narrow one; a page alone has no bar', () => {
   assert.doesNotMatch(renderToStaticMarkup(React.createElement(ProjectPdfPreview, { title: 'Paper' })), /project-toolbar|button/)
-  const view = { fit: 'page', zoom: 1, setSize() {} }
+  const view = { shown: true, fit: 'page', zoom: 1, setSize() {} }
   assert.deepEqual(pdfZoomActions(view).map(action => [action.label, action.checked]), [['Zoom in', undefined], ['Zoom out', undefined], ['Fit page', true], ['Fit width', false]])
   assert.match(renderToStaticMarkup(React.createElement(PdfZoom, { view })), /aria-label="Fit page"[^>]*aria-pressed="true"/)
   // Zooming keeps its bounds, and choosing a fit resets the zoom.
   const sizes = []
-  const at = zoom => pdfZoomActions({ fit: 'page', zoom, setSize: next => sizes.push(typeof next === 'function' ? next({ fit: 'page', zoom }) : next) })
+  const at = zoom => pdfZoomActions({ shown: true, fit: 'page', zoom, setSize: next => sizes.push(typeof next === 'function' ? next({ fit: 'page', zoom }) : next) })
   at(3)[0].onClick(); at(0.5)[1].onClick(); at(2)[3].onClick()
   assert.deepEqual(sizes, [{ fit: 'page', zoom: 3 }, { fit: 'page', zoom: 0.5 }, { fit: 'width', zoom: 1 }])
 })
