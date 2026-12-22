@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from app import models
+from app import models, push
 
 
 def _project(client, auth, name="Garden"):
@@ -69,18 +69,24 @@ def test_a_guest_never_waits_for_the_owners_push_to_be_delivered(client, auth, d
     sent.append(payload["title"])
     return True
 
+  submit, deliveries = push._LATER_SENDS.submit, []
+
+  def submitted(*args):
+    deliveries.append(submit(*args))
+    return deliveries[-1]
+
+  monkeypatch.setattr(push._LATER_SENDS, "submit", submitted)
   monkeypatch.setattr("app.push.send_push", stalled)
   project = _project(client, auth)
   try:
     # Both answer while nothing has been delivered.
     _id, sam = _join(client, auth, project, "Sam")
     assert client.post(f"/api/projects/{project}/member-access/leave", headers=sam).status_code == 204
-    assert sent == [] and len(_notices(db)) == 2
+    assert sent == [] and len(_notices(db)) == len(deliveries) == 2
   finally:
     release.set()
-  from app import push
-  for _ in range(2):
-    push._LATER_SENDS.submit(lambda: None).result(timeout=30)
+  for delivery in deliveries:
+    delivery.result(timeout=30)
   assert sorted(sent) == ["Someone joined “Garden” by link as “Sam”", "“Sam” left “Garden”"]
 
 
