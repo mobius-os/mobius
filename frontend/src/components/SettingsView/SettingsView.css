@@ -76,11 +76,12 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-/* 44px touch target around the 36px visual toggle. */
+/* 44px touch target around the 36px visual toggle, measured from inside its
+   1px border: 34px plus 5px on each side. */
 .settings__appearance-toggle::before {
   content: '';
   position: absolute;
-  inset: -4px;
+  inset: -5px;
 }
 
 .settings__appearance-toggle:focus-visible {

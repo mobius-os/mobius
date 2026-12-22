@@ -52,11 +52,12 @@ test('the slimmer theme toggle keeps a 44 px touch target around its 36 px box',
   const box = css.match(/\.settings__appearance-toggle\s*\{([^}]*)\}/)[1]
   assert.match(box, /position:\s*relative;/)
   assert.match(box, /height:\s*36px;/)
-  // 36 px plus 4 px on each side is the 44 px minimum touch target.
+  assert.match(box, /border:\s*1px solid/)
+  // The inset starts inside the border: 34 px plus 5 px on each side is 44 px.
   const target = css.match(/\.settings__appearance-toggle::before\s*\{([^}]*)\}/)?.[1] || ''
   assert.match(target, /content:\s*'';/)
   assert.match(target, /position:\s*absolute;/)
-  assert.match(target, /inset:\s*-4px;/)
+  assert.match(target, /inset:\s*-5px;/)
 })
 
 test('provider priority copy is short and does not override the last-picked new-chat model', () => {
