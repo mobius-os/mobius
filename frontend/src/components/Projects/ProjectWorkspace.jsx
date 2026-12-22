@@ -719,6 +719,7 @@ export default function ProjectWorkspace({
                   linkedApp={linkedApp}
                   onOpenApp={onOpenApp}
                   canBuild={canEdit}
+                  compact={compact}
                   onOpen={artifactId => openTab(`artifact:${artifactId}`)}
                   onEditSource={path => { openTab(`file:${path}`); setRequestedFile({ path, key: Date.now() }) }}
                 />
