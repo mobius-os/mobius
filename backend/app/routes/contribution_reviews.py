@@ -1930,8 +1930,6 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
-      if sheet["whole"]:
-        normalized["whole"] = True
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)

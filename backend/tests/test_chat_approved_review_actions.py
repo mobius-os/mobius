@@ -114,7 +114,7 @@ def test_repair_push_card_pins_the_exact_commit_and_pushes_it_once(proposed):
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   # The Contribute card's own facts; the commit is pinned, not read out.
-  assert card["context"] == "A change\n+3\u00a0\u22120" and "whole" not in card
+  assert card["context"] == "A change\n+3\u00a0\u22120" and not requests.shown_whole(card)
   assert card["github_identity"] == routes.repair_identity(row, attempt)
   assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
   answer(db, approval_id)
@@ -254,7 +254,7 @@ def test_scope_card_records_the_owners_answer(removed):
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   assert card["context"] == (f"A change\nTest files added: {', '.join(sorted(EXTRA))}\n"
                              "Why: The independent review needs these exact test changes.")
-  assert card["whole"] is True
+  assert requests.shown_whole(card)
   answer(db, approval_id)
   amendment = apply(db, principal, approval_id, intent)["amendment"]
   assert amendment["approval"] == {"source": "chat", "chat_id": row.chat_id, "approval_id": approval_id}

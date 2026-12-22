@@ -64,7 +64,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       await press(mobile, link)
       assert.deepEqual(await ticked(page), [])
       // An option in its own words is said before it is ticked.
-      assert.match(await rows(page).last().innerText(), /Approving means: Close #99/)
+      assert.match(await rows(page).last().innerText(), /Approving means: Close #99. With a comment linking its replacement/)
 
       await press(mobile, head.getByRole('button', { name: 'Select all' }))
       assert.equal((await ticked(page)).length, 18)
@@ -118,6 +118,19 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
   })
 }
 
+/** Scroll to the very bottom, as a reader does, so the chat follows its end. */
+async function followTheEnd(page) {
+  await page.locator('.chat__scroll:visible').evaluate(async scroller => {
+    for (const deltaY of [-200, 5000]) {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true }))
+      scroller.scrollTop += deltaY
+      await new Promise(done => setTimeout(done, 300))
+    }
+  })
+  await settled(page)
+  assert.equal(await page.locator('.chat__scroll:visible').getAttribute('data-scroll-mode'), 'FOLLOW_BOTTOM')
+}
+
 /** Open and close a row's Details twice, and the places its top was in any frame. */
 async function topsThroughDetails(page, mobile, row) {
   await row.evaluate(node => {
@@ -138,15 +151,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
   test(`opening and closing Details never moves the row (${device})`, { skip }, async () => {
     await withPage({ viewport, mobile }, async page => {
       // At the very bottom of the chat, which otherwise follows its end.
-      await page.locator('.chat__scroll:visible').evaluate(async scroller => {
-        for (const deltaY of [-200, 5000]) {
-          scroller.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true }))
-          scroller.scrollTop += deltaY
-          await new Promise(done => setTimeout(done, 300))
-        }
-      })
-      await settled(page)
-      assert.equal(await page.locator('.chat__scroll:visible').getAttribute('data-scroll-mode'), 'FOLLOW_BOTTOM')
+      await followTheEnd(page)
       const last = await topsThroughDetails(page, mobile, rows(page).nth(17))
       assert.equal(last.length, 1, `the last row stayed at one place at the bottom: ${last}`)
       // A short context, then a long one, mid-chat.
@@ -174,3 +179,20 @@ test('an approval that sends a note shows all of it on its row, before and after
     assert.equal(await cut(page.locator('.owner-requests--record:visible [data-request-id="r-ask"]')), false)
   })
 })
+
+for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]) {
+  test(`approving after reading Details at the chat's end follows the reply again (${device})`, { skip }, async () => {
+    await withPage({ viewport, mobile }, async page => {
+      await followTheEnd(page)
+      const mode = () => page.locator('.chat__scroll:visible').getAttribute('data-scroll-mode')
+      await press(mobile, rows(page).nth(17).locator('.owner-requests__check-details'))
+      await settled(page)
+      assert.equal(await mode(), 'ANCHOR_AT')
+      await press(mobile, rows(page).nth(17).locator('.qcard__opt-label').first())
+      await press(mobile, page.locator('.owner-requests:visible .qcard__submit'))
+      await page.waitForSelector('.owner-requests--record', { timeout: 10000 })
+      await settled(page)
+      assert.equal(await mode(), 'FOLLOW_BOTTOM')
+    })
+  })
+}

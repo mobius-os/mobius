@@ -99,11 +99,10 @@ const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANG
 /** Whether the entry's answer, as it would be sent now, is its approval. */
 export const isApproved = entry => standingPicks(entry).includes(approvingOption(entry.request)?.id)
 
-/** Whether Select all ticks the entry: open and not answered otherwise. A
- * decline (one given to an older wording too) or a reply the owner already
- * gave is theirs to change. */
-export const canTick = entry => isEditable(entry.state) && !isApproved(entry) && !hasReply(entry)
-  && !(entry.answer?.selected || []).some(id => id !== approvingOption(entry.request)?.id)
+/** Whether Select all ticks the entry: open and not answered yet. A pick (one
+ * made for an older wording too, which may have meant no) or a reply the owner
+ * already gave is theirs to change. */
+export const canTick = entry => isEditable(entry.state) && !entry.answer?.selected?.length && !hasReply(entry)
 
 const hasReply = entry => Boolean(String(entry.answer?.text || '').trim()) || Boolean(entry.files?.length)
 

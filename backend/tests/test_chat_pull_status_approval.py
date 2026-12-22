@@ -37,7 +37,7 @@ def status_harness(monkeypatch, client, chat, db):
   async def describe(ask, name, *, chat_approval=False):
     body = ask.body
     return {"headline": f"{name} {body.repo}#{body.number}", "facts": [],
-            "verb": name, "tone": "caution", "context": f"What {name} shows", "whole": False,
+            "verb": name, "tone": "caution", "context": f"What {name} shows",
             "identity": {"actor_id": 42, "pr_id": "PR_test", "repo": body.repo}}
 
   async def effect(_gh, _cwd, name, body, authorize, pr_job, *, expected_identity=None):
@@ -298,6 +298,13 @@ def test_merge_card_merges_the_exact_version_once_through_the_owner_merge_path(c
 NOTE = "@alice please approve this exact version."
 
 
+def test_a_card_asked_in_the_older_long_wording_still_shows_what_it_sends():
+  asked = {"platform_status": "b", "context": f"Pull request: {NAME}#1: A\nAsking: alice\nNote, exactly as posted: {NOTE}\nGitHub account: owner"}
+  assert requests.shown_whole(asked)
+  assert not requests.shown_whole({**asked, "context": f"Pull request: {NAME}#1: A\nVersion: abc\nGitHub account: owner"})
+  assert not requests.shown_whole({"context": asked["context"]}), "an agent's own words are never the platform's"
+
+
 @pytest.mark.parametrize("action, payload, prompt, own", [
   ("close", {}, "Close pull request: {pr}", []),
   ("draft", {}, None, []),
@@ -322,7 +329,7 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
   card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
 
   assert card["context"].split("\n") == ["Trim silence", "+40\u00a0\u221215", *own]
-  assert card.get("whole", False) is bool(own)
+  assert requests.shown_whole(card) is bool(own)
   if prompt:
     assert card["prompt"] == prompt.format(pr=f"{NAME}#{NUMBER}")
 

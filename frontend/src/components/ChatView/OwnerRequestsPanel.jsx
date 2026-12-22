@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, use
 import { ArrowUpRight, ChevronDown, Paperclip } from '@openai/apps-sdk-ui/components/Icon'
 import { api, jsonOrThrow } from '../../api/client.js'
 import { getOnlineSnapshot } from '../../lib/connectivityStore.js'
-import { StandardMarkdown } from './markdown/BlockRenderer.jsx'
+import { InlineMarkdown, StandardMarkdown } from './markdown/BlockRenderer.jsx'
 import { CustomAnswerArea } from './QuestionCard.jsx'
 import FileChips from './FileChips.jsx'
 import useFileUpload from './useFileUpload.js'
@@ -611,9 +611,9 @@ function checklistHead({ checklist, disabled, onTick }) {
   )
 }
 
-// "Approve …" says itself; any other wording is what the tick chooses, and is
-// shown before the owner ticks it.
-const PLAIN_YES = /^(approve|yes)\b/i
+// A bare yes says itself; any other wording is what the tick chooses, and is
+// shown, with its explanation, before the owner ticks it.
+const PLAIN_YES = /^(approve|yes)( this exact action)?$/i
 
 /**
  * One approval as a checklist row: a tick that chooses its approving option,
@@ -627,7 +627,9 @@ function checklistEntry(props) {
   const open = details.isOpen(entry.id)
   const detailsId = `${textId}-details`
   const on = isApproved(entry)
-  const yes = shownOptionLabel(approvingOption(request).label).label
+  const option = approvingOption(request)
+  const yes = shownOptionLabel(option.label).label
+  const means = [PLAIN_YES.test(yes) ? '' : yes, option.description].filter(Boolean).join('. ')
   return (
     <>
       <div id={textId}>
@@ -645,7 +647,7 @@ function checklistEntry(props) {
         })}
       </div>
       <div className="owner-requests__check-body">
-        {!PLAIN_YES.test(yes) && <div className="owner-requests__context">Approving means: {yes}</div>}
+        {means && <div className="owner-requests__context">Approving means: <InlineMarkdown text={means} /></div>}
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
         {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
         <div className="owner-requests__check-foot">
@@ -684,7 +686,8 @@ function requestLinks(request, onInternalNav) {
 }
 
 // `nested`: the open details of a checklist row, which already shows the
-// prompt, the context and the links.
+// prompt, the context and the links. The row's prompt is a control's label, so
+// a link written in it is reachable only here.
 function answerEntry({
   entry, textId, selectionRef, dispatch, onSubmitShortcut, canSubmit, onInternalNav, nested = false,
   chatId, locked, attachControl, pickerClosed, onPasteFiles, onRemoveFile, withFiles,
@@ -710,7 +713,7 @@ function answerEntry({
   return (
     <>
       {!nested && entryHead(entry)}
-      {!nested && <div className="qcard__text" id={textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
+      {(!nested || request.prompt?.includes('://')) && <div className="qcard__text" id={nested ? undefined : textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
       {!nested && requestLinks(request, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,

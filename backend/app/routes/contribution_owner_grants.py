@@ -144,14 +144,14 @@ def _chat_card(sheet: dict, identity: dict, title, size: str = "", own: list[dic
   """A chat approval's sheet: `context` is what the owner reads there, `identity` what the approval pins.
 
   The card says what Contribute's own card says, the pull request's title and
-  lines changed, then only what this action itself sends or allows (`own`);
-  with any of those the card is `whole`, never cut short on the checklist.
+  lines changed, then only what this action itself sends or allows (`own`,
+  which owner_input_requests.shown_whole keeps from being cut short).
   The version, branch and account are pinned and checked, not read out.
   """
   if not identity.get("actor_id"):
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
   lines = [title, size, *(f"{fact['label']}: {fact['value']}" for fact in own)]
-  return {**sheet, "identity": identity, "whole": bool(own), "context": "\n".join(line for line in lines if line)}
+  return {**sheet, "identity": identity, "context": "\n".join(line for line in lines if line)}
 
 
 def _size(added, removed) -> str:

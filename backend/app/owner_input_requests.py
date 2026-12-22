@@ -222,6 +222,17 @@ def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
   return list(links.values())
 
 
+# What a GitHub approval says it will send or allow, in the platform's own
+# labels (routes/contribution_owner_grants), whenever it was asked.
+_SENDS_RE = re.compile(r"^(Asking|Note, exactly as posted|Test files added): ", re.MULTILINE)
+
+
+def shown_whole(spec: dict[str, Any]) -> bool:
+  """Whether the owner must see all of a request's context before a tick: a
+  GitHub approval that sends or allows something of its own."""
+  return bool(spec.get("platform_status") and _SENDS_RE.search(spec.get("context") or ""))
+
+
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
   saved_options = _options(raw.get("options") or [], minimum=0, maximum=MAX_OPTIONS)
   multiple = raw.get("multiple", False)
@@ -1004,7 +1015,8 @@ def open_snapshot(db: Session, chat_id: str) -> dict[str, Any]:
 
 # ---- What was settled since the agent's last turn ----------------------------
 
-# One Submit can settle every open request, so all of them are reported.
+# One Submit can settle every open request, so `list` reports all of them. A
+# turn carries as many as SETTLED_CONTEXT_CHARS holds and says when it cut any.
 SETTLED_SHOWN = MAX_OPEN_REQUESTS
 
 
@@ -1604,7 +1616,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   return {**entry, "prompt": spec["prompt"],
           **({"context": spec["context"]} if spec.get("context") else {}),
           **({"links": links} if links else {}),
-          **({"whole": True} if spec.get("whole") else {}),
+          **({"whole": True} if shown_whole(spec) else {}),
           "options": [dict(option) for option in field.get("options", [])],
           **({"multiple": True} if field.get("multiple") else {}),
           **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}

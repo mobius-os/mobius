@@ -114,7 +114,8 @@ are gone: a call gets the generic unavailable-tool reply and saves nothing.
 
 **What was settled** since the chat's last completed run (at most as many as
 can be open, since one Submit can settle them all) is
-reported at the next turn start, in `list` and after compaction: key, kind,
+reported in `list`, and at the next turn start and after compaction as many of
+the latest as fit there: key, kind,
 status, who settled it, and the answer, outcome, an approval's `option_chosen`
 (true only for an explicit option of the answered revision) or the reason. The
 rows, not the model's memory, are the source of truth.
