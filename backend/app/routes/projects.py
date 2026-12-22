@@ -1959,7 +1959,7 @@ def create_project_invite(
   db: Session = Depends(get_db),
 ):
   project = _live_project(db, project_id)
-  return _issue_project_invite(db, project, body.invitee_name)
+  return _issue_project_invite(db, project, body.invitee_name, kind="link")
 
 
 # Everyone in a shared project is one kind of member, the owner's equal in
@@ -1973,6 +1973,7 @@ MEMBER_ROLE = "maintainer"
 
 def _issue_project_invite(
   db: Session, project: models.Project, invitee_name: str | None,
+  *, kind: Literal["link", "handle"],
 ) -> dict[str, Any]:
   """Create and commit one single-use invitation; return it with its join URL.
 
@@ -1992,7 +1993,7 @@ def _issue_project_invite(
   now = now_naive_utc()
   invite = models.ProjectInvite(
     id=str(uuid.uuid4()), project_id=project.id,
-    token_hash=_invite_hash(secret), invitee_name=invitee_name,
+    token_hash=_invite_hash(secret), kind=kind, invitee_name=invitee_name,
     role=MEMBER_ROLE, created_at=now, expires_at=now + _INVITE_TTL,
   )
   db.add(invite)
