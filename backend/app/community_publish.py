@@ -419,7 +419,8 @@ LISTING_ITEMS = (
   ("hero", "Banner image"),
 )
 _OPTIONAL_LISTING_ITEMS = {"hero"}
-# Shown only while the owner may not post an app that takes payments.
+# Shown only while the owner may not post an app that takes payments, or while
+# that could not be checked.
 _PAYMENTS_ITEM = ("payments", "Payments")
 # Every way a manifest can ask to handle credits; the Store Host refuses the
 # same ones (mobius.you `PAYMENT_PERMISSIONS` in community_registry.py).
@@ -940,7 +941,8 @@ def store_listing_review(
   ``listed`` says the Store already lists this app, so the License item
   also accepts the other free licenses it may keep (see
   ``keeps_a_listed_license``). ``payments_refusal`` is why the Store will not
-  list this app with the payments in it (see ``takes_payments``).
+  list this app with the payments in it, or that this could not be checked
+  (see ``takes_payments``).
   """
   by_path = {
     str(item.get("path") or ""): item
@@ -1069,12 +1071,9 @@ def keeps_a_listed_license(files: list[dict[str, str]]) -> bool:
   return store_licenses.declared_license(manifest) in store_licenses.LISTED_FREE_SPDX
 
 
-def public_store_listing(
-  files: list[dict[str, str]], *, listed: bool = False,
-  payments_refusal: CommunityPublicationError | None = None,
-) -> dict:
+def public_store_listing(files: list[dict[str, str]], *, listed: bool = False) -> dict:
   """Return the publishable listing, or raise its first unmet requirement."""
-  review = store_listing_review(files, listed=listed, payments_refusal=payments_refusal)
+  review = store_listing_review(files, listed=listed)
   if review["listing"] is None:
     first = next(item for item in review["checklist"] if not item["done"])
     raise CommunityPublicationError(first["message"], first["code"])

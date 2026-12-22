@@ -374,8 +374,9 @@ async def _payments_refusal(
   """Why the Store will not list this app with payments in it, or None.
 
   Asked before the source goes to GitHub, because the Host refuses such a
-  listing only once the source is already public. Raises when there is no
-  answer: an app with payments then waits rather than becoming public.
+  listing only once the source is already public. No answer is a refusal of
+  its own (``payments_unchecked``): an app with payments then waits rather
+  than becoming public on a guess.
   """
   if not takes_payments(files):
     return None
@@ -387,13 +388,11 @@ async def _payments_refusal(
   if allowed is True:
     return None
   if allowed is not False:
-    raise HTTPException(503, {
-      "code": "payments_unchecked",
-      "message": (
-        "Möbius couldn't check whether you can be paid, which an app with payments "
-        "needs. Nothing was made public. Try again in a few minutes."
-      ),
-    })
+    return CommunityPublicationError(
+      "Möbius couldn't check whether you can be paid, which an app with payments "
+      "needs, so this version isn't public. Try again in a few minutes.",
+      "payments_unchecked", 503,
+    )
   return CommunityPublicationError(
     str(answer.get("message") or "Your apps can't take payments yet.")[:400],
     str(answer.get("code") or "payouts_required")[:128],
@@ -668,10 +667,7 @@ async def publish_local_app_to_github(
     async with fs_locks.source_dir_lock(str(app.source_dir)):
       accepted_commit, files = await settled.run_settled(build_public_snapshot, app)
     listed = await _listed_in_store(app, files)
-    payments_refusal = await _payments_refusal(files)
-    await asyncio.to_thread(
-      public_store_listing, files, listed=listed, payments_refusal=payments_refusal,
-    )
+    await asyncio.to_thread(public_store_listing, files, listed=listed)
   except CommunityPublicationError as exc:
     raise HTTPException(
       exc.status_code, {"code": exc.code, "message": exc.detail},
@@ -793,9 +789,19 @@ async def _publish_local_source(
   accepted_commit: str,
   files: list[dict[str, str]],
 ) -> tuple[str, str]:
-  """Publish one accepted source tree, or reuse its managed GitHub commit."""
+  """Publish one accepted source tree, or reuse its managed GitHub commit.
+
+  The caller holds the app's publication lock, and whether its creator can be
+  paid is asked here, last: an answer from before waiting for that lock may no
+  longer hold, and nothing takes the source back once it is public.
+  """
   async with github_app_source.github_api_client(token) as github:
     user, _ = await github_app_source.github_json(github, "GET", "/user")
+    refusal = await _payments_refusal(files)
+    if refusal is not None:
+      raise HTTPException(
+        refusal.status_code, {"code": refusal.code, "message": refusal.detail},
+      )
     pushed = await github_app_source.push_accepted_source(
       github,
       user=user,
@@ -843,10 +849,13 @@ async def preview_local_app_publication(
       # Without the Store's answer, the License item says what a new
       # listing needs; publishing asks again.
       listed = False
-    try:
-      payments_refusal = await _payments_refusal(files)
-    except HTTPException:
-      payments_refusal = None  # As above: publishing asks again.
+    payments_refusal = await _payments_refusal(files)
+    if payments_refusal is not None:
+      # Source that is already public only waits for the Store, which gives
+      # its own answer when the owner retries the listing.
+      journal = read_publication_journal(_local_app_id(app))
+      if journal is not None and journal.accepted_commit == accepted_commit:
+        payments_refusal = None
     # The review is pure work on the bytes already read (decoding images,
     # scanning for metadata), so it holds no lock.
     review = await asyncio.to_thread(
