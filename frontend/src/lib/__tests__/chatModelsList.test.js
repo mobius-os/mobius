@@ -59,3 +59,18 @@ test('a provider with no models says so instead of rendering an empty card', () 
   const html = render({ registry: { claude: [] } })
   assert.match(html, /No chat models are available right now\./)
 })
+
+test('Gemini paid-only models carry a neutral Paid badge associated with their switch', () => {
+  const geminiRegistry = {
+    gemini: [
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+      { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+    ],
+  }
+  const html = render({ registry: geminiRegistry, provider: 'gemini' })
+  assert.match(html, /id="chat-model-gemini-gemini-4-neon-paid"[^>]*>Paid</)
+  assert.match(html, /id="chat-model-gemini-gemini-4-neon"[^>]*aria-describedby="chat-model-gemini-gemini-4-neon-paid"/)
+  assert.doesNotMatch(html, /chat-model-gemini-gemini-3-8-flash-paid|Needs billing/)
+  const claudeHtml = render({ registry, provider: 'claude' })
+  assert.doesNotMatch(claudeHtml, />Paid</)
+})
