@@ -95,7 +95,8 @@ export default function useNotificationCenter(queryClient) {
       if (!rootRef.current?.contains(event.target)) setOpen(false)
     }
     const onKeyDown = (event) => {
-      if (event.key !== 'Escape') return
+      // A dialog over the tray (recovering a project may ask) took this one.
+      if (event.key !== 'Escape' || event.defaultPrevented) return
       setOpen(false)
       bellRef.current?.focus()
     }

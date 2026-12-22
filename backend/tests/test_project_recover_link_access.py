@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from urllib.parse import urlsplit
 
 from app import models
+from app.routes.projects import _issue_project_invite
 
 
 def _project(client, auth, name="Shared"):
@@ -83,3 +85,84 @@ def test_recovering_with_them_keeps_link_access(client, auth):
   assert client.get(f"/api/projects/{project}/collaboration", headers=sam).status_code == 200
   assert _join(client, unused, "Kim").status_code == 200
 
+
+
+def _chat(client, db, project, headers, *, shared=False):
+  chat = client.post(f"/api/projects/{project}/guest-chats", headers=headers)
+  assert chat.status_code == 201, chat.text
+  chat_id = chat.json()
+  chat_id = chat_id if isinstance(chat_id, str) else chat_id["id"]
+  db.get(models.Chat, chat_id).has_messages = True
+  db.commit()
+  if shared:
+    answer = client.patch(f"/api/projects/{project}/guest-chats/{chat_id}", headers=headers, json={"shared": True})
+    assert answer.status_code == 200, answer.text
+  return chat_id
+
+
+def _delete(client, auth, project):
+  """Delete the project; returns what its Undo sends to recover it."""
+  deleted = client.delete(f"/api/projects/{project}", headers=auth)
+  assert deleted.status_code == 204
+  return {"notification_id": deleted.headers["X-Recovery-Notification-Id"]}
+
+
+def test_recovering_without_them_leaves_their_private_chats_deleted(client, auth, db):
+  project = _project(client, auth)
+  sam_id, sam = _member(client, auth, project, "Sam")
+  private, shared = _chat(client, db, project, sam), _chat(client, db, project, sam, shared=True)
+  undo = _delete(client, auth, project)
+
+  # Asked twice: the second is the retry of an answer that was lost.
+  for _ in range(2):
+    recovered = client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth, json=undo)
+    assert recovered.status_code == 200, recovered.text
+    db.expire_all()
+    assert db.get(models.Chat, private).deleted_at is not None
+    assert db.get(models.Chat, shared).deleted_at is None
+    assert db.get(models.ProjectMember, sam_id).revoked_at is not None
+
+
+def test_an_invitation_sent_to_a_handle_is_not_link_access(client, auth, db):
+  project = _project(client, auth)
+  row = db.get(models.Project, project)
+  sent = _issue_project_invite(db, row, "@ana", kind="handle")["id"]
+  # Sent before invitations kept their kind.
+  earlier = _issue_project_invite(db, row, "@bob", kind="handle")["id"]
+  db.get(models.ProjectInvite, earlier).kind = None
+  db.commit()
+  _delete(client, auth, project)
+  # Nothing came by link, so there is nothing to ask.
+  assert client.post(f"/api/projects/{project}/recover", headers=auth).status_code == 200
+
+  # A link stays a link, whatever its label says.
+  link = client.post(f"/api/projects/{project}/invites", headers=auth, json={"invitee_name": "@kim"}).json()["id"]
+  db.get(models.ProjectInvite, link).invitee_name = "@kim"
+  db.commit()
+  _delete(client, auth, project)
+  asked = client.post(f"/api/projects/{project}/recover", headers=auth)
+  assert asked.status_code == 409
+  assert (asked.json()["detail"]["link_members"], asked.json()["detail"]["open_links"]) == (0, 1)
+  assert client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth).status_code == 200
+  db.expire_all()
+  assert [db.get(models.ProjectInvite, each).revoked_at is None for each in (sent, earlier, link)] == [True, True, False]
+
+
+def test_a_second_tab_answering_otherwise_is_told_what_was_applied(client, auth, db):
+  project = _project(client, auth)
+  _sam_id, sam = _member(client, auth, project, "Sam")
+  undo = _delete(client, auth, project)
+  kept = client.post(f"/api/projects/{project}/recover?link_access=keep", headers=auth, json=undo)
+  assert kept.status_code == 200, kept.text
+
+  other = client.post(f"/api/projects/{project}/recover?link_access=end", headers=auth, json=undo)
+  assert other.status_code == 409, other.text
+  assert other.json()["detail"] == {
+    "code": "link_access_settled", "link_access": "keep",
+    "message": "Already restored, with the people who joined by link.",
+  }
+  assert client.get(f"/api/projects/{project}/collaboration", headers=sam).status_code == 200
+  # The same answer again is a retry, and gets the same receipt.
+  again = client.post(f"/api/projects/{project}/recover?link_access=keep", headers=auth, json=undo)
+  assert again.status_code == 200
+  assert datetime.fromisoformat(again.json()["completed_at"]) == datetime.fromisoformat(kept.json()["completed_at"])

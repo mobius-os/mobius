@@ -41,7 +41,12 @@ export default function ConfirmDialog({ title, message, details, confirmLabel = 
   const detailsScroll = useKeyboardScrollStop()
   useDialogFocus({ containerRef: cardRef, initialFocusRef: cancelRef, onClose: () => onAnswer(undefined) })
   return (
-    <div className="confirm-dialog__overlay" onPointerDown={event => { if (event.target === event.currentTarget) onAnswer(undefined) }}>
+    // A press here is the question's alone: what opened it (the notification
+    // tray, say) must not take it as a press outside itself and close.
+    <div className="confirm-dialog__overlay" onPointerDown={event => {
+      event.stopPropagation()
+      if (event.target === event.currentTarget) onAnswer(undefined)
+    }}>
       <div ref={cardRef} className={`confirm-dialog${details ? ' confirm-dialog--details' : ''}`} role="alertdialog" aria-modal="true"
         aria-labelledby={titleId} aria-describedby={message ? messageId : undefined} tabIndex={-1}>
         {/* The question scrolls inside a card no taller than the screen, so a
