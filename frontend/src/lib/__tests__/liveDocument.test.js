@@ -85,7 +85,7 @@ function manualTimers() {
 }
 
 // An editor without a view: the same state transitions a browser's would make.
-function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now, tokens = {} } = {}) {
+function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTimers(), events = [], now, tokens = {}, page = { text: opened } } = {}) {
   let state = EditorState.create({ doc: opened })
   const peers = []
   const host = {
@@ -95,7 +95,7 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
     replace: (text, extension) => { state = EditorState.create({ doc: text, extensions: [extension] }) },
   }
   const doc = openLiveDocument({
-    url: 'ws://x/api/projects/p/document', token: () => 'secret', path: 'n.txt', host, opened,
+    url: 'ws://x/api/projects/p/document', token: () => 'secret', path: 'n.txt', host, opened: () => page.text,
     onUp: text => events.push(['up', text]),
     onPending: (pending, base) => events.push(['pending', pending, base]),
     onEnd: handoff => events.push(['end', handoff]),
@@ -107,6 +107,11 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
   return {
     doc, events, timers, peers,
     text: () => state.doc.toString(),
+    // The page's text changed: set in the editor, as CodeEditor does.
+    set(text) {
+      state = state.update({ changes: { from: 0, to: state.doc.length, insert: text } }).state
+      doc.changed({ transactions: [] })
+    },
     // Typing: a local transaction (the caret after it), then the editor's update notice.
     type(from, insert, to = from) {
       state = state.update({ changes: { from, to, insert }, selection: { anchor: from + insert.length } }).state
@@ -162,6 +167,21 @@ test('typing before the session answered is kept, combined with its text', () =>
   server.flush()
   assert.equal(a.text(), 'Xone\ntwo\nTHREE\n')
   assert.equal(server.text.toString(), 'Xone\ntwo\nTHREE\n')
+})
+
+test('text the page took in before the session came up is not typing: the session loses nothing by it', () => {
+  // The page showed a line the session has and the file does not yet; then it
+  // read the file again.
+  const { server, FakeSocket } = fakeServer('one\ntwo\nshared\n')
+  const page = { text: 'one\ntwo\nshared\n' }
+  const a = editor(server, FakeSocket, { opened: page.text, page })
+  page.text = 'one\ntwo\n'
+  a.set(page.text)
+  assert.equal(a.doc.pending(), false)
+  a.type(0, 'X')
+  server.flush()
+  assert.equal(server.text.toString(), 'Xone\ntwo\nshared\n')
+  assert.equal(a.text(), 'Xone\ntwo\nshared\n')
 })
 
 test('unconfirmed typing is reported with the text it was made on, again when that changes', () => {
@@ -588,7 +608,7 @@ test('a co-editing editor follows the session to exact lines and keeps them', ()
       state = EditorState.create({ doc, extensions: [extension, ...(exactLines(next) ? [EditorState.lineSeparator.of('\n')] : [])] })
     },
   }
-  openLiveDocument({ url: 'ws://x/api/projects/p/document', token: () => 't', path: 'n.txt', host, opened: 'one\ntwo\n',
+  openLiveDocument({ url: 'ws://x/api/projects/p/document', token: () => 't', path: 'n.txt', host, opened: () => 'one\ntwo\n',
     WebSocketImpl: FakeSocket, setTimer: () => null, clearTimer: () => {} })
   return new Promise(resolve => queueMicrotask(() => {
     socket.onmessage({ data: JSON.stringify({ type: 'doc', version: 0, text, line_break: 'mixed' }) })

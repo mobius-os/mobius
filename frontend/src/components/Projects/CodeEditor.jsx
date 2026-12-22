@@ -67,7 +67,7 @@ export default function CodeEditor({ value, onChange, onSave, ext, label, spellC
           token: options.token,
           renewToken: options.renewToken,
           path: options.path,
-          opened: toEditorText(options.opened ?? start.value, lineBreak),
+          opened: () => toEditorText((callbacks.current.live ?? options).opened ?? start.value, editorRef.current?.lineBreak() ?? lineBreak),
           host: editorRef.current.liveHost,
           onUp: text => { liveUpRef.current = true; callbacks.current.live?.onUp?.(fileText(text)) },
           onPending: (pending, base) => callbacks.current.live?.onPending?.(pending, base === null ? null : fileText(base)),
