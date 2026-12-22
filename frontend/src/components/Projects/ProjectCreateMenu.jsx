@@ -116,7 +116,9 @@ export default function ProjectCreateMenu({
     shownScreenRef.current = open ? screen : null
     if (!open || !left || left === screen) return
     const opener = cardRef.current.querySelector(`[data-opens="${left}"]`)
-    ;(opener || firstItemRef.current || cardRef.current).focus({ preventScroll: true })
+    const target = opener || firstItemRef.current || cardRef.current
+    target.focus({ preventScroll: true })
+    target.scrollIntoView({ block: 'nearest' })
   }, [open, screen])
 
   // A typed @handle, normalised, or null with the reason shown when it isn't one.
@@ -289,7 +291,8 @@ export default function ProjectCreateMenu({
     onImportFiles && { id: 'computer', Icon: Upload, label: 'From your computer', detail: 'A folder or a .zip file.', choose: () => { setView('computer'); setPicked(null); setProjectName('') } },
     onImportSource && { id: 'sources', Icon: Folder, label: 'Existing work', detail: 'An app, website or document already in Möbius.', choose: openSources },
   ].filter(Boolean)
-  const backToImports = <button ref={view === 'sources' ? firstItemRef : null} type="button" className="project-create-menu__back" onClick={() => { setView('import'); setError(''); setPicked(null) }}><ArrowLeft width={16} height={16} /> Back</button>
+  // An import under way keeps its screen: its progress and its answer belong there.
+  const backToImports = <button ref={view === 'sources' ? firstItemRef : null} type="button" className="project-create-menu__back" disabled={busyKey != null} onClick={() => { setView('import'); setError(''); setPicked(null) }}><ArrowLeft width={16} height={16} /> Back</button>
 
   const createView = summary ? (
     <div className="project-new__summary" role="status">

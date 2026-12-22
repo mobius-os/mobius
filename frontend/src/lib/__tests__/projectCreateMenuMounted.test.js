@@ -7,8 +7,8 @@ import { mountedFixture } from './mountedFixture.mjs'
 
 const { skip, open: openPage } = await mountedFixture('projectCreateMenu.fixture.jsx')
 
-async function open() {
-  const page = await openPage({}, { viewport: { width: 390, height: 800 } })
+async function open({ height = 800 } = {}) {
+  const page = await openPage({}, { viewport: { width: 390, height } })
   await page.getByRole('button', { name: 'Create project' }).click()
   await page.getByRole('dialog', { name: 'New project' }).waitFor()
   return {
@@ -36,6 +36,33 @@ test('each screen takes focus, and Back returns to the choice that opened it', {
   assert.equal(await focused(), 'Start from GitHub or files…')
   await page.keyboard.press('Escape')
   assert.equal(await focused(), 'Create project')
+})
+
+test('Back brings what it focuses into view', { skip }, async () => {
+  const { page, focused } = await open({ height: 440 })
+  await page.getByRole('switch', { name: /Invite collaborators/ }).click()
+  await page.getByRole('button', { name: 'Start from GitHub or files…' }).click()
+  await page.getByRole('button', { name: 'New project', exact: true }).press('Enter')
+  assert.equal(await focused(), 'Start from GitHub or files…')
+  assert.ok(await page.evaluate(() => {
+    const box = document.activeElement.getBoundingClientRect(), body = document.querySelector('.project-new__body').getBoundingClientRect()
+    return box.top >= body.top && box.bottom <= body.bottom
+  }))
+})
+
+test('an import under way keeps its own screen until it is answered', { skip }, async () => {
+  const { page, focused } = await open()
+  await page.getByRole('button', { name: 'Start from GitHub or files…' }).click()
+  await page.getByRole('button', { name: 'From GitHub' }).click()
+  await page.getByLabel('Repository').fill('garden/beds')
+  await page.getByRole('button', { name: 'Import repository' }).click()
+  const back = page.getByRole('button', { name: 'Back', exact: true })
+  assert.ok(await back.isDisabled())
+  await page.evaluate(() => window.refuseImport())
+  await page.getByText('GitHub refused.').waitFor()
+  await page.getByRole('dialog', { name: 'Import from GitHub' }).waitFor()
+  await back.press('Enter')
+  assert.equal(await focused(), 'From GitHub')
 })
 
 test('the created project’s summary takes focus, with its Close and Copy link next', { skip }, async () => {
