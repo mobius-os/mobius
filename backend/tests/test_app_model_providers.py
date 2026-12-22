@@ -466,6 +466,8 @@ def isolated_registry(monkeypatch):
   for name in ("PROVIDERS", "DEFAULT_MODELS", "DEFAULT_BACKGROUND_MODELS"):
     monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
   monkeypatch.setattr(providers, "_app_provider_ids", set())
+  monkeypatch.setattr(providers, "_active_choices", {})
+  monkeypatch.setattr(providers, "_saved_choices", {})
 
 
 def test_a_chosen_model_never_evicts_another_apps_declared_provider(isolated_registry):
@@ -626,6 +628,103 @@ def test_every_committed_change_to_the_choice_tells_open_pickers_at_once(
     db.commit()
     providers.sync_app_model_providers(data_dir, force=True)
     providers.invalidate_model_cache()
+
+
+def test_a_first_pick_saved_before_any_model_read_tells_open_pickers(
+  client, auth, db, tmp_path, picker_events,
+):
+  """Installing refreshes the app list, not the picker, so the save can be the
+  load that first registers the provider."""
+  app = _install(db, tmp_path, _chosen_manifest())
+  provider_id, data_dir = f"app-{app.id}", get_settings().data_dir
+  try:
+    assert provider_id not in providers.PROVIDERS
+    saved = client.put(
+      f"/api/storage/apps/{app.id}/chosen-models.json", headers=auth,
+      json={"models": [{"id": "picked", "label": "Picked"}]},
+    )
+    assert saved.status_code == 204, saved.text
+    assert providers.DEFAULT_MODELS[provider_id] == "picked"
+    assert picker_events == [{"type": "model_providers_changed"}]
+  finally:
+    (Path(data_dir) / "apps" / str(app.id) / "chosen-models.json").unlink(missing_ok=True)
+    app.deleted_at = datetime.now(UTC)
+    db.commit()
+    providers.sync_app_model_providers(data_dir, force=True)
+    providers.invalidate_model_cache()
+
+
+@pytest.mark.parametrize("first_saved", [0, 1])
+def test_a_later_pick_never_displaces_one_in_use_even_after_a_restart(
+  client, auth, db, tmp_path, monkeypatch, first_saved,
+):
+  data_dir = get_settings().data_dir
+  apps = []
+  for name in ("one", "two"):
+    manifest = _chosen_manifest()
+    manifest["model_provider"].update(
+      models=[{"id": f"{name}-base", "label": name}], default_model=f"{name}-base",
+    )
+    app = models.App(
+      name=name, slug=name, description="", source_dir=str(tmp_path / name),
+      capability_contract=contract_from_manifest(manifest),
+    )
+    db.add(app)
+    db.commit()
+    apps.append(app)
+  holder, later = apps[first_saved], apps[1 - first_saved]
+
+  def save(app, *ids):
+    response = client.put(
+      f"/api/storage/apps/{app.id}/chosen-models.json", headers=auth,
+      json={"models": [{"id": i, "label": i} for i in ids]},
+    )
+    assert response.status_code == 204, response.text
+
+  def offered(app):
+    return providers.known_model_ids(f"app-{app.id}")
+
+  def restart():
+    for app in apps:
+      providers.PROVIDERS.pop(f"app-{app.id}", None)
+    monkeypatch.setattr(providers, "_active_choices", None)
+    monkeypatch.setattr(providers, "_saved_choices", None)
+    providers.sync_app_model_providers(data_dir, force=True)
+
+  try:
+    save(holder, "shared", "holder-only")
+    save(later, "later-only", "shared")
+    for reload in (lambda: None, lambda: providers.sync_app_model_providers(data_dir, force=True), restart):
+      reload()
+      assert offered(holder) == ["shared", "holder-only"]
+      assert providers.DEFAULT_MODELS[f"app-{holder.id}"] == "shared"
+      assert offered(later) == [f"{later.name}-base"]
+
+    # Editing the list in use keeps it; dropping the id frees it for the other.
+    save(holder, "holder-new", "shared")
+    assert offered(holder) == ["holder-new", "shared"]
+    save(holder, "holder-new")
+    assert offered(holder) == ["holder-new"]
+    assert offered(later) == ["later-only", "shared"]
+    restart()
+    assert offered(later) == ["later-only", "shared"]
+  finally:
+    for app in apps:
+      (Path(data_dir) / "apps" / str(app.id) / "chosen-models.json").unlink(missing_ok=True)
+      app.deleted_at = datetime.now(UTC)
+    db.commit()
+    providers.sync_app_model_providers(data_dir, force=True)
+    providers.invalidate_model_cache()
+
+
+def test_an_unreadable_record_of_picks_in_use_does_not_stop_the_registry(
+  monkeypatch, tmp_path, isolated_registry,
+):
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  for broken in ("{not json", "[]", '{"install-1": 7}'):
+    (tmp_path / ".active-model-choices.json").write_text(broken)
+    monkeypatch.setattr(providers, "_active_choices", None)
+    assert _apply_choices((987001, ["first-a"], ["picked"])) == {987001: ["picked"]}
 
 
 def test_switching_a_connection_names_the_provider_whose_allowance_changes(

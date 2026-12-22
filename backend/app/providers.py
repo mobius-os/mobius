@@ -1954,6 +1954,7 @@ def sync_app_model_providers(data_dir: str, *, force: bool = False) -> None:
   if force or not _app_providers_fresh():
     load = next(_app_provider_load_numbers)
     _apply_app_model_load(load, _read_app_model_declarations())
+    _save_active_choices()
 
 
 async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> None:
@@ -1968,6 +1969,9 @@ async def refresh_app_model_providers(data_dir: str, *, force: bool = False) -> 
       load = next(_app_provider_load_numbers)
       declarations = await asyncio.to_thread(_read_app_model_declarations)  # unsettled: read-only (app declarations)
       _apply_app_model_load(load, declarations)
+      if _active_choices != _saved_choices:
+        from app.settled import run_settled
+        await run_settled(_save_active_choices)
 
 
 class AppModelDeclaration(NamedTuple):
@@ -2033,6 +2037,56 @@ def _usable_app_model_declarations(db) -> list[AppModelDeclaration]:
     )
     for app, declaration, scope in _usable_app_model_rows(db)
   ]
+
+
+# The model ids each chosen list in use holds, by installation: a later pick
+# may not take one while the list still names it. Saved, because after a restart
+# the files alone cannot tell which of two conflicting picks was in use.
+# None until the first load after a start reads the record.
+_active_choices: dict[str, frozenset[str]] | None = None
+_saved_choices: dict[str, frozenset[str]] | None = None
+_active_choices_lock = threading.Lock()
+# Orders the writes without making a registry load wait for the disk.
+_save_choices_lock = threading.Lock()
+
+
+def _active_choices_path() -> Path:
+  from app.config import get_settings
+  return Path(get_settings().data_dir) / ".active-model-choices.json"
+
+
+def _known_active_choices() -> dict[str, frozenset[str]]:
+  global _active_choices, _saved_choices
+  with _active_choices_lock:
+    if _active_choices is None:
+      try:
+        record = json.loads(_active_choices_path().read_bytes())
+        saved = {install: frozenset(ids) for install, ids in record.items()}
+      except FileNotFoundError:
+        saved = {}
+      except (OSError, ValueError, AttributeError, TypeError) as exc:
+        # App order settles any conflict, as it does when neither is in use.
+        _model_registry_log.warning("active model choices unreadable: %s", exc)
+        saved = {}
+      _active_choices = _saved_choices = saved
+    return _active_choices
+
+
+def _save_active_choices() -> None:
+  """Write the record after a load that changed it; a failed write is retried
+  by the next load."""
+  global _saved_choices
+  with _save_choices_lock:
+    active = _active_choices
+    if active == _saved_choices:
+      return
+    try:
+      atomic_write(_active_choices_path(), json.dumps(
+        {install: sorted(ids) for install, ids in sorted(active.items())},
+      ))
+      _saved_choices = active
+    except OSError as exc:
+      _model_registry_log.warning("active model choices not saved: %s", exc)
 
 
 def _with_chosen_models(entries: list[AppModelDeclaration]) -> list[AppModelDeclaration]:
@@ -2201,34 +2255,47 @@ def _admit_app_models(
     claimed_models.update(model_ids)
     accepted.append(entry)
   # A chosen list claims ids only after every reviewed declaration has, and
-  # never one another app added at runtime, so a pick takes neither another
-  # app's provider nor a model its chats use; a list holding an id claimed
-  # elsewhere is set aside whole and leaves its app's declared list in place.
-  admitted: list[tuple[AppModelDeclaration, dict | None]] = []
-  for entry in accepted:
-    chosen = entry.chosen
-    if chosen:
-      ids = {row["id"] for row in chosen["models"]}
-      fresh = ids - {row["id"] for row in entry.declaration["models"]}
-      if fresh & (claimed_models | entry.reserved_elsewhere):
-        _model_registry_log.warning("app model provider app-%s: a chosen model id collides", entry.app_id)
-        chosen = None
-      else:
-        claimed_models |= ids
-    admitted.append((entry, chosen))
-  return admitted, claimed_models
+  # never one another app added at runtime or still holds through a list in
+  # use, so a pick takes neither another app's provider nor a model its chats
+  # use; a list holding an id claimed elsewhere is set aside whole and leaves
+  # its app's declared list in place. Lists in use go first; app order decides
+  # only between lists that are not.
+  active = _known_active_choices()
+  picks = {
+    entry.install_id: {row["id"] for row in entry.chosen["models"]}
+    for entry in accepted if entry.chosen
+  }
+  held = {install: active.get(install, frozenset()) & ids for install, ids in picks.items()}
+  admitted: dict[str, dict] = {}
+  for entry in sorted(
+    (entry for entry in accepted if entry.chosen), key=lambda entry: not held[entry.install_id],
+  ):
+    ids = picks[entry.install_id]
+    del held[entry.install_id]
+    taken = claimed_models.union(entry.reserved_elsewhere, *held.values())
+    if (ids - {row["id"] for row in entry.declaration["models"]}) & taken:
+      _model_registry_log.warning("app model provider app-%s: a chosen model id collides", entry.app_id)
+      continue
+    claimed_models |= ids
+    admitted[entry.install_id] = entry.chosen
+  return [(entry, admitted.get(entry.install_id)) for entry in accepted], claimed_models
 
 
 def _apply_app_model_declarations(
   declarations: list[AppModelDeclaration] | None,
 ) -> None:
   """Apply one completed load; a failed read keeps the current registry."""
-  global _app_provider_sync_at
+  global _app_provider_sync_at, _active_choices
   if declarations is None:
     _app_provider_sync_at = 0.0
     return
   next_ids: set[str] = set()
   admitted, claimed_models = _admit_app_models(declarations)
+  with _active_choices_lock:
+    _active_choices = {
+      entry.install_id: frozenset(row["id"] for row in chosen["models"])
+      for entry, chosen in admitted if chosen
+    }
   choice_changed = False
   # Runtime rows claim ids last: one app's added model never evicts another
   # app's declared or chosen one, and a colliding row is skipped alone rather
@@ -2245,7 +2312,8 @@ def _apply_app_model_declarations(
       added.append(row)
     next_ids.add(provider_id)
     current = PROVIDERS.get(provider_id)
-    choice_changed |= isinstance(current, AppModelProvider) and current.chosen_models != chosen
+    # A provider this load is the first to register offered no chosen list yet.
+    choice_changed |= chosen != (current.chosen_models if isinstance(current, AppModelProvider) else None)
     if (not isinstance(current, AppModelProvider) or current.accepted_declaration != declaration
         or current.chosen_models != chosen
         or current.runtime_models != added or current.consent_scope != entry.consent_scope):

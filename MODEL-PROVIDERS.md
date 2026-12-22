@@ -118,8 +118,12 @@ first chosen model. A missing, oversized (over 64 KiB), invalid or empty file
 leaves the manifest list in place, and so does a list holding an id another
 provider claims; the log says why. Chosen lists claim ids only after every
 app's declared models have, and never one another app stored as an added row
-(below), so a pick takes neither another provider nor a model its chats use.
-A list that is set aside claims none of its ids. Rows the app itself adds at
+(below) or offers through a chosen list already in use, so a pick takes neither
+another provider nor a model its chats use. Which lists are in use is saved
+(`.active-model-choices.json` in the data directory) and survives a restart; app
+order decides only between lists that are not in use yet. A list that is set
+aside claims none of its ids, and one stops being in use when its app is
+uninstalled or loses its consent. Rows the app itself adds at
 runtime are served after its chosen list, and one whose id that list already
 offers is skipped.
 
