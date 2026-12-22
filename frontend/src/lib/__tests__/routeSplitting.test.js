@@ -186,6 +186,8 @@ const INLINE_SCRIPTS = [...INDEX_BODY.matchAll(/<script>([\s\S]*?)<\/script>/g)]
 const BOOT_SCRIPT = INLINE_SCRIPTS.find(source => source.includes('function checkBoot'))
 const ENTRY = 'https://mobius.test/assets/index.js'
 const PRELOAD = 'https://mobius.test/assets/client.js'
+const SHELL_PRELOAD = 'https://mobius.test/assets/Shell.js'
+const BOOT_ENTRY_SELECTOR = BOOT_SCRIPT.match(/document\.querySelectorAll\('([^']+)'\)/)[1]
 
 function fakeElement(tagName, props = {}) {
   return {
@@ -213,9 +215,15 @@ function bootPage() {
   const splash = fakeElement('DIV')
   const entryScript = fakeElement('SCRIPT', { type: 'module', src: ENTRY })
   const preloadLink = fakeElement('LINK', { href: PRELOAD })
+  // scripts/shell-preload.mjs adds these on a signed-in shell load.
+  const shellPreloadLink = fakeElement('LINK', { href: SHELL_PRELOAD, shellPreload: true })
   const document = {
     getElementById: id => (id === 'root' ? root : id === 'splash' && splash.isConnected ? splash : null),
-    querySelectorAll: () => [entryScript, preloadLink],
+    querySelectorAll: (selector) => {
+      assert.equal(selector, BOOT_ENTRY_SELECTOR)
+      const skipsShellPreload = selector.includes(':not([data-mobius-shell-preload])')
+      return [entryScript, preloadLink, shellPreloadLink].filter(el => !(skipsShellPreload && el.shellPreload))
+    },
     createElement: tag => fakeElement(tag.toUpperCase()),
     body: { appendChild: node => notices.push(node) },
   }
@@ -307,6 +315,17 @@ test('entry modules that arrived but mounted nothing surface the reload notice',
   page.advanceTo(8_000)
   assert.equal(page.failureShown, true)
   assert.equal(page.coverPresent, false, 'the notice must not sit under the launch cover')
+})
+
+test('the boot check counts the entry modules but not the preloaded Shell route', () => {
+  assert.match(BOOT_ENTRY_SELECTOR, /link\[rel="modulepreload"\]\[href\]:not\(\[data-mobius-shell-preload\]\)/)
+  // Shell's chunks are still downloading; the entry arrived and mounted
+  // nothing, which is a failure exactly as it was before the preload.
+  const page = bootPage()
+  page.finishDownload(ENTRY, 3_000)
+  page.finishDownload(PRELOAD, 3_000)
+  page.advanceTo(8_000)
+  assert.equal(page.failureShown, true)
 })
 
 test('modules that just finished downloading get a mount grace before counting as broken', () => {

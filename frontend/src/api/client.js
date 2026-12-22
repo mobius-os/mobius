@@ -1924,6 +1924,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mode }),
     }),
+    // Settings → Customization (backend theme_custom.py): accent and corners
+    // over any theme. `previewCustomization` saves nothing.
+    customization: () => apiFetch('/theme/customization'),
+    previewCustomization: (values) => apiFetch('/theme/customization/preview', {
+      method: 'POST',
+      body: JSON.stringify(values),
+    }),
+    saveCustomization: (values) => apiFetch('/theme/customization', {
+      method: 'PUT',
+      body: JSON.stringify(values),
+    }),
+    resetCustomization: () => apiFetch('/theme/customization', { method: 'DELETE' }),
   },
   notify: {
     send: (payload) => apiFetch('/notify', {
