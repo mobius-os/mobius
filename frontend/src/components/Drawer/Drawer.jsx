@@ -24,6 +24,7 @@ import {
   SettingsNavIcon,
 } from '../navigationIcons.js'
 import AppIcon from '../AppIcon.jsx'
+import ListRow from '../ui/ListRow.jsx'
 import DrawerAppsStrip from './DrawerAppsStrip.jsx'
 import ProjectIdentityIcon from '../Projects/ProjectIdentityIcon.jsx'
 import {
@@ -1878,11 +1879,27 @@ const DrawerRow = memo(function DrawerRow({
 
   return (
     <div className={`drawer__row${projectChip ? ' drawer__row--project-owned' : ''}${active ? ' drawer__row--active' : ''}`} ref={wrapRef}>
-      <button
+      <ListRow
         ref={itemButtonRef}
-        type="button"
-        className={`drawer__item ${active ? 'drawer__item--active' : ''}`}
-        aria-current={active ? 'page' : undefined}
+        active={active}
+        label={label}
+        labelClassName={badgeLabel ? 'drawer__item-text--unread' : ''}
+        leading={kind === 'app' && (
+          <AppIcon item={item} label={label} className="drawer__app-icon" />
+        )}
+        trailing={badgeLabel && (
+          // The app's own count (see appBadge.js).
+          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
+            {badgeLabel}
+          </span>
+        )}
+        // The status column trails the title at a fixed width, so every title
+        // starts at the same edge and markers line up in one column.
+        // aria-label on the marker exposes the state.
+        status={(
+          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
+            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
+        )}
         // One shared controller resolves a held row only after intent is clear:
         // staying still opens actions, vertical movement reorders a pin, and
         // outward movement places it in the workspace.
@@ -1906,25 +1923,7 @@ const DrawerRow = memo(function DrawerRow({
           suppressRowClickRef.current = false
           openMenuFromKey(event)
         }}
-      >
-        {kind === 'app' && (
-          <AppIcon item={item} label={label} className="drawer__app-icon" />
-        )}
-        <span className={`drawer__item-text${badgeLabel ? ' drawer__item-text--unread' : ''}`}>{label}</span>
-        {badgeLabel && (
-          // The app's own count (see appBadge.js).
-          <span className="drawer__badge" role="img" aria-label={badgeAnnouncement}>
-            {badgeLabel}
-          </span>
-        )}
-        {/* Status marker trails the title in a fixed-width slot, so every
-            title starts at the same edge and markers line up in one column.
-            aria-label on the marker exposes the state. */}
-        <span className="drawer__status-slot">
-          <DrawerStatusMarker {...{ ownerRequired, streaming, waiting, onHold, recovery,
-            recoveryLabel, failed, building, attentionDot }} holdReason={item.handoff?.hold_reason} />
-        </span>
-      </button>
+      />
       {projectChip && (
         // A sibling of the row button (never nested — a button inside a button is
         // invalid). Opens the chat's owning project.

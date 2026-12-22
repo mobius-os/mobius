@@ -3529,7 +3529,7 @@
 }
 
 /* Generic popover row — used by the Files or photos entry. Same
-   geometry as `.csp-row` in ui/AgentModelList.css so the two sections
+   geometry as the model rows (ui/ModelOption.css) so the two sections
    align visually. */
 .composer-popover__row {
   display: flex;
