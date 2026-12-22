@@ -298,7 +298,8 @@ nudge counts only requests that are not muted.
   approval, its prompt, three lines of context, its links and Details, which
   opens the rest of the ordinary entry under it (every option, the reply) and
   shows a longer context whole, holding the row's top still. A GitHub approval
-  that sends or allows something of its own (people asked, a note, files
+  is its pull request's title and its size (`changes`: files, then lines added
+  in green and removed in red); one that sends or allows something of its own (people asked, a note, files
   added) is `whole`: its text is never cut short. "Select all" ticks every approval with no answer yet, never one
   the owner declined or replied to, and never one that arrives later; Submit
   then reads "Approve 5 of 18". A tick is only a pick of that approval's

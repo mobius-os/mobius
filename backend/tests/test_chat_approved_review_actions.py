@@ -114,7 +114,8 @@ def test_repair_push_card_pins_the_exact_commit_and_pushes_it_once(proposed):
   approval_id = ask(db, principal, intent)["approval_id"]
   card = db.get(models.OwnerInputRequest, approval_id).spec_json
   # The Contribute card's own facts; the commit is pinned, not read out.
-  assert card["context"] == "A change\n+3\u00a0\u22120" and not requests.shown_whole(card)
+  assert card["context"] == "A change" and card["changes"] == {"files": 1, "added": 3, "removed": 0}
+  assert not requests.shown_whole(card)
   assert card["github_identity"] == routes.repair_identity(row, attempt)
   assert refused(apply, db, principal, approval_id, intent) == 403  # not answered yet
   answer(db, approval_id)

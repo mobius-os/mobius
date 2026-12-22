@@ -651,6 +651,7 @@ function checklistEntry(props) {
       <div className="owner-requests__check-body">
         {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
         {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
+        {requestChanges(request)}
         <div className="owner-requests__check-foot">
           {requestLinks(request, onInternalNav)}
           <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}
@@ -667,6 +668,18 @@ function checklistEntry(props) {
         <div id={detailsId} className="owner-requests__check-more" hidden={!open}>{open && answerEntry({ ...props, nested: true })}</div>
       </div>
     </>
+  )
+}
+
+/** How much a GitHub approval changes: files, then lines added and removed. */
+function requestChanges({ changes }) {
+  if (!changes) return null
+  return (
+    <div className="owner-requests__context owner-requests__changes">
+      <span>{changes.files.toLocaleString()} {changes.files === 1 ? 'file' : 'files'} changed</span>{' '}
+      <span className="owner-requests__added">+{changes.added.toLocaleString()}</span>{' '}
+      <span className="owner-requests__removed">−{changes.removed.toLocaleString()}</span>
+    </div>
   )
 }
 
@@ -716,6 +729,7 @@ function answerEntry({
       {!nested && entryHead(entry)}
       {(!nested || request.prompt?.includes('://')) && <div className="qcard__text" id={nested ? undefined : textId}><StandardMarkdown text={request.prompt || ''} literalTags onInternalNav={onInternalNav} /></div>}
       {!nested && request.context && <div className="owner-requests__context">{request.context}</div>}
+      {!nested && requestChanges(request)}
       {!nested && requestLinks(request, onInternalNav)}
       {/* Several answers can be chosen: said once, in the context's style,
           and shown in the record too, so the entry keeps its height. The

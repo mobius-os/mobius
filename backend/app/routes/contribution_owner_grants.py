@@ -140,34 +140,39 @@ def _standing(facts: dict) -> dict:
   return _fact("Where it stands", machine.decide(facts)["headline"])
 
 
-def _chat_card(sheet: dict, identity: dict, title, size: str = "", own: list[dict] = ()) -> dict:
+def _chat_card(sheet: dict, identity: dict, title, changes: dict | None = None, own: list[dict] = ()) -> dict:
   """A chat approval's sheet: `context` is what the owner reads there, `identity` what the approval pins.
 
   The card says what Contribute's own card says, the pull request's title and
-  lines changed, then only what this action itself sends or allows (`own`,
-  which owner_input_requests.shown_whole keeps from being cut short).
+  size (`changes`, drawn as its own line), then only what this action itself
+  sends or allows (`own`, which owner_input_requests.shown_whole keeps from
+  being cut short).
   The version, branch and account are pinned and checked, not read out.
   """
   if not identity.get("actor_id"):
     raise HTTPException(409, "Connect GitHub before asking for this approval.")
-  lines = [title, size, *(f"{fact['label']}: {fact['value']}" for fact in own)]
-  return {**sheet, "identity": identity, "context": "\n".join(line for line in lines if line)}
+  lines = [title, *(f"{fact['label']}: {fact['value']}" for fact in own)]
+  return {**sheet, "identity": identity, "changes": changes,
+          "context": "\n".join(line for line in lines if line)}
 
 
-def _size(added, removed) -> str:
-  return f"+{added}\u00a0\u2212{removed}" if isinstance(added, int) and isinstance(removed, int) else ""
+def _changes(files, added, removed) -> dict | None:
+  """How much an action changes, or nothing when a count is not known."""
+  if not all(isinstance(count, int) for count in (files, added, removed)):
+    return None
+  return {"files": files, "added": added, "removed": removed}
 
 
-def _pull_size(pull: dict) -> str:
-  return _size(pull.get("additions"), pull.get("deletions"))
+def _pull_changes(pull: dict) -> dict | None:
+  return _changes(pull.get("changed_files"), pull.get("additions"), pull.get("deletions"))
 
 
-def _stat_size(diff_stat) -> str:
-  """The lines changed in git's own `--shortstat` line, which leaves out a zero side."""
+def _stat_changes(diff_stat) -> dict | None:
+  """The counts in git's own `--shortstat` line, which leaves out a zero side."""
   if not diff_stat:
-    return ""
-  added, removed = (re.search(rf"(\d+) {side}", diff_stat) for side in ("insertion", "deletion"))
-  return _size(int(added[1]) if added else 0, int(removed[1]) if removed else 0)
+    return None
+  found = (re.search(rf"(\d+) {side}", diff_stat) for side in ("file", "insertion", "deletion"))
+  return _changes(*(int(match[1]) if match else 0 for match in found))
 
 
 async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
@@ -185,7 +190,7 @@ async def _describe_merge(ask: Ask, *, chat_approval=False) -> dict:
     # The approval pins the method, so its headline names it.
     pr = f"{body.repo}#{body.number}"
     sheet["headline"] = f"{verb} {pr}" if method else f"Add {pr} to the merge queue"
-    return _chat_card(sheet, identity, pull.get("title"), _pull_size(pull))
+    return _chat_card(sheet, identity, pull.get("title"), _pull_changes(pull))
   return sheet
 
 
@@ -211,7 +216,7 @@ async def _describe_status(ask: Ask, name: str, *, chat_approval=False) -> dict:
                  [*_pull_facts(body, pull), *detail, *_asked_of(body), _standing(facts)], action["title"],
                  "caution" if name in ("close", "ask-approval") else "plain")
   if chat_approval:
-    return _chat_card(sheet, pull_status.status_identity(target), pull.get("title"), _pull_size(pull), _asked_of(body))
+    return _chat_card(sheet, pull_status.status_identity(target), pull.get("title"), _pull_changes(pull), _asked_of(body))
   return sheet
 
 
@@ -284,7 +289,7 @@ async def _describe_repair(ask: Ask, *, chat_approval=False) -> dict:
   ], "Push this fix", "caution")
   if chat_approval:
     await _run_account(row)
-    return _chat_card(sheet, routes.repair_identity(row, attempt), target.get("title"), _stat_size(attempt.get("diff_stat")))
+    return _chat_card(sheet, routes.repair_identity(row, attempt), target.get("title"), _stat_changes(attempt.get("diff_stat")))
   return sheet
 
 

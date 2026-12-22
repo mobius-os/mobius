@@ -1616,6 +1616,8 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   return {**entry, "prompt": spec["prompt"],
           **({"context": spec["context"]} if spec.get("context") else {}),
           **({"links": links} if links else {}),
+          # The counts the platform read for a GitHub approval (contribution_owner_grants).
+          **({"changes": spec["changes"]} if spec.get("changes") else {}),
           **({"whole": True} if shown_whole(spec) else {}),
           "options": [dict(option) for option in field.get("options", [])],
           **({"multiple": True} if field.get("multiple") else {}),
@@ -1625,7 +1627,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
-  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "whole", "links", "options", "multiple",
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "changes", "whole", "links", "options", "multiple",
                                       "asking_run_id")
           if name in entry}
 

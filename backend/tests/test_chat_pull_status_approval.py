@@ -37,7 +37,7 @@ def status_harness(monkeypatch, client, chat, db):
   async def describe(ask, name, *, chat_approval=False):
     body = ask.body
     return {"headline": f"{name} {body.repo}#{body.number}", "facts": [],
-            "verb": name, "tone": "caution", "context": f"What {name} shows",
+            "verb": name, "tone": "caution", "context": f"What {name} shows", "changes": None,
             "identity": {"actor_id": 42, "pr_id": "PR_test", "repo": body.repo}}
 
   async def effect(_gh, _cwd, name, body, authorize, pr_job, *, expected_identity=None):
@@ -321,14 +321,15 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
 ):
   auth = inputs.start_run(db, chat.id, f"words-{chat.id}")
   github = StatusGitHub(draft=bool(payload.pop("draft", False)))
-  github.pull |= {"title": "Trim silence", "additions": 40, "deletions": 15}
+  github.pull |= {"title": "Trim silence", "changed_files": 3, "additions": 40, "deletions": 15}
   github.checks["isMergeQueueEnabled"] = bool(payload.pop("queue", False))
   monkeypatch.setattr(routes, "_gh", github)
   body = {"action": action, "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA, **payload}}
 
   card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
 
-  assert card["context"].split("\n") == ["Trim silence", "+40\u00a0\u221215", *own]
+  assert card["context"].split("\n") == ["Trim silence", *own]
+  assert card["changes"] == {"files": 3, "added": 40, "removed": 15}
   assert requests.shown_whole(card) is bool(own)
   if prompt:
     assert card["prompt"] == prompt.format(pr=f"{NAME}#{NUMBER}")

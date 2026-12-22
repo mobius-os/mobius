@@ -9,12 +9,12 @@ export const SHARED_FOLDER_PAUSE_EVENT = 'shared_folder_pause'
 let loading = null
 
 /**
- * Run `use(host)` once the host code (hostRuntime.js) is here. Calls made
+ * Call `run(host)` once the host code (hostRuntime.js) is here. Calls made
  * while it downloads wait for the same download, so they run in the order they
  * were made. After a failed download nothing runs and the next call tries
  * again; the server answers a command no tab took.
  */
-export async function withSharedFolderHost(use, load = () => import('./hostRuntime.js')) {
+export async function withSharedFolderHost(run, load = () => import('./hostRuntime.js')) {
   let host
   try {
     loading ??= load()
@@ -23,5 +23,5 @@ export async function withSharedFolderHost(use, load = () => import('./hostRunti
     loading = null
     return undefined
   }
-  return use(host)
+  return run(host)
 }

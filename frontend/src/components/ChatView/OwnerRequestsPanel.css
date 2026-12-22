@@ -213,6 +213,11 @@
   color: var(--owner-readable-grey);
 }
 
+/* What a GitHub approval changes, in the diff viewers' own colours. */
+.owner-requests__changes { font-variant-numeric: tabular-nums; }
+.owner-requests__added { color: var(--green-text, var(--green)); }
+.owner-requests__removed { color: var(--danger-text, var(--danger)); }
+
 /* The pages a request is about: underlined links in the text colour, with a
    touch-sized band. */
 .owner-requests__links {

@@ -10,7 +10,8 @@ import { mountedShell, settled, shot } from './ownerMountHarness.js'
 const shell = await mountedShell(() => 'ownerBlockQuiet.fixture.jsx', 'the mounted approvals checklist test')
 const { skip } = shell
 const DARK = `:root { color-scheme: dark; --bg: #000; --surface: #171717; --surface-2: #212121; --border: #2a2a2a;
-  --border-light: #1f1f1f; --text: #f5f5f5; --muted: #a8a8a8; --accent: #8b6cf7; --accent-dim: rgba(139, 108, 247, .14); }
+  --border-light: #1f1f1f; --text: #f5f5f5; --muted: #a8a8a8; --accent: #8b6cf7; --accent-dim: rgba(139, 108, 247, .14);
+  --green-text: #10b981; --danger-text: #f87171; }
   body { background: var(--bg); }`
 
 async function withPage({ viewport, mobile, query = '' }, run) {
@@ -57,6 +58,12 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       assert.ok(sizes.every(size => size.height < 200), `a row stays short: ${sizes.map(size => size.height)}`)
       await shot(page, `approvals-${device}-open.png`)
 
+      // How much each changes: the files, then lines added in green and removed in red.
+      const size = rows(page).nth(1).locator('.owner-requests__changes')
+      assert.equal((await size.innerText()).replace(/\s+/g, ' '), '2 files changed +1,041 −16')
+      const tint = await size.evaluate(node => [...node.children].map(part => getComputedStyle(part).color.match(/[\d.]+/g).map(Number)))
+      assert.ok(tint[1][1] > tint[1][0] && tint[2][0] > tint[2][1], `green, then red: ${JSON.stringify(tint)}`)
+
       // A link opens its page and never ticks the row; Details opens in place.
       const first = rows(page).first()
       const link = first.locator('a')
@@ -92,6 +99,7 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
       const record = page.locator('.owner-requests--record:visible')
       assert.equal(await record.locator('.owner-requests__entry--check').count(), 16)
       assert.match(await record.innerText(), /16 approvals/)
+      assert.match(await record.innerText(), /1 file changed\s+\+1,040\s+−15/)
       assert.equal(await record.getByRole('button', { name: 'Select all' }).count(), 0)
       await shot(page, `approvals-${device}-record.png`)
     })
