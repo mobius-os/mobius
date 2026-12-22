@@ -432,7 +432,8 @@
   .qcard.owner-requests .qcard__submit::after {
     content: "";
     position: absolute;
-    inset: -4px 0;
+    /* Outlined: the band starts inside the 1px border. */
+    inset: calc(-1 * var(--card-action-outlined-reach)) 0;
   }
 }
 .qcard.owner-requests .qcard__submit:hover:not(:disabled) {
