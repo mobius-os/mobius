@@ -135,7 +135,8 @@ PATH) point at the image's `/app/scripts`. The
 host helper and `deploy-prod.sh` drain chats with the baked
 `prepare-container-cutover.py` as the `mobius` user. The cost: a change to the
 broker, or a new agent helper script, reaches such an instance only with a new
-image; Settings and the version diagnostics report it as needing one.
+image. Settings reports a release that changes them as needing one; a local edit
+to them is a custom-image change that an official image does not carry.
 
 Not covered: `pm-commit` is installed separately (a link to `/data/.pm-commit`,
 which the app later points at an agent-owned launcher), and the helper loop skips
