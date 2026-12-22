@@ -203,7 +203,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
   async function check() {
     if (pending.current || busy) return
     pending.current = true
-    setPhase('checking'); setError(''); setCheckResult('')
+    setPhase('checking'); setError(''); setNotice(''); setCheckResult('')
     const results = await Promise.allSettled([
       (async () => {
         const body = await responseBody(await api.platform.check())
@@ -405,7 +405,8 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
     finally { pending.current = false; setPhase('idle') }
   }
 
-  const clearError = useCallback(() => { setError(''); setErrorCode('') }, [])
+  // A new review or restart leaves the last attempt's message behind.
+  const clearError = useCallback(() => { setError(''); setErrorCode(''); setNotice('') }, [])
 
   return {
     platform, cachedPlatform, rebuild, version: versionQuery.data, phase, busy, error, errorCode, notice, checkResult,
