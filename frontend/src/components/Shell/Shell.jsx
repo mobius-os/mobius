@@ -81,7 +81,6 @@ import { liveProjectChat, projectChatTabLabel } from '../../lib/projectChats.js'
 import { guestChatsQuery } from '../../lib/projectGuestChats.js'
 import { receivedInvitesQuery, remoteProjectsById } from '../../lib/receivedProjectInvites.js'
 import { refreshProjectKnowledge, refreshProjectTopics } from '../../lib/projectLive.js'
-import { projectDraftStore } from '../../lib/projectDraftStore.js'
 import {
   appSourceProjectId,
   linkedProjectAppId,
@@ -294,7 +293,8 @@ const SettingsView = lazy(() => import('../SettingsView/SettingsView.jsx'))
 // local to that surface and holds the launch cover while a visible one loads.
 const AppCanvas = lazy(() => import('../AppCanvas/AppCanvas.jsx'))
 const ProjectsDirectory = lazy(() => import('../Projects/ProjectsDirectory.jsx'))
-const ProjectWorkspace = lazy(() => import('../Projects/ProjectWorkspace.jsx'))
+const loadProjectWorkspace = () => import('../Projects/ProjectWorkspace.jsx')
+const ProjectWorkspace = lazy(loadProjectWorkspace)
 const AppSourceWorkspace = lazy(() => import('../Projects/AppSourceWorkspace.jsx'))
 const ArtifactWorkspace = lazy(() => import('../Projects/ArtifactWorkspace.jsx'))
 // A project that lives on another Möbius, its results and its chats.
@@ -3661,23 +3661,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (ev.chatId) confirmChatRecovered(ev.chatId)
       void invalidateShellListCache('chats').then(refreshChats)
     } else if (ev.type === 'project_deleted') {
-      if (ev.projectId) {
-        const projectId = String(ev.projectId)
-        queryClient.setQueryData(projectQueries.keys.all, current => (
-          Array.isArray(current)
-            ? current.filter(project => String(project.id) !== projectId)
-            : current
-        ))
-        navStackRef.current = navStackRef.current.filter(
-          entry => String(entry.projectId ?? '') !== projectId,
-        )
-        tombstoneRoute('project', projectId)
-        dispatchWorkspace({
-          type: 'CLOSE_TAB',
-          tabKey: tabModel.tabKey(tabModel.projectTab(projectId)),
-          reason: 'deleted',
-        })
-      }
+      // It reads live refs, so it is no dependency of this handler.
+      if (ev.projectId) closeRemovedProject(ev.projectId)
       void projectQueries.list.invalidate(queryClient)
     } else if (ev.type === 'project_recovered') {
       void projectQueries.list.invalidate(queryClient)
@@ -4014,7 +3999,7 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     markChatOwnerInput, markChatRunState, markShellUpdateAvailable,
     markStreamingAcknowledged, markStreamingEnd, notifyShell, observeManagedAppEvent,
     onNotificationCreated, openSettingsSection, placeInWorkspace, projectChatLookup,
-    queryClient, refreshApps, refreshChatRows, refreshChats, tombstoneRoute, warmAppCode,
+    queryClient, refreshApps, refreshChatRows, refreshChats, warmAppCode,
   ])
 
   // Shell-level SSE subscription for system events. Stays open for
@@ -5067,9 +5052,9 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       confirmChatDeleted(chatId)
       clearComposerDraft(chatId)
       chatQueries.messages.remove(queryClient, chatId)
+      tombstoneRoute('chat', chatId)
     }
     navStackRef.current = navStackRef.current.filter(entry => !chatIds.includes(String(entry.chatId ?? '')))
-    for (const chatId of chatIds) tombstoneRoute('chat', chatId)
     closeRemovedProject(projectId, { showProjects: true })
     for (const chatId of chatIds) {
       dispatchWorkspace({
@@ -5104,8 +5089,8 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     navStackRef.current = navStackRef.current.filter(entry => String(entry.projectId ?? '') !== id)
     tombstoneRoute('project', id)
     // Text its Settings still held unsaved has no project left to be saved in.
-    projectDraftStore(id).clear()
-    if (showProjects || showing) navTo('projects')
+    void loadProjectWorkspace().then(project => project.forgetDrafts(id))
+    if (showProjects || showing) navToRef.current('projects')
     dispatchWorkspace({ type: 'CLOSE_PROJECT_TABS', projectId: id })
   }
 

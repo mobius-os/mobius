@@ -14,7 +14,7 @@ const { default: ProjectSettings, confirmDiscard, settingsMayClose } = await vit
 const { InviteResult } = await vite.ssrLoadModule('/src/components/Projects/ProjectCollaborationPanel.jsx')
 const { projectQueries } = await vite.ssrLoadModule('/src/hooks/queries.js')
 const { guestChatsKey } = await vite.ssrLoadModule('/src/lib/projectGuestChats.js')
-const { projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
+const { forgetDrafts, projectDraftStore } = await vite.ssrLoadModule('/src/lib/projectDraftStore.js')
 const { default: ProjectWorkspace } = await vite.ssrLoadModule('/src/components/Projects/ProjectWorkspace.jsx')
 
 afterEach(unmountAll)
@@ -182,6 +182,12 @@ test('reloading the browser tab asks while any text is unsaved', () => {
     assert.equal(listening.size, 1)
     store.update('AGENTS.md', null)
     assert.equal(listening.size, 0)
+    // Deleting the project ends its drafts, and the question with them.
+    store.update('AGENTS.md', { text: 'x', revision: null, base: '' })
+    forgetDrafts('project-unload')
+    assert.deepEqual(store.get(), {})
+    assert.equal(listening.size, 0)
+    forgetDrafts('never-opened')
   } finally { Object.assign(window, { addEventListener, removeEventListener }) }
 })
 

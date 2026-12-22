@@ -36,6 +36,9 @@ import useProjectBackSteps from './useProjectBackSteps.js'
 import './Projects.css'
 import { confirmDialog } from '../../lib/confirmDialog.js'
 
+// For the shell, once a project is gone (closeRemovedProject).
+export { forgetDrafts } from '../../lib/projectDraftStore.js'
+
 // Below this width the project's sidebar becomes a drawer behind a menu button.
 const COMPACT_WIDTH = 520
 // An App project's own app leads its results in the sidebar; it opens the app.

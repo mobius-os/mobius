@@ -53,3 +53,8 @@ export function projectDraftStore(projectId) {
   }
   return stores.get(key)
 }
+
+/** A deleted project's drafts go with it: nothing is left to save them in. */
+export function forgetDrafts(projectId) {
+  stores.get(String(projectId))?.clear()
+}
