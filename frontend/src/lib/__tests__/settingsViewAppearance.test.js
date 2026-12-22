@@ -450,3 +450,15 @@ test('effort stops on touch: 44 px tall areas that meet halfway and do not grow 
     'on touch the scale does not animate, so the area never moves under a quick second tap')
   assert.match(stepper, /style=\{\{ '--effort-stops': efforts\.length \}\}/)
 })
+
+test('Settings opens without moving: providers load into rows of their final size', () => {
+  // A loading notice and late usage bars used to grow the list twice and push
+  // every section below it down. The placeholder rows are the real row boxes.
+  const usage = readFileSync(new URL('../../components/SettingsView/ProviderUsage.jsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(view, /Loading providers…<\/div>/)
+  assert.match(view, /<ProviderRowsSkeleton providers=\{effectiveBackgroundDraft\.map/)
+  assert.match(view, /className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton"/)
+  assert.match(view, /usagePending=\{!!usageQueries\[row\.provider\]\?\.isPending\}/)
+  assert.match(usage, /if \(!usage && pending\)[\s\S]*settings-meter--pending/)
+  assert.match(css, /\.settings-skeleton__text \{[^}]*display: inline-block/)
+})

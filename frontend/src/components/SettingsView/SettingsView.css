@@ -386,3 +386,27 @@
 /* A provider page's sign-in notice: the badge, then when the sign-in may end. */
 .settings-signin-notice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .settings-signin-notice__when { color: var(--muted); font-size: 13px; }
+
+/* Loading placeholders: the loaded rows' own boxes, softly pulsing, so text
+   appears in place and nothing below moves when it arrives. */
+.settings-skeleton {
+  background: color-mix(in srgb, var(--text) 9%, var(--surface));
+  animation: settings-skeleton-pulse 1.6s ease-in-out infinite;
+}
+/* A bar inside the real text element it stands in for, so the line keeps
+   that text's own height and the row does not change when the words arrive. */
+.settings-skeleton__text {
+  display: inline-block;
+  height: 10px;
+  vertical-align: middle;
+  border-radius: 5px;
+}
+.settings-bg-row--skeleton { cursor: default; }
+.settings-meter--pending .settings-meter__track { animation: settings-skeleton-pulse 1.6s ease-in-out infinite; }
+@keyframes settings-skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-skeleton, .settings-meter--pending .settings-meter__track { animation: none; opacity: 0.7; }
+}
