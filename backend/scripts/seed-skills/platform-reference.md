@@ -68,21 +68,26 @@ See what is large:
 du -xh --max-depth=2 /data | sort -h | tail -20
 ```
 
-These hold only temporary files, and Möbius recreates them. Delete them while
-no chat or project build is running:
+Then delete from these three folders, one at a time and in this order, until
+Möbius starts. Do it while no chat or project build is running:
 
 ```bash
-rm -rf /data/agent-scratch/*                # chats' temporary files
-rm -rf /data/agent-browser-profiles/chat-*  # chats' browser copies
-rm -rf /data/run/project-build-cache/*      # downloaded again by the next build
+# Project build downloads. The next build fetches them again.
+find /data/run/project-build-cache -mindepth 1 -delete
+# Chats' browser data, including website sign-ins made there.
+rm -rf /data/agent-browser-profiles/chat-*
+# Chats' working files. Look first: see below.
+find /data/agent-scratch -mindepth 1 -delete
 ```
 
-A chat paused in the middle of work loses its temporary files. Other browser
-profiles may hold a sign-in, so keep them. Never delete `/data/db`,
-`/data/cli-auth`, `/data/.vault`, `/data/.secret-key`, `/data/apps`,
-`/data/shared`, `/data/chats` or `/data/platform`. Folders such as
-`/data/contrib`, `/data/worktrees` and `/data/projects` can hold work that
-exists nowhere else, so leave them for an agent or the owner to check.
+Möbius recreates the folders, not what was in them. Unfinished chats, including
+ones waiting for the owner's answer, lose their working files, and those can
+include code changes saved nowhere else. Look through `/data/agent-scratch`
+first and copy anything still needed off the server.
+
+Delete nothing else by hand. Everything else under `/data` can be the only copy
+of something: chats, apps, sign-ins, keys, published sites, backups or
+unpublished work. Once an agent can run again, let it find what else can go.
 
 ## Host-owned container replacement
 
