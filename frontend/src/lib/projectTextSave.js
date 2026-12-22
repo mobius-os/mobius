@@ -90,7 +90,8 @@ const newSaveId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b
  * settled first. Resolves to { saved, revision }: the text the file holds
  * now and its revision. Rejects with `file_changed` (and `latest`:
  * { content, revision }) when the typing and a newer edit changed the same
- * lines on a source whose server does not check combined saves.
+ * lines on a source whose server does not check combined saves, or cannot say
+ * whether `unanswered` landed before that edit.
  */
 export async function saveTypedText(source, { path, text, base, baseRevision, typedFrom, unanswered = null }) {
   let mine = text
@@ -98,6 +99,8 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   let expected = baseRevision
   let opened = typedFrom
   let again = unanswered
+  // An unanswered save whose server (an older one) cannot say whether it landed.
+  let unsure = null
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     // `typed`: the editor's text this save stands for; `text`: that text
@@ -126,8 +129,10 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
         moved.unanswered = again
         throw moved
       }
-      // The unanswered save never landed: go on from where it stood.
+      // The unanswered save never landed, as far as the server knows: go on
+      // from where it stood.
       if (again) {
+        if (cause.detail?.landed !== false) unsure = save
         mine = mergeText(save.typed, text, save.text).text;
         ({ from, expected, opened } = save)
         again = null
@@ -148,15 +153,25 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
       handedOver = false
       continue
     }
-    const latest = await source.readFile(path)
-    if (latest.status === 404) {
-      const gone = new Error('This file was removed elsewhere.')
-      gone.code = 'file_removed'
-      throw gone
+    let data
+    try {
+      const latest = await source.readFile(path)
+      if (latest.status === 404) {
+        const gone = new Error('This file was removed elsewhere.')
+        gone.code = 'file_removed'
+        throw gone
+      }
+      data = await jsonOrThrow(latest, 'File refresh failed:')
+    } catch (cause) {
+      if (unsure) cause.unanswered = unsure  // still to be settled the next time
+      throw cause
     }
-    const data = await jsonOrThrow(latest, 'File refresh failed:')
     const combined = takeInNewerText(source, { text: mine, base: from }, data.content)
-    if (!combined) throw changedElsewhere({ content: data.content, revision: data.revision || null })
+    // If it did land, a clash is with a newer edit that replaced it, not with
+    // an older one: only the person typing can tell which text stays.
+    const replaced = unsure && combined?.clashed && data.content !== unsure.text
+    if (!combined || replaced) throw changedElsewhere({ content: data.content, revision: data.revision || null })
+    unsure = null
     // Typing that combined cleanly continues from the newer version, unless
     // it already carries an earlier clash the server has yet to check.
     if (!combined.clashed && opened && opened.revision === expected && data.revision) {

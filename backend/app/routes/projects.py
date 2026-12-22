@@ -798,6 +798,9 @@ async def _save_project_file(
         "path": path, "expected_revision": exc.expected, "current_revision": exc.current,
         # Where the file is now, when it was renamed since it was opened.
         **({"current_path": exc.moved_to} if exc.moved_to else {}),
+        # A named save was looked for above: its writer, who may have lost an
+        # earlier answer, knows it never landed (an older server can't say).
+        **({"landed": False} if txn_id else {}),
       }) from None
     except project_mutations.BaseMissing:
       raise HTTPException(status_code=409, detail={

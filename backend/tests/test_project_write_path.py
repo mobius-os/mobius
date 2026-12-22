@@ -2497,7 +2497,9 @@ def test_only_the_same_save_by_the_same_person_counts_as_landed(client, auth, db
   for headers, content, expected in (
     (auth, "two\n", first), (member, "other\n", first), (member, "two\n", _rev("two\n")),
   ):
-    assert _send(client, headers, project, "notes.md", content, expected, "save-0001").status_code == 409
+    refused = _send(client, headers, project, "notes.md", content, expected, "save-0001")
+    # Its writer hears that it never landed, not only that the file changed.
+    assert (refused.status_code, refused.json()["detail"]["landed"]) == (409, False)
   # One that never landed is an ordinary save.
   assert _send(client, member, project, "notes.md", "four\n", _rev("three\n"), "save-0002").status_code == 200
   assert (_root(db, project) / "notes.md").read_text() == "four\n"
