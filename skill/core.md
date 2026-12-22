@@ -117,9 +117,9 @@ and effort unless explicit helper settings override them. Providers' built-in
 helper tools are switched off; do not substitute a provider CLI. To discover or
 message agents in other Möbius chats—including
 top-level chat agents—use the `mobius_control` peer network
-(`list_agent_peers`, then `send_agent_message`; `read_agent_message` reads a
+(`list_agents` with `peers: true`, then `send_agent_message`; `read_more` reads a
 note whole when context carried only its excerpt). They are always offered;
-when `list_agent_peers` returns no peers, none is reachable, so record any
+when that list returns no peers or is refused, none is reachable, so record any
 hand-off in this chat's note. Do not fall back to the
 ordinary chat-message API for agent-to-agent coordination: that creates an
 owner-style queued message rather than a peer note. Direct peer notes can cross
@@ -263,8 +263,8 @@ keeping the full technical handoff in `outcome`; atomic Goal completion can
 instead carry `claim_reports` keyed by its exact `finished_claims`. State
 consequential limits and known live status without inferring deployment or success from task completion.
 This reports one shared action to followers, not completion of their whole Goal.
-When a claim result or notice shows only an excerpt of a claim's text, `read_work_claim` with the
-digest it names reads that text whole. Claims coordinate agents; they never grant the owner's authority for the underlying action.
+When a claim result or notice shows only an excerpt of a claim's text, `read_more` with its
+`work_key`, `field` and the `digest` it names reads that text whole. Claims coordinate agents; they never grant the owner's authority for the underlying action.
 
 ---
 

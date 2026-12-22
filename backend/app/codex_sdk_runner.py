@@ -339,6 +339,10 @@ def _codex_config_overrides() -> list[str]:
   # One provider turn per Möbius admission; never enable a competing loop.
   overrides.append("features.goals=false")
   overrides += CODEX_NATIVE_HELPERS_OFF
+  # Codex lists skills by name alone unless this is off (0.179 turned it on).
+  # The description is what says when to read a skill, and this list replaces
+  # Möbius's own (chat._build_provider_skills_block).
+  overrides.append("features.omit_skill_descriptions=false")
   return overrides
 
 
@@ -1856,9 +1860,10 @@ async def _run_codex_sdk_turn(
   from app.app_tools import live_app_tools
   from app.platform_tools import codex_turn_mcp_config
   # A turn may bring its own provider settings (a Möbius models snapshot).
+  provider = get_provider(provider_id, data_dir=runtime_data_dir)
   provider_overrides = (
     provider_config_overrides if provider_config_overrides is not None
-    else get_provider(provider_id, data_dir=runtime_data_dir).codex_config_overrides()
+    else provider.codex_config_overrides()
   )
   config_overrides = _codex_config_overrides()
   if app_room is not None:
@@ -1881,6 +1886,7 @@ async def _run_codex_sdk_turn(
       app_tool_names=tuple(
         tool.exposed_name for tool in (live_app_tools(db) if db is not None else ())
       ),
+      app_tools_on_demand=not provider.searches_tools(model),
     )
     config_overrides.extend(provider_overrides)
     config_overrides.extend(_codex_platform_hook_overrides())

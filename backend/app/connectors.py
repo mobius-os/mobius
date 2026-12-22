@@ -849,6 +849,96 @@ async def handshake(
   }
 
 
+# ── Tools on demand ──────────────────────────────────────────────────────
+#
+# An engine that cannot defer tools behind a tool search (platform_tools.
+# codex_turn_mcp_config) would carry every connection tool's full definition
+# in every request. Its broker URL asks for a summary listing instead: each
+# tool keeps its own name and annotations, so the engine's approval decision
+# and the broker's checks are those of a direct call, and only the
+# description and inputs shrink. The full definition is read with
+# TOOL_INSTRUCTIONS_TOOL, a read-only tool the broker answers itself.
+
+TOOL_INSTRUCTIONS_TOOL = "tool_instructions"
+_SUMMARY_CHARS = 160
+_SUMMARY_INPUTS = 12
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s")
+
+
+def _summary_sentence(text: object) -> str:
+  flat = " ".join(str(text or "").split())
+  end = _SENTENCE_END.search(flat)
+  sentence = flat[:end.start()] if end else flat
+  if len(sentence) > _SUMMARY_CHARS:
+    sentence = sentence[:_SUMMARY_CHARS - 1].rstrip() + "…"
+  return sentence
+
+
+def _input_names(names: list[str]) -> str:
+  shown = ", ".join(names[:_SUMMARY_INPUTS])
+  return shown + (", …" if len(names) > _SUMMARY_INPUTS else "")
+
+
+def summarize_tool(tool: dict, note: str | None = None) -> dict:
+  """``tool`` as one line: its first sentence and input names, any inputs.
+
+  Name and annotations are kept as they are: the engine approves a call by
+  them, so a summarized tool is approved exactly like the full one.
+  """
+  schema = tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {}
+  properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+  required = [name for name in schema.get("required") or () if isinstance(name, str)]
+  optional = [name for name in properties if isinstance(name, str) and name not in required]
+  parts = [part for part in (note, _summary_sentence(tool.get("description"))) if part]
+  if required:
+    parts.append(f"Required: {_input_names(required)}.")
+  if optional:
+    parts.append(f"Optional: {_input_names(optional)}.")
+  summary = {
+    "name": tool.get("name"),
+    "description": " ".join(parts),
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": True},
+  }
+  if isinstance(tool.get("annotations"), dict):
+    summary["annotations"] = tool["annotations"]
+  return summary
+
+
+def tool_instructions_definition() -> dict:
+  return {
+    "name": TOOL_INSTRUCTIONS_TOOL,
+    "description": (
+      "Read the full instructions and inputs of tools on this connection. The "
+      "others are listed only as a summary: read a tool before its first use."
+    ),
+    "inputSchema": {
+      "type": "object",
+      "properties": {"tools": {"type": "array", "items": {"type": "string"}}},
+      "required": ["tools"],
+    },
+    "annotations": {"readOnlyHint": True},
+  }
+
+
+def tool_instructions(tool: dict) -> dict:
+  """The full definition a summary stands for."""
+  return {key: tool[key] for key in ("name", "description", "inputSchema") if key in tool}
+
+
+def needs_instructions(tool: dict, arguments: object) -> bool:
+  """A call with no arguments where the model means to read the tool: one the
+  service could only refuse, or one that would act on nothing it was told
+  (Gmail's create_draft requires no input and would save a blank draft)."""
+  if arguments not in (None, {}):
+    return False
+  schema = tool.get("inputSchema")
+  if not isinstance(schema, dict):
+    return False
+  annotations = tool.get("annotations")
+  reads_only = isinstance(annotations, dict) and annotations.get("readOnlyHint") is True
+  return bool(schema.get("required")) or (bool(schema.get("properties")) and not reads_only)
+
+
 ToolCall = Callable[[str, dict], Awaitable[dict]]
 
 

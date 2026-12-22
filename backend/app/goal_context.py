@@ -107,7 +107,7 @@ def project_goal(goal, task_id=None, *, role="coordinator"):
       "Preserve the original objective. Complete only verified success; if it seems "
       "unreachable, first seek an actionable owner decision. A temporary dependency "
       "keeps this Goal open with an exact durable handoff: owner_input restart for this "
-      "chat's activation; owner_input for owner action; wait_for_decision or a "
+      "chat's activation; owner_input for owner action; declare_wait decision or a "
       "confirmed claim dependency for peers; declare_wait for an external "
       "condition; a Goal-owned helper's result. Finish independent work first. A blocked "
       "task or peer promise is not a handoff. defer records a manual hold on the "

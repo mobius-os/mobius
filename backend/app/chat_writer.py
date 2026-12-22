@@ -3121,7 +3121,7 @@ class ChatWriterActor:
     from app.chat_waits import stage_wait_results_delivered
     stage_wait_results_delivered(db, cmd.chat_id, cmd.wait_results, run_id=run.id)
     from app.goal_dependencies import stage_dependency_results_delivered
-    # Includes settled cards returned by wait_for_decision during this turn,
+    # Includes settled cards returned by declare_wait(decision) during this turn,
     # not only the result ids snapshotted before provider entry.
     stage_dependency_results_delivered(db, cmd.chat_id,
       run.admitted_dependency_results_json or (), run_id=run.id)
