@@ -651,7 +651,9 @@ window messages; read them with `subscribe` or a `message` listener that checks
   relies on this: a `confirm` still unacknowledged when the document reloads
   is held for recovery, while an unacknowledged `activate` or `cancel` is
   simply discarded and the controls come back. An action that needs no list
-  still goes through `confirming`.
+  still goes through `confirming`. A `confirm` also carries `confirmation`,
+  the list that was on screen when it was pressed, as the host read it
+  (`title` and `facts`), and a one-tap one carries the button's `label`.
 
 A message for another session or document `generation`, or for a module without
 the export, is stopped before any app listener sees it. A reload or app update
@@ -826,8 +828,12 @@ The list is drawn as the block's rows, and the action is one button under its
 own `label` (no "Not now"; nothing is pending to cancel) that sends `confirm`.
 It arms exactly like Confirm above. Because no `activate` ran first, the
 `confirm` approves only the list that was on screen: re-check in the app, act
-only if what you would do is still exactly that list, and otherwise do nothing,
-report why, and show the current list for a new press. A host without the
+only if what you would do is still exactly the message's `confirmation` and
+`label`, and otherwise do nothing, report why, and show the current list for a
+new press. Compare with the message, not with your last report: the reader may
+have pressed just before the host drew it. A new list or label starts a new
+showing. Report `direct` only while `context.latest` is true: a confirming card
+keeps its document loaded. A host without the
 feature ignores `direct` and draws "Not now" and Confirm, so keep `activate`
 there.
 
