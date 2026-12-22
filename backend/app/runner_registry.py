@@ -78,6 +78,11 @@ class RunnerRegistry:
       self._starting.add(chat_id)
       return True
 
+  def admission_open(self) -> bool:
+    """Whether new runs may start (no restart drain or maintenance owner)."""
+    with self._admission_lock:
+      return not (self._admission_closed or self._admission_leases)
+
   def close_admission(self) -> None:
     """Prevent future runner reservations until explicitly reopened."""
     with self._admission_lock:
