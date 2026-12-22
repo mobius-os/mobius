@@ -257,14 +257,6 @@ button.settings-item:disabled { cursor: default; opacity: 0.6; }
   cursor: pointer;
 }
 .settings-github__check input { width: 16px; height: 16px; margin: 0; accent-color: var(--text); }
-.settings-github__standing {
-  display: grid;
-  gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-.settings-github__standing .settings-input { flex: 1 1 14ch; min-width: 0; }
-.settings-github__standing-uses { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
 .settings-github__permission-guide {
   display: grid;
   gap: 10px;
