@@ -97,7 +97,7 @@ function editor(server, FakeSocket, { opened = 'one\ntwo\n', timers = manualTime
   const doc = openLiveDocument({
     url: 'ws://x/api/projects/p/document', token: () => 'secret', path: 'n.txt', host, opened,
     onUp: text => events.push(['up', text]),
-    onPending: pending => events.push(['pending', pending]),
+    onPending: (pending, base) => events.push(['pending', pending, base]),
     onEnd: handoff => events.push(['end', handoff]),
     onPeers: list => peers.push(list),
     WebSocketImpl: FakeSocket, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
@@ -162,6 +162,29 @@ test('typing before the session answered is kept, combined with its text', () =>
   server.flush()
   assert.equal(a.text(), 'Xone\ntwo\nTHREE\n')
   assert.equal(server.text.toString(), 'Xone\ntwo\nTHREE\n')
+})
+
+test('unconfirmed typing is reported with the text it was made on, again when that changes', () => {
+  const { server, FakeSocket } = fakeServer()
+  const a = editor(server, FakeSocket)
+  a.type(0, 'X') // before the session answered: made on the text it opened with
+  const reports = () => a.events.filter(([kind]) => kind === 'pending').map(([, ...said]) => said)
+  assert.deepEqual(reports(), [[true, 'one\ntwo\n']])
+  server.text = Text.of('one\ntwo\nthree\n'.split('\n'))
+  server.flush()
+  assert.deepEqual(reports().slice(1), [[true, 'one\ntwo\nthree\n'], [false, null]])
+})
+
+test('typing from before the session came up is reported unconfirmed again once it is up', () => {
+  for (const text of ['one\ntwo\n', 'one\ntwo\nthree\n']) {
+    const { server, FakeSocket } = fakeServer(text)
+    const a = editor(server, FakeSocket)
+    a.type(0, 'X')
+    server.blackhole = true
+    server.flush()
+    const up = a.events.findIndex(([kind]) => kind === 'up')
+    assert.deepEqual(a.events.slice(up + 1), [['pending', true, text]])
+  }
 })
 
 test('typing while disconnected is sent after reconnecting, on top of what others typed', () => {

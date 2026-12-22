@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  dropParked, forget, isUnsaved, leaveShown, moveBuffers, noBuffers, park, patchShown, settleCopy, show, unpark, unsavedText,
+  dropParked, forget, isUnsaved, leaveShown, moveBuffers, noBuffers, park, patchShown, settleCopy, settlingAt, show, unpark, unsavedText,
 } from '../fileBuffers.js'
 
 const typed = (path, content, extra) => ({ path, content, baseline: 'old', revision: 'r1', editing: true, ...extra })
@@ -81,4 +81,18 @@ test('a copy owns exactly the text it saved, where that file is by now, and typi
 test('what was said of a file without text goes when it is left', () => {
   const image = patchShown(show(noBuffers('p'), { path: null }), { card: { deleted: true } })
   assert.equal(leaveShown(image).shown.card, null)
+})
+
+test('co-edited typing is unsaved until confirmed, on the confirmed text, and its session finds it wherever its file went', () => {
+  const live = show(noBuffers('project'), typed('dir/a', 'mine', { baseline: 'mine' }))
+  assert.deepEqual(contents(live), {})
+  const sending = patchShown(live, { unconfirmed: 'old' })
+  assert.deepEqual(unsavedText(sending)['dir/a'], { content: 'mine', baseline: 'old', revision: null, settling: 'dir/a' })
+  assert.deepEqual(contents(patchShown(sending, { unconfirmed: 'mine' })), {})
+  const moved = moveBuffers(sending, 'dir', 'new')
+  assert.equal(moved.shown.path, null)
+  assert.deepEqual(contents(moved), { 'new/a': 'mine' })
+  assert.equal(settlingAt(moved, 'dir/a'), 'new/a')
+  assert.equal(settlingAt(live, 'dir/a'), null)
+  assert.deepEqual(contents(forget(sending, path => path === 'dir/a')), {})
 })
