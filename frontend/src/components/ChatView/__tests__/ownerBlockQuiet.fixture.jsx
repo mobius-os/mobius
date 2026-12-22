@@ -76,10 +76,15 @@ const approvals = Array.from({ length: Number(params.get('approvals') || 0) }, (
     : `Group the changelog by area and link every entry to its guide\n+${40 + i}\u00a0\u2212${15 + i}`,
   links: [{ label: `acme/notes#${120 + i}`, url: `https://github.com/acme/notes/pull/${120 + i}` }],
   options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }))
+// An approval that posts a note: what it sends is never cut short.
+const ask = { asking_run_id: 'a-ask', id: 'r-ask', key: 'ask', kind: 'approval', revision: 1, action_key: 'pr-status:ask', whole: true,
+  prompt: 'Ask for approval: acme/notes#140', links: [{ label: 'acme/notes#140', url: 'https://github.com/acme/notes/pull/140' }],
+  context: 'Group the changelog by area and link every entry to its guide, its author and its date\n+12\u00a0\u22124\nAsking: alice, bob\nNote, exactly as posted: @alice @bob please approve this exact version.',
+  options: [{ id: '0', label: 'Approve this exact action' }, { id: '1', label: 'Not now' }] }
 const close = { asking_run_id: 'a-ask', id: 'r-close', key: 'close', kind: 'approval', revision: 1, action_key: 'github:acme/notes:pr:99:close',
   prompt: 'Close the duplicate pull request?', links: [{ label: 'acme/notes#99', url: 'https://github.com/acme/notes/pull/99' }],
   options: [{ id: '0', label: 'Close #99 (Recommended)', description: 'With a comment linking its replacement.' }, { id: '1', label: 'Not now' }] }
-let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), close]
+let open = approvals.length ? [approvals[0], tone, ...approvals.slice(1), ...(params.get('ask') === '1' ? [ask] : []), close]
   : params.get('secret') === '1' ? [secret]
   : params.get('onlyPublish') === '1' ? [publish]
   : params.get('readable') === '1' ? [tone, publish, channels, note]
@@ -308,7 +313,7 @@ async function serve(path, options) {
       return {
         key: request.key, kind: request.kind, prompt: request.prompt,
         ...(labels.length ? { selected: labels, chosen: item.selected } : {}), ...(item.text ? { text: item.text } : {}),
-        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
+        asked: { id: request.id, kind: request.kind, prompt: request.prompt, context: request.context, whole: request.whole, links: request.links, options: request.options, multiple: request.multiple, asking_run_id: request.asking_run_id },
       }
     })
     const row = { role: 'user', hidden: true, kind: 'continuation', continuation_reason: 'question_answer', content: '',

@@ -205,7 +205,7 @@ Helpers never receive the owner's list.
 
 `owner_input_requests.owner_requests` projects the open, shown rows: id, key,
 kind, revision, prompt, context, options (ids and labels), `multiple`,
-`links`, `action_key`; a restart's prompt from its wait's requirement; a secret's
+`links`, `whole`, `action_key`; a restart's prompt from its wait's requirement; a secret's
 labels and its receipt's status (`pending`, `consuming`). It is served on chat
 detail and `/runtime`, pushed whole as `owner_requests_changed` on the chat
 stream and invalidated on the shell channel (`chat_wait_changed`,
@@ -296,7 +296,9 @@ nudge counts only requests that are not muted.
   checklist where the first was asked (`approvalChecklist`): a square tick per
   approval, its prompt, three lines of context, its links and Details, which
   opens the rest of the ordinary entry under it (every option, the reply) and
-  shows a longer context whole; the row's top never moves. "Select all" ticks every approval with no answer yet, never one
+  shows a longer context whole, holding the row's top still. A GitHub approval
+  that sends or allows something of its own (people asked, a note, files
+  added) is `whole`: its text is never cut short. "Select all" ticks every approval with no answer yet, never one
   the owner declined or replied to, and never one that arrives later; Submit
   then reads "Approve 5 of 18". A tick is only a pick of that approval's
   approving option (`approvingOption`), so one press sends separate answers,
@@ -307,9 +309,10 @@ nudge counts only requests that are not muted.
   option in its own words ("Close #99") is written on the row before it is
   ticked. The record keeps the same rows.
 - **Links.** A question or approval shows the pages it is about under its
-  context, never inside a choice: the agent's `links` (https, or a `/shell/`
-  page), then every pull request named in full in the prompt
-  (`owner/repo#number`) or the work_key (`github:owner/repo:pr:number`).
+  context, never inside a choice: the pull request in the work_key
+  (`github:owner/repo:pr:number`), any named in full in the prompt
+  (`owner/repo#number`), then the agent's `links` (https, or a `/shell/`
+  page).
   `request_links` derives these when the entry is served, so requests asked
   before links existed have them too. Records keep them.
 - **Pick or type.** On an approval, a restart and a one-choice question the

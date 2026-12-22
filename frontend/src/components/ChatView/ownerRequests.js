@@ -100,8 +100,10 @@ const standingPicks = entry => (entry.state === UPDATED || entry.state === CHANG
 export const isApproved = entry => standingPicks(entry).includes(approvingOption(entry.request)?.id)
 
 /** Whether Select all ticks the entry: open and not answered otherwise. A
- * decline or a reply the owner already gave is theirs to change. */
-export const canTick = entry => isEditable(entry.state) && !standingPicks(entry).length && !hasReply(entry)
+ * decline (one given to an older wording too) or a reply the owner already
+ * gave is theirs to change. */
+export const canTick = entry => isEditable(entry.state) && !isApproved(entry) && !hasReply(entry)
+  && !(entry.answer?.selected || []).some(id => id !== approvingOption(entry.request)?.id)
 
 const hasReply = entry => Boolean(String(entry.answer?.text || '').trim()) || Boolean(entry.files?.length)
 
@@ -443,6 +445,7 @@ export function answeredBlockView(answers, attachments = []) {
       kind,
       prompt: String(asked?.prompt || item.prompt || ''),
       ...(asked?.context ? { context: String(asked.context) } : {}),
+      ...(asked?.whole ? { whole: true } : {}),
       ...(Array.isArray(asked?.links) ? { links: asked.links } : {}),
       options,
       ...(asked?.multiple ? { multiple: true } : {}),

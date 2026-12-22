@@ -433,4 +433,6 @@ test('Select all leaves a decline or a reply alone, and an old tick never covers
   assert.deepEqual(entries.map(canTick), [false, false, true])
   assert.deepEqual(entries.map(checklistNote), ['Not now', 'Replied', 'Updated'])
   assert.deepEqual(entries.filter(entry => entry.state === 'drafted').map(entry => entry.id), ['1', '2'], 'the reworded one is not sent')
+  const [reworded] = view([{ ...one, revision: 2 }, two], local).entries
+  assert.equal(canTick(reworded), false, 'a decline of the older wording is still a decline')
 })

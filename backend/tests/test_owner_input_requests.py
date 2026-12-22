@@ -1740,11 +1740,16 @@ def test_a_change_publishes_once_after_its_outermost_commit_and_never_on_rollbac
                ["https://github.com/acme/notes/pull/9"], id="named-in-the-work-key"),
   pytest.param({"prompt": "Merge Acme/Notes#9?", "kind": "approval",
                 "work_key": "app:7:chat:c1:github:acme/notes:pr:9:merge"},
-               ["https://github.com/Acme/Notes/pull/9"], id="named-twice-linked-once"),
+               ["https://github.com/acme/notes/pull/9"], id="named-twice-linked-once"),
+  pytest.param({"prompt": "Not acme/notes#1, acme/notes#2, acme/notes#3, acme/notes#4: close acme/notes#9?", "kind": "approval",
+                "work_key": "github:acme/notes:pr:9:close",
+                "links": [{"label": f"Page {n}", "url": f"https://example.com/{n}"} for n in range(4)]},
+               [*(f"https://github.com/acme/notes/pull/{n}" for n in (9, 1, 2, 3)),
+                *(f"https://example.com/{n}" for n in range(4))], id="the-actions-own-pull-request-always-first"),
   pytest.param({"prompt": "Merge acme/notes#9?", "links": [
                   {"label": "The change", "url": "https://github.com/acme/notes/pull/9"},
                   {"label": "Preview", "url": "/shell/?app=4"}]},
-               ["https://github.com/acme/notes/pull/9", "/shell/?app=4"], id="the-agents-own-links-first"),
+               ["https://github.com/acme/notes/pull/9", "/shell/?app=4"], id="an-agents-links-follow"),
   pytest.param({"prompt": "Close #9 and see docs/a/b#3?"}, [], id="not-named-in-full"),
 ])
 def test_a_request_links_the_pages_and_pull_requests_it_names(spec, urls):

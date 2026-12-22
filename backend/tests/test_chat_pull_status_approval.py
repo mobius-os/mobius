@@ -37,7 +37,7 @@ def status_harness(monkeypatch, client, chat, db):
   async def describe(ask, name, *, chat_approval=False):
     body = ask.body
     return {"headline": f"{name} {body.repo}#{body.number}", "facts": [],
-            "verb": name, "tone": "caution", "context": f"What {name} shows",
+            "verb": name, "tone": "caution", "context": f"What {name} shows", "whole": False,
             "identity": {"actor_id": 42, "pr_id": "PR_test", "repo": body.repo}}
 
   async def effect(_gh, _cwd, name, body, authorize, pr_job, *, expected_identity=None):
@@ -300,7 +300,10 @@ NOTE = "@alice please approve this exact version."
 
 @pytest.mark.parametrize("action, payload, prompt, own", [
   ("close", {}, "Close pull request: {pr}", []),
-  ("draft", {}, "Back to draft: {pr}", []),
+  ("draft", {}, None, []),
+  ("ready", {"draft": True}, None, []),
+  ("request-review", {"reviewers": ["alice"]}, None, ["Asking: alice"]),
+  ("request-reviewers", {"reviewers": ["alice"]}, None, ["Asking: alice"]),
   ("ask-approval", {"people": ["alice", "bob"], "note": NOTE}, None,
    ["Asking: alice, bob", f"Note, exactly as posted: {NOTE}"]),
   ("merge", {"method": "squash"}, "Squash and merge {pr}", []),
@@ -310,7 +313,7 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
   client, chat, db, monkeypatch, action, payload, prompt, own,
 ):
   auth = inputs.start_run(db, chat.id, f"words-{chat.id}")
-  github = StatusGitHub()
+  github = StatusGitHub(draft=bool(payload.pop("draft", False)))
   github.pull |= {"title": "Trim silence", "additions": 40, "deletions": 15}
   github.checks["isMergeQueueEnabled"] = bool(payload.pop("queue", False))
   monkeypatch.setattr(routes, "_gh", github)
@@ -319,6 +322,7 @@ def test_a_card_says_the_title_the_size_and_only_what_the_action_itself_sends(
   card = db.get(models.OwnerInputRequest, ask(client, auth, body)).spec_json
 
   assert card["context"].split("\n") == ["Trim silence", "+40\u00a0\u221215", *own]
+  assert card.get("whole", False) is bool(own)
   if prompt:
     assert card["prompt"] == prompt.format(pr=f"{NAME}#{NUMBER}")
 

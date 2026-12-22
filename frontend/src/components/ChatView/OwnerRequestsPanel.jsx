@@ -646,7 +646,8 @@ function checklistEntry(props) {
       </div>
       <div className="owner-requests__check-body">
         {!PLAIN_YES.test(yes) && <div className="owner-requests__context">Approving means: {yes}</div>}
-        {request.context && <div className={`owner-requests__context${open ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
+        {/* `whole`: it says what the action sends or allows, so it is never cut short. */}
+        {request.context && <div className={`owner-requests__context${open || request.whole ? '' : ' owner-requests__check-preview'}`}>{request.context}</div>}
         <div className="owner-requests__check-foot">
           {requestLinks(request, onInternalNav)}
           <button type="button" className="owner-requests__check-details" aria-expanded={open} aria-controls={detailsId}

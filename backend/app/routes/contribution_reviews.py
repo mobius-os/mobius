@@ -1785,10 +1785,11 @@ class ChatRepairScope(RepairScopeAmendment):
 
 
 # The actions an owner may approve on a platform-written card in a live,
-# top-level owner conversation. Each card is written by the platform, pins the exact request and the connected GitHub account, and is spent
-# once through the same guarded path as the owner's button. The two run actions
-# also need the conversation to own the review run. Verdicts, repair discards
-# and review starts deliberately have no entry here.
+# top-level owner conversation. Each card is written by the platform, pins the
+# exact request and the connected GitHub account, and is spent once through the
+# same guarded path as the owner's button. The two run actions also need the
+# conversation to own the review run. Verdicts, repair discards and review
+# starts deliberately have no entry here.
 CHAT_STATUS_MODELS = {
   "close": PullStatusChange,
   "draft": PullStatusChange,
@@ -1929,6 +1930,8 @@ async def ask_chat_status_approval(intent: ChatStatusIntent, db: Session = Depen
     try:
       normalized = owner_input_requests.normalize_spec({**spec, "context": None})
       normalized["context"] = spec["context"]
+      if sheet["whole"]:
+        normalized["whole"] = True
       normalized["github_identity"] = sheet["identity"]
       normalized["platform_status"] = binding
       owner_input_requests.require_can_add(db, principal.chat_id, normalized)

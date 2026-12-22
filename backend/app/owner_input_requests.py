@@ -206,19 +206,20 @@ _PROMPT_PULL_RE = re.compile(rf"(?<![\w./-])({_REPO})#(\d+)\b")
 
 
 def request_links(spec: dict[str, Any]) -> list[dict[str, str]]:
-  """Where the owner can look before answering: the agent's own links, then
-  every pull request the request names in full, so one is never asked about
-  without its link."""
-  links = [dict(link) for link in spec.get("links") or []]
-  seen = {link["url"].rstrip("/").lower() for link in links}
-  named = [*_PROMPT_PULL_RE.findall(spec.get("prompt") or ""),
-           *_KEY_PULL_RE.findall(spec.get("work_key") or "")]
+  """Where the owner can look before answering: the pull request the action is
+  on, any others the prompt names in full (at most MAX_LINKS together), then
+  the agent's own links. The platform's come first, so no agent's label ever
+  stands in for the action's own pull request."""
+  named = [*_KEY_PULL_RE.findall(spec.get("work_key") or ""),
+           *_PROMPT_PULL_RE.findall(spec.get("prompt") or "")]
+  links: dict[str, dict[str, str]] = {}
   for repo, number in named:
     url = f"https://github.com/{repo}/pull/{number}"
-    if url.lower() not in seen and len(links) < MAX_LINKS:
-      seen.add(url.lower())
-      links.append({"label": f"{repo}#{number}", "url": url})
-  return links
+    if len(links) < MAX_LINKS:
+      links.setdefault(url.lower(), {"label": f"{repo}#{number}", "url": url})
+  for link in spec.get("links") or []:
+    links.setdefault(link["url"].rstrip("/").lower(), dict(link))
+  return list(links.values())
 
 
 def _question_spec(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1603,6 +1604,7 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
   return {**entry, "prompt": spec["prompt"],
           **({"context": spec["context"]} if spec.get("context") else {}),
           **({"links": links} if links else {}),
+          **({"whole": True} if spec.get("whole") else {}),
           "options": [dict(option) for option in field.get("options", [])],
           **({"multiple": True} if field.get("multiple") else {}),
           **({"action_key": spec["work_key"]} if kind == APPROVAL else {})}
@@ -1611,7 +1613,8 @@ def _entry(row: models.OwnerInputRequest, receipt: str | None,
 def asked_entry(entry: dict[str, Any]) -> dict[str, Any]:
   """An `owner_requests` entry as an answer's record keeps it: what was
   asked and the options offered, never a secret's fields or state."""
-  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "links", "options", "multiple", "asking_run_id")
+  return {name: entry[name] for name in ("id", "kind", "prompt", "context", "whole", "links", "options", "multiple",
+                                      "asking_run_id")
           if name in entry}
 
 

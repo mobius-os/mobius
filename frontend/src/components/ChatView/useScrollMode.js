@@ -1882,7 +1882,8 @@ export default function useScrollMode({
     // the block and entries added, reworded or settled around it never move
     // it on screen (focusAnchorModeFromScroll). An ordinary hold is rebased in
     // place, and so is following once they work in an entry's text box (a
-    // turn writing below the block would scroll it away); a press on a choice
+    // turn writing below the block would scroll it away) or open its details;
+    // a press on a choice
     // keeps following, so the reply the answers start is followed. A send pin
     // and a question submission keep theirs.
     const holdWorkedEntry = (event) => {

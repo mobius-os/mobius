@@ -13,14 +13,14 @@ const DARK = `:root { color-scheme: dark; --bg: #000; --surface: #171717; --surf
   --border-light: #1f1f1f; --text: #f5f5f5; --muted: #a8a8a8; --accent: #8b6cf7; --accent-dim: rgba(139, 108, 247, .14); }
   body { background: var(--bg); }`
 
-async function withPage({ viewport, mobile }, run) {
+async function withPage({ viewport, mobile, query = '' }, run) {
   const context = await shell.browser.newContext({ viewport, deviceScaleFactor: 2, isMobile: mobile, hasTouch: mobile })
   try {
     const page = await context.newPage()
     const sent = []
     page.on('pageerror', error => process.stderr.write(`Browser exception: ${error.stack}\n`))
     await page.exposeFunction('recordAnswers', body => { sent.push(JSON.parse(body)) })
-    await page.goto(`${shell.origin}/shell/?chat=quiet&approvals=17`)
+    await page.goto(`${shell.origin}/shell/?chat=quiet&approvals=17${query}`)
     await page.waitForSelector('.owner-requests__entry--check', { timeout: 60000 })
     await page.evaluate(() => {
       const send = window.fetch
@@ -118,28 +118,59 @@ for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 },
   })
 }
 
+/** Open and close a row's Details twice, and the places its top was in any frame. */
+async function topsThroughDetails(page, mobile, row) {
+  await row.evaluate(node => {
+    window.tops = []
+    const watch = () => { window.tops.push(Math.round(node.getBoundingClientRect().top)); window.watching = requestAnimationFrame(watch) }
+    watch()
+  })
+  const toggle = row.locator('.owner-requests__check-details')
+  for (const open of ['true', 'false', 'true', 'false']) {
+    await press(mobile, toggle)
+    assert.equal(await toggle.getAttribute('aria-expanded'), open)
+    await settled(page)
+  }
+  return page.evaluate(() => { cancelAnimationFrame(window.watching); return [...new Set(window.tops)] })
+}
+
 for (const [device, viewport, mobile] of [['phone', { width: 390, height: 844 }, true], ['desktop', { width: 1440, height: 900 }, false]]) {
   test(`opening and closing Details never moves the row (${device})`, { skip }, async () => {
     await withPage({ viewport, mobile }, async page => {
-      // A short context, a long one, and the last row, which has its own option words.
-      for (const index of [0, 3, 17]) {
+      // At the very bottom of the chat, which otherwise follows its end.
+      await page.locator('.chat__scroll:visible').evaluate(async scroller => {
+        for (const deltaY of [-200, 5000]) {
+          scroller.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true }))
+          scroller.scrollTop += deltaY
+          await new Promise(done => setTimeout(done, 300))
+        }
+      })
+      await settled(page)
+      assert.equal(await page.locator('.chat__scroll:visible').getAttribute('data-scroll-mode'), 'FOLLOW_BOTTOM')
+      const last = await topsThroughDetails(page, mobile, rows(page).nth(17))
+      assert.equal(last.length, 1, `the last row stayed at one place at the bottom: ${last}`)
+      // A short context, then a long one, mid-chat.
+      for (const index of [0, 3]) {
         const row = rows(page).nth(index)
         await row.evaluate(node => node.scrollIntoView({ block: 'center' }))
         await settled(page)
-        await row.evaluate(node => {
-          window.tops = []
-          const watch = () => { window.tops.push(Math.round(node.getBoundingClientRect().top)); window.watching = requestAnimationFrame(watch) }
-          watch()
-        })
-        const toggle = row.locator('.owner-requests__check-details')
-        for (const open of ['true', 'false', 'true', 'false']) {
-          await press(mobile, toggle)
-          assert.equal(await toggle.getAttribute('aria-expanded'), open)
-          await settled(page)
-        }
-        const tops = await page.evaluate(() => { cancelAnimationFrame(window.watching); return [...new Set(window.tops)] })
+        const tops = await topsThroughDetails(page, mobile, row)
         assert.equal(tops.length, 1, `row ${index} stayed at one place in every frame: ${tops}`)
       }
     })
   })
 }
+
+test('an approval that sends a note shows all of it on its row, before and after (phone)', { skip }, async () => {
+  await withPage({ viewport: { width: 390, height: 844 }, mobile: true, query: '&ask=1' }, async page => {
+    const cut = row => row.locator('.owner-requests__context').first().evaluate(node => node.scrollHeight > node.clientHeight)
+    const row = page.locator('[data-request-id="r-ask"]:visible')
+    assert.equal(await cut(row), false, 'nothing is hidden behind Details')
+    assert.equal(await cut(rows(page).nth(3)), true, 'an ordinary long context is still a preview')
+    await page.getByRole('button', { name: 'Select all' }).tap()
+    await page.locator('.owner-requests:visible .qcard__submit').tap()
+    await page.waitForSelector('.owner-requests--record', { timeout: 10000 })
+    await settled(page)
+    assert.equal(await cut(page.locator('.owner-requests--record:visible [data-request-id="r-ask"]')), false)
+  })
+})
