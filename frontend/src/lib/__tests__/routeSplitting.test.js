@@ -20,6 +20,7 @@ const CHAT_VIEW = readFileSync(
   new URL('../../components/ChatView/ChatView.jsx', import.meta.url),
   'utf8',
 )
+const DRAWER = readFileSync(new URL('../../components/Drawer/Drawer.jsx', import.meta.url), 'utf8')
 const INDEX_HTML = readFileSync(new URL('../../../index.html', import.meta.url), 'utf8')
 const STATIC_INDEX_STYLES = [...INDEX_HTML.matchAll(/<style(?:\s[^>]*)?>([\s\S]*?)<\/style>/g)]
   .map(match => match[1])
@@ -75,6 +76,7 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
       'AgentContextInspector', 'ContextPanel', 'ChatSummaryViewer', 'ChatDiffViewer',
       'ChatUsageInspector', 'ChatNetworkInspector',
     ]],
+    [DRAWER, ['InstallSheet', 'ShareAppSheet']],
   ]
   for (const [source, components] of deferred) {
     for (const component of components) {

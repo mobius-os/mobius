@@ -1,5 +1,5 @@
 import DrawerStatusMarker from './DrawerStatusMarker.jsx'
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { PaneHostProvider } from '../ui/PaneHost.jsx'
 import { useQueryClient } from '@tanstack/react-query'
@@ -45,7 +45,7 @@ import {
   settleDrawerSwipe,
   watchDismissPointerEnd,
 } from '../../lib/drawerLifecycle.js'
-import InstallSheet from './InstallSheet.jsx'
+import LazySurface from '../ErrorBoundary/LazySurface.jsx'
 import AppsDirectory from './AppsDirectory.jsx'
 import DrawerItemActionMenu from './DrawerItemActionMenu.jsx'
 import InlineRenameInput from './InlineRenameInput.jsx'
@@ -65,7 +65,6 @@ import {
   useLocalDayStart,
   withRecentsDateHeadings,
 } from './recentsByDate.js'
-import ShareAppSheet from './ShareAppSheet.jsx'
 import { isDrawerAppShareEligible } from './appShareState.js'
 import { recentsProjectChip } from '../../lib/recentsProjectChip.js'
 import {
@@ -91,6 +90,10 @@ import { writeClipboardText } from '../../runtime/clipboard.js'
 import { drawerNameMaxLength, saveDrawerRename } from './drawerRename.js'
 import { drawerRowUnread } from './appBadge.js'
 import './Drawer.css'
+
+// Opened from an app's menu, so they stay out of the shell's first download.
+const InstallSheet = lazy(() => import('./InstallSheet.jsx'))
+const ShareAppSheet = lazy(() => import('./ShareAppSheet.jsx'))
 
 const LIST_TABS = ['recents', 'archived']
 const LIST_TAB_KEY = 'mobius:drawer:list-tab'
@@ -1446,20 +1449,24 @@ export default function Drawer({
         restoreFocusRef={menuRestoreFocusRef}
       />
       {installingApp && (
-        <InstallSheet
-          app={installingApp}
-          onClose={() => setInstallingApp(null)}
-        />
+        <LazySurface label="install-app" onDismiss={() => setInstallingApp(null)}>
+          <InstallSheet
+            app={installingApp}
+            onClose={() => setInstallingApp(null)}
+          />
+        </LazySurface>
       )}
       {sharingApp && (
-        <ShareAppSheet
-          app={sharingApp}
-          apps={apps}
-          onOpenApp={onApp}
-          onPublish={publishHostedApp}
-          onStop={stopHostedApp}
-          onClose={() => setSharingApp(null)}
-        />
+        <LazySurface label="share-app" onDismiss={() => setSharingApp(null)}>
+          <ShareAppSheet
+            app={sharingApp}
+            apps={apps}
+            onOpenApp={onApp}
+            onPublish={publishHostedApp}
+            onStop={stopHostedApp}
+            onClose={() => setSharingApp(null)}
+          />
+        </LazySurface>
       )}
     </>
   )
