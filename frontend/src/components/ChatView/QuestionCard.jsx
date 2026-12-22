@@ -42,10 +42,8 @@ import KeyRequestDetails from './KeyRequestDetails.jsx'
 import { APPROVAL_LABEL, optionRow } from './optionRow.jsx'
 import { KeyUnlockDetails, KeyUnlockField } from './KeyUnlockDetails.jsx'
 import { KeyPasteField } from '../SettingsView/KeyRequest.jsx'
-import { dpx } from '../../lib/desktopDensity.js'
 
 
-const CUSTOM_ANSWER_MAX_HEIGHT = 180
 // The server's bound on one answer's files; checked here so the owner hears
 // it when attaching rather than as a failed submit.
 const MAX_ANSWER_FILES = 20
@@ -81,8 +79,8 @@ function answerDraft(draftKey, seed) {
 
 
 function resizeCustomAnswer(textarea) {
-  // Mirrors the CSS max-height, so read it as rendered.
-  autoGrowTextarea(textarea, dpx(CUSTOM_ANSWER_MAX_HEIGHT))
+  // The stylesheet owns the cap (whole lines of the card's text).
+  autoGrowTextarea(textarea)
 }
 
 
@@ -804,6 +802,10 @@ export default function QuestionCard({
                   onPick: () => selectOption(q.question, opt.label),
                   onInternalNav,
                   number: ownerOnly ? oi + 1 : undefined,
+                  // An owner-only card reads as an owner-requests entry, so its
+                  // choices are that block's rows: in the block's stacked list a
+                  // chip's 220 px flex basis becomes each row's height.
+                  rowClass: ownerOnly ? 'owner-requests__opt' : undefined,
                 })
               })}
             </div>}

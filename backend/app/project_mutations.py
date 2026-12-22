@@ -16,12 +16,20 @@ source lock, by one rule:
   as the newer edit, both versions stay kept, and the person whose edit it
   replaced gets a note (``clash``, ``edit_clashes``);
 - a removal of a file someone edited since leaves their edit (``kept``), and
-  an edit of a file someone removed brings it back (``applied``).
+  an edit of a file someone removed brings it back (``applied``);
+- a write that would lose what stands at its path is not made (``blocked``):
+  a folder where the file goes, or a file where one of its folders goes;
+- a file too large for a version is replaced or removed only once it is
+  kept whole as a backup (``project_versions.keep_original``); when keeping
+  it would take the disk below its low-space line, that change is not made
+  (``no_room``) and the rest of the changeset still lands.
 
 A change goes to its own path, unless the file it was made on was moved
 since: then it follows the file (``project_files.follow``), even when a new
 file has taken the old name. A strict change (below) is refused instead,
-naming where the file went.
+naming where the file went. Two changes that need the same name (a move's
+old or new name, or a file where another puts a folder) land nothing
+(``PathReused``): each was decided against the same files.
 
 The whole changeset then lands as one transaction (``project_writes
 .land_many``): every version kept first, then the files written and every
@@ -29,6 +37,9 @@ change row recorded with the transaction id in one commit. ``expected_revision``
 browser editor's strict check (the file must still be that revision, or the
 save is refused for the editor to combine and retry), kept so editors can
 show the combination before it lands.
+
+A project member's changeset that adds content is held to the room members
+are given (``project_member_storage``) before any of it lands.
 
 Callers hold the project's source lock (``apply_changes``) or let
 ``apply_changeset`` take it.
@@ -39,13 +50,14 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app import file_checks, fs_locks, project_versions, project_writes, settled, workspace_files
 
-APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED = (
-  "applied", "merged", "clash", "unchanged", "kept", "refused",
+APPLIED, MERGED, CLASH, UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM = (
+  "applied", "merged", "clash", "unchanged", "kept", "refused", "blocked", "no_room",
 )
 
 
@@ -86,6 +98,11 @@ class Change:
   # ``content`` as its content there; ``base_revision`` names the version
   # it was made from, as for an edit).
   from_path: str | None = None
+  # The content also holds a project member's edits while the changeset is
+  # credited to someone else (a co-editing checkpoint credits whoever typed
+  # most): the app source it lands in waits for the owner's review all the
+  # same (``app_source_review``).
+  with_member_edits: bool = False
 
 
 class MoveBlocked(Exception):
@@ -94,6 +111,20 @@ class MoveBlocked(Exception):
 
   def __init__(self, path: str):
     super().__init__(f"{path} is already taken")
+    self.path = path
+
+
+class PathReused(Exception):
+  """Two changes of one changeset need the same name: a move's old or new
+  name that another change also writes (often one that followed a file
+  moved meanwhile), or a file where another change puts a folder. Every
+  change was planned against the same files, so nothing lands. Unlike a
+  taken name (``MoveBlocked``), splitting a move into a removal and a new
+  file does not help: the writer frees the name and sends its changes
+  again."""
+
+  def __init__(self, path: str):
+    super().__init__(f"{path} is used by more than one change of the changeset")
     self.path = path
 
 
@@ -144,7 +175,7 @@ def apply_changes(
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order. ``builds=False``: an agent's step mid-turn,
   whose results rebuild only when its turn ends (``project_writes.land_many``)."""
-  from app import edit_clashes
+  from app import edit_clashes, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
   plans: list[tuple[Change, str, bytes | None]] = []  # change, result, landed content
@@ -173,6 +204,11 @@ def apply_changes(
         change = replace(change, path=now_at)
         moved[id(change)] = original
     target = workspace_files.resolve_path(root, moving or change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+    if change.content is not None and _would_lose(root, change.path):
+      # Before a move's taken-name check: a move whose new name is a folder
+      # is reported as one change, never split into a removal and a write.
+      plans.append((change, BLOCKED, None))
+      continue
     if moving and workspace_files.resolve_path(
       root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES,
     ).exists():
@@ -190,6 +226,7 @@ def apply_changes(
         writes.append(project_writes.Write(
           project_id=project_id, root=root, path=change.path, content=b"", deletes=True,
           actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
+          with_member_edits=change.with_member_edits,
         ))
         plans.append((change, APPLIED, None))
       else:
@@ -231,18 +268,29 @@ def apply_changes(
     writes.append(project_writes.Write(
       project_id=project_id, root=root, path=change.path, content=landed,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
-      executable=executable, clash=clash, moves_from=moving,
+      executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
     ))
     plans.append((change, result, landed))
-  landed_list = project_writes.land_many(writes, txn_id, builds=builds) if writes else []
+  reused = _reused_path(writes)
+  if reused is not None:
+    raise PathReused(reused)
+  landing = project_writes.plan(writes)
+  with project_member_storage.counted(project_id, root, actor_key, landing) as count:
+    landed_list = count.report(project_writes.land_many(landing, txn_id, builds=builds))
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
-    if result in (UNCHANGED, KEPT, REFUSED):
+    if result in (UNCHANGED, KEPT, REFUSED, BLOCKED, NO_ROOM):
       target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
       outcomes.append(Outcome(change.path, result, workspace_files.file_revision(target), moved_from=moved.get(id(change))))
       continue
     done = next(landed_writes)
+    if done is None:
+      # No room to keep the large file it replaces or removes: not made.
+      target = workspace_files.resolve_path(root, change.path, hidden_dirs=workspace_files.GIT_METADATA_NAMES)
+      outcomes.append(Outcome(change.path, NO_ROOM, workspace_files.file_revision(target),
+                              moved_from=moved.get(id(change))))
+      continue
     outcomes.append(Outcome(
       change.path, result, done.revision,
       content=content if content is not None and content != change.content else None,
@@ -250,6 +298,39 @@ def apply_changes(
       move_change_id=done.move_change_id,
     ))
   return txn_id, outcomes
+
+
+def _reused_path(writes: list[project_writes.Write]) -> str | None:
+  """A name two of ``writes`` need (``PathReused``), or None. Every write was
+  planned against the same files: a move must own both of its names, even
+  when another change followed an earlier rename onto one, and no file may
+  stand where another write puts a folder."""
+  moves = [write for write in writes if write.moves_from]
+  uses = Counter(write.path for write in writes)
+  uses.update(move.moves_from for move in moves)
+  for move in moves:
+    for path in (move.moves_from, move.path):
+      if uses[path] > 1:
+        return path
+  files = {write.path for write in writes if not write.deletes}
+  for path in sorted(files):
+    parts = path.split("/")
+    for depth in range(1, len(parts)):
+      folder = "/".join(parts[:depth])
+      if folder in files:
+        return folder
+  return None
+
+
+def _would_lose(root: Path, path: str) -> bool:
+  """Whether writing a file at ``path`` would lose what stands there (see
+  ``BLOCKED``)."""
+  folder = root.resolve()
+  for name in path.split("/")[:-1]:
+    folder = folder / name
+    if os.path.lexists(folder) and not folder.is_dir():
+      return True
+  return (folder / path.split("/")[-1]).is_dir()
 
 
 def _exists(root: Path, path: str) -> bool:

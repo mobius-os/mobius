@@ -582,6 +582,11 @@ test('ShellBrand shows the Staging badge only on the staging launcher side', () 
   assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*font-size: 0;/)
   // In the rail the dot sits on the logo's corner; in a narrow sidebar it keeps its own slot.
   assert.match(shellCss, /\.shell:not\(\.shell--drawer-docked\) \.shell__launcher-badge \{[^}]*position: absolute;/)
+  // The dot alone is the cue there, so it keeps the contrast-safe warning role
+  // (3:1 against the light bar), not the paler fill amber (Review Bot, #2730).
+  assert.match(shellCss, /@container shell-bar \(max-width: 279px\) \{\s*\.shell__launcher-badge \{[^}]*background: var\(--warning\);/)
+  // The badge's text is not in the button's name: the description leads with it.
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
 })
 
 test('ShellBrand isolates gesture state and wires the brand ref + Shift+Enter', () => {
@@ -795,7 +800,7 @@ test('the logo keeps the stable "Toggle navigation" name; gesture rides aria-des
   // it); the hold/keyboard path is a supplementary aria-description, and mode state
   // rides a polite live region (not a conflicting aria-pressed).
   assert.match(shellBrand, /aria-label="Toggle navigation"/)
-  assert.match(shellBrand, /aria-description="Hold or press Shift\+Enter for builder mode"/)
+  assert.match(shellBrand, /aria-description=\{`\$\{onStaging \? 'Staging launcher\. ' : ''\}Hold or press Shift\+Enter for builder mode`\}/)
   assert.match(shellBrand, /role="status" aria-live="polite"/)
   assert.match(shellBrand, /builderModeActive \? 'Builder mode' : 'Single screen'/)
 })

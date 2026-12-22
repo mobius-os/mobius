@@ -20,9 +20,12 @@
 /* Double-buffered version swap. Both frames (the live one, plus a hidden
    incoming frame while a rebuild loads) are stacked absolutely so the incoming
    frame renders at full size off-screen and can post frame-mounted before it is
-   ever shown. Scoped to `.canvas-wrap >` so the top-level `.canvas--empty`
-   placeholder (not inside the wrap) keeps its own flex layout. */
-.canvas-wrap > .canvas {
+   ever shown. They share one stable branch that fills the wrap, so a dialog
+   over the app can hold every frame inert at once. Scoped to
+   `.canvas-frames >` so the top-level `.canvas--empty` placeholder (not inside
+   the wrap) keeps its own flex layout. */
+.canvas-frames,
+.canvas-frames > .canvas {
   position: absolute;
   inset: 0;
 }
@@ -178,7 +181,7 @@
 .canvas-file-export__actions .canvas-file-export__primary.canvas-owner-confirm__caution {
   border-color: var(--danger-fill, var(--danger));
   background: var(--danger-fill, var(--danger));
-  color: var(--accent-fg);
+  color: var(--danger-fg, var(--status-fg, var(--accent-fg)));
 }
 
 @media (max-width: 480px) {

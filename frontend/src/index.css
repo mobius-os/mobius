@@ -412,17 +412,31 @@ input, textarea {
   font-size: inherit;
 }
 
-/* Accessibility: keyboard-only focus ring on text inputs. Forms across
-   the app (Setup, Login, Settings) remove the native
-   outline and only swap border-color — fine for mouse/touch focus,
-   but invisible to keyboard users on themes where the border color
-   is close to the background. :focus-visible only fires for keyboard
-   navigation (or screen-reader / programmatic focus), so the click
-   path stays unchanged. */
+/* Keep the original focus indication on typing surfaces. Unlike buttons,
+   text inputs can match :focus-visible even on a pointer press. */
 input:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* focusRings.js marks only focus that arrived without a ring. Override
+   component outlines (including ones painted on a wrapper or glyph), not
+   selection, press feedback or the browser's high-contrast indicators. */
+@media (forced-colors: none) {
+  [data-quiet-focus]:focus-visible,
+  .workspace__strip:has(.shell__tab-open[data-quiet-focus]:focus-visible),
+  :is(.qcard__opt, .owner-requests__opt):has(> .qcard__opt-choice[data-quiet-focus]:focus-visible),
+  label:has(> input[data-quiet-focus]:focus-visible),
+  .chat__stop[data-quiet-focus]:focus-visible .chat__action-glyph--stop {
+    outline-style: none !important;
+  }
+
+  /* Only these controls use a shadow instead of an outline for the ring. */
+  :is(.shell__tab-open, .shell__connection-status, .chat__history-strip-back,
+      .queued__in-composer, .queued__action)[data-quiet-focus]:focus-visible {
+    box-shadow: none;
+  }
 }
 
 /* ── Visual refinements ──

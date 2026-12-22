@@ -407,6 +407,58 @@ test('a delayed old listing cannot hide a concurrent confirmed create or restore
   assert.deepEqual(offline.entries.map((entry) => entry.name), ['create.json'])
 })
 
+for (const [label, invalid] of [
+  ['missing entries', { next_cursor: null }],
+  ['missing continuation field', { entries: [] }],
+  ['invalid continuation', { entries: [], next_cursor: 0 }],
+  ['invalid child', { entries: [{}], next_cursor: null }],
+  ['cursor cycle', { entries: [], next_cursor: 'first' }],
+]) {
+  test('an incomplete listing preserves the offline snapshot: ' + label, async t => {
+    const { server } = freshEnv()
+    const s = await newStorage()
+    const list = () => s.listWithStatus('records', { includeContent: true })
+    server.seed('records/saved.json', { n: 1 })
+    await list()
+
+    const original = globalThis.fetch
+    t.after(() => { globalThis.fetch = original })
+    const pages = [
+      { entries: [{ name: 'new.json', path: 'records/new.json', type: 'file', content: 2 }],
+        next_cursor: 'first' },
+      { entries: [], next_cursor: 'second' },
+      invalid,
+    ]
+    let calls = 0
+    globalThis.fetch = async (url, opts) => String(url).includes('/apps-list/')
+      ? Response.json(pages[calls++] || { entries: [], next_cursor: null })
+      : original(url, opts)
+    const result = await list()
+    assert.equal(calls, 3)
+    assert.equal(result.source, 'cache')
+    assert.deepEqual(result.entries.map(e => e.content), [{ n: 1 }])
+
+    globalThis.fetch = original
+    server.setOnline(false)
+    assert.deepEqual((await list()).entries.map(e => e.name), ['saved.json'])
+    assert.equal(await s.get('records/new.json'), null)
+  })
+}
+
+test('a valid empty page with a continuation is not the end of the listing', async t => {
+  freshEnv()
+  const s = await newStorage()
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const item = { name: 'x', path: 'x', type: 'directory' }
+  globalThis.fetch = async url => Response.json(String(url).includes('cursor=next')
+    ? { entries: [item], next_cursor: null }
+    : { entries: [], next_cursor: 'next' })
+  const result = await s.listWithStatus('')
+  assert.equal(result.source, 'server')
+  assert.deepEqual(result.entries, [item])
+})
+
 test('content listings page at the server byte-budget boundary', async () => {
   const { server } = freshEnv()
   globalThis.indexedDB = {
@@ -1528,6 +1580,66 @@ test('online getWithVersion pairs the server value with its version, not a queue
   assert.equal(await s.pendingCount(), 1)
 })
 
+test('a versioned read before drain does not overwrite the queued value or its confirmation', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'draft.json'
+  server.seed(path, { n: 1 })
+  const before = await s.getWithVersion(path)
+  server.setOnline(false)
+  const write = await s.durableWrite(path, { n: 2 }, { ifMatch: before.version })
+  assert.equal(write.durability, 'queued')
+
+  server.setOnline(true)
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  assert.deepEqual(server.serverValue(path), { n: 2 })
+  server.setOnline(false)
+  const local = await s.getWithVersion(path)
+  assert.deepEqual(local.value, { n: 2 })
+  server.setOnline(true)
+  assert.equal(local.version, (await s.getWithVersion(path)).version)
+  assert.ok(local.version)
+})
+
+test('draining a delete during a versioned read cannot resurrect the old value offline', async t => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'removed.json'
+  server.seed(path, { n: 1 })
+  await s.getWithVersion(path)
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  const fetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = fetch })
+  globalThis.fetch = async (url, opts) => {
+    const response = await fetch(url, opts)
+    if ((opts?.method || 'GET') === 'GET') await s._drain()
+    return response
+  }
+  assert.deepEqual((await s.getWithVersion(path)).value, { n: 1 })
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.get(path), null)
+})
+
+test('a reconnect blob probe cannot undo a pending deletion after drain', async () => {
+  const { server } = freshEnv()
+  const s = await newStorage()
+  const path = 'attachment.bin'
+  await s.setBlob(path, new Blob(['before']))
+  server.setOnline(false)
+  await s.remove(path)
+  server.setOnline(true)
+  assert.equal(await s.getBlob(path), null)
+  await s._drain()
+  assert.equal(await s.pendingCount(), 0)
+  server.setOnline(false)
+  assert.equal(await s.getBlob(path), null)
+})
+
 test('getWithVersion bypasses a plain-read HTTP cache before CAS', async () => {
   const { server } = freshEnv()
   const s = await newStorage()
@@ -1873,6 +1985,139 @@ test('useDocument ignores a late refresh from the previous path', async () => {
     return { ...previous, body: 'edited:b' }
   })
   assert.deepEqual(updateInput, { id: 'b', body: 'server:b' })
+})
+
+for (const stage of ['read', 'merge', 'context', 'write']) {
+  test('useDocument reports a failed ' + stage + ' once and accepts the next edit', async t => {
+    freshEnv()
+    const failure = new Error(stage)
+    const errors = []
+    let fail = false
+    const check = phase => { if (fail && stage === phase) throw failure }
+    const doc = await renderUseDocument({
+      async getWithVersion() {
+        check('read')
+        return { value: 1, version: 'v1' }
+      },
+      subscribe: () => () => {},
+      async durableWrite() {
+        check('write')
+        return { durability: 'synced', version: 'v2' }
+      },
+    }, 'saved.json', {
+      initial: 0,
+      merge: (_, mine) => { check('merge'); return mine },
+      conflictContext: () => { check('context') },
+      onError: (error, info) => errors.push({ error, info }),
+    })
+    t.after(doc.cleanup)
+    await waitFor(() => doc.state().status === 'ready')
+    fail = true
+    await assert.rejects(doc.handle.set(2), failure)
+    assert.equal(doc.state().status, 'error')
+    assert.equal(doc.state().lastError, failure)
+    assert.deepEqual(errors, [{ error: failure, info: { path: 'saved.json', phase: 'update' } }])
+    fail = false
+    await doc.handle.set(3)
+    assert.equal(doc.state().value, 3)
+    assert.equal(doc.state().status, 'ready')
+    assert.equal(doc.state().lastError, null)
+  })
+}
+
+for (const stage of ['read', 'merge', 'context', 'write']) {
+  for (const observer of ['throws', 'rejects']) {
+    test('useDocument rejects a failed ' + stage + ' with its own error when onError ' + observer, async t => {
+      freshEnv()
+      const failure = new Error(stage)
+      const observerFailure = new Error('observer ' + observer)
+      const logged = []
+      const unhandled = []
+      const onUnhandled = reason => unhandled.push(reason)
+      const consoleError = console.error
+      console.error = (...args) => logged.push(args)
+      process.on('unhandledRejection', onUnhandled)
+      t.after(() => {
+        console.error = consoleError
+        process.off('unhandledRejection', onUnhandled)
+      })
+      let fail = false
+      const check = phase => { if (fail && stage === phase) throw failure }
+      const doc = await renderUseDocument({
+        async getWithVersion() {
+          check('read')
+          return { value: 1, version: 'v1' }
+        },
+        subscribe: () => () => {},
+        async durableWrite() {
+          check('write')
+          return { durability: 'synced', version: 'v2' }
+        },
+      }, 'observed.json', {
+        initial: 0,
+        merge: (_, mine) => { check('merge'); return mine },
+        conflictContext: () => { check('context') },
+        onError: observer === 'throws'
+          ? () => { throw observerFailure }
+          : async () => { throw observerFailure },
+      })
+      t.after(doc.cleanup)
+      await waitFor(() => doc.state().status === 'ready')
+      fail = true
+      await assert.rejects(doc.handle.set(2), failure)
+      assert.equal(doc.state().lastError, failure)
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(logged.map(args => args[1]), [observerFailure])
+      fail = false
+      await doc.handle.set(3)
+      assert.equal(doc.state().status, 'ready')
+    })
+  }
+}
+
+test('useDocument rejects a failed refresh with its own error when onError throws', async t => {
+  freshEnv()
+  const failure = new Error('refresh')
+  const observerFailure = new Error('observer')
+  const logged = []
+  const consoleError = console.error
+  console.error = (...args) => logged.push(args)
+  t.after(() => { console.error = consoleError })
+  let fail = false
+  const doc = await renderUseDocument({
+    async getWithVersion() {
+      if (fail) throw failure
+      return { value: 1, version: 'v1' }
+    },
+    subscribe: () => () => {},
+    durableWrite: async () => ({ durability: 'synced', version: 'v2' }),
+  }, 'refresh.json', { initial: 0, onError: () => { throw observerFailure } })
+  t.after(doc.cleanup)
+  await waitFor(() => doc.state().status === 'ready')
+  fail = true
+  await assert.rejects(doc.handle.refresh(), failure)
+  assert.equal(doc.state().lastError, failure)
+  assert.deepEqual(logged.map(args => args[1]), [observerFailure])
+})
+
+test('useDocument retries a conflicting write without reporting a terminal error', async t => {
+  freshEnv()
+  let attempts = 0
+  const errors = []
+  const doc = await renderUseDocument({
+    getWithVersion: async () => ({ value: 1, version: 'v1' }),
+    subscribe: () => () => {},
+    async durableWrite() {
+      if (++attempts === 1) throw Object.assign(new Error('retry'), { code: 'conflict' })
+      return { durability: 'synced', version: 'v2' }
+    },
+  }, 'retry.json', { initial: 0, onError: e => errors.push(e) })
+  t.after(doc.cleanup)
+  await doc.handle.set(2)
+  assert.equal(attempts, 2)
+  assert.equal(doc.state().status, 'ready')
+  assert.deepEqual(errors, [])
 })
 
 test('useDocument serializes updates and reconciles item ids by content identity', async () => {
