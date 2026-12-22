@@ -199,13 +199,13 @@ export default function GithubConnection({ active = true, focusRef, attention = 
   } else if (!connected) {
     panel = conn.signInAvailable ? (
       <div className="settings-github__panel">
-        <p className="settings-item-panel__text">Used to send changes, open pull requests, and follow reviews as you.</p>
+        <p className="settings-item-panel__text">Sign in to open pull requests, share changes, and follow reviews as you.</p>
         <label className="settings-github__check">
           <input type="checkbox" checked={includePrivate} onChange={event => setIncludePrivate(event.target.checked)} />
-          Include private repositories
+          <span>Include private repositories <small>Applies to all private repositories you can access.</small></span>
         </label>
         <div className="settings-actions">
-          <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Connect GitHub</button>
+          <button type="button" className="settings__btn settings__btn--sm" onClick={() => start(includePrivate)}>Get sign-in code</button>
         </div>
         <GithubStandingGrant connected={false} />
         {note}
