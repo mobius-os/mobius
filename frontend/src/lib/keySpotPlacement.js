@@ -5,7 +5,7 @@
  *
  * Only the lazily loaded AppKeyRequestCard.jsx imports this, so it stays out
  * of the shell's first download (scripts/check-bundle-budget.mjs). The
- * spot messages the canvas reads at once live in keyRequestPlaces.js.
+ * spot messages the canvas reads at once live in frameKeySpots.js.
  */
 
 /**

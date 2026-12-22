@@ -8,9 +8,8 @@ import assert from 'node:assert/strict'
 import { createSsrRenderServer } from './ssrRenderServer.mjs'
 
 const vite = await createSsrRenderServer()
-const {
-  appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests, keySpotFromMessage, recordKeySpot, forgetKeySpots, liveKeySpots,
-} = await vite.ssrLoadModule('/src/lib/keyRequestPlaces.js')
+const { appKeyRequestsToShow, appsWaitingForKeys, settingsKeyRequests } = await vite.ssrLoadModule('/src/lib/keyRequestPlaces.js')
+const { keySpotFromMessage, recordKeySpot, forgetKeySpots, liveKeySpots } = await vite.ssrLoadModule('/src/lib/frameKeySpots.js')
 const { placeAppKeyRequests, keySpotCardBox, keySpotCardMaxHeight } = await vite.ssrLoadModule('/src/lib/keySpotPlacement.js')
 const { requestAppPaused } = await vite.ssrLoadModule('/src/lib/keysSettingsText.js')
 after(() => vite.close())

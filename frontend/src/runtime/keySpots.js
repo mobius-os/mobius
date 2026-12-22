@@ -8,7 +8,7 @@
 // same paste field and answers, painted by the shell on top of the frame, so
 // the app never sees what the owner types. The frame only says where.
 //
-// Wire contract (AppCanvas.jsx, lib/keyRequestPlaces.js):
+// Wire contract (AppCanvas.jsx, lib/frameKeySpots.js):
 //   frame → parent {type: 'moebius:key-spot', id, key, rect: {top, left, width} | null,
 //                   clip: {top, left, bottom, right, room} | null}
 //     The spot's place in the frame's viewport, in CSS pixels, sent whenever
