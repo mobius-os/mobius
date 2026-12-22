@@ -753,16 +753,18 @@ async def _save_project_file(
   author: str | None = None,
   txn_id: str | None = None,
   actor: tuple[str, str] | None = None,
+  builds: bool = True,
 ) -> dict:
   """Save one file through the project's write path (``project_mutations``):
   checked against the revision the editor replaces (unless the owner forces
   it), the replaced version kept, and the change recorded. ``actor``: whose
-  edit it is, when not the principal's own."""
+  edit it is, when not the principal's own. ``builds=False``: an agent's
+  edit mid-turn (``agent_workspaces.step``)."""
   path = target.relative_to(root).as_posix()
   actor_key, by = actor or _change_actor(principal)
   async with fs_locks.source_dir_lock(str(root)):
-    if actor is not None and not project_mutations.may_still_write(str(project.id), actor_key):
-      # A member's own agent, its member demoted or removed while it runs.
+    if not project_mutations.may_still_write(str(project.id), actor_key):
+      # A member, or their own agent, who lost that while this waited.
       raise HTTPException(403, "You can no longer edit this project. Nothing was changed.")
     change = project_mutations.Change(
       path=path, content=content,
@@ -774,7 +776,7 @@ async def _save_project_file(
       with _storage_refusals():
         _txn, [outcome] = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-          actor_key=actor_key, display_name=author or by, txn_id=txn_id,
+          actor_key=actor_key, display_name=author or by, txn_id=txn_id, builds=builds,
         )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -3505,7 +3507,9 @@ async def restore_project_version(
   An agent working in its own copy (``agent_workspaces``) brings a file back
   here rather than by writing it there: its copy takes in others' changes
   between its steps, so a file recreated meanwhile would pass for the one it
-  meant to replace. The restored file reaches the copy the same way."""
+  meant to replace. It lands as one of the agent's own steps, and not while
+  the copy holds a change of its own to that file (409 ``unpublished_change``;
+  ``agent_workspaces.restore``)."""
   project = _project_for(db, project_id, principal, "editor")
   root, target = _resolve_project_path(project, body.path)
   relative = target.relative_to(root).as_posix()
@@ -3515,16 +3519,28 @@ async def restore_project_version(
   content = project_history.version(db, str(project.id), relative, body.revision, reader)
   if content is None:
     raise HTTPException(404, NOT_KEPT)
-  actor = None
   key = getattr(request.state, "agent_key", None)
-  if key is not None and key.project:
-    workspace = agent_workspaces.active(key.chat)
+  if key is None or not key.project:
+    return await _save_project_file(
+      db, project, principal, root, target, content, body.expected_revision, force=False,
+    )
+  workspace = agent_workspaces.active(key.chat)
+  try:
     if workspace is None or workspace.project_id != str(project.id):
-      raise HTTPException(409, "Only an agent at work in this project can bring a file back.")
-    actor = (workspace.actor_key, workspace.agent_name)
-  return await _save_project_file(
-    db, project, principal, root, target, content, body.expected_revision, force=False, actor=actor,
-  )
+      raise agent_workspaces.NotAtWork(key.chat)
+    return await agent_workspaces.restore(workspace, relative, content, lambda: _save_project_file(
+      db, project, principal, root, target, content, body.expected_revision, force=False,
+      actor=(workspace.actor_key, workspace.agent_name), builds=False,
+    ))
+  except agent_workspaces.NotAtWork:
+    raise HTTPException(409, "Only an agent at work in this project can bring a file back.") from None
+  except agent_workspaces.UnpublishedChange:
+    raise HTTPException(409, {
+      "code": "unpublished_change", "path": relative,
+      "message": "Your copy holds a change of yours to this file that isn't in the project yet. Nothing was "
+                 "restored and your change is as it was. Once it has been published (after this command), or you "
+                 "have undone it, look at the file's history again and restore.",
+    }) from None
 
 
 @router.delete(
@@ -3579,6 +3595,7 @@ async def delete_project_file(
     # A folder is removed whole, as before: nothing reads kept versions of
     # files that no longer exist, and a dependency tree would only cost time
     # under the lock and disk.
+    seen_at = now_naive_utc()
     try:
       shutil.rmtree(target)
     finally:
@@ -3586,7 +3603,7 @@ async def delete_project_file(
     # Recorded under the lock, so the direct-edit watcher
     # (``project_direct_edits``) never sees the removal unrecorded.
     project.updated_at = now_naive_utc()
-    change = _record_project_change(db, project, principal, kind="path_deleted", path=path)
+    change = _record_project_change(db, project, principal, kind="path_deleted", path=path, seen_at=seen_at)
     db.commit()
   _publish_project_change(project.id, change)
   return {"ok": True}

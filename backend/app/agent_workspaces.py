@@ -32,7 +32,7 @@ bases' update only makes the next step find the same content already there.
 The gateway's own transaction recovery covers a crash inside a publication.
 
 What a workspace publishes is exactly the set live copies sync
-(``project_scan.included``: no dependencies, version control or credentials,
+(``project_scan.shared_with_agents``: no dependencies, version control or credentials,
 and nothing the project's .gitignore excludes); everything else in it
 (``.env`` edits, ``node_modules``, ignored build output and logs) stays
 private to the workspace. It starts as a copy of exactly those files, after a free
@@ -67,7 +67,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, Awaitable, Callable
 
 from app import (
   line_merge, project_autobuild, project_member_storage, project_scan, project_versions, project_writes, settled,
@@ -79,7 +79,7 @@ log = logging.getLogger(__name__)
 
 WORKSPACES_DIRNAME = "agent-workspaces"
 BACKGROUND_PUBLISH_SECS = 3.0
-# What a workspace shares (``project_scan.included``), as recorded in its
+# What a workspace shares (``project_scan.shared_with_agents``), as recorded in its
 # ``workspace.json``: 1 (none recorded) left saved data, uploads, build output
 # and databases private to the copy; 2 shares them as the project does.
 SHARING_RULE = 2
@@ -295,15 +295,6 @@ def _shared_project(chat_id: str) -> tuple[str, Path, str, str | None] | None:
     return str(project.id), _project_root(project), chat.title or "Project agent", None
 
 
-# The server's own half-written files in a workspace (``write_file``); one a
-# crash left behind is never published.
-_TEMP_SUFFIX = ".mobius-tmp"
-
-
-def _publishes(path: str, rules: project_scan.IgnoreRules) -> bool:
-  return project_scan.included(path, rules) and not path.endswith(_TEMP_SUFFIX)
-
-
 # -- the server's own reads and writes in a workspace -----------------------------
 #
 # The agent controls everything under ``ws.folder``, including which names are
@@ -394,7 +385,7 @@ def write_file(folder: Path, path: str, content: bytes, *, mode: int = 0o644) ->
   import secrets
   parent, name = _open_parent(folder, path, create=True)
   try:
-    temp = f".{secrets.token_hex(8)}{_TEMP_SUFFIX}"  # short: any valid name fits
+    temp = f".{secrets.token_hex(8)}{project_scan.WORKSPACE_TEMP_SUFFIX}"  # short: any valid name fits
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=parent)
     try:
       with os.fdopen(fd, "wb") as handle:
@@ -465,10 +456,10 @@ def _seed_files(root: Path, rules: project_scan.IgnoreRules) -> tuple[list[str],
     def project_path(name: str) -> str:
       return name if relative == "." else f"{relative}/{name}"
     dirs[:] = [name for name in dirs if not os.path.islink(os.path.join(current, name))
-               and _publishes(project_path(name) + "/x", rules)]
+               and project_scan.shared_with_agents(project_path(name) + "/x", rules)]
     for name in files:
       path = project_path(name)
-      if not _publishes(path, rules):
+      if not project_scan.shared_with_agents(path, rules):
         continue
       try:
         info = os.stat(os.path.join(current, name), follow_symlinks=False)
@@ -818,7 +809,7 @@ def _scan_published(folder: Path, rules: project_scan.IgnoreRules, cache) -> pro
   or past the file cap of a partial scan) is unknown, never gone
   (``project_scan.Scan.gone``)."""
   scan = project_scan.scan(folder, rules, cache)
-  return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if _publishes(path, rules)})
+  return dataclasses.replace(scan, files={path: rev for path, rev in scan.files.items() if project_scan.shared_with_agents(path, rules)})
 
 
 def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[str]:
@@ -828,7 +819,7 @@ def _unread(seen: project_scan.Scan, rules: project_scan.IgnoreRules) -> list[st
   one named like a credential file (``secrets/``) may still hold the agent's
   work. A file counts by its name, so never the server's own half-written
   files."""
-  return sorted(path for path in seen.unread if path in seen.unread_folders or _publishes(path, rules))
+  return sorted(path for path in seen.unread if path in seen.unread_folders or project_scan.shared_with_agents(path, rules))
 
 
 async def publish(ws: Workspace, *, builds: bool = False) -> list:
@@ -857,7 +848,7 @@ async def publish(ws: Workspace, *, builds: bool = False) -> list:
   # A base absent from the scan because a new ignore rule now excludes it
   # became ignored, not deleted (project_scan never deletes on exclusion):
   # stop tracking it, but publish no removal and leave the file in place.
-  excluded = [path for path in bases if path not in local and not _publishes(path, rules)]
+  excluded = [path for path in bases if path not in local and not project_scan.shared_with_agents(path, rules)]
   if excluded:
     for path in excluded:
       bases.pop(path, None)
@@ -1265,6 +1256,84 @@ async def step(ws: Workspace, *, take_in: bool = True, builds: bool = False) -> 
                     kept_private=list(ws.kept_private), shadowing=list(ws.shadowing) if take_in else [],
                     large_behind=list(ws.large_behind) if take_in else [], no_room=ws.no_room,
                     reused=list(ws.reused))
+
+
+class NotAtWork(Exception):
+  """The agent's run ended before its restore could land."""
+
+
+class UnpublishedChange(Exception):
+  """The workspace holds its agent's own change to the file, not published yet."""
+
+
+async def restore(ws: Workspace, path: str, content: bytes, write: Callable[[], Awaitable[dict]]) -> dict:
+  """``write`` puts ``content`` back at ``path`` in the project itself, for
+  this workspace's agent, as one of its steps: never between a step's reading
+  and publishing, and holding the project's builds like any of its edits
+  (``step``) until the turn settles.
+
+  A change of the agent's own there, still to publish, would land over the
+  restored file on the next step, and both would be the same author's. So it
+  is refused with ``UnpublishedChange``, the agent's draft left as it is.
+  Afterwards the copy holds the restored file and both sides agree on it, so
+  what the agent writes next is made on it."""
+  turn = f"agent:{ws.chat_id}"
+  async with ws.lock:
+    if active(ws.chat_id) is not ws:
+      raise NotAtWork(ws.chat_id)
+    if not await asyncio.to_thread(_agrees, ws, path):  # unsettled: read-only (the copy's file against its base)
+      raise UnpublishedChange(path)
+    began_hold = project_autobuild.hold(ws.project_id, turn)
+    try:
+      saved = await write()
+    except Exception:
+      # Nothing landed. A cancelled request may have: the turn then keeps it.
+      if began_hold:
+        project_autobuild.settle(ws.project_id, turn)
+      raise
+    await settled.run_settled(_hold_restored, ws, path, content)
+  return saved
+
+
+def _agrees(ws: Workspace, path: str) -> bool:
+  """Whether the copy's file at ``path`` (or its absence) is what the
+  workspace and the project last agreed on, so nothing there is still to
+  publish."""
+  bases = _read_bases(ws)
+  try:
+    content, executable = read_file(ws.folder, path)
+  except FileNotFoundError:
+    return path not in bases
+  except (OSError, AgentChanged):
+    # Not a plain file of a size that publishes; a large file still as it was
+    # copied is nothing of the agent's.
+    return path not in bases and _as_copied(ws, path, _meta_json(ws, "as-copied.json"))
+  agreed = _file_state(bases, _read_executable(ws, bases), path)
+  return agreed == (project_versions.revision_of(content), executable)
+
+
+def _hold_restored(ws: Workspace, path: str, content: bytes) -> None:
+  """Bring the file just restored in the project into the copy. Where that
+  cannot be done here, the next step takes it in like anyone's change."""
+  bases = _read_bases(ws)
+  if len(content) > project_scan.MAX_FILE_BYTES or (path not in bases and _stat_file(ws.folder, path) is not None):
+    return  # a large file, on either side: never replaced in a copy (``_take_in``)
+  try:
+    executable = bool(os.stat(ws.root / path, follow_symlinks=False).st_mode & 0o111)
+    write_file(ws.folder, path, content, mode=0o755 if executable else 0o644)
+  except (OSError, AgentChanged):
+    log.warning("could not bring the restored %s into the workspace of chat %s", path, ws.chat_id, exc_info=True)
+    return
+  agreed = _read_executable(ws, bases)
+  _agree(bases, agreed, path, (project_versions.revision_of(content), executable))
+  _write_bases(ws, bases)
+  _write_executable(ws, agreed, bases)
+  taken = _meta_json(ws, "taken.json")
+  if taken.pop(path, None) is not None:
+    _write_meta_json(ws, "taken.json", taken)  # it asked for this version
+  before = _removed_before(ws)
+  if path in before:
+    _write_meta_json(ws, "removed.json", {"paths": sorted(before - {path})})  # no longer removed
 
 
 async def step_note(chat_id: str) -> str | None:

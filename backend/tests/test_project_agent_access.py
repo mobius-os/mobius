@@ -1009,7 +1009,7 @@ def test_a_confined_agents_past_holds_only_the_files_its_copy_would(client, auth
   _save(client, auth, pid, ".gitignore", "private/\n*.log\n")
   hidden = {
     path: _save(client, auth, pid, path, f"secret in {path}")
-    for path in ("server.pem", "private/plan.txt", "run.log", "exposed.pem")
+    for path in ("server.pem", "private/plan.txt", "run.log", "exposed.pem", "half.mobius-tmp")
   }
   shown = _save(client, auth, pid, "notes.txt", "for everyone")
   for source, dest in (("exposed.pem", "exposed.txt"), ("private", "public")):
@@ -1075,6 +1075,134 @@ def test_an_agents_restore_never_replaces_a_file_recreated_since_it_looked(clien
   db.expire_all()
   last = db.query(models.ProjectChange).filter_by(project_id=pid).order_by(models.ProjectChange.id.desc()).first()
   assert last.actor_key == f"agent:{chat.id}"
+
+
+def _at_work(db, monkeypatch, pid):
+  """(bearer, workspace) of an agent whose run is under way in its copy."""
+  import asyncio
+  from app import agent_workspaces
+  key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  workspace = asyncio.run(agent_workspaces.prepare(chat.id))
+  monkeypatch.setitem(agent_workspaces._active, chat.id, workspace)
+  return {"Authorization": f"Bearer {key}"}, workspace
+
+
+def _put_back(client, bearer, pid, path, revision, expected):
+  return client.post(f"/api/projects/{pid}/restore", headers=bearer, json={
+    "path": path, "revision": revision, "expected_revision": expected,
+  })
+
+
+@pytest.mark.parametrize("pending", ["edited", "deleted", "made executable"])
+def test_an_agents_restore_waits_for_its_own_unpublished_change(client, auth, db, monkeypatch, pending):
+  """Landing it would report success, and the agent's next step would then
+  publish the pending change over the restored file."""
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "plan.md", "one\n")
+  second = _save(client, auth, pid, "plan.md", "two\n", first)
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  mine = workspace.folder / "plan.md"
+  if pending == "edited":
+    mine.write_text("draft\n")
+  elif pending == "deleted":
+    mine.unlink()
+  else:
+    mine.chmod(0o755)
+
+  refused = _put_back(client, bearer, pid, "plan.md", first, second)
+  assert refused.status_code == 409 and refused.json()["detail"]["code"] == "unpublished_change"
+  assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "two\n"
+  assert mine.exists() == (pending != "deleted") and (pending != "edited" or mine.read_text() == "draft\n")
+
+  # Published, it is in the past like any other; now the restore lands, and
+  # stands through the agent's next steps.
+  asyncio.run(agent_workspaces.step(workspace))
+  current = client.get(f"/api/projects/{pid}/history", headers=bearer, params={"path": "plan.md"}).json()["current_revision"]
+  assert _put_back(client, bearer, pid, "plan.md", first, current).status_code == 200
+  assert mine.read_text() == "one\n"
+  asyncio.run(agent_workspaces.step(workspace))
+  assert client.get(f"/api/projects/{pid}/file?path=plan.md", headers=auth).json()["content"] == "one\n"
+
+
+def test_an_agents_edit_after_its_restore_is_made_on_the_restored_file(client, auth, db, monkeypatch):
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "docs/plan.md", "title\n\nbody\n")
+  assert client.delete(f"/api/projects/{pid}/file?path=docs/plan.md", headers=auth).status_code in (200, 204)
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  assert _put_back(client, bearer, pid, "docs/plan.md", first, None).status_code == 200
+  mine = workspace.folder / "docs/plan.md"
+  mine.write_text(mine.read_text() + "more\n")
+  asyncio.run(agent_workspaces.step(workspace))
+  assert client.get(f"/api/projects/{pid}/file?path=docs/plan.md", headers=auth).json()["content"] == "title\n\nbody\nmore\n"
+
+
+@pytest.mark.asyncio
+async def test_a_restore_never_runs_inside_a_step(client, auth, db, monkeypatch):
+  import asyncio
+  from app import agent_workspaces
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  _save(client, auth, pid, "plan.md", "one\n")
+  _key, chat, _run = _room_key(db, pid, SHARED_ROLE.role, *SHARED_ROLE.tools)
+  workspace = await agent_workspaces.prepare(chat.id)
+  monkeypatch.setitem(agent_workspaces._active, chat.id, workspace)
+  written = []
+
+  async def write():
+    written.append(True)
+    return {}
+
+  async with workspace.lock:  # a step is under way
+    restoring = asyncio.create_task(agent_workspaces.restore(workspace, "plan.md", b"one\n", write))
+    await asyncio.sleep(0.05)
+    assert written == []
+    (workspace.folder / "plan.md").write_text("draft\n")
+  with pytest.raises(agent_workspaces.UnpublishedChange):
+    await restoring
+  assert written == []
+  # And never for a run that has ended.
+  agent_workspaces._active.pop(chat.id)
+  with pytest.raises(agent_workspaces.NotAtWork):
+    await agent_workspaces.restore(workspace, "plan.md", b"one\n", write)
+
+
+def test_a_restore_first_turn_rebuilds_nothing_until_it_settles(client, auth, db, monkeypatch):
+  """A restore is an agent's edit mid-turn: it holds the project's builds
+  like one, and asks for none; a refused one leaves nothing held."""
+  import asyncio
+  from app import project_autobuild, project_feed
+  pid = _project(client, auth)["id"]
+  _share(client, auth, pid)
+  first = _save(client, auth, pid, "paper.tex", "one\n")
+  second = _save(client, auth, pid, "paper.tex", "two\n", first)
+  bearer, workspace = _at_work(db, monkeypatch, pid)
+  monkeypatch.setattr(project_autobuild, "ENABLED", True)
+  monkeypatch.setattr(project_autobuild, "_holds", {})
+  scheduled, rebuilds = [], []
+  monkeypatch.setattr(project_autobuild, "_schedule", lambda project_id, delay: scheduled.append(project_id))
+  noted = project_feed.note_appended
+  monkeypatch.setattr(project_feed, "note_appended", lambda session, project_id, *, rebuild=True: (
+    rebuilds.append(rebuild), noted(session, project_id, rebuild=rebuild))[1])
+
+  assert _put_back(client, bearer, pid, "paper.tex", first, first).status_code == 409
+  assert project_autobuild._holds == {}
+  assert _put_back(client, bearer, pid, "paper.tex", first, second).status_code == 200
+  assert rebuilds == [False] and scheduled == []
+  assert list(project_autobuild._holds[pid]) == [f"agent:{workspace.chat_id}"]
+
+  # Someone's save meanwhile comes due and is put off to the turn's end.
+  async def due_then_settled():
+    assert project_autobuild._held(pid)
+    scheduled.clear()
+    project_autobuild.settle(pid, f"agent:{workspace.chat_id}")
+  asyncio.run(due_then_settled())
+  assert project_autobuild._holds == {} and scheduled == [pid]
 
 
 def test_a_removed_members_agent_cannot_restore(client, auth, db, monkeypatch):

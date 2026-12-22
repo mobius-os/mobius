@@ -186,6 +186,17 @@ def included(path: str, rules: IgnoreRules) -> bool:
   return eligible(path) and not rules.ignores(path)
 
 
+# The server's own half-written files in an agent's copy
+# (``agent_workspaces.write_file``); one a crash left behind is never published.
+WORKSPACE_TEMP_SUFFIX = ".mobius-tmp"
+
+
+def shared_with_agents(path: str, rules: IgnoreRules) -> bool:
+  """Whether a project file is one an agent's own copy holds and publishes:
+  what a confined agent may see of the project, now or in its past."""
+  return included(path, rules) and not path.endswith(WORKSPACE_TEMP_SUFFIX)
+
+
 class RevisionCache:
   """Remembers file revisions by identity and metadata so a scan rereads only what
   changed. One per root; bounded by the tracked-file cap."""

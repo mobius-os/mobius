@@ -152,6 +152,7 @@
     "0137_bound_remote_project_access": "34ad968022e43f92d54d4a959276f97915d7a75d5f7c5b445bfeb411dfd57566",
     "0140_bind_agent_relay_grants_to_invites": "89f1e70536bfb840dc8c746448fafe9ce10f6e7fdfce4301ab6d1a4760d79403",
     "0139_retire_saved_copy_sessions": "c3e35597e17324fcaa4792c40fc5e3bcaafe0be3e439ea6725279cc0b58af195",
-    "0141_credits_stable_installations": "6b4fc98e78ecbddfc8bde9ec44f15f80e30690a51953ffa5cc3bcb8491b5599e"
+    "0141_credits_stable_installations": "6b4fc98e78ecbddfc8bde9ec44f15f80e30690a51953ffa5cc3bcb8491b5599e",
+    "0143_project_change_seen_at": "a4f93724d7c30be7e4429b6268d9e9695978cd588ed8c35adf5f0e6c0ebae0fe"
   }
 }

@@ -56,6 +56,7 @@ def _age_changes(db, project_id, by=timedelta(seconds=5)):
   """Move the project's changes so far clearly before anything after."""
   for row in db.query(models.ProjectChange).filter(models.ProjectChange.project_id == project_id):
     row.created_at -= by
+    row.seen_at = row.seen_at and row.seen_at - by
   db.commit()
 
 
@@ -151,6 +152,7 @@ def test_a_watcher_row_proves_to_a_member_only_the_version_it_left(client, auth,
   from app import project_versions
   from app.project_activity import append_project_change
   from app.project_direct_edits import DIRECT_ACTOR, DIRECT_NAME
+  from app.timeutil import now_naive_utc
   project = _project(client, auth)
   pid = project["id"]
   unseen = project_versions.keep(pid, b"replaced before Sam joined\n")
@@ -158,7 +160,7 @@ def test_a_watcher_row_proves_to_a_member_only_the_version_it_left(client, auth,
   left = project_versions.keep(pid, b"what the watcher found\n")
   append_project_change(
     db, project_id=pid, kind="file_saved", path="edited.txt", revision=left, base_revision=unseen,
-    actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME,
+    actor_key=DIRECT_ACTOR, display_name=DIRECT_NAME, seen_at=now_naive_utc(),
   )
   db.commit()
 
@@ -307,3 +309,87 @@ def test_restoring_needs_edit_access(client, auth, db):
   db.query(models.ProjectMember).filter_by(project_id=pid).update({"role": "viewer"})
   db.commit()
   assert _restore(client, guest, pid, "a.txt", first, second).status_code == 403
+
+
+def test_a_change_from_before_the_upgrade_proves_nothing_to_a_member(client, auth, db):
+  """Such a row's time is when it was added, which can be after a member
+  joined although the version it replaced was gone by then. Its kept
+  versions stay the owner's; everything since the upgrade is told as usual."""
+  project = _project(client, auth)
+  pid = project["id"]
+  guest = _join(client, auth, pid)
+  early = _saved(client, auth, pid, "key.txt", "gone before Sam joined\n")
+  replaced = _saved(client, auth, pid, "key.txt", "legacy\n", expected=early)
+  _delete(client, auth, pid, "key.txt")
+  # As an older version left them: added after Sam joined, no time of looking.
+  db.query(models.ProjectChange).filter_by(project_id=pid).update({"seen_at": None})
+  db.commit()
+
+  for path in ("", "key.txt"):
+    assert _history(client, guest, pid, path)["changes"] == []
+  for revision in (early, replaced):
+    assert _version(client, guest, pid, revision, "key.txt").status_code == 404
+    assert _restore(client, guest, pid, "key.txt", revision, None).status_code == 404
+    assert _version(client, auth, pid, revision, "key.txt").status_code == 200
+  assert len(_history(client, auth, pid, "key.txt")["changes"]) == 3
+
+  since = _saved(client, auth, pid, "key.txt", "after the upgrade\n")
+  assert [row["revision"] for row in _history(client, guest, pid, "key.txt")["changes"]] == [since]
+  assert _version(client, guest, pid, since, "key.txt").status_code == 200
+
+
+def test_a_member_sees_folders_deleted_and_moved_since_they_joined(client, auth):
+  project = _project(client, auth)
+  pid = project["id"]
+  guest = _join(client, auth, pid)
+  for folder in ("old", "drafts"):
+    _saved(client, auth, pid, f"{folder}/a.txt", folder)
+  _delete(client, auth, pid, "old")
+  _move(client, auth, pid, "drafts", "final")
+  assert {(row["kind"], row["path"]) for row in _history(client, guest, pid)["changes"]} >= {
+    ("path_deleted", "old"), ("path_moved", "final"),
+  }
+
+
+def test_a_member_demoted_while_their_restore_waits_changes_nothing(client, auth, db, monkeypatch):
+  """Their role is read again once the project's files are theirs to write."""
+  import contextlib
+  from app import fs_locks
+  from app.database import SessionLocal
+  project = _project(client, auth)
+  pid = project["id"]
+  guest = _join(client, auth, pid)
+  first = _saved(client, guest, pid, "a.txt", "one\n")
+  second = _saved(client, guest, pid, "a.txt", "two\n", expected=first)
+  real = fs_locks.source_dir_lock
+
+  @contextlib.asynccontextmanager
+  async def demoted_meanwhile(*args, **kwargs):
+    async with real(*args, **kwargs) as held:
+      with SessionLocal() as other:
+        other.query(models.ProjectMember).filter_by(project_id=pid).update({"role": "viewer"})
+        other.commit()
+      yield held
+
+  monkeypatch.setattr(fs_locks, "source_dir_lock", demoted_meanwhile)
+  assert _restore(client, guest, pid, "a.txt", first, second).status_code == 403
+  monkeypatch.setattr(fs_locks, "source_dir_lock", real)
+  assert client.get(f"/api/projects/{pid}/file?path=a.txt", headers=auth).json()["content"] == "two\n"
+
+
+def test_the_upgrade_marks_older_changes_as_having_no_time_of_looking(tmp_path):
+  from sqlalchemy import create_engine, text
+  from app import schema_migrations
+  eng = create_engine(f"sqlite:///{tmp_path / 'older.db'}")
+  try:
+    with eng.begin() as conn:
+      conn.execute(text("CREATE TABLE project_changes (id INTEGER, revision TEXT, created_at TIMESTAMP)"))
+      conn.execute(text("INSERT INTO project_changes VALUES (1, 'kept', '2026-01-01 00:00:00')"))
+    schema_migrations._add_project_change_seen_at(eng)
+    schema_migrations._add_project_change_seen_at(eng)
+    with eng.connect() as conn:
+      assert conn.execute(text("SELECT revision, created_at, seen_at FROM project_changes")).one() == (
+        "kept", "2026-01-01 00:00:00", None,
+      )
+  finally:
+    eng.dispose()

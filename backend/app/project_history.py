@@ -24,17 +24,20 @@ other agent whose run is confined to a shared project
 first joined. A version is handed back only when a change row the reader
 may see proves it was on disk then, at that path: the version a change
 left (``revision``), or the one a write-path change replaced
-(``base_revision`` of a row with a ``txn_id``). A row's time is from before
-its writer looked at the disk (``append_project_change``'s ``seen_at``), so
-a row from after the reader joined names only what was there after. The
-direct-edit watcher's rows name as replaced only what it last saw
-(``project_direct_edits``), which may have gone before the reader joined, so
-for anyone but the owner they prove only what they left.
+(``base_revision`` of a row with a ``txn_id``). What decides is when the
+row's writer began looking at the disk (``ProjectChange.seen_at``): what a
+row from after the reader joined names was there after. A row without it,
+from before it was recorded, is the owner's alone: it says when it was
+added, not when its versions were there. The direct-edit watcher's rows name
+as replaced only what it last saw (``project_direct_edits``), which may have
+gone before the reader joined, so for anyone but the owner they prove only
+what they left.
 
 Which files. A confined agent works in a copy holding only the project's own
-files (``project_scan.included``: no credentials, nothing ignored). Its past
-is of those files only: a row naming any other path, on either side of a
-move, is not there for it, and neither is a version such a file held.
+files (``project_scan.shared_with_agents``: no credentials, nothing
+ignored). Its past is of those files only: a row naming any other path, on
+either side of a move, is not there for it, and neither is a version such a
+file held.
 """
 
 from __future__ import annotations
@@ -63,10 +66,10 @@ class Reader:
   def sees_path(self, path: str, *, folder: bool = False) -> bool:
     if self.rules is None:
       return True
-    return project_scan.included(path, self.rules) and not (folder and self.rules.ignores(f"{path}/x"))
+    return project_scan.shared_with_agents(path, self.rules) and not (folder and self.rules.ignores(f"{path}/x"))
 
   def sees(self, row: models.ProjectChange) -> bool:
-    if self.since is not None and row.created_at < self.since:
+    if self.since is not None and (row.seen_at is None or row.seen_at < self.since):
       return False
     # A row naming no version may be a folder's, which a rule can ignore as one.
     folder = not (row.revision or row.base_revision)

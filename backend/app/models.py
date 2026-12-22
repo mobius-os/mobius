@@ -2242,6 +2242,11 @@ class ProjectChange(Base):
   actor_key = Column(String(72), nullable=False)
   display_name = Column(String(256), nullable=False)
   created_at = Column(DateTime, nullable=False, default=now_naive_utc, index=True)
+  # When the writer began looking at the disk, before it read anything this
+  # row names: who may read a version is decided by it (``project_history``).
+  # NULL (rows from before it was recorded) proves nothing about when the
+  # versions were there.
+  seen_at = Column(DateTime, nullable=True)
 
 
 class AppSourceReview(Base):

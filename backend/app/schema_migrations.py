@@ -8535,6 +8535,21 @@ def _record_credits_stable_installations(eng) -> None:
     ))
 
 
+def _add_project_change_seen_at(eng) -> None:
+  """When a project change's writer looked at the disk. Existing rows keep
+  NULL: their time is from when they were added, which proves nothing about
+  when the versions they name were there. Idempotent."""
+  from sqlalchemy import inspect as sa_inspect, text
+
+  inspector = sa_inspect(eng)
+  if "project_changes" not in set(inspector.get_table_names()):
+    return
+  if "seen_at" in {c["name"] for c in inspector.get_columns("project_changes")}:
+    return
+  with eng.begin() as conn:
+    conn.execute(text("ALTER TABLE project_changes ADD COLUMN seen_at TIMESTAMP"))
+
+
 _SCHEMA_MIGRATIONS = (
   # Full IDs are permanent identities, not sequence positions. Append new
   # work in execution order; never renumber a shipped ID to reconcile sources.
@@ -8702,6 +8717,7 @@ _SCHEMA_MIGRATIONS = (
   ("0140_bind_agent_relay_grants_to_invites", _bind_agent_relay_grants_to_invites),
   ("0139_retire_saved_copy_sessions", _retire_saved_copy_sessions),
   ("0141_credits_stable_installations", _record_credits_stable_installations),
+  ("0143_project_change_seen_at", _add_project_change_seen_at),
 )
 
 
