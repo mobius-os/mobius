@@ -33,6 +33,13 @@ test('not connected: two numbered steps with upfront prepaid guidance before the
   assert.doesNotMatch(text(html), /Sign in with Google|Agent Platform|Google Cloud/, 'an AI Studio key is the only way to connect')
 })
 
+test('the key field has a visible label tied to its input', () => {
+  const html = render(createElement(GeminiConnection))
+  const labelFor = html.match(/<label class="gemini-connection__field-label" for="([^"]+)">AI Studio API key<\/label>/)?.[1]
+  assert.ok(labelFor, 'the key field has a visible label')
+  assert.match(html, new RegExp(`<input[^>]*id="${labelFor.replace(/[^\w-]/g, '\\$&')}"[^>]*type="password"`))
+})
+
 test('connected: Replace key, Disconnect…, prepaid balance line, and folded billing steps', () => {
   const html = text(render(createElement(GeminiConnection, { connected: true })))
   assert.match(html, /Replace key Disconnect… On Prepay, Gemini stops working when your balance reaches \$0\. How to set up billing/)
@@ -44,6 +51,9 @@ test('the billing steps lead to AI Studio’s projects page, where Google’s Se
   assert.match(text(html), /1 Open your projects in AI Studio .*2 Press “Set up billing” next to your project .*3 Prepay at least \$5/)
   assert.ok(html.includes(`href="${AI_STUDIO.projects}"`))
   assert.match(text(html), /Google AI Pro or Ultra\? Claim your monthly credits/)
+  // A zero Prepay balance stops every key on that billing account, free models included.
+  assert.match(text(html), /On Prepay, every key on that billing account stops working when the balance reaches \$0\./)
+  assert.doesNotMatch(text(html), /Paid models stop when/)
 })
 
 test('the connected rows name the key and link to AI Studio for billing and usage', () => {

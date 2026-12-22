@@ -97,7 +97,9 @@ function BackgroundModel({ provider, info, models, enabled, model, effort, onMod
  * passes ready sections: `usage` (the Usage section), `access` (provider-
  * specific sections such as Möbius model access) and `connection` (the
  * connect/reconnect/disconnect panel). `signInNotice` (signInExpiryNotice)
- * lifts Connection above model controls when reconnecting needs attention.
+ * lifts Connection above model controls when the page opens with a
+ * reconnect due; the order is fixed for that visit, so a notice that appears
+ * or clears later never moves the section being used.
  * `chatModelsRef` and `chatModelsAttention` let a Settings request (the
  * `models` section) land on Chat models.
  */
@@ -119,6 +121,11 @@ export default function ProviderPage({
   chatModelsRef = null,
   chatModelsAttention = false,
 }) {
+  // Decided when a provider's page opens (Settings reuses this component
+  // across providers, so a new provider decides afresh).
+  const [opened, setOpened] = useState(() => ({ provider, connectionFirst: !!signInNotice }))
+  if (opened.provider !== provider) setOpened({ provider, connectionFirst: !!signInNotice })
+  const connectionFirst = opened.provider === provider ? opened.connectionFirst : !!signInNotice
   const details = signInNotice
     ? [{
         label: 'Sign-in',
@@ -205,9 +212,9 @@ export default function ProviderPage({
     </section>
   )
 
-  // Keep Connection in the same keyed sibling array so React preserves its
-  // state and focus if signInNotice appears or clears.
-  const orderedSections = signInNotice
+  // Moving a focused section in the DOM drops its focus, so the order is the
+  // one chosen when the page opened (connectionFirst), never re-decided.
+  const orderedSections = connectionFirst
     ? [connectionSection, backgroundSection, chatModelsSection]
     : [backgroundSection, chatModelsSection, connectionSection]
 

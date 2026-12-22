@@ -132,7 +132,8 @@ export function BillingSteps() {
         </Step>
         <Step state="plan" number={3} title="Prepay at least $5">
           <span className="pa__muted">
-            Paid models stop when your balance reaches $0. You can set a spend cap there too.
+            On Prepay, every key on that billing account stops working when the balance reaches $0. You can set a
+            spend cap there too.
           </span>
         </Step>
       </ol>

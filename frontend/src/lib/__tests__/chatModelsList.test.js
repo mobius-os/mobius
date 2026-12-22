@@ -71,6 +71,9 @@ test('Gemini paid-only models carry a neutral Paid badge associated with their s
   assert.match(html, /id="chat-model-gemini-gemini-4-neon-paid"[^>]*>Paid</)
   assert.match(html, /id="chat-model-gemini-gemini-4-neon"[^>]*aria-describedby="chat-model-gemini-gemini-4-neon-paid"/)
   assert.doesNotMatch(html, /chat-model-gemini-gemini-3-8-flash-paid|Needs billing/)
+  // The model id stays readable on touch and to screen readers: quiet text, not a hover title.
+  assert.match(html, /<span class="settings-item__sub">gemini-4-neon<\/span>/)
+  assert.doesNotMatch(html, /title="gemini-4-neon"/)
   const claudeHtml = render({ registry, provider: 'claude' })
   assert.doesNotMatch(claudeHtml, />Paid</)
 })

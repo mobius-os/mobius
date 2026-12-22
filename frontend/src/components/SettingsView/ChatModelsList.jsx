@@ -55,8 +55,8 @@ export default function ChatModelsList({ provider }) {
         return (
           <div className="settings-item" key={model.id}>
             <span className="settings-item__body">
-              {/* The wire id is a tooltip, never for Möbius's internal ids. */}
-              <label className="settings-item__title" htmlFor={switchId} title={provider !== 'mobius' && label !== model.id ? model.id : undefined}>{label}</label>
+              <label className="settings-item__title" htmlFor={switchId}>{label}</label>
+              {provider !== 'mobius' && label !== model.id && <span className="settings-item__sub">{model.id}</span>}
             </span>
             <span className="settings-item__trail">
               {paidOnly && (
