@@ -282,7 +282,7 @@ export default function ProjectShare() {
         <span className="project-share__mark"><Users size={22} /></span>
         <p>Private project invitation</p>
         <h1 id="project-share-join-title">Work together, right here</h1>
-        <span>Your access is limited to the project in this invitation. The owner can change your role or remove access at any time.</span>
+        <span>Your access is limited to the project in this invitation. The owner can remove your access at any time.</span>
         <form onSubmit={join}>
           <label htmlFor="project-share-name">Your name</label>
           <input id="project-share-name" autoFocus autoComplete="name" maxLength={128} value={displayName} placeholder="How collaborators will see you" onChange={event => setDisplayName(event.target.value)} />

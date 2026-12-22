@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   buildStamp, stampDocumentRevisions, PRECACHE_EXCLUDED, UNPRECACHED_WORKERS,
 } from './scripts/precache-policy.mjs'
+import { shellPreload } from './scripts/shell-preload.mjs'
 
 const DOCUMENT_STAMP = buildStamp()
 
@@ -86,6 +87,10 @@ export default defineConfig({
     // SW-precached shell can rotate the app-frame cache key (see the
     // stampFrameRev definition above).
     stampFrameRev(),
+    // Signed-in shell loads fetch the Shell route's first-paint chunks from the
+    // HTML instead of after the entry runs (scripts/shell-preload.mjs). It
+    // writes index.html before VitePWA computes the precache revision.
+    shellPreload(),
     // Tailwind v4 — required by @openai/apps-sdk-ui so its
     // `@theme static {}` token blocks resolve. Without this plugin
     // SDK design tokens (--radius-full, --color-ring, etc.) parse

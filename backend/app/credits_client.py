@@ -1242,11 +1242,11 @@ def app_scoped_key(payer: str, idempotency_key: str) -> str:
 # --- Earnings -----------------------------------------------------------------
 
 
-def _confirmed_payout(pairing: str, action: str, terms: dict) -> dict:
-  """Send only to the terms-checking operation. Older routes ignore the body.
+def _payout(pairing: str, path: str, terms: dict) -> dict:
+  """Send only to an operation that checks the terms it is given.
 
-  Payout account changes still require signing in to the credits service;
-  this installation can only confirm the account that service showed.
+  Payout details still change only signed in to the credits service; this
+  installation can only pay the ones that service showed.
   """
   credentials = _paired()
   if pairing != credentials["pairing"]:
@@ -1255,19 +1255,33 @@ def _confirmed_payout(pairing: str, action: str, terms: dict) -> dict:
       "earnings were shown. Check them and try again.",
       status=409, code="pairing_changed")
   try:
-    return _call("POST", f"v2/payouts/{action}", credentials, terms)
+    return _call("POST", path, credentials, terms)
   except CreditsUnavailable as error:
     if error.code == "not_found":
       raise CreditsUnavailable(
-        "This credits service does not support confirmed payouts yet.",
+        "This credits service does not support this kind of payout yet.",
         code="payouts_unsupported") from error
     raise
 
 
 def convert_earnings(pairing: str, amount_micro: int) -> dict:
-  return _confirmed_payout(pairing, "convert", {"amount_micro": amount_micro})
+  return _payout(pairing, "v2/payouts/convert", {"amount_micro": amount_micro})
 
 
-def withdraw_earnings(pairing: str, amount_micro: int, destination_ref: str) -> dict:
-  return _confirmed_payout(pairing, "withdraw", {
-    "amount_micro": amount_micro, "destination_ref": destination_ref})
+def quote_withdrawal(pairing: str, amount_minor: int, destination_ref: str) -> dict:
+  return _payout(pairing, "payouts/quote", {
+    "amount_minor": amount_minor, "destination_ref": destination_ref})
+
+
+def finish_quote(pairing: str, payout_id: str) -> dict:
+  """Ask again for the quote of this one withdrawal; never another."""
+  return _payout(pairing, f"payouts/{_path_piece(payout_id, _UUID)}/quote", {})
+
+
+def confirm_withdrawal(pairing: str, payout_id: str, quote_version: int) -> dict:
+  return _payout(pairing, f"payouts/{_path_piece(payout_id, _UUID)}/confirm", {
+    "quote_version": quote_version})
+
+
+def cancel_withdrawal(pairing: str, payout_id: str) -> dict:
+  return _payout(pairing, f"payouts/{_path_piece(payout_id, _UUID)}/cancel", {})
