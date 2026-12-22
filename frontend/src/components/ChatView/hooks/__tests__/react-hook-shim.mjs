@@ -228,11 +228,23 @@ export function renderHook(hookFn, ...initialArgs) {
   const result = { current: undefined }
   let currentArgs = initialArgs
   let unmounted = false
+  let running = false
+  let again = false
+  // As in React, updates made while a render's effects run render again once
+  // all of them have run.
   function run() {
     if (unmounted) return
-    _slotIndex = 0
-    result.current = hookFn(...currentArgs)
-    _flushEffects()
+    again = true
+    if (running) return
+    running = true
+    try {
+      while (again && !unmounted) {
+        again = false
+        _slotIndex = 0
+        result.current = hookFn(...currentArgs)
+        _flushEffects()
+      }
+    } finally { running = false }
   }
   __setRerender(run)
   run()

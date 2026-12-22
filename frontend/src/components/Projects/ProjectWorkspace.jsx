@@ -153,8 +153,8 @@ export default function ProjectWorkspace({
   const [unsavedFiles, setUnsavedFiles] = useState(() => new Set())
   const unsavedRef = useRef(unsavedFiles)
   unsavedRef.current = unsavedFiles
-  // The file editor's handle for forgetting one file's typing (closeTab).
-  const discardFileRef = useRef(null)
+  // Lets go of a file's unsaved typing (ProjectFinder).
+  const discardTypingRef = useRef(null)
   const [workspaceEl, setWorkspaceEl] = useState(null)
   const compact = useNarrowerThan(workspaceEl, COMPACT_WIDTH)
   useProjectBackSteps({
@@ -343,12 +343,14 @@ export default function ProjectWorkspace({
       for (let waited = 0; waited < 3000 && unsavedRef.current.has(path); waited += 150) {
         await new Promise(resolve => setTimeout(resolve, 150))
       }
-      if (unsavedRef.current.has(path) && !(await confirmDialog({
-        title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
-        message: 'Close it anyway? That last edit will be lost.',
-        confirmLabel: 'Close without saving', tone: 'danger',
-      }))) return
-      if (unsavedRef.current.has(path)) discardFileRef.current?.(path)
+      if (unsavedRef.current.has(path)) {
+        if (!(await confirmDialog({
+          title: `“${path.split('/').pop()}” hasn’t saved its last edit`,
+          message: 'Close it anyway? That last edit will be lost.',
+          confirmLabel: 'Close without saving', tone: 'danger',
+        }))) return
+        discardTypingRef.current?.(path)
+      }
     }
     removeTab(id)
   }
@@ -753,7 +755,7 @@ export default function ProjectWorkspace({
                     onFilesMoved={moveFileTabs}
                     onFilesRemoved={closeFileTabs}
                     onUnsavedChange={setUnsavedFiles}
-                    discardRef={discardFileRef}
+                    discardTypingRef={discardTypingRef}
                     onSearch={openQuickOpen}
                     explorerView={filesView}
                   />
