@@ -161,12 +161,26 @@ def get_theme_css(data_dir: str) -> str:
   un-augmented override is still available verbatim at
   /api/storage/shared/theme.css for editors that want the source.
   """
-  return _effective_css(_theme_source(data_dir))
+  source = _theme_source(data_dir)
+  custom = _custom_css(data_dir, source if source is not None else DEFAULT_THEME,
+                       _theme_mode_for(data_dir, source))
+  return _effective_css(source, custom)
 
 
-def _effective_css(source: str | None) -> str:
-  """The served CSS for a `_theme_source` result."""
+def _effective_css(source: str | None, custom: str = "") -> str:
+  """The served CSS for a `_theme_source` result, with the Settings
+  customization rule (`theme_custom.css_for`) laid over it when there is one."""
+  if custom:
+    return _ensure_core_vars((source if source is not None else DEFAULT_THEME) + custom)
   return _ensure_core_vars(source) if source is not None else DEFAULT_THEME
+
+
+def _custom_css(data_dir: str, source: str, mode: str) -> str:
+  """The customization rule for `source` in `mode`, or "" when none is saved."""
+  from app import theme_custom
+
+  values = theme_custom.read(data_dir)
+  return theme_custom.css_for(values, source, mode) if values else ""
 
 
 def _read_theme_source(data_dir: str) -> str | None:
@@ -1616,12 +1630,18 @@ def _other_mode(mode: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _toggle_preview(css: str, mode: str) -> tuple[str, str, str]:
+def _toggle_preview(css: str, mode: str, custom: str = "") -> tuple[str, str, str]:
   """(css, bg, mode) of the theme the switch would save. Rebuilding it costs
   far more than serving the theme, so the one current preview is kept until
-  the effective theme changes."""
+  the effective theme changes. `custom` is the saved customization (JSON):
+  its rule is worked out again for the other mode."""
   new_mode = _other_mode(mode)
-  preview = _served_theme(toggled_theme_css(css, mode, new_mode))
+  toggled = toggled_theme_css(css, mode, new_mode)
+  if custom:
+    from app import theme_custom
+
+    toggled += theme_custom.css_for(json.loads(custom), toggled, new_mode)
+  preview = _served_theme(toggled)
   return preview["css"], preview["bg"], new_mode
 
 
@@ -1632,7 +1652,10 @@ def theme_with_toggle(data_dir: str) -> dict:
   bundle = load_effective_theme(data_dir)
   data = theme_data(data_dir, bundle)
   try:
-    css, bg, mode = _toggle_preview(bundle.source, bundle.mode)
+    from app import theme_custom
+
+    custom = json.dumps(theme_custom.read(data_dir), sort_keys=True)
+    css, bg, mode = _toggle_preview(bundle.source, bundle.mode, custom if custom != "{}" else "")
   except UnreadableThemeCss:
     return data  # the switch will refuse with its reason
   except Exception:
@@ -1744,6 +1767,7 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
   key = (
     _stat_key(theme_path),
     _stat_key(mode_path),
+    _stat_key(base / "customization.json"),
     _stat_key(frame_path) if frame_path else (0, 0),
   )
   cached = _EFFECTIVE_THEME_MEMO.get(data_dir)
@@ -1752,9 +1776,9 @@ def load_effective_theme(data_dir: str) -> EffectiveTheme:
 
   saved_source = _theme_source(data_dir)
   source = saved_source if saved_source is not None else DEFAULT_THEME
-  css = _effective_css(saved_source)
-  bg = _theme_bg(css)
   mode = _theme_mode_for(data_dir, saved_source)
+  css = _effective_css(saved_source, _custom_css(data_dir, source, mode))
+  bg = _theme_bg(css)
   rev = (
     hashlib.sha256(frame_path.read_bytes()).hexdigest()[:16]
     if frame_path else ""

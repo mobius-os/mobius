@@ -7,10 +7,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { InfiniteQueryObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import WalletSection, { ActivityRow, WalletBuyForm, WalletConnect } from '../../components/SettingsView/WalletSection.jsx'
 import ActivityWindow, { RecentActivity } from '../../components/SettingsView/ActivityWindow.jsx'
+import { creditsMoney } from '../creditsMoney.js'
 import { ACTIVITY_KEY, activityHistory, loadOlderActivity, restartHistory } from '../creditsActivity.js'
 import {
-  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsMoney, creditsSection,
-  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, sentence, settleTopup, showsCreditsRow, termsFor,
+  activityDays, activityLabel, activityTime, canReconnect, checkoutPage, creditsSection,
+  earningsMoney, openStripeWindow, payoutErrorUncertain, payoutOutcome, receivedMoney, sentence, settleTopup, showsCreditsRow, termsFor,
   walletGlance,
 } from '../creditsWallet.js'
 
@@ -401,11 +402,12 @@ test('settlement cancellation stops before the next read', async () => {
 })
 
 const EARNINGS = {
-  connected: false, transfers_active: false, stripe_unavailable: false, destination: null,
+  recipient: null, stripe_unavailable: false, destination: null,
   earned: '12.50', withdrawable: '8.00', keepable_micro: 8_004_000, hold_days: 120,
-  withdraw_available: false, withdraw_unavailable_reason: 'connect your Stripe account first',
+  withdraw_available: false, withdraw_unavailable_reason: 'set up your payout details first',
   withdrawal_unresolved: false, convert_available: true,
 }
+const BANK = { country: 'DE', currency: 'eur', ready: true }
 const withEarnings = (earnings, props) => render({
   summary: { ...SUMMARY, balance: { ...SUMMARY.balance, currency: 'usd' }, earnings }, ...props,
 })
@@ -418,62 +420,50 @@ test('earnings show what was earned and how to start withdrawing', () => {
   assert.match(html, /\$12\.50/)
   assert.match(html, /\$8</)
   assert.match(html, /held for 120 days/)
-  // The payout account is connected on mobius.you, signed in, never from here.
+  // Payout details are set up on mobius.you, signed in, never from here.
   assert.match(html,
-    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Connect with Stripe<\/a>/)
-  assert.match(html, /Withdrawing: Connect your Stripe account first\./)
-  assert.doesNotMatch(html, /Disconnect/)
+    /<a class="settings__btn settings__btn--sm" href="https:\/\/www\.mobius\.you\/account\/payouts" target="_blank" rel="noopener noreferrer">Set up payouts<\/a>/)
+  assert.match(html, /Withdrawing: Set up your payout details first\./)
 })
 
 test('a paired service that is not mobius.you is named by its host, with no sign-in link', () => {
   // Only the earnings panel: the wallet above names its own host.
   const panel = markup => markup.slice(markup.indexOf('credits-earnings-title'))
   const html = panel(withEarnings(EARNINGS, { earnings: { serviceHost: 'credits.example.net' } }))
-  assert.match(html, /Connect your Stripe account with the credits service at credits\.example\.net\./)
+  assert.match(html, /Set up your payout details with the credits service at credits\.example\.net\./)
   assert.doesNotMatch(html, /mobius\.you|signed in|<a /)
-  assert.doesNotMatch(html, /Connect with Stripe/)
+  assert.doesNotMatch(html, /Set up payouts/)
 
-  const linked = panel(withEarnings({ ...EARNINGS, connected: true, transfers_active: true },
+  const linked = panel(withEarnings({ ...EARNINGS, recipient: BANK },
     { earnings: { serviceHost: 'credits.example.net' } }))
   assert.doesNotMatch(linked, /mobius\.you|<a /)
 })
 
-test('a linked Stripe account can receive a withdrawal and is managed on mobius.you', () => {
+test('payout details that are ready take a withdrawal and are managed on mobius.you', () => {
   const html = withEarnings({
-    ...EARNINGS, connected: true, transfers_active: true, destination: '…a1b2',
-    withdraw_available: true, withdrawable_micro: 8_000_000, withdraw_unavailable_reason: null,
-    destination_ref: 'account-a',
+    ...EARNINGS, recipient: BANK, withdraw_available: true, withdrawable_micro: 8_000_000,
+    withdraw_unavailable_reason: null, destination_ref: 'account-a',
   }, { earnings: { pairing: 'p-old' } })
-  assert.match(html, /Linked to your Stripe account \(…a1b2\)\./)
-  // Managing the account sits under the Stripe row, opened like Railway's.
-  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-stripe"/)
-  assert.doesNotMatch(html, /Connect with Stripe/)
-  assert.match(html, /<button[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw to Stripe/)
-  assert.match(html, /settings-badge--success[^>]*>Connected/)
-  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>Withdraw to Stripe/)
-})
-
-test('an unconfirmed withdrawal offers a safe check instead of a second send', () => {
-  const html = withEarnings({
-    ...EARNINGS, connected: true, transfers_active: true,
-    withdraw_available: true, withdrawal_unresolved: true,
-  })
-  assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
-  assert.match(html, /never starts another/)
+  assert.match(html, /Withdrawals go to your bank account in Germany \(EUR\)\./)
+  // Managing them sits under the Payouts row, opened like Railway's.
+  assert.match(html, /<button[^>]*aria-expanded="false"[^>]*aria-controls="credits-earnings-payouts"/)
+  assert.match(html, /settings-badge--success[^>]*>Ready/)
+  assert.match(html, /<button(?![^>]*disabled)[^>]*class="settings__btn settings__btn--sm"[^>]*>Withdraw</)
 })
 
 for (const [status, reason] of [
-  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
+  ['pending', 'a withdrawal is still being sent'],
   ['pending', 'credits are owing; the debt must be paid before this withdrawal can be sent'],
+  ['needs_review', 'a withdrawal is held for a person at Möbius to check with Stripe; it is usually settled within two working days'],
 ]) {
-  test(`a withdrawal waiting on something else says what, not to check again (${status})`, () => {
+  test(`an open withdrawal says where it stands and offers only a check (${reason})`, () => {
     const html = withEarnings({
-      ...EARNINGS, connected: true, transfers_active: true, withdrawal_status: status,
+      ...EARNINGS, recipient: BANK, withdrawal_status: status, withdrawable_micro: 8_000_000,
       withdraw_available: false, withdrawal_unresolved: true, withdraw_unavailable_reason: reason,
     })
     assert.ok(html.includes(`Withdrawing: ${reason[0].toUpperCase()}${reason.slice(1)}.`))
-    assert.doesNotMatch(html, /check again|Checking it/i)
-    assert.match(html, /<button[^>]*disabled=""[^>]*>Check withdrawal/)
+    assert.match(html, /<button(?![^>]*disabled)[^>]*>Check withdrawal/)
+    assert.doesNotMatch(html, />Withdraw</)
   })
 }
 
@@ -490,44 +480,54 @@ test('a wallet without earnings or payout access shows neither an earnings panel
 })
 
 test('payout outcomes say where the money went or that it is safe', () => {
-  assert.deepEqual(payoutOutcome('withdraw', { status: 'done', amount: '8.00' }, 'usd'),
-    { provisional: false, text: '$8 is on its way to your Stripe account.' })
-  const pending = payoutOutcome('withdraw', { status: 'pending', amount: '8.00' }, 'usd')
+  const answer = { receive_amount_minor: 34_123, receive_currency: 'bam', quote: null }
+  assert.deepEqual(payoutOutcome('confirm', { ...answer, status: 'sent' }, 'gbp'),
+    { provisional: false, text: '341.23 BAM is on its way to your bank.' })
+  const pending = payoutOutcome('confirm', { ...answer, status: 'pending' }, 'gbp')
   assert.equal(pending.provisional, true)
   assert.match(pending.text, /money is safe/)
-  const review = payoutOutcome('withdraw', { status: 'needs_review', amount: '8.00' }, 'usd')
+  const review = payoutOutcome('confirm', { ...answer, status: 'needs_review' }, 'gbp')
   assert.equal(review.provisional, true)
   assert.match(review.text, /person at Möbius/)
-  // Reversed: the transfer comes back to earnings, but any debt repaid before
-  // it stays repaid, so nothing promises the earnings are as they were.
-  const reversed = payoutOutcome('withdraw', { status: 'reversed', amount: '8.00' }, 'usd')
-  assert.deepEqual(reversed,
-    { provisional: false, text: 'Stripe reversed this transfer, and $8 went back to your earnings.' })
-  assert.doesNotMatch(reversed.text, /unchanged/)
+  assert.deepEqual(payoutOutcome('cancel', { ...answer, status: 'canceled' }, 'gbp'),
+    { provisional: false, text: 'Withdrawal cancelled. The money is back in your earnings.' })
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'canceled' }, 'gbp').text, /was not sent/)
+  assert.match(payoutOutcome('confirm', { ...answer, status: 'returned' }, 'gbp').text, /bank returned.*less Stripe’s fee/)
+})
+
+test('a quote sends nothing: a first one shows itself, and a replacement asks again', () => {
+  assert.deepEqual(payoutOutcome('quote', { payout_id: 'w-1' }, 'gbp'), { provisional: true, text: null })
+  const replaced = payoutOutcome('confirm', { status: 'quoted', quote: { payout_id: 'w-1', quote_version: 2 } }, 'gbp')
+  assert.equal(replaced.provisional, false)
+  assert.match(replaced.text, /nothing was sent.*confirm again/)
 })
 
 test('a receipt without a readable amount never states one', () => {
   for (const amount of [undefined, null, '', 'NaN', 'abc', '-8.00', '8.00.1', {}, '1e3']) {
-    const sent = payoutOutcome('withdraw', { status: 'done', amount }, 'usd').text
-    assert.equal(sent, 'Your withdrawal is on its way to your Stripe account.', String(amount))
-    const returned = payoutOutcome('withdraw', { status: 'reversed', amount }, 'usd').text
-    assert.equal(returned, 'Stripe reversed this transfer, and the withdrawal amount went back to your earnings.')
+    const sent = payoutOutcome('confirm', { status: 'sent', receive_amount_minor: amount, receive_currency: 'bam' }, 'usd').text
+    assert.equal(sent, 'Your withdrawal is on its way to your bank.', String(amount))
     const kept = payoutOutcome('convert', { status: 'done', amount }, 'usd').text
     assert.equal(kept, 'Your earnings became credits, after paying off any credits you owed.')
-    for (const text of [sent, returned, kept]) assert.doesNotMatch(text, /\$|NaN/)
   }
 })
 
-test('only a confirmed reversal says nothing moved; any other answer is unknown, not a failure', () => {
+test('any answer that does not say what happened is unknown, not a failure', () => {
   for (const result of [{}, null, undefined, { status: '' }, { status: 'processing', amount: '8.00' }]) {
-    for (const action of ['withdraw', 'convert']) {
+    for (const action of ['confirm', 'cancel', 'convert']) {
       const outcome = payoutOutcome(action, result, 'gbp')
       assert.equal(outcome.provisional, true)
       assert.doesNotMatch(outcome.text, /unchanged|did not go through|on its way|of earnings became credits/)
       assert.match(outcome.text, /could not confirm/)
     }
   }
-  assert.match(payoutOutcome('withdraw', {}, 'gbp').text, /checking never starts another/)
+  assert.match(payoutOutcome('confirm', {}, 'gbp').text, /checking never starts another/)
+})
+
+test('received amounts use the bank currency’s own minor unit', () => {
+  for (const [amount, currency, text] of [
+    [34_123, 'bam', '341.23 BAM'], [12_000, 'gbp', '£120.00'], [12_345, 'jpy', '12345 JPY'],
+    [500, 'mga', '500 MGA'], [12_345, 'kwd', '12.345 KWD'], [null, 'bam', ''], [1.5, 'bam', ''], [100, null, ''],
+  ]) assert.equal(receivedMoney(amount, currency), text)
 })
 
 test('a payout request lost on the way is uncertain; a refusal is definite', () => {
@@ -537,7 +537,7 @@ test('a payout request lost on the way is uncertain; a refusal is definite', () 
     assert.equal(payoutErrorUncertain(lost), true, String(lost?.status))
   }
   for (const refused of [error(409, 'pairing_changed'), error(409), error(422), error(400), error(403),
-    error(502, 'payouts_unsupported')]) {
+    error(502, 'payouts_unsupported'), error(503, 'withdrawal_refused')]) {
     assert.equal(payoutErrorUncertain(refused), false, `${refused.status} ${refused.code}`)
   }
 })

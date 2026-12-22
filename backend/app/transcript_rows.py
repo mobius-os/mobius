@@ -325,6 +325,17 @@ def reverse_iter(db, chat) -> Iterator[tuple[int, object]]:
   return _stream(db, _flushed(db, chat), descending=True)
 
 
+def last_assistant(db, chat):
+  """The chat's newest assistant body, or None, reading only that one row.
+
+  Walking `reverse_iter` for this decodes the whole transcript first (the ORM
+  buffers every row), which a list that asks it of many chats cannot afford.
+  """
+  return db.execute(select(_M.body).where(
+    _M.chat_id == _flushed(db, chat), _M.role == "assistant",
+  ).order_by(_M.seq.desc()).limit(1)).scalar()
+
+
 def read_all(db, chat) -> list:
   return [body for _seq, body in _stream(db, _flushed(db, chat))]
 
