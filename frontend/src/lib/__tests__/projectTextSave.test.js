@@ -343,6 +343,37 @@ test('a save is found many changes back, and at the name its file has now', asyn
   assert.ok(moved.unanswered)
 })
 
+test('a rename from before the save is of another file: typing stays where it was saved', async () => {
+  // a.txt was renamed and a new a.txt made before this page heard of either.
+  const reused = async (lands, { pruned = false } = {}) => {
+    const server = fakeServer('a.txt', 'one\n')
+    const since = server.log.rows.length
+    server.files['b.txt'] = 'the first file\n'
+    server.record({ kind: 'path_moved', prior_path: 'a.txt', path: 'b.txt', txn_id: 'someone-else' })
+    server.record({ path: 'a.txt', txn_id: 'someone-else' })
+    const from = { path: 'a.txt', base: 'one\n', baseRevision: revisionOf('one\n'), typedFrom: null, since }
+    loseNext(server, { lands })
+    const { unanswered } = await saveTypedText(server.source, { ...from, text: 'mine\n' }).then(() => null, error => error)
+    if (pruned) server.log.pruned = 1
+    return [server, text => saveTypedText(server.source, { ...from, text, unanswered })]
+  }
+  for (const lands of [true, false]) {
+    const [server, again] = await reused(lands)
+    assert.equal((await again('mine, longer\n')).saved, 'mine, longer\n')
+    assert.deepEqual(server.files, { 'a.txt': 'mine, longer\n', 'b.txt': 'the first file\n' })
+  }
+  // Found, although the log starts after the page last heard of it.
+  const [landed, on] = await reused(true, { pruned: true })
+  landed.record({ kind: 'path_moved', prior_path: 'a.txt', path: 'c.txt', txn_id: 'someone-else' })
+  const moved = await on('mine\n').then(() => null, error => error)
+  assert.equal(moved?.movedTo, 'c.txt', 'a rename after the save is followed')
+  // Nothing to go by: the file with this name is a choice, never a guess.
+  const [lost, retry] = await reused(false, { pruned: true })
+  const cause = await retry('mine\n').then(() => null, error => error)
+  assert.equal(cause?.choice?.unsure, true)
+  assert.equal(lost.files['b.txt'], 'the first file\n')
+})
+
 test('a connection lost while settling keeps the save to settle; a refusal says its own reason', async () => {
   const server = fakeServer('a.txt', 'one\n')
   const again = await loseSave(server, 'one\n', 'mine\n', true)
@@ -370,6 +401,11 @@ test('a file that is no longer text is a choice, never written over', async () =
   binary(landed)
   await assert.rejects(again('mine, longer\n'), error => error.choice?.notText === true)
   assert.equal(landed.writes.length, 1)
+  // Also a .json file that a host serves as it is.
+  const asJson = fakeServer('a.txt', 'one\n')
+  const retry = await loseSave(asJson, 'one\n', 'mine\n', true)
+  asJson.source.readFile = async () => json({ not: 'an answer' })
+  await assert.rejects(retry('mine\n'), error => error.choice?.notText === true)
   // An ordinary save finds it too.
   const ordinary = fakeServer('a.txt', 'one\n')
   binary(ordinary)

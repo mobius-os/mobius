@@ -769,7 +769,12 @@ export default function ProjectFinder({
   // being left.
   useEffect(() => { shownRef.current = { selected, dirty, content, baseline, revision } })
 
-  const refreshSelectedFromRemote = useCallback(async ({ force = false, change = null } = {}) => {
+  // `replacing`: the text the person chose to give up for the file as it is
+  // now. Typing added while it was read was not part of that choice, so the
+  // choice then stays open.
+  const refreshSelectedFromRemote = useCallback(async ({ replacing = null, change = null } = {}) => {
+    const force = replacing !== null
+    const typedSince = () => force && liveFileRef.current.content !== replacing
     const snapshot = liveFileRef.current
     if (!snapshot?.selected) return
     const selectedAtStart = snapshot.selected
@@ -808,7 +813,7 @@ export default function ProjectFinder({
       if (hold === 'held' && !force) return
       // Still waiting for a choice: between the typing and the file as it is now.
       const choice = choicesRef.current[selectedAtStart]
-      if (!force && choice) {
+      if (choice && (!force || typedSince())) {
         askChoice(selectedAtStart, { content: data.content, revision: nextRevision, unsure: choice.unsure })
         return
       }
@@ -854,7 +859,7 @@ export default function ProjectFinder({
     if (!force && nextRevision && nextRevision === liveFileRef.current?.revision) return
     const blob = await res.blob()
     if (liveFileRef.current?.selected !== selectedAtStart) return
-    if (!force && (liveFileRef.current.dirty || choicesRef.current[selectedAtStart])) {
+    if (typedSince() || (!force && (liveFileRef.current.dirty || choicesRef.current[selectedAtStart]))) {
       // No longer text, with typing not saved yet: a save in flight finds
       // that out itself; otherwise ask now.
       if (!savingRef.current) askChoice(selectedAtStart, { notText: true })
@@ -1185,16 +1190,22 @@ export default function ProjectFinder({
     if (!selected || busy || saving) return
     setBusy(true); setError('')
     try {
+      const original = selected
+      const copied = { content, revision: await textRevision(content) }
       const target = await saveDraftCopy(selected, async path => {
         await jsonOrThrow(await source.writeFile(path, content, null), 'Draft copy failed:')
       })
-      const original = selected
       const removed = !!remoteChange?.deleted
       await refetchWorkspace()
       await refreshOutputAfterSourceChange(target)
       // The copy holds the draft now: the original's tab reloads the shared
       // version, or closes when that file is gone.
       settledRef.current = original
+      // Typing added while the copy was made goes on in the copy.
+      const live = liveFileRef.current
+      if (live?.selected === original && live.content !== copied.content) {
+        setDrafts(current => ({ ...current, [target]: { content: live.content, baseline: copied.content, revision: copied.revision } }))
+      }
       choiceMade(original)
       openFileAt(target)
       if (removed) forgetRemoved(original)
@@ -1208,7 +1219,7 @@ export default function ProjectFinder({
     if (busy || saving) return
     setBusy(true); setError('')
     try {
-      await refreshSelectedFromRemote({ force: true })
+      await refreshSelectedFromRemote({ replacing: content })
     } catch (cause) {
       setError(saveFailure(cause).offline ? 'Couldn’t load the latest version. Your text is still here.' : cause?.message || 'Could not load the latest version.')
     } finally { setBusy(false) }

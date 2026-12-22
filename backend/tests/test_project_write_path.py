@@ -2533,6 +2533,16 @@ def test_a_save_sent_again_after_the_file_stopped_being_text_says_so(client, aut
   assert (_root(db, project) / "notes.md").read_bytes() == binary
 
 
+def test_a_json_file_that_is_not_text_is_not_served_as_an_answer_with_text(client, auth, db):
+  project = _project(client, auth)
+  _save(client, auth, project, "data.json", "{}\n", None)
+  path = f"/api/projects/{project}/file?path=data.json"
+  assert client.get(path, headers=auth).json()["content"] == "{}\n"
+  (_root(db, project) / "data.json").write_bytes(b"\xff\xfe{}")
+  raw = client.get(path, headers=auth)
+  assert (raw.headers["content-type"], raw.content) == ("application/octet-stream", b"\xff\xfe{}")
+
+
 def test_a_save_is_named_in_the_projects_changes(client, auth, db):
   """What an editor that never heard back looks for (projectTextSave.js)."""
   project = _project(client, auth)

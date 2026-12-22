@@ -198,7 +198,8 @@ def list_entries(
 
 
 def read_file(target: Path, path: str) -> tuple[dict | None, str]:
-  """Return a UTF-8 payload when possible, otherwise its media type."""
+  """Return a UTF-8 payload when possible, otherwise its media type: never
+  JSON, which is how a caller's answer says it holds the payload."""
   if not target.is_file():
     raise FileNotFoundError(path)
   if target.stat().st_size > READ_MAX:
@@ -222,7 +223,8 @@ def read_file(target: Path, path: str) -> tuple[dict | None, str]:
         "revision": hashlib.sha256(raw).hexdigest(),
       }, media_type
     except UnicodeDecodeError:
-      pass
+      if media_type == "application/json":
+        media_type = "application/octet-stream"
   return None, media_type
 
 

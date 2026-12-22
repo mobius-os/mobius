@@ -105,18 +105,22 @@ async function readText(source, path) {
   if (latest.status === 404) throw needsChoice({ deleted: true })
   if (latest.ok && !(latest.headers.get('content-type') || '').includes('application/json')) throw needsChoice({ notText: true })
   const data = await jsonOrThrow(latest, 'File refresh failed:')
+  // A .json file that is not text, from a host that serves it as it is.
+  if (typeof data?.content !== 'string') throw needsChoice({ notText: true })
   return { content: data.content, revision: data.revision || null }
 }
 
 /**
  * What the project's changes since `save` was first sent say about it:
- * { landed: true | false | null (they cannot say), at: where its file is
- * now }. A host that does not recognize a save sent again still names every
- * save in its changes.
+ * { landed: true | false | null (they cannot say), at: where the file it
+ * landed in is now }. A host that does not recognize a save sent again still
+ * names every save in its changes. Only moves after the save count: one before
+ * it can be of another file that had this name. A save that never landed is
+ * told of a move when it is sent, by the revision it replaces.
  */
 async function savedBefore(source, save) {
-  let at = save.path
-  if (!source.changes || save.since == null) return { landed: null, at }
+  if (!source.changes || save.since == null) return { landed: null }
+  let at = null
   let after = save.since
   let landed = null
   for (let page = null; !page || page.truncated;) {
@@ -126,8 +130,10 @@ async function savedBefore(source, save) {
     // (`truncated`, which also says there is more to read).
     if (!page && !next.truncated) landed = false
     for (const row of rows) {
-      if (row.txn_id === save.id) landed = true
-      if (row.kind === 'path_moved' && row.prior_path && row.path) at = movedPath(at, row.prior_path, row.path)
+      if (row.txn_id === save.id) {
+        landed = true
+        at = row.path
+      } else if (at && row.kind === 'path_moved' && row.prior_path && row.path) at = movedPath(at, row.prior_path, row.path)
     }
     if (!rows.length || !(next.cursor > after)) break
     after = next.cursor
@@ -142,7 +148,7 @@ async function savedBefore(source, save) {
 async function settle(source, path, save) {
   try {
     const { landed, at } = await savedBefore(source, save)
-    if (at !== path) throw movedTo(at, save)
+    if (at && at !== path) throw movedTo(at, save)
     if (landed === false) return null
     const now = await readText(source, path)
     // The file holds the save's own text: nothing to choose either way.
@@ -179,9 +185,9 @@ export async function saveTypedText(source, { path, text, base, baseRevision, ty
   let handedOver = false
   for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
     // `typed`: the editor's text this save stands for; `text`: that text
-    // combined with what the file held at `expected` (`from`). `path` and
-    // `since`: where the changes that tell what became of it start.
-    const save = again || { id: newSaveId(), path, since, typed: text, text: mine, from, expected, opened }
+    // combined with what the file held at `expected` (`from`). `since`:
+    // where the changes that tell what became of it start.
+    const save = again || { id: newSaveId(), since, typed: text, text: mine, from, expected, opened }
     if (!landed) {
       try {
         landed = await send(source, path, save)

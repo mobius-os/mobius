@@ -39,7 +39,7 @@ const revisionOf = async text => Array.from(
 
 // The project on its server. `away`: how a save fails without an answer,
 // after it landed ('lost') or before it arrived ('unreachable', 'host').
-// `log`: the changes made there; `pruned`: how many of them it has dropped.
+// While away, nothing else is answered either. `log`: the changes made there; `pruned`: how many of them it has dropped.
 let server
 function fileSource() {
   const own = server
@@ -47,18 +47,21 @@ function fileSource() {
     id: 'project-1',
     liveSync: true,
     keepVersion: async () => new Response(null, { status: 204 }),
-    changes: async cursor => json({
-      cursor: own.log.length,
-      changes: cursor === null ? [] : own.log.slice(Math.max(cursor, own.pruned)),
-      truncated: cursor !== null && cursor < own.pruned,
-    }),
+    changes: async cursor => {
+      if (own.away) throw new TypeError('Failed to fetch')
+      return json({
+        cursor: own.log.length,
+        changes: cursor === null ? [] : own.log.slice(Math.max(cursor, own.pruned)),
+        truncated: cursor !== null && cursor < own.pruned,
+      })
+    },
     filesKey: path => ['projects', 'files', 'project-1', path],
     gitStatusKey: () => ['projects', 'git', 'project-1', 'status'],
     gitDiffKey: path => ['projects', 'git', 'project-1', 'diff', path],
     files: async () => json({ entries: [] }),
     gitStatus: async () => json({ available: false }),
     gitDiff: async () => json({ available: false }),
-    readFile: async path => (own.binary ? new Response(new Uint8Array([0xff, 0xfe]), { headers: { 'content-type': 'application/octet-stream' } }) : path in own.files
+    readFile: async path => (await own.reading, own.binary ? new Response(new Uint8Array([0xff, 0xfe]), { headers: { 'content-type': 'application/octet-stream' } }) : path in own.files
       ? json({ content: own.files[path], revision: await revisionOf(own.files[path]) })
       : json({ detail: 'Not found' }, 404)),
     writeFile: async (path, content, expected, { saveId } = {}) => {
@@ -67,7 +70,7 @@ function fileSource() {
       if (own.away === 'host') return json({ detail: 'Couldn’t reach @ana’s Möbius. Try again soon.' }, 502)
       const now = own.files[path]
       if (saveId && own.landed.has(saveId)) return json({ ok: true, revision: await revisionOf(now), content: now })
-      if (now === undefined || await revisionOf(now) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
+      if (now === undefined ? expected !== null : await revisionOf(now) !== expected) return json({ detail: { code: 'file_revision_conflict' } }, 409)
       own.files[path] = content
       own.landed.add(saveId)
       own.log.push({ path, txn_id: saveId })
@@ -101,19 +104,27 @@ async function typeWhileAway(away, typed) {
     props,
     type: text => all().find(element => typeof element.props.onChange === 'function' && element.props.label === 'Edit notes.txt').props.onChange(text),
     text: () => all().find(element => element.props.label === 'Edit notes.txt')?.props.value,
+    edit: async () => {
+      assert.ok(await until(() => finder.button('Edit')), 'the file is open')
+      finder.button('Edit').props.onClick()
+      assert.ok(await until(() => finder.text() !== undefined), 'the editor is open')
+    },
     status: () => textOf(all().find(element => element.props.className === 'project-source-editor__state')),
     warning: () => textOf(all().find(element => element.props.className === 'projects-error' && element.props.role === 'alert')),
     button: label => all().find(element => element.type === 'button' && textOf(element).trim() === label),
   }
-  await settle()
-  finder.button('Edit').props.onClick()
-  await settle()
-  server.away = away
-  finder.type(typed)
-  assert.ok(await until(() => waiting().length === 1), 'it waits to try again')
-  assert.equal(finder.status(), 'Not saved')
-  assert.match(finder.warning(), /saves by itself when the connection is back/)
-  return finder
+  try {
+    await finder.edit()
+    server.away = away
+    finder.type(typed)
+    assert.ok(await until(() => waiting().length === 1), 'it waits to try again')
+    assert.equal(finder.status(), 'Not saved')
+    assert.match(finder.warning(), /saves by itself when the connection is back/)
+    return finder
+  } catch (cause) {
+    view.unmount()
+    throw cause
+  }
 }
 
 test('a save that never arrived lands by itself once the connection is back', async () => {
@@ -190,7 +201,10 @@ async function askWhichStays() {
   server.pruned = server.log.length
   server.away = null
   retryNow()
-  assert.ok(await until(() => finder.button('Load latest')))
+  if (!await until(() => finder.button('Load latest'))) {
+    finder.view.unmount()
+    assert.fail('it asks which text stays')
+  }
   return finder
 }
 const quiet = () => new Promise(resolve => setTimeout(resolve, 80))
@@ -207,15 +221,14 @@ test('nothing saves a file that waits for a choice: not Done, not another tab, n
     await quiet()
     assert.equal(finder.button('Load latest'), undefined, 'the choice is about the other file')
     show('notes.txt')
-    await settle()
+    assert.ok(await until(() => finder.button('Load latest')), 'the choice comes back with the file')
     await quiet()
     assert.equal(server.tries, tries)
     assert.equal(server.files['notes.txt'], 'theirs\n')
     assert.equal(finder.text(), 'mine\n')
     finder.button('Load latest').props.onClick()
     assert.ok(await until(() => !finder.button('Load latest')))
-    finder.button('Edit').props.onClick()
-    await settle()
+    await finder.edit()
     assert.equal(finder.text(), 'theirs\n')
     finder.type('theirs, and mine\n')
     assert.ok(await until(() => server.files['notes.txt'] === 'theirs, and mine\n'), 'typing saves again')
@@ -234,8 +247,7 @@ test('a newer edit while the choice waits is offered, not combined', async () =>
     assert.equal(finder.text(), 'mine\n')
     finder.button('Load latest').props.onClick()
     assert.ok(await until(() => !finder.button('Load latest')))
-    finder.button('Edit').props.onClick()
-    await settle()
+    await finder.edit()
     assert.equal(finder.text(), 'one\n')
   } finally { finder.view.unmount() }
 })
@@ -253,5 +265,40 @@ test('typing on a file that stopped being text is kept for a choice', async () =
     finder.button('Done').props.onClick()
     await quiet()
     assert.equal(server.tries, tries)
+  } finally { finder.view.unmount() }
+})
+
+for (const binary of [false, true]) {
+  test(`typing added after Load latest is kept, and the choice with it (${binary ? 'a file no longer text' : 'text'})`, async () => {
+    const finder = await askWhichStays()
+    try {
+      let arrive
+      server.reading = new Promise(resolve => { arrive = resolve })
+      server.binary = binary
+      finder.button('Load latest').props.onClick()
+      await settle()
+      finder.type('mine, and more\n')
+      arrive()
+      await quiet()
+      assert.equal(finder.text(), 'mine, and more\n')
+      assert.ok(finder.button('Load latest'), 'the choice is still open')
+      assert.equal(server.files['notes.txt'], 'theirs\n')
+      finder.button('Load latest').props.onClick()
+      assert.ok(await until(() => !finder.button('Load latest')))
+      assert.equal(finder.text(), undefined)
+    } finally { finder.view.unmount() }
+  })
+}
+
+test('typing added while a copy is made goes on in the copy', async () => {
+  const finder = await askWhichStays()
+  try {
+    const open = file => finder.view.rerender({ ...finder.props, file, openFiles: ['notes.txt', file], onOpenFile: open })
+    open('notes.txt')
+    finder.button('Keep as a new file').props.onClick()
+    finder.type('mine, and more\n')
+    const copy = () => Object.keys(server.files).find(path => !['notes.txt', 'other.txt'].includes(path))
+    assert.ok(await until(() => copy() && server.files[copy()] === 'mine, and more\n'))
+    assert.equal(server.files['notes.txt'], 'theirs\n')
   } finally { finder.view.unmount() }
 })
