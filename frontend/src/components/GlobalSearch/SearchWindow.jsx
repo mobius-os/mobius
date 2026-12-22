@@ -82,8 +82,9 @@ export function useSearchCursor({ count, resetKey, onPick }) {
   const active = count ? Math.min(cursor, count - 1) : -1
   const onKeyDown = useCallback(event => {
     // Enter and arrows inside an input method belong to it; React's own event
-    // does not carry that flag.
-    if (event.nativeEvent?.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
+    // does not carry that flag. Safari sends the Enter that confirms a word
+    // after composing ended, marked only by keyCode 229.
+    if (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
     if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && count) {
       event.preventDefault()
       setCursor(Math.max(0, Math.min(count - 1, active + (event.key === 'ArrowDown' ? 1 : -1))))

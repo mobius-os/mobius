@@ -60,7 +60,10 @@ test('Enter picks only what is shown, and never while an input method is composi
   await picker()
   const field = page.getByRole('combobox')
   await field.fill('Seed')
-  await field.evaluate(node => node.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true })))
+  // The second is Safari's, sent once composing has ended.
+  for (const composing of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+    await field.evaluate((node, init) => node.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })), composing)
+  }
   assert.deepEqual(await linked(), [])
   // A refresh that fails leaves the chats it had, still shown and still usable.
   await page.evaluate(async () => { window.failList = true; await window.client.refetchQueries({ queryKey: ['projects', 'linkable-chats'] }) })
