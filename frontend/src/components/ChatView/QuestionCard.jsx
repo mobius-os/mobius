@@ -13,7 +13,12 @@ import {
   readQuestionDraft,
   writeQuestionDraft,
 } from './questionDraft.js'
-import { autoGrowTextarea, textareaUsesNativeSizing } from './composerTextareaSizing.js'
+import {
+  autoGrowTextarea,
+  holdTextareaHeightForComposition,
+  releaseTextareaCompositionHold,
+  textareaUsesNativeSizing,
+} from './composerTextareaSizing.js'
 import { placeCaretAtTextEnd } from './composerFocusPolicy.js'
 import { isInlineEditorSubmit, isPlainTextPasteShortcut } from './composerShortcuts.js'
 import {
@@ -193,6 +198,13 @@ export function CustomAnswerArea({
       onChange={e => onChange(e.target.value)}
       onPaste={handlePaste}
       onKeyUp={() => { plainPasteRef.current = false }}
+      // Voice typing rewrites its whole phrase per interim result: the field
+      // must not collapse between the removal and the replacement, or the
+      // chat at its bottom bounces on every update.
+      onCompositionStart={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionUpdate={e => holdTextareaHeightForComposition(e.currentTarget)}
+      onCompositionEnd={e => releaseTextareaCompositionHold(e.currentTarget)}
+      onBlur={e => releaseTextareaCompositionHold(e.currentTarget)}
       onFocus={e => placeCaretAtTextEnd(e.currentTarget)}
       readOnly={answered}
       disabled={disabled && !answered}
