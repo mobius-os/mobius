@@ -17,8 +17,10 @@ hook context, and `/api/skills` has the descriptions.
   It is the only in-turn path: a hook Codex did not discover, or whose call
   failed, leaves the restore to the next turn start and ``owner_input`` list.
 
-Delegated helpers get their assignment brief and the skills: the owner's request list
-belongs to the top-level chat, and a helper asks its parent instead.
+Each turn gets back only what its start gives. A delegated helper gets its
+assignment brief: the owner's request list belongs to the top-level chat, and
+a helper asks its parent instead. Neither a helper nor a confined agent is
+given the skill list.
 """
 from __future__ import annotations
 
@@ -74,7 +76,7 @@ class CompactionContextRefresh:
     return text or ""
 
 
-def compaction_context(db, chat_id, run_id, *, delegated):
+def compaction_context(db, chat_id, run_id, *, delegated, skills=False):
   """The skills, the Goal brief and a top-level turn's open requests, now.
 
   The lead line names where each part is read whole, so a provider that
@@ -82,7 +84,6 @@ def compaction_context(db, chat_id, run_id, *, delegated):
   """
   from app.config import get_settings
   from app.goals import turn_goal_brief
-  from app.skills import installed_skill_files
 
   parts, reads = [], []
   brief = turn_goal_brief(db, chat_id, run_id, delegated=delegated)
@@ -101,18 +102,22 @@ def compaction_context(db, chat_id, run_id, *, delegated):
     if requests:
       parts.append(requests)
       reads.append("open owner requests follow (owner_input with op list shows them)")
-  skill_files = installed_skill_files(Path(get_settings().data_dir) / "shared" / "skills")
-  if skill_files:
-    reads.append("installed skills, each read in full before its kind of work (GET /api/skills "
-                 f"describes them): {skill_files}")
+  if skills:
+    from app.chat import AVAILABLE_SKILLS_CONTEXT_LIMIT
+    from app.skills import installed_skill_files
+    files = installed_skill_files(
+      Path(get_settings().data_dir) / "shared" / "skills", limit=AVAILABLE_SKILLS_CONTEXT_LIMIT)
+    if files:
+      reads.append("installed skills, each read in full before its kind of work (GET /api/skills "
+                   f"describes them): {files}")
   if not reads:
     return ""
   return "\n".join((f"Context was compacted; {'; '.join(reads)}.", "\n\n".join(parts))).rstrip()
 
 
-def compaction_context_refresh(chat_id, run_id, *, delegated):
+def compaction_context_refresh(chat_id, run_id, *, delegated, skills=False):
   def load():
     from app.database import SessionLocal
     with SessionLocal() as db:
-      return compaction_context(db, chat_id, run_id, delegated=delegated)
+      return compaction_context(db, chat_id, run_id, delegated=delegated, skills=skills)
   return CompactionContextRefresh(load)

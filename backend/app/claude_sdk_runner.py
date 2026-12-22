@@ -117,6 +117,7 @@ from app.process_groups import (
 )
 from app.runner_registry import RunnerKind, registry
 from app.runtime_types import RunnerResult, prompt_not_sent_result
+from app.skills import SKILL_FILE_NAME
 from app.viewed_images import chat_media_dir
 
 log = logging.getLogger(__name__)
@@ -261,18 +262,31 @@ CLAUDE_BUILTIN_TOOLS = (
 )
 
 
+def claude_setting_sources(folder_settings: bool) -> list[str]:
+  """The Claude settings files a session loads.
+
+  The user's always: Möbius keeps its own defaults there (transcript cleanup,
+  attribution). A folder's own, which can declare hooks, only where the owner
+  allows it. Never None: Claude Code then loads every source.
+  """
+  return ["user", "project"] if folder_settings else ["user"]
+
+
 def native_skill_options(cwd: str, env: dict[str, str]) -> dict[str, Any]:
   """The SDK options that offer the `Skill` tool, or nothing.
 
   Möbius lists its own skills as `<available_skills>` on every provider. This
   covers only `.claude/skills` in the session's folder (a project's copy can
   bring them) and the owner's own Claude folder. Naming them keeps every
-  bundled and synced skill out of the list.
+  bundled and synced skill out of the list. The SDK refuses the whole session
+  over one name it cannot quote, so a folder named oddly is left out.
   """
-  roots = [Path(cwd) / ".claude" / "skills"]
-  if env.get("CLAUDE_CONFIG_DIR"):
-    roots.append(Path(env["CLAUDE_CONFIG_DIR"]) / "skills")
-  names = sorted({entry.parent.name for root in roots for entry in root.glob("*/SKILL.md")})
+  config = env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude"
+  names = sorted({
+    entry.parent.name
+    for root in (Path(cwd) / ".claude" / "skills", Path(config) / "skills")
+    for entry in root.glob("*/SKILL.md") if SKILL_FILE_NAME.fullmatch(entry.parent.name)
+  })
   return {"skills": names} if names else {}
 
 
@@ -1637,8 +1651,8 @@ async def run_claude_sdk_turn(
       Stop or delete during startup supersedes it, and the turn then ends
       before sending its prompt instead of running unseen.
     bc: Chat broadcast object with a publish(event) method.
-    skills_enabled: When True, load the owner's user and project Claude
-      settings (`setting_sources`) and the skills those folders carry
+    skills_enabled: When True, also load the session folder's own Claude
+      settings (`claude_setting_sources`) and the skills it and the owner carry
       (`native_skill_options`). Möbius's skills do not depend on it: every
       session gets them as `<available_skills>`.
     connector_plan: Detached owner-managed MCP configuration built before the
@@ -2205,9 +2219,7 @@ async def run_claude_sdk_turn(
       # native skills cannot silently add an unreviewed server beside the
       # explicit Möbius control and connector set below.
       "strict_mcp_config": True,
-      "setting_sources": (
-        ["user", "project"] if skills_enabled else None
-      ),
+      "setting_sources": claude_setting_sources(skills_enabled and app_room is None),
       "include_partial_messages": True,
       "max_buffer_size": _CLAUDE_SDK_MAX_BUFFER_SIZE,
       # Chat text is data, not a Claude Code command line: the SDK marks each
@@ -2251,7 +2263,6 @@ async def run_claude_sdk_turn(
     if app_room is not None:
       # The room limits a confined agent, and Möbius serves its web: Claude's
       # own page fetch runs inside the room, which has no internet.
-      options_kwargs["setting_sources"] = None
       options_kwargs["cli_path"] = app_room.claude_launcher(_CLAUDE_CLI)
       options_kwargs["disallowed_tools"] += [
         "WebFetch", *(() if app_room.web else ("WebSearch",)),

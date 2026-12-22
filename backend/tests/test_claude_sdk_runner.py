@@ -4981,6 +4981,7 @@ async def test_a_turn_offers_exactly_the_chosen_builtin_tools(
     "WebFetch", "WebSearch", "Write",
   ]
   assert options.skills is None
+  assert options.setting_sources == (["user", "project"] if skills_enabled else ["user"])
 
 
 def test_native_skills_are_those_the_session_folder_and_claude_folder_carry(tmp_path):
@@ -4989,12 +4990,21 @@ def test_native_skills_are_those_the_session_folder_and_claude_folder_carry(tmp_
     folder.mkdir(parents=True)
     (folder / "SKILL.md").write_text("x", encoding="utf-8")
   (tmp_path / "claude" / "skills" / "not-a-skill").mkdir()
+  # The SDK refuses the whole session over a name it cannot quote.
+  for odd in ("foo (1)", "a,b", " padded"):
+    (tmp_path / "claude" / "skills" / odd).mkdir()
+    (tmp_path / "claude" / "skills" / odd / "SKILL.md").write_text("x", encoding="utf-8")
 
   env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
   options = claude_sdk_runner.native_skill_options
   assert options(str(tmp_path / "work"), env) == {"skills": ["deploy", "tone"]}
-  assert options(str(tmp_path / "work"), {}) == {"skills": ["deploy"]}
-  assert options(str(tmp_path / "elsewhere"), {}) == {}
+  home = {"HOME": str(tmp_path / "home")}
+  assert options(str(tmp_path / "work"), home) == {"skills": ["deploy"]}
+  assert options(str(tmp_path / "elsewhere"), home) == {}
+  (tmp_path / "claude").rename(tmp_path / "home-claude")
+  (tmp_path / "home").mkdir()
+  (tmp_path / "home-claude").rename(tmp_path / "home" / ".claude")
+  assert options(str(tmp_path / "elsewhere"), home) == {"skills": ["tone"]}
 
 
 @pytest.mark.asyncio

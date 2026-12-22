@@ -110,16 +110,21 @@ class Skill:
   seed_status: str | None = None
 
 
-def installed_skill_files(skills_dir: Path) -> str:
-  """Every installed skill's file, brace-folded into one short line.
+# A skill file or folder name that is safe to quote in a prompt or a rule.
+SKILL_FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
+def installed_skill_files(skills_dir: Path, *, limit: int) -> str:
+  """The installed skills' files, brace-folded into one short line.
 
   For a session that has already seen the full list and lost it to a summary.
+  Only plain names on disk are used: a skill's metadata is third-party text.
   """
   flat, folders = [], []
-  for skill in enumerate_skills(skills_dir):
-    # Only the names a file on disk gives: metadata is third-party text.
-    (folders if skill.is_dir else flat).append(
-      skill.read_path.parent.name if skill.is_dir else skill.read_path.stem)
+  for skill in enumerate_skills(skills_dir)[:limit]:
+    name = skill.read_path.parent.name if skill.is_dir else skill.read_path.stem
+    if SKILL_FILE_NAME.fullmatch(name):
+      (folders if skill.is_dir else flat).append(name)
   return ", ".join(
     f"{skills_dir}/{{{','.join(names)}}}{suffix}"
     for names, suffix in ((flat, ".md"), (folders, "/SKILL.md")) if names

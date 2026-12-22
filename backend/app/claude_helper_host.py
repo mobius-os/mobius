@@ -1128,7 +1128,7 @@ def _host_options(
     CLAUDE_BUILTIN_TOOLS,
     _claude_cli_path,
     _system_prompt_with_register,
-    native_skill_options,
+    claude_setting_sources,
   )
   from app.connectors import claude_mcp_config_handle
   from app.platform_tools import CONTROL_SERVER_NAME, claude_control_servers
@@ -1145,8 +1145,6 @@ def _host_options(
     *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,
     "SendMessage",
   ]
-
-  native_skills = native_skill_options(key.cwd, host_env) if skills_enabled else {}
 
   # The Agent tool accepts only model aliases, so the exact model lives on
   # the helper definitions; the host key includes it (one host per model).
@@ -1179,7 +1177,7 @@ def _host_options(
       env=host_env,
       resume=resume,
       strict_mcp_config=True,
-      setting_sources=["user", "project"] if skills_enabled else None,
+      setting_sources=claude_setting_sources(skills_enabled),
       include_partial_messages=True,
       # Without this the SDK forwards helper tools, but not the text that
       # owns its visible answer.
@@ -1188,11 +1186,9 @@ def _host_options(
       permission_mode="default",
       can_use_tool=allow_all,
       # The pool every helper draws from, plus the two the dispatcher uses.
-      tools=[
-        *CLAUDE_BUILTIN_TOOLS, "Agent", "SendMessage",
-        *(("Skill",) if native_skills else ()),
-      ],
-      **native_skills,
+      # Never `Skill`: the SDK's skill filter covers only the dispatcher, so
+      # helpers would be sent every bundled skill.
+      tools=[*CLAUDE_BUILTIN_TOOLS, "Agent", "SendMessage"],
       disallowed_tools=[
         *_CLAUDE_NATIVE_SCHEDULING_TOOLS,
         *_CLAUDE_NATIVE_OWNER_INPUT_TOOLS,

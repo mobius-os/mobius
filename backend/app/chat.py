@@ -6348,7 +6348,7 @@ def _build_available_skills_block(data_dir: str | Path) -> str:
       "name": _skill_context_value(skill.name, 100),
       "description": _skill_context_value(skill.description, 300),
     }
-    if skill.read_path != skills_dir / f"{skill.name}.md":
+    if skill.read_path != skills_dir / f"{record['name']}.md":
       record["path"] = str(skill.read_path)
     # JSON confines quotes/control characters; escaping markup delimiters keeps
     # third-party metadata from forging this platform-owned block's boundary.
@@ -7000,9 +7000,9 @@ async def _run_chat_impl_with_db(
       user_message = f"{typed_reply}\n\n{user_message}"
 
   # What in-turn compaction may summarize away is restored, read fresh, at the
-  # provider's post-compaction boundary (app/compaction_context.py): the
-  # skill names every turn needs, a Goal brief, and a top-level turn's open
-  # requests, either of which it may gain mid-turn.
+  # provider's post-compaction boundary (app/compaction_context.py). A
+  # top-level turn may gain a Goal or open requests mid-turn, so it always
+  # carries a refresher; a helper has only its assignment brief to restore.
   compaction_refresh = None
   if chat_id:
     from app.compaction_context import compaction_context_refresh
@@ -7010,9 +7010,10 @@ async def _run_chat_impl_with_db(
     goal_context = turn_goal_brief(db, chat_id, run_token, delegated=run_policy is not None)
     if goal_context:
       user_message = f"{user_message}\n\n{goal_context}"
-    if goal_context or run_token:
+    if goal_context or (run_policy is None and run_token):
       compaction_refresh = compaction_context_refresh(
         chat_id, run_token, delegated=run_policy is not None,
+        skills=run_policy is None and room_role is None,
       )
 
   # Per-turn time context (EVERY turn, not just the first) so the agent has a
