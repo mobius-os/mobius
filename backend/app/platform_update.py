@@ -1281,8 +1281,19 @@ def _fetch_unshallow(repo: Path = PLATFORM_REPO) -> None:
     pass
 
 
+def _kept_marker(copy: Path) -> Path:
+  return copy.with_name(f"{copy.name}.kept")
+
+
 def _overlay_candidate_path(repo: Path) -> Path:
-  return repo / ".git" / _OVERLAY_CANDIDATE_DIRNAME
+  """The resolver copy's folder: the first name not holding a copy that a
+  cancelled restore left behind (``_drop_parked_resolution``)."""
+  first = path = repo / ".git" / _OVERLAY_CANDIDATE_DIRNAME
+  number = 1
+  while path.exists() and _kept_marker(path).exists():
+    number += 1
+    path = first.with_name(f"{first.name}-{number}")
+  return path
 
 
 def _parked_overlay_for(repo: Path, tip: str) -> dict | None:
@@ -3478,6 +3489,7 @@ def _remove_resolver_copy(repo: Path, worktree: Path) -> bool:
     log.warning("platform: kept %s whole; it holds Git checkouts: %s", worktree, ", ".join(nested))
     return False
   app_git.remove_overlay_worktree(repo, worktree)
+  _kept_marker(worktree).unlink(missing_ok=True)
   return True
 
 
@@ -6054,11 +6066,20 @@ def abandon_platform_overlay_update(repo: Path = PLATFORM_REPO) -> str:
 
 
 def _drop_parked_resolution(repo: Path) -> None:
-  """Remove the parked merge and its frozen copy; the caller holds the lock."""
+  """Drop the parked merge; the caller holds the lock. An update's frozen copy
+  is removed. A restore's is left whole and marked: its resolver, or anything
+  that started, may still write there, and no check can tell when it stops.
+  Nothing in Möbius deletes a marked copy."""
   flag = _read_conflict_flag() or {}
   parked = flag.get("overlay") or {}
   worktree = Path(str(parked.get("worktree") or _overlay_candidate_path(repo)))
-  if not _remove_resolver_copy(repo, worktree):
+  if parked.get("restore"):
+    _atomic_write_text(_kept_marker(worktree), (
+      "A restore was cancelled, so Möbius left this resolver copy. Once nothing "
+      f"works in it: git worktree remove --force {worktree}\n"
+    ))
+    log.warning("platform: cancelled restore; its resolver copy stays at %s", worktree)
+  elif not _remove_resolver_copy(repo, worktree):
     raise PlatformUpdateError("resolver_nested_checkout")  # still parked
   CONFLICT_FLAG.unlink(missing_ok=True)
   _restore_working_edits(repo, _local_branch(repo))

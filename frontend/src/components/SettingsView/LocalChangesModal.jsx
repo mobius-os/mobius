@@ -247,6 +247,7 @@ export function LocalChangesSheet({
   const [busy, setBusyState] = useState(false)
   const setBusy = value => { setBusyState(value); onBusy?.(value) }
   const [notice, setNotice] = useState('')
+  const [cancelRefusal, setCancelRefusal] = useState('')
   const [reloads, setReloads] = useState(0)
   const [label, setLabel] = useState('')
   const diff = useLocalDiff(view.local, { enabled: hasLocalChanges(view), fetchDiff: client.versionDiff, readSummary })
@@ -258,6 +259,7 @@ export function LocalChangesSheet({
   function go(name, set = null) {
     setOutcome(null)
     setNotice('')
+    setCancelRefusal('')
     if (name === 'return') setLabel(savedLabel(now()))
     setPage({ name, set, reviewed: name === 'return' ? view.local : null })
   }
@@ -304,7 +306,8 @@ export function LocalChangesSheet({
   }
   async function cancel() {
     setBusy(true)
-    const cancelled = await onCancel?.()
+    setCancelRefusal('')
+    const cancelled = await onCancel?.({ onRefused: setCancelRefusal })
     setBusy(false)
     if (!cancelled) return
     go('list')
@@ -332,6 +335,7 @@ export function LocalChangesSheet({
       </button>
     </div>
     <div className="urm__body local-changes">
+      {cancelRefusal && <Refusal message={cancelRefusal} />}
       {page.name === 'list' ? <>
         {restoring && <RestoringNotice name={restoring} busy={busy} onResolve={onResolve && resolve} onCancel={onCancel && cancel} />}
         {notice && <Done>{notice}</Done>}

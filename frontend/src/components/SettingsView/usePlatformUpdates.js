@@ -349,7 +349,7 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
 
   // Until an update is swapped in the live source is untouched, so dropping it
   // is always safe; it is the exit from a resolver that cannot finish.
-  async function cancel() {
+  async function cancel({ onRefused } = {}) {
     if (pending.current || busy) return false
     pending.current = true
     setPhase('cancelling'); setError('')
@@ -357,8 +357,12 @@ export default function usePlatformUpdates({ active, refreshToken, onOpenChat, c
       await responseBody(await api.platform.cancelUnfinishedUpdate())
       await refreshPlatform()
       return true
-    } catch (cause) { setError(cause.message || 'Could not cancel this update.'); return false }
-    finally { pending.current = false; setPhase('idle') }
+    } catch (cause) {
+      const message = cause.message || 'Could not cancel this update.'
+      setError(message)
+      onRefused?.(message)
+      return false
+    } finally { pending.current = false; setPhase('idle') }
   }
 
   // The owner's decision to keep a new container whose replacement can no

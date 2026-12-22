@@ -273,6 +273,39 @@ test('a conflicting restore waits for an agent, and cancelling it keeps the save
   assert.match(s.text(), /Restore cancelled\. Nothing changed; your saved set is kept\./)
 })
 
+for (const [place, open] of [
+  ['on the conflict page', async s => {
+    await press(s.button('Restore Saved 18 Dec, 10:31'))
+    await press(s.button('Restore'))
+  }],
+  ['in the list while it waits', async () => {}],
+]) {
+  test(`a refused Cancel restore says why ${place}`, async () => {
+    let refuse = true
+    const s = sheet({
+      answers: { restoreSavedChanges: reply(200, { state: 'conflict', restored: 1, included: 0, conflict_paths: ['a.py'], activation: null }) },
+      props: {
+        ...(place === 'in the list while it waits' && { restoring: newest.name }),
+        onCancel: async ({ onRefused }) => {
+          if (refuse) onRefused('Möbius is finishing another update task.')
+          return !refuse
+        },
+      },
+    })
+    await settle()
+    await open(s)
+
+    await press(s.button('Cancel restore'))
+    assert.match(s.text(), /Möbius is finishing another update task\./)
+    assert.equal(s.button('Cancel restore').hasAttribute('disabled'), false)
+
+    refuse = false
+    await press(s.button('Cancel restore'))
+    assert.doesNotMatch(s.text(), /finishing another update task/)
+    assert.match(s.text(), /Restore cancelled\./)
+  })
+}
+
 test('Resolve with an agent closes the sheet and opens the resolver', async () => {
   const s = sheet({ answers: { restoreSavedChanges: reply(200, { state: 'conflict', restored: 1, included: 0, conflict_paths: ['a.py'], activation: null }) } })
   await settle()

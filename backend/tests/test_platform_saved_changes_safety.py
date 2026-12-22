@@ -531,6 +531,76 @@ def test_cancelling_a_parked_restore_keeps_edits_made_while_it_waited(clone_env,
   assert pu.restore_saved_changes(name, platform)["state"] == "conflict"
 
 
+def _parked_copy(platform):
+  return pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
+
+
+def _resolve_parked(platform):
+  """Stage a resolver's answer to the parked restore; returns its copy."""
+  worktree = _parked_copy(platform)
+  (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
+  _git(worktree, "add", "backend/app/main.py")
+  return worktree
+
+
+def test_cancelling_a_restore_never_deletes_a_copy_its_resolver_may_write(clone_env, published):
+  """No scan can show the resolver has stopped writing, so Cancel only
+  unparks its copy, and no later park or finish touches it."""
+  origin, platform = clone_env
+  name, _served = _parked(origin, platform)
+  first = _parked_copy(platform)
+  before = _all_files(first)
+
+  pu.cancel_unfinished_update(platform)
+
+  assert not pu.CONFLICT_FLAG.exists()
+  assert _all_files(first) == before
+  # The resolver is still at work after the cancel.
+  nested = _make_checkout(first / "experiments", committed=False)
+  (first / "late.txt").write_text("written after the cancel\n")
+
+  assert pu.restore_saved_changes(name, platform)["state"] == "conflict"
+  second = _resolve_parked(platform)
+  assert second != first
+  assert pu.continue_platform_overlay_update(platform) == "updated"
+
+  assert not second.exists()
+  assert _all_files(first / "experiments") == nested
+  assert (first / "late.txt").read_text() == "written after the cancel\n"
+
+
+def test_a_kept_copy_removed_by_hand_frees_its_folder_again(clone_env, published):
+  origin, platform = clone_env
+  name, _served = _parked(origin, platform)
+  first = _parked_copy(platform)
+  pu.cancel_unfinished_update(platform)
+  shutil.rmtree(first)
+
+  assert pu.restore_saved_changes(name, platform)["state"] == "conflict"
+  assert _resolve_parked(platform) == first
+  assert pu.continue_platform_overlay_update(platform) == "updated"
+  assert not first.exists()
+
+
+def test_cancelling_an_update_still_refuses_over_a_checkout_in_its_copy(clone_env, published):
+  origin, platform = clone_env
+  _local_commit(platform, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'LOCAL'"),
+  })
+  _advance_origin(origin, edits={
+    "backend/app/main.py": _MAIN_PY.replace("LINE_A = 1", "LINE_A = 'UPSTREAM'"),
+  })
+  assert pu.reconcile_clone(platform).status == "conflict"
+  worktree = _parked_copy(platform)
+  nested = _make_checkout(worktree / "experiments", committed=True)
+
+  with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
+    pu.cancel_unfinished_update(platform)
+
+  assert _all_files(worktree / "experiments") == nested
+  assert pu.CONFLICT_FLAG.exists()
+
+
 def test_a_finish_that_fails_its_startup_check_changes_nothing(clone_env, published, monkeypatch):
   origin, platform = clone_env
   name, served = _parked(origin, platform)
@@ -914,28 +984,21 @@ def _all_files(path) -> dict:
 
 @pytest.mark.parametrize("place", ["experiments", "frontend/dist/experiments"], ids=["beside the source", "ignored"])
 @pytest.mark.parametrize("committed", [False, True], ids=["no commit", "with a commit"])
-@pytest.mark.parametrize("action", ["cancel", "finish"])
 def test_a_nested_checkout_in_the_resolver_copy_is_never_removed_with_it(
-  clone_env, published, action, committed, place,
+  clone_env, published, committed, place,
 ):
   """Removing the resolver's copy whole would delete a checkout made inside
   it while the restore waits, its history and uncommitted files with it,
-  and no snapshot holds those. Cancel and Finish refuse and leave it all."""
+  and no snapshot holds those. Finish refuses and leaves it all."""
   origin, platform = clone_env
   _parked(origin, platform)
   saved = _saved(platform)
-  worktree = pu._parked_worktree(platform, pu._read_conflict_flag()["overlay"])
-  if action == "finish":
-    (worktree / "backend/app/main.py").write_text(_MAIN_PY.replace("LINE_A = 1", "LINE_A = 'BOTH'"))
-    _git(worktree, "add", "backend/app/main.py")
+  worktree = _resolve_parked(platform)
   kept = _make_checkout(worktree / place, committed)
   exact = _exact(platform)
 
   with pytest.raises(pu.PlatformUpdateError, match="^resolver_nested_checkout$"):
-    if action == "cancel":
-      pu.cancel_unfinished_update(platform)
-    else:
-      pu.continue_platform_overlay_update(platform)
+    pu.continue_platform_overlay_update(platform)
 
   assert _all_files(worktree / place) == kept
   assert _exact(platform) == exact
