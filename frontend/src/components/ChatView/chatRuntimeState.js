@@ -482,6 +482,19 @@ export function shouldAttachRunningStream({
 }
 
 /**
+ * A running persisted frame holds an explicit stream catch-up phase while its
+ * replay attaches, so the transcript is presented before reconciliation ends.
+ * A detached window defers its stream, so no catch-up will arrive to end that
+ * phase: it is ready at once.
+ */
+export function settledEntryPhase({
+  attachesToStream = false,
+  detached = false,
+} = {}) {
+  return attachesToStream && !detached ? 'stream-catchup' : 'ready'
+}
+
+/**
  * An accepted detail projection owns whether this pane has a stream. A
  * completed run and a parked owner question both release a failed transport;
  * a local Start or Stop remains authoritative until its own boundary settles.
@@ -631,6 +644,19 @@ export function shouldRecoverSettledRuntime({
     && !!streamStillActive
     && !stopInFlight
     && !localStartInFlight
+}
+
+/**
+ * How a runtime read reconciles a cached transcript it proved stale. An
+ * attached window re-reads the detail page, which applies the runtime state
+ * with it. A window detached from the latest message cannot take that page
+ * under the reader, so it defers the transcript until it attaches and applies
+ * the runtime read itself: a run that finished unseen still clears Stop and
+ * publishes the queue and question state.
+ */
+export function runtimeTranscriptReconcile({ transcriptStale = false, detached = false } = {}) {
+  if (!transcriptStale) return 'current'
+  return detached ? 'defer' : 'refetch'
 }
 
 /**
