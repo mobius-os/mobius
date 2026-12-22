@@ -617,6 +617,31 @@ def test_where_the_provider_takes_no_output_limit_the_models_own_maximum_is_rese
   assert tokens >= agent_relay_limits.UNCAPPED_OUTPUT_TOKENS
 
 
+@pytest.mark.parametrize("stored", [
+  {"previous_response_id": "resp_1"},
+  {"conversation": "conv_1"},
+  {"prompt": {"id": "pmpt_1"}},
+  {"input": [{"type": "item_reference", "id": "msg_1"}]},
+  {"input": [{"id": "msg_1"}]},
+])
+def test_context_stored_at_the_provider_is_not_relayed(stored):
+  # Its size is not in the body, and a host that hangs up on the reply would
+  # never be charged for it.
+  with pytest.raises(agent_gateway.GatewayError) as refused:
+    _confine("codex", "v1/responses", {"model": "gpt-5.5", **stored})
+  assert refused.value.status == 403
+
+
+def test_an_agents_own_replayed_items_are_relayed():
+  items = [
+    {"type": "message", "id": "msg_1", "role": "assistant", "content": []},
+    {"role": "user", "content": "go on"},
+    {"type": "function_call_output", "call_id": "call_1", "output": "done"},
+  ]
+  body, _ = _confine("codex", "v1/responses", {"model": "gpt-5.5", "input": items, "previous_response_id": None})
+  assert body["input"] == items
+
+
 def test_the_chatgpt_login_upstream_is_the_one_that_takes_no_output_limit(tmp_path):
   import asyncio
   import base64

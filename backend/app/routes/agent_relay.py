@@ -129,11 +129,10 @@ async def _relay(
 def _settle(ticket_id: str, reserved: int, meter: agent_relay_usage.UsageMeter) -> None:
   """Charge a ticket what the provider says a request used beyond what was
   reserved for it. The reservation stays the charge when the reply reported no
-  usage or less. A request is only ever charged more, never refunded, so the
-  reservation is a floor and nothing it let through is counted at less: the
-  provider's figure is for a request that has already run, so the worst a
-  guest's host can do with input the body hides is overshoot once, by the one
-  request in flight. Off the event loop, as it commits."""
+  usage or less: a request is only ever charged more, never refunded. This is
+  not a hard cap on input the body hides. The requests in flight together can
+  pass the budget, and a reply cut off before the provider's final usage event
+  is charged only what had arrived. Off the event loop, as it commits."""
   actual = meter.tokens()
   if actual is None or actual <= reserved:
     return

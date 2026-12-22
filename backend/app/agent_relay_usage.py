@@ -2,8 +2,8 @@
 
 The guest's Möbius reserves a request's tokens before it goes out
 (``agent_relay_limits``), from what the body shows. Some input is not in the
-body: web search results, PDF pages, and what a stored OpenAI response chain or
-file reference expands to. Only the provider's own reply says what that came to,
+body: web search results, PDF pages, and what a file reference expands to.
+Only the provider's own reply says what that came to,
 so a ``UsageMeter`` reads the usage out of the reply as it passes through, and
 the route charges the ticket the difference (``routes/agent_relay``).
 

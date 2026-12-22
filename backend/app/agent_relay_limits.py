@@ -57,6 +57,10 @@ MAX_SEARCHES = 10
 # Endpoints that generate text. Counting tokens or searching has no output.
 GENERATING = frozenset({"v1/messages", "v1/responses"})
 OUTPUT_FIELD = {"anthropic": "max_tokens", "responses": "max_output_tokens"}
+# Request fields that have OpenAI read context it already holds. Its size is not
+# in the body, so it cannot be reserved for, and a reply the host hangs up on
+# never reports it. An agent over this relay sends its whole context each time.
+STORED_CONTEXT_FIELDS = ("previous_response_id", "conversation", "prompt")
 
 
 def _allowed_model(provider: str, model: object, data_dir: str) -> str:
@@ -110,6 +114,28 @@ def _searches(provider: str, path: str, body: dict) -> int:
     tool["max_uses"] = min(asked, MAX_SEARCHES) if valid else DEFAULT_SEARCHES
     total += tool["max_uses"]
   return total
+
+
+def _is_item_reference(item: object) -> bool:
+  """Whether an input item only names one the provider stored. Its type is
+  optional, so it may be no more than the item's id."""
+  return (
+    isinstance(item, dict) and "id" in item and set(item) <= {"id", "type"}
+    and item.get("type") in (None, "item_reference")
+  )
+
+
+def _refuse_stored_context(body: dict) -> None:
+  """Refuse a Responses request that names a stored response chain,
+  conversation, prompt or input item instead of sending it."""
+  items = body.get("input") if isinstance(body.get("input"), list) else ()
+  if (
+    any(body.get(field) is not None for field in STORED_CONTEXT_FIELDS)
+    or any(_is_item_reference(item) for item in items)
+  ):
+    raise agent_gateway.GatewayError(
+      403, "Context stored at the provider must be sent in the request itself.",
+    )
 
 
 def _media(node: object) -> list[tuple[str, str]]:
@@ -179,6 +205,8 @@ def confine_request(
   (``agent_gateway.filter_body``). ``output_limit`` is whether the provider
   takes an output limit (``agent_gateway.Upstream.takes_output_limit``)."""
   body = json.loads(raw)
+  if agent_gateway.WIRE[provider] == "responses":
+    _refuse_stored_context(body)
   if "model" in body:
     body["model"] = _allowed_model(provider, body["model"], data_dir)
   searches = _searches(provider, path, body)
