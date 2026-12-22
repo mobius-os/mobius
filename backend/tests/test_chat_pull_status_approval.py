@@ -12,6 +12,7 @@ from app.routes import contribution_reviews as routes
 from tests import owner_input_fixtures as inputs
 from tests.owner_input_fixtures import no_wake
 from tests.test_contribution_pull_status import StatusGitHub, looked_again, OLDER
+from tests.test_contribution_respond_chat_job import respond_chat
 from tests.test_contribution_review_runs import APPROVAL, TARGET
 from tests.test_contribution_direct_merge import NAME, NUMBER
 
@@ -319,6 +320,16 @@ def test_merge_card_is_not_made_for_a_pull_request_the_merge_guard_will_refuse(c
   assert response.status_code == 409
   assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).count() == 0
   assert github.merges == []
+
+
+def test_merge_card_is_not_made_while_an_agent_is_working_on_the_pull_request(client, chat, db, monkeypatch):
+  auth = inputs.start_run(db, chat.id, f"merge-busy-{chat.id}")
+  monkeypatch.setattr(routes, "_gh", StatusGitHub())
+  respond_chat(db, scope=f"contribute-address:{NAME}#{NUMBER}", pending_question_id="question-1")
+  body = {"action": "merge", "payload": {"repo": NAME, "number": NUMBER, "head_sha": SHA}}
+  response = client.post("/api/github/pulls/status-approval", json=body, headers=auth)
+  assert (response.status_code, response.json()["detail"]) == (409, "An agent is already working on this PR.")
+  assert db.query(models.OwnerInputRequest).filter_by(chat_id=chat.id).count() == 0
 
 
 def test_merge_card_refuses_a_changed_account_or_version_without_writing(client, chat, db, monkeypatch):
