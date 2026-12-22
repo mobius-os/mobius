@@ -178,6 +178,11 @@ def _ids_owned_elsewhere(db: Session, app_id: int) -> set[str]:
   for app, declaration, _scope in providers._usable_app_model_rows(db):
     if app.id != app_id:
       owned.update(row["id"] for row in declaration["models"])
+      # The owner's chosen list replaces the declared one and, like it,
+      # claims ids before any added row (providers._apply_app_model_declarations).
+      chosen = providers._read_chosen_models(app.id, declaration)
+      if chosen:
+        owned.update(row["id"] for row in chosen["models"])
   # Unlike declarations, added ids remain reserved while hidden, even
   # during a reversible uninstall. Restoring an app must not evict a model
   # another app successfully registered in the meantime.

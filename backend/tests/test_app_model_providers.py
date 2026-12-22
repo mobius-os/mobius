@@ -279,3 +279,219 @@ def test_app_provider_sync_reads_only_the_contract_not_app_source_or_icons(db):
   for sql in app_reads:
     assert "jsx_source" not in sql and "icon_png" not in sql, sql
     assert "capability_contract" in sql
+
+
+# Owner-chosen models (MODEL-PROVIDERS.md, Owner-chosen models)
+
+def _write_chosen(data_dir: str, app_id: int, body) -> None:
+  """Write like the storage route: a new file swapped in atomically."""
+  import os
+  folder = Path(data_dir) / "apps" / str(app_id)
+  folder.mkdir(parents=True, exist_ok=True)
+  temp = folder / ".chosen.tmp"
+  temp.write_text(body if isinstance(body, str) else json.dumps(body))
+  os.replace(temp, folder / "chosen-models.json")
+
+
+def _chosen_manifest():
+  manifest = _manifest()
+  manifest["model_provider"]["chosen_models"] = "chosen-models.json"
+  return manifest
+
+
+@pytest.mark.parametrize("name", ["../escape.json", "nested/models.json", "models.txt", ".hidden.json", 7])
+def test_chosen_models_must_name_a_top_level_json_file(name):
+  manifest = _chosen_manifest()
+  manifest["model_provider"]["chosen_models"] = name
+  with pytest.raises(ManifestContractError, match="chosen_models"):
+    validate_manifest_contract(manifest)
+
+
+def test_chosen_models_is_part_of_the_frozen_declaration():
+  manifest = _chosen_manifest()
+  validate_manifest_contract(manifest)
+  assert contract_from_manifest(manifest)["model_provider"]["chosen_models"] == "chosen-models.json"
+
+
+def _install(db, tmp_path, manifest):
+  app = models.App(
+    name="DeepSeek Connect", slug="deepseek-connect", description="",
+    source_dir=str(tmp_path), capability_contract=contract_from_manifest(manifest),
+  )
+  db.add(app)
+  db.commit()
+  return app
+
+
+@pytest.mark.asyncio
+async def test_owner_chosen_models_change_the_offer_but_never_the_access(db, tmp_path, monkeypatch):
+  app = _install(db, tmp_path, _chosen_manifest())
+  app_id, provider_id = app.id, f"app-{app.id}"
+  data_dir = get_settings().data_dir
+  from app import key_vault
+  monkeypatch.setattr(
+    key_vault, "model_provider_key_sync",
+    lambda a, name, base_url, **_destination: name if (a, name, base_url) == (app_id, "api_key", "https://api.deepseek.com") else None,
+  )
+  try:
+    _write_chosen(data_dir, app_id, {
+      "models": [
+        {"id": "deepseek-chat-9", "label": "DeepSeek Chat 9", "effort_levels": ["low", "high"],
+         "context_window": 64000},
+        {"id": "deepseek-flash", "label": "DeepSeek Flash"},
+      ],
+      "default_model": "deepseek-chat-9",
+    })
+    providers.sync_app_model_providers(data_dir, force=True)
+    adapter = providers.PROVIDERS[provider_id]
+    assert [row["id"] for row in (await providers.list_models(data_dir))[provider_id]] == [
+      "deepseek-chat-9", "deepseek-flash",
+    ]
+    assert providers.DEFAULT_MODELS[provider_id] == "deepseek-chat-9"
+    assert providers.provider_of_model("deepseek-chat-9") == provider_id
+    assert providers.provider_of_model("deepseek-v4-pro") is None
+    assert adapter.resolve_selection("deepseek-chat-9", "high") == ("deepseek-chat-9", "high")
+    # Authorization still checks the reviewed contract, so a choice made in
+    # app storage can neither unlock nor revoke the key.
+    assert adapter.accepted_declaration == app.capability_contract["model_provider"]
+    assert adapter.check_auth(data_dir) is None
+    adapter.build_env({}, data_dir, "chat-test")
+    catalog = json.loads((Path(data_dir) / "cli-auth" / provider_id / "catalog.json").read_text())
+    assert [row["slug"] for row in catalog["models"]] == ["deepseek-chat-9", "deepseek-flash"]
+
+    # A default the owner no longer chose falls to the reviewed default.
+    _write_chosen(data_dir, app_id, {"models": [
+      {"id": "deepseek-chat-9", "label": "DeepSeek Chat 9"},
+      {"id": "deepseek-flash", "label": "DeepSeek Flash"},
+    ], "default_model": "gone"})
+    providers.sync_app_model_providers(data_dir, force=True)
+    assert providers.DEFAULT_MODELS[provider_id] == "deepseek-flash"
+
+    # An invalid or empty choice leaves the reviewed list in place.
+    for broken in ("{not json", "[" * 60_000, {"models": []},
+                   {"models": [{"id": "x", "label": "X", "effort_levels": ["ultracode"]}]}):
+      _write_chosen(data_dir, app_id, broken)
+      providers.sync_app_model_providers(data_dir, force=True)
+      assert [row["id"] for row in (await providers.list_models(data_dir))[provider_id]] == [
+        "deepseek-flash", "deepseek-v4-pro",
+      ]
+      assert providers.PROVIDERS[provider_id].check_auth(data_dir) is None
+  finally:
+    (Path(data_dir) / "apps" / str(app_id) / "chosen-models.json").unlink(missing_ok=True)
+    providers.invalidate_model_cache()
+
+
+@pytest.mark.asyncio
+async def test_chosen_models_file_is_ignored_without_the_reviewed_opt_in(db, tmp_path):
+  app = _install(db, tmp_path, _manifest())
+  data_dir = get_settings().data_dir
+  try:
+    _write_chosen(data_dir, app.id, {"models": [{"id": "sneaky", "label": "Sneaky"}]})
+    providers.sync_app_model_providers(data_dir, force=True)
+    assert [row["id"] for row in (await providers.list_models(data_dir))[f"app-{app.id}"]] == [
+      "deepseek-flash", "deepseek-v4-pro",
+    ]
+    assert providers.provider_of_model("sneaky") is None
+  finally:
+    (Path(data_dir) / "apps" / str(app.id) / "chosen-models.json").unlink(missing_ok=True)
+    providers.invalidate_model_cache()
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_model_claimed_elsewhere_falls_back_to_the_reviewed_list(db, tmp_path):
+  app = _install(db, tmp_path, _chosen_manifest())
+  data_dir = get_settings().data_dir
+  taken = providers.KNOWN_MODELS["codex"][0]
+  try:
+    _write_chosen(data_dir, app.id, {"models": [{"id": taken, "label": "Taken"}]})
+    providers.sync_app_model_providers(data_dir, force=True)
+    assert [row["id"] for row in (await providers.list_models(data_dir))[f"app-{app.id}"]] == [
+      "deepseek-flash", "deepseek-v4-pro",
+    ]
+    assert providers.provider_of_model(taken) != f"app-{app.id}"
+  finally:
+    (Path(data_dir) / "apps" / str(app.id) / "chosen-models.json").unlink(missing_ok=True)
+    providers.invalidate_model_cache()
+
+
+def test_chosen_models_and_runtime_rows_share_one_catalogue(monkeypatch):
+  """The owner's chosen list replaces the declared models; rows the app added
+  at runtime follow it, and one repeating a chosen id is skipped alone."""
+  for name in ("PROVIDERS", "DEFAULT_MODELS", "DEFAULT_BACKGROUND_MODELS"):
+    monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
+  monkeypatch.setattr(providers, "_app_provider_ids", set())
+  manifest = _chosen_manifest()
+  manifest["model_provider"]["runtime_models"] = True
+  validate_manifest_contract(manifest)
+  declaration = contract_from_manifest(manifest)["model_provider"]
+  chosen = {"models": [{"id": "deepseek-chat-9", "label": "DeepSeek Chat 9"}],
+            "default_model": "deepseek-chat-9"}
+  added = [{"id": "my-finetune", "label": "My fine-tune"},
+           {"id": "deepseek-chat-9", "label": "Shadow"}]
+  providers._apply_app_model_declarations([
+    providers.AppModelDeclaration(987321, "install", declaration, "", added, chosen),
+  ])
+  adapter = providers.PROVIDERS["app-987321"]
+  assert [row["id"] for row in adapter.declaration["models"]] == ["deepseek-chat-9", "my-finetune"]
+  assert adapter.declaration["models"][0]["label"] == "DeepSeek Chat 9"
+  assert providers.DEFAULT_MODELS["app-987321"] == "deepseek-chat-9"
+  # Access and collision ownership stay with the reviewed declaration.
+  assert adapter.accepted_declaration == declaration
+  assert providers.known_model_ids("app-987321", include_discovered=False) == [
+    "deepseek-flash", "deepseek-v4-pro",
+  ]
+
+
+def _apply_choices(*entries):
+  """Apply one registry load of ``(app id, declared ids, chosen ids)``."""
+  loads = []
+  for app_id, ids, chosen in entries:
+    manifest = _chosen_manifest()
+    manifest["model_provider"]["models"] = [{"id": i, "label": i} for i in ids]
+    manifest["model_provider"]["default_model"] = ids[0]
+    loads.append(providers.AppModelDeclaration(
+      app_id, f"install-{app_id}", contract_from_manifest(manifest)["model_provider"], "", [],
+      chosen and {"models": [{"id": i, "label": i} for i in chosen], "default_model": chosen[0]},
+    ))
+  providers._apply_app_model_declarations(loads)
+  return {
+    entry[0]: [row["id"] for row in providers.PROVIDERS[f"app-{entry[0]}"].declaration["models"]]
+    for entry in entries if f"app-{entry[0]}" in providers.PROVIDERS
+  }
+
+
+@pytest.fixture
+def isolated_registry(monkeypatch):
+  for name in ("PROVIDERS", "DEFAULT_MODELS", "DEFAULT_BACKGROUND_MODELS"):
+    monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
+  monkeypatch.setattr(providers, "_app_provider_ids", set())
+
+
+def test_a_chosen_model_never_evicts_another_apps_declared_provider(isolated_registry):
+  offered = _apply_choices(
+    (987001, ["first-a"], ["second-a", "picked"]),
+    (987002, ["second-a", "second-b"], None),
+  )
+  assert offered == {987001: ["first-a"], 987002: ["second-a", "second-b"]}
+  assert providers.DEFAULT_MODELS["app-987001"] == "first-a"
+
+
+def test_a_new_choice_tells_open_pickers_once(monkeypatch, isolated_registry):
+  from app import broadcast
+  sent = []
+  monkeypatch.setattr(broadcast.get_system_broadcast(), "publish", sent.append)
+  _apply_choices((987001, ["first-a"], None))
+  assert sent == []
+  for _ in range(2):
+    _apply_choices((987001, ["first-a"], ["picked"]))
+  assert sent == [{"type": "model_providers_changed"}]
+
+
+def test_an_unchanged_choice_is_checked_again_when_the_declaration_changes(tmp_path, monkeypatch):
+  monkeypatch.setattr(get_settings(), "data_dir", str(tmp_path))
+  monkeypatch.setattr(providers, "_chosen_models_seen", {})
+  _write_chosen(str(tmp_path), 987001, {"models": [{"id": "x", "label": "X", "effort_levels": ["minimal"]}]})
+  declaration = _chosen_manifest()["model_provider"]
+  assert providers._read_chosen_models(987001, declaration)["default_model"] == "x"
+  # `minimal` is a Responses effort; the Claude engine has no such level.
+  assert providers._read_chosen_models(987001, {**declaration, "protocol": "anthropic_messages"}) is None

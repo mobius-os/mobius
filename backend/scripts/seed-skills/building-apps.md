@@ -398,7 +398,10 @@ manifest, layered by how always-on they are:
   (`{"upsert": [rows], "remove": [ids]}`) or replaces them all with `PUT`
   (`{"models": [rows]}`), using its own token, without an update. Rows follow
   the same rules as the manifest's `models`; the endpoint, key and
-  `default_model` stay the declared ones.
+  `default_model` stay the declared ones. For a large catalogue where the owner
+  picks the whole list and its default, add `"chosen_models": "<file>.json"`
+  instead and write `{"models": [rows], "default_model": "id"}` to that file in
+  the app's storage; a valid list replaces the declared models.
 
 Anything that depends on your app being installed belongs in its fragment (the
 always-on default) and/or its skill (the how-to). A not-installed app then

@@ -403,8 +403,9 @@ def known_model_ids(
   again; meanwhile the provider saved on the chat, and the provider the
   picker sends with every pick, carry the pair. ``include_discovered=False``
   gives only the built-in and declared ids, which do not depend on timing:
-  for an app provider, its accepted declaration without the models the app
-  added at runtime, which yield to every declaration.
+  for an app provider, its accepted declaration without the owner's chosen
+  models or the models the app added at runtime, which yield to every
+  declaration.
   """
   provider = PROVIDERS.get(provider_id)
   if isinstance(provider, AppModelProvider) and not include_discovered:
@@ -1613,6 +1614,7 @@ class AppModelProvider(BaseProvider):
   def __init__(
     self, app_id: int, declaration: dict[str, Any], consent_scope: str = "",
     runtime_models: Iterable[dict[str, Any]] = (), *, install_id: str | None = None,
+    chosen: dict[str, Any] | None = None,
   ):
     self.app_id = app_id
     # Picker rows are public to other apps. Send a stable comparison value,
@@ -1620,14 +1622,20 @@ class AppModelProvider(BaseProvider):
     self.model_installation = hashlib.sha256(install_id.encode()).hexdigest() if install_id else None
     # What the owner accepted; consent and relay credentials bind to it.
     self.accepted_declaration = declaration
+    # The owner's pick from an opted-in provider's catalogue
+    # (``_read_chosen_models``): ``models`` and ``default_model`` replacing the
+    # declared ones. Like added rows it is catalogue, not access.
+    self.chosen_models = chosen
     # Rows the app added at runtime (app_runtime_models), already checked by
-    # the registry. They extend only the catalogue: name, endpoint, protocol,
-    # key and default model stay the accepted declaration's.
+    # the registry. They extend only the catalogue: name, endpoint, protocol
+    # and key stay the accepted declaration's.
     self.runtime_models = list(runtime_models)
-    # The catalogue every model reader uses: declared models, then added ones,
-    # each with an optional field given as null left out.
-    self.declaration = {**declaration, "models": [
-      canonical_model_row(row) for row in (*declaration["models"], *self.runtime_models)
+    # The catalogue every model reader uses: the chosen models (or the
+    # declared ones), then added ones, each with an optional field given as
+    # null left out.
+    offered = {**declaration, **chosen} if chosen else declaration
+    self.declaration = {**offered, "models": [
+      canonical_model_row(row) for row in (*offered["models"], *self.runtime_models)
     ]}
     # Bound to the acceptance observed by the registry. A stale provider must
     # never mint a credential for a later acceptance of the same declaration.
@@ -1669,7 +1677,7 @@ class AppModelProvider(BaseProvider):
     # The declared secret name is the vault key the app asked for; the owner's
     # grant to this app, for the provider's own site, makes the models
     # available. An availability check never reads the value itself.
-    secret, base_url = self.declaration["secret_name"], self.declaration["base_url"]
+    secret, base_url = self.accepted_declaration["secret_name"], self.accepted_declaration["base_url"]
     destination = {"install": install, "protocol": self.protocol, "endpoint": endpoint}
     if not authorize:
       if key_vault.model_provider_key_sync(self.app_id, secret, base_url, **destination):
@@ -1968,6 +1976,8 @@ class AppModelDeclaration(NamedTuple):
   declaration: dict
   consent_scope: str
   runtime_rows: list[dict]
+  # The owner's validated chosen models (``_read_chosen_models``), if any.
+  chosen: dict | None = None
 
 
 def _apply_app_model_load(load: int, declarations: list[AppModelDeclaration] | None) -> None:
@@ -2018,14 +2028,85 @@ def _usable_app_model_declarations(db, app_id: int | None = None) -> list[AppMod
 
 
 def _read_app_model_declarations() -> list[AppModelDeclaration] | None:
-  """Accepted app model declarations as plain data; safe in a worker."""
+  """Accepted app model declarations as plain data; safe in a worker, where
+  the owner's chosen-models file read also belongs (outside the session)."""
   try:
     from app.database import SessionLocal
     with SessionLocal() as db:
-      return _usable_app_model_declarations(db)
+      usable = _usable_app_model_declarations(db)
   except Exception as exc:
     _model_registry_log.warning("app model registry read failed: %s", exc)
     return None
+  return [
+    entry._replace(chosen=_read_chosen_models(entry.app_id, entry.declaration))
+    for entry in usable
+  ]
+
+
+# The owner's chosen list is a short catalogue; anything larger is not one.
+_CHOSEN_MODELS_MAX_BYTES = 64 * 1024
+# app id -> (what the result was checked against, result). The registry refresh
+# runs about once a second: an unchanged file is neither re-parsed nor
+# re-reported.
+_chosen_models_seen: dict[int, tuple[tuple | None, dict | None]] = {}
+
+
+def _read_chosen_models(app_id: int, declaration: dict) -> dict | None:
+  """The owner's validated pick from an opted-in provider's catalogue.
+
+  A declaration naming ``chosen_models`` lets its app keep, in that file at
+  the top of the app's storage, ``{"models": [...], "default_model": "id"}``
+  written from the owner's choices. The list passes the manifest's own model
+  rules. A missing, oversized or invalid file means the reviewed manifest list
+  applies (None); access (address, key, protocol) never comes from it.
+  """
+  name = declaration.get("chosen_models")
+  if not isinstance(name, str):
+    _chosen_models_seen.pop(app_id, None)
+    return None
+  from app.config import get_settings
+  from app.manifest_contract import ManifestContractError, validate_provider_models
+  protocol = declaration.get("protocol", "responses")
+  declared_default = declaration["default_model"]
+  path = Path(get_settings().data_dir) / "apps" / str(app_id) / name
+  try:
+    info = path.lstat()
+    identity = (name, protocol, declared_default, info.st_mtime_ns, info.st_size, info.st_ino)
+  except FileNotFoundError:
+    identity = None
+  except OSError as exc:
+    _model_registry_log.warning("app-%s chosen models unreadable: %s", app_id, exc)
+    return None
+  seen = _chosen_models_seen.get(app_id)
+  if seen is not None and seen[0] == identity:
+    return seen[1]
+  chosen = None
+  if identity is not None:
+    problem = None
+    if not stat.S_ISREG(info.st_mode):
+      problem = "is not a plain file"
+    elif info.st_size > _CHOSEN_MODELS_MAX_BYTES:
+      problem = "is too large"
+    else:
+      try:
+        body = json.loads(path.read_bytes())
+        models = body.get("models") if isinstance(body, dict) else None
+        ids = [row.get("id") for row in models if isinstance(row, dict)] if isinstance(models, list) else []
+        # A default the owner did not choose (or no longer offers) falls to
+        # the reviewed default when chosen, else the first chosen model.
+        default = body.get("default_model") if isinstance(body, dict) else None
+        if default not in ids:
+          default = declared_default if declared_default in ids else next(iter(ids), None)
+        validate_provider_models(models, default, protocol)
+        chosen = {"models": models, "default_model": default}
+      except (OSError, ValueError, RecursionError, ManifestContractError) as exc:
+        problem = str(exc) or type(exc).__name__
+    if problem:
+      _model_registry_log.warning(
+        "app-%s chosen models %s; using its declared models: %s", app_id, name, problem,
+      )
+  _chosen_models_seen[app_id] = (identity, chosen)
+  return chosen
 
 
 def _app_model_relay_scope(app) -> str:
@@ -2085,10 +2166,25 @@ def _apply_app_model_declarations(
       continue
     claimed_models.update(model_ids)
     accepted.append(entry)
-  # Runtime rows claim ids only after every reviewed declaration has: one
-  # app's added model never evicts another app's declared one, and a
-  # colliding row is skipped alone rather than taking its provider down.
+  # A chosen list claims ids only after every reviewed declaration has, so a
+  # pick never takes another app's provider down; one holding an id claimed
+  # elsewhere leaves its app's declared list in place.
+  chosen_lists: list[dict | None] = []
   for entry in accepted:
+    chosen = entry.chosen
+    if chosen:
+      ids = {row["id"] for row in chosen["models"]}
+      if (ids - {row["id"] for row in entry.declaration["models"]}) & claimed_models:
+        _model_registry_log.warning("app model provider app-%s: a chosen model id collides", entry.app_id)
+        chosen = None
+      else:
+        claimed_models |= ids
+    chosen_lists.append(chosen)
+  choice_changed = False
+  # Runtime rows claim ids last: one app's added model never evicts another
+  # app's declared or chosen one, and a colliding row is skipped alone rather
+  # than taking its provider down.
+  for entry, chosen in zip(accepted, chosen_lists):
     provider_id = f"app-{entry.app_id}"
     declaration = entry.declaration
     added = []
@@ -2100,13 +2196,17 @@ def _apply_app_model_declarations(
       added.append(row)
     next_ids.add(provider_id)
     current = PROVIDERS.get(provider_id)
+    choice_changed |= isinstance(current, AppModelProvider) and current.chosen_models != chosen
     if (not isinstance(current, AppModelProvider) or current.accepted_declaration != declaration
+        or current.chosen_models != chosen
         or current.runtime_models != added or current.consent_scope != entry.consent_scope):
       PROVIDERS[provider_id] = AppModelProvider(
         entry.app_id, declaration, entry.consent_scope, added, install_id=entry.install_id,
+        chosen=chosen,
       )
-    DEFAULT_MODELS[provider_id] = declaration["default_model"]
-    DEFAULT_BACKGROUND_MODELS[provider_id] = declaration["default_model"]
+    DEFAULT_MODELS[provider_id] = DEFAULT_BACKGROUND_MODELS[provider_id] = (
+      (chosen or declaration)["default_model"]
+    )
   for provider_id in _app_provider_ids - next_ids:
     PROVIDERS.pop(provider_id, None)
     DEFAULT_MODELS.pop(provider_id, None)
@@ -2114,6 +2214,11 @@ def _apply_app_model_declarations(
   _app_provider_ids.clear()
   _app_provider_ids.update(next_ids)
   _app_provider_sync_at = time.monotonic()
+  if choice_changed:
+    # The pick is a storage write no route announces, so the load that first
+    # sees it tells open pickers.
+    from app.broadcast import get_system_broadcast
+    get_system_broadcast().publish({"type": "model_providers_changed"})
 
 
 def provider_selectable(data_dir: str, provider_id: str) -> bool:
