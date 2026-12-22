@@ -1446,3 +1446,55 @@
 .shell--project-phone .notification-center .notification-bell {
   display: none;
 }
+
+/* Settings → Customization sidebar "hidden" / "auto" (Shell.jsx railHidden):
+   the closed sidebar leaves no rail. The workspace takes the full width and a
+   slim handle on the left edge opens it. A peek ("auto") wears the docked
+   look over the content without reserving its width. */
+@media (min-width: 1024px) {
+  .shell--rail-hidden {
+    --desktop-rail-width: 0px;
+  }
+  .shell--rail-hidden::before,
+  .shell--rail-hidden .shell__bar {
+    display: none;
+  }
+  .shell__sidebar-handle {
+    /* Inside the shell like .shell__bar, not a window-scoped overlay. */
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: 101;
+    width: 10px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+  }
+  .shell__sidebar-handle::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 3px;
+    width: 4px;
+    height: 40px;
+    margin-top: -20px;
+    border-radius: 2px;
+    background: var(--border);
+    transition: background-color 120ms ease, height 120ms ease;
+  }
+  .shell__sidebar-handle:hover::after,
+  .shell__sidebar-handle:focus-visible::after {
+    background: var(--muted);
+  }
+  .shell__sidebar-handle:focus-visible {
+    outline: none;
+  }
+  .shell--drawer-peek > .shell__tabstrip,
+  .shell--drawer-peek > .shell__content {
+    margin-left: 0;
+  }
+  .shell--drawer-peek::before,
+  .shell--drawer-peek .drawer--persistent {
+    box-shadow: 8px 0 32px color-mix(in srgb, #000 28%, transparent);
+  }
+}

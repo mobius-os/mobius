@@ -156,7 +156,7 @@ test('activity surfaces use their intended width and compact status type', () =>
   const waitTextRule = (css.match(/\.chat__wait-text\s*\{[^}]*\}/g) || [])
     .find(rule => /font-size:/.test(rule)) || ''
 
-  assert.match(desktopRule, /width:\s*min\(100%,\s*720px\)/,
+  assert.match(desktopRule, /width:\s*min\(100%,\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)\)/,
     'tool activity should grow to the assistant reading measure on web')
   assert.match(chatRule, /--chat-status-font-size:\s*12px/,
     'above-composer status surfaces should share one compact type token')
@@ -272,7 +272,7 @@ test('queued row actions are compact and evenly spaced in send · edit · cancel
 
   assert.match(trayRule, /width:\s*100%/,
     'the flex-item tray must shrink with the composer instead of resolving to its 720px maximum')
-  assert.match(trayRule, /max-width:\s*720px/)
+  assert.match(trayRule, /max-width:\s*calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
   assert.match(rowRule, /gap:\s*0/,
     'even action spacing is owned by the actions, not a row gap')
   assert.match(toggleRule, /margin-right:\s*4px/,
@@ -398,4 +398,13 @@ test('the history strip\'s back control keeps a 26px well with a 44px tap target
     /\.chat__foot \.chat__history-strip,[\s\S]*?\{ pointer-events: auto; \}/,
     'the foot passes pointer events through, so the strip must opt back in or its × cannot be tapped',
   )
+})
+
+
+test('Customization: Large text and Wide chat scale the existing lengths, never replace them', () => {
+  assert.match(chatCss, /\.chat__text \{[^}]*font-size: calc\(15px \* var\(--m-chat-text-scale, 1\)\)/)
+  // The composer never drops under the 16px iOS no-zoom size: the scale only grows it.
+  assert.match(chatCss, /\.chat__input \{[^}]*font-size: calc\(16px \* var\(--m-chat-text-scale, 1\)\)/)
+  assert.match(chatCss, /\.chat__list \{[^}]*max-width: calc\(768px \* var\(--m-chat-width-scale, 1\)\)/)
+  assert.match(chatCss, /\.chat__form \{[^}]*max-width: calc\(720px \* var\(--m-chat-width-scale, 1\)\)/)
 })
