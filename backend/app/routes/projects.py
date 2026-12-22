@@ -32,7 +32,7 @@ from app import chat_writer
 from app import (
   app_consent, app_project_chats, auth, chat_queue, drawer_pins, fs_locks,
   github_auth, models,
-  project_builders, project_member_storage, project_mutations, project_versions, project_writes, schemas,
+  project_builders, project_member_storage, project_mutations, project_names, project_versions, project_writes, schemas,
   project_drawer, project_git, providers, questions, settled, workspace_files,
 )
 from app.broadcast import get_system_broadcast
@@ -699,6 +699,13 @@ def _resolve_project_path(project: models.Project, path: str) -> tuple[Path, Pat
 
 
 
+def _require_file_path(path: str) -> None:
+  """A file's path names a file: one ending in / would make a file of what
+  reads as a folder."""
+  if path.endswith("/"):
+    raise HTTPException(400, "A file name can’t end with /. To make a folder, use New folder.")
+
+
 def _require_save_precondition(
   principal: ProjectPrincipal, force: bool, named_revision: bool, path: str,
 ) -> None:
@@ -773,7 +780,7 @@ async def _save_project_file(
       with _storage_refusals():
         _txn, [outcome] = await settled.run_settled(
           project_mutations.apply_changes, project_id=str(project.id), root=root, changes=[change],
-          actor_key=actor, display_name=author or by, txn_id=txn_id,
+          actor_key=actor, display_name=author or by, txn_id=txn_id, check_names=True,
         )
     except project_mutations.ExpectedRevisionChanged as exc:
       raise HTTPException(status_code=409, detail={
@@ -1777,13 +1784,15 @@ def redeem_project_invite(
     member_id=member_id,
     member_epoch=0,
   )
-  return {
+  joined = {
     "access_token": token,
     "token_type": "bearer",
     "project": _project_response(project, []),
     "role": member.role,
     "member_id": member.id,
   }
+  notify_member_change(db, owner, project, member, joined=True)
+  return joined
 
 
 @router.get("/{project_id}/collaboration")
@@ -2092,14 +2101,55 @@ def revoke_project_member(
   return Response(status_code=204)
 
 
-def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> None:
+def _quoted(text: str, limit: int = 80) -> str:
+  text = " ".join(str(text or "").split())
+  return f"“{text if len(text) <= limit else text[:limit - 1] + '…'}”"
+
+
+def notify_member_change(
+  db: Session, owner: models.Owner, project: models.Project, member: models.ProjectMember, *, joined: bool,
+) -> None:
+  """Tell the owner someone joined her project by link, or left it: nothing
+  else tells her while she is elsewhere. A link member names themselves, so
+  the name is quoted as theirs. A failed notice never undoes the change, and
+  the guest's answer never waits for its delivery: a joining guest holds the
+  only way in, already spent, and a leaving one gives up after a while."""
+  name, project_name = _quoted(member.display_name), _quoted(project.name)
+  from app.push import notify_owner
+  try:
+    notify_owner(
+      db, owner.id,
+      title=f"Someone joined {project_name} by link as {name}" if joined else f"{name} left {project_name}",
+      body=(
+        "They can edit its files and use its chats. See or remove people in the project’s Settings › People."
+        if joined else "They no longer have access. Their shared chats stay in the project."
+      ),
+      source_type="system", source_id=str(member.id),
+      target=f"/shell/?project={project.id}",
+      tag=f"project-member-{'joined' if joined else 'left'}:{member.id}", later=True,
+    )
+  except Exception:
+    db.rollback()
+    log.exception("telling the owner about member %s failed", member.id)
+
+
+def end_project_membership(db: Session, project_id: str, member: models.ProjectMember) -> bool:
   """End one membership, whether the owner removed the person or they left
-  (``project_member_access``). From a synchronous route."""
-  member.revoked_at = now_naive_utc()
+  (``project_member_access``). False when it had already ended meanwhile, by
+  another tab or the other of the two: that one ended it, and said so. From a
+  synchronous route."""
   # Every token the membership was ever given, renewals included, stops
   # working at once (``deps.resolve_project_principal``).
-  member.token_epoch += 1
+  ended = db.query(models.ProjectMember).filter(
+    models.ProjectMember.id == member.id, models.ProjectMember.revoked_at.is_(None),
+  ).update({
+    models.ProjectMember.revoked_at: now_naive_utc(),
+    models.ProjectMember.token_epoch: models.ProjectMember.token_epoch + 1,
+  }, synchronize_session=False)
   db.commit()
+  db.refresh(member)
+  if not ended:
+    return False
   # Their open change streams check access when woken, and close now; so
   # do their co-editing connections, told directly.
   from app import project_feed
@@ -2113,6 +2163,7 @@ def end_project_membership(db: Session, project_id: str, member: models.ProjectM
   # owner trusts it again (``trust_project``); its running turns keep theirs.
   from app import project_agent_access
   project_agent_access.sharing_changed(project_id)
+  return True
 
 
 @router.post(
@@ -2510,6 +2561,7 @@ async def create_project_folder(
     raise HTTPException(400, "The project root already exists.")
   async with fs_locks.source_dir_lock(str(root)):
     require_parent_folders(target)
+    project_names.require_new_names(root, [(target.relative_to(root).as_posix(), None)])
     try:
       target.mkdir(parents=True, exist_ok=False)
     except FileExistsError as exc:
@@ -3209,6 +3261,7 @@ async def write_project_file(
   db: Session = Depends(get_db),
 ):
   project = _project_for(db, project_id, principal, "editor")
+  _require_file_path(path)
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
@@ -3238,6 +3291,7 @@ async def write_project_file_bytes(
   """Write an image/PDF/asset without coercing it through JSON text."""
   content = await workspace_files.read_write_body(request)
   project = _project_for(db, project_id, principal, "editor")
+  _require_file_path(path)
   root, target = _resolve_project_path(project, path)
   if target == root:
     raise HTTPException(400, "A project root is not a file.")
@@ -3326,6 +3380,7 @@ async def apply_project_changeset(
   root = _project_root(project)
   changes, total = [], 0
   for entry in body.changes:
+    _require_file_path(entry.path)
     _root, target = _resolve_project_path(project, entry.path)
     if target == root:
       raise HTTPException(400, "A project root is not a file.")
@@ -3360,6 +3415,7 @@ async def apply_project_changeset(
       txn_id, outcomes = await project_mutations.apply_changeset(
         project_id=str(project.id), root=root, changes=changes, actor_key=actor,
         display_name=_reported_author(request, principal) or by, txn_id=body.txn_id,
+        check_names=True,
       )
   except project_mutations.BaseMissing as exc:
     raise HTTPException(status_code=409, detail={
@@ -3550,6 +3606,10 @@ async def move_project_path(
       raise HTTPException(404, "Source path not found.")
     if dest.exists():
       raise HTTPException(409, "A file or folder already uses the destination.")
+    if source.is_file():
+      _require_file_path(body.to_path)
+    from_path = source.relative_to(root).as_posix()
+    project_names.require_new_names(root, [(dest.relative_to(root).as_posix(), from_path)], frees=[from_path])
     with _storage_refusals(), project_member_storage.moving(
       str(project.id), root, source.relative_to(root).as_posix(), dest.relative_to(root).as_posix(),
     ):

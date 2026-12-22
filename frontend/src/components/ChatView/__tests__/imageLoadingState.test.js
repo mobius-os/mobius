@@ -1,4 +1,5 @@
 /* Pending chat images must explain their reserved space without shifting it. */
+import { findChromium } from '../../../lib/__tests__/chromium.mjs'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
@@ -38,7 +39,7 @@ test('a valid unresolved image shows loading inside its reserved frame on first 
 test('the pending treatment preserves server-provided frame dimensions', () => {
   const html = render({ mediaDimensions: { [href]: { width: 800, height: 400 } } })
   assert.match(html, /--md-image-ratio:800 \/ 400/)
-  assert.match(html, /--md-image-fit-width:/)
+  assert.match(html, /class="md-image-frame"/)
   assert.match(html, /Loading image/)
 })
 
@@ -47,4 +48,37 @@ test('invalid and explicitly unreadable paths retain their existing semantics', 
   const html = render({ mediaDimensions: { [href]: null } })
   assert.match(html, /Image unavailable/)
   assert.doesNotMatch(html, /Loading image/)
+})
+
+const { skip, launch } = await findChromium('chat preview keyboard sizing')
+
+test('a keyboard resize and repaint leave portrait and square previews at their reading size', { skip }, async t => {
+  const browser = await launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 426, height: 860 }, hasTouch: true })
+  const frame = (width, height) => render({ mediaDimensions: { [href]: { width, height } } })
+  const frames = frame(959, 1935) + frame(1254, 1254) + frame(10, 1000)
+  await page.setContent(`<main>${frames}</main><input>`)
+  await page.addStyleTag({ path: new URL('../markdown.css', import.meta.url).pathname })
+  await page.addScriptTag({
+    type: 'module',
+    path: new URL('../../../lib/softKeyboard.js', import.meta.url).pathname,
+  })
+  const sizes = () => page.locator('.md-image-frame').evaluateAll(nodes =>
+    nodes.map(node => [node.offsetWidth, node.offsetHeight]))
+  const before = await sizes()
+  assert.deepEqual(before[0], [238, 480], 'portrait width hugs the capped image')
+  assert.deepEqual(before[1], [410, 410], 'square stays in the available column')
+  assert.deepEqual(before[2], [120, 480], 'very tall images retain the minimum width')
+  await page.focus('input')
+  await page.setViewportSize({ width: 426, height: 510 })
+  assert.deepEqual(await sizes(), before, 'on opening, before any render')
+  await page.keyboard.type('x')
+  await page.locator('main').evaluate((main, html) => { main.innerHTML = html }, frames)
+  assert.deepEqual(await sizes(), before, 'even a new frame while typing')
+  await page.setViewportSize({ width: 426, height: 860 })
+  assert.deepEqual(await sizes(), before, 'on dismissal')
+  await page.setViewportSize({ width: 860, height: 426 })
+  await page.waitForFunction(() => document.querySelector('.md-image-frame').offsetHeight === 256)
+  assert.deepEqual((await sizes())[0], [127, 256], 'rotation uses its own height cap')
 })

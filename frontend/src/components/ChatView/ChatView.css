@@ -3426,8 +3426,11 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 90%, transparent);
+  /* The marker role (index.css): 3:1 against its ring on a light page too. */
+  color: var(--m-dot-accent, var(--accent));
+  background: currentColor;
+  /* The status-dot ring, mixed into the surface: it sits over the + glyph. */
+  box-shadow: 0 0 0 var(--m-dot-ring) color-mix(in srgb, currentColor var(--m-dot-ring-mix), var(--surface));
   pointer-events: none;
 }
 

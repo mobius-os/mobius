@@ -924,46 +924,55 @@
   top: 50%;
   width: 44px;
   height: 44px;
-  margin: -24px 0 0 -22px;
+  margin: -22px 0 0 -22px;
   pointer-events: none;
   z-index: 0;
   animation: shell-flame-kindle 520ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
-/* The bed: a static violet glow, gently breathing in opacity. */
+/* Geometry is concentric with the ring: the box centre is the mark's centre,
+   and the tongues rise from inside the ring's hole and spread evenly over its
+   top edge (never straddling the band, where one side would peek out and the
+   other hide). The bed: a static glow, a circle a few px wider than the 28px
+   mark so its halo is even all round, gently breathing in opacity. */
 .shell__flame::before {
   content: "";
   position: absolute;
-  inset: 8px 6px 4px;
+  inset: 4px;
   border-radius: 50%;
-  background: radial-gradient(ellipse at 50% 60%, var(--flame) 0%, var(--flame-veil) 48%, transparent 72%);
+  background: radial-gradient(circle closest-side, var(--flame) 0%, var(--flame-veil) 68%, transparent 100%);
   animation: shell-flame-breathe 6.2s ease-in-out infinite alternate;
 }
 .shell__flame-tongue {
   position: absolute;
-  bottom: 12px;
+  bottom: 18px;
   width: 9px;
   height: 22px;
   border-radius: 50% 50% 45% 45% / 70% 70% 30% 30%;
   background: radial-gradient(ellipse 50% 60% at 50% 72%, var(--flame-hot) 0%, var(--flame) 45%, var(--flame-veil) 70%, transparent 100%);
+  /* Soft roots: the base fades into the glow, so no rounded tongue bottom
+     shows through the ring's hole. A static mask, so it moves with the
+     tongue's transform and never repaints per frame. */
+  -webkit-mask-image: linear-gradient(to top, transparent, #000 55%);
+  mask-image: linear-gradient(to top, transparent, #000 55%);
   transform-origin: 50% 100%;
   will-change: transform, opacity;
 }
 .shell__flame-tongue:nth-child(1) {
-  left: 8px; height: 27px;
+  left: 11.5px; height: 24px;
   animation: shell-flame-lick-a 3.05s ease-in-out infinite;
 }
 .shell__flame-tongue:nth-child(2) {
-  left: 17px; height: 31px; width: 10px;
+  left: 17px; height: 25px; width: 10px;
   animation: shell-flame-lick-b 4.25s ease-in-out -1s infinite;
 }
 .shell__flame-tongue:nth-child(3) {
-  left: 27px; height: 25px;
+  left: 23.5px; height: 24px;
   animation: shell-flame-lick-c 5.15s ease-in-out -3s infinite;
 }
 .shell__flame-ember {
   position: absolute;
-  left: 24px;
-  bottom: 34px;
+  left: 21px;
+  bottom: 36px;
   width: 2px;
   height: 2px;
   border-radius: 50%;

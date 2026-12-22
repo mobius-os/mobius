@@ -6,7 +6,8 @@ import {
   toolActivityPastSingular,
   effectiveToolName,
   isRoutineTool,
-  ownerInputAsked,
+  bareControlName,
+  ownerInputAction,
   ownerInputGroupLabels,
 } from './toolActivityLabel.js'
 export { groupActivityRuns } from './activityGrouping.js'
@@ -85,10 +86,10 @@ export function toolGroupSummary(tools) {
   const counts = new Map()
   const bump = label => counts.set(label, (counts.get(label) || 0) + 1)
   const asks = ownerInputGroupLabels(tools, true)
-  if (running) seen.push(ownerInputAsked(running) ? asks[0] : toolActivityLabel(effectiveToolName(running)))
+  if (running) seen.push(bareControlName(running.tool) === 'owner_input' ? asks[0] : toolActivityLabel(effectiveToolName(running)))
   for (const t of tools) {
     // What owner_input calls asked is already counted, per kind.
-    const labels = ownerInputAsked(t) ? asks : [toolActivityLabel(effectiveToolName(t))]
+    const labels = bareControlName(t?.tool) === 'owner_input' ? asks : [toolActivityLabel(effectiveToolName(t))]
     for (const label of labels) {
       if (labels === asks && counts.has(label)) continue
       bump(label)
@@ -113,7 +114,7 @@ export function toolGroupPastSummary(tools) {
   const counts = new Map()
   const asks = ownerInputGroupLabels(tools, false)
   for (const t of tools) {
-    if (ownerInputAsked(t)) {
+    if (bareControlName(t?.tool) === 'owner_input') {
       // What owner_input calls asked is already counted, per kind.
       for (const label of asks) {
         if (!seen.some(s => s.label === label)) { counts.set(label, 1); seen.push({ label, known: true }) }
@@ -176,14 +177,16 @@ export function activityDisplayState(state, { live = false } = {}) {
 }
 
 // The memo signature ActivityStretch keys its overview derivations on. The
-// overview depends on tool identity/status, never command output; ToolBlock owns
-// output and failure rendering after expansion. Thinking content likewise stays
+// overview depends on tool identity/status and request action/outcome, never
+// command output. Thinking content likewise stays
 // out so typewriter frames do not rebuild every settled overview above them.
 export function activityMemoSig(entries, { liveThinkingTail = false } = {}) {
   return entries
     .map(e => {
       const it = e?.item
       if (it?.type === 'tool') {
+        const request = ownerInputAction(it)
+        if (request) return `q:${request.op}:${request.kind}:${request.count}:${request.failed}:${it.status}`
         return `t:${effectiveToolName(it) || ''}:${it.status || ''}:${isRoutineTool(it) ? 'r' : ''}`
       }
       if (it?.type === 'helper_result') return `h:${it.status || ''}`

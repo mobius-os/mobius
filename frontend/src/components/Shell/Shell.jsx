@@ -224,6 +224,7 @@ import {
   PaneTab, panePanelDomId, paneTabDomId, scrollStripWheel, stripKeyDown,
 } from './PaneStrip.jsx'
 import useAppIntentNavigation from './useAppIntentNavigation.js'
+import useProjectTarget from './useProjectTarget.js'
 import { watchSidebarPeek } from './sidebarPeek.js'
 import { useCustomizationPref } from '../../lib/customizationPrefs.js'
 import { markWhatsNewSeen, unseenWhatsNew } from '../../lib/whatsNew.js'
@@ -3258,7 +3259,20 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
     openSettingsSection,
   })
 
+  const openProjectTarget = useProjectTarget({
+    initialId: deepLink?.view === 'project' ? deepLink.projectId : null,
+    findProject: id => projectsRef.current.find(row => String(row.id) === String(id))
+      || (remoteProjectInvite(id) ? { id: String(id) } : null),
+    projects,
+    listSettled: projectsQuery.isSuccess && !projectsQuery.isFetching,
+    bootRouteApplied,
+    navigationEpochRef,
+    open: project => openProjectRef.current(project),
+    openList: () => navToRef.current('projects'),
+  })
+
   const openShellTarget = useCallback((target) => {
+    openProjectTarget(target?.view === 'project' ? target.projectId : null)
     if (target?.view === 'settings') {
       openSettingsSection(target.section)
     } else if (target?.view === 'canvas') {
@@ -3269,16 +3283,10 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       if (target.focusComposer === true && supportsDesktopPaneComposerFocus()) {
         requestComposer(target.chatId, { focus: true })
       }
-    } else if (target?.view === 'project') {
-      const project = projectsRef.current.find(
-        row => String(row.id) === String(target.projectId),
-      ) || (remoteProjectInvite(target.projectId) ? { id: String(target.projectId) } : null)
-      if (project) openProjectRef.current(project)
-      else navToRef.current('projects')
     } else if (target?.view === 'projects') {
       navToRef.current('projects')
     }
-  }, [openAppWithIntent, openSettingsSection, requestComposer])
+  }, [openAppWithIntent, openProjectTarget, openSettingsSection, requestComposer])
 
   const coldDeepLinkHandledRef = useRef(false)
   useEffect(() => {
@@ -3306,18 +3314,6 @@ export default function Shell({ onInitialVisualReady, sharedBrowserAccess = null
       () => navigationEpochRef.current === startedAtEpoch,
     )
   }, [navigationEpochRef, openAppWithIntent])
-
-  const coldProjectDeepLinkHandledRef = useRef(false)
-  useEffect(() => {
-    if (coldProjectDeepLinkHandledRef.current) return
-    if (deepLink?.view !== 'project' || !deepLink.projectId || !projectsQuery.isSuccess) return
-    coldProjectDeepLinkHandledRef.current = true
-    const project = projectsRef.current.find(
-      row => String(row.id) === String(deepLink.projectId),
-    ) || (remoteProjectInvite(deepLink.projectId) ? { id: String(deepLink.projectId) } : null)
-    if (project) openProjectRef.current(project)
-    else navToRef.current('projects')
-  }, [projectsQuery.isSuccess])
 
   // Route a mini-app crash report to the chat that built the app (its
   // `chat_id`), falling back to a new chat when that chat was deleted or
