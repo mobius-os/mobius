@@ -394,6 +394,10 @@ manifest, layered by how always-on they are:
   build, the Apply fails and names it. After a platform update that changes
   Python, the service returns 503 and jobs fail until you Apply again. Details
   are in `CAPABILITIES.md`.
+- **System packages and other installs.** Anything else the app needs installed
+  in the container, such as a Debian package or a global npm tool, is lost on
+  the next image unless `mobius.json` declares it under `"setup"`. The format
+  and the rule are in `platform-maintenance.md` ("Dependencies").
 - **A model provider (models in the picker for every chat and agent).**
   `"model_provider"` declares one HTTPS provider, its vault key and its models;
   the contract is `MODEL-PROVIDERS.md` in the platform repository. Add
