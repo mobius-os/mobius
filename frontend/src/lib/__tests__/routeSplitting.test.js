@@ -80,7 +80,8 @@ test('surfaces a chat-only launch never paints stay out of the shell startup cod
     for (const component of components) {
       assert.match(
         source,
-        new RegExp(`const ${component} = lazy\\(\\(\\) => import\\('[^']*/${component}\\.jsx'\\)\\)`),
+        // `const X = lazy(() => import(…))`, or its import named `loadX` and used again.
+        new RegExp(`const (?:${component} = lazy\\(|load${component} = )\\(\\) => import\\('[^']*/${component}\\.jsx'\\)`),
         `${component} must load on demand`,
       )
       assert.doesNotMatch(
