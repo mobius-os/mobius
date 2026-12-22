@@ -1,5 +1,6 @@
 import { DESKTOP_DENSITY, DESKTOP_DENSITY_MEDIA } from '../../lib/desktopDensity.js'
-import { createContext, useCallback, useEffect, useState } from 'react'
+import { createContext, useCallback, useEffect, useRef, useState } from 'react'
+import { committedCustomizationPrefs, customizationPrefs } from '../../lib/customizationPrefs.js'
 
 // The one shared desktop sidebar width, for sidebars drawn inside the shell's
 // content (a project's), so they resize together with the Möbius sidebar.
@@ -39,12 +40,14 @@ export function desktopContentWidthAfterSidebarToggle(currentContentWidth, {
   currentReserved = false,
   nextReserved = false,
   sidebarWidth = DESKTOP_SIDEBAR_DEFAULT_WIDTH,
+  railWidth = DESKTOP_RAIL_WIDTH,
 } = {}) {
   const measured = Number(currentContentWidth)
   const contentWidth = Number.isFinite(measured) ? Math.max(0, measured) : 0
   const width = clampDesktopSidebarWidth(sidebarWidth)
-  const currentReservation = currentReserved ? width : DESKTOP_RAIL_WIDTH
-  const nextReservation = nextReserved ? width : DESKTOP_RAIL_WIDTH
+  // The closed sidebar keeps the rail, or nothing when Customization hides it.
+  const currentReservation = currentReserved ? width : railWidth
+  const nextReservation = nextReserved ? width : railWidth
   const shellWidth = contentWidth
     + currentReservation
   const projected = shellWidth
@@ -107,7 +110,28 @@ function desktopQueryMatches() {
  */
 export default function useDesktopSidebar(storage = globalThis.localStorage) {
   const [desktop, setDesktop] = useState(desktopQueryMatches)
-  const [open, setOpenState] = useState(() => readDesktopSidebarOpen(storage))
+  // Settings → Customization: any sidebar choice but "shown" starts closed
+  // (as icons, hidden or auto-hide); the owner can still open it.
+  //
+  // `follow` tracks the sidebar choice painted now and the owner's own
+  // open/closed state under the SAVED choice (`anchor`), kept apart from what
+  // a choice applies on startup or on save: a preview shows what its choice
+  // would, and Cancel (back to the saved choice) puts the anchor back, so a
+  // sidebar the owner opened under Icons is open again after Hidden → Cancel.
+  const follow = useRef(null)
+  if (!follow.current) {
+    const value = readDesktopSidebarOpen(storage) && customizationPrefs().sidebar === 'shown'
+    follow.current = {
+      painted: customizationPrefs().sidebar,
+      anchor: { pref: committedCustomizationPrefs().sidebar, open: value },
+      open: value,
+    }
+  }
+  const [open, setOpenState] = useState(follow.current.open)
+  const show = useCallback((value) => {
+    follow.current.open = value
+    setOpenState(value)
+  }, [])
   const [width, setWidthState] = useState(() => readDesktopSidebarWidth(storage))
 
   useEffect(() => {
@@ -121,9 +145,30 @@ export default function useDesktopSidebar(storage = globalThis.localStorage) {
 
   const setOpen = useCallback((nextOpen) => {
     const value = Boolean(nextOpen)
-    setOpenState(value)
+    show(value)
     writeDesktopSidebarOpen(storage, value)
-  }, [storage])
+    // Under the saved choice this is the state Cancel returns to; during a
+    // preview of another choice it is not, so Cancel still restores the
+    // state from before the preview.
+    const state = follow.current
+    if (state.painted === state.anchor.pref) state.anchor = { pref: state.anchor.pref, open: value }
+  }, [storage, show])
+
+  // A Customization sidebar choice changes what is shown, never what is
+  // remembered: `pref` is the choice painted now, `committed` the saved one
+  // (they differ only during a preview). Back on the saved choice the owner's
+  // own state returns; any other choice folds the sidebar, except "shown",
+  // which brings back the remembered open/closed state. A newly saved choice
+  // (Save, Reset, an edit elsewhere) becomes the anchor with what is shown.
+  const followPref = useCallback((pref, committed = pref) => {
+    const state = follow.current
+    if (pref !== state.painted) {
+      state.painted = pref
+      if (pref === state.anchor.pref) show(state.anchor.open)
+      else show(pref === 'shown' ? readDesktopSidebarOpen(storage) : false)
+    }
+    if (committed !== state.anchor.pref) state.anchor = { pref: committed, open: state.open }
+  }, [storage, show])
 
   const setWidth = useCallback((nextWidth) => {
     const value = clampDesktopSidebarWidth(nextWidth)
@@ -131,5 +176,5 @@ export default function useDesktopSidebar(storage = globalThis.localStorage) {
     writeDesktopSidebarWidth(storage, value)
   }, [storage])
 
-  return { desktop, open, setOpen, width, setWidth }
+  return { desktop, open, setOpen, followPref, width, setWidth }
 }
