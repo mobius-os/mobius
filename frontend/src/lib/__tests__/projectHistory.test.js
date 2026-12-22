@@ -1,4 +1,4 @@
-// A private project's Changes: the versions Möbius saves by itself.
+// A project's Changes: the versions Möbius saves by itself.
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
@@ -16,10 +16,10 @@ after(() => vite.close())
 
 const file = (path, status = 'modified', additions = 1, deletions = 0) => ({ path, status, additions, deletions })
 const version = (id, fields) => ({
-  id, title: 'Edited index.html', at: 1_797_900_000, actor_key: 'owner', actor_name: 'Lea', chat_id: null,
+  id, title: 'Edited index.html', at: 1_797_900_000, authors: [{ name: 'Lea', you: true, agent: false }],
   first: false, undoes: null, undone_by: null, file_count: fields.files.length, ...fields,
 })
-const ORDER = version('a', { title: 'Added an order form', chat_id: 'c1', files: [file('index.html'), file('pages/order.html', 'added', 8), file('logo.png', 'added', null, null)] })
+const ORDER = version('a', { title: 'Added an order form', authors: [{ name: 'Lea', you: true, agent: true }], files: [file('index.html'), file('pages/order.html', 'added', 8), file('logo.png', 'added', null, null)] })
 const EDIT = version('b', { files: [file('index.html', 'modified', 1, 1)], undone_by: 'c' })
 const UNDID = version('c', { title: 'Undid: Edited index.html', undoes: 'b', files: [file('index.html')] })
 const FIRST = version('d', { title: 'The project so far', first: true, files: [file('index.html', 'added')] })
@@ -49,6 +49,18 @@ test('a row says whose change it is and where, without repeating its title', () 
   assert.equal(versionDetail(ORDER), 'Your agent · order.html and 2 more')
   assert.equal(versionDetail({ ...EDIT, undone_by: null }), 'You')
   assert.equal(versionDetail(FIRST), '1 file')
+  // In a shared project, everyone who changed its files.
+  const by = (...authors) => versionDetail({ ...EDIT, undone_by: null, authors })
+  const mia = { name: 'Mia', you: false, agent: false }
+  assert.equal(by(mia), 'Mia')
+  assert.equal(by({ name: '@lea', you: false, agent: true }), '@lea’s agent')
+  assert.equal(by(mia, { name: 'Lea', you: true, agent: true }), 'Your agent and Mia')
+  assert.equal(by(mia, { ...mia, name: 'Zoe' }, { ...mia, name: 'Ana' }), 'Mia and 2 others')
+})
+
+test('someone who may only look is not offered Undo', () => {
+  const list = React.createElement(ProjectVersionList, { history, undo, canUndo: false, onOpen() {} })
+  assert.doesNotMatch(render(list), /aria-label="(Undo|Put back)/)
 })
 
 test('an agent at work shows as such, with nothing to undo yet', () => {
@@ -98,4 +110,15 @@ test('saved versions replace turning history on; a repository of its own adds wh
   assert.match(workspace(true), /drawer__item-text">Changes</)
   assert.doesNotMatch(workspace(true), /2 changed/)
   assert.match(workspace(false), /2 changed/)
+})
+
+test('a member of a shared project has its Changes too', () => {
+  const markup = render(
+    React.createElement(ProjectWorkspace, {
+      project: { id: 'remote-p1', name: 'Bakery', chats: [] }, membership: { role: 'maintainer', memberId: 'm1', members: [] },
+      requestedTab: { tab: 'results', key: 1 },
+    }),
+    client => client.setQueryData(['projects', 'history', 'remote-p1', 'list'], { pages: [{ recorded: true, versions: [], more: false }], pageParams: [null] }),
+  )
+  assert.match(markup, /drawer__item-text">Changes</)
 })

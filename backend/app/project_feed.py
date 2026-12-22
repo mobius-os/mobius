@@ -13,7 +13,7 @@ nobody. Wakes cross threads (writers often run in ``asyncio.to_thread``) by
 scheduling onto the server's event loop (``bind_loop`` at startup).
 
 Not everything people see in a project is a file. ``touch`` names what else
-changed (``TOPICS``: its chats, its people, its results) so the project's
+changed (``TOPICS``: its chats, its versions, its people, its results) so the project's
 screens can read those again at once. A touch is a hint like a wake; it
 reaches only followers that asked for topics, and the owner's own screens
 through the system broadcast.
@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 _SESSION_KEY = "mobius_project_changes"
 _REBUILD_KEY = "mobius_project_rebuilds"
 # What a touch may name, besides the change log itself.
-TOPICS = frozenset({"chats", "members", "results"})
+TOPICS = frozenset({"chats", "history", "members", "results"})
 _followers: dict[str, set["Follow"]] = {}
 _loop: asyncio.AbstractEventLoop | None = None
 _lock = threading.Lock()
@@ -102,6 +102,9 @@ def touch(project_id: str, *topics: str) -> None:
     return
   try:
     _deliver(_set, str(project_id), named)
+    if "members" in named:
+      from app import project_history
+      _deliver(project_history.members_changed, str(project_id))
     from app.broadcast import get_system_broadcast
     get_system_broadcast().publish({
       "type": "project_touched", "projectId": str(project_id), "topics": sorted(named),

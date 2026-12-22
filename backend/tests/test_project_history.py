@@ -1,4 +1,4 @@
-"""A private project keeps its own history by itself (``project_history``)."""
+"""A project keeps its own history by itself (``project_history``)."""
 
 import asyncio
 import os
@@ -65,7 +65,8 @@ def test_a_version_names_what_changed_and_an_unchanged_project_gets_none(client,
     "Added an order form", "Renamed index.html to home.html", "Edited index.html", "The project so far",
   ]
   assert [version["first"] for version in listed] == [False, False, False, True]
-  assert (listed[0]["chat_id"], listed[0]["actor_name"], listed[2]["actor_key"]) == ("c1", "Order form", "owner")
+  assert [version["authors"][0]["agent"] for version in listed] == [True, False, False, False]
+  assert listed[2]["authors"][0]["you"] is True
   assert listed[2]["files"] == [{"path": "index.html", "status": "modified", "additions": 2, "deletions": 1}]
   older = client.get(f"/api/projects/{pid}/history?before={listed[2]['id']}", headers=auth).json()
   assert [version["title"] for version in older["versions"]] == ["The project so far"]
@@ -183,8 +184,8 @@ def test_a_turn_is_one_version_apart_from_what_people_changed_before_it(client, 
   asyncio.run(run("Added two files"))
   asyncio.run(run(None))
   listed = _listed(client, auth, pid)
-  assert [(version["title"], version["actor_key"]) for version in listed] == [
-    ("Edited 2 files", f"agent:{chat}"), ("Added two files", f"agent:{chat}"), ("The project so far", "owner"),
+  assert [(version["title"], version["authors"][0]["agent"]) for version in listed] == [
+    ("Edited 2 files", True), ("Added two files", True), ("The project so far", False),
   ]
 
 
@@ -206,18 +207,242 @@ def test_a_failed_recording_never_reaches_the_turn_and_is_made_up_next_time(clie
   assert [file["path"] for file in _listed(client, auth, pid)[0]["files"]] == ["a.txt"]
 
 
-def test_a_shared_project_and_someone_else_get_no_history(client, auth, db, project):
+# -- shared projects ----------------------------------------------------------------
+
+def _join(client, auth, pid, name="Mia") -> dict:
+  invite = client.post(f"/api/projects/{pid}/invites", headers=auth, json={"invitee_name": name}).json()
+  joined = client.post("/api/projects/invites/redeem", json={
+    "invite": invite["join_url"].split("#", 1)[1], "display_name": name,
+  })
+  assert joined.status_code == 200, joined.text
+  asyncio.run(project_history._record_now(pid))  # as the server does when someone joins
+  return {"Authorization": f"Bearer {joined.json()['access_token']}", "id": joined.json()["member_id"]}
+
+
+def _bearer(who) -> dict:
+  return {"Authorization": who["Authorization"]}
+
+
+def _save(client, who, pid, path, content):
+  now = client.get(f"/api/projects/{pid}/file?path={path}", headers=_bearer(who))
+  saved = client.put(f"/api/projects/{pid}/file?path={path}", headers=_bearer(who), json={
+    "content": content, "expected_revision": now.json()["revision"] if now.status_code == 200 else None,
+  })
+  assert saved.status_code == 200, saved.text
+
+
+def _agent_writes(pid, root, chat, files):
+  """What an agent's own copy publishes."""
+  from app import project_mutations, project_versions
+  project_mutations.apply_changes(project_id=pid, root=root, actor_key=f"agent:{chat}", display_name="Orders", builds=False, changes=[
+    project_mutations.Change(
+      path=path, content=content,
+      base_revision=project_versions.keep(pid, (root / path).read_bytes()) if (root / path).exists() else None,
+    ) for path, content in files.items()
+  ])
+
+
+def _by(version) -> list[str]:
+  return [("you" if one["you"] else one["name"]) + ("'s agent" if one["agent"] else "") for one in version["authors"]]
+
+
+def _quiet(pid):
+  asyncio.run(project_history._record_now(pid))
+
+
+def _summary(listed) -> list:
+  return [(version["title"], _by(version), sorted(file["path"] for file in version["files"])) for version in listed]
+
+
+def test_each_person_in_a_shared_project_gets_versions_of_their_own_work(client, auth, db, project):
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  mia, zoe = _join(client, auth, pid), _join(client, auth, pid, "Zoe")
+  _save(client, mia, pid, "menu.html", "menu\n")
+  _save(client, auth, pid, "about.html", "about\n")
+  _save(client, zoe, pid, "index.html", "two\n")
+  _save(client, mia, pid, "index.html", "three\n")
+  _quiet(pid)
+  _quiet(pid)
+  assert _summary(_listed(client, auth, pid)) == [
+    ("Added menu.html", ["Mia"], ["menu.html"]),
+    ("Edited index.html", ["Zoe", "Mia"], ["index.html"]),
+    ("Added about.html", ["you"], ["about.html"]),
+    ("The project so far", ["you"], ["index.html"]),
+  ]
+  # A folder moved, or a file changed outside Möbius, has its author too.
+  (root / "pages").mkdir()
+  (root / "pages" / "x.html").write_text("x\n")
+  _quiet(pid)
+  moved = client.post(f"/api/projects/{pid}/move", headers=_bearer(zoe), json={"from_path": "pages", "to_path": "site"})
+  assert moved.status_code == 200, moved.text
+  _quiet(pid)
+  assert _summary(_listed(client, auth, pid))[:2] == [
+    ("Renamed pages/x.html to site/x.html", ["Zoe"], ["pages/x.html", "site/x.html"]),
+    ("Added pages/x.html", ["you"], ["pages/x.html"]),
+  ]
+
+
+def test_an_agents_turn_in_a_shared_project_holds_only_its_own_work(client, auth, db, project):
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  mia = _join(client, auth, pid)
+  chat, other = _chat(db, pid), _chat(db, pid, "Colors")
+
+  async def run():
+    async with project_history.turn(other):
+      async with project_history.turn(chat):
+        _agent_writes(pid, root, chat, {"order.html": b"form\n", "index.html": b"one\norder\n"})
+        _agent_writes(pid, root, other, {"colors.css": b"red\n"})
+        await asyncio.to_thread(_save, client, mia, pid, "mia.txt", "hi\n")
+        project_history.name_turn(chat, "Added an order form")
+        await project_history._record_now(pid)  # quiet: only people's work, never an agent's half
+      _agent_writes(pid, root, other, {"colors.css": b"blue\n"})
+      project_history.name_turn(other, "Made it blue")
+
+  asyncio.run(run())
+  assert _summary(_listed(client, auth, pid)) == [
+    ("Made it blue", ["you's agent"], ["colors.css"]),
+    ("Added an order form", ["you's agent"], ["index.html", "order.html"]),
+    ("Added mia.txt", ["Mia"], ["mia.txt"]),
+    ("The project so far", ["you"], ["index.html"]),
+  ]
+  assert project_history._working == {}
+  seen = client.get(f"/api/projects/{pid}/history", headers=_bearer(mia))
+  assert [_by(version) for version in seen.json()["versions"]][-1] == ["you"]
+  assert "Order form" not in seen.text and chat not in seen.text  # the owner's chat stays hers
+
+
+def test_a_member_sees_only_versions_made_since_they_joined(client, auth, db, project):
   pid, root = project
   (root / "a.txt").write_text("a\n")
-  project_history.record(pid, root, YOU)
+  first = project_history.record(pid, root, YOU)
+  (root / "a.txt").write_text("secret plan\n")
+  secret = project_history.record(pid, root, YOU, title="Wrote the secret plan")
+  (root / "a.txt").write_text("a\nb\n")  # not kept yet when she joins
+  mia = _join(client, auth, pid)
+  assert _listed(client, _bearer(mia), pid) == []
+  hidden = _listed(client, auth, pid)[0]["id"]
+  _save(client, mia, pid, "a.txt", "a\nb\nc\n")
+  _quiet(pid)
+  hers, = _listed(client, _bearer(mia), pid)
+  assert (_by(hers), hers["first"]) == (["you"], False)
+  for version in (first, secret, hidden):
+    for url in (f"history/{version}", f"history/{version}/diff?path=a.txt", f"history?before={version}"):
+      assert client.get(f"/api/projects/{pid}/{url}", headers=_bearer(mia)).status_code == 404, url
+    assert _undo(client, _bearer(mia), pid, version).status_code == 404
+  assert client.get(f"/api/projects/{pid}/history?before={hers['id']}", headers=_bearer(mia)).json()["versions"] == []
+  diff = client.get(f"/api/projects/{pid}/history/{hers['id']}/diff?path=a.txt", headers=_bearer(mia)).json()
+  assert "+c" in diff["patch"] and "secret" not in diff["patch"]
+
+  # What the owner undoes from before is a change she sees, not its name.
+  (root / "b.txt").write_text("b\n")
+  _quiet(pid)
+  zoe = _join(client, auth, pid, "Zoe")
+  added = _listed(client, auth, pid)[0]["id"]
+  undid = _undo(client, auth, pid, added).json()["version"]
+  assert _undo(client, auth, pid, undid).status_code == 200
+  titles = [(version["title"], version["undoes"]) for version in _listed(client, _bearer(zoe), pid)]
+  assert titles == [("Put back an earlier change", undid), ("Undid an earlier change", None)]
+  assert _listed(client, auth, pid)[0]["title"] == "Put back: Added b.txt"
+
+  # Outsiders and people who left see nothing.
   assert client.get(f"/api/projects/{pid}/history").status_code in (401, 403)
-  invite = client.post(f"/api/projects/{pid}/invites", headers=auth, json={}).json()
-  joined = client.post("/api/projects/invites/redeem", json={
-    "invite": invite["join_url"].split("#", 1)[1], "display_name": "Mia",
-  })
-  member = {"Authorization": f"Bearer {joined.json()['access_token']}"}
-  assert client.get(f"/api/projects/{pid}/history", headers=member).status_code in (401, 403)
-  assert client.get(f"/api/projects/{pid}/history", headers=auth).json()["recorded"] is False
+  assert client.delete(f"/api/projects/{pid}/members/{mia['id']}", headers=auth).status_code == 204
+  assert client.get(f"/api/projects/{pid}/history", headers=_bearer(mia)).status_code in (401, 403)
+
+
+def test_a_member_undoes_a_version_and_leaves_others_unsaved_work_alone(client, auth, db, project):
+  pid, root = project
+  (root / "a.txt").write_text("one\ntwo\nthree\n")
+  mia = _join(client, auth, pid)
+  _save(client, auth, pid, "a.txt", "one\nTWO\nthree\n")
+  _quiet(pid)
+  version = _listed(client, _bearer(mia), pid)[0]["id"]
+  _save(client, auth, pid, "a.txt", "one\nTWO\nthree\nfour\n")
+  _save(client, auth, pid, "other.txt", "still typing\n")
+  done = _undo(client, _bearer(mia), pid, version)
+  assert done.status_code == 200, done.text
+  assert (root / "a.txt").read_text() == "one\ntwo\nthree\nfour\n"
+  assert _summary(_listed(client, auth, pid))[:2] == [
+    ("Undid: Edited a.txt", ["Mia"], ["a.txt"]), ("Edited a.txt", ["you"], ["a.txt"]),
+  ]
+  _quiet(pid)
+  assert _summary(_listed(client, auth, pid))[0] == ("Added other.txt", ["you"], ["other.txt"])
+
+
+def test_an_empty_shared_project_and_a_lost_record_of_it(client, auth, db, project):
+  pid, root = project
+  mia = _join(client, auth, pid)
+  assert _listed(client, _bearer(mia), pid) == []
+  _save(client, mia, pid, "a.txt", "a\n")
+  _quiet(pid)
+  assert len(_listed(client, _bearer(mia), pid)) == 1
+  # Losing where she started shows less, never more.
+  project_history._shared_file(pid).unlink()
+  assert _listed(client, _bearer(mia), pid) == []
+  assert len(_listed(client, auth, pid)) == 1
+
+
+def test_what_an_agents_own_copy_publishes_last_is_in_its_turns_version(client, auth, db, project, monkeypatch):
+  """A whole turn (``chat.run_chat``) but for the model: the agent works in
+  its own copy, and its last edits publish only once it is done. A member's
+  own agent's work is the member's."""
+  from app import agent_workspaces, chat as chat_mod
+  pid, root = project
+  (root / "index.html").write_text("one\n")
+  mia = _join(client, auth, pid)
+  mine, hers = _chat(db, pid), _chat(db, pid, "Mia's private plan")
+  db.add(models.ProjectGuestChat(chat_id=hers, member_id=mia["id"]))
+  db.commit()
+
+  async def admitted(*_args, **_kwargs):
+    return None, ()
+
+  async def work(_messages, *, chat_id, **_kwargs):
+    ws = agent_workspaces.active(chat_id)
+    assert ws.folder != root
+    name = "order.html" if chat_id == mine else "prices.html"
+    (ws.folder / name).write_text("new\n")
+    project_history.name_turn(chat_id, f"Added {name.split('.')[0]}")
+    return chat_mod.chat_queue.TerminalDisposition.FAILED_LEAVE_MARKER
+
+  monkeypatch.setattr(chat_mod, "_admit_run", admitted)
+  monkeypatch.setattr(chat_mod, "_run_chat_impl", work)
+  asyncio.run(chat_mod.run_chat([], chat_id=mine))
+  asyncio.run(chat_mod.run_chat([], chat_id=hers))
+  assert (root / "order.html").exists() and (root / "prices.html").exists()
+  assert _summary(_listed(client, auth, pid))[:2] == [
+    ("Added prices", ["Mia"], ["prices.html"]), ("Added order", ["you's agent"], ["order.html"]),
+  ]
+
+
+def test_a_change_larger_than_the_log_is_still_its_authors(client, auth, db, project, monkeypatch):
+  from app import project_activity
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  _join(client, auth, pid)
+  _save(client, auth, pid, "before.txt", "b\n")
+  _quiet(pid)
+  monkeypatch.setattr(project_activity, "PROJECT_CHANGE_LIMIT", 5)
+  _agent_writes(pid, root, "c", {f"page-{number}.html": b"x\n" for number in range(12)})
+  _quiet(pid)
+  latest = _listed(client, auth, pid)[0]
+  assert (_by(latest), latest["file_count"]) == (["you's agent"], 12)
+
+
+def test_a_project_shared_in_the_middle_of_a_turn_credits_the_agent(client, auth, db, project):
+  pid, root = project
+  (root / "a.txt").write_text("a\n")
+  chat = _chat(db, pid)
+
+  async def run():
+    async with project_history.turn(chat):
+      (root / "b.txt").write_text("b\n")
+      await asyncio.to_thread(_join, client, auth, pid)
+
+  asyncio.run(run())
+  assert _summary(_listed(client, auth, pid))[0] == ("Added b.txt", ["you's agent"], ["b.txt"])
 
 
 def test_connecting_github_needs_no_versioning_step_and_sends_no_credentials(client, auth, db, project):

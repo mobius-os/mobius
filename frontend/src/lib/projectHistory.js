@@ -1,4 +1,4 @@
-/* The versions Möbius saves of a private project by itself (backend
+/* The versions Möbius saves of a project by itself (backend
    project_history): how the project's Changes reads and words them. */
 import { api, jsonOrThrow } from '../api/client.js'
 
@@ -33,8 +33,15 @@ export function versionTotals(version) {
   }
 }
 
+/** Who changed the version's files: one person or agent, or everyone who
+ *  worked on the same files. */
 export function versionAuthor(version) {
-  return version.chat_id ? 'Your agent' : 'You'
+  const names = [...version.authors].sort((a, b) => Number(b.you) - Number(a.you)).map(author => {
+    if (author.you) return author.agent ? 'Your agent' : 'You'
+    return author.agent ? `${author.name}’s agent` : author.name
+  })
+  if (names.length > 2) return `${names[0]} and ${names.length - 1} others`
+  return names.join(' and ')
 }
 
 export function fileCountLabel(count) {

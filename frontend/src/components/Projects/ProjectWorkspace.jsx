@@ -227,11 +227,11 @@ export default function ProjectWorkspace({
     queryFn: async ({ signal }) => jsonOrThrow(await api.projects.gitStatus(project.id, { signal }), 'Changes failed:'),
     staleTime: 5_000,
   })
-  // The versions Möbius saves of a private project by itself: its Changes. A
-  // shared project's Changes are still those of its Git.
-  const historyQuery = useInfiniteQuery({ ...projectHistoryQuery(project.id), enabled: !member })
+  // The versions Möbius saves of the project by itself: its Changes. An app's
+  // own project (and one on a Möbius that saves none yet) shows its Git's.
+  const historyQuery = useInfiniteQuery(projectHistoryQuery(project.id))
   const recorded = !!historyQuery.data?.pages[0]?.recorded
-  const versioned = recorded || (!member && historyQuery.isPending)
+  const versioned = recorded || historyQuery.isPending
   const changedFiles = recorded ? 0 : gitChangeCount(gitStatusQuery.data)
   const versionUndo = useVersionUndo(project.id)
   const [versionJump, setVersionJump] = useState(null)
@@ -774,10 +774,11 @@ export default function ProjectWorkspace({
                     versions={versioned ? (
                       <ProjectVersionList
                         history={historyQuery}
-                        working={listedChats.filter(chat => chat.running)}
+                        working={listedChats.filter(chat => chat.running && (!member || chat.mine))}
                         activeId={activeVersion}
                         showFiles={!compact}
                         undo={versionUndo}
+                        canUndo={canEdit}
                         onOpen={openVersion}
                       />
                     ) : null}
@@ -793,6 +794,7 @@ export default function ProjectWorkspace({
                   versionId={activeVersion}
                   history={historyQuery}
                   undo={versionUndo}
+                  canUndo={canEdit}
                   jump={versionJump}
                   onOpenFile={path => openTab(`file:${path}`)}
                 />

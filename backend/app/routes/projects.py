@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import errno
@@ -2943,72 +2944,108 @@ def _project_git(db: Session, project: models.Project):
     raise HTTPException(409, str(exc)) from exc
 
 
-def _history_project(db: Session, project_id: str) -> project_history.Recorded:
-  _live_project(db, project_id)
-  recorded = project_history.recorded_project(project_id)
-  if recorded is None:
+@dataclass(frozen=True)
+class _HistoryReader:
+  """Who is looking at a project's versions: the owner sees all of them, a
+  member those made since they joined (``project_history.seen_from``)."""
+  project: project_history.Recorded
+  me: str
+  owner_name: str
+  since: str | None = None
+
+  def view(self, version: project_history.Version) -> dict[str, Any]:
+    authors = []
+    for actor in (version.actor, *version.others):
+      theirs = actor.key.startswith("member:")
+      author = {
+        "name": actor.name if theirs else self.owner_name,
+        "you": actor.key == self.me if theirs else self.me == "owner",
+        "agent": actor.is_agent,
+      }
+      if author not in authors:
+        authors.append(author)
+    return {
+      "id": version.id, "title": version.title, "at": version.at, "authors": authors,
+      "first": version.first, "undoes": version.undoes, "undone_by": version.undone_by,
+      "file_count": len(version.files),
+      "files": [dataclasses.asdict(file) for file in version.files[:project_history.FILES_LISTED]],
+    }
+
+
+async def _history_reader(
+  db: Session, project_id: str, principal: ProjectPrincipal, minimum_role: str = "viewer",
+) -> _HistoryReader | None:
+  """None when Möbius does not keep the project's history (an app's own)."""
+  _project_for(db, project_id, principal, minimum_role)
+  project = await asyncio.to_thread(project_history.recorded_project, project_id)
+  if project is None:
+    return None
+  if principal.is_owner:
+    return _HistoryReader(project, "owner", project.owner.name)
+  since = await project_history.admit(project_id, principal.member_id)
+  if since is None:
+    raise HTTPException(503, "Changes are not ready yet. Try again in a moment.")
+  return _HistoryReader(project, _presence_actor(principal), await _owner_label(db, principal.owner), since)
+
+
+async def _version_reader(
+  db: Session, project_id: str, principal: ProjectPrincipal, minimum_role: str = "viewer",
+) -> _HistoryReader:
+  reader = await _history_reader(db, project_id, principal, minimum_role)
+  if reader is None:
     raise HTTPException(409, "Möbius does not keep this project's history by itself.")
-  return recorded
-
-
-def _version_view(version: project_history.Version) -> dict[str, Any]:
-  shown = version.files[:project_history.FILES_LISTED]
-  return {
-    "id": version.id, "title": version.title, "at": version.at,
-    "actor_key": version.actor.key, "actor_name": version.actor.name, "chat_id": version.actor.chat_id,
-    "first": version.first, "undoes": version.undoes, "undone_by": version.undone_by,
-    "file_count": len(version.files),
-    "files": [dataclasses.asdict(file) for file in shown],
-  }
+  return reader
 
 
 @router.get("/{project_id}/history")
-def get_project_history(
+async def get_project_history(
   project_id: str,
   before: str | None = Query(default=None, max_length=64),
-  _: models.Owner = Depends(get_current_owner),
+  principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   """The versions Möbius saved of this project by itself, newest first
   (``project_history``); ``recorded`` is False for one it does not keep."""
-  _live_project(db, project_id)
-  if project_history.recorded_project(project_id) is None:
+  reader = await _history_reader(db, project_id, principal)
+  if reader is None:
     return {"recorded": False, "versions": [], "more": False}
   page = 50
   try:
-    found = project_history.versions(project_id, limit=page + 1, before=before)
+    found = await asyncio.to_thread(
+      project_history.versions, project_id, limit=page + 1, before=before, since=reader.since,
+    )
   except project_history.NoSuchVersion:
     raise HTTPException(404, "That version is not in this project's history.") from None
-  return {"recorded": True, "versions": [_version_view(version) for version in found[:page]], "more": len(found) > page}
+  return {"recorded": True, "versions": [reader.view(version) for version in found[:page]], "more": len(found) > page}
 
 
 @router.get("/{project_id}/history/{version_id}")
-def get_project_version(
+async def get_project_version(
   project_id: str,
   version_id: str,
-  _: models.Owner = Depends(get_current_owner),
+  principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   """One version, however old it is (an open tab shows it without the list)."""
-  _history_project(db, project_id)
+  reader = await _version_reader(db, project_id, principal)
   try:
-    return _version_view(project_history.version(project_id, version_id))
+    return reader.view(await asyncio.to_thread(project_history.version, project_id, version_id, since=reader.since))
   except project_history.NoSuchVersion:
     raise HTTPException(404, "That version is not in this project's history.") from None
 
 
 @router.get("/{project_id}/history/{version_id}/diff")
-def get_project_version_diff(
+async def get_project_version_diff(
   project_id: str,
   version_id: str,
   path: str = Query(min_length=1, max_length=2048),
-  _: models.Owner = Depends(get_current_owner),
+  principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   """What one version did to one file."""
-  _history_project(db, project_id)
+  reader = await _version_reader(db, project_id, principal)
   try:
-    return project_history.file_diff(project_id, version_id, path)
+    return await asyncio.to_thread(project_history.file_diff, project_id, version_id, path, since=reader.since)
   except project_history.NoSuchVersion:
     raise HTTPException(404, "That version did not change this file.") from None
 
@@ -3019,19 +3056,24 @@ def get_project_version_diff(
 async def undo_project_version(
   project_id: str,
   version_id: str,
-  _: models.Owner = Depends(get_current_owner),
+  principal: ProjectPrincipal = Depends(get_project_principal),
   db: Session = Depends(get_db),
 ):
   """Take one version's changes back, or with an undo's own id put them back.
   It lands through the project's write path as one changeset."""
-  project = _history_project(db, project_id)
+  reader = await _version_reader(db, project_id, principal, "editor")
+  project = reader.project
   try:
-    async with fs_locks.source_dir_lock(str(project.root)):
-      version, outcomes = await settled.run_settled(
-        project_history.undo, project.id, project.root, version_id, project.owner,
-      )
+    with _storage_refusals():
+      async with fs_locks.source_dir_lock(str(project.root)):
+        version, outcomes = await settled.run_settled(
+          project_history.undo, project, version_id, project_history.Actor(*_change_actor(principal)),
+          since=reader.since,
+        )
   except project_history.NoSuchVersion:
     raise HTTPException(404, "That version cannot be undone.") from None
+  except project_mutations.AuthorMayNotWrite:
+    raise HTTPException(403, "You can no longer edit this project. Nothing was changed.") from None
   except project_history.ChangedSince as exc:
     raise HTTPException(409, {
       "code": "changed_since", "paths": exc.paths, "titles": exc.titles,

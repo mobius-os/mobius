@@ -8,7 +8,6 @@ import File from 'lucide-react/dist/esm/icons/file.mjs'
 import FileText from 'lucide-react/dist/esm/icons/file-text.mjs'
 import FolderPlus from 'lucide-react/dist/esm/icons/folder-plus.mjs'
 import GitBranch from 'lucide-react/dist/esm/icons/git-branch.mjs'
-import History from 'lucide-react/dist/esm/icons/history.mjs'
 import Pencil from 'lucide-react/dist/esm/icons/pencil.mjs'
 import Plus from 'lucide-react/dist/esm/icons/plus.mjs'
 import Search from 'lucide-react/dist/esm/icons/search.mjs'
@@ -39,7 +38,6 @@ import {
   updateProjectCsvCell,
 } from '../../lib/projectFormats.js'
 import {
-  canInitializeProjectGit,
   gitChangeCount,
   gitIdentityLabel,
   gitStatusPresentation,
@@ -153,7 +151,6 @@ export default function ProjectFinder({
     files: (nextPath, options) => api.projects.files(projectId, nextPath, options),
     gitStatus: options => api.projects.gitStatus(projectId, options),
     gitDiff: (nextPath, options) => api.projects.gitDiff(projectId, nextPath, options),
-    initGit: () => api.projects.initGit(projectId),
     commitGit: payload => api.projects.commitGit(projectId, payload),
     discardGit: paths => api.projects.discardChanges(projectId, paths),
     readFile: (nextPath, options) => api.projects.readFile(projectId, nextPath, options),
@@ -974,17 +971,6 @@ export default function ProjectFinder({
     }
   }
 
-  async function initializeVersioning() {
-    if (!source.initGit || versionBusy) return
-    setVersionBusy(true); setVersionError('')
-    try {
-      await jsonOrThrow(await source.initGit(), 'Versioning failed:')
-      await refetchWorkspace()
-    } catch (cause) {
-      setVersionError(cause?.message || 'Could not start versioning.')
-    } finally { setVersionBusy(false) }
-  }
-
   async function commitChanges(event) {
     event.preventDefault()
     const message = commitMessage.trim()
@@ -1249,7 +1235,7 @@ export default function ProjectFinder({
   const inspecting = !!selected
   const selectedName = selected ? selected.split('/').pop() : ''
 
-  const hasVersioning = gitStatus?.available || (!readOnly && gitQuery.isSuccess && canInitializeProjectGit(gitStatus))
+  const hasVersioning = !!gitStatus?.available
   const canCommit = gitTotal > 0 && !readOnly && gitStatus?.repository_scope === 'project' && !!source.commitGit
   // The project's changes: where its history stands, Commit, and every changed
   // file with Discard. Inside a project it is the sidebar's Changes level.
@@ -1258,17 +1244,10 @@ export default function ProjectFinder({
       {inProject && gitQuery.isLoading && <p className="project-finder__hint" role="status">Reading changes…</p>}
       {inProject && gitQuery.isError && <p className="project-finder__hint" role="alert">Changes are unavailable. <button type="button" onClick={() => gitQuery.refetch()}>Retry changes</button></p>}
       {inProject && gitQuery.isSuccess && !hasVersioning && <p className="project-finder__hint">Versioning isn’t available for this project.</p>}
-      {/* One quiet line: whether the project keeps a history, and which one. */}
-      {gitQuery.isSuccess && canInitializeProjectGit(gitStatus) ? (
-        <div className="project-finder__history">
-          <History size={16} aria-hidden="true" />
-          <span>History is off</span>
-          {!readOnly && source.initGit && <button type="button" disabled={versionBusy} onClick={initializeVersioning}>{versionBusy ? 'Turning on…' : 'Turn on'}</button>}
-        </div>
-      ) : gitStatus?.available && (
+      {gitStatus?.available && gitStatus.repository_scope === 'project' && (
         <div
           className="project-finder__history"
-          title={`${gitStatus.repository_scope === 'project' ? 'Project repository' : 'Shared Möbius repository, scoped to this project'}${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
+          title={`Project repository${gitStatus.head ? ` · ${gitStatus.head}` : ''}`}
         >
           <GitBranch size={16} aria-hidden="true" />
           <span aria-label={`${gitIdentityLabel(gitStatus)} ${gitStatus.branch ? 'branch' : 'revision'}`}>{gitIdentityLabel(gitStatus)}</span>

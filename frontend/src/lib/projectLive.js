@@ -34,14 +34,15 @@ function topicFilters(id, topic) {
     ]
   }
   if (topic === 'members') return [{ queryKey: ['projects', 'collaboration', id] }]
+  if (topic === 'history') return [{ queryKey: ['projects', 'history', id] }]
   if (topic === 'results') return [{ queryKey: projectQueries.keys.artifacts(id) }]
   return []
 }
 
 // What a stream cannot replay: only files have a durable cursor.
-const UNVERSIONED_TOPICS = ['chats', 'members', 'results']
+const UNVERSIONED_TOPICS = ['chats', 'history', 'members', 'results']
 
-// Read again what `topics` name ('chats', 'members', 'results').
+// Read again what `topics` name (backend project_feed.TOPICS).
 export function refreshProjectTopics(queryClient, projectId, topics) {
   const id = String(projectId)
   for (const topic of Array.isArray(topics) ? topics : []) {

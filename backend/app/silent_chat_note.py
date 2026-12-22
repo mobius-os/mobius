@@ -53,6 +53,17 @@ PROJECT_CHANGE_RULE = (
   "one short line in the owner's language naming exactly what changed for the people using it, such as "
   "\"Added an online order form\". It is the title of this turn's version in the project's history."
 )
+# The same for a shared project's agent, which keeps no chat note: the block
+# holds only this.
+SHARED_PROJECT_CHANGE_RULE = (
+  "When you changed the project's files, end your turn by writing this block in your reply text, each marker alone "
+  f"on its own line and outside any code fence:\n{START}\n"
+  '{"project_change": "..."}\n'
+  f"{END}\n"
+  "In place of the dots goes one short line, in the language people use in this project, naming exactly what changed "
+  "for the people using it, such as \"Added an online order form\". It is the title of this turn's version in the "
+  "project's history, which everyone in the project can read. Möbius hides the block from the conversation."
+)
 # How to write a save, as every agent that keeps a chat note reads it:
 # skill/core.md carries ``BLOCK_RULE`` verbatim after "Save it by", and the
 # helper prompt and ``turn_context`` carry ``INSTRUCTION``. A turn whose system

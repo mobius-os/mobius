@@ -1638,9 +1638,6 @@ export const api = {
     undoVersion: (projectId, versionId) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/history/${encodeURIComponent(versionId)}/undo`, { method: 'POST' },
     ),
-    initGit: (projectId) => apiFetch(
-      `/projects/${encodeURIComponent(projectId)}/git/init`, { method: 'POST' },
-    ),
     commitGit: (projectId, payload) => apiFetch(
       `/projects/${encodeURIComponent(projectId)}/git/commit`, {
         method: 'POST', body: JSON.stringify(payload),

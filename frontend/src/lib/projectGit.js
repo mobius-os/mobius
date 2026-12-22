@@ -32,10 +32,6 @@ export function gitIdentityLabel(status) {
   return status.branch || status.head || 'Git'
 }
 
-export function canInitializeProjectGit(status) {
-  return status?.repository_scope !== 'project'
-}
-
 export function remoteSyncPresentation(status) {
   if (!status?.connected) return { tone: 'quiet', title: 'No GitHub repository connected', copy: 'Connect an existing or new repository in owner/name form.' }
   if (status.diverged) return { tone: 'warn', title: 'Local and GitHub history diverged', copy: 'Review the branches outside this fast-forward flow before publishing.' }

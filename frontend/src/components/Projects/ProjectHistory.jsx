@@ -1,4 +1,4 @@
-/* A private project's Changes: the versions Möbius saves by itself, each with
+/* A project's Changes: the versions Möbius saves by itself, each with
    who made it and Undo (ProjectVersionList, in the project's sidebar), and one
    of them opened as a tab, its files before and after (ProjectVersionView). */
 import { Fragment, useEffect, useMemo, useState } from 'react'
@@ -57,7 +57,7 @@ export function useVersionUndo(projectId) {
 
 // `working` are the project's chats whose agent is at work now: their change
 // is saved, and can be undone, once it is done.
-export function ProjectVersionList({ history, working = [], activeId, showFiles, undo, onOpen }) {
+export function ProjectVersionList({ history, working = [], activeId, showFiles, undo, canUndo = true, onOpen }) {
   const versions = listedVersions(history.data?.pages)
   return (
     <div className="project-tree project-versions" role="group" aria-label="Changes">
@@ -80,7 +80,7 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
                 <span className="project-tree__name"><span className="project-versions__title">{version.title}</span><small>{versionDetail(version)}</small></span>
                 {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
               </button>
-              {!version.first && (
+              {canUndo && !version.first && (
                 <button
                   type="button"
                   className="project-change-diff__undo"
@@ -107,7 +107,7 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
         )
       })}
       {history.isSuccess && versions.length === 0 && working.length === 0 && (
-        <p className="project-finder__hint">What you and your agent change appears here by itself, and each change can be undone.</p>
+        <p className="project-finder__hint">Changes appear here by themselves, and each one can be undone.</p>
       )}
       {history.hasNextPage && <button type="button" className="project-versions__more" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? 'Loading…' : 'Show older changes'}</button>}
     </div>
@@ -115,7 +115,7 @@ export function ProjectVersionList({ history, working = [], activeId, showFiles,
 }
 
 // `jump` ({ path, key }) scrolls to one of the version's files.
-export function ProjectVersionView({ projectId, versionId, history, undo, jump, onOpenFile }) {
+export function ProjectVersionView({ projectId, versionId, history, undo, canUndo = true, jump, onOpenFile }) {
   const [node, setNode] = useState(null)
   const narrow = !!useNarrowerThan(node, SPLIT_WIDTH)
   const [layout, setLayout] = useDiffLayout(narrow)
@@ -188,7 +188,7 @@ export function ProjectVersionView({ projectId, versionId, history, undo, jump, 
         {!version.first && <ChangeLineCounts {...versionTotals(version)} />}
         {rows.length > 1 && <button type="button" className="project-version__expand" onClick={() => setExpansion({ expanded: !expanded })}>{expanded ? 'Collapse all' : 'Expand all'}</button>}
         <DiffLayoutSwitch layout={layout} onLayout={setLayout} iconOnly />
-        {!version.first && (
+        {canUndo && !version.first && (
           <div className="project-finder__pane-actions">
             <button type="button" disabled={!!undo.busy} onClick={() => void undo.toggle(version)}>
               {undo.busy === version.id ? <Spinner size={14} /> : <Icon size={14} aria-hidden="true" />} {label}
