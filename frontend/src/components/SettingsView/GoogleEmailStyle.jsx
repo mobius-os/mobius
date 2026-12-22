@@ -1,63 +1,65 @@
-/* Settings › Google: on the owner's click, learn a private email writing style from sent Gmail and show the skill it saved. */
+/* Settings › Google: show the email writing guide agents read, and open a chat that learns or updates it from sent Gmail. */
 import { useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { GOOGLE_EMAIL_STYLE_KEY, fetchEmailStyle, learnEmailStyle } from '../../lib/googleConnection.js'
+import { useQuery } from '@tanstack/react-query'
+import { ChevronDown } from '@openai/apps-sdk-ui/components/Icon'
+import {
+  EMAIL_STYLE_LEARN_REQUEST,
+  EMAIL_STYLE_UPDATE_REQUEST,
+  GOOGLE_EMAIL_STYLE_KEY,
+  emailStyleGuideText,
+  fetchEmailStyle,
+} from '../../lib/googleConnection.js'
+import { StandardMarkdown } from '../ChatView/markdown/BlockRenderer.jsx'
 
-export default function GoogleEmailStyle({ active = true }) {
-  const queryClient = useQueryClient()
-  const query = useQuery({ queryKey: GOOGLE_EMAIL_STYLE_KEY, queryFn: fetchEmailStyle, enabled: active, staleTime: 30_000 })
+function SavedGuide({ content }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="settings-google__guide">
+      <button type="button" className="settings-google__guide-toggle" aria-expanded={open} aria-controls="settings-google-guide" onClick={() => setOpen(value => !value)}>
+        <span>{open ? 'Hide guide' : 'View guide'}</span>
+        <ChevronDown className="settings-item__chevron" width={18} height={18} aria-hidden="true" />
+      </button>
+      {open ? (
+        <div className="settings-google__guide-body" id="settings-google-guide" role="region" aria-label="Your email writing guide" tabIndex={0}>
+          <StandardMarkdown text={emailStyleGuideText(content)} math={false} />
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+export default function GoogleEmailStyle({ active = true, onStartChat }) {
+  // A chat may have saved the guide since Settings was last open, so always check again.
+  const query = useQuery({ queryKey: GOOGLE_EMAIL_STYLE_KEY, queryFn: fetchEmailStyle, enabled: active, staleTime: 0 })
   const style = query.data
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-
-  const learn = async event => {
-    event.preventDefault()
-    const sampleSize = Number(new FormData(event.currentTarget).get('sample_size'))
-    setBusy(true)
-    setMessage('')
-    try {
-      queryClient.setQueryData(GOOGLE_EMAIL_STYLE_KEY, await learnEmailStyle(sampleSize))
-    } catch (error) {
-      setMessage(error.message)
-    } finally {
-      setBusy(false)
-    }
-  }
 
   let body
-  if (query.isError) {
-    body = <p className="settings-message settings-message--error" role="status">{query.error?.message}</p>
-  } else if (!style) {
-    body = <p className="settings-google__step-text" role="status">Checking for a writing style…</p>
-  } else if (style.status === 'ready') {
+  if (style) {
+    const saved = style.status === 'ready'
     body = (
       <>
-        <p className="settings-google__step-text">Saved as the <strong>email-writing-style</strong> skill, which agents read when they draft email for you. A style skill you wrote yourself comes first.</p>
-        <pre className="settings-google__style">{style.content}</pre>
+        <p className="settings-google__step-text">{saved
+          ? 'Agents read this guide before they write an email for you.'
+          : 'Learn your writing style from your last sent emails into a skill.'}</p>
+        {saved ? <SavedGuide content={style.content} /> : null}
+        <div className="settings-actions">
+          <button type="button" className={`settings__btn settings__btn--sm${saved ? ' settings__btn--outline' : ''}`}
+            onClick={() => onStartChat(saved ? EMAIL_STYLE_UPDATE_REQUEST : EMAIL_STYLE_LEARN_REQUEST)}>
+            {saved ? 'Update from sent emails' : 'Learn my writing style'}
+          </button>
+        </div>
       </>
     )
-  } else if (style.status === 'blocked') {
-    body = <p className="settings-google__step-text" role="status">{style.message}</p>
+  } else if (query.isError) {
+    body = <p className="settings-message settings-message--error" role="status">{query.error?.message}</p>
   } else {
-    const { sample } = style
-    body = (
-      <form className="settings-google__style-form" onSubmit={learn}>
-        <p className="settings-google__step-text">Möbius reads your recent sent Gmail on this server and saves only a few general habits, such as greetings, sign-offs and length. No AI model sees your mail, and no text from it is kept.</p>
-        <label className="settings-field" htmlFor="settings-google-style-sample">
-          <span className="settings-field__label">Sent emails to read (up to)</span>
-          <input id="settings-google-style-sample" name="sample_size" className="settings-input" type="number"
-            min={sample.min} max={sample.max} step={1} defaultValue={sample.default} required disabled={busy} />
-        </label>
-        <button type="submit" className="settings__btn settings__btn--sm settings-google__link-btn" disabled={busy}>{busy ? 'Reading sent mail…' : 'Learn my writing style'}</button>
-      </form>
-    )
+    body = <p className="settings-google__step-text" role="status">Checking for a writing style…</p>
   }
 
   return (
     <section className="settings-google__email-style" aria-label="Email writing style">
       <h3 className="settings-google__step-title">Email writing style</h3>
       {body}
-      {message ? <p className="settings-message settings-message--error" role="status">{message}</p> : null}
     </section>
   )
 }
