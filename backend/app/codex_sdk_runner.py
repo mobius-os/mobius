@@ -2672,6 +2672,7 @@ async def _run_codex_sdk_turn(
             snapshots = await asyncio.to_thread(
               viewed_images.bind_turn_views,
               runtime_data_dir, chat_id, view_mark, image_view_ids,
+              turn_id=getattr(completed_turn, "id", None),
             )
             for view_id, snapshot in snapshots.items():
               bc.publish({

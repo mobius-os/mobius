@@ -17,8 +17,11 @@ import path from 'node:path'
 // composer's editor moved behind a dynamic import). Raised by 1 KiB for the
 // pane host every workspace pane provides (components/ui/PaneHost.jsx), and
 // by 1 KiB for its one-viewer-per-pane turn and link-label images (about
-// 0.3 KiB measured), which left the shell 45 bytes under the old line.
-export const FIRST_PAINT_JS_GZIP_BUDGET = 582 * 1024
+// 0.3 KiB measured), which left the shell 45 bytes under the old line, and
+// by 1 KiB for paging a chat window opened at a saved reading spot toward the
+// latest message (ChatView's newer-history pages and detached-window state;
+// about 1.5 KiB measured over main's 581.38 KiB, 582.86 KiB in all).
+export const FIRST_PAINT_JS_GZIP_BUDGET = 583 * 1024
 // Chunks that must never be part of that closure.
 export const DEFERRED_CHUNK_NAMES = Object.freeze(['codemirror', 'MarkdownComposer', 'katex', 'ChatSettingsPanel'])
 

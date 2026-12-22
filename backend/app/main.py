@@ -79,6 +79,7 @@ from app.response_policy import (
   shell_csp,
   static_embed_csp,
 )
+from app.project_names import NameRefused
 from app.storage_io import ParentFolderMissing, ParentIsFile, SourceChanged, atomic_write
 from app.project_writes import ChangedMeanwhile, RollbackIncomplete
 from app.account_browser_access import SharedAccessError
@@ -497,6 +498,13 @@ async def _parent_is_file_handler(_request: Request, exc: ParentIsFile):
   return JSONResponse(
     status_code=400,
     content={"detail": {"code": "parent_is_file", "message": str(exc)}},
+  )
+
+
+@app.exception_handler(NameRefused)
+async def _name_refused_handler(_request: Request, exc: NameRefused):
+  return JSONResponse(
+    status_code=exc.status, content={"detail": {"code": exc.code, "message": exc.message}},
   )
 
 

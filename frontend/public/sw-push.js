@@ -98,8 +98,8 @@ function _safeTarget(raw) {
       }
     }
   } catch { return '/' }
-  // In-scope shell deep-link: /shell/ or /shell with an ?app=, ?chat= or
-  // ?settings= query.
+  // In-scope shell deep-link: /shell/ or /shell with an ?app=, ?chat=,
+  // ?project= or ?settings= query.
   if (/^\/shell\/?$/.test(path)) {
     try {
       const params = new URLSearchParams(search)
@@ -132,6 +132,9 @@ function _safeTarget(raw) {
           ? `/shell/?settings=${section}`
           : '/shell/?settings'
       }
+      // One project, by id: someone joined or left it.
+      const project = params.get('project')
+      if (project && /^[A-Za-z0-9_-]+$/.test(project)) return `/shell/?project=${project}`
       // The Projects list, where invitations from other people wait.
       if (params.get('projects') === '1') return '/shell/?projects=1'
     } catch { /* fall through */ }

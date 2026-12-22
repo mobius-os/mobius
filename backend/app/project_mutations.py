@@ -62,7 +62,9 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from app import file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files
+from app import (
+  file_checks, fs_locks, project_activity, project_versions, project_writes, settled, workspace_files,
+)
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +115,9 @@ class Change:
   # most): the app source it lands in waits for the owner's review all the
   # same (``app_source_review``).
   with_member_edits: bool = False
+  # Puts a kept version back at ``path``, where the file was: the file and
+  # its folders get the names they had, not new ones (``project_names``).
+  brings_back: bool = False
 
 
 class MoveBlocked(Exception):
@@ -192,12 +197,15 @@ class Outcome:
 
 def apply_changes(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
-  txn_id: str | None = None, builds: bool = True,
+  txn_id: str | None = None, builds: bool = True, check_names: bool = False,
 ) -> tuple[str, list[Outcome]]:
   """Decide and land one changeset (see the module docstring). The caller
   holds the project's source lock. Returns the transaction id and one
   outcome per change, in order. ``builds=False``: an agent's step mid-turn,
-  whose results rebuild only when its turn ends (``project_writes.land_many``)."""
+  whose results rebuild only when its turn ends (``project_writes.land_many``).
+  ``check_names``: a person or another Möbius names the files, so names new
+  to the project are held to its rules (``project_names``), each at the path
+  its change really goes to and beside everything else the changeset adds."""
   from app import edit_clashes, project_member_storage
   txn_id = txn_id or str(uuid.uuid4())
   writes: list[project_writes.Write] = []
@@ -300,6 +308,7 @@ def apply_changes(
       project_id=project_id, root=root, path=change.path, content=landed, replaces=current,
       actor_key=actor_key, display_name=display_name, opened_revision=change.opened_revision,
       executable=executable, clash=clash, moves_from=moving, with_member_edits=change.with_member_edits,
+      brings_back=change.brings_back,
     ))
     plans.append((change, result, landed))
   reused = _reused_path(writes)
@@ -307,7 +316,9 @@ def apply_changes(
     raise PathReused(reused)
   landing = project_writes.plan(writes)
   with project_member_storage.counted(project_id, root, actor_key, landing) as count:
-    landed_list = count.report(project_writes.land_many(landing, txn_id, builds=builds))
+    landed_list = count.report(project_writes.land_many(
+      landing, txn_id, builds=builds, check_names=check_names,
+    ))
   landed_writes = iter(landed_list)
   outcomes: list[Outcome] = []
   for change, result, content in plans:
@@ -604,6 +615,7 @@ def _now_at(project_id: str, root: Path, change: Change) -> str:
 async def apply_changeset(
   *, project_id: str, root: Path, changes: list[Change], actor_key: str, display_name: str,
   txn_id: str | None = None, check_author: bool = True, builds: bool = True,
+  check_names: bool = False,
 ) -> tuple[str, list[Outcome]]:
   """``apply_changes`` under the project's source lock, once its author is
   confirmed to still be allowed to edit (``AuthorMayNotWrite``). A co-editing
@@ -615,4 +627,5 @@ async def apply_changeset(
     return await settled.run_settled(
       apply_changes, project_id=project_id, root=root, changes=changes,
       actor_key=actor_key, display_name=display_name, txn_id=txn_id, builds=builds,
+      check_names=check_names,
     )

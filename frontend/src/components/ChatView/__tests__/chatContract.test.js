@@ -40,7 +40,9 @@ test('pin registry summary matches owner-authoritative R2 send contract', () => 
   assert.ok(rule)
   assert.equal(rule.summary,
     'The first user message always pins. A subsequent direct, queued, or '
-    + 'steered message pins only from the physical tail. Reserved '
+    + 'steered message pins only from the physical tail. From an '
+    + 'untouched pin, any of them uses the same-width pre-keyboard tail '
+    + 'while the soft keyboard is open. Reserved '
     + 'reply room remains part of that distance, so any upward reader escape '
     + 'keeps the next send at the current reading position.')
 })
