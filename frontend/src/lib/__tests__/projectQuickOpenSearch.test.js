@@ -81,6 +81,7 @@ function openFinder({ holdReads = false, index = { files: FILES, truncated: fals
   const elements = () => elementsOf(view.result.current)
   const input = () => elements().find(element => element.type === 'input')
   return {
+    client,
     source,
     opened,
     reads,
@@ -199,4 +200,35 @@ test('a listing cut short never reads as “No matches”, and finds a file in a
   await runTimers()
   assert.deepEqual(finder.rows(), [])
   assert.match(finder.texts('status').join(), /No matches so far\. This project has more files than one search covers/)
+})
+
+test('a file list that cannot be updated says so and offers a retry, beside the matches it had', async () => {
+  let offline = true
+  const listing = { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ entries: FILES }), text: async () => JSON.stringify({ entries: FILES }) }
+  const finder = openFinder({ files: async () => { if (offline) throw new Error('offline'); return listing } })
+  await finder.client.refetchQueries({ queryKey: [...finder.source.filesKey(''), 'recursive'] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  finder.type('alpha')
+  await runTimers()
+  assert.deepEqual(finder.rows(), ['docs/alpha.md'])
+  assert.match(finder.texts('alert').join(), /^Couldn’t update the list of files/)
+  finder.type('missing')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  assert.match(finder.texts('alert').join(), /^No matches so far\. Couldn’t update/)
+  offline = false
+  finder.button('Try again').props.onClick()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await runTimers()
+  assert.deepEqual(finder.texts('alert'), [])
+})
+
+test('a folder that finishes loading while the finder is open is searched without reopening it', async () => {
+  const finder = openFinder({ index: { files: FILES, truncated: true }, folders: { '': FILES } })
+  finder.type('zebra')
+  await runTimers()
+  assert.deepEqual(finder.rows(), [])
+  finder.client.setQueryData(finder.source.filesKey('late'), { entries: [{ name: 'zebra.md', path: 'late/zebra.md', type: 'file', size: 1 }] })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(finder.rows(), ['late/zebra.md'])
 })
