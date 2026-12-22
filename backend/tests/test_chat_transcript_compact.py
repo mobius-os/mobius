@@ -468,6 +468,22 @@ def test_image_reads_stay_distinctive_and_question_twins_are_not_rendered():
   )
 
 
+def test_native_image_views_survive_compaction_with_their_own_preview_references():
+  command = {"type": "tool", "tool": "Bash", "status": "done"}
+  views = [{
+    "type": "tool", "tool": "ViewImage", "tool_use_id": f"exec-{i}", "status": "done",
+    "input": f"/tmp/logo-{i}.png", "viewed_image_sha256": str(i) * 64,
+    "viewed_image_media": f"viewed-{str(i) * 64}.png",
+  } for i in range(3)]
+  messages = [{"role": "assistant", "blocks": [command, command, *views, command, command]}]
+  blocks = compact_messages_for_detail(
+    messages, message_offset=0, binding=EMPTY_RECALL_BINDING,
+  )[0]["blocks"]
+  assert blocks[0]["type"] == blocks[-1]["type"] == "activity"
+  assert blocks[1:-1] == [{**view, "raw_index": i} for i, view in enumerate(views, 2)]
+  assert all("raw_index" not in view for view in views)
+
+
 def test_image_generation_steps_stay_distinctive_for_their_pictures():
   image_step = {
     "type": "tool", "tool": "ImageGen", "tool_use_id": "ig_1", "status": "done",
