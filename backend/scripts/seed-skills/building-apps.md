@@ -218,7 +218,12 @@ of the app's source, so it is reviewed, versioned and published with the code:
 - Apply the app so the listing is in its accepted source, then check it with
   `mapi "/api/community/publications/github/preview?app_id=<id>"`. Its
   `checklist` names every unmet item at once, and `ready` is true only when
-  `listing` is exactly what the Store will publish.
+  `listing` is exactly what the Store will publish. A `payments` item is about
+  the owner's own payout setup, not the listing: leave it to them, and never
+  remove an app's payments to clear it. With `ready` true, it only says that
+  this couldn't be checked; publishing asks again. If a publish was cut off and
+  payouts were refused since, the Store's Publish tab can look for the version
+  on GitHub without sending anything.
 - The owner can also write the listing by hand in the Store's Publish tab,
   which saves it into this same source. An older app with no `mobius.json`
   needs an agent to create one first, preserving its existing permissions,
