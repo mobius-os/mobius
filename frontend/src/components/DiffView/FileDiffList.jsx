@@ -2,7 +2,7 @@
 // React and its own flat sibling modules. Styles ship as a JavaScript string
 // because the mini-app compiler rejects CSS side-output.
 
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import DiffView from './DiffView.jsx'
 import { decodeGitPath, parseUnifiedDiff } from './parseUnifiedDiff.js'
 import { ensureDiffViewerStyles } from './styles.js'
@@ -269,7 +269,13 @@ export default function FileDiffList({
   const lastParsedFile = parsedFiles.at(-1)
   const { collapsed, visibleRows } = collapseFileRows(rows, showAll)
 
-  useEffect(() => { setLoadedFiles(new Map()) }, [rows, loadFileDiff])
+  // New rows or a new loader start a new generation; a load still in flight
+  // from an earlier one must not settle into it (another update's file).
+  const loadGeneration = useRef(0)
+  useEffect(() => {
+    loadGeneration.current += 1
+    setLoadedFiles(new Map())
+  }, [rows, loadFileDiff])
 
   function needsOwnDiff(row) {
     // Left out of the combined diff, or the file the cut landed in.
@@ -280,7 +286,10 @@ export default function FileDiffList({
   async function loadOwnDiff(row) {
     const current = loadedFiles.get(row.key)
     if (current && current.status !== 'error') return
-    const settle = value => setLoadedFiles(map => new Map(map).set(row.key, value))
+    const generation = loadGeneration.current
+    const settle = value => {
+      if (loadGeneration.current === generation) setLoadedFiles(map => new Map(map).set(row.key, value))
+    }
     settle({ status: 'loading' })
     try {
       const result = await loadFileDiff(row.path)

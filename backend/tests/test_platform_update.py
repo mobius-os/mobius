@@ -5472,6 +5472,62 @@ def test_file_left_out_of_a_large_preview_loads_its_own_diff(clone_env, monkeypa
   assert "a_big.py" not in own["diff"]
 
 
+def test_file_diff_shows_a_renamed_file_as_a_rename(clone_env):
+  origin, platform = clone_env
+  body = "".join(f"line {n}\n" for n in range(40))
+  _advance_origin(origin, edits={"backend/app/before name.py": body}, msg="add")
+  pu._fetch(platform)
+  base = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+  _advance_origin(
+    origin, edits={"backend/app/after name.py": body + "line 40\n"},
+    deletes=["backend/app/before name.py"], msg="rename",
+  )
+  pu._fetch(platform)
+  target = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+
+  own = pu.preview_file_diff(platform, base=base, target=target, path="backend/app/after name.py")
+
+  assert "rename from backend/app/before name.py" in own["diff"]
+  assert "rename to backend/app/after name.py" in own["diff"]
+  assert "new file mode" not in own["diff"]
+  assert "+line 40" in own["diff"]
+
+
+def test_file_diff_reads_at_most_the_cap_from_git(clone_env, monkeypatch):
+  origin, platform = clone_env
+  monkeypatch.setattr(pu, "MAX_PREVIEW_DIFF_CHARS", 1_000)
+  base = pu._git("rev-parse", "HEAD", repo=platform).stdout.strip()
+  _advance_origin(origin, edits={"backend/app/huge.py": "y = 1\n" * 50_000}, msg="huge")
+  pu._fetch(platform)
+  target = pu._git("rev-parse", "origin/main", repo=platform).stdout.strip()
+  reads = []
+  real_popen = pu.subprocess.Popen
+
+  class CountingReader:
+    def __init__(self, stream):
+      self._stream = stream
+
+    def read(self, size=-1):
+      reads.append(size)
+      return self._stream.read(size)
+
+    def __getattr__(self, name):
+      return getattr(self._stream, name)
+
+  class CountingPopen(real_popen):
+    def __init__(self, args, **kwargs):
+      super().__init__(args, **kwargs)
+      if any(str(arg).startswith(":(literal)") for arg in args):
+        self.stdout = CountingReader(self.stdout)
+
+  monkeypatch.setattr(pu.subprocess, "Popen", CountingPopen)
+  own = pu.preview_file_diff(platform, base=base, target=target, path="backend/app/huge.py")
+
+  assert own["truncated"] is True
+  assert len(own["diff"]) == 1_000
+  assert reads == [1_001], "one bounded read, never the whole diff"
+
+
 def test_file_diff_refuses_revisions_the_clone_does_not_hold(clone_env):
   _origin, platform = clone_env
   with pytest.raises(pu.PlatformUpdateError):

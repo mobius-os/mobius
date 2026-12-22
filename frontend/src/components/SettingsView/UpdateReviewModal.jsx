@@ -232,7 +232,7 @@ export default function UpdateReviewModal({
           : repairReason ? <>
             <UpdateRepairAction preview={preview} platform={platform} rebuild={rebuild} error={applyError} errorCode={applyErrorCode} disabled={busy || loading} onRepairReady={onRepairReady} className="settings__btn settings__btn--sm" label="Fix with an agent" />
           </>
-          : (loadError || ['update_plan_stale', 'update_plan_invalid', 'activation_changed'].includes(applyErrorCode)) ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>{loadError ? 'Try again' : 'Refresh review'}</button>
+          : loadError ? <button type="button" className="settings__btn settings__btn--sm" onClick={loadPreview} disabled={busy}>Try again</button>
             : <button type="button" className="settings__btn settings__btn--sm" onClick={handleApply} disabled={busy || loading || !actionable || !hasPlan}>
               {rebuildUpdate ? 'Update now' : 'Apply update'}
             </button>}

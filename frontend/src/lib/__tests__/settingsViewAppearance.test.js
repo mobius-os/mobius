@@ -456,7 +456,7 @@ test('Settings opens without moving: providers load into rows of their final siz
   // every section below it down. The placeholder rows are the real row boxes.
   const usage = readFileSync(new URL('../../components/SettingsView/ProviderUsage.jsx', import.meta.url), 'utf8')
   assert.doesNotMatch(view, /Loading providers…<\/div>/)
-  assert.match(view, /<ProviderRowsSkeleton providers=\{effectiveBackgroundDraft\.map/)
+  assert.match(view, /<ProviderRowsSkeleton\s+providers=\{effectiveBackgroundDraft\.map/)
   assert.match(view, /className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton"/)
   assert.match(view, /usagePending=\{!!usageQueries\[row\.provider\]\?\.isPending\}/)
   assert.match(usage, /if \(!usage && pending\)[\s\S]*settings-meter--pending/)

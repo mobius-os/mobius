@@ -41,6 +41,23 @@ def test_update_file_diff_requires_owner(client):
   assert client.get(FILE_DIFF, params=FILE_DIFF_QUERY).status_code == 401
 
 
+def test_update_file_diff_refuses_an_app_scoped_token(client, auth, monkeypatch):
+  from test_app_fixtures import create_local_app
+
+  def unreachable(**_kwargs):
+    raise AssertionError("an app token must not read platform source")
+
+  monkeypatch.setattr(
+    "app.routes.platform.platform_update.preview_file_diff", unreachable,
+  )
+  app_id = create_local_app(client, auth, name="file-diff-test", description="t")["id"]
+  minted = client.post("/api/auth/app-token", json={"app_id": app_id}, headers=auth)
+  assert minted.status_code == 200, minted.text
+  app_auth = {"Authorization": f"Bearer {minted.json()['token']}"}
+
+  assert client.get(FILE_DIFF, params=FILE_DIFF_QUERY, headers=app_auth).status_code == 403
+
+
 def test_update_file_diff_accepts_only_full_revision_ids(client, auth, monkeypatch):
   def unreachable(**_kwargs):
     raise AssertionError("an invalid revision must not reach git")

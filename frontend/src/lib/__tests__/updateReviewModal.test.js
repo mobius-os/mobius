@@ -224,3 +224,16 @@ test('a running update lives in the Updates row and never holds Settings', () =>
   assert.match(updates, /phase === 'applying' \? <ApplyProgressLabel phase=\{update\.progress\?\.phase\} \/>/)
   assert.match(updates, /UPDATE_PHASE_LABELS\[phase\]/)
 })
+
+test('the row\'s progress poll keeps only the started run\'s records', () => {
+  // A stale record (an earlier run, or another plan) must not name the phase.
+  assert.match(requests, /applyRun\.current = kind === 'apply' \? \{ planId: plan\.plan_id, after: undefined \}/)
+  assert.match(requests, /applyRun\.current = \{ planId: plan\.plan_id, after: progressBefore\?\.updated_at \?\? null \}/)
+  assert.match(requests, /run\?\.after !== undefined && isCurrentApplyProgress\(body, run\)\) setProgress\(body\)/)
+})
+
+test('an Apply that cannot start says so in the row instead of closing silently', () => {
+  // The review has already closed, so the row is the only place left to explain.
+  assert.match(requests, /if \(pending\.current \|\| busy\) \{\s*setNotice\('This update did not start because another update action is still running\./)
+  assert.doesNotMatch(modal, /update_plan_stale|Refresh review/, 'a stale plan is reported in the row, which reviews again')
+})

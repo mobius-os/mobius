@@ -62,6 +62,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   const [previewChatId, setPreviewChatId] = useState(null)
   const [confirmRestart, setConfirmRestart] = useState(null)
   const actionRef = useRef(null)
+  const statusRef = useRef(null)
+  // Apply closes the review while the row's action is disabled for the run,
+  // so focus goes to the row's status line instead of falling to the page.
+  const focusStatusOnClose = useRef(false)
   const activeRef = useRef(active)
   activeRef.current = active
   const restoreFocus = useRef(false)
@@ -108,10 +112,20 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
   }, [active, closePreview])
 
   useEffect(() => {
+    if (review || !focusStatusOnClose.current) return
+    focusStatusOnClose.current = false
+    statusRef.current?.focus({ preventScroll: true })
+  }, [review])
+
+  useEffect(() => {
     if (review || busy || !restoreFocus.current) return
     const frame = requestAnimationFrame(() => {
       if (!actionRef.current || actionRef.current.disabled) return
       restoreFocus.current = false
+      // Only reclaim focus that was lost (it fell to the page); never take it
+      // from wherever the owner has since moved it, the status line included.
+      const current = document.activeElement
+      if (current && current !== document.body && current.isConnected) return
       actionRef.current.focus({ preventScroll: true })
     })
     return () => cancelAnimationFrame(frame)
@@ -126,6 +140,10 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
     setReview(intent)
   }
   function closeReview() { restoreFocus.current = true; setReview(null) }
+  function startReviewed(plan, kind) {
+    focusStatusOnClose.current = true
+    return update.execute(plan, kind)
+  }
   function showRepairChat(chatId) {
     if (!chatId || !activeRef.current) return
     if (!previewHostRef?.current) {
@@ -193,7 +211,7 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
         <div className="settings-item settings-item--icon-row platform-updates__row">
           <span className={`settings-item__icon${available ? ' settings-item__icon--dot' : ''}`} aria-hidden="true"><DownloadCircle width={18} height={18} /></span>
           <span className="settings-item__body platform-updates__heading">
-            <span className="settings-item__title settings-item__title--wrap" role="status">{status}</span>
+            <span ref={statusRef} tabIndex={-1} className="settings-item__title settings-item__title--wrap platform-updates__status" role="status">{status}</span>
             <span className="settings-item__sub settings-item__sub--wrap">Code <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.contained_upstream_committed_at) || missingVersionLabel}{mobiusVersion.primarySha && <> · {mobiusVersion.primarySha}</>}</span></span>
             <span className="settings-item__sub settings-item__sub--wrap">Container <span className="platform-updates__version">{formatUpstreamCommitDate(versionPlatform?.current_build_committed_at || version?.build_date) || missingVersionLabel}{containerVersion.sha && <> · {containerVersion.sha}</>}</span></span>
           </span>
@@ -311,8 +329,8 @@ export function PlatformUpdatesView({ update, active = true, onOpenChat, inertBo
       {review && (
         <UpdateReviewModal intent={review} platform={platform} rebuild={rebuild} onClose={closeReview}
           restoreFocusRef={actionRef} inertBoundaryRef={inertBoundaryRef}
-          onApply={plan => update.execute(plan, 'apply')}
-          onRebuild={plan => update.execute(plan, 'rebuild')}
+          onApply={plan => startReviewed(plan, 'apply')}
+          onRebuild={plan => startReviewed(plan, 'rebuild')}
           onResolve={resolveInPreview} onRepairReady={onOpenChat ? showRepairChat : undefined}
           onChooseAgent={update.chooseAgent} resolving={phase === 'resolving'}
           applyError={update.error} applyErrorCode={update.errorCode} onRefreshReview={update.clearError} />

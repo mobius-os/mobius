@@ -7221,6 +7221,33 @@ class PlatformFileDiff(TypedDict):
   truncated: bool
 
 
+def _renamed_from(repo: Path, base: str, target: str, path: str) -> str | None:
+  """The old path when ``path`` arrives by a rename in ``base..target``.
+
+  Limiting a diff to the new path alone hides the rename (it reads as a new
+  file), so the caller adds the old path to its pathspec. Names only: the
+  ``-z`` listing is bounded by the number of changed files, not their size.
+  """
+  listing = _git(
+    "diff", "--no-ext-diff", "-M", "--name-status", "-z", f"{base}..{target}",
+    repo=repo, check=False,
+  )
+  if listing.returncode != 0:
+    return None
+  fields = listing.stdout.split("\0")
+  index = 0
+  while index < len(fields) and fields[index]:
+    status = fields[index]
+    if status[:1] in ("R", "C"):
+      old, new = fields[index + 1:index + 3]
+      if status[:1] == "R" and new == path:
+        return old
+      index += 3
+    else:
+      index += 2
+  return None
+
+
 def preview_file_diff(
   repo: Path = PLATFORM_REPO, *, base: str, target: str, path: str,
 ) -> PlatformFileDiff:
@@ -7229,21 +7256,31 @@ def preview_file_diff(
   The review's combined diff stops at :data:`MAX_PREVIEW_DIFF_CHARS`, so a large
   update loads each remaining file's diff when the owner opens it. Read-only;
   both revisions must already be commits in the clone (a preview made them so),
-  and the path is matched literally. One file is capped at the same bound.
+  and paths are matched literally. A renamed file shows as a rename. At most
+  the same bound is read from Git, so one huge file never sits in memory whole.
   """
   for sha in (base, target):
     known = _git("cat-file", "-e", f"{sha}^{{commit}}", repo=repo, check=False)
     if known.returncode != 0:
       raise PlatformUpdateError("update_plan_stale")
-  proc = _git(
-    "diff", "--no-ext-diff", f"{base}..{target}", "--", f":(literal){path}",
-    repo=repo, check=False,
-  )
-  if proc.returncode != 0:
-    raise RuntimeError("git could not produce this file's diff")
-  text = proc.stdout
-  if len(text) > MAX_PREVIEW_DIFF_CHARS:
+  old_path = _renamed_from(repo, base, target, path)
+  paths = [old_path, path] if old_path else [path]
+  with subprocess.Popen(
+    ["git", "-C", str(repo), "diff", "--no-ext-diff", "-M", f"{base}..{target}",
+     "--", *(f":(literal){item}" for item in paths)],
+    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+    env=_scrubbed_git_env(repo),
+  ) as proc:
+    text = proc.stdout.read(MAX_PREVIEW_DIFF_CHARS + 1)
+    truncated = len(text) > MAX_PREVIEW_DIFF_CHARS
+    if truncated:
+      proc.kill()
+    proc.stdout.close()
+    returncode = proc.wait(timeout=_GIT_TIMEOUT)
+  if truncated:
     return PlatformFileDiff(diff=text[:MAX_PREVIEW_DIFF_CHARS], truncated=True)
+  if returncode != 0:
+    raise RuntimeError("git could not produce this file's diff")
   return PlatformFileDiff(diff=text or None, truncated=False)
 
 

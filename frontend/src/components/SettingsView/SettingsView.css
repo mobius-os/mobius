@@ -402,6 +402,8 @@
   border-radius: 5px;
 }
 .settings-bg-row--skeleton { cursor: default; }
+/* Announced, not shown: the placeholder rows themselves are hidden from assistive tech. */
+.settings-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .settings-meter--pending .settings-meter__track { animation: settings-skeleton-pulse 1.6s ease-in-out infinite; }
 @keyframes settings-skeleton-pulse {
   0%, 100% { opacity: 0.55; }

@@ -255,11 +255,14 @@ function BackgroundProviderRow({
 // bar so the list keeps its height when the real rows and figures arrive.
 const USAGE_PROVIDERS = new Set(['claude', 'codex', 'mobius'])
 
-/** The provider list's shape while it loads: same rows, no text yet. */
-function ProviderRowsSkeleton({ providers }) {
+/** The provider list's shape while it loads: same rows, no text yet.
+ * `connected` is the set of connected providers once known (null before): a
+ * provider known to be unconnected gets no usage bar, as its loaded row has none. */
+export function ProviderRowsSkeleton({ providers, connected = null }) {
   const rows = providers.length ? providers : ['claude', 'codex', 'mobius', 'gemini']
   return (
-    <div className="settings-list settings-bg-list" role="status" aria-busy="true" aria-label="Loading providers">
+    <div className="settings-list settings-bg-list" role="status" aria-busy="true">
+      <span className="settings-sr-only">Loading providers…</span>
       {rows.map(provider => (
         <div key={provider} className="settings-bg-row settings-bg-row--reordering settings-bg-row--skeleton" aria-hidden="true">
           <span className="settings-bg-row__drag-spacer" />
@@ -270,7 +273,7 @@ function ProviderRowsSkeleton({ providers }) {
                 <span><span className="settings-skeleton settings-skeleton__text" style={{ width: '32%' }} /></span>
                 <small><span className="settings-skeleton settings-skeleton__text" style={{ width: '52%' }} /></small>
               </span>
-              {USAGE_PROVIDERS.has(provider) && <UsageMeter usage={null} pending />}
+              {USAGE_PROVIDERS.has(provider) && (connected?.has(provider) ?? true) && <UsageMeter usage={null} pending />}
             </span>
           </div>
         </div>
@@ -1316,7 +1319,10 @@ export default function SettingsView({
           ) : providerError ? (
             <Alert color="danger" variant="soft" description={providerErrorMsg} actions={<button className="settings__btn settings__btn--outline settings__btn--sm" type="button" onClick={retryProviders}>Retry</button>} />
           ) : (
-            <ProviderRowsSkeleton providers={effectiveBackgroundDraft.map(row => row.provider)} />
+            <ProviderRowsSkeleton
+              providers={effectiveBackgroundDraft.map(row => row.provider)}
+              connected={providerAvailability.phase === PROVIDER_AVAILABILITY_PHASE.READY ? configuredProviders : null}
+            />
           )}
           {backgroundError && <Alert color="info" variant="soft" description={backgroundError} />}
         </section>

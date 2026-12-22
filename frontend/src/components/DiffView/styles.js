@@ -159,8 +159,8 @@ export const DIFF_VIEWER_STYLES = `
   align-items: center;
   gap: clamp(6px, 2.5vw, 9px);
   width: 100%;
-  /* A dense scan list: a fine pointer gets compact rows; touch keeps a
-     comfortable target (below). */
+  /* A dense scan list: a fine pointer gets compact rows; any touch input
+     keeps a 44px target (below). */
   min-height: 30px;
   padding: 4px clamp(8px, 3vw, 10px);
   border: 0;
@@ -357,10 +357,11 @@ export const DIFF_VIEWER_STYLES = `
   cursor: pointer;
 }
 
-@media (pointer: coarse) {
+/* Any touch input gets the full 44px target, even beside a fine pointer. */
+@media (any-pointer: coarse) {
   .file-diff-list__row,
   .file-diff-list__more {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 

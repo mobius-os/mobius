@@ -302,3 +302,9 @@ test('a file loaded on its own matches its row and renders as a diff', () => {
   assert.equal(filePreviewState({ file }, false, false), 'diff')
   assert.equal(fileFromOwnDiff('', 'src/b.js'), undefined)
 })
+
+test('file rows stay compact for a mouse and give any touch input a 44px target', () => {
+  assert.match(DIFF_VIEWER_STYLES, /\.file-diff-list__row \{[^}]*min-height: 30px;/)
+  const touch = DIFF_VIEWER_STYLES.match(/@media \(any-pointer: coarse\) \{([\s\S]*?)\n\}/)?.[1] || ''
+  assert.match(touch, /\.file-diff-list__row,\s*\.file-diff-list__more \{\s*min-height: 44px;/)
+})
