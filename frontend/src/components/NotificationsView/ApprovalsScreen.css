@@ -26,7 +26,7 @@
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-.approvals__sent { margin-left: auto; padding-right: 10px; color: var(--green-text, var(--green)); font-size: 13px; font-weight: 600; }
+.approvals__sent { align-self: center; margin-left: auto; padding-right: 10px; color: var(--green-text, var(--green)); font-size: 13px; font-weight: 600; }
 
 .qcard.owner-requests.approvals:not(.owner-requests--record) {
   margin: 0;

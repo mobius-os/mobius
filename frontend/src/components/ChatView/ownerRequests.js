@@ -354,11 +354,14 @@ export function ownerRequestsReducer(state, action) {
     }
     case 'submit_ok': {
       // Accepted: the answers' record, in the chat's same commit, stands
-      // where they were; the block holds nothing of them.
+      // where they were; the block holds nothing of them. A list with no
+      // record of its own (`keep`, the all-chats approvals) shows them as sent.
       const ids = sendingIds(state)
       const drafts = { ...state.drafts }
       for (const id of ids) delete drafts[id]
-      return { ...state, held: withoutHeld(state, ids), drafts, submitting: false, cid: null }
+      const held = withoutHeld(state, ids)
+      if (action.keep) for (const id of ids) held[id] = { ...state.held[id], status: SENT }
+      return { ...state, held, drafts, submitting: false, cid: null }
     }
     case 'submit_refused': {
       const ids = sendingIds(state)

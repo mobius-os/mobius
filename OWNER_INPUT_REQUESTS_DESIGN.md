@@ -310,6 +310,14 @@ nudge counts only requests that are not muted.
   beginning "Not now"; any other approval keeps its full entry. An approving
   option in its own words ("Close #99") is written on the row before it is
   ticked. The record keeps the same rows.
+- **Approving across chats.** While any chat has a shown approval that is not
+  set aside, Notifications opens with one line saying how many wait; it leads
+  to one screen (`ApprovalsScreen`) of them all, grouped by chat, with the
+  same rows, Select all and one button. Only the owner reads the list
+  (`open_approvals`); each chat gets its own submission through its own
+  answers route, so one chat's refusal never holds back another's. What
+  was sent stays in its place there, greyed, until the owner leaves the
+  screen: sending changes words and shade, never a row's place or size.
 - **Links.** A question or approval shows the pages it is about under its
   context, never inside a choice: the pull request in the work_key
   (`github:owner/repo:pr:number`), any named in full in the prompt

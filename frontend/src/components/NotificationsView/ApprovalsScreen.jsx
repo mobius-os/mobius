@@ -1,7 +1,8 @@
 /* Every chat's open approvals in one list: the line in Notifications that
    says some are waiting, and the screen that approves them together. Rows,
    ticks and answers are the chat's own (OwnerRequestsPanel, ownerRequests);
-   each chat's answers go to that chat in one request of their own. */
+   each chat's answers go to that chat in one request of their own. What was
+   sent stays in its place, greyed, until the owner leaves the screen. */
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useId, useReducer, useRef, useState } from 'react'
@@ -13,7 +14,7 @@ import {
   SUBMIT_ERRORS, answerEntry, checklistEntry, checklistHead, entryClass, newCid, refusalCode, useChecklistDetails,
 } from '../ChatView/OwnerRequestsPanel.jsx'
 import {
-  DRAFTED, answerItems, approvingOption, initialOwnerRequestsLocal, isApproved, isEditable, ownerRequestsReducer, ownerRequestsView,
+  DRAFTED, SENDING, answerItems, approvingOption, initialOwnerRequestsLocal, isApproved, isEditable, ownerRequestsReducer, ownerRequestsView,
 } from '../ChatView/ownerRequests.js'
 import './ApprovalsScreen.css'
 
@@ -95,11 +96,24 @@ function ChatApprovals({ chat, view, local, dispatch, onSend, canSend, onOpenTar
 /** What the one button says it does, over every chat's drafted answers. */
 export function sendLabel({ drafted, total, sending }) {
   if (sending) return 'Sending…'
+  if (!total) return 'Sent'
   if (!drafted.length) return 'Approve'
   if (!drafted.every(isApproved)) return `Send ${drafted.length} of ${plural(total, 'answer')}`
   if (total === 1) return 'Approve'
   return drafted.length === total ? `Approve all ${total}` : `Approve ${drafted.length} of ${total}`
 }
+
+/** `chats` with each one something was sent to (`sent`: a chat and its place)
+ * still there once its last request is answered. */
+export function withSentChats(chats, sent) {
+  const list = [...chats]
+  for (const { chat, at } of [...sent].sort((a, b) => a.at - b.at)) {
+    if (!list.some(item => item.chat_id === chat.chat_id)) list.splice(at, 0, { ...chat, requests: NONE })
+  }
+  return list
+}
+
+const heldAs = (local, status) => new Set(Object.values(local.held).filter(held => held.status === status).map(held => held.request.id))
 
 export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = false }) {
   const queryClient = useQueryClient()
@@ -108,10 +122,11 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
     ...state, [chatId]: ownerRequestsReducer(state[chatId] || UNTOUCHED, action),
   }), {})
   const [sentNote, setSentNote] = useState('')
-  const groups = chats.map(chat => {
+  const [sentChats, setSentChats] = useState(NONE)
+  const groups = withSentChats(chats, sentChats).map(chat => {
     const local = locals[chat.chat_id] || UNTOUCHED
-    return { chat, local, view: ownerRequestsView(chat.requests, local) }
-  })
+    return { chat, local, view: ownerRequestsView(chat.requests, local, undefined, heldAs(local, SENDING)) }
+  }).filter(({ view }) => view.entries.length > 0)
   const chatOf = new Map(groups.flatMap(({ chat, view }) => view.entries.map(entry => [entry.id, chat.chat_id])))
   const entries = groups.flatMap(({ view }) => view.entries)
   const drafted = entries.filter(entry => entry.state === DRAFTED)
@@ -137,7 +152,7 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
       queryClient.setQueryData(notificationQueries.approvals.key, list => (list || NONE)
         .map(item => (item.chat_id === chatId ? { ...item, requests: left } : item))
         .filter(item => item.requests.length > 0))
-      dispatch({ chatId, type: 'submit_ok' })
+      dispatch({ chatId, type: 'submit_ok', keep: true })
       return answers.length
     } catch (error) {
       dispatch({ chatId, type: 'submit_refused', code: refusalCode(error), requestIds: error?.detail?.request_ids })
@@ -149,6 +164,7 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
     if (!canSend) return
     setSentNote('')
     const approving = drafted.every(isApproved)
+    setSentChats(groups.map(({ chat }, at) => ({ chat, at })))
     const counts = await Promise.all(groups
       .filter(({ view }) => view.entries.some(entry => entry.state === DRAFTED)).map(sendChat))
     const done = counts.reduce((sum, count) => sum + count, 0)
@@ -183,10 +199,10 @@ export default function ApprovalsScreen({ onBack, onOpenTarget, focusBack = fals
           </div>
         )}
       </div>
-      {entries.some(entry => isEditable(entry.state) || sending) && (
+      {entries.length > 0 && (
         <div className="approvals__foot">
           <button type="button" className="approvals__send" disabled={!canSend} onClick={send}>
-            {sendLabel({ drafted, total: entries.length, sending })}
+            {sendLabel({ drafted, total: entries.filter(entry => isEditable(entry.state)).length, sending })}
           </button>
         </div>
       )}
